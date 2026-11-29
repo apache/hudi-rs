@@ -595,6 +595,28 @@ mod tests {
     }
 
     #[test]
+    fn test_file_statistics_empty_row_groups_preserve_known_bounds() {
+        use parquet::file::metadata::{ColumnChunkMetaData, RowGroupMetaData};
+
+        let (schema, metadata) = parquet_metadata(vec![Some(5)]);
+        let column =
+            ColumnChunkMetaData::builder(metadata.row_group(0).column(0).column_descr_ptr())
+                .build()
+                .unwrap();
+        let empty = RowGroupMetaData::builder(metadata.file_metadata().schema_descr_ptr())
+            .set_column_metadata(vec![column])
+            .build()
+            .unwrap();
+        let groups = vec![empty.clone(), metadata.row_group(0).clone(), empty];
+        let metadata = metadata.into_builder().set_row_groups(groups).build();
+
+        let stats = StatisticsContainer::from_parquet_metadata(&metadata, &schema);
+        assert_eq!(stats.num_rows, Some(1));
+        assert_eq!(get_int32(stats.columns["x"].min_value.as_ref().unwrap()), 5);
+        assert_eq!(get_int32(stats.columns["x"].max_value.as_ref().unwrap()), 5);
+    }
+
+    #[test]
     fn test_unsigned_integer_merge() {
         // Test that UInt32 values are correctly compared using unsigned semantics
         let mut uint32_stats = ColumnStatistics {
