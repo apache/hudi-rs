@@ -86,6 +86,7 @@ use crate::file_group::reader_v2::buffer::row_extraction::{
 use crate::file_group::reader_v2::buffer::spillable_map::{SpillConfig, SpillableRecordMap};
 use crate::file_group::reader_v2::buffer::{BufferType, HoodieFileGroupRecordBuffer};
 use crate::file_group::reader_v2::buffered_record::{BufferedRecord, DeleteRecord, OrderingValue};
+use crate::file_group::reader_v2::delete_context::DeleteContext;
 use crate::file_group::reader_v2::merge_iterator::DEFAULT_BATCH_SIZE;
 use crate::file_group::reader_v2::reader_context::ReaderContext;
 use crate::file_group::reader_v2::update_processor::UpdateStats;
@@ -125,12 +126,20 @@ pub struct PositionBasedFileGroupRecordBuffer {
 struct VectorizedPositionMerge {
     blocks: Vec<PositionMergeBlock>,
     index: Option<PositionMergeIndex>,
-    /// Bytes of log batches kept so far.
+    /// Bytes kept so far: the log batches, and
+    /// [`POSITION_MERGE_ENTRY_BYTES`] for each of their records.
     bytes: usize,
-    /// The merge map's in-memory budget. The kept blocks can't spill, so past
-    /// this they are handed to the record map, which can.
+    /// The merge map's in-memory budget, or its hard cap when that is lower.
+    /// The kept blocks can't spill, so past this they are handed to the record
+    /// map, which spills or fails as it does for any other merge.
     budget: u64,
 }
+
+/// Bytes charged for each kept log record on top of its batch: its position,
+/// and its share of the position list at the list's largest, while it is being
+/// built.
+const POSITION_MERGE_ENTRY_BYTES: usize = std::mem::size_of::<u64>()
+    + 2 * std::mem::size_of::<(u64, (PositionMergeSlot, Option<OrderingValue>))>();
 
 /// One log block as it arrived, with its validated record positions.
 #[derive(Debug)]
@@ -187,8 +196,12 @@ impl PositionBasedFileGroupRecordBuffer {
             KeyBasedFileGroupRecordBuffer::new(reader_context, merge_mode, emit_delete)?;
         inner.position_filter = Some(roaring::RoaringTreemap::new());
         let vectorized = if vectorized_merge_applies(&inner, emit_delete) {
-            let budget = SpillConfig::from_config(&inner.reader_context.hoodie_reader_config)?
-                .max_in_memory_size;
+            let spill = SpillConfig::from_config(&inner.reader_context.hoodie_reader_config)?;
+            let budget = spill
+                .max_peak_in_memory_size
+                .map_or(spill.max_in_memory_size, |cap| {
+                    cap.min(spill.max_in_memory_size)
+                });
             Some(VectorizedPositionMerge {
                 blocks: Vec::new(),
                 index: None,
@@ -300,11 +313,15 @@ impl PositionBasedFileGroupRecordBuffer {
     }
 
     /// Keep a block for the vectorized merge, or buffer it in the record map when
-    /// the vectorized merge no longer applies. Past the merge map's budget the
-    /// kept blocks move to the record map, which can spill.
+    /// the vectorized merge no longer applies. Past the merge map's budget or
+    /// hard cap the kept blocks move to the record map, which enforces both.
     fn keep_or_ingest(&mut self, block: PositionMergeBlock, bytes: usize) -> Result<()> {
         if let Some(vectorized) = self.vectorized.as_mut() {
-            vectorized.bytes += bytes;
+            let records = match &block {
+                PositionMergeBlock::Data { positions, .. }
+                | PositionMergeBlock::Delete { positions, .. } => positions.len(),
+            };
+            vectorized.bytes += bytes + records * POSITION_MERGE_ENTRY_BYTES;
             vectorized.blocks.push(block);
             if vectorized.bytes as u64 > vectorized.budget {
                 self.leave_position_merge()?;
@@ -385,6 +402,7 @@ impl PositionBasedFileGroupRecordBuffer {
             .sum();
         let event_time = self.inner.base.record_merge_mode == "EVENT_TIME_ORDERING";
         let record_context = &self.inner.record_context;
+        let delete_context = self.inner.base.delete_context.as_ref();
         let mut slots: HashMap<u64, (PositionMergeSlot, Option<OrderingValue>)> =
             HashMap::with_capacity(total);
         let mut data: Vec<RecordBatch> = Vec::new();
@@ -393,7 +411,7 @@ impl PositionBasedFileGroupRecordBuffer {
                 PositionMergeBlock::Data { positions, batches } => {
                     let mut pos_idx = 0usize;
                     for batch in batches {
-                        let deleted = built_in_delete_mask(batch);
+                        let deleted = built_in_delete_mask(batch, delete_context);
                         let orderings = if event_time {
                             Some(record_context.ordering_accessor(batch)?)
                         } else {
@@ -621,6 +639,11 @@ impl PositionBasedFileGroupRecordBuffer {
         }
     }
 
+    /// Bytes held for the vectorized merge, which the record map does not count.
+    fn position_merge_bytes(&self) -> u64 {
+        self.vectorized.as_ref().map_or(0, |v| v.bytes as u64)
+    }
+
     /// Extract the block's record positions, validating the base-file instant.
     ///
     /// Mirrors Java `extractRecordPositions`: returns `Ok(None)` (→ fallback)
@@ -846,8 +869,16 @@ fn vectorized_merge_applies(inner: &KeyBasedFileGroupRecordBuffer, emit_delete: 
 }
 
 /// Rows of a log data batch whose `_hoodie_is_deleted` is true, if it has
-/// that column as a boolean.
-fn built_in_delete_mask(batch: &RecordBatch) -> Option<BooleanArray> {
+/// that column as a boolean and the delete context reads it. The record map
+/// decides the same way in `RecordContext::is_delete_record`: a context whose
+/// reader schema has no such field ignores one a log block carries.
+fn built_in_delete_mask(
+    batch: &RecordBatch,
+    delete_context: Option<&DeleteContext>,
+) -> Option<BooleanArray> {
+    if delete_context.is_some_and(|ctx| !ctx.has_built_in_delete_field) {
+        return None;
+    }
     batch
         .column_by_name("_hoodie_is_deleted")
         .and_then(|c| c.as_any().downcast_ref::<BooleanArray>().cloned())
@@ -1113,12 +1144,14 @@ impl HoodieFileGroupRecordBuffer for PositionBasedFileGroupRecordBuffer {
     }
 
     fn merge_map_peak_in_memory_bytes(&self) -> u64 {
-        self.inner.merge_map_peak_in_memory_bytes()
+        self.inner
+            .merge_map_peak_in_memory_bytes()
+            .max(self.position_merge_bytes())
     }
 
     #[cfg(test)]
     fn current_in_memory_bytes(&self) -> u64 {
-        self.inner.current_in_memory_bytes()
+        self.inner.current_in_memory_bytes() + self.position_merge_bytes()
     }
 
     fn update_stats_snapshot(&self) -> UpdateStats {
@@ -1248,6 +1281,7 @@ mod tests {
     use crate::file_group::log_file::log_block::{BlockMetadataKey, BlockType};
     use crate::file_group::log_file::log_format::LogFormatVersion;
     use crate::file_group::reader_v2::buffer::record_positions::ROW_INDEX_TEMPORARY_COLUMN_NAME;
+    use crate::file_group::reader_v2::buffer::spillable_map::CONFIG_MAX_PEAK_MEMORY;
     #[cfg(feature = "spill-rocksdb")]
     use crate::file_group::reader_v2::buffer::spillable_map::CONFIG_MERGE_MAX_SIZE;
     use crate::file_group::reader_v2::schema_handler::FileGroupReaderSchemaHandler;
@@ -2096,6 +2130,140 @@ mod tests {
             "past the budget the blocks go to the map"
         );
         assert_eq!(tiny.size(), 1);
+    }
+
+    /// `(key, counter, ts)` rows in key order.
+    type Rows = Vec<(String, i32, i64)>;
+
+    /// Merge one base batch of `k0..k3` over the blocks `ingest` hands the
+    /// buffer, `way`, and return the rows with whether the kept blocks were
+    /// still held when the base was merged.
+    fn merge_four_rows(
+        reader_config: &[(&str, &str)],
+        way: MergeWay,
+        ingest: impl Fn(&mut PositionBasedFileGroupRecordBuffer) -> Result<()>,
+    ) -> Result<(Rows, bool)> {
+        let mut buffer = build_buffer_with_reader_config(reader_config);
+        match way {
+            MergeWay::Vectorized => {}
+            MergeWay::PositionMap => buffer.leave_position_merge()?,
+            MergeWay::RecordKey => {
+                buffer.vectorized = None;
+                buffer.fallback_to_key_based()?;
+            }
+        }
+        ingest(&mut buffer)?;
+        let kept = buffer.vectorized.is_some();
+        let target = schema();
+        let base = base_batch(&[("k0", 0, 1), ("k1", 1, 1), ("k2", 2, 1), ("k3", 3, 1)]);
+        let mut all: Vec<RecordBatch> = buffer
+            .merge_base_batch(&base, &target)?
+            .into_iter()
+            .collect();
+        while let Some(batch) = buffer.drain_log_only_inserts(&target)? {
+            all.push(batch);
+        }
+        let merged = arrow_select::concat::concat_batches(&target, &all).unwrap();
+        Ok((extract(&merged), kept))
+    }
+
+    /// A log block over the hard cap is not kept for the vectorized merge: it
+    /// goes to the record map, which spills it, or fails the read when the
+    /// build has nothing to spill to. Either way the read ends as the merge by
+    /// record key ends.
+    #[test]
+    fn vectorized_merge_honors_the_hard_cap() {
+        let capped = [(CONFIG_MAX_PEAK_MEMORY, "64")];
+        let run = |way: MergeWay| {
+            merge_four_rows(&capped, way, |buffer| {
+                let mut block = data_block_with_positions(&[("k1", 100, 9)], &[1], BASE_INSTANT);
+                buffer.process_data_block(&mut block)?;
+                assert!(
+                    buffer.current_in_memory_bytes() <= 64,
+                    "the block stays in memory over the hard cap"
+                );
+                Ok(())
+            })
+        };
+        let by_key = run(MergeWay::RecordKey);
+        let by_position = run(MergeWay::Vectorized);
+        #[cfg(feature = "spill-rocksdb")]
+        {
+            let (rows, kept) = by_position.unwrap();
+            assert!(!kept, "a block over the hard cap goes to the record map");
+            assert_eq!(rows, by_key.unwrap().0);
+            assert!(rows.contains(&("k1".to_string(), 100, 9)));
+        }
+        #[cfg(not(feature = "spill-rocksdb"))]
+        {
+            let by_key = by_key.unwrap_err();
+            assert!(matches!(by_key, CoreError::Unsupported(_)), "{by_key}");
+            assert_eq!(by_position.unwrap_err().to_string(), by_key.to_string());
+        }
+    }
+
+    /// A block under the hard cap is still merged vectorized.
+    #[test]
+    fn vectorized_merge_keeps_a_block_under_the_hard_cap() {
+        let capped = [(CONFIG_MAX_PEAK_MEMORY, "1048576")];
+        let (rows, kept) = merge_four_rows(&capped, MergeWay::Vectorized, |buffer| {
+            let mut block = data_block_with_positions(&[("k1", 100, 9)], &[1], BASE_INSTANT);
+            buffer.process_data_block(&mut block)?;
+            assert!(
+                buffer.current_in_memory_bytes() > 0,
+                "the kept block counts"
+            );
+            Ok(())
+        })
+        .unwrap();
+        assert!(kept);
+        assert!(rows.contains(&("k1".to_string(), 100, 9)));
+    }
+
+    /// A log block written with a `_hoodie_is_deleted` field the reader schema
+    /// does not have. The record map does not read the field as a delete marker
+    /// then, so the vectorized merge must not either: all three merges keep the
+    /// row as an update.
+    #[test]
+    fn vectorized_merge_ignores_a_delete_field_the_reader_schema_lacks() {
+        let run = |way: MergeWay| {
+            merge_four_rows(&[], way, |buffer| {
+                let mut fields: Vec<Field> = schema()
+                    .fields()
+                    .iter()
+                    .map(|f| f.as_ref().clone())
+                    .collect();
+                fields.push(Field::new("_hoodie_is_deleted", DataType::Boolean, false));
+                let batch = RecordBatch::try_new(
+                    Arc::new(Schema::new(fields)),
+                    vec![
+                        Arc::new(StringArray::from(vec!["k1", "k2"])),
+                        Arc::new(Int32Array::from(vec![100, 200])),
+                        Arc::new(Int64Array::from(vec![9, 9])),
+                        Arc::new(BooleanArray::from(vec![true, false])),
+                    ],
+                )
+                .unwrap();
+                let mut block = data_block_with_positions(&[], &[1, 2], BASE_INSTANT);
+                block.content =
+                    LogBlockContent::Records(RecordBatches::new_with_data_batches(vec![batch]));
+                buffer.process_data_block(&mut block)
+            })
+            .unwrap()
+        };
+        let (vectorized, kept) = run(MergeWay::Vectorized);
+        assert!(kept, "the block is merged vectorized");
+        assert_eq!(vectorized, run(MergeWay::PositionMap).0);
+        assert_eq!(vectorized, run(MergeWay::RecordKey).0);
+        assert_eq!(
+            vectorized,
+            vec![
+                ("k0".to_string(), 0, 1),
+                ("k1".to_string(), 100, 9),
+                ("k2".to_string(), 200, 9),
+                ("k3".to_string(), 3, 1),
+            ]
+        );
     }
 
     /// Two data blocks from consecutive commits both target the SAME base
