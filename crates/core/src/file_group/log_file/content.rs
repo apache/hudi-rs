@@ -590,7 +590,7 @@ impl Decoder {
             );
             offset += rows;
         }
-        Ok(LogBlockContent::Records(batches))
+        mark_partial_update(batches, header).map(LogBlockContent::Records)
     }
 
     fn decode_avro_record_content(

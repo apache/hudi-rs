@@ -4136,6 +4136,130 @@ mod tests {
         }
     }
 
+    /// `log`, a log file of Avro data blocks, with each block rewritten as an
+    /// HFile data block that keeps the block's header and its records' bytes.
+    async fn avro_log_as_hfile_log(dir: &std::path::Path, log: &str) -> Vec<u8> {
+        use crate::file_group::log_file::reader::LogFileReader;
+        use crate::file_group::log_file::writer::write_log_block;
+        use crate::file_group::log_file::{BlockMetadataKey, BlockType};
+        use apache_avro::types::Value;
+
+        let storage = Storage::new_with_base_url(
+            crate::storage::util::parse_uri(dir.to_str().unwrap()).unwrap(),
+        )
+        .unwrap();
+        let mut reader = LogFileReader::new(Arc::new(HudiConfigs::empty()), storage, log)
+            .await
+            .unwrap();
+        let mut rewritten = Vec::new();
+        for block in reader
+            .read_all_blocks_metadata_only_unbounded()
+            .await
+            .unwrap()
+        {
+            assert_eq!(block.block_type, BlockType::AvroData);
+            let schema =
+                apache_avro::Schema::parse_str(&block.header[&BlockMetadataKey::Schema]).unwrap();
+            // Content length, block version, record count, then each record
+            // behind its length.
+            let content = block
+                .resident_content
+                .expect("a small log file is resident");
+            let count = u32::from_be_bytes(content[12..16].try_into().unwrap());
+            let mut at = 16;
+            let mut entries = Vec::new();
+            for _ in 0..count {
+                let len = u32::from_be_bytes(content[at..at + 4].try_into().unwrap()) as usize;
+                let datum = content[at + 4..at + 4 + len].to_vec();
+                at += 4 + len;
+                let Value::Record(fields) =
+                    apache_avro::from_avro_datum(&schema, &mut datum.as_slice(), None).unwrap()
+                else {
+                    panic!("a log record is an Avro record");
+                };
+                let key = fields
+                    .into_iter()
+                    .find(|(name, _)| name == MetaField::RecordKey.as_ref())
+                    .map(|(_, value)| match value {
+                        Value::Union(_, inner) => *inner,
+                        other => other,
+                    });
+                let Some(Value::String(key)) = key else {
+                    panic!("a log record carries its record key");
+                };
+                entries.push((key, datum));
+            }
+            let hfile =
+                crate::hfile::HFileWriter::write(&entries, std::collections::BTreeMap::new())
+                    .unwrap();
+            rewritten.extend(write_log_block(BlockType::HfileData, block.header, &hfile));
+        }
+        rewritten
+    }
+
+    /// The fold of a partial update does not depend on the block format that
+    /// carries it. The two updates of the test above, rewritten as HFile data
+    /// blocks with the same headers and records, give the same full read, and
+    /// every projected read returns what the full read holds.
+    #[tokio::test]
+    async fn test_v2_projected_read_folds_a_partial_update_in_an_hfile_block() {
+        use crate::config::read::HudiReadConfig;
+        use hudi_test::QuickstartTripsTable;
+
+        fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+            std::fs::create_dir_all(to).unwrap();
+            for entry in std::fs::read_dir(from).unwrap() {
+                let entry = entry.unwrap();
+                let target = to.join(entry.file_name());
+                if entry.file_type().unwrap().is_dir() {
+                    copy_dir(&entry.path(), &target);
+                } else {
+                    std::fs::copy(entry.path(), target).unwrap();
+                }
+            }
+        }
+
+        let fixture = QuickstartTripsTable::MorPartialUpdateEventTime.path_to_mor_avro();
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("table");
+        copy_dir(std::path::Path::new(&fixture), &dir);
+        let logs: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".log."))
+            .collect();
+        assert_eq!(logs.len(), 2, "one log file per partial update");
+        for log in &logs {
+            let rewritten = avro_log_as_hfile_log(&dir, log).await;
+            std::fs::write(dir.join(log), rewritten).unwrap();
+        }
+
+        let table = Table::new(dir.to_str().unwrap()).await.unwrap();
+        let options = ReadOptions::new()
+            .with_hudi_option(HudiReadConfig::FileGroupReaderVersion.as_ref(), "2");
+        let full = table.read(&options).await.unwrap();
+        let key = MetaField::RecordKey.as_ref().to_string();
+        assert_eq!(
+            sorted_rows(&full, &[key.clone(), "a".to_string(), "b".to_string()]),
+            vec!["k1|a-high|b-low", "k2|a-low|b-high"]
+        );
+        for projection in [
+            vec!["b".to_string()],
+            vec![key.clone(), "b".to_string()],
+            vec![key.clone(), "a".to_string()],
+            vec![key.clone(), "a".to_string(), "b".to_string()],
+        ] {
+            assert_projection_matches_full_read(
+                &table,
+                &options,
+                &full,
+                &projection,
+                "partial update in an HFile block",
+            )
+            .await;
+        }
+    }
+
     /// A projection over a slice merged by record position, over a table whose
     /// record key is a composite of data columns with no meta fields, and an
     /// empty projection (a row count) all return what the full read returns.
