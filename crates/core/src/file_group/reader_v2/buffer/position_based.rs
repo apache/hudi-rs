@@ -68,9 +68,10 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use arrow_array::cast::AsArray;
 use arrow_array::{Array, BooleanArray, RecordBatch};
 use arrow_buffer::BooleanBufferBuilder;
-use arrow_schema::SchemaRef;
+use arrow_schema::{DataType, SchemaRef};
 
 use crate::Result;
 use crate::error::CoreError;
@@ -126,8 +127,9 @@ pub struct PositionBasedFileGroupRecordBuffer {
 struct VectorizedPositionMerge {
     blocks: Vec<PositionMergeBlock>,
     index: Option<PositionMergeIndex>,
-    /// Bytes kept so far: the log batches, and
-    /// [`POSITION_MERGE_ENTRY_BYTES`] for each of their records.
+    /// Bytes kept so far: the log batches, [`POSITION_MERGE_ENTRY_BYTES`] for
+    /// each of their records, and the ordering values the position list copies
+    /// out of them (see [`owned_ordering_bytes`]).
     bytes: usize,
     /// The merge map's in-memory budget, or its hard cap when that is lower.
     /// The kept blocks can't spill, so past this they are handed to the record
@@ -140,6 +142,73 @@ struct VectorizedPositionMerge {
 /// built.
 const POSITION_MERGE_ENTRY_BYTES: usize = std::mem::size_of::<u64>()
     + 2 * std::mem::size_of::<(u64, (PositionMergeSlot, Option<OrderingValue>))>();
+
+/// Heap bytes the position list takes for the event-time ordering values of a
+/// kept block's records, on top of [`POSITION_MERGE_ENTRY_BYTES`]. A string
+/// ordering value is copied out of its batch and a composite one owns its
+/// elements, so the batch bytes do not cover either.
+fn owned_ordering_bytes(block: &PositionMergeBlock, ordering_fields: &[String]) -> usize {
+    let composite = if ordering_fields.len() > 1 {
+        ordering_fields.len() * std::mem::size_of::<OrderingValue>()
+    } else {
+        0
+    };
+    match block {
+        PositionMergeBlock::Data { batches, .. } => batches
+            .iter()
+            .map(|batch| {
+                let strings: usize = ordering_fields
+                    .iter()
+                    .filter_map(|field| batch.column_by_name(field))
+                    .map(|column| string_value_bytes(column.as_ref()))
+                    .sum();
+                strings + batch.num_rows() * composite
+            })
+            .sum(),
+        PositionMergeBlock::Delete { batches, .. } => batches
+            .iter()
+            .map(|(batch, _)| {
+                let strings = if batch.num_columns() > 2 {
+                    string_value_bytes(batch.column(2).as_ref())
+                } else {
+                    0
+                };
+                strings + batch.num_rows() * composite
+            })
+            .sum(),
+    }
+}
+
+/// The bytes of the string values in a column, including those nested in the
+/// structs, unions and lists a delete block's ordering column is made of; 0
+/// for a column without strings.
+fn string_value_bytes(column: &dyn Array) -> usize {
+    match column.data_type() {
+        DataType::Utf8 => {
+            let offsets = column.as_string::<i32>().value_offsets();
+            (offsets[offsets.len() - 1] - offsets[0]) as usize
+        }
+        DataType::LargeUtf8 => {
+            let offsets = column.as_string::<i64>().value_offsets();
+            (offsets[offsets.len() - 1] - offsets[0]) as usize
+        }
+        DataType::Struct(_) => column
+            .as_struct()
+            .columns()
+            .iter()
+            .map(|child| string_value_bytes(child.as_ref()))
+            .sum(),
+        DataType::Union(fields, _) => {
+            let union = column.as_union();
+            fields
+                .iter()
+                .map(|(type_id, _)| string_value_bytes(union.child(type_id).as_ref()))
+                .sum()
+        }
+        DataType::List(_) => string_value_bytes(column.as_list::<i32>().values().as_ref()),
+        _ => 0,
+    }
+}
 
 /// One log block as it arrived, with its validated record positions.
 #[derive(Debug)]
@@ -316,12 +385,19 @@ impl PositionBasedFileGroupRecordBuffer {
     /// the vectorized merge no longer applies. Past the merge map's budget or
     /// hard cap the kept blocks move to the record map, which enforces both.
     fn keep_or_ingest(&mut self, block: PositionMergeBlock, bytes: usize) -> Result<()> {
+        let ordering_bytes = if self.vectorized.is_some()
+            && self.inner.base.record_merge_mode == "EVENT_TIME_ORDERING"
+        {
+            owned_ordering_bytes(&block, &self.inner.record_context.ordering_field_names)
+        } else {
+            0
+        };
         if let Some(vectorized) = self.vectorized.as_mut() {
             let records = match &block {
                 PositionMergeBlock::Data { positions, .. }
                 | PositionMergeBlock::Delete { positions, .. } => positions.len(),
             };
-            vectorized.bytes += bytes + records * POSITION_MERGE_ENTRY_BYTES;
+            vectorized.bytes += bytes + records * POSITION_MERGE_ENTRY_BYTES + ordering_bytes;
             vectorized.blocks.push(block);
             if vectorized.bytes as u64 > vectorized.budget {
                 self.leave_position_merge()?;
@@ -2218,6 +2294,94 @@ mod tests {
         .unwrap();
         assert!(kept);
         assert!(rows.contains(&("k1".to_string(), 100, 9)));
+    }
+
+    /// Under event-time ordering the position list holds its own copy of a
+    /// string ordering value, so a block whose batch fits the hard cap but whose
+    /// batch and ordering copy do not goes to the record map, and the kept bytes
+    /// count the copy.
+    #[test]
+    fn vectorized_merge_charges_string_ordering_values() {
+        let long_key = "k".repeat(1 << 20);
+        let ordering = [("hoodie.table.ordering.fields", "_hoodie_record_key")];
+        let process = |merge_mode: &str, cap: &str| {
+            let mut buffer =
+                build_buffer_with(merge_mode, &ordering, &[(CONFIG_MAX_PEAK_MEMORY, cap)]);
+            assert!(buffer.vectorized.is_some());
+            let mut block =
+                data_block_with_positions(&[(long_key.as_str(), 100, 9)], &[1], BASE_INSTANT);
+            let outcome = buffer.process_data_block(&mut block);
+            (buffer, outcome)
+        };
+
+        // Under a 4 MiB cap the block is kept, and its bytes include the copy.
+        let (kept, outcome) = process("EVENT_TIME_ORDERING", "4194304");
+        outcome.unwrap();
+        assert!(kept.vectorized.is_some());
+        assert!(
+            kept.current_in_memory_bytes() >= 2 << 20,
+            "reported {} bytes",
+            kept.current_in_memory_bytes()
+        );
+
+        // Under a 1.5 MiB cap the batch fits but the batch and the copy do not.
+        let (handed_off, outcome) = process("EVENT_TIME_ORDERING", "1572864");
+        outcome.unwrap();
+        assert!(
+            handed_off.vectorized.is_none(),
+            "the block goes to the record map"
+        );
+        assert_eq!(handed_off.size(), 1);
+
+        // Commit-time ordering copies no ordering value, so the block is kept.
+        let (commit_time, outcome) = process("COMMIT_TIME_ORDERING", "1572864");
+        outcome.unwrap();
+        assert!(commit_time.vectorized.is_some());
+
+        // A delete block with a numeric ordering value is charged as before.
+        let mut buffer = build_buffer_with(
+            "EVENT_TIME_ORDERING",
+            &[("hoodie.table.ordering.fields", "ts")],
+            &[],
+        );
+        let mut block =
+            delete_block_with_positions_ordered(&["k1"], &[Some(5)], &[1], BASE_INSTANT);
+        let LogBlockContent::Records(batches) = &block.content else {
+            unreachable!()
+        };
+        let batch_bytes = batches.delete_batches[0].0.get_array_memory_size();
+        buffer.process_delete_block(&mut block).unwrap();
+        assert!(buffer.vectorized.is_some());
+        assert_eq!(
+            buffer.current_in_memory_bytes(),
+            (batch_bytes + POSITION_MERGE_ENTRY_BYTES) as u64
+        );
+    }
+
+    /// The string bytes of a delete block's ordering column are found through
+    /// the wrapper union and struct it is decoded as.
+    #[test]
+    fn string_value_bytes_reads_nested_strings() {
+        use arrow_array::{ArrayRef, StructArray, UnionArray};
+        use arrow_schema::UnionFields;
+
+        let wrapper = |name: &str, values: ArrayRef| {
+            let field = Arc::new(Field::new("value", values.data_type().clone(), true));
+            let array: ArrayRef = Arc::new(StructArray::from(vec![(field.clone(), values)]));
+            (Field::new(name, array.data_type().clone(), true), array)
+        };
+        let (long_field, longs) = wrapper("LongWrapper", Arc::new(Int64Array::from(vec![7])));
+        let (string_field, strings) =
+            wrapper("StringWrapper", Arc::new(StringArray::from(vec!["abcdef"])));
+        let union = UnionArray::try_new(
+            UnionFields::try_new(vec![0, 1], vec![long_field, string_field]).unwrap(),
+            vec![0i8, 1].into(),
+            Some(vec![0i32, 0].into()),
+            vec![longs.clone(), strings.clone()],
+        )
+        .unwrap();
+        assert_eq!(string_value_bytes(&union), 6);
+        assert_eq!(string_value_bytes(longs.as_ref()), 0);
     }
 
     /// A log block written with a `_hoodie_is_deleted` field the reader schema
