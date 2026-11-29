@@ -143,7 +143,8 @@ impl ColumnStatistics {
     /// Merge with another ColumnStatistics (for aggregation).
     ///
     /// Takes min of mins, max of maxs.
-    /// Used when aggregating row group stats to file-level stats.
+    /// A bound is unknown if either input lacks it. Known all-null row groups
+    /// must be skipped before merging because they cannot widen the range.
     pub fn merge(&mut self, other: &ColumnStatistics) {
         // Merge min values (take the smaller one)
         self.min_value = match (self.min_value.take(), &other.min_value) {
@@ -154,9 +155,7 @@ impl ColumnStatistics {
                     Some(Arc::clone(b))
                 }
             }
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(Arc::clone(b)),
-            (None, None) => None,
+            _ => None,
         };
 
         // Merge max values (take the larger one)
@@ -168,9 +167,7 @@ impl ColumnStatistics {
                     Some(Arc::clone(b))
                 }
             }
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(Arc::clone(b)),
-            (None, None) => None,
+            _ => None,
         };
     }
 }
@@ -218,7 +215,23 @@ impl StatisticsContainer {
 
         // Iterate through row groups and aggregate stats
         for row_group in metadata.row_groups() {
-            let rg_stats = Self::from_row_group(row_group, schema);
+            if row_group.num_rows() == 0 {
+                continue;
+            }
+            let mut rg_stats = Self::from_row_group(row_group, schema);
+
+            // All-null chunks have no bounds but cannot widen the file's range.
+            // A missing bound on any other chunk must remain unknown after merging.
+            for chunk in row_group.columns() {
+                if chunk
+                    .statistics()
+                    .and_then(|stats| stats.null_count_opt())
+                    .is_some_and(|nulls| nulls as i64 == chunk.num_values())
+                    && let [name] = chunk.column_descr().path().parts()
+                {
+                    rg_stats.columns.remove(name);
+                }
+            }
 
             // Merge row group stats into file-level stats
             for (col_name, col_stats) in rg_stats.columns {
@@ -483,7 +496,7 @@ mod tests {
         assert_eq!(get_int32(stats1.min_value.as_ref().unwrap()), 5);
         assert_eq!(get_int32(stats1.max_value.as_ref().unwrap()), 100);
 
-        // Test 2: One side has None values - preserves the Some value
+        // A bound missing on either side makes the merged bound unknown.
         let mut stats3 = ColumnStatistics {
             column_name: "test".to_string(),
             data_type: DataType::Int32,
@@ -497,8 +510,88 @@ mod tests {
             max_value: Some(int32_array(100)),
         };
         stats3.merge(&stats4);
-        assert_eq!(get_int32(stats3.min_value.as_ref().unwrap()), 10);
-        assert_eq!(get_int32(stats3.max_value.as_ref().unwrap()), 100);
+        assert!(stats3.min_value.is_none());
+        assert!(stats3.max_value.is_none());
+        stats3.merge(&stats1);
+        assert!(stats3.min_value.is_none());
+        assert!(stats3.max_value.is_none());
+    }
+
+    fn parquet_metadata(values: Vec<Option<i32>>) -> (Arc<Schema>, ParquetMetaData) {
+        use parquet::arrow::{ArrowWriter, arrow_reader::ParquetRecordBatchReaderBuilder};
+        use parquet::file::properties::WriterProperties;
+
+        let schema = Arc::new(Schema::new(vec![arrow_schema::Field::new(
+            "x",
+            DataType::Int32,
+            true,
+        )]));
+        let batch = arrow_array::RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int32Array::from(values))],
+        )
+        .unwrap();
+        let properties = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(1))
+            .build();
+        let mut bytes = Vec::new();
+        let mut writer =
+            ArrowWriter::try_new(&mut bytes, schema.clone(), Some(properties)).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let reader = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes)).unwrap();
+        (schema, reader.metadata().as_ref().clone())
+    }
+
+    #[test]
+    fn test_file_statistics_missing_row_group_bounds_keep_matching_file() {
+        use crate::expr::filter::col;
+        use crate::table::file_pruner::FilePruner;
+
+        for missing_group in 0..3 {
+            let mut values = vec![Some(1); 3];
+            values[missing_group] = Some(100);
+            let (schema, metadata) = parquet_metadata(values);
+            let mut row_groups = metadata.row_groups().to_vec();
+            let group = &row_groups[missing_group];
+            let column = group
+                .column(0)
+                .clone()
+                .into_builder()
+                .clear_statistics()
+                .build()
+                .unwrap();
+            row_groups[missing_group] = group
+                .clone()
+                .into_builder()
+                .set_column_metadata(vec![column])
+                .build()
+                .unwrap();
+            let metadata = metadata.into_builder().set_row_groups(row_groups).build();
+
+            let stats = StatisticsContainer::from_parquet_metadata(&metadata, &schema);
+            let pruner = FilePruner::new(&[col("x").eq("100")], &schema, &Schema::empty()).unwrap();
+            assert!(
+                pruner.should_include(&stats),
+                "missing stats in group {missing_group}"
+            );
+            assert!(stats.columns["x"].min_value.is_none());
+            assert!(stats.columns["x"].max_value.is_none());
+        }
+    }
+
+    #[test]
+    fn test_file_statistics_all_null_row_groups_preserve_known_bounds() {
+        let (schema, metadata) = parquet_metadata(vec![None, Some(5), None]);
+        let stats = StatisticsContainer::from_parquet_metadata(&metadata, &schema);
+        assert_eq!(stats.num_rows, Some(3));
+        assert_eq!(get_int32(stats.columns["x"].min_value.as_ref().unwrap()), 5);
+        assert_eq!(get_int32(stats.columns["x"].max_value.as_ref().unwrap()), 5);
+
+        let (schema, metadata) = parquet_metadata(vec![None, None]);
+        let stats = StatisticsContainer::from_parquet_metadata(&metadata, &schema);
+        assert!(stats.columns["x"].min_value.is_none());
+        assert!(stats.columns["x"].max_value.is_none());
     }
 
     #[test]
