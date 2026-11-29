@@ -1011,6 +1011,69 @@ mod tests {
         assert_eq!(again.data_batches[0].num_columns(), 3);
         Ok(())
     }
+
+    /// A narrowed block keeps the writer's field order, which need not be the
+    /// reader schema's: here narrowing leaves `status` at the position the
+    /// reader schema gives `_hoodie_operation`. Whether a record is a delete is
+    /// read from the decoded batch's own `_hoodie_operation`, narrowed or not.
+    #[test]
+    fn narrowed_decode_keeps_the_operation_marker_of_a_reordered_writer_schema() -> Result<()> {
+        use crate::file_group::reader_v2::delete_context::DeleteContext;
+        use crate::file_group::reader_v2::record_context::RecordContext;
+
+        let schema_str = r#"{"type":"record","name":"r","fields":[
+            {"name":"_hoodie_record_key","type":"string"},
+            {"name":"note","type":"string"},
+            {"name":"_hoodie_operation","type":["null","string"],"default":null},
+            {"name":"status","type":"string"}]}"#;
+        let writer_schema = apache_avro::Schema::parse_str(schema_str)?;
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&3u32.to_be_bytes());
+        buf.extend_from_slice(&2u32.to_be_bytes());
+        // `k1` is deleted; `k2` is an update whose `status` reads like a delete
+        // marker.
+        for (key, operation, status) in [("k1", "D", "open"), ("k2", "U", "D")] {
+            let mut record = AvroRecord::new(&writer_schema).unwrap();
+            record.put("_hoodie_record_key", key);
+            record.put("note", "n");
+            record.put(
+                "_hoodie_operation",
+                AvroValue::Union(1, Box::new(AvroValue::String(operation.to_string()))),
+            );
+            record.put("status", status);
+            let body = to_avro_datum(&writer_schema, record)?;
+            buf.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            buf.extend_from_slice(&body);
+        }
+        let header = HashMap::from([(BlockMetadataKey::Schema, schema_str.to_string())]);
+
+        // The reader schema of a read projected to `status`.
+        let reader_schema = Arc::new(Schema::new(vec![
+            Field::new("_hoodie_record_key", DataType::Utf8, false),
+            Field::new("status", DataType::Utf8, false),
+            Field::new("_hoodie_operation", DataType::Utf8, true),
+        ]));
+        let columns: Vec<String> = reader_schema
+            .fields()
+            .iter()
+            .map(|f| f.name().clone())
+            .collect();
+        let delete_context = DeleteContext::from_reader_schema(reader_schema);
+        let record_context = RecordContext::default();
+        for projection in [None, Some(Arc::new(columns))] {
+            let narrowed = projection.is_some();
+            let batches = Decoder::new(Arc::new(HudiConfigs::empty()))
+                .with_projection(projection)
+                .decode_avro_record_content(buf.as_slice(), &header)?;
+            let batch = &batches.data_batches[0];
+            assert_eq!(batch.num_columns(), if narrowed { 3 } else { 4 });
+            let deleted: Vec<bool> = (0..batch.num_rows())
+                .map(|row| record_context.is_delete_record(batch, row, Some(&delete_context)))
+                .collect();
+            assert_eq!(deleted, vec![true, false], "narrowed: {narrowed}");
+        }
+        Ok(())
+    }
     use crate::file_group::log_file::log_block::LogBlockVersion;
     use apache_avro::to_avro_datum;
     use apache_avro::types::Record as AvroRecord;
