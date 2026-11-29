@@ -1231,29 +1231,38 @@ impl HoodieFileGroupReader {
         if let Some(size) = self.input_split.base_file_size {
             open_options = open_options.with_known_file_size(size);
         }
-        // The prefetch learned the size if the split did not carry it, so the
-        // open needs no lookup of its own either.
-        if let Some((footer, size)) = self.prefetched_base_footer.take() {
-            open_options = open_options
-                .with_parquet_metadata(footer)
-                .with_known_file_size(size);
-        }
-        let base_stream = self
-            .base_file_reader()?
-            .read_stream_with_schema(&path, open_options, Box::new(choose))
-            .await
-            .map_err(|e| {
-                match choose_error
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .take()
-                {
-                    Some(schema_error) => schema_error,
-                    None => CoreError::ReadFileSliceError(format!(
-                        "Failed to open base file stream '{path}': {e:?}"
-                    )),
-                }
-            })?;
+        let opened = match self.prefetched_base_footer.take() {
+            // Only a parquet base file is prefetched, and its reader takes the
+            // footer directly. The prefetch learned the size if the split did
+            // not carry it, so the open needs no lookup of its own either.
+            Some((footer, size)) => {
+                ParquetBaseFileReader::new(self.storage.clone())
+                    .read_stream_with_footer(
+                        &path,
+                        open_options.with_known_file_size(size),
+                        Box::new(choose),
+                        footer,
+                    )
+                    .await
+            }
+            None => {
+                self.base_file_reader()?
+                    .read_stream_with_schema(&path, open_options, Box::new(choose))
+                    .await
+            }
+        };
+        let base_stream = opened.map_err(|e| {
+            match choose_error
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take()
+            {
+                Some(schema_error) => schema_error,
+                None => CoreError::ReadFileSliceError(format!(
+                    "Failed to open base file stream '{path}': {e:?}"
+                )),
+            }
+        })?;
 
         // A column left unread is evolved as nullable, then replaced by a
         // stand-in that satisfies its real nullability (see `stand_in_columns`).

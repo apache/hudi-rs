@@ -781,7 +781,7 @@ impl ParquetBaseFileReader {
     }
 
     /// Fetch a file's footer, and its size, to open it later with
-    /// [`BaseFileReadOptions::with_parquet_metadata`] and
+    /// [`Self::read_stream_with_footer`] and
     /// [`BaseFileReadOptions::with_known_file_size`].
     ///
     /// A merging read opens its base file only once the log scan has said which
@@ -1148,6 +1148,51 @@ impl ParquetBaseFileReader {
     }
 }
 
+impl ParquetBaseFileReader {
+    /// [`BaseFileReader::read_stream_with_schema`] over a footer fetched
+    /// earlier with [`Self::fetch_metadata`], so the open reads none.
+    pub(crate) async fn read_stream_with_footer(
+        &self,
+        relative_path: &str,
+        open_options: BaseFileReadOptions,
+        choose: ChooseReadOptions<'_>,
+        footer: Arc<ParquetMetaData>,
+    ) -> Result<BaseFileStream> {
+        self.open_and_choose(relative_path, open_options, choose, Some(footer))
+            .await
+    }
+
+    async fn open_and_choose(
+        &self,
+        relative_path: &str,
+        open_options: BaseFileReadOptions,
+        choose: ChooseReadOptions<'_>,
+        prefetched: Option<Arc<ParquetMetaData>>,
+    ) -> Result<BaseFileStream> {
+        let (builder, plan) = self
+            .open_for_stream(
+                relative_path,
+                open_options.row_index_column.as_deref(),
+                open_options.known_file_size,
+                prefetched,
+            )
+            .await?;
+        let schemas = FooterSchemas {
+            stream: Self::stream_schema(&builder, open_options.row_index_column.as_deref()),
+            file: Arc::new(parquet_to_arrow_schema(
+                builder.metadata().file_metadata().schema_descr(),
+                None,
+            )?),
+        };
+        let mut options = choose(&schemas)?;
+        // The open already honoured these; the chosen options cannot change
+        // how the file was opened, only what is read from it.
+        options.row_index_column = open_options.row_index_column;
+        options.known_file_size = open_options.known_file_size;
+        self.stream_from_builder(builder, &plan, &options)
+    }
+}
+
 impl BaseFileReader for ParquetBaseFileReader {
     fn read_stream<'a>(
         &'a self,
@@ -1160,7 +1205,7 @@ impl BaseFileReader for ParquetBaseFileReader {
                     relative_path,
                     options.row_index_column.as_deref(),
                     options.known_file_size,
-                    options.parquet_metadata.clone(),
+                    None,
                 )
                 .await?;
             self.stream_from_builder(builder, &plan, &options)
@@ -1175,29 +1220,7 @@ impl BaseFileReader for ParquetBaseFileReader {
         open_options: BaseFileReadOptions,
         choose: ChooseReadOptions<'a>,
     ) -> BoxFuture<'a, Result<BaseFileStream>> {
-        Box::pin(async move {
-            let (builder, plan) = self
-                .open_for_stream(
-                    relative_path,
-                    open_options.row_index_column.as_deref(),
-                    open_options.known_file_size,
-                    open_options.parquet_metadata.clone(),
-                )
-                .await?;
-            let schemas = FooterSchemas {
-                stream: Self::stream_schema(&builder, open_options.row_index_column.as_deref()),
-                file: Arc::new(parquet_to_arrow_schema(
-                    builder.metadata().file_metadata().schema_descr(),
-                    None,
-                )?),
-            };
-            let mut options = choose(&schemas)?;
-            // The open already honoured these; the chosen options cannot change
-            // how the file was opened, only what is read from it.
-            options.row_index_column = open_options.row_index_column;
-            options.known_file_size = open_options.known_file_size;
-            self.stream_from_builder(builder, &plan, &options)
-        })
+        Box::pin(self.open_and_choose(relative_path, open_options, choose, None))
     }
 
     /// Answered from the footer alone: no stream is built, and no read-volume
