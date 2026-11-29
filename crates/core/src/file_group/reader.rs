@@ -484,6 +484,25 @@ impl FileGroupReader {
         ))))
     }
 
+    /// The merge-on-read reader's config for this read: a batch size set on
+    /// the read reaches it the way a configured one does. The eager and the
+    /// streaming read both pass it, so a merge that reads the base in that
+    /// batch size reads it in the same batches for both, and the two return
+    /// the rows in the same order.
+    fn v2_reader_configs(&self, options: &ReadOptions) -> Result<Arc<HudiConfigs>> {
+        Ok(match options.batch_size()? {
+            Some(rows) => {
+                let mut configs = self.hudi_configs.as_options();
+                configs.insert(
+                    HudiReadConfig::StreamBatchSize.as_ref().to_string(),
+                    rows.to_string(),
+                );
+                Arc::new(HudiConfigs::new(configs))
+            }
+            None => self.hudi_configs.clone(),
+        })
+    }
+
     /// Read one slice through the merge-on-read reader.
     ///
     /// The caller's filters reach the parquet reader as a pushdown (see
@@ -517,7 +536,7 @@ impl FileGroupReader {
         let pushdown = self.filter_pushdown(options, &data_schema, !log_file_paths.is_empty());
         let requested_schema = self.v2_requested_schema(options, &data_schema)?;
         let merged = crate::file_group::reader_v2::adapter::read_file_slice(
-            self.hudi_configs.clone(),
+            self.v2_reader_configs(options)?,
             self.storage.clone(),
             base_file_path,
             None,
@@ -729,8 +748,11 @@ impl FileGroupReader {
     ///
     /// `options.filters` are applied as a row-level mask after reading;
     /// `options.projection` selects columns. Both apply to the merged result.
-    /// Other fields (`as_of_timestamp`, `start_timestamp`, `end_timestamp`, `batch_size`)
-    /// are not meaningful for eager reads and are ignored.
+    /// Other fields (`as_of_timestamp`, `start_timestamp`, `end_timestamp`)
+    /// are not meaningful for eager reads and are ignored. `batch_size` does
+    /// not split the result; it reaches the merge as it does for
+    /// [`Self::read_file_slice_from_paths_stream`], so the rows come back in
+    /// the order that read emits them.
     pub async fn read_file_slice_from_paths<I, S>(
         &self,
         base_file_path: &str,
@@ -1016,21 +1038,8 @@ impl FileGroupReader {
         log::debug!("streaming '{base_file_path}' with file group reader version 2");
         let pushdown = self.filter_pushdown(options, &data_schema, !log_file_paths.is_empty());
         let requested_schema = self.v2_requested_schema(options, &data_schema)?;
-        // A batch size set on this read reaches the merge-on-read reader the way
-        // a configured one does, through its reader config.
-        let reader_configs = match options.batch_size()? {
-            Some(rows) => {
-                let mut configs = self.hudi_configs.as_options();
-                configs.insert(
-                    HudiReadConfig::StreamBatchSize.as_ref().to_string(),
-                    rows.to_string(),
-                );
-                Arc::new(HudiConfigs::new(configs))
-            }
-            None => self.hudi_configs.clone(),
-        };
         let merged = crate::file_group::reader_v2::adapter::read_file_slice_stream(
-            reader_configs,
+            self.v2_reader_configs(options)?,
             self.storage.clone(),
             base_file_path,
             known_base_file_size,
@@ -2516,6 +2525,15 @@ mod tests {
     /// `payload`. With `deleted`, the log record also carries a set
     /// `_hoodie_is_deleted`, a field the base file was written without.
     fn positioned_update_slice(payload: &str, deleted: bool) -> tempfile::TempDir {
+        positioned_update_slice_of(2, payload, deleted)
+    }
+
+    /// [`positioned_update_slice`] over a base file of `k0`..`k{base_rows - 1}`.
+    fn positioned_update_slice_of(
+        base_rows: usize,
+        payload: &str,
+        deleted: bool,
+    ) -> tempfile::TempDir {
         use crate::file_group::log_file::writer::write_log_block;
         use crate::file_group::log_file::{BlockMetadataKey, BlockType};
         use apache_avro::types::Value;
@@ -2542,9 +2560,13 @@ mod tests {
         let base = RecordBatch::try_new(
             base_schema.clone(),
             vec![
-                Arc::new(StringArray::from(vec!["k0", "k1"])),
-                Arc::new(StringArray::from(vec!["base0", "base1"])),
-                Arc::new(Int64Array::from(vec![1, 1])),
+                Arc::new(StringArray::from_iter_values(
+                    (0..base_rows).map(|i| format!("k{i}")),
+                )),
+                Arc::new(StringArray::from_iter_values(
+                    (0..base_rows).map(|i| format!("base{i}")),
+                )),
+                Arc::new(Int64Array::from(vec![1; base_rows])),
             ],
         )
         .unwrap();
@@ -2703,6 +2725,56 @@ mod tests {
             assert!(matches!(by_key, CoreError::Unsupported(_)), "{by_key}");
             assert_eq!(by_position.unwrap_err().to_string(), by_key.to_string());
         }
+        Ok(())
+    }
+
+    /// An eager and a streaming read of a slice merged by position, with the
+    /// same batch size, return the rows in the same order. The merge appends
+    /// the log row that replaces `k0` at the end of the base batch holding
+    /// `k0`, so where that row lands shows the batch size the merge read the
+    /// base in.
+    #[tokio::test]
+    async fn eager_and_stream_reads_return_rows_in_the_same_order() -> Result<()> {
+        use futures::TryStreamExt;
+
+        let dir = positioned_update_slice_of(4096, "changed", false);
+        let reader = FileGroupReader::new_with_options(
+            dir.path().to_str().unwrap(),
+            [
+                (HudiReadConfig::FileGroupReaderVersion.as_ref(), "2"),
+                (HudiReadConfig::MergeUseRecordPositions.as_ref(), "true"),
+            ],
+        )
+        .await?;
+        let options = ReadOptions::new().with_batch_size(2048)?;
+        let eager = reader
+            .read_file_slice_from_paths(POSITIONED_BASE_FILE, [POSITIONED_LOG_FILE], &options)
+            .await?;
+        let streamed: Vec<RecordBatch> = reader
+            .read_file_slice_from_paths_stream(
+                POSITIONED_BASE_FILE,
+                [POSITIONED_LOG_FILE],
+                &options,
+            )
+            .await?
+            .try_collect()
+            .await?;
+        let keys = |batch: &RecordBatch| -> Vec<String> {
+            let column = batch
+                .column_by_name(MetaField::RecordKey.as_ref())
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            (0..batch.num_rows())
+                .map(|i| column.value(i).to_string())
+                .collect()
+        };
+        let streamed: Vec<String> = streamed.iter().flat_map(keys).collect();
+        let eager = keys(&eager);
+        assert_eq!(eager.len(), 4096);
+        assert_eq!(eager.iter().position(|k| k == "k0"), Some(2047));
+        assert_eq!(eager, streamed);
         Ok(())
     }
 
