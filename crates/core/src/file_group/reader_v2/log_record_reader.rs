@@ -554,7 +554,7 @@ impl BaseHoodieLogRecordReader {
                     let mut reader =
                         LogFileReader::new_streaming(hudi_configs, storage, &path).await?;
                     let blocks = reader
-                        .read_all_blocks_metadata_only(&resident_budget)
+                        .read_all_blocks_metadata_only_within(&resident_budget)
                         .await?;
                     // A file inside one fetch window costs a single request whose
                     // blocking read can complete before this task is ever
@@ -1284,12 +1284,7 @@ mod tests {
         // regime in which the prefetch has anything to do. With a budget the walk
         // keeps both blocks' bytes, `plan_content_windows` returns nothing, and
         // this test would pass without ever calling `fetch_window`.
-        let blocks = reader
-            .read_all_blocks_metadata_only(
-                &crate::file_group::log_file::reader::ResidentBudget::new(0),
-            )
-            .await
-            .unwrap();
+        let blocks = reader.read_all_blocks_metadata_only(&mut 0).await.unwrap();
         let admitted = blocks
             .iter()
             .filter(|b| {
