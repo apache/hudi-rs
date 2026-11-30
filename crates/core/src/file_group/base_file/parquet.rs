@@ -239,10 +239,14 @@ fn split(range: &Range<u64>, part_size: u64) -> impl Iterator<Item = Range<u64>>
 }
 
 impl<R: AsyncFileReader + Clone> SplittingReader<R> {
-    fn new(inner: R) -> Self {
+    /// With `split` false every call passes through unchanged. The local
+    /// filesystem takes that path: it has no per-connection throughput to spread
+    /// a read over, and it reads exactly the requested ranges, where a split read
+    /// also reads the gaps it coalesces.
+    fn new(inner: R, split: bool) -> Self {
         Self {
             inner,
-            part_size: PART_SIZE,
+            part_size: if split { PART_SIZE } else { u64::MAX },
         }
     }
 
@@ -623,8 +627,8 @@ where
 }
 
 /// The builder every read here is driven from: an object-store reader that
-/// splits large reads, with the read-volume counters and the row-group prefetch
-/// wrapped around it.
+/// splits large remote reads, with the read-volume counters and the row-group
+/// prefetch wrapped around it.
 type CountedBuilder = ParquetRecordBatchStreamBuilder<
     PrefetchingReader<CountingReader<SplittingReader<ObjectStoreReader>>>,
 >;
@@ -684,7 +688,7 @@ impl ParquetBaseFileReader {
         )?;
 
         let reader = CountingReader {
-            inner: SplittingReader::new(reader),
+            inner: SplittingReader::new(reader, self.storage.base_url.scheme() != "file"),
             volume: self.storage.read_volume.clone(),
         };
         let plan = ReadPlanCell::default();
@@ -2416,6 +2420,69 @@ mod tests {
             assert_eq!(fetched(&log).len(), 10);
             assert_eq!(volume.io_calls.load(Ordering::Relaxed), 1);
             assert_eq!(volume.bytes_read.load(Ordering::Relaxed), 1000);
+        }
+
+        /// A base file on the local filesystem reads a chunk larger than a part
+        /// as one request, while the same file under a remote base URL is read
+        /// in parts.
+        #[tokio::test]
+        async fn local_reads_are_not_split() {
+            use crate::config::HudiConfigs;
+            use crate::storage::counting::CountingObjectStore;
+            use arrow_schema::{DataType, Field, Schema};
+            use url::Url;
+
+            // 12 MB of plain-encoded int64 in one column chunk: two parts.
+            let rows = 1_500_000_usize;
+            let dir = tempfile::tempdir().unwrap();
+            let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(Int64Array::from_iter_values(0..rows as i64))],
+            )
+            .unwrap();
+            let props = WriterProperties::builder()
+                .set_max_row_group_row_count(Some(rows))
+                .set_dictionary_enabled(false)
+                .build();
+            let file = std::fs::File::create(dir.path().join("large.parquet")).unwrap();
+            let mut writer = ArrowWriter::try_new(file, schema, Some(props)).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+
+            async fn read_counting_gets(base_url: Url) -> (usize, usize) {
+                let (store, counts) =
+                    CountingObjectStore::new(Arc::new(object_store::local::LocalFileSystem::new()));
+                let storage =
+                    Storage::new_with_object_store(base_url, store, Arc::new(HudiConfigs::empty()));
+                let reader = ParquetBaseFileReader::new(storage);
+                let chunk = reader
+                    .get_parquet_metadata("large.parquet")
+                    .await
+                    .unwrap()
+                    .row_group(0)
+                    .column(0)
+                    .compressed_size() as u64;
+                assert!(chunk > PART_SIZE && chunk <= 2 * PART_SIZE, "{chunk}");
+                let before = counts.gets();
+                let batch = reader
+                    .read_data("large.parquet", BaseFileReadOptions::default())
+                    .await
+                    .unwrap();
+                (batch.num_rows(), counts.gets() - before)
+            }
+
+            let local = Url::from_directory_path(dir.path()).unwrap();
+            let mut remote = Url::parse("s3://bucket").unwrap();
+            remote.set_path(local.path());
+            let (local_rows, local_gets) = read_counting_gets(local).await;
+            let (remote_rows, remote_gets) = read_counting_gets(remote).await;
+            assert_eq!((local_rows, remote_rows), (rows, rows));
+            assert_eq!(
+                remote_gets,
+                local_gets + 1,
+                "the chunk is one GET locally and two parts remotely"
+            );
         }
     }
 }
