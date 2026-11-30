@@ -1632,22 +1632,26 @@ impl Table {
         {
             return None;
         }
-        let total_on_disk_size = records
+        let base_file_sizes: Vec<u64> = records
             .values()
             .filter(|record| !record.is_all_partitions())
             .flat_map(|record| record.active_files_with_sizes())
             .filter(|(name, _)| BaseFileFormatValue::Parquet.matches_extension(name))
             .map(|(_, size)| size)
-            .sum::<u64>();
+            .collect();
 
-        if total_on_disk_size == 0 {
+        if base_file_sizes.iter().sum::<u64>() == 0 {
             return None;
         }
 
         let latest_ts = self.timeline.get_latest_commit_timestamp().ok()?;
         let estimator = self.get_or_init_estimator(&latest_ts).await?;
-        let (estimated_total_byte_size, estimated_total_rows) =
-            estimator.estimate(total_on_disk_size);
+        let (estimated_total_byte_size, estimated_total_rows) = base_file_sizes
+            .iter()
+            .map(|&size| estimator.estimate(size))
+            .fold((0_i64, 0_i64), |(bytes, rows), (b, r)| {
+                (bytes.saturating_add(b), rows.saturating_add(r))
+            });
         Some((
             estimated_total_rows.max(0) as u64,
             estimated_total_byte_size.max(0) as u64,
@@ -3683,6 +3687,45 @@ mod tests {
         let (rows, bytes) = stats.unwrap();
         assert!(rows > 0);
         assert!(bytes > 0);
+    }
+
+    /// The table total is estimated file by file, so the per-file footer overhead
+    /// is taken out once per file rather than once for the whole table.
+    #[tokio::test]
+    async fn test_compute_table_stats_estimates_rows_per_base_file() {
+        let base_url = SampleTable::V9TxnsSimpleMeta.url_to_cow();
+        let table = Table::new(base_url.path()).await.unwrap();
+        let (estimated_rows, _) = table.compute_table_stats(None).await.unwrap();
+
+        let partition_schema = table.get_partition_schema().await.unwrap();
+        let pruner = PartitionPruner::new(&[], &partition_schema, &table.hudi_configs).unwrap();
+        let mdt = table.get_or_init_metadata_table().await.unwrap();
+        let valid = table.valid_instant_timestamps(mdt).await.unwrap();
+        let records = mdt
+            .fetch_files_partition_records(&pruner, &valid)
+            .await
+            .unwrap();
+        let reader = crate::file_group::base_file::parquet::ParquetBaseFileReader::new(
+            table.file_system_view.storage.clone(),
+        );
+        let mut num_files = 0_u64;
+        let mut actual_rows = 0_u64;
+        for record in records.values().filter(|r| !r.is_all_partitions()) {
+            for (name, _) in record.active_files_with_sizes() {
+                let path = format!("{}/{name}", record.key);
+                let footer = reader.get_parquet_metadata(&path).await.unwrap();
+                num_files += 1;
+                actual_rows += footer.file_metadata().num_rows() as u64;
+            }
+        }
+        // Each of these small files estimates to between one row and one more than it
+        // holds; subtracting the footer once for the whole table would instead count
+        // every other file's footer (about 437 KB each) as rows.
+        assert!(num_files > 1);
+        assert!(
+            (num_files..=actual_rows + num_files).contains(&estimated_rows),
+            "estimated {estimated_rows} rows for {num_files} files holding {actual_rows}"
+        );
     }
 
     #[tokio::test]
