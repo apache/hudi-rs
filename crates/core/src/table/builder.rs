@@ -415,11 +415,14 @@ impl OptionResolver {
         // (a layout upgrade migrates the timeline first), so the listing is known
         // to reflect the properties that were read only when it holds a file the
         // store stamped after them. Both times are the store's, so the reader's
-        // clock does not enter; equal times are ambiguous at the store's
-        // granularity (a second on S3) and do not count. A store that keeps no
-        // last-modified time reports the Unix epoch, which orders nothing.
+        // clock does not enter. The GET's time comes from the `Last-Modified`
+        // header, in whole seconds, while a LIST can report milliseconds (GCS,
+        // MinIO, R2), so both are compared at whole seconds, where equal times
+        // are ambiguous and do not count. A store that keeps no last-modified
+        // time reports the Unix epoch, which orders nothing.
         if properties_last_modified <= DateTime::UNIX_EPOCH
-            || latest_modified.is_none_or(|latest| latest <= properties_last_modified)
+            || latest_modified
+                .is_none_or(|latest| latest.timestamp() <= properties_last_modified.timestamp())
         {
             return Ok((storage, None));
         }
@@ -1410,7 +1413,7 @@ mod tests {
     }
 
     /// A layout-1 table ignores the `.hoodie/timeline` listing, whether it
-    /// succeeded or failed, and lists `.hoodie` as before; a layout-2 table
+    /// succeeded or failed, and lists `.hoodie`; a layout-2 table
     /// whose listing failed lists its timeline again. The properties are
     /// settled, and the layout-1 table has a stray `.hoodie/timeline` file
     /// newer than them, so a successful listing would be returned for reuse.
@@ -1478,36 +1481,55 @@ mod tests {
     ///
     /// Run with the store's clock in step with this host and a day behind it:
     /// the decision compares the store's timestamps only, so a reader clock far
-    /// ahead of the store must not let the partial listing through.
+    /// ahead of the store must not let the partial listing through. Also run
+    /// with the migrated files 400 ms older than the properties in the same
+    /// second, and the GET reporting whole seconds while the LIST keeps
+    /// milliseconds, as on GCS, MinIO or R2.
     #[tokio::test]
     async fn test_build_discards_timeline_listing_older_than_properties() {
-        let day = std::time::Duration::from_secs(86_400);
-        for store_clock_behind in [std::time::Duration::ZERO, day] {
+        use std::time::Duration;
+        let day = Duration::from_secs(86_400);
+        for (store_clock_behind, migrated_before_properties, floor_get_last_modified) in [
+            (Duration::ZERO, Duration::from_secs(10), false),
+            (day, Duration::from_secs(10), false),
+            (Duration::ZERO, Duration::from_millis(400), true),
+        ] {
             let base_uri = table_with_settled_properties(hudi_test::SampleTable::V8Nonpartitioned);
             let hoodie = PathBuf::from(&base_uri).join(".hoodie");
             let timeline = hoodie.join("timeline");
             let migrated = PathBuf::from(&base_uri).join("migrated_timeline");
             let upgraded_properties = std::fs::read(hoodie.join("hoodie.properties")).unwrap();
-            let store_now = std::time::SystemTime::now() - store_clock_behind;
+            // 900 ms past a whole second, so the migrated files share its second.
+            let store_second = (std::time::SystemTime::now() - store_clock_behind)
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            let store_now = std::time::UNIX_EPOCH
+                + Duration::from_secs(store_second)
+                + Duration::from_millis(900);
 
             // Mid-upgrade: only the first timeline file has been migrated.
             std::fs::create_dir(&migrated).unwrap();
             let files = files_in(&timeline);
             for file in &files {
-                set_modified(file, store_now - std::time::Duration::from_secs(10));
+                set_modified(file, store_now - migrated_before_properties);
             }
             for file in &files[1..] {
                 std::fs::rename(file, migrated.join(file.file_name().unwrap())).unwrap();
             }
 
-            let recording = record_storage_requests_around_first_list(REQUEST_DELAY, move || {
-                for file in files_in(&migrated) {
-                    std::fs::rename(&file, timeline.join(file.file_name().unwrap())).unwrap();
-                }
-                let properties = hoodie.join("hoodie.properties");
-                std::fs::write(&properties, upgraded_properties).unwrap();
-                set_modified(&properties, store_now);
-            });
+            let recording = record_storage_requests_around_first_list(
+                REQUEST_DELAY,
+                floor_get_last_modified,
+                move || {
+                    for file in files_in(&migrated) {
+                        std::fs::rename(&file, timeline.join(file.file_name().unwrap())).unwrap();
+                    }
+                    let properties = hoodie.join("hoodie.properties");
+                    std::fs::write(&properties, upgraded_properties).unwrap();
+                    set_modified(&properties, store_now);
+                },
+            );
             let table = TableBuilder::from_base_uri(&base_uri)
                 .build()
                 .await
@@ -1519,15 +1541,16 @@ mod tests {
 
             assert!(
                 !table.timeline.completed_commits.is_empty(),
-                "store clock behind by {store_clock_behind:?}: the timeline was read from \
-                 the listing taken mid-upgrade"
+                "store clock behind by {store_clock_behind:?}, migrated \
+                 {migrated_before_properties:?} before the properties: the timeline was read \
+                 from the listing taken mid-upgrade"
             );
             assert_timeline_as_listed_on_open(&table).await;
             assert_eq!(
                 timeline_lists.len(),
                 2,
-                "the listing taken before the properties rewrite must be listed again: \
-                 {timeline_lists:?}"
+                "migrated {migrated_before_properties:?} before the properties: the listing \
+                 taken before the properties rewrite must be listed again: {timeline_lists:?}"
             );
         }
     }

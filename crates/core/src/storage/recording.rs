@@ -24,7 +24,9 @@
 //! its own storage, such as opening a table. Each recorded request is delayed,
 //! so requests that run one after another cannot overlap by accident.
 //! [`record_storage_requests_around_first_list`] also fixes the order of
-//! concurrent requests, to replay a writer acting between them.
+//! concurrent requests, to replay a writer acting between them, and can report
+//! GET last-modified times at whole seconds, as an HTTP `Last-Modified` header
+//! does.
 
 use std::cell::RefCell;
 use std::fmt::{Display, Formatter};
@@ -33,6 +35,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use chrono::SubsecRound;
 use futures::stream::BoxStream;
 use object_store::path::Path;
 use object_store::{
@@ -84,6 +87,7 @@ struct Recorder {
     delay: Duration,
     fail_next_list: Arc<AtomicBool>,
     first_list_hook: Option<Arc<FirstListHook>>,
+    floor_get_last_modified: bool,
 }
 
 /// Holds every GET until the first LIST is served and the hook has run.
@@ -120,26 +124,30 @@ impl Drop for RecordingGuard {
 /// Recording is per thread, so the test must run on a current-thread runtime,
 /// which `#[tokio::test]` is by default.
 pub(crate) fn record_storage_requests(delay: Duration, fail_first_list: bool) -> RecordingGuard {
-    install(delay, fail_first_list, None)
+    install(delay, fail_first_list, None, false)
 }
 
 /// [`record_storage_requests`], also holding every GET until the first LIST
-/// has been served and `hook` has run after it.
+/// has been served and `hook` has run after it. With
+/// `floor_get_last_modified`, every GET reports its last-modified time
+/// floored to the second, while LISTs keep the full precision.
 pub(crate) fn record_storage_requests_around_first_list(
     delay: Duration,
+    floor_get_last_modified: bool,
     hook: impl FnOnce() + Send + 'static,
 ) -> RecordingGuard {
     let hook = FirstListHook {
         hook: Mutex::new(Some(Box::new(hook))),
         gets_released: tokio::sync::Semaphore::new(0),
     };
-    install(delay, false, Some(Arc::new(hook)))
+    install(delay, false, Some(Arc::new(hook)), floor_get_last_modified)
 }
 
 fn install(
     delay: Duration,
     fail_first_list: bool,
     first_list_hook: Option<Arc<FirstListHook>>,
+    floor_get_last_modified: bool,
 ) -> RecordingGuard {
     let log = Arc::new(RequestLog::default());
     RECORDER.with(|recorder| {
@@ -148,6 +156,7 @@ fn install(
             delay,
             fail_next_list: Arc::new(AtomicBool::new(fail_first_list)),
             first_list_hook,
+            floor_get_last_modified,
         })
     });
     RecordingGuard { log }
@@ -213,7 +222,12 @@ impl ObjectStore for RecordingObjectStore {
         }
         let start = Instant::now();
         tokio::time::sleep(self.recorder.delay).await;
-        let result = self.inner.get_opts(location, options).await;
+        let mut result = self.inner.get_opts(location, options).await;
+        if self.recorder.floor_get_last_modified
+            && let Ok(get) = &mut result
+        {
+            get.meta.last_modified = get.meta.last_modified.trunc_subsecs(0);
+        }
         self.record(RequestKind::Get, location.as_ref(), start);
         result
     }
