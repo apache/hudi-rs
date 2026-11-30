@@ -338,7 +338,7 @@ impl OptionResolver {
             .unwrap_or_else(|_| PathBuf::from("/etc/hudi/conf"))
             .join("hudi-defaults.conf");
 
-        if let Ok(bytes) = tokio::fs::read(&global_config_path).await
+        if let Ok(bytes) = std::fs::read(&global_config_path)
             && let Ok(global_configs) = parse_data_for_options(&bytes.into(), " \t=")
         {
             for (key, value) in global_configs {
