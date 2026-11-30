@@ -261,10 +261,7 @@ impl FileSystemView {
             &wanted,
             metadata_table.valid_instants,
             Some(&metadata_table.table.timeline),
-            usize::from(
-                self.hudi_configs
-                    .get_or_default(crate::config::read::HudiReadConfig::FileSliceReadConcurrency),
-            ),
+            self.hudi_configs.get_or_default(ListingParallelism).into(),
         )
         .await
         {
