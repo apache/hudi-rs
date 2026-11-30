@@ -48,9 +48,10 @@ use crate::util::collection::extend_if_absent;
 pub struct TableBuilder {
     option_resolver: OptionResolver,
     /// A `Storage` of the table this one belongs to, whose object store the new
-    /// table reuses when it resolves the same storage options.
+    /// table reuses when it resolves the same storage options, or whatever the
+    /// options are when that store was injected.
     shared_storage: Option<Arc<Storage>>,
-    /// A caller-supplied store every read of the table goes through.
+    /// A caller-supplied store every read and write of the table goes through.
     object_store: Option<Arc<dyn ObjectStore>>,
 }
 
@@ -159,7 +160,8 @@ impl TableBuilder {
     }
 
     /// Build the table's storage from `storage`, so a table that belongs to
-    /// another (a metadata table to its data table) shares its object store.
+    /// another (a metadata table to its data table, or the handle an async
+    /// compaction task opens on the same table) shares its object store.
     pub(crate) fn with_shared_storage(mut self, storage: Arc<Storage>) -> Self {
         self.shared_storage = Some(storage);
         self
