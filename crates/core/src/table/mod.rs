@@ -1998,7 +1998,7 @@ mod tests {
             "a configured ceiling applies to the metadata read too"
         );
 
-        // Each slice estimates at 33 MiB + 4 x 8 MiB = 65 MiB, so 128 MiB admits one.
+        // Each slice estimates at 66 MiB + 4 x 8 MiB = 98 MiB, so 128 MiB admits one.
         let bounded = Table::new_with_options(
             base_url.path(),
             [("hoodie.read.scan.max.memory.size", "134217728")],
@@ -2008,7 +2008,7 @@ mod tests {
         assert_eq!(
             bounded.bounded_read_concurrency(&slices),
             1,
-            "a 128 MiB budget must admit one 65 MiB slice, not the ceiling"
+            "a 128 MiB budget must admit one 98 MiB slice, not the ceiling"
         );
     }
 
