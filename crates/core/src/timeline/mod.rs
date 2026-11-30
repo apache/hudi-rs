@@ -235,8 +235,10 @@ impl Timeline {
     /// Separate from [`Self::pending_instants`], which this deliberately does
     /// not widen: that field also feeds [`Self::completion_gate_inputs`], where
     /// a wider inflight set would start rejecting log blocks the gate admits
-    /// today. Listed afresh, for a write; a read takes the same set from the
-    /// listing the handle opened on, [`ListedInstants::pending`].
+    /// today. Listed afresh, for a write and for a read that has to tell
+    /// whether an instant pending when the handle opened has completed since;
+    /// a read otherwise takes the set from the listing the handle opened on,
+    /// [`ListedInstants::pending`].
     pub(crate) async fn all_pending_instant_times(&self) -> Result<HashSet<String>> {
         self.active_loader.list_pending_instant_times().await
     }

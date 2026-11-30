@@ -173,16 +173,18 @@ impl Table {
     /// the key is "" (empty string) instead of the internal "." representation.
     /// Normalization happens at decode time in `decode_files_partition_record_with_schema`.
     ///
+    /// # Errors
+    /// [`CoreError::MetadataTable`] when a base file of the metadata table may
+    /// hold a change this table's snapshot cannot see, as after a metadata
+    /// compaction newer than the snapshot.
+    ///
     /// # Note
     /// Must be called on a DATA table, not a METADATA table.
     pub async fn read_metadata_table_files_partition(
         &self,
         partition_pruner: &PartitionPruner,
     ) -> Result<HashMap<String, FilesPartitionRecord>> {
-        let metadata_table = self.get_or_init_metadata_table().await?;
-        // Built here because it needs both timelines: the data table's completed
-        // and pending instants, and the metadata table's own.
-        let valid = self.valid_instant_timestamps(metadata_table).await?;
+        let (metadata_table, valid) = self.metadata_table_as_of_snapshot().await?;
         metadata_table
             .fetch_files_partition_records(partition_pruner, &valid)
             .await
@@ -207,8 +209,7 @@ impl Table {
         &self,
         keys: &[&str],
     ) -> Result<arrow_array::RecordBatch> {
-        let metadata_table = self.get_or_init_metadata_table().await?;
-        let valid = self.valid_instant_timestamps(metadata_table).await?;
+        let (metadata_table, valid) = self.metadata_table_as_of_snapshot().await?;
         metadata_table
             .read_files_partition_batch(keys, &valid)
             .await
@@ -234,7 +235,9 @@ impl Table {
     /// [`CoreError::MetadataTable`] when `partition` is not one the table
     /// declares in `hoodie.table.metadata.partitions`. An empty batch there
     /// would be indistinguishable from a declared partition that holds no
-    /// records, and an undeclared name is most likely a typo.
+    /// records, and an undeclared name is most likely a typo. Also when a base
+    /// file of the metadata table may hold a change this table's snapshot
+    /// cannot see, as after a metadata compaction newer than the snapshot.
     ///
     /// A file group that is log-only and holds nothing but tombstones fails in
     /// the merge with "No schema available for merge output", since no record
@@ -254,8 +257,7 @@ impl Table {
                  declared partitions: {declared:?}"
             )));
         }
-        let metadata_table = self.get_or_init_metadata_table().await?;
-        let valid = self.valid_instant_timestamps(metadata_table).await?;
+        let (metadata_table, valid) = self.metadata_table_as_of_snapshot().await?;
         metadata_table
             .read_metadata_table_partition_batch(partition, keys, &valid)
             .await
@@ -517,16 +519,23 @@ impl Table {
     /// as of this handle's snapshot, for a write and for the record index, which
     /// fences its own reads to a snapshot.
     pub(crate) async fn valid_metadata_instants(&self) -> Result<HashSet<String>> {
-        // The handle's metadata table may refuse to open for this snapshot; the
-        // latest set does not depend on the snapshot.
-        match self.get_or_init_metadata_table().await {
-            Ok(mdt) => self.latest_valid_instant_timestamps(mdt).await,
-            Err(_) if self.metadata_table_refused() => {
-                let mdt = self.new_metadata_table().await?;
-                self.latest_valid_instant_timestamps(&mdt).await
-            }
-            Err(e) => Err(e),
+        let mdt = self.get_or_init_metadata_table().await?;
+        self.latest_valid_instant_timestamps(mdt).await
+    }
+
+    /// The metadata table as it is in storage now, with the instants whose log
+    /// blocks a read of this handle's snapshot may take from it.
+    ///
+    /// # Errors
+    /// [`CoreError::MetadataTable`] when
+    /// [`Self::metadata_table_past_snapshot`] names a reason.
+    pub(crate) async fn metadata_table_as_of_snapshot(&self) -> Result<(Table, HashSet<String>)> {
+        let mdt = self.metadata_table_now().await?;
+        if let Some(reason) = self.metadata_table_past_snapshot(&mdt).await? {
+            return Err(CoreError::MetadataTable(reason));
         }
+        let valid = self.valid_instant_timestamps(&mdt).await?;
+        Ok((mdt, valid))
     }
 
     /// The instants whose metadata log blocks a read of this handle may read:
@@ -536,9 +545,9 @@ impl Table {
     /// pending instant that has since completed stays excluded, as Java builds
     /// the set from the data meta client's cached timeline. Capped at the latest
     /// instant time in that listing, which Java does not do: Java loads the
-    /// metadata table's timeline with the data one, while this handle opens the
-    /// metadata table at its first read, and an instant above the cap was
-    /// created after the snapshot.
+    /// metadata table's timeline with the data one, while this handle lists the
+    /// metadata table's timeline when it reads, and an instant above the cap
+    /// was created after the snapshot.
     pub(crate) async fn valid_instant_timestamps(&self, mdt: &Table) -> Result<HashSet<String>> {
         let listed = &self.timeline.listed;
         let mut valid = self
@@ -629,201 +638,87 @@ impl Table {
         Ok(valid)
     }
 
-    /// Hold `mdt` to this handle's snapshot: drop from its timeline every
-    /// compaction that may have folded in a metadata instant the snapshot
-    /// cannot see, so its reads take the file slices from before it, as a
-    /// metadata table opened together with the snapshot would.
+    /// Why `mdt` cannot be read as of this handle's snapshot, or `None` when it
+    /// can.
     ///
-    /// No instant filter can take a later instant's changes back out of a
-    /// compacted base file, so the slice before it has to be readable: on
-    /// storage, which the metadata table's cleaner may already have changed,
-    /// and with every instant since its base still on the timeline. Returns
-    /// why not when it is not, and the handle then lists storage instead.
-    pub(crate) async fn pin_metadata_table_to_snapshot(
-        &self,
-        mdt: &mut Table,
-    ) -> Result<Option<String>> {
-        let Some(bound) = self.metadata_compaction_bound(mdt) else {
-            return Ok(None);
-        };
-        let dropped: HashSet<String> = mdt
-            .timeline
-            .completed_commits
-            .iter()
-            .filter(|instant| instant.action == Action::Commit && instant.timestamp > bound)
-            .map(|instant| instant.timestamp.clone())
-            .collect();
-        if dropped.is_empty() {
-            return Ok(None);
-        }
-        let timeline = &mdt.timeline;
-        let base = timeline
-            .completed_commits
-            .iter()
-            .filter(|instant| {
-                instant.action == Action::Commit && !dropped.contains(&instant.timestamp)
-            })
-            .map(|instant| instant.timestamp.as_str())
-            .max();
-        // Without an earlier compaction, the base is the one written when the
-        // metadata table was initialized, at a sentinel instant.
-        let archived_past = match (timeline.earliest_active_instant.as_deref(), base) {
-            (None, _) => false,
-            (Some(earliest), Some(base)) => earliest > base,
-            (Some(earliest), None) => !earliest.starts_with(SOLO_COMMIT_TIMESTAMP),
-        };
-        if archived_past {
-            return Ok(Some(format!(
-                "The metadata table was compacted after {bound} and has since archived the \
-                 instants this table's snapshot needs"
-            )));
-        }
-        if let Some(group) = Self::file_group_missing_earlier_slice(mdt, &dropped).await? {
-            return Ok(Some(format!(
-                "The metadata table was compacted after {bound} and no longer holds the file \
-                 slice of {group} from before that"
-            )));
-        }
-        mdt.timeline
-            .completed_commits
-            .retain(|instant| !dropped.contains(&instant.timestamp));
-        Ok(None)
-    }
-
-    /// The first metadata file group, as `partition/file id`, that a dropped
-    /// compaction rewrote and that has nothing left on storage of its slice
-    /// from before it: no committed earlier base, and no log older than the
-    /// dropped base.
+    /// The valid-instant set fences log blocks, but no instant filter takes a
+    /// change back out of a base file. So a read of the snapshot does not use
+    /// the metadata table, and planning lists storage, when a base file may
+    /// hold an instant the snapshot cannot see, one created after the handle
+    /// listed its timeline or pending then:
     ///
-    /// The metadata table's cleaner removes a slice's base and logs together,
-    /// so a slice it has removed leaves neither.
-    async fn file_group_missing_earlier_slice(
-        mdt: &Table,
-        dropped: &HashSet<String>,
-    ) -> Result<Option<String>> {
-        use crate::file_group::base_file::BaseFile;
-        use crate::file_group::log_file::LogFile;
-        use std::str::FromStr;
-
-        let timeline = &mdt.timeline;
-        let completed: HashSet<&str> = timeline
-            .completed_commits
-            .iter()
-            .map(|instant| instant.timestamp.as_str())
-            .collect();
-        let committed_earlier = |timestamp: &str| {
-            !dropped.contains(timestamp)
-                && (completed.contains(timestamp)
-                    || timeline
-                        .earliest_active_instant
-                        .as_deref()
-                        .is_some_and(|earliest| timestamp < earliest))
-        };
-        let storage = &mdt.file_system_view.storage;
-        for partition in storage.list_dirs(None).await? {
-            if partition.starts_with('.') {
-                continue;
-            }
-            #[derive(Default)]
-            struct Group {
-                earliest_dropped_base: Option<String>,
-                has_earlier_base: bool,
-                earliest_log: Option<String>,
-            }
-            let mut groups: HashMap<String, Group> = HashMap::new();
-            for file in storage.list_files(Some(&partition)).await? {
-                let name = file.name.as_str();
-                if name.ends_with(".hfile") && !name.starts_with('.') {
-                    let Ok(base) = BaseFile::from_str(name) else {
-                        continue;
-                    };
-                    let group = groups.entry(base.file_id).or_default();
-                    if dropped.contains(&base.commit_timestamp) {
-                        if group
-                            .earliest_dropped_base
-                            .as_ref()
-                            .is_none_or(|earliest| base.commit_timestamp < *earliest)
-                        {
-                            group.earliest_dropped_base = Some(base.commit_timestamp);
-                        }
-                    } else if committed_earlier(&base.commit_timestamp) {
-                        group.has_earlier_base = true;
-                    }
-                } else if LogFile::is_log_file_name(name)
-                    && let Ok(log) = LogFile::from_str(name)
-                {
-                    let group = groups.entry(log.file_id).or_default();
-                    if group
-                        .earliest_log
-                        .as_ref()
-                        .is_none_or(|earliest| log.timestamp < *earliest)
-                    {
-                        group.earliest_log = Some(log.timestamp);
-                    }
-                }
-            }
-            for (file_id, group) in groups {
-                if let Some(dropped_base) = group.earliest_dropped_base
-                    && !group.has_earlier_base
-                    && group.earliest_log.is_none_or(|log| log >= dropped_base)
-                {
-                    return Ok(Some(format!("{partition}/{file_id}")));
-                }
-            }
-        }
-        Ok(None)
-    }
-
-    /// Whether `mdt` holds instants this handle's snapshot cannot see.
-    pub(crate) fn metadata_table_past_snapshot(&self, mdt: &Table) -> bool {
-        self.metadata_compaction_bound(mdt).is_some()
-    }
-
-    /// The instant above which a metadata compaction may have folded in an
-    /// instant this handle's snapshot cannot see, or `None` when the metadata
-    /// table holds no such instant.
+    /// - A compaction above the earliest completion among such instants, since
+    ///   a compaction folds in what completed before it. The compaction's own
+    ///   instant cannot decide this alone: hudi-rs compacts after the data
+    ///   commit that triggers it completes, so a compaction that folded in
+    ///   nothing new often sorts above every instant the snapshot listed.
+    /// - A replacecommit that is itself such an instant, since it swaps file
+    ///   groups at its own instant.
+    /// - Such an instant archived off the metadata timeline, which leaves its
+    ///   changes in a base file and nothing here to bound them by.
     ///
-    /// A compaction folds in only what completed before it, so the bound is the
-    /// earliest completion among the unseen instants. The compaction's own
-    /// instant cannot decide this alone: hudi-rs compacts after the data commit
-    /// that triggers it completes, so a compaction that folded in nothing new
-    /// often sorts above every instant the snapshot listed.
-    fn metadata_compaction_bound(&self, mdt: &Table) -> Option<String> {
+    /// A clean removes only file slices older than the latest, and a rollback
+    /// only log blocks, so neither changes a base file a read takes.
+    pub(crate) async fn metadata_table_past_snapshot(&self, mdt: &Table) -> Result<Option<String>> {
         let listed = &self.timeline.listed;
-        let latest = listed.latest.as_deref()?;
-        // An unseen instant the metadata table has archived is not on its
-        // timeline, and completed no earlier than it was requested.
-        let floor = listed
-            .pending
-            .iter()
-            .map(String::as_str)
-            .fold(latest, |floor, pending| floor.min(pending));
-        if mdt
-            .timeline
-            .earliest_active_instant
-            .as_deref()
-            .is_some_and(|earliest| earliest > floor)
-        {
-            return Some(floor.to_string());
-        }
-        mdt.timeline
+        let Some(latest) = listed.latest.as_deref() else {
+            return Ok(None);
+        };
+        let unseen = |timestamp: &str| {
+            !timestamp.starts_with(SOLO_COMMIT_TIMESTAMP)
+                && (timestamp > latest || listed.pending.contains(timestamp))
+        };
+        let timeline = &mdt.timeline;
+        let bound = timeline
             .completed_commits
             .iter()
             .filter(|instant| instant.action == Action::DeltaCommit)
-            .chain(&mdt.timeline.listed.rollbacks_and_restores)
-            .filter(|instant| {
-                let timestamp = instant.timestamp.as_str();
-                !timestamp.starts_with(SOLO_COMMIT_TIMESTAMP)
-                    && (timestamp > latest || listed.pending.contains(timestamp))
-            })
+            .chain(&timeline.listed.rollbacks_and_restores)
+            .filter(|instant| unseen(&instant.timestamp))
             .map(|instant| {
                 instant
                     .completion_timestamp
                     .as_deref()
                     .unwrap_or(&instant.timestamp)
             })
-            .min()
-            .map(str::to_string)
+            .min();
+        let past_snapshot =
+            timeline
+                .completed_commits
+                .iter()
+                .find(|instant| match instant.action {
+                    Action::Commit => bound.is_some_and(|bound| instant.timestamp.as_str() > bound),
+                    Action::ReplaceCommit => unseen(&instant.timestamp),
+                    _ => false,
+                });
+        if let Some(instant) = past_snapshot {
+            return Ok(Some(format!(
+                "The metadata table's {} {} wrote base files past this table's snapshot",
+                instant.action.as_ref(),
+                instant.timestamp
+            )));
+        }
+
+        let Some(earliest) = timeline.earliest_active_instant.as_deref() else {
+            return Ok(None);
+        };
+        let mut archived = earliest > latest;
+        // The metadata commit of an instant pending when the handle opened
+        // would sort below the active timeline: archived if the instant has
+        // completed since, never written if it is still pending.
+        let below_active: Vec<&String> = listed
+            .pending
+            .iter()
+            .filter(|pending| pending.as_str() < earliest)
+            .collect();
+        if !archived && !below_active.is_empty() {
+            let pending_now = self.timeline.all_pending_instant_times().await?;
+            archived = below_active
+                .iter()
+                .any(|pending| !pending_now.contains(*pending));
+        }
+        Ok(archived
+            .then(|| "The metadata table archived instants past this table's snapshot".to_string()))
     }
 
     /// Source 1 — every completed data instant.
@@ -911,12 +806,18 @@ impl Table {
     /// is worse than a read that stops. The one tolerated failure is the same
     /// one Java tolerates: an unreadable *completed* rollback file, which falls
     /// back to the plan.
+    ///
+    /// An instant whose file is gone was archived after it was listed and
+    /// yields no commits, as for a handle opened now, which would not list it:
+    /// the metadata table in storage reads right without them.
     async fn commits_rolled_back_by(&self, instant: &Instant) -> Result<Vec<String>> {
-        let bytes = self
-            .timeline
-            .load_instant_bytes(instant)
-            .await
-            .map_err(|e| Self::rollback_error(instant, e))?;
+        let bytes = match self.timeline.load_instant_bytes(instant).await {
+            Ok(bytes) => bytes,
+            Err(CoreError::Storage(crate::storage::error::StorageError::ObjectStoreError(
+                object_store::Error::NotFound { .. },
+            ))) => return Ok(Vec::new()),
+            Err(e) => return Err(Self::rollback_error(instant, e)),
+        };
 
         match instant.action {
             Action::Restore => Ok(RestoreMetadata::from_avro_bytes(&bytes)
@@ -2096,8 +1997,8 @@ mod tests {
 
         /// A handle opened at c5 plans c5's slice after a later commit c6
         /// rewrites the file group and a clean c7 removes c5's base file from
-        /// the metadata table. Admitting c6 and c7 left the file group with
-        /// only a slice the handle cannot see, and its rows vanished.
+        /// the metadata table. A plan that admits c6 and c7 leaves the file
+        /// group with only a slice the handle cannot see, and loses its rows.
         #[tokio::test]
         async fn a_stale_handle_plans_its_own_snapshot_after_a_commit_and_clean() {
             let dir = tempfile::tempdir().unwrap();
@@ -2153,109 +2054,6 @@ mod tests {
             );
         }
 
-        /// A metadata base file compacted after the snapshot folds in changes
-        /// the snapshot cannot see, so every read of the handle takes the slice
-        /// from before that compaction.
-        #[tokio::test]
-        async fn a_stale_handle_does_not_read_a_metadata_base_compacted_after_its_snapshot() {
-            let dir = tempfile::tempdir().unwrap();
-            table_at_c5(dir.path()).await;
-            let handle = Table::new(dir.path().to_str().unwrap()).await.unwrap();
-            let at_c5 = planned(&Table::new(dir.path().to_str().unwrap()).await.unwrap()).await;
-            let (partition, c5_base) = at_c5[0].clone();
-
-            let mut writer =
-                Table::new_with_options(dir.path().to_str().unwrap(), [(MAX_DELTA_COMMITS, "1")])
-                    .await
-                    .unwrap();
-            writer.upsert([rows("sf", &[("a", 2)])]).await.unwrap();
-            clean(&writer, &partition, &c5_base).await;
-            writer
-                .file_system_view
-                .storage
-                .delete_file(&format!("{partition}/{c5_base}"))
-                .await
-                .unwrap();
-            // The next write compacts the metadata table, folding the clean in.
-            writer.append([rows("ny", &[("c", 3)])]).await.unwrap();
-            let storage = writer.file_system_view.storage.clone();
-            let files_slices = crate::write::metadata::mdt_partition_latest_slices(
-                storage.as_ref(),
-                FilesPartitionRecord::PARTITION_NAME,
-            )
-            .await
-            .unwrap();
-            assert!(
-                files_slices
-                    .iter()
-                    .all(|(_, base, logs)| base.is_some() && logs.is_empty()),
-                "the files partition must be compacted after the clean: {files_slices:?}"
-            );
-
-            let pruner = PartitionPruner::new(
-                &[],
-                &handle.get_partition_schema().await.unwrap(),
-                handle.hudi_configs.as_ref(),
-            )
-            .unwrap();
-            let records = handle
-                .read_metadata_table_files_partition(&pruner)
-                .await
-                .unwrap();
-            assert_eq!(
-                records[&partition].active_file_names(),
-                vec![c5_base.as_str()],
-                "the public read sees the snapshot's files partition"
-            );
-            assert_eq!(planned(&handle).await, at_c5);
-            let err = handle
-                .read(&ReadOptions::new())
-                .await
-                .expect_err("c5's base file is gone, so the read must fail, not come back short");
-            assert!(err.to_string().contains(&c5_base), "got {err}");
-        }
-
-        /// A metadata table that archived the instants after the slice a stale
-        /// handle would read cannot reproduce the snapshot: its public reads
-        /// fail, and planning lists storage instead.
-        #[tokio::test]
-        async fn a_stale_handle_refuses_a_metadata_table_archived_past_its_snapshot() {
-            let dir = tempfile::tempdir().unwrap();
-            table_at_c5(dir.path()).await;
-            let handle = Table::new(dir.path().to_str().unwrap()).await.unwrap();
-            let at_c5 = planned(&Table::new(dir.path().to_str().unwrap()).await.unwrap()).await;
-            let (partition, c5_base) = at_c5[0].clone();
-
-            let mut writer =
-                Table::new_with_options(dir.path().to_str().unwrap(), [(MAX_DELTA_COMMITS, "1")])
-                    .await
-                    .unwrap();
-            writer.upsert([rows("sf", &[("a", 2)])]).await.unwrap();
-            clean(&writer, &partition, &c5_base).await;
-            writer.append([rows("ny", &[("c", 3)])]).await.unwrap();
-            // Archive the metadata table's initializing instants.
-            let mdt_timeline = dir.path().join(".hoodie/metadata/.hoodie/timeline");
-            for entry in std::fs::read_dir(&mdt_timeline).unwrap() {
-                let path = entry.unwrap().path();
-                let name = path.file_name().unwrap().to_string_lossy().to_string();
-                if name.starts_with(SOLO_COMMIT_TIMESTAMP) {
-                    std::fs::remove_file(path).unwrap();
-                }
-            }
-
-            let err = handle
-                .read_metadata_table_files_partition_arrow(&[])
-                .await
-                .expect_err("the metadata table cannot reproduce the snapshot");
-            assert!(
-                matches!(err, CoreError::MetadataTable(_)) && err.to_string().contains("archived"),
-                "got {err}"
-            );
-            assert!(handle.metadata_table_refused());
-            // c5's base is still on storage, which the listing finds.
-            assert_eq!(planned(&handle).await, at_c5);
-        }
-
         /// Remove every metadata file slice older than the two newest base
         /// versions of its file group, as the metadata table's cleaner does
         /// with `KEEP_LATEST_FILE_VERSIONS` and two versions.
@@ -2303,87 +2101,11 @@ mod tests {
             }
         }
 
-        /// A metadata table whose cleaner removed the slice a stale handle
-        /// would read cannot reproduce the snapshot, and the handle lists
-        /// storage instead.
+        /// A handle opened while a write is in flight reads a metadata table
+        /// compacted before the write's metadata commit completed: the
+        /// compaction could not have folded that commit in.
         #[tokio::test]
-        async fn a_stale_handle_refuses_a_metadata_table_cleaned_past_its_snapshot() {
-            let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().to_str().unwrap();
-            table_at_c5(dir.path()).await;
-            let handle = Table::new(path).await.unwrap();
-            let at_c5 = planned(&Table::new(path).await.unwrap()).await;
-
-            let mut writer = Table::new_with_options(path, [(MAX_DELTA_COMMITS, "1")])
-                .await
-                .unwrap();
-            // Each write compacts the metadata table after it commits.
-            writer.upsert([rows("sf", &[("a", 2)])]).await.unwrap();
-            writer.append([rows("ny", &[("c", 3)])]).await.unwrap();
-            clean_metadata_keeping_two_versions(dir.path());
-
-            let err = handle
-                .read_metadata_table_files_partition_arrow(&[])
-                .await
-                .expect_err("the metadata table no longer holds the snapshot's slice");
-            assert!(
-                matches!(err, CoreError::MetadataTable(_))
-                    && err.to_string().contains("no longer holds"),
-                "got {err}"
-            );
-            assert_eq!(planned(&handle).await, at_c5);
-            let rows: usize = handle
-                .read(&ReadOptions::new())
-                .await
-                .unwrap()
-                .iter()
-                .map(|batch| batch.num_rows())
-                .sum();
-            assert_eq!(rows, 2, "the snapshot's two rows, read by storage listing");
-        }
-
-        /// A metadata table whose cleaner removes the slice a stale handle
-        /// pinned after the pin fails the pinned read, and planning lists
-        /// storage instead.
-        #[tokio::test]
-        async fn a_stale_handle_lists_storage_when_its_pinned_slice_is_cleaned_later() {
-            let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().to_str().unwrap();
-            table_at_c5(dir.path()).await;
-            let handle = Table::new(path).await.unwrap();
-            let at_c5 = planned(&Table::new(path).await.unwrap()).await;
-
-            let mut writer = Table::new_with_options(path, [(MAX_DELTA_COMMITS, "1")])
-                .await
-                .unwrap();
-            // Each write compacts the metadata table after it commits.
-            writer.upsert([rows("sf", &[("a", 2)])]).await.unwrap();
-            writer.append([rows("ny", &[("c", 3)])]).await.unwrap();
-            assert_eq!(planned(&handle).await, at_c5);
-            let mdt = handle.get_or_init_metadata_table().await.unwrap();
-            assert!(handle.metadata_table_past_snapshot(mdt));
-
-            clean_metadata_keeping_two_versions(dir.path());
-            handle
-                .read_metadata_table_files_partition_arrow(&[])
-                .await
-                .expect_err("the pinned slice is gone");
-            assert_eq!(planned(&handle).await, at_c5);
-            let rows: usize = handle
-                .read(&ReadOptions::new())
-                .await
-                .unwrap()
-                .iter()
-                .map(|batch| batch.num_rows())
-                .sum();
-            assert_eq!(rows, 2, "the snapshot's two rows, read by storage listing");
-        }
-
-        /// A handle opened while a write is in flight keeps a metadata
-        /// compaction that ran before the write's metadata commit completed:
-        /// the compaction could not have folded that commit in.
-        #[tokio::test]
-        async fn a_compaction_before_an_unseen_commit_completed_is_kept() {
+        async fn a_handle_reads_a_metadata_table_compacted_before_an_unseen_commit_completed() {
             let dir = tempfile::tempdir().unwrap();
             table_at_c5(dir.path()).await;
             let in_flight = crate::write::append::generate_instant_time().await;
@@ -2409,21 +2131,18 @@ mod tests {
             .await;
 
             let handle = Table::new(dir.path().to_str().unwrap()).await.unwrap();
-            let mdt = handle.get_or_init_metadata_table().await.unwrap();
-            let unpinned = handle.new_metadata_table().await.unwrap();
-            let compactions = |mdt: &Table| -> Vec<String> {
+            let mdt = handle.metadata_table_now().await.unwrap();
+            assert!(
                 mdt.timeline
                     .completed_commits
                     .iter()
-                    .filter(|instant| instant.action == Action::Commit)
-                    .map(|instant| instant.timestamp.clone())
-                    .collect()
-            };
-            assert!(
-                !compactions(&unpinned).is_empty(),
+                    .any(|instant| instant.action == Action::Commit),
                 "the writer must compact"
             );
-            assert_eq!(compactions(mdt), compactions(&unpinned));
+            assert_eq!(
+                handle.metadata_table_past_snapshot(&mdt).await.unwrap(),
+                None
+            );
         }
 
         /// A handle opened after the same history plans the latest snapshot
@@ -2444,21 +2163,15 @@ mod tests {
             writer.append([rows("ny", &[("c", 3)])]).await.unwrap();
 
             let handle = Table::new(dir.path().to_str().unwrap()).await.unwrap();
-            let mdt = handle.get_or_init_metadata_table().await.unwrap();
+            let mdt = handle.metadata_table_now().await.unwrap();
             assert_eq!(
-                mdt.timeline.completed_commits.len(),
-                handle
-                    .new_metadata_table()
-                    .await
-                    .unwrap()
-                    .timeline
-                    .completed_commits
-                    .len(),
+                handle.metadata_table_past_snapshot(&mdt).await.unwrap(),
+                None,
                 "nothing in the metadata table is past this snapshot"
             );
             assert_eq!(
-                handle.valid_instant_timestamps(mdt).await.unwrap(),
-                handle.latest_valid_instant_timestamps(mdt).await.unwrap(),
+                handle.valid_instant_timestamps(&mdt).await.unwrap(),
+                handle.latest_valid_instant_timestamps(&mdt).await.unwrap(),
                 "a snapshot that is the latest admits what a write would"
             );
             let latest = planned(&handle).await;
@@ -2519,6 +2232,275 @@ mod tests {
                     listed.iter().all(|(name, _)| *name != unseen),
                     "[{action}] the handle listed {unseen} from an instant it saw pending: {listed:?}"
                 );
+            }
+        }
+
+        /// Remove every instant below `first_kept` from the metadata table's
+        /// active timeline, as its archival does.
+        fn archive_metadata_instants_before(root: &std::path::Path, first_kept: &str) {
+            let mdt_timeline = root.join(".hoodie/metadata/.hoodie/timeline");
+            for entry in std::fs::read_dir(&mdt_timeline).unwrap() {
+                let path = entry.unwrap().path();
+                let name = path.file_name().unwrap().to_string_lossy().to_string();
+                if name.starts_with(|c: char| c.is_ascii_digit()) && name.as_str() < first_kept {
+                    std::fs::remove_file(path).unwrap();
+                }
+            }
+        }
+
+        async fn metadata_files_partition_error(handle: &Table) -> CoreError {
+            handle
+                .read_metadata_table_files_partition_arrow(&[])
+                .await
+                .expect_err("the metadata table cannot be read as of the handle's snapshot")
+        }
+
+        async fn row_count(handle: &Table) -> usize {
+            handle
+                .read(&ReadOptions::new())
+                .await
+                .unwrap()
+                .iter()
+                .map(|batch| batch.num_rows())
+                .sum()
+        }
+
+        /// A metadata compaction that folded in a commit and a clean the
+        /// snapshot cannot see leaves no base file the handle may read, so its
+        /// metadata reads fail and planning lists storage, which still holds
+        /// the snapshot's base file.
+        #[tokio::test]
+        async fn a_stale_handle_lists_storage_after_a_metadata_compaction_past_its_snapshot() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().to_str().unwrap();
+            table_at_c5(dir.path()).await;
+            let handle = Table::new(path).await.unwrap();
+            let at_c5 = planned(&Table::new(path).await.unwrap()).await;
+            let (partition, c5_base) = at_c5[0].clone();
+
+            let mut writer = Table::new_with_options(path, [(MAX_DELTA_COMMITS, "1")])
+                .await
+                .unwrap();
+            writer.upsert([rows("sf", &[("a", 2)])]).await.unwrap();
+            clean(&writer, &partition, &c5_base).await;
+            // The next write compacts the metadata table, folding the clean in.
+            writer.append([rows("ny", &[("c", 3)])]).await.unwrap();
+            let files_slices = crate::write::metadata::mdt_partition_latest_slices(
+                writer.file_system_view.storage.as_ref(),
+                FilesPartitionRecord::PARTITION_NAME,
+            )
+            .await
+            .unwrap();
+            assert!(
+                files_slices
+                    .iter()
+                    .all(|(_, base, logs)| base.is_some() && logs.is_empty()),
+                "the files partition must be compacted after the clean: {files_slices:?}"
+            );
+
+            assert_eq!(planned(&handle).await, at_c5);
+            assert_eq!(row_count(&handle).await, 2, "the snapshot's two rows");
+            let err = metadata_files_partition_error(&handle).await;
+            assert!(
+                matches!(err, CoreError::MetadataTable(_))
+                    && err.to_string().contains("past this table's snapshot"),
+                "got {err}"
+            );
+        }
+
+        /// A handle that read the metadata table before it was compacted past
+        /// the snapshot, and before its cleaner removed the file slices from
+        /// before that, keeps planning its snapshot.
+        #[tokio::test]
+        async fn a_handle_that_outlives_a_metadata_compaction_lists_storage() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().to_str().unwrap();
+            table_at_c5(dir.path()).await;
+            let handle = Table::new(path).await.unwrap();
+            let at_c5 = planned(&Table::new(path).await.unwrap()).await;
+            assert_eq!(at_c5.len(), 1, "one file group: {at_c5:?}");
+            handle
+                .read_metadata_table_files_partition_arrow(&[])
+                .await
+                .expect("nothing in the metadata table is past the snapshot yet");
+
+            let mut writer = Table::new_with_options(path, [(MAX_DELTA_COMMITS, "1")])
+                .await
+                .unwrap();
+            // Each write compacts the metadata table after it commits.
+            writer.upsert([rows("sf", &[("a", 2)])]).await.unwrap();
+            writer.append([rows("ny", &[("c", 3)])]).await.unwrap();
+            clean_metadata_keeping_two_versions(dir.path());
+
+            assert_eq!(planned(&handle).await, at_c5);
+            assert_eq!(row_count(&handle).await, 2, "the snapshot's two rows");
+        }
+
+        /// A metadata table whose earliest active instant is past the snapshot
+        /// has archived instants the snapshot cannot see, whose changes its
+        /// base files hold.
+        #[tokio::test]
+        async fn a_stale_handle_lists_storage_when_the_metadata_table_archived_past_its_snapshot() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().to_str().unwrap();
+            table_at_c5(dir.path()).await;
+            let handle = Table::new(path).await.unwrap();
+            let at_c5 = planned(&Table::new(path).await.unwrap()).await;
+            let (partition, c5_base) = at_c5[0].clone();
+
+            let mut writer = Table::new_with_options(path, [(MAX_DELTA_COMMITS, "1")])
+                .await
+                .unwrap();
+            writer.upsert([rows("sf", &[("a", 2)])]).await.unwrap();
+            clean(&writer, &partition, &c5_base).await;
+            // Compacts the metadata table, folding the clean in.
+            writer.append([rows("ny", &[("c", 3)])]).await.unwrap();
+            // A delta commit with no compaction after it, and everything before
+            // it archived.
+            let mut writer = Table::new(path).await.unwrap();
+            writer.append([rows("la", &[("d", 4)])]).await.unwrap();
+            let latest = writer.timeline.get_latest_commit_timestamp().unwrap();
+            archive_metadata_instants_before(dir.path(), &latest);
+
+            assert_eq!(planned(&handle).await, at_c5);
+            let err = metadata_files_partition_error(&handle).await;
+            assert!(
+                matches!(err, CoreError::MetadataTable(_)) && err.to_string().contains("archived"),
+                "got {err}"
+            );
+        }
+
+        /// A replacecommit on the metadata table swaps file groups at its own
+        /// instant, so one past the snapshot leaves nothing to fence.
+        #[tokio::test]
+        async fn a_stale_handle_lists_storage_after_a_metadata_replacecommit_past_its_snapshot() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().to_str().unwrap();
+            table_at_c5(dir.path()).await;
+            let handle = Table::new(path).await.unwrap();
+            let at_c5 = planned(&Table::new(path).await.unwrap()).await;
+
+            let replace = crate::write::append::generate_instant_time().await;
+            let completion = crate::write::append::generate_instant_time().await;
+            let mdt_timeline = dir.path().join(".hoodie/metadata/.hoodie/timeline");
+            for name in [
+                format!("{replace}.replacecommit.requested"),
+                format!("{replace}.replacecommit.inflight"),
+                format!("{replace}_{completion}.replacecommit"),
+            ] {
+                std::fs::write(mdt_timeline.join(name), b"").unwrap();
+            }
+
+            let err = metadata_files_partition_error(&handle).await;
+            assert!(
+                matches!(err, CoreError::MetadataTable(_))
+                    && err.to_string().contains("replacecommit")
+                    && err.to_string().contains("past this table's snapshot"),
+                "got {err}"
+            );
+            assert_eq!(planned(&handle).await, at_c5);
+        }
+
+        /// A handle on the latest snapshot reads the metadata table although an
+        /// instant long pending on the data timeline sorts below the metadata
+        /// table's earliest active instant. Once that instant completes, its
+        /// metadata commit may sit in a base file with its instant archived,
+        /// and the handle lists storage.
+        #[tokio::test]
+        async fn an_old_pending_instant_below_the_metadata_timeline_refuses_only_once_it_completes()
+        {
+            for (action, completed_action) in [
+                ("compaction", "commit"),
+                ("clean", "clean"),
+                ("rollback", "rollback"),
+            ] {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().to_str().unwrap();
+                let pending = crate::write::append::generate_instant_time().await;
+                table_at_c5(dir.path()).await;
+                let mut writer = Table::new_with_options(path, [(MAX_DELTA_COMMITS, "1")])
+                    .await
+                    .unwrap();
+                let c5 = writer.timeline.get_latest_commit_timestamp().unwrap();
+                // Compacts the metadata table after the commit completes.
+                writer.upsert([rows("sf", &[("a", 2)])]).await.unwrap();
+                archive_metadata_instants_before(dir.path(), &c5);
+                put_timeline_file(&writer, &format!("{pending}.{action}.requested")).await;
+                // A base file that storage lists and the metadata table does not.
+                let (partition, base) = planned(&writer).await[0].clone();
+                let unlisted = format!("unlisted-0{}", &base[base.find('_').unwrap()..]);
+                std::fs::copy(
+                    dir.path().join(&partition).join(&base),
+                    dir.path().join(&partition).join(&unlisted),
+                )
+                .unwrap();
+
+                let handle = Table::new(path).await.unwrap();
+                assert_eq!(
+                    planned(&handle).await,
+                    vec![(partition.clone(), base)],
+                    "[{action}] a handle on the latest snapshot plans from the metadata table"
+                );
+                if let Err(e) = handle.read_metadata_table_files_partition_arrow(&[]).await {
+                    panic!(
+                        "[{action}] a handle on the latest snapshot reads the metadata table: {e}"
+                    );
+                }
+
+                let completion = crate::write::append::generate_instant_time().await;
+                put_timeline_file(
+                    &writer,
+                    &format!("{pending}_{completion}.{completed_action}"),
+                )
+                .await;
+                let err = metadata_files_partition_error(&handle).await;
+                assert!(
+                    matches!(err, CoreError::MetadataTable(_))
+                        && err.to_string().contains("archived"),
+                    "[{action}] got {err}"
+                );
+                assert!(
+                    planned(&handle).await.contains(&(partition, unlisted)),
+                    "[{action}] the handle must list storage once the instant has completed"
+                );
+            }
+        }
+
+        /// A handle keeps planning after archival removes a rollback it listed
+        /// when it opened, before and after its first plan.
+        #[tokio::test]
+        async fn a_handle_keeps_planning_after_a_rollback_it_listed_is_archived() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().to_str().unwrap();
+            let mut writer = table_at_c5(dir.path()).await;
+            // A crashed write, which the next write rolls back.
+            let crashed = crate::write::append::generate_instant_time().await;
+            put_timeline_file(&writer, &format!("{crashed}.commit.requested")).await;
+            put_timeline_file(&writer, &format!("{crashed}.inflight")).await;
+            writer.append([rows("ny", &[("c", 3)])]).await.unwrap();
+
+            let planned_before = Table::new(path).await.unwrap();
+            let planned_after = Table::new(path).await.unwrap();
+            assert_eq!(
+                planned_before.timeline.listed.rollbacks_and_restores.len(),
+                1
+            );
+            let snapshot = planned(&planned_before).await;
+            assert_eq!(snapshot.len(), 2, "{snapshot:?}");
+
+            let timeline = dir.path().join(".hoodie/timeline");
+            for entry in std::fs::read_dir(&timeline).unwrap() {
+                let path = entry.unwrap().path();
+                if path.to_string_lossy().contains(".rollback") {
+                    std::fs::remove_file(path).unwrap();
+                }
+            }
+            for handle in [&planned_before, &planned_after] {
+                assert_eq!(planned(handle).await, snapshot);
+                handle
+                    .read_metadata_table_files_partition_arrow(&[])
+                    .await
+                    .expect("the metadata table still serves the snapshot");
             }
         }
     }

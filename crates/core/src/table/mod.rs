@@ -96,9 +96,8 @@ pub struct Table {
     /// Shared across clones via `Arc`; [`Table::clear_read_caches`] gives this
     /// handle a fresh cell, so a handle that writes reopens the metadata table
     /// and sees its own delta commits while clones keep the one that matches
-    /// their timeline. Holds the reason instead when the metadata table cannot
-    /// serve this handle's snapshot, so later reads do not list it again.
-    cached_metadata_table: Arc<OnceCell<std::result::Result<Table, String>>>,
+    /// their timeline.
+    cached_metadata_table: Arc<OnceCell<Table>>,
     /// Cached file stats estimator. Materialized on first successful call to
     /// [`Table::get_or_init_estimator`]. Failed or inapplicable attempts do not
     /// populate the cache, allowing later calls with newer timestamps to retry.
@@ -164,29 +163,25 @@ impl Table {
     /// Get or initialize the cached metadata table instance.
     ///
     /// Returns `Ok(&Table)` if metadata table is successfully created or was already cached.
-    /// The instance is created once and reused until [`Self::clear_read_caches`], and is
-    /// held to this table's snapshot (see [`Self::pin_metadata_table_to_snapshot`]).
+    /// The instance is created once and reused until [`Self::clear_read_caches`].
     pub(crate) async fn get_or_init_metadata_table(&self) -> Result<&Table> {
         self.cached_metadata_table
             .get_or_try_init(|| async {
                 log::debug!("Initializing cached metadata table instance");
-                let mut mdt = self.new_metadata_table().await?;
-                Ok::<_, CoreError>(match self.pin_metadata_table_to_snapshot(&mut mdt).await? {
-                    None => Ok(mdt),
-                    Some(refusal) => {
-                        log::warn!("{refusal}; reads of this table list storage instead");
-                        Err(refusal)
-                    }
-                })
+                self.new_metadata_table().await
             })
-            .await?
-            .as_ref()
-            .map_err(|refusal| CoreError::MetadataTable(refusal.clone()))
+            .await
     }
 
-    /// Whether this handle's metadata table refused to serve its snapshot.
-    pub(crate) fn metadata_table_refused(&self) -> bool {
-        matches!(self.cached_metadata_table.get(), Some(Err(_)))
+    /// The metadata table with its timeline as it is in storage now: the cached
+    /// instance, with its timeline reloaded unless this call opens it.
+    pub(crate) async fn metadata_table_now(&self) -> Result<Table> {
+        let reload = self.cached_metadata_table.initialized();
+        let mut mdt = self.get_or_init_metadata_table().await?.clone();
+        if reload {
+            mdt.timeline.reload_completed_commits().await?;
+        }
+        Ok(mdt)
     }
 
     /// Drop the metadata-table handle and the file-stats sample, after the
@@ -749,16 +744,14 @@ impl Table {
             FilePruner::empty()
         };
 
-        // Use cached metadata table instance if enabled
+        // The metadata table as it is in storage now, if enabled
         let metadata_table = if self.is_metadata_table_enabled() {
-            match self.get_or_init_metadata_table().await {
+            match self.metadata_table_now().await {
                 Ok(mdt) => Some(mdt),
                 Err(e) => {
-                    if !self.metadata_table_refused() {
-                        log::warn!(
-                            "Failed to create metadata table, falling back to storage listing: {e}"
-                        );
-                    }
+                    log::warn!(
+                        "Failed to create metadata table, falling back to storage listing: {e}"
+                    );
                     None
                 }
             }
@@ -773,15 +766,20 @@ impl Table {
         // Built here rather than inside the view: it needs the data table's
         // timeline as well as the metadata table's, and only this scope holds
         // both.
-        let valid_instants = match metadata_table {
-            Some(mdt) => Some(self.valid_instant_timestamps(mdt).await?),
+        let valid_instants = match &metadata_table {
+            Some(mdt) => match self.metadata_table_past_snapshot(mdt).await? {
+                Some(reason) => {
+                    log::warn!("{reason}; listing storage for this plan");
+                    None
+                }
+                None => Some(self.valid_instant_timestamps(mdt).await?),
+            },
             None => None,
         };
-        let metadata_listing = match (metadata_table, valid_instants.as_ref()) {
+        let metadata_listing = match (&metadata_table, valid_instants.as_ref()) {
             (Some(table), Some(valid_instants)) => Some(crate::table::fs_view::MetadataListing {
                 table,
                 valid_instants,
-                list_storage_on_read_error: self.metadata_table_past_snapshot(table),
             }),
             _ => None,
         };
@@ -1653,8 +1651,7 @@ impl Table {
         let partition_schema = self.get_partition_schema().await.ok()?;
         let hudi_configs = self.hudi_configs.as_ref();
         let partition_pruner = PartitionPruner::new(&[], &partition_schema, hudi_configs).ok()?;
-        let mdt = self.get_or_init_metadata_table().await.ok()?;
-        let valid = self.valid_instant_timestamps(mdt).await.ok()?;
+        let (mdt, valid) = self.metadata_table_as_of_snapshot().await.ok()?;
         let records = mdt
             .fetch_files_partition_records(&partition_pruner, &valid)
             .await
