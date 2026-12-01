@@ -137,6 +137,26 @@ struct VectorizedPositionMerge {
     budget: u64,
 }
 
+/// Bytes [`reconcile_batch_to_schema`] copies out of `batch`: each column whose
+/// type differs from `target`'s, at the target type's width when it has one.
+fn reconcile_copy_bytes(batch: &RecordBatch, target: &arrow_schema::Schema) -> usize {
+    let schema = batch.schema();
+    target
+        .fields()
+        .iter()
+        .filter_map(|field| {
+            let (i, source) = schema.column_with_name(field.name())?;
+            (source.data_type() != field.data_type()).then(|| {
+                let column = batch.column(i);
+                field
+                    .data_type()
+                    .primitive_width()
+                    .map_or(column.get_array_memory_size(), |w| column.len() * w)
+            })
+        })
+        .sum()
+}
+
 /// Bytes charged for each kept log record on top of its batch: its position,
 /// and its share of the position list at the list's largest, while it is being
 /// built.
@@ -463,11 +483,25 @@ impl PositionBasedFileGroupRecordBuffer {
             }),
             PositionMergeBlock::Delete { .. } => true,
         });
-        if !complete {
+        // The position list holds each data batch reconciled to the merge
+        // schema; a batch that needs a cast is a second copy beside the kept one.
+        let copies: usize = vectorized
+            .blocks
+            .iter()
+            .map(|block| match block {
+                PositionMergeBlock::Data { batches, .. } => batches
+                    .iter()
+                    .map(|b| reconcile_copy_bytes(b, target_schema))
+                    .sum(),
+                PositionMergeBlock::Delete { .. } => 0,
+            })
+            .sum();
+        if !complete || (vectorized.bytes + copies) as u64 > vectorized.budget {
             self.leave_position_merge()?;
             return Ok(false);
         }
         let vectorized = self.vectorized.as_mut().expect("checked above");
+        vectorized.bytes += copies;
         let total: usize = vectorized
             .blocks
             .iter()
@@ -2462,6 +2496,76 @@ mod tests {
             assert!(matches!(by_key, CoreError::Unsupported(_)), "{by_key}");
             assert_eq!(by_position.unwrap_err().to_string(), by_key.to_string());
         }
+    }
+
+    /// The kept bytes count a log batch as written, but the position list holds
+    /// its copy reconciled to the merge schema. A promotion (a `ts` written as
+    /// int and read as long) makes that copy larger, and a block whose copy
+    /// takes the kept bytes past the hard cap goes to the record map.
+    #[test]
+    fn vectorized_merge_counts_the_reconciled_copy_against_the_hard_cap() {
+        let rows = 4096usize;
+        let block = || {
+            let keys: Vec<String> = (0..rows).map(|i| format!("k{i}")).collect();
+            let batch = RecordBatch::try_new(
+                Arc::new(Schema::new(vec![
+                    Field::new("_hoodie_record_key", DataType::Utf8, false),
+                    Field::new("counter", DataType::Int32, false),
+                    Field::new("ts", DataType::Int32, false),
+                ])),
+                vec![
+                    Arc::new(StringArray::from(keys)),
+                    Arc::new(Int32Array::from(vec![7; rows])),
+                    Arc::new(Int32Array::from(vec![9; rows])),
+                ],
+            )
+            .unwrap();
+            let positions: Vec<u64> = (0..rows as u64).collect();
+            let mut header = HashMap::new();
+            header.insert(
+                BlockMetadataKey::InstantTime,
+                "20240101000001000".to_string(),
+            );
+            header.insert(
+                BlockMetadataKey::RecordPositions,
+                encode_positions(&positions),
+            );
+            header.insert(
+                BlockMetadataKey::BaseFileInstantTimeOfRecordPositions,
+                BASE_INSTANT.to_string(),
+            );
+            LogBlock::new(
+                LogFormatVersion::V1,
+                BlockType::ParquetData,
+                header,
+                LogBlockContent::Records(RecordBatches::new_with_data_batches(vec![batch])),
+                HashMap::new(),
+            )
+        };
+        let mut probe = build_buffer_with_reader_config(&[(CONFIG_MAX_PEAK_MEMORY, "1073741824")]);
+        probe.process_data_block(&mut block()).unwrap();
+        assert!(probe.vectorized.is_some());
+        let kept = probe.current_in_memory_bytes() as usize;
+        // The reconciled `ts` takes eight bytes a row; half of that over the kept
+        // bytes is a cap the block as written fits under and its copy does not.
+        let cap = (kept + rows * 8 / 2).to_string();
+        let mut buffer = build_buffer_with_reader_config(&[(CONFIG_MAX_PEAK_MEMORY, cap.as_str())]);
+        buffer.process_data_block(&mut block()).unwrap();
+        assert!(buffer.vectorized.is_some(), "the block as written fits");
+        let merged = buffer.merge_base_batch(&base_batch(&[("k0", 0, 1)]), &schema());
+        #[cfg(feature = "spill-rocksdb")]
+        {
+            merged.unwrap();
+            assert!(
+                buffer.vectorized.is_none(),
+                "the reconciled copy takes the block past the cap"
+            );
+        }
+        #[cfg(not(feature = "spill-rocksdb"))]
+        assert!(
+            matches!(merged, Err(CoreError::Unsupported(_))) || buffer.vectorized.is_none(),
+            "the reconciled copy takes the block past the cap"
+        );
     }
 
     /// A block under the hard cap is still merged vectorized.
