@@ -916,16 +916,15 @@ impl BaseHoodieLogRecordReader {
         };
         keep("_hoodie_is_deleted");
         keep("_hoodie_operation");
-        for key in [
-            "hoodie.payload.delete.field",
-            "hoodie.record.merge.property.hoodie.payload.delete.field",
-        ] {
-            if let Some(field) = self.reader_context.table_config.get(key) {
-                keep(field);
-            }
-            if let Some(field) = self.reader_context.hoodie_reader_config.get(key) {
-                keep(field);
-            }
+        // The delete context also synthesizes a legacy payload's marker on tables
+        // below version 9, which no config key names.
+        if let Some((field, _)) = self
+            .reader_context
+            .schema_handler
+            .delete_context()
+            .and_then(|d| d.custom_delete_marker.as_ref())
+        {
+            keep(field);
         }
         Some(Arc::new(columns))
     }
@@ -2462,6 +2461,67 @@ mod tests {
             merge_upsert_us: 0,
             merge_insert_us: 0,
         }
+    }
+
+    /// A v8 table on `AWSDmsAvroPayload` marks deletes with `Op = 'D'`, a marker
+    /// the delete context synthesizes from the payload class. The narrowed decode
+    /// keeps `Op` even when the base file's schema, and so the merge schema,
+    /// lacks it, or a log delete would decode without its marker.
+    #[test]
+    fn log_projection_keeps_the_delete_marker_the_delete_context_resolves() {
+        use crate::file_group::reader_v2::schema_handler::FileGroupReaderSchemaHandler;
+        use arrow_schema::{DataType, Field, Schema};
+
+        let mut ctx = ReaderContext::empty();
+        for (k, v) in [
+            ("hoodie.table.version", "8"),
+            (
+                "hoodie.compaction.payload.class",
+                "org.apache.hudi.common.model.AWSDmsAvroPayload",
+            ),
+            ("hoodie.table.recordkey.fields", "id"),
+            ("hoodie.table.ordering.fields", "ts"),
+        ] {
+            ctx.table_config.insert(k.to_string(), v.to_string());
+        }
+        ctx.rebuild_record_context(String::new());
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("_hoodie_record_key", DataType::Utf8, false),
+            Field::new("id", DataType::Utf8, false),
+            Field::new("ts", DataType::Int64, false),
+            Field::new("val", DataType::Utf8, true),
+        ]));
+        let mut handler = FileGroupReaderSchemaHandler::new()
+            .with_table_schema(schema.clone())
+            .with_data_schema(schema)
+            .with_requested_schema(Arc::new(Schema::new(vec![Field::new(
+                "val",
+                DataType::Utf8,
+                true,
+            )])));
+        let key_field = ctx.record_key_field().to_string();
+        let ordering = ctx.record_context.ordering_field_names.clone();
+        handler
+            .prepare_required_schema(
+                true,
+                &[key_field],
+                &ordering,
+                &ctx.table_config,
+                false,
+                "EVENT_TIME_ORDERING",
+            )
+            .unwrap();
+        ctx.schema_handler = handler;
+        let mut reader = reader_with(false, None);
+        reader.reader_context = Arc::new(ctx);
+
+        let projection = reader
+            .log_projection()
+            .expect("a merge schema narrows the decode");
+        assert!(
+            projection.iter().any(|c| c == "Op"),
+            "projection {projection:?} must keep the delete marker"
+        );
     }
 
     fn a_row_filter_builder() -> crate::storage::RowFilterBuilder {
