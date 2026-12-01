@@ -664,12 +664,13 @@ impl Table {
     /// only log blocks, so neither changes a base file a read takes.
     pub(crate) async fn metadata_table_past_snapshot(&self, mdt: &Table) -> Result<Option<String>> {
         let listed = &self.timeline.listed;
-        let Some(latest) = listed.latest.as_deref() else {
-            return Ok(None);
-        };
+        let latest = listed.latest.as_deref();
+        // With no data instant listed the snapshot is empty, and every instant
+        // but the metadata table's own sentinel commits is past it.
         let unseen = |timestamp: &str| {
             !timestamp.starts_with(SOLO_COMMIT_TIMESTAMP)
-                && (timestamp > latest || listed.pending.contains(timestamp))
+                && latest
+                    .is_none_or(|latest| timestamp > latest || listed.pending.contains(timestamp))
         };
         let timeline = &mdt.timeline;
         let bound = timeline
@@ -702,7 +703,8 @@ impl Table {
             )));
         }
 
-        let Some(earliest) = timeline.earliest_active_instant.as_deref() else {
+        let (Some(earliest), Some(latest)) = (timeline.earliest_active_instant.as_deref(), latest)
+        else {
             return Ok(None);
         };
         let mut archived = earliest > latest;
@@ -2176,6 +2178,32 @@ mod tests {
                 before,
                 "the append came after the handle's snapshot"
             );
+        }
+
+        /// A handle opened on an empty table does not read a metadata table
+        /// compacted after later appends: the compaction's base file holds what
+        /// the empty snapshot cannot see.
+        #[tokio::test]
+        async fn a_handle_opened_on_an_empty_table_does_not_read_a_later_metadata_compaction() {
+            let dir = tempfile::tempdir().unwrap();
+            Table::create(dir.path().to_str().unwrap())
+                .with_table_name("t")
+                .with_record_key_fields(["id"])
+                .with_partition_fields(["city"])
+                .with_ordering_fields(["ts"])
+                .create()
+                .await
+                .unwrap();
+            let handle = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+            let mut writer =
+                Table::new_with_options(dir.path().to_str().unwrap(), [(MAX_DELTA_COMMITS, "1")])
+                    .await
+                    .unwrap();
+            writer.append([rows("sf", &[("a", 1)])]).await.unwrap();
+            writer.append([rows("ny", &[("b", 2)])]).await.unwrap();
+
+            let err = metadata_files_partition_error(&handle).await;
+            assert!(matches!(err, CoreError::MetadataTable(_)), "{err}");
         }
 
         /// A handle opened after the same history plans the latest snapshot
