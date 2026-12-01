@@ -326,6 +326,13 @@ pub(crate) fn resolve_storage_env_vars(storage_options: &mut HashMap<String, Str
     }
 }
 
+/// Files a timeline listing may hold and still be taken as one LIST page. S3
+/// and GCS return at most 1,000 keys a page, subdirectories included, and fetch
+/// pages one after another, so a newer file on a later page says nothing about
+/// what an earlier page missed. Half a page leaves room for keys the count
+/// skips (`.crc` files, subdirectories).
+const LIST_SINGLE_PAGE_FILES: usize = 500;
+
 impl OptionResolver {
     /// Create a new [OptionResolver] with the given base URI.
     pub fn new(base_uri: &str) -> Self {
@@ -419,8 +426,10 @@ impl OptionResolver {
         // header, in whole seconds, while a LIST can report milliseconds (GCS,
         // MinIO, R2), so both are compared at whole seconds, where equal times
         // are ambiguous and do not count. A store that keeps no last-modified
-        // time reports the Unix epoch, which orders nothing.
+        // time reports the Unix epoch, which orders nothing. A listing that may
+        // span pages is not one snapshot: see [`LIST_SINGLE_PAGE_FILES`].
         if properties_last_modified <= DateTime::UNIX_EPOCH
+            || files.len() >= LIST_SINGLE_PAGE_FILES
             || latest_modified
                 .is_none_or(|latest| latest.timestamp() <= properties_last_modified.timestamp())
         {
@@ -1553,6 +1562,31 @@ mod tests {
                  taken before the properties rewrite must be listed again: {timeline_lists:?}"
             );
         }
+    }
+
+    /// A timeline long enough to span LIST pages is listed again: its pages are
+    /// fetched one after another, so a newer file on a later page says nothing
+    /// about a migrated file an earlier page missed.
+    #[tokio::test]
+    async fn test_build_lists_again_a_timeline_that_may_span_pages() {
+        let base_uri = table_with_settled_properties(hudi_test::SampleTable::V8Nonpartitioned);
+        let timeline = PathBuf::from(&base_uri).join(".hoodie/timeline");
+        for i in 0..LIST_SINGLE_PAGE_FILES {
+            std::fs::write(timeline.join(format!("not_an_instant_{i}")), b"").unwrap();
+        }
+        let recording = record_storage_requests(REQUEST_DELAY, false);
+        let table = TableBuilder::from_base_uri(&base_uri)
+            .build()
+            .await
+            .unwrap();
+        let timeline_lists = recording
+            .log
+            .matching(RequestKind::List, ".hoodie/timeline");
+        drop(recording);
+
+        assert_eq!(timeline_lists.len(), 2, "{timeline_lists:?}");
+        assert!(!table.timeline.completed_commits.is_empty());
+        assert_timeline_as_listed_on_open(&table).await;
     }
 
     /// A listing whose files are stamped no later than `hoodie.properties`, as
