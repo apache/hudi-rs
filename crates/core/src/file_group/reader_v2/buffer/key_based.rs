@@ -6645,8 +6645,17 @@ mod tests {
 
     /// A COMMIT_TIME buffer over [`nb_schema`].
     fn build_partial_buffer() -> KeyBasedFileGroupRecordBuffer {
+        build_partial_buffer_with(&[])
+    }
+
+    /// [`build_partial_buffer`] with extra reader config entries.
+    fn build_partial_buffer_with(reader_config: &[(&str, &str)]) -> KeyBasedFileGroupRecordBuffer {
         let merge_mode = "COMMIT_TIME_ORDERING";
         let mut ctx = ReaderContext::empty();
+        for (k, v) in reader_config {
+            ctx.hoodie_reader_config
+                .insert((*k).to_string(), (*v).to_string());
+        }
         ctx.table_config.insert(
             HudiTableConfig::OrderingFields.as_ref().to_string(),
             "a".to_string(),
@@ -7185,6 +7194,61 @@ mod tests {
             ],
             "k1: a overlaid from partial log block, b kept from base; k2 passthrough"
         );
+    }
+
+    /// A partial-block record and a full-block record winning rows of the same
+    /// base batch: the partial one keeps the base value of the column it omits
+    /// and the full one replaces its row. Also through the spill tier, where each
+    /// reloaded record carries a schema of its own.
+    #[test]
+    fn test_partial_and_full_records_win_rows_of_one_base_batch() {
+        let mut configs: Vec<&[(&str, &str)]> = vec![&[]];
+        if cfg!(feature = "spill-rocksdb") {
+            configs.push(&[("hoodie.memory.merge.max.size", "1024")]);
+        }
+        for reader_config in configs {
+            let mut buffer = build_partial_buffer_with(reader_config);
+            for (batch, instant) in [
+                (nb_base(&[("k1", 77, Some(88))]), "i1"),
+                (nb_narrow_batch("k2", 99), "i2"),
+                (nb_base(&[("k3", 66, Some(67))]), "i3"),
+                (nb_narrow_batch("k4", 55), "i4"),
+            ] {
+                buffer
+                    .process_data_block(&mut make_data_block(batch, instant))
+                    .unwrap();
+            }
+            assert_eq!(buffer.merge_map_spilled(), !reader_config.is_empty());
+            let schema = nb_schema();
+            buffer.set_base_file_source(Box::new(arrow_array::RecordBatchIterator::new(
+                vec![Ok(nb_base(&[
+                    ("k1", 1, Some(2)),
+                    ("k2", 3, Some(4)),
+                    ("k3", 5, Some(6)),
+                    ("k4", 7, Some(8)),
+                ]))]
+                .into_iter(),
+                schema.clone(),
+            )));
+            let iter = new_buffered_test(
+                buffer,
+                schema.clone(),
+                schema.clone(),
+                None,
+                DEFAULT_BATCH_SIZE,
+            );
+            let c = arrow::compute::concat_batches(&schema, &drain_streaming(iter)).unwrap();
+            assert_eq!(
+                nb_rows(&c),
+                vec![
+                    ("k1".to_string(), Some(77), Some(88)),
+                    ("k2".to_string(), Some(99), Some(4)),
+                    ("k3".to_string(), Some(66), Some(67)),
+                    ("k4".to_string(), Some(55), Some(8)),
+                ],
+                "reader config {reader_config:?}"
+            );
+        }
     }
 
     /// Partial-update + delete: a key with a buffered partial update that then
