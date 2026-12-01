@@ -1901,6 +1901,189 @@ mod tests {
         assert!(!vectorized.iter().any(|(k, _, _)| k == "k2" || k == "k5"));
     }
 
+    /// The three merges also agree under event-time ordering on a string, a double
+    /// and a two-field ordering: an older log record loses to the base row, a tie
+    /// goes to the log, and a later but lower-ordered log record loses the fold.
+    #[test]
+    fn vectorized_merge_event_time_matches_other_merges_for_non_integer_orderings() {
+        use arrow_array::{ArrayRef, Float64Array};
+
+        fn strings(ranks: &[i64]) -> ArrayRef {
+            Arc::new(StringArray::from(
+                ranks.iter().map(|v| format!("{v:02}")).collect::<Vec<_>>(),
+            ))
+        }
+        // Each case turns an integer rank into its ordering columns, so one
+        // scenario serves every type.
+        type Case = (&'static str, Vec<Field>, fn(&[i64]) -> Vec<ArrayRef>);
+        let cases: Vec<Case> = vec![
+            ("ts", vec![Field::new("ts", DataType::Utf8, false)], |r| {
+                vec![strings(r)]
+            }),
+            (
+                "ts",
+                vec![Field::new("ts", DataType::Float64, false)],
+                |r| {
+                    vec![Arc::new(Float64Array::from(
+                        r.iter().map(|v| *v as f64 + 0.5).collect::<Vec<_>>(),
+                    ))]
+                },
+            ),
+            (
+                "major,ts",
+                vec![
+                    Field::new("major", DataType::Int64, false),
+                    Field::new("ts", DataType::Utf8, false),
+                ],
+                |r| vec![Arc::new(Int64Array::from(vec![1i64; r.len()])), strings(r)],
+            ),
+        ];
+        for (ordering_fields, ordering_columns, ordering_of) in cases {
+            let mut fields = vec![
+                Field::new("_hoodie_record_key", DataType::Utf8, false),
+                Field::new("counter", DataType::Int32, false),
+            ];
+            fields.extend(ordering_columns);
+            let table = Arc::new(Schema::new(fields.clone()));
+            let batch_of = |rows: &[(&str, i32, i64)], start: Option<u64>| {
+                let mut fields = fields.clone();
+                let mut columns: Vec<ArrayRef> = vec![
+                    Arc::new(StringArray::from(
+                        rows.iter().map(|r| r.0).collect::<Vec<_>>(),
+                    )),
+                    Arc::new(Int32Array::from(
+                        rows.iter().map(|r| r.1).collect::<Vec<_>>(),
+                    )),
+                ];
+                columns.extend(ordering_of(&rows.iter().map(|r| r.2).collect::<Vec<_>>()));
+                if let Some(start) = start {
+                    fields.push(Field::new(
+                        ROW_INDEX_TEMPORARY_COLUMN_NAME,
+                        DataType::Int64,
+                        false,
+                    ));
+                    columns.push(Arc::new(Int64Array::from(
+                        (0..rows.len() as i64)
+                            .map(|i| start as i64 + i)
+                            .collect::<Vec<_>>(),
+                    )));
+                }
+                RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap()
+            };
+            let block_of = |rows: &[(&str, i32, i64)], positions: &[u64], instant: &str| {
+                let mut header = HashMap::new();
+                header.insert(BlockMetadataKey::InstantTime, instant.to_string());
+                header.insert(
+                    BlockMetadataKey::RecordPositions,
+                    encode_positions(positions),
+                );
+                header.insert(
+                    BlockMetadataKey::BaseFileInstantTimeOfRecordPositions,
+                    BASE_INSTANT.to_string(),
+                );
+                LogBlock::new(
+                    LogFormatVersion::V1,
+                    BlockType::ParquetData,
+                    header,
+                    LogBlockContent::Records(RecordBatches::new_with_data_batches(vec![batch_of(
+                        rows, None,
+                    )])),
+                    HashMap::new(),
+                )
+            };
+            let run = |way: MergeWay| -> Vec<(String, i32)> {
+                let mut buffer = build_buffer_for(
+                    table.clone(),
+                    "EVENT_TIME_ORDERING",
+                    &[("hoodie.table.ordering.fields", ordering_fields)],
+                    &[],
+                );
+                if matches!(way, MergeWay::RecordKey) {
+                    buffer.vectorized = None;
+                    buffer.fallback_to_key_based().unwrap();
+                }
+                // Base rows all rank 5. Commit 1: k1 older, k2 tied, k3 and k7
+                // newer, and an update past the base (k40). Commit 2: k7 again
+                // but older than commit 1's, k12 older than its base row, k15
+                // newer.
+                let mut update1 = block_of(
+                    &[
+                        ("k1", 100, 3),
+                        ("k2", 200, 5),
+                        ("k3", 300, 9),
+                        ("k7", 700, 9),
+                        ("k40", 4000, 1),
+                    ],
+                    &[1, 2, 3, 7, 40],
+                    "20240101000001000",
+                );
+                buffer.process_data_block(&mut update1).unwrap();
+                let mut update2 = block_of(
+                    &[("k7", 777, 6), ("k12", 1200, 1), ("k15", 1500, 8)],
+                    &[7, 12, 15],
+                    "20240101000002000",
+                );
+                buffer.process_data_block(&mut update2).unwrap();
+                match way {
+                    MergeWay::Vectorized => assert!(buffer.vectorized.is_some()),
+                    MergeWay::PositionMap => buffer.leave_position_merge().unwrap(),
+                    MergeWay::RecordKey => {
+                        assert_eq!(buffer.get_buffer_type(), BufferType::KeyBasedMerge)
+                    }
+                }
+                let keys: Vec<String> = (0..20).map(|i| format!("k{i}")).collect();
+                let rows: Vec<(&str, i32, i64)> = keys
+                    .iter()
+                    .enumerate()
+                    .map(|(i, k)| (k.as_str(), i as i32, 5))
+                    .collect();
+                let mut all: Vec<RecordBatch> = Vec::new();
+                for (range, start) in [(0..10, 0u64), (10..15, 10), (15..20, 15)] {
+                    let batch = batch_of(&rows[range], Some(start));
+                    if let Some(out) = buffer.merge_base_batch(&batch, &table).unwrap() {
+                        all.push(out);
+                    }
+                }
+                while let Some(b) = buffer.drain_log_only_inserts(&table).unwrap() {
+                    all.push(b);
+                }
+                let merged = arrow_select::concat::concat_batches(&table, &all).unwrap();
+                let keys = merged
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .unwrap();
+                let counters = merged
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap();
+                let mut out: Vec<(String, i32)> = (0..merged.num_rows())
+                    .map(|i| (keys.value(i).to_string(), counters.value(i)))
+                    .collect();
+                out.sort();
+                out
+            };
+            let vectorized = run(MergeWay::Vectorized);
+            assert_eq!(vectorized, run(MergeWay::PositionMap), "{ordering_fields}");
+            assert_eq!(vectorized, run(MergeWay::RecordKey), "{ordering_fields}");
+            for (key, counter) in [
+                ("k1", 1),
+                ("k2", 200),
+                ("k3", 300),
+                ("k7", 700),
+                ("k12", 12),
+                ("k15", 1500),
+                ("k40", 4000),
+            ] {
+                assert!(
+                    vectorized.contains(&(key.to_string(), counter)),
+                    "{ordering_fields}: ({key}, {counter}) in {vectorized:?}"
+                );
+            }
+        }
+    }
+
     /// Under event-time ordering the vectorized merge returns what the position map
     /// and the key merge return: base rows that outrank the log stay, ties go to
     /// the log, a later but lower-ordered log record loses the fold, and a delete
