@@ -460,8 +460,8 @@ impl Storage {
     /// The first window is fetched here, by range, and the response also says
     /// how large the file is, which saves the size lookup the other open starts
     /// with. A missing file fails here as it would there. Any other refusal (an
-    /// empty file has no byte 0), or a response that is not the window asked
-    /// for, falls back to that lookup. A caller that starts elsewhere, such as
+    /// empty file has no byte 0), a response that is not the window asked for,
+    /// or a reported size equal to the window, falls back to that lookup. A caller that starts elsewhere, such as
     /// an HFile's trailer, would pay for a window it does not read, and uses the
     /// other open.
     pub async fn get_streaming_storage_reader_from_start(
@@ -480,11 +480,12 @@ impl Storage {
         match obj_store.get_opts(&obj_path, first).await {
             Ok(result) => {
                 // The window is trusted only when it is the start of the file
-                // and the file's size came with it, so a store that reports
-                // the range's length as the file's cannot cut the walk short.
+                // and the file's size came with it. A size equal to the window
+                // is also what a store that reports the range's length as the
+                // file's returns, so that size is looked up instead.
                 let obj_meta = result.meta.clone();
                 let expected = 0..window_size.min(obj_meta.size);
-                if result.range == expected {
+                if result.range == expected && obj_meta.size != window_size {
                     match result.bytes().await {
                         Ok(window) if window.len() as u64 == expected.end => {
                             return Ok(StorageReader::new_streaming_with_first_window(
@@ -506,9 +507,10 @@ impl Storage {
                     }
                 } else {
                     log::debug!(
-                        "'{relative_path}' answered {:?} for its first window of \
-                         {expected:?}; looking its size up instead",
-                        result.range
+                        "'{relative_path}' answered {:?} of size {} for its first \
+                         window of {expected:?}; looking its size up instead",
+                        result.range,
+                        obj_meta.size
                     );
                 }
             }
@@ -745,6 +747,25 @@ mod tests {
             let read = reader.read_bytes(content.len() as u64).await.unwrap();
             assert_eq!(read.as_ref(), content.as_slice(), "window {window}");
         }
+
+        // A store that reports the range's length as the file's size: the
+        // reader looks the size up rather than stop at the first window.
+        let (store, counts) =
+            CountingObjectStore::new(Arc::new(object_store::local::LocalFileSystem::new()));
+        store.report_range_len_as_size();
+        let configs = Arc::new(HudiConfigs::new([
+            (HudiTableConfig::BasePath.as_ref(), base_url.as_str()),
+            (crate::storage::reader::CONFIG_DFS_BUFFER_MAX_SIZE, "64"),
+        ]));
+        let storage = Storage::new_with_object_store(base_url.clone(), store, configs);
+        let mut reader = storage
+            .get_streaming_storage_reader_from_start("log")
+            .await
+            .unwrap();
+        assert_eq!(reader.file_len(), content.len() as u64);
+        assert_eq!(counts.heads(), 1);
+        let read = reader.read_bytes(content.len() as u64).await.unwrap();
+        assert_eq!(read.as_ref(), content.as_slice());
 
         let (storage, counts) = open("4096");
         let reader = storage
