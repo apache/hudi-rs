@@ -558,8 +558,11 @@ impl Table {
                 &mdt.timeline.listed.rollbacks_and_restores,
             )
             .await?;
-        if let Some(latest) = listed.latest.as_deref() {
-            valid.retain(|instant| instant.as_str() <= latest);
+        match listed.latest.as_deref() {
+            Some(latest) => valid.retain(|instant| instant.as_str() <= latest),
+            // An empty data timeline is an empty snapshot: only the metadata
+            // table's own sentinel commits, which no data instant made, are in it.
+            None => valid.retain(|instant| instant.starts_with(SOLO_COMMIT_TIMESTAMP)),
         }
         Ok(valid)
     }
@@ -2142,6 +2145,36 @@ mod tests {
             assert_eq!(
                 handle.metadata_table_past_snapshot(&mdt).await.unwrap(),
                 None
+            );
+        }
+
+        /// A handle opened on a table with no commits reads the metadata table as
+        /// an empty snapshot, so another handle's first append, and the
+        /// partition it adds, stay out of its reads.
+        #[tokio::test]
+        async fn a_handle_opened_on_an_empty_table_reads_no_later_append() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut writer = Table::create(dir.path().to_str().unwrap())
+                .with_table_name("t")
+                .with_record_key_fields(["id"])
+                .with_partition_fields(["city"])
+                .with_ordering_fields(["ts"])
+                .create()
+                .await
+                .unwrap();
+            let handle = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+            let before = handle
+                .read_metadata_table_files_partition_arrow(&[])
+                .await
+                .unwrap();
+            writer.append([rows("sf", &[("a", 1)])]).await.unwrap();
+            assert_eq!(
+                handle
+                    .read_metadata_table_files_partition_arrow(&[])
+                    .await
+                    .unwrap(),
+                before,
+                "the append came after the handle's snapshot"
             );
         }
 
