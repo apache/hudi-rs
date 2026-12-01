@@ -338,7 +338,21 @@ impl OptionResolver {
             .unwrap_or_else(|_| PathBuf::from("/etc/hudi/conf"))
             .join("hudi-defaults.conf");
 
-        if let Ok(bytes) = std::fs::read(&global_config_path)
+        // On a tokio runtime the read goes to the blocking pool, so a slow
+        // config mount cannot stall a worker; a caller with no runtime reads in
+        // place.
+        let read = match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                let path = global_config_path.clone();
+                runtime
+                    .spawn_blocking(move || std::fs::read(path))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+            }
+            Err(_) => std::fs::read(&global_config_path).ok(),
+        };
+        if let Some(bytes) = read
             && let Ok(global_configs) = parse_data_for_options(&bytes.into(), " \t=")
         {
             for (key, value) in global_configs {
@@ -572,6 +586,23 @@ mod tests {
                 "{config} must be reachable by key lookup for the table-level filter to see it"
             );
         }
+    }
+
+    /// A caller with no tokio runtime still gets `hudi-defaults.conf`.
+    #[test]
+    #[serial(env_vars)]
+    fn test_hudi_defaults_are_read_without_a_tokio_runtime() {
+        unsafe {
+            std::env::set_var(HUDI_CONF_DIR, "tests/data/hudi_conf_dir");
+        }
+        let mut options = HashMap::new();
+        futures::executor::block_on(OptionResolver::imbue_global_hudi_configs_if_absent(
+            &mut options,
+        ));
+        unsafe {
+            std::env::remove_var(HUDI_CONF_DIR);
+        }
+        assert_eq!(options["hoodie.database.name"], "tmpdb");
     }
 
     /// `hudi-defaults.conf` is read as a local file, so a relative
