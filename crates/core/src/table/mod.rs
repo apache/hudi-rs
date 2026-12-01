@@ -4103,36 +4103,48 @@ mod tests {
     /// and loses on ordering to its first, which holds `ts` and `a`; the fold
     /// must still take `b` from the loser, so a read projected to `b` sees
     /// `b-low`, not the base file's `b-init`. `k2` folds the other way round.
+    /// With the spill tier, a 1 KiB merge budget spills every record, so the
+    /// partial mark has to survive the round trip.
     #[tokio::test]
     async fn test_v2_projected_read_folds_a_partial_update_covering_the_projection() {
         use crate::config::read::HudiReadConfig;
         use hudi_test::QuickstartTripsTable;
 
-        let table = Table::new(&QuickstartTripsTable::MorPartialUpdateEventTime.path_to_mor_avro())
+        let mut budgets: Vec<Vec<(&str, &str)>> = vec![vec![]];
+        if cfg!(feature = "spill-rocksdb") {
+            budgets.push(vec![("hoodie.memory.merge.max.size", "1024")]);
+        }
+        for budget in budgets {
+            let table = Table::new_with_options(
+                &QuickstartTripsTable::MorPartialUpdateEventTime.path_to_mor_avro(),
+                budget.clone(),
+            )
             .await
             .unwrap();
-        let options = ReadOptions::new()
-            .with_hudi_option(HudiReadConfig::FileGroupReaderVersion.as_ref(), "2");
-        let full = table.read(&options).await.unwrap();
-        let key = MetaField::RecordKey.as_ref().to_string();
-        assert_eq!(
-            sorted_rows(&full, &[key.clone(), "a".to_string(), "b".to_string()]),
-            vec!["k1|a-high|b-low", "k2|a-low|b-high"]
-        );
-        for projection in [
-            vec!["b".to_string()],
-            vec![key.clone(), "b".to_string()],
-            vec![key.clone(), "a".to_string()],
-            vec![key.clone(), "a".to_string(), "b".to_string()],
-        ] {
-            assert_projection_matches_full_read(
-                &table,
-                &options,
-                &full,
-                &projection,
-                "partial update",
-            )
-            .await;
+            let options = ReadOptions::new()
+                .with_hudi_option(HudiReadConfig::FileGroupReaderVersion.as_ref(), "2");
+            let full = table.read(&options).await.unwrap();
+            let key = MetaField::RecordKey.as_ref().to_string();
+            assert_eq!(
+                sorted_rows(&full, &[key.clone(), "a".to_string(), "b".to_string()]),
+                vec!["k1|a-high|b-low", "k2|a-low|b-high"],
+                "{budget:?}"
+            );
+            for projection in [
+                vec!["b".to_string()],
+                vec![key.clone(), "b".to_string()],
+                vec![key.clone(), "a".to_string()],
+                vec![key.clone(), "a".to_string(), "b".to_string()],
+            ] {
+                assert_projection_matches_full_read(
+                    &table,
+                    &options,
+                    &full,
+                    &projection,
+                    "partial update",
+                )
+                .await;
+            }
         }
     }
 
