@@ -1394,10 +1394,11 @@ fn field_is_integer(schema: &apache_avro::Schema) -> bool {
 /// A record decoded from an `IS_PARTIAL` block is partial whatever columns it
 /// carries: the decoder marks it with [`PARTIAL_UPDATE_SCHEMA_KEY`], because under
 /// a projected read it can hold every requested column and still need the fold
-/// that takes the columns it omits from the record it merges with. Full blocks
-/// are resolved up to the reader schema at decode time, so the field-set check
-/// below only catches records without that mark, such as a fold's result that
-/// still lacks a column.
+/// that takes the columns it omits from the record it merges with. The field-set
+/// check below catches records without that mark: a fold's result that still
+/// lacks a column, and a full block written before a column was added, which is
+/// decoded at its writer schema (only an Avro or HFile block is resolved to the
+/// reader schema, and only when the read supplies a data schema).
 ///
 /// Detected by field SET, not field count. An `IS_PARTIAL` block carries Hudi
 /// meta columns (`_hoodie_record_key`, `_hoodie_commit_time`, …) alongside the
