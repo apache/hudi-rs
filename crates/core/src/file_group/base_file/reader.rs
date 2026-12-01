@@ -248,6 +248,7 @@ impl futures::Stream for BaseFileStream {
 }
 
 /// What a base file's footer says about its columns, for a read's chooser.
+#[doc(hidden)]
 #[derive(Debug, Clone)]
 pub struct FooterSchemas {
     /// The schema the read's batches carry. For parquet it honours an Arrow
@@ -261,6 +262,7 @@ pub struct FooterSchemas {
 
 /// Decides a read's options once the file's schema is known; see
 /// [`BaseFileReader::read_stream_with_schema`].
+#[doc(hidden)]
 pub type ChooseReadOptions<'a> =
     Box<dyn FnOnce(&FooterSchemas) -> Result<BaseFileReadOptions> + Send + 'a>;
 
@@ -330,6 +332,7 @@ pub trait BaseFileReader: Send + Sync {
     /// whatever `choose` returns, since the file is already open by then. The
     /// default opens twice, which is what a caller would otherwise write by
     /// hand; a format that can keep the open across the two overrides it.
+    #[doc(hidden)]
     fn read_stream_with_schema<'a>(
         &'a self,
         relative_path: &'a str,

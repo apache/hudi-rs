@@ -914,6 +914,7 @@ impl FileGroupReader {
     ///
     /// Opening a base file of unknown size costs a metadata request before the
     /// footer can be fetched; with the size it costs none.
+    #[doc(hidden)]
     pub async fn read_file_slice_from_paths_stream_with_base_file_size<I, S>(
         &self,
         base_file_path: &str,
