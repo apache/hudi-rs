@@ -138,7 +138,8 @@ struct VectorizedPositionMerge {
 }
 
 /// Bytes [`reconcile_batch_to_schema`] copies out of `batch`: each column whose
-/// type differs from `target`'s, at the target type's width when it has one.
+/// type differs from `target`'s, at the target type's width when it has one,
+/// and a number written out as text at an offset and up to 40 characters.
 fn reconcile_copy_bytes(batch: &RecordBatch, target: &arrow_schema::Schema) -> usize {
     let schema = batch.schema();
     target
@@ -148,10 +149,15 @@ fn reconcile_copy_bytes(batch: &RecordBatch, target: &arrow_schema::Schema) -> u
             let (i, source) = schema.column_with_name(field.name())?;
             (source.data_type() != field.data_type()).then(|| {
                 let column = batch.column(i);
-                field
-                    .data_type()
-                    .primitive_width()
-                    .map_or(column.get_array_memory_size(), |w| column.len() * w)
+                match (field.data_type(), source.data_type().primitive_width()) {
+                    (target, _) if target.primitive_width().is_some() => {
+                        column.len() * target.primitive_width().unwrap_or_default()
+                    }
+                    (arrow_schema::DataType::Utf8 | arrow_schema::DataType::LargeUtf8, Some(_)) => {
+                        column.len() * (8 + 40)
+                    }
+                    _ => column.get_array_memory_size(),
+                }
             })
         })
         .sum()
@@ -2565,6 +2571,28 @@ mod tests {
         assert!(
             matches!(merged, Err(CoreError::Unsupported(_))) || buffer.vectorized.is_none(),
             "the reconciled copy takes the block past the cap"
+        );
+    }
+
+    /// A number promoted to a string takes an offset and its digits, more than
+    /// the number's own width, and the estimate covers that.
+    #[test]
+    fn reconcile_copy_bytes_covers_a_number_written_out_as_text() {
+        let rows = 4096i64;
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("ts", DataType::Int64, false)])),
+            vec![Arc::new(Int64Array::from(
+                (0..rows).map(|i| 1_700_000_000_000 + i).collect::<Vec<_>>(),
+            ))],
+        )
+        .unwrap();
+        let target = Arc::new(Schema::new(vec![Field::new("ts", DataType::Utf8, false)]));
+        let copy = reconcile_batch_to_schema(&batch, &target).unwrap();
+        let actual = copy.column(0).get_array_memory_size();
+        assert!(
+            reconcile_copy_bytes(&batch, &target) >= actual,
+            "estimate {} below the {actual} bytes the copy takes",
+            reconcile_copy_bytes(&batch, &target)
         );
     }
 
