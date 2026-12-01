@@ -841,9 +841,20 @@ impl KeyBasedFileGroupRecordBuffer {
             })
     }
 
+    /// The schema a log record's partiality is judged against: the data schema
+    /// rather than the projection, so a projected read folds the same pairs the
+    /// full read does.
+    fn log_partial_target(&self) -> Option<&SchemaRef> {
+        self.reader_context
+            .schema_handler
+            .data_schema
+            .as_ref()
+            .or(self.base.reader_schema.as_ref())
+    }
+
     /// One log record into the merge map. `inc_is_partial` says whether the
-    /// record's batch lacks columns the reader schema has, which the caller
-    /// decides once per batch rather than per record.
+    /// record's batch lacks columns of [`Self::log_partial_target`], which the
+    /// caller decides once per batch rather than per record.
     fn process_data_record(
         &mut self,
         record: BufferedRecord,
@@ -1638,7 +1649,7 @@ impl HoodieFileGroupRecordBuffer for KeyBasedFileGroupRecordBuffer {
                 // Every record of a block batch shares the batch's schema, so
                 // whether the records are partial is one question per batch,
                 // not a one-row slice per record.
-                let is_partial = match self.base.reader_schema.as_ref() {
+                let is_partial = match self.log_partial_target() {
                     Some(target) => schema_is_partial(&batch.schema(), target),
                     None => false,
                 };
@@ -1671,7 +1682,7 @@ impl HoodieFileGroupRecordBuffer for KeyBasedFileGroupRecordBuffer {
         // The record's schema is its batch's, read without slicing the record
         // out of it. The position-based buffer feeds every log record through
         // here.
-        let inc_is_partial = match (record.schema(), self.base.reader_schema.as_ref()) {
+        let inc_is_partial = match (record.schema(), self.log_partial_target()) {
             (Some(schema), Some(target)) => schema_is_partial(&schema, target),
             _ => false,
         };
@@ -6807,6 +6818,14 @@ mod tests {
     }
 
     fn build_pu_buffer(merge_mode: &str) -> KeyBasedFileGroupRecordBuffer {
+        build_pu_buffer_requesting(merge_mode, None)
+    }
+
+    /// [`build_pu_buffer`] for a read that requests `requested` columns.
+    fn build_pu_buffer_requesting(
+        merge_mode: &str,
+        requested: Option<SchemaRef>,
+    ) -> KeyBasedFileGroupRecordBuffer {
         let mut ctx = ReaderContext::empty();
         ctx.table_config.insert(
             HudiTableConfig::OrderingFields.as_ref().to_string(),
@@ -6816,6 +6835,9 @@ mod tests {
         let mut handler = FileGroupReaderSchemaHandler::new()
             .with_table_schema(pu_event_schema())
             .with_data_schema(pu_event_schema());
+        if let Some(requested) = requested {
+            handler = handler.with_requested_schema(requested);
+        }
         let key_field = ctx.record_key_field().to_string();
         let ordering = ctx.record_context.ordering_field_names.clone();
         handler
@@ -6971,6 +6993,59 @@ mod tests {
             (9, 99, Some("late".to_string())),
             "winner keeps a=99 at ts=9; the losing partial still contributes note"
         );
+    }
+
+    /// Whether two log records fold does not depend on the projection. `k1`'s
+    /// later-arriving update carries `note` but not `a` and loses on ordering to
+    /// the earlier one, which carries `a` but not `note`. Against the data schema
+    /// the loser is partial and its `note` folds in, so a read projected to
+    /// `note` returns `late`, as the full read does, not the base file's `keep`.
+    #[test]
+    fn test_projection_does_not_change_whether_log_records_fold() {
+        let note_of = |requested: Option<SchemaRef>| {
+            let mut buffer = build_pu_buffer_requesting("EVENT_TIME_ORDERING", requested);
+            buffer
+                .process_next_data_record(pu_event_partial("k1", 9, 99), "k1")
+                .unwrap();
+            buffer
+                .process_next_data_record(pu_event_partial_note("k1", 2, "late"), "k1")
+                .unwrap();
+            let merge_schema = buffer.base.reader_schema.clone().unwrap();
+            let base = pu_event_base();
+            let columns = merge_schema
+                .fields()
+                .iter()
+                .map(|f| {
+                    base.column(base.schema().index_of(f.name()).unwrap())
+                        .clone()
+                })
+                .collect();
+            let base = RecordBatch::try_new(merge_schema.clone(), columns).unwrap();
+            buffer.set_base_file_source(Box::new(arrow_array::RecordBatchIterator::new(
+                vec![Ok(base)].into_iter(),
+                merge_schema.clone(),
+            )));
+            let iter = new_buffered_test(
+                buffer,
+                merge_schema.clone(),
+                merge_schema.clone(),
+                None,
+                DEFAULT_BATCH_SIZE,
+            );
+            let c = arrow::compute::concat_batches(&merge_schema, &drain_streaming(iter)).unwrap();
+            c.column(c.schema().index_of("note").unwrap())
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap()
+                .value(0)
+                .to_string()
+        };
+        assert_eq!(note_of(None), "late");
+        let projected = Arc::new(Schema::new(vec![
+            Field::new("_hoodie_record_key", DataType::Utf8, false),
+            Field::new("note", DataType::Utf8, true),
+        ]));
+        assert_eq!(note_of(Some(projected)), "late");
     }
 
     /// The folded union carries the WINNER's ordering value: a later update at ts=5
