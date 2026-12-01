@@ -78,6 +78,19 @@ fn table_base_path(table: &Table) -> String {
         .into()
 }
 
+/// The table's entry in the background-compaction registry: its base path,
+/// and its store when that was injected, since handles over different injected
+/// stores at one URI are different tables to their callers.
+fn async_compaction_key(table: &Table) -> String {
+    let base_path = table_base_path(table);
+    if table.storage.object_store_injected {
+        let store = std::sync::Arc::as_ptr(&table.storage.object_store) as *const ();
+        format!("{base_path}#{store:p}")
+    } else {
+        base_path
+    }
+}
+
 /// Whether a background compaction of the table is still running.
 fn async_compaction_running(base_path: &str) -> bool {
     let registry = async_compactions()
@@ -94,7 +107,7 @@ pub(crate) async fn await_async_compaction(table: &Table) -> Result<Option<Compa
     let handle = async_compactions()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .remove(&table_base_path(table));
+        .remove(&async_compaction_key(table));
     match handle {
         Some(handle) => handle
             .await
@@ -199,8 +212,8 @@ pub(crate) async fn maybe_compact_inline(table: &mut Table) {
         }
         return;
     }
-    let base_path = table_base_path(table);
-    if async_compaction_running(&base_path) {
+    let key = async_compaction_key(table);
+    if async_compaction_running(&key) {
         return;
     }
     // The task gets its own handle: this one goes back to the caller, whose
@@ -210,7 +223,7 @@ pub(crate) async fn maybe_compact_inline(table: &mut Table) {
         .into_iter()
         .chain(table.storage_options())
         .collect();
-    let task_base_path = base_path.clone();
+    let task_base_path = table_base_path(table);
     // Options cannot carry an injected store, so the task derives from it.
     let injected = table
         .storage
@@ -229,7 +242,7 @@ pub(crate) async fn maybe_compact_inline(table: &mut Table) {
     let previous = async_compactions()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(base_path, handle);
+        .insert(key, handle);
     // A finished compaction nobody awaited: its outcome is only logged.
     if let Some(Some(outcome)) = previous.map(futures::FutureExt::now_or_never) {
         match outcome {
@@ -1170,6 +1183,43 @@ mod tests {
         assert_eq!(
             data_only(&snapshot(&table).await),
             vec![("a".into(), "sf".into(), 2, 11)]
+        );
+    }
+
+    /// Two handles over different injected stores at one URI are different
+    /// tables to this process: the background compaction one starts is awaited
+    /// through that handle, never handed to the other.
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_async_compaction_is_not_shared_across_injected_stores() {
+        use object_store::local::LocalFileSystem;
+
+        let dir = tempfile::tempdir().unwrap();
+        mor_table(dir.path(), &[]).await;
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let table = TableBuilder::from_base_uri(dir.path().to_str().unwrap())
+                .with_hudi_options([
+                    ("hoodie.datasource.compaction.async.enable", "true"),
+                    ("hoodie.compact.inline.max.delta.commits", "2"),
+                ])
+                .with_object_store(Arc::new(LocalFileSystem::new()))
+                .build()
+                .await
+                .unwrap();
+            handles.push(table);
+        }
+        let b = handles.pop().unwrap();
+        let mut a = handles.pop().unwrap();
+        a.append([batch(&[("a", "sf", 1, 10)])]).await.unwrap();
+        a.upsert([batch(&[("a", "sf", 2, 11)])]).await.unwrap();
+
+        assert!(
+            await_async_compaction(&b).await.unwrap().is_none(),
+            "the other store's handle started no compaction"
+        );
+        assert!(
+            await_async_compaction(&a).await.unwrap().is_some(),
+            "a compaction was started"
         );
     }
 
