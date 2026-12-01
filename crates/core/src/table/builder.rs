@@ -271,6 +271,7 @@ impl TableBuilder {
             file_system_view,
             cached_metadata_table: std::sync::Arc::new(tokio::sync::OnceCell::new()),
             cached_estimator: std::sync::Arc::new(tokio::sync::OnceCell::new()),
+            cached_schema_history_check: std::sync::Arc::new(tokio::sync::OnceCell::new()),
         })
     }
 

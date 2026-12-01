@@ -102,6 +102,9 @@ pub struct Table {
     /// [`Table::get_or_init_estimator`]. Failed or inapplicable attempts do not
     /// populate the cache, allowing later calls with newer timestamps to retry.
     cached_estimator: Arc<OnceCell<FileStatsEstimator>>,
+    /// The first column change in the schema-on-read history that a read
+    /// refuses, checked once per handle; see [`Table::ensure_readable_schema_history`].
+    cached_schema_history_check: Arc<OnceCell<Option<String>>>,
 }
 
 impl Clone for Table {
@@ -114,6 +117,7 @@ impl Clone for Table {
             file_system_view: self.file_system_view.clone(),
             cached_metadata_table: self.cached_metadata_table.clone(),
             cached_estimator: self.cached_estimator.clone(),
+            cached_schema_history_check: self.cached_schema_history_check.clone(),
         }
     }
 }
@@ -189,6 +193,30 @@ impl Table {
     pub(crate) fn clear_read_caches(&mut self) {
         self.cached_metadata_table = Arc::new(OnceCell::new());
         self.cached_estimator = Arc::new(OnceCell::new());
+        self.cached_schema_history_check = Arc::new(OnceCell::new());
+    }
+
+    /// Refuse to plan file slices when the schema-on-read history renames a
+    /// column or reuses a dropped column's name: base files keep the old
+    /// names, and reading them by name returns NULLs or another column's values.
+    pub(crate) async fn ensure_readable_schema_history(&self) -> Result<()> {
+        let found = self
+            .cached_schema_history_check
+            .get_or_try_init(|| {
+                crate::schema::history::find_unsupported_schema_evolution(
+                    &self.timeline.storage,
+                    &self.timeline.completed_commits,
+                )
+            })
+            .await?;
+        match found {
+            Some(change) => Err(CoreError::Unsupported(format!(
+                "Table at '{}' is not supported: {change} with schema-on-read \
+                 evolution, which hudi-rs does not support yet.",
+                self.base_url()
+            ))),
+            None => Ok(()),
+        }
     }
 
     /// Reload the active timeline and drop the read caches before a write plans.
@@ -721,6 +749,7 @@ impl Table {
         filters: &[Filter],
         base_file_only: bool,
     ) -> Result<Vec<FileSlice>> {
+        self.ensure_readable_schema_history().await?;
         let timeline_view = self.timeline.create_view_as_of(timestamp).await?;
 
         let partition_schema = self.get_partition_schema().await?;
@@ -941,6 +970,7 @@ impl Table {
         filters: &[Filter],
         base_file_only: bool,
     ) -> Result<Vec<FileSlice>> {
+        self.ensure_readable_schema_history().await?;
         // Seed the cached estimator from a sample base file at or before
         // end_timestamp so the file group builder can populate FileMetadata
         // (size, byte_size, num_records) on each base file.

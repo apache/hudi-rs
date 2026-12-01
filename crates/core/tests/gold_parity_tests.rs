@@ -81,10 +81,15 @@ const NULL_TOKEN: &str = "<null>";
 ///
 /// Lance fixtures have no Spark snapshot; `table_hfile_log_block` was dumped
 /// against a reader with no HFile support, so what it should assert is still an
-/// open question. Asserted rather than printed so a fixture cannot quietly stop
+/// open question. The schema-on-read fixtures are asserted directly in
+/// `table_read_tests`: a renamed column is refused, so there is no read to
+/// compare. Asserted rather than printed so a fixture cannot quietly stop
 /// being compared.
 const EXPECTED_WITHOUT_GOLD: &[&str] = &[
     "table_hfile_log_block [MorAvro]",
+    "v6_schema_on_read_add_column [Cow]",
+    "v6_schema_on_read_rename [Cow]",
+    "v6_schema_on_read_rename [MorAvro]",
     // Partition-pruning fixtures. They exist to pin the on-disk partition path shape a
     // hive-style timestamp key generator produces, which is asserted directly in
     // table_read_tests, so they carry no Hudi read snapshot.
