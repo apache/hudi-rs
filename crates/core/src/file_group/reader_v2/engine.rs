@@ -903,14 +903,6 @@ impl HoodieFileGroupReader {
             });
         };
 
-        // Schema-evolution intersection (Java parity:
-        // HoodieParquetFileFormatHelper.buildImplicitSchemaChangeInfo):
-        //   1. diff footer schema vs required by name;
-        //   2. ask parquet only for the INTERSECTION (in the file's own types);
-        //   3. project to required per batch: null-fill added columns, cast
-        //      promotions (float→double string-mediated so it is value-exact).
-        // Step 3 is applied PER ROW-GROUP, so every base batch the merge
-        // interleaves is already in `required_schema`.
         let base_read_schema: SchemaRef = if use_position {
             let mut fields: Vec<arrow_schema::FieldRef> =
                 required_schema.fields().iter().cloned().collect();
