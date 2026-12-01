@@ -91,14 +91,17 @@ fn async_compaction_key(table: &Table) -> String {
     }
 }
 
-/// Whether a background compaction of the table is still running.
+/// Whether a background compaction of the table is still running, through
+/// any handle's store.
 fn async_compaction_running(base_path: &str) -> bool {
     let registry = async_compactions()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    registry
-        .get(base_path)
-        .is_some_and(|handle| !handle.is_finished())
+    registry.iter().any(|(key, handle)| {
+        key.strip_prefix(base_path)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('#'))
+            && !handle.is_finished()
+    })
 }
 
 /// Waits for the table's background compaction, if one was started, and
@@ -212,10 +215,10 @@ pub(crate) async fn maybe_compact_inline(table: &mut Table) {
         }
         return;
     }
-    let key = async_compaction_key(table);
-    if async_compaction_running(&key) {
+    if async_compaction_running(&table_base_path(table)) {
         return;
     }
+    let key = async_compaction_key(table);
     // The task gets its own handle: this one goes back to the caller, whose
     // next write must not see the compaction's half-built state.
     let options: Vec<(String, String)> = table
@@ -1221,6 +1224,27 @@ mod tests {
             await_async_compaction(&a).await.unwrap().is_some(),
             "a compaction was started"
         );
+    }
+
+    /// A write skips its background compaction while one of the same table runs
+    /// through another handle's store: the two would contend for the table, and
+    /// the second would fail on the in-progress guard.
+    #[tokio::test]
+    async fn test_a_compaction_through_another_store_counts_as_running() {
+        let base = "file:///compaction-registry-test/t";
+        let key = format!("{base}#0x1");
+        let pending = tokio::spawn(futures::future::pending::<Result<CompactionResult>>());
+        async_compactions()
+            .lock()
+            .unwrap()
+            .insert(key.clone(), pending);
+        let running = async_compaction_running(base);
+        let other_table_running = async_compaction_running("file:///compaction-registry-test/t2");
+        if let Some(handle) = async_compactions().lock().unwrap().remove(&key) {
+            handle.abort();
+        }
+        assert!(running);
+        assert!(!other_table_running);
     }
 
     /// On the current-thread runtime the spawned compaction runs only once the
