@@ -260,6 +260,41 @@ fg_case_test!(
     }
 );
 
+// An event-time table read with a projection that leaves out the ordering field:
+// the narrowed Avro decode still carries `ts`, so `a`'s stale update and `c`'s
+// stale delete lose to the base rows while `b`'s update and `d`'s delete apply.
+fn requested_uuid_rider() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("uuid", DataType::Utf8, true),
+        Field::new("rider", DataType::Utf8, true),
+    ]))
+}
+
+fg_case_test!(
+    harness_v9_mor_event_time_stale_projected,
+    FgReaderCase {
+        name: "v9_mor_event_time_stale_projected",
+        fixture: QuickstartTripsTable::MorEventTimeStale,
+        partition: "",
+        base_file: "f976acb5-35fb-4fad-b5c4-c3a67fc999b1-0_0-3-6_20260815150804768.parquet",
+        log_files: &[
+            ".f976acb5-35fb-4fad-b5c4-c3a67fc999b1-0_20260815150808127.log.1_0-8-11",
+            ".f976acb5-35fb-4fad-b5c4-c3a67fc999b1-0_20260815150810419.log.1_0-13-16",
+            ".f976acb5-35fb-4fad-b5c4-c3a67fc999b1-0_20260815150811648.log.1_0-27-26",
+            ".f976acb5-35fb-4fad-b5c4-c3a67fc999b1-0_20260815150812795.log.1_0-41-36",
+        ],
+        schema: SchemaSpec::Projection(requested_uuid_rider()),
+        expect_output_columns: Some(&["uuid", "rider"]),
+        merge_mode: Some("EVENT_TIME_ORDERING"),
+        expected: Expected::Rows {
+            sort_key: "uuid",
+            columns: &["uuid", "rider"],
+            rows: &[&["a", "rider-A"], &["b", "fresh-B"], &["c", "rider-C"]],
+        },
+        ..Default::default()
+    }
+);
+
 // Non-partitioned, 2 heterogeneous log files: log 1 is a DELETE block
 // (ids 0-2), log 2 an avro data block (updates ids 4-6 to D2/E2/F2).
 // After merge: 4 rows — 7 base - 3 deleted, ids 4-6 updated, id=3 untouched.
