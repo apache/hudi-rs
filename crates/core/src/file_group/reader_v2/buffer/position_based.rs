@@ -584,18 +584,15 @@ impl PositionBasedFileGroupRecordBuffer {
             return Ok(None);
         }
         let positions = base_row_position_array(base)?;
-        let base_orderings = if self.inner.base.record_merge_mode == "EVENT_TIME_ORDERING" {
-            Some(self.inner.record_context.ordering_accessor(base)?)
-        } else {
-            None
-        };
+        let event_time = self.inner.base.record_merge_mode == "EVENT_TIME_ORDERING";
+        let mut base_orderings = None;
         let index = self
             .vectorized
             .as_mut()
             .and_then(|d| d.index.as_mut())
             .expect("the vectorized index is built before the base is merged");
         let values = positions.values();
-        let ascending = positions.null_count() == 0 && values.windows(2).all(|w| w[0] <= w[1]);
+        let mut ascending = None;
         let (lo, hi) = match (
             arrow::compute::min(positions),
             arrow::compute::max(positions),
@@ -612,6 +609,9 @@ impl PositionBasedFileGroupRecordBuffer {
                 break;
             }
             let wanted = position as i64;
+            let ascending = *ascending.get_or_insert_with(|| {
+                positions.null_count() == 0 && values.windows(2).all(|w| w[0] <= w[1])
+            });
             let row = if ascending {
                 values.binary_search(&wanted).ok()
             } else {
@@ -620,6 +620,9 @@ impl PositionBasedFileGroupRecordBuffer {
             let Some(row) = row else {
                 continue;
             };
+            if event_time && base_orderings.is_none() {
+                base_orderings = Some(self.inner.record_context.ordering_accessor(base)?);
+            }
             if let Some(base_orderings) = &base_orderings
                 && !log_beats_base(slot, &index.orderings[i], &base_orderings.value_at(row))
             {
