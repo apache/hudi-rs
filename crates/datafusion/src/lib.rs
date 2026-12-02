@@ -968,7 +968,7 @@ impl TableProvider for HudiDataSource {
     /// than the generic `ListingTable` path.
     ///
     /// Resolved file slices are cached per pushdown filter set, so repeated
-    /// `scan()` calls against the same provider list once;
+    /// `scan()` calls with the same pushdown filters list once;
     /// see [`Self::file_slice_cache`].
     ///
     /// We implement the legacy `scan()` rather than `scan_with_args()`. The
