@@ -168,9 +168,9 @@ impl HudiScanExec {
 /// declares for them; every other column passes through as the reader made it.
 ///
 /// Columns are matched by position, since the reader produced this batch for
-/// this projection, so a column is cast only when the batch has the declared
-/// width and its name matches the declared one: casting across a misaligned
-/// position would hide the misalignment. Each field keeps the batch's
+/// this projection. When a cast is needed, a batch whose width or cast column
+/// name differs from the declared schema is an error: casting across a
+/// misaligned position would hide the misalignment. Each field keeps the batch's
 /// nullability, because a meta field the table does not populate is declared
 /// non-nullable yet read back as nulls.
 fn cast_batch_to_schema(batch: RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
