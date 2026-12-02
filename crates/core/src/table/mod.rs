@@ -203,6 +203,7 @@ impl Table {
         crate::write::ensure_writable_table_version(self)?;
         crate::write::ensure_complex_keygen_validated(&self.hudi_configs)?;
         crate::write::archival::validated_keep_range(&self.hudi_configs)?;
+        crate::write::metadata::metadata_hfile_codec_for(self)?;
         crate::write::metadata::ensure_supported_metadata_layout(self).await?;
         // Instants must be minted in the table's declared timeline timezone
         // (Spark writers default to LOCAL); set before any instant is minted.
@@ -1462,9 +1463,12 @@ impl Table {
     /// merge; version 1 collects it and yields the slice as a single batch.
     ///
     /// # Example
-    /// ```ignore
+    /// ```no_run
+    /// # #[tokio::main]
+    /// # async fn main() -> hudi_core::error::Result<()> {
+    /// # let table = hudi_core::table::Table::new("/tmp/hudi/trips").await?;
     /// use futures::StreamExt;
-    /// use hudi::table::ReadOptions;
+    /// use hudi_core::table::ReadOptions;
     ///
     /// let options = ReadOptions::new()
     ///     .with_filters([("city", "=", "san_francisco")])?
@@ -1473,6 +1477,8 @@ impl Table {
     /// while let Some(result) = stream.next().await {
     ///     println!("Read {} rows", result?.num_rows());
     /// }
+    /// # Ok(())
+    /// # }
     /// ```
     pub async fn read_stream(
         &self,
