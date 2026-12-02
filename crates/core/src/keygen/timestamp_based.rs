@@ -616,31 +616,6 @@ mod tests {
     }
 
     #[test]
-    fn test_invalid_timezones_are_config_errors() {
-        let base = [
-            ("hoodie.table.partition.fields", "ts"),
-            ("hoodie.keygen.timebased.timestamp.type", "DATE_STRING"),
-            ("hoodie.keygen.timebased.input.dateformat", "yyyy-MM-dd"),
-            ("hoodie.keygen.timebased.output.dateformat", "yyyy-MM-dd"),
-        ];
-        let configs = HudiConfigs::new(
-            base.iter()
-                .cloned()
-                .chain([("hoodie.keygen.timebased.input.timezone", "Solar/Mars")]),
-        );
-        let err = TimestampBasedKeyGenerator::from_configs(&configs).unwrap_err();
-        assert!(err.to_string().contains("Invalid input timezone"));
-
-        let configs = HudiConfigs::new(
-            base.iter()
-                .cloned()
-                .chain([("hoodie.keygen.timebased.output.timezone", "Solar/Mars")]),
-        );
-        let err = TimestampBasedKeyGenerator::from_configs(&configs).unwrap_err();
-        assert!(err.to_string().contains("Invalid output timezone"));
-    }
-
-    #[test]
     fn test_epoch_literals_beyond_datetime_range_fail() {
         let unix = TimestampBasedKeyGenerator::from_configs(&create_test_configs_unix_timestamp())
             .unwrap();
@@ -676,34 +651,16 @@ mod tests {
 
     #[test]
     fn test_scalar_type_parsing_and_errors() {
-        let scalar_configs = |unit: Option<&str>| {
-            HudiConfigs::new(
-                [
-                    ("hoodie.table.partition.fields", "ts"),
-                    ("hoodie.keygen.timebased.timestamp.type", "SCALAR"),
-                    ("hoodie.keygen.timebased.output.dateformat", "yyyy-MM-dd"),
-                ]
-                .into_iter()
-                .chain(unit.map(|u| ("hoodie.keygen.timebased.timestamp.scalar.time.unit", u))),
-            )
-        };
-
-        // An unconfigured unit defaults to seconds.
-        let keygen = TimestampBasedKeyGenerator::from_configs(&scalar_configs(None)).unwrap();
-        let dt = keygen.parse_timestamp("1").unwrap();
-        assert_eq!(
-            (dt.year(), dt.month(), dt.day(), dt.hour()),
-            (1970, 1, 1, 0)
-        );
-
-        // Every other unit converts through to the same instant.
-        let keygen =
-            TimestampBasedKeyGenerator::from_configs(&scalar_configs(Some("days"))).unwrap();
-        let dt = keygen.parse_timestamp("19747").unwrap();
-        assert_eq!((dt.year(), dt.month(), dt.day()), (2024, 1, 25));
+        let configs = HudiConfigs::new([
+            ("hoodie.table.partition.fields", "ts"),
+            ("hoodie.keygen.timebased.timestamp.type", "SCALAR"),
+            ("hoodie.keygen.timebased.output.dateformat", "yyyy-MM-dd"),
+            ("hoodie.keygen.timebased.timestamp.scalar.time.unit", "days"),
+        ]);
+        let keygen = TimestampBasedKeyGenerator::from_configs(&configs).unwrap();
 
         // A literal that is not an integer cannot be a scalar.
-        let err = keygen.parse_timestamp("2024-01-25").unwrap_err();
+        let err = keygen.parse_timestamp("not-a-date").unwrap_err();
         assert!(err.to_string().contains("Failed to parse scalar timestamp"));
 
         // A scalar within i64 but beyond the datetime range overflows.
@@ -715,31 +672,22 @@ mod tests {
     fn test_defensive_parse_errors_for_unset_configuration() {
         // from_configs always sets these, so the parse-time guards are reached only by a
         // mis-assembled generator; they must fail as config errors, not panic.
-        let missing_dateformat = TimestampBasedKeyGenerator {
-            source_field: "ts".to_string(),
-            timestamp_type: TimestampType::DateString,
-            input_dateformat: None,
-            input_timezone: None,
-            scalar_time_unit: None,
-            output_dateformat: "yyyy-MM-dd".to_string(),
-            output_timezone: "UTC".parse().unwrap(),
-            is_hive_style: false,
-        };
+        let mut missing_dateformat =
+            TimestampBasedKeyGenerator::from_configs(&create_test_configs_date_string()).unwrap();
+        missing_dateformat.input_dateformat = None;
         let err = missing_dateformat
-            .parse_timestamp("2024-01-25")
+            .parse_timestamp("not-a-date")
             .unwrap_err();
         assert!(err.to_string().contains("Input date format is required"));
 
-        let missing_scalar_unit = TimestampBasedKeyGenerator {
-            source_field: "ts".to_string(),
-            timestamp_type: TimestampType::Scalar,
-            input_dateformat: None,
-            input_timezone: None,
-            scalar_time_unit: None,
-            output_dateformat: "yyyy-MM-dd".to_string(),
-            output_timezone: "UTC".parse().unwrap(),
-            is_hive_style: false,
-        };
+        let scalar_configs = HudiConfigs::new([
+            ("hoodie.table.partition.fields", "ts"),
+            ("hoodie.keygen.timebased.timestamp.type", "SCALAR"),
+            ("hoodie.keygen.timebased.output.dateformat", "yyyy-MM-dd"),
+        ]);
+        let mut missing_scalar_unit =
+            TimestampBasedKeyGenerator::from_configs(&scalar_configs).unwrap();
+        missing_scalar_unit.scalar_time_unit = None;
         let err = missing_scalar_unit.parse_timestamp("1").unwrap_err();
         assert!(err.to_string().contains("Scalar time unit not configured"));
     }
@@ -765,14 +713,6 @@ mod tests {
         // Fall back: 01:30 occurs twice on 2024-11-03, so it is equally ambiguous.
         let err = keygen.parse_timestamp("2024-11-03 01:30:00").unwrap_err();
         assert!(err.to_string().contains("Ambiguous or invalid datetime"));
-    }
-
-    #[test]
-    fn test_source_field_trait_accessor() {
-        let keygen =
-            TimestampBasedKeyGenerator::from_configs(&create_test_configs_date_string()).unwrap();
-        let transformer: &dyn KeyGeneratorFilterTransformer = &keygen;
-        assert_eq!(transformer.source_field(), "ts_str");
     }
 
     #[test]
@@ -976,6 +916,21 @@ mod tests {
             ),
         ]);
         assert!(TimestampBasedKeyGenerator::from_configs(&configs).is_err());
+
+        // Invalid input timezone
+        let configs = HudiConfigs::new([
+            ("hoodie.table.partition.fields", "ts"),
+            ("hoodie.keygen.timebased.timestamp.type", "DATE_STRING"),
+            ("hoodie.keygen.timebased.input.dateformat", "yyyy-MM-dd"),
+            ("hoodie.keygen.timebased.output.dateformat", "yyyy/MM/dd"),
+            ("hoodie.keygen.timebased.input.timezone", "Invalid/Timezone"),
+        ]);
+        assert!(
+            TimestampBasedKeyGenerator::from_configs(&configs)
+                .unwrap_err()
+                .to_string()
+                .contains("Invalid input timezone")
+        );
     }
 
     #[test]

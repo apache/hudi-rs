@@ -460,39 +460,34 @@ mod tests {
         // Fail-open arms of should_include: a filter whose field is not among the path
         // segments, and a comparison that fails on a type mismatch, must both keep the
         // partition rather than silently dropping data.
-        let bound = SchemableFilter::try_from((
-            Filter::try_from(("count", ">", "5")).unwrap(),
-            &create_test_schema(),
-        ))
-        .unwrap();
+        let new_pruner = || {
+            let pruner = PartitionPruner::new(
+                &[Filter::try_from(("count", ">", "5")).unwrap()],
+                &create_test_schema(),
+                &create_hudi_configs(false, false),
+            )
+            .unwrap();
+            assert!(!pruner.is_empty());
+            pruner
+        };
 
         // The bound field `count` is not part of this path's segment map.
-        let foreign_field = PartitionPruner {
-            schema: Arc::new(Schema::new(vec![Field::new(
-                "date",
-                DataType::Date32,
-                false,
-            )])),
-            is_hive_style: false,
-            is_url_encoded: false,
-            is_partitioned: true,
-            and_filters: vec![bound.clone()],
-        };
+        let mut foreign_field = new_pruner();
+        foreign_field.schema = Arc::new(Schema::new(vec![Field::new(
+            "date",
+            DataType::Date32,
+            false,
+        )]));
         assert!(foreign_field.should_include("2023-02-01"));
 
         // The same Int32-bound filter meets a Utf8 segment value: the arrow kernel
         // rejects the comparison and the partition is kept.
-        let mismatched = PartitionPruner {
-            schema: Arc::new(Schema::new(vec![Field::new(
-                "count",
-                DataType::Utf8,
-                false,
-            )])),
-            is_hive_style: false,
-            is_url_encoded: false,
-            is_partitioned: true,
-            and_filters: vec![bound],
-        };
+        let mut mismatched = new_pruner();
+        mismatched.schema = Arc::new(Schema::new(vec![Field::new(
+            "count",
+            DataType::Utf8,
+            false,
+        )]));
         assert!(mismatched.should_include("not_a_number"));
     }
 
