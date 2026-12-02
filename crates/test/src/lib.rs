@@ -596,6 +596,8 @@ pub enum SampleTable {
     V6Empty,
     V6Nonpartitioned,
     V6NonpartitionedRollback,
+    V6SchemaOnReadAddColumn,
+    V6SchemaOnReadRename,
     V6SimplekeygenHivestyleNoMetafields,
     V6SimplekeygenNonhivestyle,
     V6SimplekeygenNonhivestyleOverwritetable,
@@ -673,7 +675,8 @@ impl SampleTable {
 
     pub fn available_formats(&self) -> &'static [TableFormat] {
         match self {
-            Self::V6TimebasedkeygenNonhivestyle
+            Self::V6SchemaOnReadAddColumn
+            | Self::V6TimebasedkeygenNonhivestyle
             | Self::V6TimebasedkeygenHivestyleDay
             | Self::V6TimebasedkeygenHivestyleHour
             | Self::V8ComplexkeygenHivestyle
@@ -693,7 +696,8 @@ impl SampleTable {
             | Self::V9NonpartitionedRollback
             | Self::V9LanceNonhivestyle => MOR_AVRO,
 
-            Self::V9TimebasedkeygenNonhivestyle
+            Self::V6SchemaOnReadRename
+            | Self::V9TimebasedkeygenNonhivestyle
             | Self::V9TxnsComplexMeta
             | Self::V9TxnsComplexNometa
             | Self::V9TxnsNonpartMeta

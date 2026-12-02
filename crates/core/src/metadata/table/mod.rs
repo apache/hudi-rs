@@ -209,6 +209,8 @@ impl Table {
         &self,
         keys: &[&str],
     ) -> Result<arrow_array::RecordBatch> {
+        // Callers plan their own file slices from this batch.
+        self.ensure_readable_schema_history().await?;
         let (metadata_table, valid) = self.metadata_table_as_of_snapshot().await?;
         metadata_table
             .read_files_partition_batch(keys, &valid)
