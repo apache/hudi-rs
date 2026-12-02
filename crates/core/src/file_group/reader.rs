@@ -404,7 +404,9 @@ impl FileGroupReader {
     /// `schema` is the schema the slice's records carry: with the `_hoodie_*`
     /// meta fields in front when `hoodie.populate.meta.fields` is on (the
     /// default, and what [`Table::get_schema_with_meta_fields`](crate::table::Table::get_schema_with_meta_fields)
-    /// returns), without them otherwise.
+    /// returns), without them otherwise. The caller owns that shape, and the
+    /// table-level checks a [`Table`](crate::table::Table) read runs, such as
+    /// refusing schema-on-read renames, do not apply here.
     pub fn with_data_schema(mut self, schema: arrow_schema::SchemaRef) -> Self {
         self.set_data_schema(schema);
         self
@@ -1857,25 +1859,45 @@ mod tests {
 
     #[test]
     fn test_new_with_resolved_options_normalizes_the_window_bounds() -> Result<()> {
-        let mut props = table_properties_of(&get_base_uri_with_valid_props_minimum());
-        props.insert(
-            HudiReadConfig::StartTimestamp.as_ref().to_string(),
-            "2024-04-18T17:35:51Z".to_string(),
-        );
-        props.insert(
-            HudiReadConfig::EndTimestamp.as_ref().to_string(),
-            "20240418173551906".to_string(),
-        );
-        let reader = FileGroupReader::new_with_resolved_options(
-            &get_non_existent_base_uri(),
-            props,
-            empty_options(),
-        )?;
-        let bound = |key: HudiReadConfig| -> String {
-            reader.hudi_configs.try_get(key).unwrap().unwrap().into()
-        };
-        assert_eq!(bound(HudiReadConfig::StartTimestamp), "20240418173551000");
-        assert_eq!(bound(HudiReadConfig::EndTimestamp), "20240418173551906");
+        let start = "2024-04-18T17:35:51Z";
+        // The table's timeline timezone decides the conversion; `LOCAL` follows
+        // the host, so its expectation is the host's own conversion.
+        for (timezone, expected_start) in [
+            ("UTC", "20240418173551000".to_string()),
+            ("LOCAL", format_timestamp(start, "LOCAL")?),
+        ] {
+            let mut props = table_properties_of(&get_base_uri_with_valid_props_minimum());
+            props.insert(
+                HudiTableConfig::TimelineTimezone.as_ref().to_string(),
+                timezone.to_string(),
+            );
+            props.insert(
+                HudiReadConfig::StartTimestamp.as_ref().to_string(),
+                start.to_string(),
+            );
+            props.insert(
+                HudiReadConfig::EndTimestamp.as_ref().to_string(),
+                "20240418173551906".to_string(),
+            );
+            let reader = FileGroupReader::new_with_resolved_options(
+                &get_non_existent_base_uri(),
+                props,
+                empty_options(),
+            )?;
+            let bound = |key: HudiReadConfig| -> String {
+                reader.hudi_configs.try_get(key).unwrap().unwrap().into()
+            };
+            assert_eq!(
+                bound(HudiReadConfig::StartTimestamp),
+                expected_start,
+                "{timezone}"
+            );
+            assert_eq!(
+                bound(HudiReadConfig::EndTimestamp),
+                "20240418173551906",
+                "{timezone}"
+            );
+        }
         Ok(())
     }
 
