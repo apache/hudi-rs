@@ -42,20 +42,19 @@ use crate::statistics::estimator::FileStatsEstimator;
 use crate::storage::Storage;
 use crate::timeline::builder::TimelineBuilder;
 use crate::timeline::instant::{Action, State};
-use crate::timeline::loader::TimelineLoader;
+use crate::timeline::loader::{PrelistedTimeline, TimelineLoader};
 use crate::timeline::selector::TimelineSelector;
 use crate::timeline::view::TimelineView;
 use arrow_schema::Schema;
 use instant::Instant;
 
 use serde_json::{Map, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fmt::Debug;
 use std::sync::Arc;
 
 /// A [Timeline] contains transaction logs of all actions performed on the table at different [Instant]s of time.
 #[derive(Clone, Debug)]
-#[allow(dead_code)]
 pub struct Timeline {
     hudi_configs: Arc<HudiConfigs>,
     pub(crate) storage: Arc<Storage>,
@@ -83,6 +82,26 @@ pub struct Timeline {
     /// instant can still carry blocks appended by a later instant that never
     /// completed, and only the instant's state can tell.
     pub(crate) pending_instants: HashSet<String>,
+    /// The listing [`Self::completed_commits`] came from, as the metadata
+    /// table's valid-instant set needs it: pending instants of every action,
+    /// completed rollbacks and restores, and the latest instant time listed.
+    pub(crate) listed: ListedInstants,
+}
+
+/// What a read of the metadata table takes from the data timeline, read from
+/// the same listing as [`Timeline::completed_commits`] so that the read sees
+/// the metadata table as of the snapshot the handle opened on.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ListedInstants {
+    /// Request times of instants of any action with no completed file, unlike
+    /// [`Timeline::pending_instants`], which covers only
+    /// [`DEFAULT_LOADING_ACTIONS`].
+    pub pending: HashSet<String>,
+    /// Completed rollback and restore instants.
+    pub rollbacks_and_restores: Vec<Instant>,
+    /// The greatest requested or completion time listed, across every action.
+    /// An instant created after the listing sorts above it.
+    pub latest: Option<String>,
 }
 
 pub const EARLIEST_START_TIMESTAMP: &str = "19700101000000000";
@@ -114,14 +133,18 @@ impl Timeline {
             completed_commits: Vec::new(),
             earliest_active_instant: None,
             pending_instants: HashSet::new(),
+            listed: ListedInstants::default(),
         }
     }
 
+    /// Builds the timeline and loads its active instants, using `prelisted`
+    /// in place of listing the active timeline when it covers the same
+    /// directory (see [`TimelineLoader::list_active_files_with`]).
     pub(crate) async fn new_from_storage(
         hudi_configs: Arc<HudiConfigs>,
-        storage_options: Arc<HashMap<String, String>>,
+        storage: Arc<Storage>,
+        prelisted: Option<PrelistedTimeline>,
     ) -> Result<Self> {
-        let storage = Storage::new(storage_options.clone(), hudi_configs.clone())?;
         let mut timeline = TimelineBuilder::new(hudi_configs, storage).build().await?;
         // Every state, not just completed: one listing then yields both the
         // completed commits and the archival boundary. See
@@ -134,9 +157,36 @@ impl Timeline {
             None,
             None,
         )?;
-        let all_active = timeline.load_instants(&selector, false).await?;
+        let all_active = timeline.load_active_listing(&selector, prelisted).await?;
         timeline.set_active_instants(all_active);
         Ok(timeline)
+    }
+
+    /// The active instants `selector` admits, from one listing that also sets
+    /// [`Self::listed`].
+    async fn load_active_listing(
+        &mut self,
+        selector: &TimelineSelector,
+        prelisted: Option<PrelistedTimeline>,
+    ) -> Result<Vec<Instant>> {
+        let files = self.active_loader.list_active_files_with(prelisted).await?;
+        let rollbacks_and_restores = TimelineSelector::actions_in_range(
+            &[Action::Rollback, Action::Restore],
+            &[State::Completed],
+            self.hudi_configs.clone(),
+            None,
+            None,
+        )?;
+        self.listed = ListedInstants {
+            pending: TimelineLoader::pending_instant_times(&files),
+            rollbacks_and_restores: TimelineLoader::instants_from_files(
+                &files,
+                &rollbacks_and_restores,
+                false,
+            ),
+            latest: TimelineLoader::latest_instant_time(&files),
+        };
+        Ok(TimelineLoader::instants_from_files(&files, selector, false))
     }
 
     /// Set the completed commits, the pending instants and the archival
@@ -193,8 +243,10 @@ impl Timeline {
     /// Separate from [`Self::pending_instants`], which this deliberately does
     /// not widen: that field also feeds [`Self::completion_gate_inputs`], where
     /// a wider inflight set would start rejecting log blocks the gate admits
-    /// today. The metadata table's valid-instant set is the one caller that
-    /// needs Java's whole-timeline view.
+    /// today. Listed afresh, for a write and for a read that has to tell
+    /// whether an instant pending when the handle opened has completed since;
+    /// a read otherwise takes the set from the listing the handle opened on,
+    /// [`ListedInstants::pending`].
     pub(crate) async fn all_pending_instant_times(&self) -> Result<HashSet<String>> {
         self.active_loader.list_pending_instant_times().await
     }
@@ -215,7 +267,7 @@ impl Timeline {
             None,
             None,
         )?;
-        let all_active = self.load_instants(&selector, false).await?;
+        let all_active = self.load_active_listing(&selector, None).await?;
         self.set_active_instants(all_active);
         Ok(())
     }
@@ -1018,7 +1070,8 @@ mod tests {
             HudiTableConfig::BasePath,
             base_url.to_string(),
         )]));
-        let timeline = Timeline::new_from_storage(hudi_configs, Arc::new(HashMap::new()))
+        let storage = Storage::new(Arc::new(HashMap::new()), hudi_configs.clone()).unwrap();
+        let timeline = Timeline::new_from_storage(hudi_configs, storage, None)
             .await
             .unwrap();
 

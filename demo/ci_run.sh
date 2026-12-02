@@ -48,17 +48,15 @@ if [ -z "$app_path" ]; then
 fi
 
 app_path_in_container="/opt/hudi-rs/demo/apps/$app_path"
+# The Rust apps depend on crates/hudi by path and need no Python binding; the
+# hudi-table-api/python app builds that binding in this same container.
 if [ "$app_path" = "datafusion" ]; then
   docker compose exec -T runner /bin/bash -c "
-    source /opt/.venv/bin/activate && \
-    cd /opt/hudi-rs && make setup develop && \
     cd $app_path_in_container && \
     cargo run -- --no-build --no-tests
     "
 elif [ "$app_path" = "hudi-table-api/rust" ]; then
   docker compose exec -T runner /bin/bash -c "
-    source /opt/.venv/bin/activate && \
-    cd /opt/hudi-rs && make setup develop && \
     cd $app_path_in_container && \
     cargo run -- --no-build --no-tests
     "
@@ -76,6 +74,7 @@ elif [ "$app_path" = "hudi-file-group-api/cpp" ]; then
     mkdir build && cd build && \
     cmake .. && \
     make && \
+    ctest --output-on-failure && \
     ./file_group_api_cpp
     "
 else
@@ -83,5 +82,8 @@ else
   exit 1
 fi
 
-# Always tear down the compose stack to release file locks and avoid cache save issues
+integration_status=$?
+
+# Cleanup must not replace the exit status of the demo or CTest.
 docker compose down -v || echo 'Warning: Failed to tear down compose stack' >&2
+exit "$integration_status"
