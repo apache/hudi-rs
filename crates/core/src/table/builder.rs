@@ -148,9 +148,9 @@ impl TableBuilder {
     /// `ObjPath::from_url_path(url.path())` gives it, that is the full URL path
     /// without its leading `/`: `a/b/.hoodie/hoodie.properties` for a table at
     /// `s3://bucket/a/b`, and `container/t/...` for a path-style URL such as
-    /// `https://acct.blob.core.windows.net/container/t`. Opening the table also
-    /// probes `etc/hudi/conf/hudi-defaults.conf` (or `hudi-defaults.conf` under
-    /// `HUDI_CONF_DIR`) through `store`, and ignores any error from that read.
+    /// `https://acct.blob.core.windows.net/container/t`. `hudi-defaults.conf`
+    /// (under `HUDI_CONF_DIR`, or `/etc/hudi/conf`) is a local file, so opening
+    /// the table reads it from the local filesystem, not through `store`.
     ///
     /// Only this Rust API exposes injection: the DataFusion provider, the
     /// Python and C++ bindings and the C ABI do not.
