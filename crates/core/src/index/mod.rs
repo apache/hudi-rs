@@ -38,9 +38,9 @@ pub struct HoodieKey {
     /// The partition path relative to the table base, such as `city=sf`; empty for an
     /// unpartitioned table.
     ///
-    /// [`Table::delete_keys`](crate::table::Table::delete_keys) locates keys by record key. On a
-    /// copy-on-write table, an empty `partition_path` there deletes the key in any partition and a
-    /// non-empty one only in that partition.
+    /// [`Table::delete_keys`](crate::table::Table::delete_keys) locates keys by record key. An empty
+    /// `partition_path` there deletes the key in any partition and a non-empty one only in that
+    /// partition.
     pub partition_path: String,
 }
 
@@ -78,6 +78,34 @@ impl HoodieIndex for TableIndex {
             Self::Record(index) => index.tag_location(table, keys).await,
             Self::Simple(index) => index.tag_location(table, keys).await,
         }
+    }
+}
+
+impl TableIndex {
+    /// Every stored copy each key names, for a delete that must reach all of
+    /// them: in any partition for an empty `partition_path`, otherwise only in
+    /// that partition. The record index is global, so it holds at most one per
+    /// key.
+    pub(crate) async fn stored_copies(
+        &self,
+        table: &Table,
+        keys: &[HoodieKey],
+    ) -> Result<HashMap<HoodieKey, Vec<RecordLocation>>> {
+        let mut copies: HashMap<HoodieKey, Vec<RecordLocation>> = match self {
+            Self::Record(index) => index
+                .tag_location(table, keys)
+                .await?
+                .into_iter()
+                .map(|(key, location)| (key, location.into_iter().collect()))
+                .collect(),
+            Self::Simple(index) => index.stored_copies(table, keys).await?,
+        };
+        for (key, locations) in &mut copies {
+            if !key.partition_path.is_empty() {
+                locations.retain(|location| location.partition_path == key.partition_path);
+            }
+        }
+        Ok(copies)
     }
 }
 

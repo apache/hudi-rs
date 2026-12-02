@@ -72,6 +72,7 @@ use crate::schema::delete::{
 use crate::storage::Storage;
 use crate::table::partition::PARTITION_METAFIELD_PREFIX;
 use crate::timeline::instant::{Action, Instant};
+use crate::util::concurrency::AbortOnDrop;
 
 /// Write `.hoodie_partition_metadata` if missing (required for Spark FS partition listing).
 pub(crate) async fn ensure_partition_metadata(
@@ -325,27 +326,6 @@ pub(crate) async fn run_write_tasks<T: Send + 'static>(
         .into_iter()
         .map(|r| r.unwrap_or_else(|| Err(CoreError::Write("write task vanished".to_string()))))
         .collect()
-}
-
-/// Aborts the spawned task when dropped. The task stops at its next await;
-/// work it already handed to the blocking pool still runs to completion.
-struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
-
-impl<T> Drop for AbortOnDrop<T> {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
-impl<T> std::future::Future for AbortOnDrop<T> {
-    type Output = std::result::Result<T, tokio::task::JoinError>;
-
-    fn poll(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Self::Output> {
-        std::pin::Pin::new(&mut self.0).poll(cx)
-    }
 }
 
 /// Output of one parquet base-file or log-file write task.
@@ -687,6 +667,10 @@ pub(crate) async fn complete_write(
     written_paths: &[String],
 ) -> Result<CompletedWrite> {
     let storage = table.file_system_view.storage.clone();
+    // Resolved once so every metadata HFile of this write, compaction
+    // included, uses one codec; validate_for_write rejected a bad value before
+    // the write started.
+    let codec = metadata::metadata_hfile_codec_for(table)?;
     let mut mdt_stats = HashMap::new();
     if table.is_metadata_table_enabled() {
         let mdt_result = async {
@@ -697,6 +681,7 @@ pub(crate) async fn complete_write(
                         storage.as_ref(),
                         instant,
                         &updates.files,
+                        codec,
                     )
                     .await?,
                 );
@@ -707,6 +692,7 @@ pub(crate) async fn complete_write(
                     instant,
                     std::mem::take(&mut updates.record_index),
                     write_task_parallelism(table),
+                    codec,
                 )
                 .await?;
                 if !stats.is_empty() {
@@ -720,6 +706,7 @@ pub(crate) async fn complete_write(
                     &updates.column_stats,
                     schema,
                     &updates.replaced_paths,
+                    codec,
                 )
                 .await?;
                 mdt_stats.extend(stats);
@@ -762,7 +749,7 @@ pub(crate) async fn complete_write(
     }
     // Under the lock: a compaction instant minted here sorts above every
     // metadata log block written so far and below every one written later.
-    if let Err(error) = metadata_compaction::compact_metadata_table_if_needed(table).await {
+    if let Err(error) = metadata_compaction::compact_metadata_table_if_needed(table, codec).await {
         log::warn!("metadata table compaction after {instant} failed: {error}");
     }
     drop(critical_section);

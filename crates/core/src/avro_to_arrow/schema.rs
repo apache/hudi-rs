@@ -21,11 +21,14 @@ use apache_avro::schema::{Alias, DecimalSchema, EnumSchema, FixedSchema, Name, R
 use apache_avro::types::Value;
 use arrow::datatypes::{DataType, IntervalUnit, Schema, TimeUnit, UnionMode};
 use arrow::datatypes::{Field, UnionFields};
+use parquet::variant::VariantType;
 use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Timezone an Avro `timestamp-*` logical type denotes, per the Avro spec.
 const UTC_TIMEZONE: &str = "UTC";
+const AVRO_LOGICAL_TYPE_KEY: &str = "logicalType";
+const HUDI_VARIANT_LOGICAL_TYPE: &str = "variant";
 
 /// Converts an avro schema to an arrow schema
 pub fn to_arrow_schema(avro_schema: &apache_avro::Schema) -> Result<Schema> {
@@ -182,7 +185,52 @@ fn schema_to_field_with_props(
 
     let mut field = Field::new(name, field_type, nullable);
     field.set_metadata(props.unwrap_or_default());
+    // A record of another shape stays a plain struct, so the rest of the
+    // table remains readable; `VariantArray::try_new` checks the shape again
+    // when the column is read as a variant.
+    if is_hudi_variant_schema(schema) && has_variant_shape(&field) {
+        field.try_with_extension_type(VariantType)?;
+    }
     Ok(field)
+}
+
+fn is_hudi_variant_schema(schema: &AvroSchema) -> bool {
+    match schema {
+        AvroSchema::Record(record_schema) => is_hudi_variant_record(record_schema),
+        AvroSchema::Union(union_schema) => {
+            let variants = union_schema.variants();
+            variants.len() == 2
+                && variants
+                    .iter()
+                    .any(|schema| matches!(schema, AvroSchema::Null))
+                && variants.iter().any(is_hudi_variant_schema)
+        }
+        _ => false,
+    }
+}
+
+fn is_hudi_variant_record(record_schema: &RecordSchema) -> bool {
+    matches!(
+        record_schema.attributes.get(AVRO_LOGICAL_TYPE_KEY),
+        Some(serde_json::Value::String(logical_type)) if logical_type == HUDI_VARIANT_LOGICAL_TYPE
+    )
+}
+
+fn has_variant_shape(field: &Field) -> bool {
+    let DataType::Struct(fields) = field.data_type() else {
+        return false;
+    };
+    let child = |name: &str| fields.iter().find(|child| child.name() == name);
+    child("metadata").is_some_and(|metadata| is_variant_binary_field(metadata))
+        && child("value").is_none_or(|value| is_variant_binary_field(value))
+        && (child("value").is_some() || child("typed_value").is_some())
+}
+
+fn is_variant_binary_field(field: &Field) -> bool {
+    matches!(
+        field.data_type(),
+        DataType::Binary | DataType::LargeBinary | DataType::BinaryView
+    )
 }
 
 fn default_field_name(dt: &DataType) -> &str {
@@ -404,5 +452,85 @@ mod tests {
         };
         assert_eq!(value_fields[0].name(), "a");
         assert_eq!(value_fields[0].data_type(), &DataType::Float64);
+    }
+
+    fn root_schema(field_type: &str) -> AvroSchema {
+        AvroSchema::parse_str(&format!(
+            r#"{{
+                "type": "record",
+                "name": "root",
+                "fields": [
+                    {{
+                        "name": "var",
+                        "type": {field_type}
+                    }}
+                ]
+            }}"#
+        ))
+        .unwrap()
+    }
+
+    fn variant_record(fields: &str) -> String {
+        format!(
+            r#"{{
+                "type": "record",
+                "name": "variant_record",
+                "logicalType": "variant",
+                "fields": [{fields}]
+            }}"#
+        )
+    }
+
+    #[test]
+    fn maps_hudi_variant_record_to_arrow_variant_extension() {
+        let schema = root_schema(&variant_record(
+            r#"
+                {"name": "metadata", "type": "bytes"},
+                {"name": "value", "type": "bytes"}
+            "#,
+        ));
+
+        let arrow_schema = to_arrow_schema(&schema).unwrap();
+        let field = arrow_schema.field_with_name("var").unwrap();
+
+        field.try_extension_type::<VariantType>().unwrap();
+        let DataType::Struct(fields) = field.data_type() else {
+            panic!("variant should be represented as an Arrow struct");
+        };
+        assert_eq!(fields[0].name(), "metadata");
+        assert_eq!(fields[1].name(), "value");
+    }
+
+    #[test]
+    fn maps_nullable_hudi_variant_record_to_nullable_arrow_variant_extension() {
+        let schema = root_schema(&format!(
+            r#"[ "null", {} ]"#,
+            variant_record(
+                r#"
+                    {"name": "metadata", "type": "bytes"},
+                    {"name": "value", "type": "bytes"}
+                "#,
+            )
+        ));
+
+        let arrow_schema = to_arrow_schema(&schema).unwrap();
+        let field = arrow_schema.field_with_name("var").unwrap();
+
+        assert!(field.is_nullable());
+        field.try_extension_type::<VariantType>().unwrap();
+    }
+
+    #[test]
+    fn reads_malformed_hudi_variant_record_as_plain_struct() {
+        for fields in [
+            r#"{"name": "value", "type": "bytes"}"#,
+            r#"{"name": "metadata", "type": "bytes"}, {"name": "value", "type": "string"}"#,
+        ] {
+            let arrow_schema = to_arrow_schema(&root_schema(&variant_record(fields))).unwrap();
+            let field = arrow_schema.field_with_name("var").unwrap();
+
+            assert!(matches!(field.data_type(), DataType::Struct(_)));
+            assert_eq!(field.extension_type_name(), None, "{fields}");
+        }
     }
 }

@@ -52,11 +52,13 @@
 //! costs throughput, and the requirement this serves is that a scan may get
 //! slower but may not fail.
 
-/// Per-slice cost that does not depend on the data: one parquet row group plus
-/// the decode buffers a streaming base read holds. Measured at 31-33 MiB across
-/// base files of 54 MiB and 107 MiB, which is why it is a constant here rather
-/// than a function of base size.
-pub const STREAMING_WORKING_SET_BYTES: u64 = 33 * 1024 * 1024;
+/// Per-slice cost that does not depend on the data: the parquet row group a
+/// streaming base read decodes, its decode buffers, and the next row group's
+/// chunks, which the base reader prefetches. One row group plus the decode
+/// buffers measured at 31-33 MiB across base files of 54 MiB and 107 MiB, which
+/// is why it is a constant here rather than a function of base size; the
+/// prefetched group holds at most as much again.
+pub const STREAMING_WORKING_SET_BYTES: u64 = 2 * 33 * 1024 * 1024;
 
 /// How much resident memory one byte of log file turns into once decoded into
 /// the merge map. Measured at ≈3.2 on generated tables; rounded up, because
@@ -134,11 +136,11 @@ mod tests {
     /// each, because the peak this exists to bound is the product.
     #[test]
     fn the_budget_is_shared_across_partitions_not_granted_to_each() {
-        // 1 GiB budget, slices costing 33 + 4*0 = 33 MiB each.
+        // 1 GiB budget, slices costing 66 + 4*0 = 66 MiB each.
         let one_partition = slices_in_flight(Some(1024 * MIB), 1, &[Some(0)], 64);
         let four_partitions = slices_in_flight(Some(1024 * MIB), 4, &[Some(0)], 64);
-        assert_eq!(one_partition, 31, "1024 / 33");
-        assert_eq!(four_partitions, 7, "256 / 33");
+        assert_eq!(one_partition, 15, "1024 / 66");
+        assert_eq!(four_partitions, 3, "256 / 66");
         assert!(
             four_partitions * 4 <= one_partition + 4,
             "splitting the budget must not multiply it: {four_partitions} x 4 vs {one_partition}"
@@ -155,7 +157,7 @@ mod tests {
             heavy < light,
             "64 MiB of log must admit fewer than 1 MiB: {heavy} vs {light}"
         );
-        assert_eq!(heavy, 1, "512 / (33 + 256) = 1");
+        assert_eq!(heavy, 1, "512 / (66 + 256) = 1");
     }
 
     /// The worst slice decides, not the average — otherwise the bound holds only
@@ -212,11 +214,13 @@ mod tests {
     fn the_estimate_has_a_floor_and_grows_with_log_bytes() {
         assert_eq!(estimated_slice_bytes(0), STREAMING_WORKING_SET_BYTES);
         assert!(estimated_slice_bytes(MIB) > estimated_slice_bytes(0));
-        // The measured shape: a 26 MiB log slice cost 117 MiB.
+        // The measured shape: a 26 MiB log slice cost 117 MiB with one row group
+        // in flight, and the prefetched row group adds at most 33 MiB to that.
         let predicted = estimated_slice_bytes(26 * MIB) / MIB;
         assert!(
-            (100..=160).contains(&predicted),
-            "estimate for a 26 MiB log slice should be near the measured 117 MiB, got {predicted}"
+            (150..=200).contains(&predicted),
+            "estimate for a 26 MiB log slice should cover the measured 117 MiB plus one \
+             prefetched row group, got {predicted}"
         );
     }
 }
