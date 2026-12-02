@@ -3753,6 +3753,21 @@ mod schema_on_read_evolution {
         }
     }
 
+    /// A write plans the latest slices the same way, so it is refused before it
+    /// could merge NULLs for the renamed column into a new file.
+    #[tokio::test]
+    async fn test_renamed_column_is_refused_when_writing() -> Result<()> {
+        let fixture = SampleTable::V6SchemaOnReadRename;
+        for &format in fixture.available_formats() {
+            let mut hudi_table = Table::new(&fixture.path_fresh(format)).await?;
+            assert_rename_refused(
+                hudi_table.delete("id = 1").await,
+                &format!("delete on {format:?}"),
+            );
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_renamed_column_is_refused_when_planning_a_read() -> Result<()> {
         for base_url in SampleTable::V6SchemaOnReadRename.urls() {

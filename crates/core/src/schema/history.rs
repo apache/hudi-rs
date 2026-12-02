@@ -103,14 +103,17 @@ fn find_unsupported_change(history: &[u8]) -> std::result::Result<Option<String>
         .collect::<std::result::Result<Vec<_>, String>>()?;
     versions.sort_by_key(|(version, _)| *version);
 
-    // Keyed and compared in lowercase, as reads match column names.
+    // A rename is any change of name, case included: the core readers match
+    // column names ignoring ASCII case, but DataFusion's parquet scan matches
+    // them exactly. A reused name is keyed ignoring ASCII case, as the core
+    // readers would conflate the two columns.
     let mut name_by_id: HashMap<i64, String> = HashMap::new();
     let mut id_by_name: HashMap<String, i64> = HashMap::new();
     for (_, columns) in versions {
         for (id, name) in columns {
-            let key = name.to_lowercase();
+            let key = name.to_ascii_lowercase();
             if let Some(earlier) = name_by_id.get(&id)
-                && earlier.to_lowercase() != key
+                && *earlier != name
             {
                 return Ok(Some(format!("column '{earlier}' was renamed to '{name}'")));
             }
@@ -326,12 +329,15 @@ mod tests {
     }
 
     #[test]
-    fn test_case_only_rename_is_allowed() {
+    fn test_case_only_rename_is_found() {
         let bytes = history(&[
             (1, json!([field(1, "Name", json!("string"))])),
             (2, json!([field(1, "name", json!("string"))])),
         ]);
-        assert_eq!(find_unsupported_change(&bytes).unwrap(), None);
+        assert_eq!(
+            find_unsupported_change(&bytes).unwrap().as_deref(),
+            Some("column 'Name' was renamed to 'name'")
+        );
     }
 
     #[test]
