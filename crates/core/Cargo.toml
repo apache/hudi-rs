@@ -103,7 +103,7 @@ lance-io = { version = "15.0.0" }
 # Lance is built on object_store 0.14 while the workspace is on 0.13; the
 # Lance reader wraps the workspace's store in Lance's `ObjectStore` trait; see
 # `file_group::base_file::lance_object_store`. Drop it once the majors line up.
-object_store-lance = { package = "object_store", version = "0.14.1", default-features = false }
+object_store-lance = { package = "object_store", version = "0.14.2", default-features = false }
 
 # datafusion
 datafusion = { workspace = true, optional = true }

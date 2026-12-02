@@ -17,7 +17,7 @@
 # under the License.
 
 # Build environment wrapper for macOS: sets SDK environment variables on
-# macOS 26 (Tahoe) and later, and optimizes dependencies in dev builds on arm64.
+# macOS 26 (Tahoe) and later.
 
 set -e
 
