@@ -729,17 +729,21 @@ impl Table {
         base_file_only: bool,
     ) -> Result<Vec<FileSlice>> {
         let timeline_view = self.timeline.create_view_as_of(timestamp).await?;
-        self.get_file_slices_in_view(&timeline_view, filters, base_file_only)
+        self.get_file_slices_in_view(&timeline_view, filters, base_file_only, true)
             .await
     }
 
     /// The file slices `timeline_view` sees as of its timestamp, pruned by
-    /// `filters`.
+    /// `filters`. `key_lookup` lets the record-level index narrow the plan,
+    /// which is only valid for a snapshot of the latest commit: the index
+    /// reflects every completed commit, including one that completed after an
+    /// incremental window that ends at the latest requested time.
     async fn get_file_slices_in_view(
         &self,
         timeline_view: &TimelineView,
         filters: &[Filter],
         base_file_only: bool,
+        key_lookup: bool,
     ) -> Result<Vec<FileSlice>> {
         let timestamp = timeline_view.as_of_timestamp();
 
@@ -819,7 +823,8 @@ impl Table {
         // The index describes merged rows, which a read-optimized read of a
         // merge-on-read table does not see.
         let read_optimized = base_file_only && self.is_mor();
-        if !read_optimized
+        if key_lookup
+            && !read_optimized
             && let Some(located) = self
                 .file_groups_for_record_keys(filters, timestamp, &table_schema)
                 .await
@@ -1001,7 +1006,7 @@ impl Table {
 
         let timeline_view = timeline.create_view_as_of(end_timestamp).await?;
         let mut file_slices: Vec<FileSlice> = self
-            .get_file_slices_in_view(&timeline_view, filters, base_file_only)
+            .get_file_slices_in_view(&timeline_view, filters, base_file_only, false)
             .await?
             .into_iter()
             .filter(|slice| touched.contains(&(slice.partition_path.as_str(), slice.file_id())))

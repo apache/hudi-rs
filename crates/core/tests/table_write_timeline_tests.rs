@@ -497,6 +497,9 @@ enum LateCommit {
     /// updated it. Guards against leaving out too much: without the late
     /// compaction, the slice must still carry that delta commit's log.
     Compaction,
+    /// Deletes `a` on a table with the record-level index, which then no
+    /// longer names `a`'s file group for a lookup of `a`.
+    Delete,
 }
 
 /// A commit requested inside an incremental window but completed after its end
@@ -509,7 +512,7 @@ enum LateCommit {
 /// slices it planned while `x` was inflight, and none of `x`'s files.
 #[tokio::test]
 async fn test_incremental_window_ignores_a_commit_completing_after_its_end() {
-    use LateCommit::{Compaction, PartitionOverwrite, Upsert};
+    use LateCommit::{Compaction, Delete, PartitionOverwrite, Upsert};
     use TableTypeValue::{CopyOnWrite, MergeOnRead};
 
     for (table_type, late, x_action, a_in_window) in [
@@ -517,11 +520,24 @@ async fn test_incremental_window_ignores_a_commit_completing_after_its_end() {
         (MergeOnRead, Upsert, "deltacommit", 1),
         (CopyOnWrite, PartitionOverwrite, "replacecommit", 1),
         (MergeOnRead, Compaction, "commit", 2),
+        (CopyOnWrite, Delete, "commit", 1),
     ] {
         let case = format!("{table_type:?} {late:?}");
         let dir = tempdir().unwrap();
         let base_uri = dir.path().to_str().unwrap();
-        let mut table = create_partitioned(dir.path(), table_type).await;
+        let mut table = if matches!(late, Delete) {
+            Table::create(base_uri)
+                .with_table_name("trips")
+                .with_table_type(table_type)
+                .with_record_key_fields(["id"])
+                .with_partition_fields(["city"])
+                .with_record_index_enabled(true)
+                .create()
+                .await
+                .unwrap()
+        } else {
+            create_partitioned(dir.path(), table_type).await
+        };
         let c1 = table
             .append([batch(vec![("a", "sf", 1), ("b", "la", 1)])])
             .await
@@ -541,6 +557,10 @@ async fn test_incremental_window_ignores_a_commit_completing_after_its_end() {
                 let x = table.compact().await.unwrap();
                 (x.requested_time, x.completion_time)
             }
+            Delete => {
+                let x = table.delete("id = 'a'").await.unwrap();
+                (x.requested_time, x.completion_time)
+            }
         };
         let c3 = table.upsert([batch(vec![("b", "la", 2)])]).await.unwrap();
         let x_requested = x_requested.unwrap();
@@ -556,12 +576,15 @@ async fn test_incremental_window_ignores_a_commit_completing_after_its_end() {
             .with_query_type(QueryType::Incremental)
             .with_start_timestamp(instant_after(&x_requested))
             .with_end_timestamp(&end);
+        // A key lookup, which the record-level index can answer.
+        let a_in_window_only = window.clone().with_filters([("id", "=", "a")]).unwrap();
         let expected = [
             (
                 &window,
                 vec![("a".to_string(), a_in_window), ("b".to_string(), 2)],
             ),
             (&opened_after_x, vec![("b".to_string(), 2)]),
+            (&a_in_window_only, vec![("a".to_string(), a_in_window)]),
         ];
 
         let timeline = dir.path().join(".hoodie/timeline");

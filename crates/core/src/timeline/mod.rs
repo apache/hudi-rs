@@ -563,6 +563,11 @@ impl Timeline {
     /// On layout v1, which records no completion times, `completion_time`
     /// bounds requested times instead, as in
     /// [`Self::get_completed_commits_in_range`].
+    ///
+    /// Only the completed commits are truncated, which is what planning file
+    /// slices reads. The pending instants and the listing are the handle's, so
+    /// the log-block gate and the metadata table's valid instants must keep
+    /// reading the untruncated timeline.
     pub(crate) fn as_of_completion_time(&self, completion_time: &str) -> Result<Self> {
         Ok(Self {
             hudi_configs: self.hudi_configs.clone(),
@@ -572,6 +577,7 @@ impl Timeline {
             completed_commits: self.get_completed_commits_in_range(None, Some(completion_time))?,
             earliest_active_instant: self.earliest_active_instant.clone(),
             pending_instants: self.pending_instants.clone(),
+            listed: self.listed.clone(),
         })
     }
 
