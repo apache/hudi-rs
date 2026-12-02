@@ -75,5 +75,5 @@ Run `make format-rust check-rust` before submitting to match CI.
   field. CI checks the lib with and without default features, and the lib test build with all
   features only, so an item used only with `spill-rocksdb` is caught by
   `cargo clippy -p hudi-core --lib --no-default-features -- -D warnings`.
-- **Inline format args** (Rust 1.94.1+): `format!("{x}")`, not `format!("{}", x)` — expressions
+- **Inline format args** (Rust 1.95.0+): `format!("{x}")`, not `format!("{}", x)`; expressions
   like `path.display()` still require positional args.

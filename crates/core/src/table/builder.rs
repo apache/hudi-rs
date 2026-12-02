@@ -1352,6 +1352,10 @@ mod tests {
         assert_eq!(table.timeline.completed_commits, listed.completed_commits);
         assert_eq!(table.timeline.pending_instants, listed.pending_instants);
         assert_eq!(
+            table.timeline.pending_compactions,
+            listed.pending_compactions
+        );
+        assert_eq!(
             table.timeline.earliest_active_instant,
             listed.earliest_active_instant
         );
