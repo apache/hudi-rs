@@ -197,15 +197,82 @@ const MAX_PARTS_IN_FLIGHT: usize = 8;
 /// The requested ranges are coalesced the way `object_store` does it; a call
 /// where every coalesced range fits in one part is passed to the inner reader
 /// unchanged. Otherwise each coalesced range is split into near-equal parts of
-/// at most `part_size`, each fetched with its own `get_bytes` in any order and
-/// copied into one buffer per coalesced range as it lands, and the requested
-/// ranges are sliced out of those buffers. Memory is thus the coalesced ranges
-/// plus the parts in flight, the same retention as `object_store`'s coalesced
-/// read. Any part failing fails the call with that part's error.
+/// at most `part_size`, each fetched by `parts` in any order straight into its
+/// own slice of one buffer per coalesced range, and the requested ranges are
+/// sliced out of those buffers. Memory is thus the coalesced ranges, the same
+/// retention as `object_store`'s coalesced read: a part in flight holds no
+/// buffer of its own. Any part failing fails the call with that part's error.
 #[derive(Clone)]
-struct SplittingReader<R> {
+struct SplittingReader<R, P> {
     inner: R,
+    parts: P,
     part_size: u64,
+}
+
+/// Fetches one part of a split read into `dst`, the slice of the call's buffer
+/// that the part covers, and hands the slice back filled.
+trait PartSource: Clone + Send + 'static {
+    fn fill(
+        &self,
+        range: Range<u64>,
+        dst: bytes::BytesMut,
+    ) -> BoxFuture<'static, parquet::errors::Result<bytes::BytesMut>>;
+}
+
+/// A part whose body is not the length of its range: written anyway, it would
+/// land on the wrong bytes.
+fn mis_sized_part(
+    range: &Range<u64>,
+    returned: impl std::fmt::Display,
+) -> parquet::errors::ParquetError {
+    parquet::errors::ParquetError::General(format!(
+        "read of range {range:?} returned {returned} bytes"
+    ))
+}
+
+/// [`PartSource`] over an object store, copying each part's body into its
+/// slice chunk by chunk as the response arrives.
+#[derive(Clone)]
+struct StoreParts {
+    store: Arc<dyn object_store::ObjectStore>,
+    path: ObjPath,
+}
+
+impl PartSource for StoreParts {
+    fn fill(
+        &self,
+        range: Range<u64>,
+        mut dst: bytes::BytesMut,
+    ) -> BoxFuture<'static, parquet::errors::Result<bytes::BytesMut>> {
+        let store = self.store.clone();
+        let path = self.path.clone();
+        Box::pin(async move {
+            let external =
+                |e: object_store::Error| parquet::errors::ParquetError::External(Box::new(e));
+            let options = object_store::GetOptions {
+                range: Some(object_store::GetRange::Bounded(range.clone())),
+                ..Default::default()
+            };
+            let mut body = store
+                .get_opts(&path, options)
+                .await
+                .map_err(external)?
+                .into_stream();
+            let mut written = 0;
+            while let Some(chunk) = body.try_next().await.map_err(external)? {
+                let end = written + chunk.len();
+                let slot = dst
+                    .get_mut(written..end)
+                    .ok_or_else(|| mis_sized_part(&range, format!("at least {end}")))?;
+                slot.copy_from_slice(&chunk);
+                written = end;
+            }
+            if written != dst.len() {
+                return Err(mis_sized_part(&range, written));
+            }
+            Ok(dst)
+        })
+    }
 }
 
 /// Merge `ranges`, sorted, joining ranges at most
@@ -238,14 +305,15 @@ fn split(range: &Range<u64>, part_size: u64) -> impl Iterator<Item = Range<u64>>
         .map(move |start| start..(start + step).min(end))
 }
 
-impl<R: AsyncFileReader + Clone> SplittingReader<R> {
+impl<R: AsyncFileReader + Clone, P: PartSource> SplittingReader<R, P> {
     /// With `split` false every call passes through unchanged. The local
     /// filesystem takes that path: it has no per-connection throughput to spread
     /// a read over, and it reads exactly the requested ranges, where a split read
     /// also reads the gaps it coalesces.
-    fn new(inner: R, split: bool) -> Self {
+    fn new(inner: R, parts: P, split: bool) -> Self {
         Self {
             inner,
+            parts,
             part_size: if split { PART_SIZE } else { u64::MAX },
         }
     }
@@ -261,38 +329,48 @@ impl<R: AsyncFileReader + Clone> SplittingReader<R> {
         {
             return self.inner.get_byte_ranges(ranges).await;
         }
-        let part_size = self.part_size;
-        let parts: Vec<(usize, Range<u64>)> = merged
-            .iter()
-            .enumerate()
-            .flat_map(|(i, r)| split(r, part_size).map(move |part| (i, part)))
-            .collect();
-        let mut buffers: Vec<bytes::BytesMut> = merged
-            .iter()
-            .map(|r| bytes::BytesMut::zeroed(r.end.saturating_sub(r.start) as usize))
-            .collect();
-        let inner = self.inner.clone();
+        let mut parts = Vec::new();
+        for (i, range) in merged.iter().enumerate() {
+            let mut buffer =
+                bytes::BytesMut::zeroed(range.end.saturating_sub(range.start) as usize);
+            for (j, part) in split(range, self.part_size).enumerate() {
+                let slice = buffer.split_to((part.end - part.start) as usize);
+                parts.push((i, j, part, slice));
+            }
+        }
+        let source = self.parts.clone();
         let mut fetches = futures::stream::iter(parts)
-            .map(move |(i, part)| {
-                let mut reader = inner.clone();
+            .map(move |(i, j, part, slice)| {
+                let filling = source.fill(part.clone(), slice);
                 async move {
-                    let data = reader.get_bytes(part.clone()).await?;
-                    // A mis-sized part would land on the wrong bytes.
-                    if data.len() as u64 != part.end - part.start {
-                        return Err(parquet::errors::ParquetError::General(format!(
-                            "read of range {part:?} returned {} bytes",
-                            data.len()
-                        )));
+                    let slice = filling.await?;
+                    // A slice handed back at another length would be sliced
+                    // past its end below.
+                    if slice.len() as u64 != part.end - part.start {
+                        return Err(mis_sized_part(&part, slice.len()));
                     }
-                    Ok((i, part, data))
+                    Ok((i, j, slice))
                 }
             })
             .buffer_unordered(MAX_PARTS_IN_FLIGHT);
-        while let Some((i, part, data)) = fetches.try_next().await? {
-            let from = (part.start - merged[i].start) as usize;
-            buffers[i][from..from + data.len()].copy_from_slice(&data);
+        let mut filled: Vec<Vec<(usize, bytes::BytesMut)>> = vec![Vec::new(); merged.len()];
+        while let Some((i, j, slice)) = fetches.try_next().await? {
+            filled[i].push((j, slice));
         }
-        let buffers: Vec<bytes::Bytes> = buffers.into_iter().map(|b| b.freeze()).collect();
+        // The slices were split from one allocation in order, so rejoining them
+        // in order copies nothing.
+        let buffers: Vec<bytes::Bytes> = filled
+            .into_iter()
+            .map(|mut slices| {
+                slices.sort_unstable_by_key(|(j, _)| *j);
+                let mut slices = slices.into_iter().map(|(_, slice)| slice);
+                let mut whole = slices.next().unwrap_or_default();
+                for slice in slices {
+                    whole.unsplit(slice);
+                }
+                whole.freeze()
+            })
+            .collect();
         ranges
             .iter()
             .map(|want| {
@@ -314,7 +392,7 @@ impl<R: AsyncFileReader + Clone> SplittingReader<R> {
     }
 }
 
-impl<R: AsyncFileReader + Clone> AsyncFileReader for SplittingReader<R> {
+impl<R: AsyncFileReader + Clone, P: PartSource> AsyncFileReader for SplittingReader<R, P> {
     fn get_bytes(
         &mut self,
         range: Range<u64>,
@@ -630,7 +708,7 @@ where
 /// splits large remote reads, with the read-volume counters and the row-group
 /// prefetch wrapped around it.
 type CountedBuilder = ParquetRecordBatchStreamBuilder<
-    PrefetchingReader<CountingReader<SplittingReader<ObjectStoreReader>>>,
+    PrefetchingReader<CountingReader<SplittingReader<ObjectStoreReader, StoreParts>>>,
 >;
 
 /// Parquet implementation of [`BaseFileReader`].
@@ -676,8 +754,11 @@ impl ParquetBaseFileReader {
         file_size: u64,
         row_index_column: Option<&str>,
     ) -> Result<(CountedBuilder, ReadPlanCell)> {
-        let mut reader =
-            ObjectStoreReader::new(self.storage.object_store.clone(), obj_path, file_size);
+        let mut reader = ObjectStoreReader::new(
+            self.storage.object_store.clone(),
+            obj_path.clone(),
+            file_size,
+        );
 
         // Load and normalize the footer once; `ArrowReaderMetadata` then holds
         // it for the stream builder so column-chunk reads do not re-parse.
@@ -688,7 +769,14 @@ impl ParquetBaseFileReader {
         )?;
 
         let reader = CountingReader {
-            inner: SplittingReader::new(reader, self.storage.base_url.scheme() != "file"),
+            inner: SplittingReader::new(
+                reader,
+                StoreParts {
+                    store: self.storage.object_store.clone(),
+                    path: obj_path,
+                },
+                self.storage.base_url.scheme() != "file",
+            ),
             volume: self.storage.read_volume.clone(),
         };
         let plan = ReadPlanCell::default();
@@ -2106,8 +2194,45 @@ mod tests {
             );
         }
 
-        fn splitting(inner: MemReader, part_size: u64) -> SplittingReader<MemReader> {
-            SplittingReader { inner, part_size }
+        /// [`PartSource`] over an `AsyncFileReader`, so the split can be driven
+        /// by the in-memory readers here.
+        #[derive(Clone)]
+        struct ViaReader<R>(R);
+
+        impl<R: AsyncFileReader + Clone + 'static> PartSource for ViaReader<R> {
+            fn fill(
+                &self,
+                range: Range<u64>,
+                mut dst: bytes::BytesMut,
+            ) -> BoxFuture<'static, parquet::errors::Result<bytes::BytesMut>> {
+                let mut reader = self.0.clone();
+                Box::pin(async move {
+                    let data = reader.get_bytes(range.clone()).await?;
+                    if data.len() != dst.len() {
+                        return Err(mis_sized_part(&range, data.len()));
+                    }
+                    dst.copy_from_slice(&data);
+                    Ok(dst)
+                })
+            }
+        }
+
+        fn split_over<R: AsyncFileReader + Clone + 'static>(
+            inner: R,
+            part_size: u64,
+        ) -> SplittingReader<R, ViaReader<R>> {
+            SplittingReader {
+                parts: ViaReader(inner.clone()),
+                inner,
+                part_size,
+            }
+        }
+
+        fn splitting(
+            inner: MemReader,
+            part_size: u64,
+        ) -> SplittingReader<MemReader, ViaReader<MemReader>> {
+            split_over(inner, part_size)
         }
 
         /// Counts the `get_bytes` calls in flight, each held over a few
@@ -2253,10 +2378,7 @@ mod tests {
             // Parts that take a while overlap, up to the bound.
             let probe = Probe::new(MemReader::new(data.clone()), 0);
             let peak = probe.peak.clone();
-            let mut reader = SplittingReader {
-                inner: probe,
-                part_size: 100,
-            };
+            let mut reader = split_over(probe, 100);
             assert_eq!(reader.get_bytes(want.clone()).await.unwrap(), got);
             assert_eq!(peak.load(Ordering::SeqCst), MAX_PARTS_IN_FLIGHT);
         }
@@ -2279,10 +2401,7 @@ mod tests {
         #[tokio::test]
         async fn a_mis_sized_part_fails_the_call() {
             for resize in [-1, 1] {
-                let mut reader = SplittingReader {
-                    inner: Probe::new(MemReader::new(pattern(1000)), resize),
-                    part_size: 100,
-                };
+                let mut reader = split_over(Probe::new(MemReader::new(pattern(1000)), resize), 100);
                 let err = reader
                     .get_byte_ranges(vec![0..400, 400..1000])
                     .await
@@ -2341,7 +2460,8 @@ mod tests {
                 Arc::new(object_store::memory::InMemory::new());
             let path = ObjPath::from("multi.parquet");
             store.put(&path, data.clone().into()).await.unwrap();
-            let object_reader = ObjectStoreReader::new(store, path, data.len() as u64);
+            let object_reader =
+                ObjectStoreReader::new(store.clone(), path.clone(), data.len() as u64);
             let cases = [
                 Scan::default(),
                 Scan::default()
@@ -2354,11 +2474,58 @@ mod tests {
                     let plain = scan.collect(object_reader.clone(), &meta).await.unwrap();
                     let split = SplittingReader {
                         inner: object_reader.clone(),
+                        parts: StoreParts {
+                            store: store.clone(),
+                            path: path.clone(),
+                        },
                         part_size: 32,
                     };
                     assert_eq!(scan.collect(split, &meta).await.unwrap(), plain);
                 }
             }
+        }
+
+        /// A part's body is copied into its slice as it streams in, across
+        /// the several chunks a local file is read in. A body shorter than its
+        /// slice fails rather than leaving the slice's tail unwritten, one
+        /// longer fails before writing past it, and a failed request fails
+        /// with the store's error.
+        #[tokio::test]
+        async fn a_store_part_fills_its_slice_from_a_streamed_body() {
+            let dir = tempfile::tempdir().unwrap();
+            let store: Arc<dyn object_store::ObjectStore> = Arc::new(
+                object_store::local::LocalFileSystem::new_with_prefix(dir.path()).unwrap(),
+            );
+            let path = ObjPath::from("part.bin");
+            let data = pattern(100_000);
+            store.put(&path, data.clone().into()).await.unwrap();
+            let parts = StoreParts { store, path };
+
+            let want = 1_000..90_000;
+            let slice = bytes::BytesMut::zeroed((want.end - want.start) as usize);
+            let filled = parts.fill(want.clone(), slice).await.unwrap();
+            assert_eq!(filled.freeze(), data.slice(1_000..90_000));
+
+            let past_end = 90_000..110_000;
+            let slice = bytes::BytesMut::zeroed((past_end.end - past_end.start) as usize);
+            let err = parts.fill(past_end, slice).await.unwrap_err();
+            assert!(err.to_string().contains("returned 10000 bytes"), "{err}");
+
+            let short_slice = bytes::BytesMut::zeroed(500);
+            let err = parts.fill(0..1_000, short_slice).await.unwrap_err();
+            assert!(err.to_string().contains("returned at least"), "{err}");
+
+            let failing = StoreParts {
+                store: Arc::new(crate::storage::fault::GetFails(parts.store.clone(), |_| {
+                    true
+                })),
+                path: parts.path.clone(),
+            };
+            let err = failing
+                .fill(0..1_000, bytes::BytesMut::zeroed(1_000))
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("get failed"), "{err}");
         }
 
         /// A call whose coalesced ranges all fit in a part reaches the inner
