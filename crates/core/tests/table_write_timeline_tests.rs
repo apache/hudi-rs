@@ -509,7 +509,9 @@ enum LateCommit {
 ///
 /// `x` is requested before `c3` and completes after it. The window ends at
 /// `c3`'s completion, so it admits every commit but `x`: it plans the file
-/// slices it planned while `x` was inflight, and none of `x`'s files.
+/// slices it planned while `x` was inflight, and none of `x`'s files. `x`'s
+/// late completion is simulated by rewriting its completed instant file with a
+/// later completion time, as the reader decides from the timeline alone.
 #[tokio::test]
 async fn test_incremental_window_ignores_a_commit_completing_after_its_end() {
     use LateCommit::{Compaction, Delete, PartitionOverwrite, Upsert};

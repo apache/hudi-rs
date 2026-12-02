@@ -160,6 +160,19 @@ fn instant_time_minus_one(instant_time: &str) -> String {
     }
 }
 
+/// Whether planning may narrow file groups with the record-level index.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeyLookup {
+    /// A snapshot of the latest commit, which the index reflects.
+    UseIndex,
+    /// An incremental window. The index reflects every completed commit,
+    /// including one that completed after the window's end, so it can drop a
+    /// file group the window must read. Key-equality incremental reads on
+    /// indexed tables therefore plan every touched file group; this is a
+    /// deliberate correctness-over-speed trade.
+    Skip,
+}
+
 impl Table {
     /// Get or initialize the cached metadata table instance.
     ///
@@ -729,21 +742,19 @@ impl Table {
         base_file_only: bool,
     ) -> Result<Vec<FileSlice>> {
         let timeline_view = self.timeline.create_view_as_of(timestamp).await?;
-        self.get_file_slices_in_view(&timeline_view, filters, base_file_only, true)
+        self.get_file_slices_in_view(&timeline_view, filters, base_file_only, KeyLookup::UseIndex)
             .await
     }
 
     /// The file slices `timeline_view` sees as of its timestamp, pruned by
-    /// `filters`. `key_lookup` lets the record-level index narrow the plan,
-    /// which is only valid for a snapshot of the latest commit: the index
-    /// reflects every completed commit, including one that completed after an
-    /// incremental window that ends at the latest requested time.
+    /// `filters`, and narrowed by the record-level index when `key_lookup`
+    /// allows it.
     async fn get_file_slices_in_view(
         &self,
         timeline_view: &TimelineView,
         filters: &[Filter],
         base_file_only: bool,
-        key_lookup: bool,
+        key_lookup: KeyLookup,
     ) -> Result<Vec<FileSlice>> {
         let timestamp = timeline_view.as_of_timestamp();
 
@@ -823,7 +834,7 @@ impl Table {
         // The index describes merged rows, which a read-optimized read of a
         // merge-on-read table does not see.
         let read_optimized = base_file_only && self.is_mor();
-        if key_lookup
+        if key_lookup == KeyLookup::UseIndex
             && !read_optimized
             && let Some(located) = self
                 .file_groups_for_record_keys(filters, timestamp, &table_schema)
@@ -1006,7 +1017,7 @@ impl Table {
 
         let timeline_view = timeline.create_view_as_of(end_timestamp).await?;
         let mut file_slices: Vec<FileSlice> = self
-            .get_file_slices_in_view(&timeline_view, filters, base_file_only, false)
+            .get_file_slices_in_view(&timeline_view, filters, base_file_only, KeyLookup::Skip)
             .await?
             .into_iter()
             .filter(|slice| touched.contains(&(slice.partition_path.as_str(), slice.file_id())))
