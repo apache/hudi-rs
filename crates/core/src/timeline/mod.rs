@@ -35,6 +35,7 @@ use crate::error::CoreError;
 use crate::file_group::FileGroup;
 use crate::file_group::builder::replaced_file_groups_from_replace_commit;
 use crate::file_group::reader_v2::reader_context::CompletionGateInputs;
+use crate::metadata::clean::CleanMetadata;
 use crate::schema::resolver::{
     resolve_avro_schema_from_commit_metadata, resolve_data_schema_from_commit_metadata,
 };
@@ -102,6 +103,12 @@ pub(crate) struct ListedInstants {
     /// The greatest requested or completion time listed, across every action.
     /// An instant created after the listing sorts above it.
     pub latest: Option<String>,
+    /// The latest completed clean, which bounds how far back time travel can
+    /// read.
+    pub latest_clean: Option<Instant>,
+    /// [`Self::latest_clean`]'s earliest commit to retain, decoded once: a
+    /// DataFusion scan plans more than once per query.
+    pub retained_by_latest_clean: Arc<tokio::sync::OnceCell<Option<String>>>,
 }
 
 pub const EARLIEST_START_TIMESTAMP: &str = "19700101000000000";
@@ -177,6 +184,13 @@ impl Timeline {
             None,
             None,
         )?;
+        let cleans = TimelineSelector::actions_in_range(
+            &[Action::Clean],
+            &[State::Completed],
+            self.hudi_configs.clone(),
+            None,
+            None,
+        )?;
         self.listed = ListedInstants {
             pending: TimelineLoader::pending_instant_times(&files),
             rollbacks_and_restores: TimelineLoader::instants_from_files(
@@ -185,6 +199,10 @@ impl Timeline {
                 false,
             ),
             latest: TimelineLoader::latest_instant_time(&files),
+            latest_clean: TimelineLoader::instants_from_files(&files, &cleans, true)
+                .into_iter()
+                .next(),
+            retained_by_latest_clean: Arc::default(),
         };
         Ok(TimelineLoader::instants_from_files(&files, selector, false))
     }
@@ -470,6 +488,60 @@ impl Timeline {
             &self.hudi_configs,
             self.earliest_active_instant.clone(),
         ))
+    }
+
+    /// Refuse a time-travel timestamp the latest completed clean may have
+    /// deleted data for, as Java's `TimelineUtils.validateTimestampAsOf` does.
+    ///
+    /// The bound is the clean's earliest commit to retain. A clean that records
+    /// none (`KEEP_LATEST_FILE_VERSIONS`) bounds the timestamp by the active
+    /// timeline's first completed commit instead. Without the check a read at a
+    /// cleaned instant skips every file group the clean emptied and returns the
+    /// rest as if it were the whole table.
+    ///
+    /// The clean comes from the listing the handle opened on, so the check and
+    /// the plan it guards see the same timeline.
+    pub(crate) async fn validate_timestamp_as_of(&self, timestamp: &str) -> Result<()> {
+        let Some(clean) = &self.listed.latest_clean else {
+            return Ok(());
+        };
+        let retained = self
+            .listed
+            .retained_by_latest_clean
+            .get_or_try_init(|| async {
+                self.load_instant_bytes(clean)
+                    .await
+                    .and_then(|bytes| CleanMetadata::from_avro_bytes(&bytes))
+                    .map(|metadata| metadata.earliest_commit_to_retain().map(str::to_string))
+                    .map_err(|e| {
+                        CoreError::Timeline(format!(
+                            "Failed to read clean instant {}: {e}",
+                            clean.timestamp
+                        ))
+                    })
+            })
+            .await?;
+        match retained.as_deref() {
+            Some(retained) if timestamp < retained => Err(CoreError::InvalidValue(format!(
+                "Cleaner cleaned up the timestamp of interest: '{timestamp}' is earlier than \
+                 '{retained}', the earliest commit retained by clean {}. Please ensure \
+                 sufficient commits are retained with the cleaner for a time travel query \
+                 to work.",
+                clean.timestamp
+            ))),
+            Some(_) => Ok(()),
+            None => match self.completed_commits.first() {
+                Some(first) if timestamp < first.timestamp.as_str() => {
+                    Err(CoreError::InvalidValue(format!(
+                        "Please ensure sufficient commits are retained (uncleaned and \
+                         un-archived) for a time travel query to work: '{timestamp}' is \
+                         earlier than the first active commit '{}'.",
+                        first.timestamp
+                    )))
+                }
+                _ => Ok(()),
+            },
+        }
     }
 
     /// Get the latest [apache_avro::schema::Schema] as [String] from the [Timeline].

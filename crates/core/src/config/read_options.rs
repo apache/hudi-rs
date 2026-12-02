@@ -112,6 +112,12 @@ impl ReadOptions {
 
     /// Sets the as-of timestamp for snapshot/time-travel queries.
     /// Stored as [`HudiReadConfig::AsOfTimestamp`].
+    ///
+    /// A read fails when the timestamp is older than the latest clean allows,
+    /// since the cleaner may have deleted files the snapshot needs. With
+    /// `KEEP_LATEST_FILE_VERSIONS` only timestamps before the first active
+    /// commit are refused; a later as-of may still miss file versions the
+    /// cleaner removed.
     pub fn with_as_of_timestamp<S: AsRef<str>>(mut self, timestamp: S) -> Self {
         self.hudi_options.insert(
             HudiReadConfig::AsOfTimestamp.as_ref().to_string(),
