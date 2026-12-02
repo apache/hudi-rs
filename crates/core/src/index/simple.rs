@@ -33,8 +33,7 @@ use crate::table::{ReadOptions, Table};
 pub struct SimpleIndex;
 
 impl SimpleIndex {
-    /// Every stored copy each key names: in any partition for an empty
-    /// `partition_path`, otherwise only in that partition.
+    /// Every stored copy of each key's record key, in any partition.
     pub(super) async fn stored_copies(
         &self,
         table: &Table,
@@ -46,14 +45,8 @@ impl SimpleIndex {
             .map(|key| {
                 let copies = by_record_key
                     .get(&key.record_key)
-                    .into_iter()
-                    .flatten()
-                    .filter(|location| {
-                        key.partition_path.is_empty()
-                            || location.partition_path == key.partition_path
-                    })
                     .cloned()
-                    .collect();
+                    .unwrap_or_default();
                 (key.clone(), copies)
             })
             .collect())

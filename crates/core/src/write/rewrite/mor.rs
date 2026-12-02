@@ -21,7 +21,6 @@
 //! groups the index locates, with inserts written to new base file groups.
 
 use super::*;
-use crate::index::RecordLocation;
 
 pub(super) struct MorFileLocation {
     pub(super) file_id: String,
@@ -62,14 +61,19 @@ async fn latest_slice_files(table: &Table) -> Result<SliceFiles> {
     Ok(slices_by_file_id)
 }
 
-/// `None` for a stale index entry (group replaced, row gone): treat as absent
-/// so the incoming record inserts instead of erroring.
-fn mor_location(location: RecordLocation, slices: &SliceFiles) -> Option<MorFileLocation> {
+/// `None` when the file group has no latest slice, as for a stale index entry
+/// (group replaced, row gone): callers treat the copy as absent, so an
+/// incoming record inserts instead of erroring.
+fn mor_location(
+    partition_path: &str,
+    file_id: &str,
+    slices: &SliceFiles,
+) -> Option<MorFileLocation> {
     let (base_file_path, base_instant) =
-        slices.get(&(location.partition_path.clone(), location.file_id.clone()))?;
+        slices.get(&(partition_path.to_string(), file_id.to_string()))?;
     Some(MorFileLocation {
-        file_id: location.file_id,
-        partition_path: location.partition_path,
+        file_id: file_id.to_string(),
+        partition_path: partition_path.to_string(),
         base_file_path: base_file_path.clone(),
         base_instant: base_instant.clone(),
     })
@@ -88,7 +92,11 @@ async fn mor_key_locations(
         .await?;
     Ok(tagged
         .into_iter()
-        .filter_map(|(key, location)| Some((key, mor_location(location?, &slices)?)))
+        .filter_map(|(key, location)| {
+            let location = location?;
+            let location = mor_location(&location.partition_path, &location.file_id, &slices)?;
+            Some((key, location))
+        })
         .collect())
 }
 
@@ -107,7 +115,9 @@ async fn mor_stored_copies(
         .map(|(key, locations)| {
             let locations = locations
                 .into_iter()
-                .filter_map(|location| mor_location(location, &slices))
+                .filter_map(|location| {
+                    mor_location(&location.partition_path, &location.file_id, &slices)
+                })
                 .collect();
             (key, locations)
         })
@@ -666,15 +676,39 @@ pub(super) async fn mor_delete_keys(
         ));
     }
     let copies = mor_stored_copies(table, delete_keys).await?;
-    // Each stored copy a requested key resolves to is deleted once. A key
-    // requested in a partition it is not stored in matches nothing, as on COW.
+    mor_delete_copies(table, delete_keys, &copies).await
+}
+
+/// Deletes each matched row's key only from the file group the row was read
+/// from: a filter on a non-key column selects rows, so other stored copies of
+/// the key stay.
+pub(super) async fn mor_delete_rows(
+    table: &mut Table,
+    rows: &[(HoodieKey, String)],
+) -> Result<WriteResult> {
+    let slices = latest_slice_files(table).await?;
+    let mut copies: HashMap<HoodieKey, Vec<MorFileLocation>> = HashMap::new();
+    for (key, file_id) in rows {
+        if let Some(location) = mor_location(&key.partition_path, file_id, &slices) {
+            copies.entry(key.clone()).or_default().push(location);
+        }
+    }
+    let keys = rows.iter().map(|(key, _)| key.clone()).collect::<Vec<_>>();
+    mor_delete_copies(table, &keys, &copies).await
+}
+
+/// Writes one delete log block per file group holding a copy in `copies`.
+async fn mor_delete_copies(
+    table: &mut Table,
+    delete_keys: &[HoodieKey],
+    copies: &HashMap<HoodieKey, Vec<MorFileLocation>>,
+) -> Result<WriteResult> {
+    // Each stored copy a requested key resolves to is deleted once.
     let mut grouped: HashMap<(String, String), (&MorFileLocation, Vec<HoodieKey>)> = HashMap::new();
     let mut seen = HashSet::new();
     for key in delete_keys {
         for location in copies.get(key).into_iter().flatten() {
-            if (key.partition_path.is_empty() || key.partition_path == location.partition_path)
-                && seen.insert((&key.record_key, &location.partition_path, &location.file_id))
-            {
+            if seen.insert((&key.record_key, &location.partition_path, &location.file_id)) {
                 grouped
                     .entry((location.partition_path.clone(), location.file_id.clone()))
                     .or_insert_with(|| (location, Vec::new()))
