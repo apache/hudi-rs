@@ -21,9 +21,9 @@
 //! A Java writer with `hoodie.schema.on.read.enable` (or
 //! `hoodie.datasource.write.reconcile.schema`) records every version of the
 //! table's `InternalSchema` there, with a stable id per column. Java readers
-//! map base-file columns by id; hudi-rs maps them by name, ignoring case, which
-//! gives wrong rows once a column is renamed or a dropped column's name is
-//! reused. This module finds those changes so a read can refuse them.
+//! map base-file columns by id; hudi-rs maps them by name, ignoring ASCII case,
+//! which gives wrong rows once a column is renamed or a dropped column's name
+//! is reused. This module finds those changes so a read can refuse them.
 
 use crate::error::{CoreError, Result};
 use crate::storage::Storage;
