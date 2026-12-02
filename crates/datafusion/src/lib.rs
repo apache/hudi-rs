@@ -179,7 +179,8 @@ pub struct HudiDataSource {
     ///
     /// Every distinct pushed-down literal set is its own entry, so the cache
     /// holds at most [`FILE_SLICE_CACHE_CAPACITY`] entries and drops the
-    /// oldest beyond that.
+    /// oldest beyond that. An unfiltered scan's entry is the table's full
+    /// listing, so a long-lived provider can hold that many full listings.
     file_slice_cache: Arc<tokio::sync::Mutex<FileSliceCache>>,
 }
 
