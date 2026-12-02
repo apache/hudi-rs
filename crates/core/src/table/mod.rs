@@ -789,13 +789,22 @@ impl Table {
     ) -> Result<Vec<FileSlice>> {
         self.ensure_readable_schema_history().await?;
         let timeline_view = self.timeline.create_view_as_of(timestamp).await?;
-        self.get_file_slices_in_view(&timeline_view, filters, base_file_only, KeyLookup::UseIndex)
-            .await
+        Box::pin(self.get_file_slices_in_view(
+            &timeline_view,
+            filters,
+            base_file_only,
+            KeyLookup::UseIndex,
+        ))
+        .await
     }
 
     /// The file slices `timeline_view` sees as of its timestamp, pruned by
     /// `filters`, and narrowed by the record-level index when `key_lookup`
     /// allows it.
+    ///
+    /// Callers box this future: inlined, a read's future nests deep enough that
+    /// a caller awaiting it inside its own async code exceeds rustc's default
+    /// recursion limit when computing the future's layout.
     async fn get_file_slices_in_view(
         &self,
         timeline_view: &TimelineView,
@@ -1064,12 +1073,16 @@ impl Table {
             .collect();
 
         let timeline_view = timeline.create_view_as_of(end_timestamp).await?;
-        let mut file_slices: Vec<FileSlice> = self
-            .get_file_slices_in_view(&timeline_view, filters, base_file_only, KeyLookup::Skip)
-            .await?
-            .into_iter()
-            .filter(|slice| touched.contains(&(slice.partition_path.as_str(), slice.file_id())))
-            .collect();
+        let mut file_slices: Vec<FileSlice> = Box::pin(self.get_file_slices_in_view(
+            &timeline_view,
+            filters,
+            base_file_only,
+            KeyLookup::Skip,
+        ))
+        .await?
+        .into_iter()
+        .filter(|slice| touched.contains(&(slice.partition_path.as_str(), slice.file_id())))
+        .collect();
 
         if base_file_only {
             for fs in &mut file_slices {

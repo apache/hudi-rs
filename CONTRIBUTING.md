@@ -135,9 +135,6 @@ own executable, so a checkout's `target/` directory can grow to tens of GB. To k
 - Run `cargo clean` in checkouts you no longer build.
 - Test the crate you changed, for example `cargo test -p hudi-core --lib`, rather than the whole
   workspace.
-- On an arm64 Mac, run cargo through `make` or `./build-wrapper.sh` every time (for example
-  `./build-wrapper.sh cargo test -p hudi-core --lib`). The wrapper's dependency opt-level is part of
-  each dependency's build hash, so alternating with plain `cargo` keeps two copies of every dependency.
 - Sharing one `CARGO_TARGET_DIR` across worktrees builds dependencies once, but concurrent builds then
   wait on Cargo's build-directory lock.
 

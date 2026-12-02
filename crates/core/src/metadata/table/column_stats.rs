@@ -95,6 +95,9 @@ fn column_ranges_from_parquet_metadata(
 
     let mut by_col: HashMap<String, Acc> = HashMap::new();
     for row_group in metadata.row_groups() {
+        // An empty row group adds no values, so its missing statistics do not
+        // leave the range incomplete.
+        let empty = row_group.num_rows() == 0;
         for col_chunk in row_group.columns() {
             let path = col_chunk.column_descr().path();
             if path.parts().len() != 1 {
@@ -116,6 +119,9 @@ fn column_ranges_from_parquet_metadata(
             acc.total_size += col_chunk.compressed_size();
             acc.total_uncompressed_size += col_chunk.uncompressed_size();
 
+            if empty {
+                continue;
+            }
             if let Some(stats) = col_chunk.statistics() {
                 // Null count only when actually recorded; never fabricate
                 // "all null" for chunks with stats disabled.
@@ -713,6 +719,51 @@ mod tests {
             columns_to_index(&schema, StatsIndexVersion::V2, &[], 2),
             expected
         );
+    }
+
+    /// An empty row group without statistics leaves the file's range known.
+    #[test]
+    fn test_column_ranges_ignore_an_empty_row_group() {
+        use arrow_array::{ArrayRef, Int64Array, RecordBatch};
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int64Array::from(vec![50, 100])) as ArrayRef],
+        )
+        .unwrap();
+        let mut bytes = Vec::new();
+        {
+            let mut writer =
+                parquet::arrow::ArrowWriter::try_new(&mut bytes, schema.clone(), None).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+        }
+        let metadata = parquet::file::metadata::ParquetMetaDataReader::new()
+            .parse_and_finish(&bytes::Bytes::from(bytes))
+            .unwrap();
+        let full = metadata.row_groups()[0].clone();
+        let empty = full
+            .clone()
+            .into_builder()
+            .set_num_rows(0)
+            .set_column_metadata(
+                full.columns()
+                    .iter()
+                    .map(|c| c.clone().into_builder().clear_statistics().build().unwrap())
+                    .collect(),
+            )
+            .build()
+            .unwrap();
+        let metadata = metadata
+            .into_builder()
+            .set_row_groups(vec![empty, full])
+            .build();
+
+        let ranges = column_ranges_from_parquet_metadata(&metadata, &schema);
+        let id = ranges.iter().find(|r| r.column_name == "id").unwrap();
+        assert!(id.range_known);
+        assert_eq!(id.min_value, Some(ColumnStatValue::Long(50)));
+        assert_eq!(id.max_value, Some(ColumnStatValue::Long(100)));
     }
 
     /// Decimal footer ranges come back as the column's decimal for every

@@ -182,7 +182,7 @@ under [Documentation](#documentation).
 ## Requirements
 
 - Python 3.10 or later. Wheels are published to PyPI.
-- Rust 1.94.1 or later.
+- Rust 1.95.0 or later.
 - The `hudi` crate carries two features: `datafusion` (off by default, see
   [Apache DataFusion](#apache-datafusion)) and `spill-rocksdb` (on by default), the merge map's
   on-disk tier, which a merge-on-read merge spills to when a file group's log records exceed
@@ -780,19 +780,6 @@ bindings) are not tied to these versions. The `hudi[datafusion]` extra first shi
 | 0.5 | 54 | 58 | `>=54.0.0,<55` |
 | 0.4 | 46 | 54 | not available |
 | 0.3 | 43 | 53 | not available |
-
-On macOS arm64, a debug build of an application that links `hudi` with the `datafusion` feature
-can fail with `ld: B/BL out of range ... (max +/-128MB)`: unoptimized dependencies push the
-binary's code section past the arm64 branch range. Optimize dependencies in the dev profile:
-
-```toml
-[profile.dev.package."*"]
-opt-level = 1
-```
-
-This workspace applies the same setting from `build-wrapper.sh` on macOS arm64 only, since it
-slows compilation noticeably. It goes away once a Lance release shares the workspace's arrow major
-([#844](https://github.com/apache/hudi-rs/issues/844)).
 
 The table provider reads string and binary columns as `Utf8View` / `BinaryView` by default,
 following `datafusion.execution.parquet.schema_force_view_types`. Code that downcasts these
