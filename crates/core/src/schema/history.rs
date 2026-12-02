@@ -104,6 +104,9 @@ fn find_unsupported_change(history: &[u8]) -> std::result::Result<Option<String>
     versions.sort_by_key(|(version, _)| *version);
 
     // Keyed and compared ignoring ASCII case, as reads match column names.
+    // Every version counts, including ones no data file was written under (a
+    // rename before the first insert, or a rename and back), so this
+    // deliberately refuses some tables a by-name read would get right.
     let mut name_by_id: HashMap<i64, String> = HashMap::new();
     let mut id_by_name: HashMap<String, i64> = HashMap::new();
     for (_, columns) in versions {
