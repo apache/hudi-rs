@@ -103,6 +103,9 @@ pub(crate) struct ListedInstants {
     /// The greatest requested or completion time listed, across every action.
     /// An instant created after the listing sorts above it.
     pub latest: Option<String>,
+    /// The latest completed clean, which bounds how far back time travel can
+    /// read.
+    pub latest_clean: Option<Instant>,
 }
 
 pub const EARLIEST_START_TIMESTAMP: &str = "19700101000000000";
@@ -178,6 +181,13 @@ impl Timeline {
             None,
             None,
         )?;
+        let cleans = TimelineSelector::actions_in_range(
+            &[Action::Clean],
+            &[State::Completed],
+            self.hudi_configs.clone(),
+            None,
+            None,
+        )?;
         self.listed = ListedInstants {
             pending: TimelineLoader::pending_instant_times(&files),
             rollbacks_and_restores: TimelineLoader::instants_from_files(
@@ -186,6 +196,9 @@ impl Timeline {
                 false,
             ),
             latest: TimelineLoader::latest_instant_time(&files),
+            latest_clean: TimelineLoader::instants_from_files(&files, &cleans, true)
+                .into_iter()
+                .next(),
         };
         Ok(TimelineLoader::instants_from_files(&files, selector, false))
     }
@@ -481,24 +494,15 @@ impl Timeline {
     /// timeline's first completed commit instead. Without the check a read at a
     /// cleaned instant skips every file group the clean emptied and returns the
     /// rest as if it were the whole table.
+    ///
+    /// The clean comes from the listing the handle opened on, so the check and
+    /// the plan it guards see the same timeline.
     pub(crate) async fn validate_timestamp_as_of(&self, timestamp: &str) -> Result<()> {
-        let selector = TimelineSelector::actions_in_range(
-            &[Action::Clean],
-            &[State::Completed],
-            self.hudi_configs.clone(),
-            None,
-            None,
-        )?;
-        let Some(clean) = self
-            .load_instants(&selector, true)
-            .await?
-            .into_iter()
-            .next()
-        else {
+        let Some(clean) = &self.listed.latest_clean else {
             return Ok(());
         };
         let metadata = self
-            .load_instant_bytes(&clean)
+            .load_instant_bytes(clean)
             .await
             .and_then(|bytes| CleanMetadata::from_avro_bytes(&bytes))
             .map_err(|e| {
