@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use crate::error::{CoreError, Result};
+use crate::error::Result;
 use apache_avro::Schema as AvroSchema;
 use apache_avro::schema::{Alias, DecimalSchema, EnumSchema, FixedSchema, Name, RecordSchema};
 use apache_avro::types::Value;
@@ -143,12 +143,7 @@ fn schema_to_field_with_props(
                     /*if let Some(aliases) = fields.aliases {
                         props.insert("aliases", aliases);
                     }*/
-                    schema_to_field_with_props(
-                        &field.schema,
-                        Some(&field.name),
-                        field.is_nullable(),
-                        Some(props),
-                    )
+                    schema_to_field_with_props(&field.schema, Some(&field.name), false, Some(props))
                 })
                 .collect();
             DataType::Struct(fields?)
@@ -188,8 +183,10 @@ fn schema_to_field_with_props(
 
     let mut field = Field::new(name, field_type, nullable);
     field.set_metadata(props.unwrap_or_default());
-    if is_hudi_variant_schema(schema) {
-        validate_hudi_variant_field(&field)?;
+    // A record of another shape stays a plain struct, so the rest of the
+    // table remains readable; `VariantArray::try_new` checks the shape again
+    // when the column is read as a variant.
+    if is_hudi_variant_schema(schema) && has_variant_shape(&field) {
         field.try_with_extension_type(VariantType)?;
     }
     Ok(field)
@@ -217,53 +214,14 @@ fn is_hudi_variant_record(record_schema: &RecordSchema) -> bool {
     )
 }
 
-fn validate_hudi_variant_field(field: &Field) -> Result<()> {
+fn has_variant_shape(field: &Field) -> bool {
     let DataType::Struct(fields) = field.data_type() else {
-        return Err(CoreError::Schema(format!(
-            "Hudi variant field '{}' must be an Avro record",
-            field.name()
-        )));
+        return false;
     };
-
-    let metadata = fields.iter().find(|child| child.name() == "metadata");
-    match metadata {
-        Some(child) if is_variant_binary_field(child) => {}
-        Some(child) => {
-            return Err(CoreError::Schema(format!(
-                "Hudi variant field '{}' must have binary 'metadata', got {}",
-                field.name(),
-                child.data_type()
-            )));
-        }
-        None => {
-            return Err(CoreError::Schema(format!(
-                "Hudi variant field '{}' must contain a 'metadata' field",
-                field.name()
-            )));
-        }
-    }
-
-    if let Some(value) = fields.iter().find(|child| child.name() == "value")
-        && !is_variant_binary_field(value)
-    {
-        return Err(CoreError::Schema(format!(
-            "Hudi variant field '{}' must have binary 'value', got {}",
-            field.name(),
-            value.data_type()
-        )));
-    }
-
-    if !fields
-        .iter()
-        .any(|child| matches!(child.name().as_str(), "value" | "typed_value"))
-    {
-        return Err(CoreError::Schema(format!(
-            "Hudi variant field '{}' must contain 'value' or 'typed_value'",
-            field.name()
-        )));
-    }
-
-    Ok(())
+    let child = |name: &str| fields.iter().find(|child| child.name() == name);
+    child("metadata").is_some_and(|metadata| is_variant_binary_field(metadata))
+        && child("value").is_none_or(|value| is_variant_binary_field(value))
+        && (child("value").is_some() || child("typed_value").is_some())
 }
 
 fn is_variant_binary_field(field: &Field) -> bool {
@@ -532,27 +490,16 @@ mod tests {
     }
 
     #[test]
-    fn rejects_hudi_variant_record_without_metadata() {
-        let schema = root_schema(&variant_record(
-            r#"
-                {"name": "value", "type": "bytes"}
-            "#,
-        ));
+    fn reads_malformed_hudi_variant_record_as_plain_struct() {
+        for fields in [
+            r#"{"name": "value", "type": "bytes"}"#,
+            r#"{"name": "metadata", "type": "bytes"}, {"name": "value", "type": "string"}"#,
+        ] {
+            let arrow_schema = to_arrow_schema(&root_schema(&variant_record(fields))).unwrap();
+            let field = arrow_schema.field_with_name("var").unwrap();
 
-        let err = to_arrow_schema(&schema).unwrap_err();
-        assert!(err.to_string().contains("must contain a 'metadata' field"));
-    }
-
-    #[test]
-    fn rejects_hudi_variant_record_with_non_binary_value() {
-        let schema = root_schema(&variant_record(
-            r#"
-                {"name": "metadata", "type": "bytes"},
-                {"name": "value", "type": "string"}
-            "#,
-        ));
-
-        let err = to_arrow_schema(&schema).unwrap_err();
-        assert!(err.to_string().contains("must have binary 'value'"));
+            assert!(matches!(field.data_type(), DataType::Struct(_)));
+            assert_eq!(field.extension_type_name(), None, "{fields}");
+        }
     }
 }
