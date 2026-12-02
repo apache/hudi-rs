@@ -4618,6 +4618,106 @@ async fn test_delete_keys_removes_each_requested_partition_copy() {
     }
 }
 
+/// A delete that names only the key removes every stored copy of it, across
+/// partitions and file groups, as a delete on a non-key column does.
+#[tokio::test]
+async fn test_delete_without_partition_removes_every_copy_of_the_key() {
+    for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
+        for by_filter in [true, false] {
+            let label = format!("{table_type:?}, by_filter={by_filter}");
+            let dir = tempdir().unwrap();
+            let mut table = Table::create(dir.path().to_str().unwrap())
+                .with_table_name("trips")
+                .with_table_type(table_type.clone())
+                .with_record_key_fields(["id"])
+                .with_partition_fields(["city"])
+                .with_metadata_table_enabled(false)
+                .create()
+                .await
+                .unwrap();
+            for (id, city) in [("a", "sf"), ("a", "nyc"), ("a", "nyc"), ("b", "sf")] {
+                table
+                    .append([city_batch(vec![(id, city, 1)])])
+                    .await
+                    .unwrap();
+            }
+            let result = if by_filter {
+                table.delete("id = 'a'").await.unwrap()
+            } else {
+                table
+                    .delete_keys([HoodieKey {
+                        record_key: "a".to_string(),
+                        partition_path: String::new(),
+                    }])
+                    .await
+                    .unwrap()
+            };
+            assert_eq!(result.num_deletes, 3, "{label}");
+            let rows = Table::new(dir.path().to_str().unwrap())
+                .await
+                .unwrap()
+                .read(&ReadOptions::new())
+                .await
+                .unwrap();
+            let ids: Vec<String> = rows
+                .iter()
+                .flat_map(|batch| {
+                    let column = batch.column_by_name("id").unwrap();
+                    let ids = column.as_any().downcast_ref::<StringArray>().unwrap();
+                    ids.iter().flatten().map(str::to_string).collect::<Vec<_>>()
+                })
+                .collect();
+            assert_eq!(ids, ["b"], "{label}");
+        }
+    }
+}
+
+/// A delete on a non-key column removes only the rows it matches, not other
+/// stored copies of their keys, whichever index locates the key.
+#[tokio::test]
+async fn test_delete_on_non_key_column_keeps_unmatched_copies_of_the_key() {
+    for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
+        for record_index in [false, true] {
+            let label = format!("{table_type:?}, record_index={record_index}");
+            let dir = tempdir().unwrap();
+            let builder = Table::create(dir.path().to_str().unwrap())
+                .with_table_name("trips")
+                .with_table_type(table_type.clone())
+                .with_record_key_fields(["id"])
+                .with_partition_fields(["city"]);
+            let builder = if record_index {
+                builder.with_record_index_enabled(true)
+            } else {
+                builder.with_metadata_table_enabled(false)
+            };
+            let mut table = builder.create().await.unwrap();
+            for value in [1, 2] {
+                table
+                    .append([city_batch(vec![("a", "nyc", value)])])
+                    .await
+                    .unwrap();
+            }
+            let result = table.delete("value = 1").await.unwrap();
+            assert_eq!(result.num_deletes, 1, "{label}");
+            let rows = Table::new(dir.path().to_str().unwrap())
+                .await
+                .unwrap()
+                .read(&ReadOptions::new())
+                .await
+                .unwrap();
+            let values: Vec<i64> = rows
+                .iter()
+                .flat_map(|batch| {
+                    let column = batch.column_by_name("value").unwrap();
+                    let values = column.as_any().downcast_ref::<Int64Array>().unwrap();
+                    values.iter().flatten().collect::<Vec<_>>()
+                })
+                .collect();
+            assert_eq!(values, [2], "{label}");
+        }
+    }
+}
+
 /// Archival must keep at least one commit and trigger at or above the count
 /// it trims to. Create refuses any other range before writing, and a write
 /// opened with one fails before it starts.
