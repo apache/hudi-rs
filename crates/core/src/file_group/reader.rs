@@ -42,7 +42,9 @@ use crate::storage::Storage;
 
 use crate::table::ReadOptions;
 use crate::table::builder::OptionResolver;
+use crate::table::validation::validate_configs;
 use crate::timeline::selector::InstantRange;
+use crate::timeline::util::format_timestamp;
 use crate::util::arrow::project_batch_by_names;
 use arrow::compute::and;
 use arrow::compute::filter_record_batch;
@@ -65,8 +67,9 @@ pub struct FileGroupReader {
     ///
     /// The base file's own schema is stale whenever a later writer widened a
     /// column or added one: its values would be forced back into the narrower
-    /// base types. A caller holding the timeline knows better; one reading from
-    /// paths alone (the cxx bridge) does not, and falls back to the base file.
+    /// base types. A caller holding the timeline knows better, and so does one
+    /// handed the schema with its paths ([`Self::with_data_schema`]); one
+    /// reading from paths alone (the cxx bridge) falls back to the base file.
     data_schema_override: Option<arrow_schema::SchemaRef>,
     /// The committed/inflight sets the log-block scan gates on.
     ///
@@ -75,7 +78,7 @@ pub struct FileGroupReader {
     /// committed. Without these the scan merges such a block, because it sorts
     /// below the latest instant and passes every other gate. Only a caller
     /// holding the timeline can supply them; one reading from paths alone (the
-    /// cxx bridge) leaves the gate off, as it always was.
+    /// cxx bridge, [`Self::new_with_resolved_options`]) leaves the gate off.
     completion_gate_inputs: Option<Arc<CompletionGateInputs>>,
 }
 
@@ -199,6 +202,111 @@ impl FileGroupReader {
         })
     }
 
+    /// Creates a reader from table configuration the caller already holds,
+    /// without reading anything from storage.
+    ///
+    /// `hudi_options` is the table's `hoodie.properties` plus every other
+    /// `hoodie.*` option this read needs: the `hoodie.read.*` options and the
+    /// merge settings (`hoodie.datasource.merge.type`,
+    /// `hoodie.memory.merge.max.size`, `hoodie.memory.merge.max.peak.size`,
+    /// `hoodie.memory.spillable.map.path`,
+    /// `hoodie.common.spillable.diskmap.type`), which take their defaults on
+    /// every task when left out, plus any write config the table was written
+    /// with that the merge reads and `hoodie.properties` may not hold, such as
+    /// a custom delete marker (`hoodie.payload.delete.field`,
+    /// `hoodie.payload.delete.marker`) or `hoodie.datasource.write.payload.class`.
+    /// `storage_options` is the full storage option
+    /// set: nothing is read from environment variables or `hudi-defaults.conf`
+    /// here. The options are validated the way [`Self::new_with_options`]
+    /// validates what it loads. Pair it with [`Self::with_data_schema`] so an evolved
+    /// table reads against its current schema rather than each base file's.
+    ///
+    /// Every `hoodie.read.*` option that steers the merge (the reader version,
+    /// `hoodie.read.start.timestamp`, `hoodie.read.end.timestamp`) goes in
+    /// `hudi_options`; the [`ReadOptions`] of a later read call contribute only
+    /// the projection, filters, batch size and read-optimized mode.
+    ///
+    /// The start and end timestamps here bound *requested* instant times, the
+    /// ones a file name, a log block header and `_hoodie_commit_time` carry,
+    /// and nothing on this path translates them. That is exact on timeline
+    /// layout v1. On layout v2 a [`Table`](crate::table::Table) takes them as
+    /// completion times, and no requested-time range is exact for such a
+    /// window: a commit requested inside the range can complete after the
+    /// window ends, and its rows pass both bounds. So a caller reading a v2
+    /// incremental window here must itself restrict `_hoodie_commit_time` to
+    /// the instants the window admits; this path does not do it. A read pinned
+    /// to an instant passes the instant's requested time as
+    /// `hoodie.read.end.timestamp`: `hoodie.read.as.of.timestamp` is resolved
+    /// against the timeline by [`Table`](crate::table::Table) and is rejected
+    /// here, since nothing on this path would honour it. A snapshot read passes
+    /// the latest completed instant the same way, as a `Table` read does;
+    /// without an end bound the log scan admits blocks of a delta commit still
+    /// being written. Both bounds accept the forms a `Table` read accepts and
+    /// are converted to the instant format in the table's timeline timezone.
+    ///
+    /// Below table version 8 a reader built here can return rows of a delta
+    /// commit that never completed: its log-block scan admits that commit's
+    /// blocks, because the committed instant set that gates them comes from the
+    /// timeline. From version 8 the file slice itself excludes such log files,
+    /// so a caller that builds slices from a version 8 or later timeline loses
+    /// nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the options fail validation (for example an
+    /// unsupported table version), if they set `hoodie.read.as.of.timestamp` or
+    /// a scan budget, if a start or end timestamp does not parse, or if the
+    /// storage options cannot build a store for `base_uri`.
+    pub fn new_with_resolved_options<I, K, V, S, SK, SV>(
+        base_uri: &str,
+        hudi_options: I,
+        storage_options: S,
+    ) -> Result<Self>
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: AsRef<str>,
+        V: Into<String>,
+        S: IntoIterator<Item = (SK, SV)>,
+        SK: AsRef<str>,
+        SV: Into<String>,
+    {
+        let mut hudi_options: HashMap<String, String> = hudi_options
+            .into_iter()
+            .map(|(k, v)| (k.as_ref().to_string(), v.into()))
+            .collect();
+        hudi_options.insert(
+            HudiTableConfig::BasePath.as_ref().to_string(),
+            base_uri.to_string(),
+        );
+        // The bounds are compared against instant times as strings, so they
+        // take the instant format whatever form the caller gave them in, as
+        // they do on a `Table` read.
+        let timezone: String = HudiConfigs::new(hudi_options.clone())
+            .get_or_default(HudiTableConfig::TimelineTimezone)
+            .into();
+        for key in [HudiReadConfig::StartTimestamp, HudiReadConfig::EndTimestamp] {
+            if let Some(value) = hudi_options.get_mut(key.as_ref()) {
+                *value = format_timestamp(value, &timezone)?;
+            }
+        }
+        let hudi_configs = Arc::new(HudiConfigs::new(hudi_options));
+        validate_configs(&hudi_configs)?;
+        Self::reject_scan_budget(&hudi_configs)?;
+        let as_of = HudiReadConfig::AsOfTimestamp.as_ref();
+        if hudi_configs.contains(as_of) {
+            return Err(CoreError::InvalidValue(format!(
+                "{as_of} is resolved against the timeline, which this reader does not \
+                 hold. Pass the instant as {} instead.",
+                HudiReadConfig::EndTimestamp.as_ref()
+            )));
+        }
+        let storage_options = storage_options
+            .into_iter()
+            .map(|(k, v)| (k.as_ref().to_string(), v.into()))
+            .collect();
+        Self::new_with_overrides(None, hudi_configs, HashMap::new(), storage_options)
+    }
+
     fn resolve_read_options(&self, options: &ReadOptions) -> Result<ReadOptions> {
         options.with_defaults_from(&self.hudi_configs)
     }
@@ -287,6 +395,23 @@ impl FileGroupReader {
         self.data_schema_override = Some(schema);
     }
 
+    /// Reads slices with `schema`, the table's current one, rather than whatever
+    /// each base file carries: a column added after a base file was written is
+    /// null-filled and a widened one is read at its current width. A reader from
+    /// [`Table`](crate::table::Table) already carries it; one built with
+    /// [`Self::new_with_resolved_options`] supplies it here.
+    ///
+    /// `schema` is the schema the slice's records carry: with the `_hoodie_*`
+    /// meta fields in front when `hoodie.populate.meta.fields` is on (the
+    /// default, and what [`Table::get_schema_with_meta_fields`](crate::table::Table::get_schema_with_meta_fields)
+    /// returns), without them otherwise. The caller owns that shape, and the
+    /// table-level checks a [`Table`](crate::table::Table) read runs, such as
+    /// refusing schema-on-read renames, do not apply here.
+    pub fn with_data_schema(mut self, schema: arrow_schema::SchemaRef) -> Self {
+        self.set_data_schema(schema);
+        self
+    }
+
     /// The schema the merge-on-read reader needs up front.
     ///
     /// The table's own, whenever the caller could supply one — which is every
@@ -296,7 +421,8 @@ impl FileGroupReader {
     /// with it forces the newer records back into the older shape: an i64 read as
     /// i32, an f64 as f32, an added column dropped. Wrong values, not an error.
     ///
-    /// Only a caller reading from paths with no timeline at all — the cxx bridge —
+    /// Only a caller reading from paths with no schema at all (the cxx bridge, or
+    /// [`Self::new_with_resolved_options`] without [`Self::with_data_schema`])
     /// falls back to the base file. Reading its footer costs one request; the
     /// engine reads it again when it opens the file, and collapsing the two
     /// into one request is not yet done.
@@ -319,7 +445,8 @@ impl FileGroupReader {
     /// The schema a streamed base-file batch must be reconciled to, or `None`
     /// when there is nothing to reconcile.
     ///
-    /// `None` for a caller that supplied no table schema (the cxx bridge), and
+    /// `None` for a caller that supplied no table schema (the cxx bridge, a
+    /// paths-only reader without [`Self::with_data_schema`]), and
     /// for a base file whose columns already match it — the overwhelmingly common
     /// case, where reconciliation would be a per-batch no-op.
     ///
@@ -1442,6 +1569,123 @@ mod tests {
         assert_eq!(volume.row_groups_read.load(Relaxed), 1);
     }
 
+    /// A filtered slice read skips the pages of a surviving row group that the
+    /// page index rules out: one row group cut into 1024-row pages, and a key
+    /// filter only one of those pages can match.
+    #[tokio::test]
+    async fn test_filters_prune_pages_of_a_slice_read() {
+        use crate::table::Table;
+        use arrow_array::{Int64Array, StringArray};
+        use arrow_schema::{DataType, Field, Schema};
+        use parquet::arrow::arrow_reader::{ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
+        use parquet::file::metadata::PageIndexPolicy;
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut table = Table::create(dir.path().to_str().unwrap())
+            .with_table_name("t")
+            .with_record_key_fields(["id"])
+            // A page is cut at every write batch once it passes this size.
+            .with_option("hoodie.parquet.page.size", "1")
+            .with_option("hoodie.parquet.dictionary.enabled", "false")
+            .create()
+            .await
+            .unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Utf8, false),
+            Field::new("value", DataType::Int64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(
+                    (0..4096).map(|i| format!("k{i:04}")).collect::<Vec<_>>(),
+                )),
+                Arc::new(Int64Array::from_iter_values(0..4096)),
+            ],
+        )
+        .unwrap();
+        table.append([batch]).await.unwrap();
+        let base_file = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .find(|name| name.ends_with(".parquet"))
+            .unwrap();
+
+        // The file has to have several pages in its one row group for the
+        // read below to have anything to skip.
+        let file = std::fs::File::open(dir.path().join(&base_file)).unwrap();
+        let footer = ParquetRecordBatchReaderBuilder::try_new_with_options(
+            file,
+            ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Required),
+        )
+        .unwrap()
+        .metadata()
+        .clone();
+        assert_eq!(footer.num_row_groups(), 1);
+        let row_group = footer.row_group(0);
+        let id_column = row_group
+            .columns()
+            .iter()
+            .position(|c| c.column_descr().name() == "id")
+            .unwrap();
+        let pages = footer.offset_index().unwrap()[0][id_column].page_locations();
+        assert!(
+            pages.len() > 2,
+            "expected several pages, got {}",
+            pages.len()
+        );
+        // Every row but those of the one page that can hold the key.
+        let rows = row_group.num_rows() as u64;
+        let page = pages
+            .iter()
+            .rposition(|p| p.first_row_index <= 2500)
+            .unwrap();
+        let page_end = pages
+            .get(page + 1)
+            .map_or(rows, |next| next.first_row_index as u64);
+        let skippable = rows - (page_end - pages[page].first_row_index as u64);
+        let row_group_bytes: i64 = row_group
+            .columns()
+            .iter()
+            .map(|c| c.compressed_size())
+            .sum();
+
+        let table = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+        let reader = table
+            .create_file_group_reader_with_options(
+                Some(&ReadOptions::new()),
+                std::iter::empty::<(&str, &str)>(),
+            )
+            .await
+            .unwrap();
+        let volume = reader.storage.read_volume();
+        let options = ReadOptions::new()
+            .with_filters([("id", "=", "k2500")])
+            .unwrap();
+        let batch = reader
+            .read_file_slice_from_paths(&base_file, Vec::<String>::new(), &options)
+            .await
+            .unwrap();
+        assert_eq!(batch.num_rows(), 1);
+        let values = batch
+            .column_by_name("value")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        assert_eq!(values.value(0), 2500);
+        assert_eq!(volume.row_groups_read.load(Relaxed), 1);
+        // Reading the whole row group fetches every column chunk in full.
+        let bytes_read = volume.bytes_read.load(Relaxed);
+        assert!(
+            bytes_read < row_group_bytes as u64,
+            "read {bytes_read} bytes, the whole row group is {row_group_bytes}"
+        );
+        assert_eq!(volume.rows_skipped_by_page_index.load(Relaxed), skippable);
+    }
+
     /// On a slice whose log files merge, the record key half of a mixed
     /// filter still reaches the parquet reader, and the merged update wins.
     #[tokio::test]
@@ -1583,6 +1827,215 @@ mod tests {
                 .storage
                 .hudi_configs
                 .contains(HudiTableConfig::BasePath)
+        );
+    }
+
+    fn table_properties_of(base_uri: &str) -> HashMap<String, String> {
+        let path = Url::parse(base_uri)
+            .unwrap()
+            .to_file_path()
+            .unwrap()
+            .join(".hoodie")
+            .join("hoodie.properties");
+        crate::config::properties::parse_properties(&std::fs::read(path).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn test_new_with_resolved_options_reads_nothing_from_storage() {
+        let props = table_properties_of(&get_base_uri_with_valid_props_minimum());
+        // Nothing exists under this URI, so a constructor that looked would fail.
+        let base_uri = get_non_existent_base_uri();
+        let reader =
+            FileGroupReader::new_with_resolved_options(&base_uri, props.iter(), empty_options())
+                .unwrap();
+        let base_path: String = reader
+            .hudi_configs
+            .get(HudiTableConfig::BasePath)
+            .unwrap()
+            .into();
+        assert_eq!(base_path, base_uri);
+        let table_type: String = reader
+            .hudi_configs
+            .get(HudiTableConfig::TableType)
+            .unwrap()
+            .into();
+        assert_eq!(
+            table_type.to_lowercase(),
+            props[HudiTableConfig::TableType.as_ref()].to_lowercase()
+        );
+    }
+
+    #[test]
+    fn test_new_with_resolved_options_validates_the_given_properties() {
+        let mut props = table_properties_of(&get_base_uri_with_valid_props_minimum());
+        props.insert(
+            HudiTableConfig::TableVersion.as_ref().to_string(),
+            "7".to_string(),
+        );
+        let err = FileGroupReader::new_with_resolved_options(
+            &get_non_existent_base_uri(),
+            props,
+            empty_options(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, CoreError::Unsupported(_)), "{err:?}");
+    }
+
+    /// A reader built from shipped properties reads an evolved table the way a
+    /// table-built one does once it is handed the table's schema: a column added
+    /// after the base file is null-filled for rows from the base file and present
+    /// for rows from the log that wrote it. Without the schema the projection
+    /// names a column the base file lacks, and the read fails rather than
+    /// inventing a value.
+    #[tokio::test]
+    async fn test_with_data_schema_null_fills_a_column_added_after_the_base_file() -> Result<()> {
+        use crate::table::Table;
+        use arrow::array::Array as _;
+        use futures::TryStreamExt;
+        use hudi_test::QuickstartTripsTable;
+
+        let base_uri = QuickstartTripsTable::MorEvoAddCol
+            .url_to_mor_avro()
+            .to_string();
+        let table = Table::new(&base_uri).await?;
+        let slices = table.get_file_slices(&ReadOptions::new()).await?;
+        assert_eq!(slices.len(), 1, "the fixture holds one file slice");
+        let base_file = slices[0].base_file_relative_path()?.unwrap();
+        let log_files = slices[0]
+            .log_files
+            .iter()
+            .map(|log_file| slices[0].log_file_relative_path(log_file))
+            .collect::<Result<Vec<_>>>()?;
+        let schema = Arc::new(table.get_schema_with_meta_fields().await?);
+        let options = ReadOptions::new().with_projection(["key", "extra"]);
+        // The reader version steers the merge, so it travels with the table
+        // properties rather than the per-read options.
+        let mut props = table_properties_of(&base_uri);
+        props.insert(
+            HudiReadConfig::FileGroupReaderVersion.as_ref().to_string(),
+            "2".to_string(),
+        );
+
+        let reader =
+            FileGroupReader::new_with_resolved_options(&base_uri, props.iter(), empty_options())?
+                .with_data_schema(schema);
+        let batches: Vec<RecordBatch> = reader
+            .read_file_slice_from_paths_stream(&base_file, &log_files, &options)
+            .await?
+            .try_collect()
+            .await?;
+        let mut rows: Vec<(String, Option<String>)> = Vec::new();
+        for batch in &batches {
+            let keys = batch
+                .column_by_name("key")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let extras = batch
+                .column_by_name("extra")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            for i in 0..batch.num_rows() {
+                let extra = (!extras.is_null(i)).then(|| extras.value(i).to_string());
+                rows.push((keys.value(i).to_string(), extra));
+            }
+        }
+        rows.sort();
+        assert_eq!(
+            rows,
+            vec![
+                ("k1".to_string(), None),
+                ("k2".to_string(), Some("x2".to_string())),
+                ("k3".to_string(), None),
+                ("k4".to_string(), None),
+            ]
+        );
+
+        let reader =
+            FileGroupReader::new_with_resolved_options(&base_uri, props.iter(), empty_options())?;
+        let read = async {
+            reader
+                .read_file_slice_from_paths_stream(&base_file, &log_files, &options)
+                .await?
+                .try_collect::<Vec<RecordBatch>>()
+                .await
+        }
+        .await;
+        let err = read.expect_err(
+            "without the table schema the projection names a column the base file lacks",
+        );
+        assert!(
+            err.to_string().contains("extra"),
+            "the error must name the missing column, got: {err}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_new_with_resolved_options_normalizes_the_window_bounds() -> Result<()> {
+        let start = "2024-04-18T17:35:51Z";
+        // The table's timeline timezone decides the conversion; `LOCAL` follows
+        // the host, so its expectation is the host's own conversion.
+        for (timezone, expected_start) in [
+            ("UTC", "20240418173551000".to_string()),
+            ("LOCAL", format_timestamp(start, "LOCAL")?),
+        ] {
+            let mut props = table_properties_of(&get_base_uri_with_valid_props_minimum());
+            props.insert(
+                HudiTableConfig::TimelineTimezone.as_ref().to_string(),
+                timezone.to_string(),
+            );
+            props.insert(
+                HudiReadConfig::StartTimestamp.as_ref().to_string(),
+                start.to_string(),
+            );
+            props.insert(
+                HudiReadConfig::EndTimestamp.as_ref().to_string(),
+                "20240418173551906".to_string(),
+            );
+            let reader = FileGroupReader::new_with_resolved_options(
+                &get_non_existent_base_uri(),
+                props,
+                empty_options(),
+            )?;
+            let bound = |key: HudiReadConfig| -> String {
+                reader.hudi_configs.try_get(key).unwrap().unwrap().into()
+            };
+            assert_eq!(
+                bound(HudiReadConfig::StartTimestamp),
+                expected_start,
+                "{timezone}"
+            );
+            assert_eq!(
+                bound(HudiReadConfig::EndTimestamp),
+                "20240418173551906",
+                "{timezone}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_new_with_resolved_options_rejects_as_of_timestamp() {
+        let mut props = table_properties_of(&get_base_uri_with_valid_props_minimum());
+        props.insert(
+            HudiReadConfig::AsOfTimestamp.as_ref().to_string(),
+            "20240418173551906".to_string(),
+        );
+        let err = FileGroupReader::new_with_resolved_options(
+            &get_non_existent_base_uri(),
+            props,
+            empty_options(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, CoreError::InvalidValue(_)), "{err:?}");
+        assert!(
+            err.to_string()
+                .contains(HudiReadConfig::EndTimestamp.as_ref()),
+            "the error must point at the option this path honours, got: {err}"
         );
     }
 

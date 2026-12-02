@@ -43,7 +43,7 @@
 pub(crate) mod hudi_exec;
 pub(crate) mod util;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::error::Error;
 use std::fmt::Debug;
 use std::sync::Arc;
@@ -61,7 +61,6 @@ use datafusion::datasource::source::DataSourceExec;
 use datafusion::error::Result;
 use datafusion::logical_expr::Operator;
 use datafusion::physical_plan::ExecutionPlan;
-use datafusion_common::DFSchema;
 use datafusion_common::DataFusionError::Execution;
 use datafusion_common::config::TableParquetOptions;
 use datafusion_common::stats::Precision;
@@ -144,6 +143,11 @@ fn filter_field_matches_partition_column(filter_field: &str, partition_column: &
 /// The provider reads the table as of its creation, including its schema and statistics; create
 /// a new provider to see later commits.
 ///
+/// Copy-on-write and read-optimized scans of parquet base files whose sizes are known go through
+/// DataFusion's parquet source, so the session's `datafusion.execution.parquet.*` options apply as they do to a plain
+/// parquet table. In particular, filters are evaluated during decoding (late materialization)
+/// only when `datafusion.execution.parquet.pushdown_filters` is set.
+///
 /// # Examples
 ///
 /// ```rust,no_run
@@ -205,6 +209,49 @@ pub struct HudiDataSource {
     file_slice_read_concurrency: usize,
     /// Explicit base file format from table config, if present.
     base_file_format: Option<BaseFileFormatValue>,
+    /// Resolved file slices per pushdown filter set.
+    ///
+    /// Resolving file slices walks the table's file-system view and metadata
+    /// table on every `scan()`, a fixed planning cost repeated per query on
+    /// object storage. The provider is a construction-time snapshot of the
+    /// timeline (see `schema`), so identical scans resolve identical slices
+    /// and reuse is sound. Clones share the cache, like the snapshot they
+    /// share.
+    ///
+    /// Every distinct pushed-down literal set is its own entry, so the cache
+    /// holds at most [`FILE_SLICE_CACHE_CAPACITY`] entries and drops the
+    /// oldest beyond that. An unfiltered scan's entry is the table's full
+    /// listing, so a long-lived provider can hold that many full listings.
+    file_slice_cache: Arc<tokio::sync::Mutex<FileSliceCache>>,
+}
+
+/// Pushdown filter triples, the one per-scan input that determines which file
+/// slices a scan resolves.
+type FileSliceCacheKey = Vec<(String, String, String)>;
+
+const FILE_SLICE_CACHE_CAPACITY: usize = 16;
+
+#[derive(Default)]
+struct FileSliceCache {
+    entries: HashMap<FileSliceCacheKey, Arc<Vec<FileSlice>>>,
+    insertion_order: VecDeque<FileSliceCacheKey>,
+}
+
+impl FileSliceCache {
+    fn insert(&mut self, key: FileSliceCacheKey, slices: Arc<Vec<FileSlice>>) {
+        // Concurrent scans with the same filters can both miss and resolve;
+        // the first to finish keeps its entry.
+        if self.entries.contains_key(&key) {
+            return;
+        }
+        if self.entries.len() >= FILE_SLICE_CACHE_CAPACITY
+            && let Some(oldest) = self.insertion_order.pop_front()
+        {
+            self.entries.remove(&oldest);
+        }
+        self.insertion_order.push_back(key.clone());
+        self.entries.insert(key, slices);
+    }
 }
 
 impl std::fmt::Debug for HudiDataSource {
@@ -383,6 +430,7 @@ impl HudiDataSource {
             read_optimized_mode,
             file_slice_read_concurrency,
             base_file_format,
+            file_slice_cache: Arc::default(),
         })
     }
 
@@ -394,6 +442,44 @@ impl HudiDataSource {
     /// Returns the caller-supplied options needed to reconstruct this provider.
     pub fn options(&self) -> &HashMap<String, String> {
         &self.options
+    }
+
+    /// Resolve file slices through the per-provider cache; see
+    /// [`Self::file_slice_cache`] for why reuse is sound.
+    ///
+    /// The lock covers only the lookup and the insert, so scans with
+    /// different filters list concurrently.
+    async fn get_file_slices_cached(
+        &self,
+        pushdown_filters: &[(String, String, String)],
+    ) -> Result<Vec<FileSlice>> {
+        if let Some(slices) = self
+            .file_slice_cache
+            .lock()
+            .await
+            .entries
+            .get(pushdown_filters)
+        {
+            return Ok(slices.as_ref().clone());
+        }
+        let read_options =
+            self.scan_read_options(pushdown_filters.to_vec(), self.effective_read_optimized())?;
+        let slices = self
+            .table
+            .get_file_slices(&read_options)
+            .await
+            .map_err(|e| external_error("Failed to get file slices from Hudi table", e))?;
+        let shared = Arc::new(slices);
+        self.file_slice_cache
+            .lock()
+            .await
+            .insert(pushdown_filters.to_vec(), Arc::clone(&shared));
+        Ok(shared.as_ref().clone())
+    }
+
+    #[cfg(test)]
+    async fn file_slice_cache_len(&self) -> usize {
+        self.file_slice_cache.lock().await.entries.len()
     }
 
     fn get_input_partitions(&self) -> usize {
@@ -679,7 +765,7 @@ impl HudiDataSource {
 
     fn filter_pushdown_support(
         table_schema: &Schema,
-        partition_cols: &[String],
+        exact_partition_cols: &[String],
         expr: &Expr,
     ) -> TableProviderFilterPushDown {
         let conjuncts = split_conjunction(expr);
@@ -693,7 +779,7 @@ impl HudiDataSource {
 
         let all_conjuncts_are_exact_partition_eq = conjuncts.iter().all(|conjunct| {
             Self::can_push_down_expr(table_schema, conjunct)
-                && Self::is_exact_partition_equality_filter(conjunct, partition_cols)
+                && Self::is_exact_partition_equality_filter(conjunct, exact_partition_cols)
         });
 
         if all_conjuncts_are_exact_partition_eq {
@@ -748,12 +834,10 @@ impl HudiDataSource {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn scan_parquet(
         &self,
         state: &dyn Session,
         projection: Option<&Vec<usize>>,
-        filters: &[Expr],
         limit: Option<usize>,
         flat_slices: Vec<FileSlice>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
@@ -802,17 +886,14 @@ impl HudiDataSource {
             crypto: Default::default(),
         };
         let table_schema = self.schema();
-        let mut parquet_source = ParquetSource::new(table_schema.clone())
-            .with_table_parquet_options(parquet_opts)
-            .with_pushdown_filters(true)
-            .with_reorder_filters(true)
-            .with_enable_page_index(true);
-        let filter = filters.iter().cloned().reduce(|acc, new| acc.and(new));
-        if let Some(expr) = filter {
-            let df_schema = DFSchema::try_from(table_schema.clone())?;
-            let predicate = state.create_physical_expr(expr, &df_schema)?;
-            parquet_source = parquet_source.with_predicate(predicate)
-        }
+        // Row-filter pushdown, filter reordering, and page-index use follow
+        // the session's parquet options, the same knobs a plain parquet
+        // registration of these files obeys.
+        // Filters reach the source through DataFusion's filter-pushdown rule;
+        // installing them here as well would AND a second copy of each
+        // conjunct into the scan predicate.
+        let parquet_source =
+            ParquetSource::new(table_schema.clone()).with_table_parquet_options(parquet_opts);
 
         let file_groups: Vec<FileGroup> = parquet_file_groups
             .into_iter()
@@ -940,10 +1021,9 @@ impl TableProvider for HudiDataSource {
     /// of doing recursive object-store listing, so MDT is strictly cheaper
     /// than the generic `ListingTable` path.
     ///
-    /// Callers that issue many `scan()` calls per session against the same
-    /// table (e.g. ad-hoc SQL across the same dataset) may still benefit from
-    /// caching the resolved file-slice set keyed by
-    /// `(filters, as_of_timestamp)`. Tracked as future work.
+    /// Resolved file slices are cached per pushdown filter set, so repeated
+    /// `scan()` calls with the same pushdown filters list once;
+    /// see [`Self::file_slice_cache`].
     ///
     /// We implement the legacy `scan()` rather than `scan_with_args()`. The
     /// default `scan_with_args()` impl delegates to `scan()`, so today's
@@ -979,18 +1059,14 @@ impl TableProvider for HudiDataSource {
         let all_read_options = if all_filters_are_partition_filters {
             partition_read_options.clone()
         } else {
-            self.scan_read_options(all_pushdown_filters, read_optimized)?
+            self.scan_read_options(all_pushdown_filters.clone(), read_optimized)?
         };
 
         let format_decision =
             self.use_parquet_source_without_file_slices(&partition_read_options)?;
         match format_decision {
             Some(false) => {
-                let flat_slices = self
-                    .table
-                    .get_file_slices(&all_read_options)
-                    .await
-                    .map_err(|e| external_error("Failed to get file slices from Hudi table", e))?;
+                let flat_slices = self.get_file_slices_cached(&all_pushdown_filters).await?;
                 self.scan_hudi(
                     projection,
                     limit,
@@ -1002,28 +1078,21 @@ impl TableProvider for HudiDataSource {
             }
             _ => {
                 let partition_flat_slices = self
-                    .table
-                    .get_file_slices(&partition_read_options)
-                    .await
-                    .map_err(|e| external_error("Failed to get file slices from Hudi table", e))?;
+                    .get_file_slices_cached(&partition_pushdown_filters)
+                    .await?;
 
                 if self.scan_uses_parquet_source(
                     format_decision,
                     &partition_read_options,
                     &partition_flat_slices,
                 )? {
-                    self.scan_parquet(state, projection, filters, limit, partition_flat_slices)
+                    self.scan_parquet(state, projection, limit, partition_flat_slices)
                         .await
                 } else {
                     let flat_slices = if all_filters_are_partition_filters {
                         partition_flat_slices
                     } else {
-                        self.table
-                            .get_file_slices(&all_read_options)
-                            .await
-                            .map_err(|e| {
-                                external_error("Failed to get file slices from Hudi table", e)
-                            })?
+                        self.get_file_slices_cached(&all_pushdown_filters).await?
                     };
                     self.scan_hudi(
                         projection,
@@ -1038,22 +1107,34 @@ impl TableProvider for HudiDataSource {
         }
     }
 
-    /// Reports partition equality predicates as `Exact`; all other pushed
-    /// filters are `Inexact` so DataFusion retains a residual `FilterExec`.
+    /// Reports pushed filters as `Inexact` so DataFusion retains a residual
+    /// `FilterExec`: partition pruning keeps any partition it cannot rule out,
+    /// such as the default partition that holds both NULL and `''`. A table
+    /// that drops partition columns from its data files has nothing to filter
+    /// those columns on per row, so its partition equality stays `Exact`.
     /// `scan()` splits conjunctions before converting them to Hudi filters, so
     /// pushable atoms inside mixed `AND` predicates still help pruning.
     fn supports_filters_pushdown(
         &self,
         filters: &[&Expr],
     ) -> Result<Vec<TableProviderFilterPushDown>> {
-        let partition_cols = self.get_partition_columns();
+        let drops_partition_columns: bool = self
+            .table
+            .hudi_configs
+            .get_or_default(HudiTableConfig::DropsPartitionFields)
+            .into();
+        let exact_partition_cols = if drops_partition_columns {
+            self.get_partition_columns()
+        } else {
+            Vec::new()
+        };
 
         filters
             .iter()
             .map(|expr| {
                 Ok(Self::filter_pushdown_support(
                     self.schema.as_ref(),
-                    &partition_cols,
+                    &exact_partition_cols,
                     expr,
                 ))
             })
@@ -1289,7 +1370,7 @@ mod tests {
         let ctx = SessionContext::new();
         let state = ctx.state();
         let err = hudi
-            .scan_parquet(&state, None, &[], None, slices)
+            .scan_parquet(&state, None, None, slices)
             .await
             .expect_err("a sizeless base file must not reach DataFusion as zero bytes");
         assert!(err.to_string().contains("has no known size"), "{err}");
@@ -1621,6 +1702,86 @@ mod tests {
         assert_eq!(actual.hudi_options, read_options.hudi_options);
     }
 
+    /// Repeated scans with the same pushdown filters reuse the resolved file
+    /// slices and produce the same plan; a different filter set resolves and
+    /// caches its own entry.
+    #[tokio::test]
+    async fn test_scan_reuses_cached_file_slices_per_filter_set() {
+        use datafusion::physical_plan::displayable;
+
+        let hudi = HudiDataSource::new(V6SimplekeygenNonhivestyle.url_to_mor_parquet().as_str())
+            .await
+            .unwrap();
+        let ctx = SessionContext::new();
+        let state = ctx.state();
+
+        assert_eq!(hudi.file_slice_cache_len().await, 0);
+        let first = hudi.scan(&state, None, &[], None).await.unwrap();
+        assert_eq!(hudi.file_slice_cache_len().await, 1);
+
+        let second = hudi.scan(&state, None, &[], None).await.unwrap();
+        assert_eq!(
+            hudi.file_slice_cache_len().await,
+            1,
+            "an identical scan must reuse the cached slices"
+        );
+        let first_plan = displayable(first.as_ref()).indent(true).to_string();
+        assert_eq!(
+            first_plan,
+            displayable(second.as_ref()).indent(true).to_string(),
+            "cached slices must produce the same plan as freshly resolved ones"
+        );
+
+        let filter = col_lit("id", Operator::Gt, ScalarValue::Int32(Some(1)));
+        hudi.scan(&state, None, &[filter], None).await.unwrap();
+        assert_eq!(
+            hudi.file_slice_cache_len().await,
+            2,
+            "a different pushdown filter set is its own cache entry"
+        );
+
+        // The scan must actually consume the cached entry, not just insert
+        // under the same key: replace the unfiltered entry with an empty
+        // sentinel and the planned scan must change shape.
+        hudi.file_slice_cache
+            .lock()
+            .await
+            .entries
+            .insert(vec![], Arc::new(vec![]));
+        let seeded = hudi.scan(&state, None, &[], None).await.unwrap();
+        assert_ne!(
+            first_plan,
+            displayable(seeded.as_ref()).indent(true).to_string(),
+            "a scan must plan from the cached slices"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_file_slice_cache_drops_oldest_entry_at_capacity() {
+        let hudi = HudiDataSource::new(V6SimplekeygenNonhivestyle.url_to_mor_parquet().as_str())
+            .await
+            .unwrap();
+        let id_gt = |i: usize| vec![("id".to_string(), ">".to_string(), i.to_string())];
+
+        hudi.get_file_slices_cached(&[]).await.unwrap();
+        for i in 0..FILE_SLICE_CACHE_CAPACITY {
+            hudi.get_file_slices_cached(&id_gt(i)).await.unwrap();
+        }
+
+        let cache = hudi.file_slice_cache.lock().await;
+        assert_eq!(cache.entries.len(), FILE_SLICE_CACHE_CAPACITY);
+        assert_eq!(cache.insertion_order.len(), FILE_SLICE_CACHE_CAPACITY);
+        assert!(
+            !cache.entries.contains_key(&vec![]),
+            "the oldest entry is dropped once the cache is full"
+        );
+        assert!(
+            cache
+                .entries
+                .contains_key(&id_gt(FILE_SLICE_CACHE_CAPACITY - 1))
+        );
+    }
+
     #[tokio::test]
     async fn test_scan_hudi_keeps_inexact_non_partition_filters() {
         let hudi = HudiDataSource::new(V6SimplekeygenNonhivestyle.url_to_mor_parquet().as_str())
@@ -1690,6 +1851,68 @@ mod tests {
         assert!(
             bounded.contains("file_slice_read_concurrency=1"),
             "a 1 MiB budget must lower the fan-out to 1: {bounded}"
+        );
+    }
+
+    /// Row-filter pushdown on the parquet scan is governed by the session's
+    /// parquet options: off by default (the filter stays a `FilterExec` above
+    /// the scan), swallowed into the scan when the session enables it, and in
+    /// both modes the scan predicate carries each conjunct once.
+    ///
+    /// `reorder_filters` and `enable_page_index` ride the same
+    /// `TableParquetOptions` and are not plan-visible, so only the pushdown
+    /// flag is pinned here.
+    #[tokio::test]
+    async fn test_scan_parquet_row_filter_pushdown_follows_session_config() {
+        use datafusion::physical_plan::displayable;
+        use datafusion::prelude::SessionConfig;
+
+        async fn filtered_cow_plan(pushdown_filters: Option<bool>) -> String {
+            let mut config = SessionConfig::new();
+            if let Some(enabled) = pushdown_filters {
+                config.options_mut().execution.parquet.pushdown_filters = enabled;
+                config.options_mut().execution.parquet.reorder_filters = enabled;
+            }
+            let ctx = SessionContext::new_with_config(config);
+            let hudi = HudiDataSource::new(V6Nonpartitioned.path_to_cow().as_str())
+                .await
+                .unwrap();
+            ctx.register_table("t", Arc::new(hudi)).unwrap();
+            let df = ctx.sql("SELECT id FROM t WHERE id > 1").await.unwrap();
+            let plan = df.create_physical_plan().await.unwrap();
+            displayable(plan.as_ref())
+                .set_show_schema(false)
+                .indent(true)
+                .to_string()
+        }
+
+        fn scan_predicate(plan: &str) -> Option<&str> {
+            plan.split(", predicate=")
+                .nth(1)?
+                .split(", pruning_predicate=")
+                .next()
+        }
+
+        let default_plan = filtered_cow_plan(None).await;
+        assert!(
+            default_plan.contains("FilterExec"),
+            "with default session config the filter must stay above the scan: {default_plan}"
+        );
+        assert_eq!(
+            scan_predicate(&default_plan),
+            Some("id@5 > 1"),
+            "the scan predicate must carry the conjunct once for stats pruning: {default_plan}"
+        );
+
+        let pushdown_plan = filtered_cow_plan(Some(true)).await;
+        assert!(
+            !pushdown_plan.contains("FilterExec"),
+            "with pushdown_filters=true the filter must move into the scan: {pushdown_plan}"
+        );
+        assert_eq!(
+            scan_predicate(&pushdown_plan),
+            Some("id@5 > 1"),
+            "the scan predicate must carry the conjunct once: {pushdown_plan}"
         );
     }
 

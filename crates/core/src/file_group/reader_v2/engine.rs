@@ -515,7 +515,21 @@ impl HoodieFileGroupReader {
                 self.storage.clone(),
             )));
         }
+        if matches!(format, BaseFileFormatValue::Parquet) {
+            return Ok(std::sync::Arc::new(self.parquet_base_file_reader()));
+        }
         Ok(create_base_file_reader(&self.storage, &format)?)
+    }
+
+    /// The parquet base-file reader, carrying the page selector when the read
+    /// has one. It needs no gate here: the reader honours it only beside a
+    /// row-group selector, so a gate that withdraws that withdraws this too.
+    fn parquet_base_file_reader(&self) -> ParquetBaseFileReader {
+        let reader = ParquetBaseFileReader::new(self.storage.clone());
+        match &self.reader_context.page_selector {
+            Some(selector) => reader.with_page_selector(selector.clone()),
+            None => reader,
+        }
     }
 
     /// Stream the merged output.
@@ -610,7 +624,9 @@ impl HoodieFileGroupReader {
         {
             return None;
         }
-        let reader = ParquetBaseFileReader::new(self.storage.clone());
+        // With the read's page selector, so the page index comes with the
+        // footer, off the critical path like the footer itself.
+        let reader = self.parquet_base_file_reader();
         let size = self.input_split.base_file_size;
         Some(Box::pin(async move {
             reader
@@ -1264,7 +1280,7 @@ impl HoodieFileGroupReader {
             // footer directly. The prefetch learned the size if the split did
             // not carry it, so the open needs no lookup of its own either.
             Some((footer, size)) => {
-                ParquetBaseFileReader::new(self.storage.clone())
+                self.parquet_base_file_reader()
                     .read_stream_with_footer(
                         &path,
                         open_options.with_known_file_size(size),

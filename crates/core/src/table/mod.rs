@@ -67,6 +67,7 @@ use crate::table::file_pruner::FilePruner;
 use crate::table::fs_view::FileSystemView;
 use crate::table::partition::{PartitionPruner, project_partition_schema};
 use crate::timeline::util::format_timestamp;
+use crate::timeline::view::TimelineView;
 use crate::timeline::{EARLIEST_START_TIMESTAMP, Timeline};
 use arrow::record_batch::RecordBatch;
 use arrow_schema::{DataType, Field, Schema};
@@ -102,6 +103,9 @@ pub struct Table {
     /// [`Table::get_or_init_estimator`]. Failed or inapplicable attempts do not
     /// populate the cache, allowing later calls with newer timestamps to retry.
     cached_estimator: Arc<OnceCell<FileStatsEstimator>>,
+    /// The first column change in the schema-on-read history that a read
+    /// refuses, checked once per handle; see [`Table::ensure_readable_schema_history`].
+    cached_schema_history_check: Arc<OnceCell<Option<String>>>,
 }
 
 impl Clone for Table {
@@ -114,6 +118,7 @@ impl Clone for Table {
             file_system_view: self.file_system_view.clone(),
             cached_metadata_table: self.cached_metadata_table.clone(),
             cached_estimator: self.cached_estimator.clone(),
+            cached_schema_history_check: self.cached_schema_history_check.clone(),
         }
     }
 }
@@ -159,6 +164,19 @@ fn instant_time_minus_one(instant_time: &str) -> String {
     }
 }
 
+/// Whether planning may narrow file groups with the record-level index.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeyLookup {
+    /// A snapshot of the latest commit, which the index reflects.
+    UseIndex,
+    /// An incremental window. The index reflects every completed commit,
+    /// including one that completed after the window's end, so it can drop a
+    /// file group the window must read. Key-equality incremental reads on
+    /// indexed tables therefore plan every touched file group; this is a
+    /// deliberate correctness-over-speed trade.
+    Skip,
+}
+
 impl Table {
     /// Get or initialize the cached metadata table instance.
     ///
@@ -189,6 +207,30 @@ impl Table {
     pub(crate) fn clear_read_caches(&mut self) {
         self.cached_metadata_table = Arc::new(OnceCell::new());
         self.cached_estimator = Arc::new(OnceCell::new());
+        self.cached_schema_history_check = Arc::new(OnceCell::new());
+    }
+
+    /// Refuse to plan file slices when the schema-on-read history renames a
+    /// column or reuses a dropped column's name: base files keep the old
+    /// names, and reading them by name returns NULLs or another column's values.
+    pub(crate) async fn ensure_readable_schema_history(&self) -> Result<()> {
+        let found = self
+            .cached_schema_history_check
+            .get_or_try_init(|| {
+                crate::schema::history::find_unsupported_schema_evolution(
+                    &self.timeline.storage,
+                    &self.timeline.completed_commits,
+                )
+            })
+            .await?;
+        match found {
+            Some(change) => Err(CoreError::Unsupported(format!(
+                "Table at '{}' is not supported: {change} with schema-on-read \
+                 evolution, which hudi-rs does not support yet.",
+                self.base_url()
+            ))),
+            None => Ok(()),
+        }
     }
 
     /// Reload the active timeline and drop the read caches before a write plans.
@@ -700,7 +742,7 @@ impl Table {
                 let Some(timestamp) = prepared.end_timestamp() else {
                     return Ok(Vec::new());
                 };
-                self.get_file_slices_inner(timestamp, &prepared.filters, base_file_only)
+                self.get_snapshot_file_slices(&prepared, timestamp, base_file_only)
                     .await
             }
             QueryType::Incremental => {
@@ -709,10 +751,34 @@ impl Table {
                 else {
                     return Ok(Vec::new());
                 };
-                self.get_file_slices_between_inner(start, end, &prepared.filters, base_file_only)
-                    .await
+                self.get_file_slices_between_inner(
+                    start,
+                    end,
+                    Self::incremental_window_end(&prepared)?,
+                    &prepared.filters,
+                    base_file_only,
+                )
+                .await
             }
         }
+    }
+
+    /// The file slices a snapshot read at `timestamp` plans, after refusing an
+    /// explicit `as_of_timestamp` the cleaner has cleaned (see
+    /// [`Timeline::validate_timestamp_as_of`]). A read with no `as_of_timestamp`
+    /// targets the latest commit, which a clean always retains, so it skips
+    /// reading the clean metadata.
+    async fn get_snapshot_file_slices(
+        &self,
+        prepared: &ReadOptions,
+        timestamp: &str,
+        base_file_only: bool,
+    ) -> Result<Vec<FileSlice>> {
+        if prepared.as_of_timestamp().is_some() {
+            self.timeline.validate_timestamp_as_of(timestamp).await?;
+        }
+        self.get_file_slices_inner(timestamp, &prepared.filters, base_file_only)
+            .await
     }
 
     async fn get_file_slices_inner(
@@ -721,7 +787,23 @@ impl Table {
         filters: &[Filter],
         base_file_only: bool,
     ) -> Result<Vec<FileSlice>> {
+        self.ensure_readable_schema_history().await?;
         let timeline_view = self.timeline.create_view_as_of(timestamp).await?;
+        self.get_file_slices_in_view(&timeline_view, filters, base_file_only, KeyLookup::UseIndex)
+            .await
+    }
+
+    /// The file slices `timeline_view` sees as of its timestamp, pruned by
+    /// `filters`, and narrowed by the record-level index when `key_lookup`
+    /// allows it.
+    async fn get_file_slices_in_view(
+        &self,
+        timeline_view: &TimelineView,
+        filters: &[Filter],
+        base_file_only: bool,
+        key_lookup: KeyLookup,
+    ) -> Result<Vec<FileSlice>> {
+        let timestamp = timeline_view.as_of_timestamp();
 
         let partition_schema = self.get_partition_schema().await?;
         // Validate against the meta-inclusive schema so filters on Hudi meta fields
@@ -790,7 +872,7 @@ impl Table {
                 &partition_pruner,
                 &file_pruner,
                 &table_schema,
-                &timeline_view,
+                timeline_view,
                 metadata_listing,
                 estimator,
             )
@@ -799,7 +881,8 @@ impl Table {
         // The index describes merged rows, which a read-optimized read of a
         // merge-on-read table does not see.
         let read_optimized = base_file_only && self.is_mor();
-        if !read_optimized
+        if key_lookup == KeyLookup::UseIndex
+            && !read_optimized
             && let Some(located) = self
                 .file_groups_for_record_keys(filters, timestamp, &table_schema)
                 .await
@@ -934,20 +1017,30 @@ impl Table {
         }
     }
 
+    /// `start_timestamp` and `end_timestamp` are the requested-time bounds
+    /// [`Self::resolve_incremental_window`] derives; `window_end` is the window's
+    /// end as the caller gave it.
     async fn get_file_slices_between_inner(
         &self,
         start_timestamp: &str,
         end_timestamp: &str,
+        window_end: &str,
         filters: &[Filter],
         base_file_only: bool,
     ) -> Result<Vec<FileSlice>> {
+        self.ensure_readable_schema_history().await?;
         // Seed the cached estimator from a sample base file at or before
         // end_timestamp so the file group builder can populate FileMetadata
         // (size, byte_size, num_records) on each base file.
         let estimator = self.get_or_init_estimator(end_timestamp).await;
 
-        let file_groups = self
-            .timeline
+        // The table as it stood when the window ended. A commit requested before
+        // `end_timestamp` may complete after the window; the mask drops its
+        // rows, so a slice built from its files loses the rows it rewrote, and
+        // the file groups it replaces are still live.
+        let timeline = self.timeline.as_of_completion_time(window_end)?;
+
+        let file_groups = timeline
             .get_file_groups_between(Some(start_timestamp), Some(end_timestamp), estimator)
             .await?;
 
@@ -958,8 +1051,8 @@ impl Table {
         // metadata alone is missing either its base file or its newest logs.
         //
         // Read the slice that is live at the end of the range instead, exactly
-        // as a snapshot read at `end_timestamp` would. The commit-time mask then
-        // narrows its rows back to the window.
+        // as a snapshot read of `timeline` at `end_timestamp` would. The
+        // commit-time mask then narrows its rows back to the window.
         let touched: HashSet<(&str, &str)> = file_groups
             .iter()
             .map(|file_group| {
@@ -970,8 +1063,9 @@ impl Table {
             })
             .collect();
 
+        let timeline_view = timeline.create_view_as_of(end_timestamp).await?;
         let mut file_slices: Vec<FileSlice> = self
-            .get_file_slices_inner(end_timestamp, filters, base_file_only)
+            .get_file_slices_in_view(&timeline_view, filters, base_file_only, KeyLookup::Skip)
             .await?
             .into_iter()
             .filter(|slice| touched.contains(&(slice.partition_path.as_str(), slice.file_id())))
@@ -1004,7 +1098,8 @@ impl Table {
     /// file written before a column was widened or added would force newer
     /// records back into that older shape — wrong values, with no error. Only a
     /// caller with no timeline at all (the cxx bridge, which is handed paths) is
-    /// left with that fallback.
+    /// left with that fallback; one handed the schema with its paths uses
+    /// [`FileGroupReader::with_data_schema`].
     pub async fn create_file_group_reader_with_options<S, K, V>(
         &self,
         read_options: Option<&ReadOptions>,
@@ -1100,6 +1195,20 @@ impl Table {
                 }
             }
             QueryType::Incremental => {
+                // `_hoodie_commit_time` is the only record of which rows of a
+                // rewritten file a commit changed. Java's `IncrementalRelationV1/V2`
+                // and the MOR relations refuse it for the same reason.
+                let populates_meta_fields: bool = self
+                    .hudi_configs
+                    .get_or_default(HudiTableConfig::PopulatesMetaFields)
+                    .into();
+                if !populates_meta_fields {
+                    return Err(CoreError::Unsupported(
+                        "Incremental queries are not supported when meta fields are disabled \
+                         (hoodie.populate.meta.fields=false)"
+                            .to_string(),
+                    ));
+                }
                 let Some((start, end)) = self.resolve_incremental_range(&options)? else {
                     return Ok(options);
                 };
@@ -1115,7 +1224,7 @@ impl Table {
     /// scan on the same semantics — a caller assembling slices by hand used to get
     /// a different answer from `Table::read` for the same window.
     ///
-    /// Two things come out of it:
+    /// Three things come out of it:
     ///
     /// 1. The instant times the window admits, for the row-level mask. The window
     ///    may bound *completion* times while `_hoodie_commit_time` holds
@@ -1128,6 +1237,8 @@ impl Table {
     ///    and a block header carry. Left as completion-time bounds they discard the
     ///    very files the window admits. So the range becomes pruning only and the
     ///    mask stays the exact filter, which is how Hudi 1.x divides the same work.
+    /// 3. The window's end as given, for slice planning. See
+    ///    [`HudiInternalConfig::IncrementalWindowEnd`].
     fn resolve_incremental_window(
         &self,
         options: ReadOptions,
@@ -1152,6 +1263,12 @@ impl Table {
                 .collect::<Vec<_>>()
                 .join(","),
         );
+        prepared.hudi_options.insert(
+            HudiInternalConfig::IncrementalWindowEnd
+                .as_ref()
+                .to_string(),
+            end.to_string(),
+        );
         if let (Some(first), Some(last)) = (admitted.first(), admitted.last()) {
             // The start bound is exclusive, so step below the earliest admitted
             // instant to keep it in range. `instant_time_minus_one` steps in the
@@ -1167,6 +1284,26 @@ impl Table {
             );
         }
         Ok(prepared)
+    }
+
+    /// The window end [`Self::resolve_incremental_window`] carries for slice
+    /// planning.
+    ///
+    /// Errors on options that resolution did not produce. Their start and end
+    /// timestamps are no substitute: once resolved they are requested times, and
+    /// planning on them would translate the window twice.
+    fn incremental_window_end(prepared: &ReadOptions) -> Result<&str> {
+        let key = HudiInternalConfig::IncrementalWindowEnd.as_ref();
+        prepared
+            .hudi_options
+            .get(key)
+            .map(String::as_str)
+            .ok_or_else(|| {
+                CoreError::InvalidValue(format!(
+                    "incremental read options carry no '{key}', so they were not resolved \
+                     against the timeline"
+                ))
+            })
     }
 
     /// Build a [`FileGroupReader`] from already-resolved hudi options.
@@ -1378,7 +1515,7 @@ impl Table {
         };
         let base_file_only = self.is_base_file_only(prepared)?;
         let file_slices = self
-            .get_file_slices_inner(timestamp, &prepared.filters, base_file_only)
+            .get_snapshot_file_slices(prepared, timestamp, base_file_only)
             .await?;
         // The table's current schema, not the base file's: a base file written
         // before a column was widened or added would otherwise force the newer
@@ -1397,7 +1534,13 @@ impl Table {
         self.warn_if_window_predates_active_timeline(start);
         let base_file_only = self.is_base_file_only(prepared)?;
         let file_slices = self
-            .get_file_slices_between_inner(start, end, &prepared.filters, base_file_only)
+            .get_file_slices_between_inner(
+                start,
+                end,
+                Self::incremental_window_end(prepared)?,
+                &prepared.filters,
+                base_file_only,
+            )
             .await?;
 
         // The table's current schema, not the base file's: a base file written
@@ -1533,7 +1676,7 @@ impl Table {
 
         let base_file_only = self.is_base_file_only(prepared)?;
         let file_slices = self
-            .get_file_slices_inner(timestamp, &prepared.filters, base_file_only)
+            .get_snapshot_file_slices(prepared, timestamp, base_file_only)
             .await?;
 
         if file_slices.is_empty() {
@@ -3407,6 +3550,28 @@ mod tests {
         // ...and it is a real time, which the integer decrement was not.
         crate::timeline::instant::Instant::parse_datetime(start, "UTC")
             .expect("the start bound must parse as an instant");
+    }
+
+    /// Resolution carries the window's end as given, which its re-expressed end
+    /// timestamp is not; options it did not produce are refused.
+    #[tokio::test]
+    async fn test_incremental_window_end_comes_only_from_resolution() {
+        use hudi_test::QuickstartTripsTable;
+
+        let table_path = QuickstartTripsTable::V9MorCompactedIncremental.path_to_mor_avro();
+        let table = Table::new(&table_path).await.unwrap();
+        let window = ReadOptions::new()
+            .with_query_type(QueryType::Incremental)
+            .with_start_timestamp("20260807223520000")
+            .with_end_timestamp("20260807223532000");
+
+        let prepared = table.prepare_reader_options(&window).unwrap();
+        assert_eq!(
+            Table::incremental_window_end(&prepared).unwrap(),
+            "20260807223532000"
+        );
+        assert_ne!(prepared.end_timestamp(), Some("20260807223532000"));
+        assert!(Table::incremental_window_end(&window).is_err());
     }
 
     /// The decrement steps in the time domain, so it never produces an
