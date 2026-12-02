@@ -406,10 +406,18 @@ mod tests {
         assert_eq!(ids_through(&none, file), (vec![], vec![]));
     }
 
+    /// [`schema`] with a nullable `n`.
+    fn paged_schema() -> Schema {
+        let mut fields = schema().fields().to_vec();
+        fields.push(Arc::new(Field::new("n", DataType::Int64, true)));
+        Schema::new(fields)
+    }
+
     /// Forty rows `k00..k39` with values `0..39` in one row group of
-    /// four-row pages.
+    /// four-row pages. `n` is `v` but null on rows 16..20, so its fifth page is
+    /// all null and has no min or max.
     fn paged_parquet_file() -> Bytes {
-        let schema = Arc::new(schema());
+        let schema = Arc::new(paged_schema());
         let batch = RecordBatch::try_new(
             schema.clone(),
             vec![
@@ -417,6 +425,9 @@ mod tests {
                     (0..40).map(|i| format!("k{i:02}")).collect::<Vec<_>>(),
                 )),
                 Arc::new(Int64Array::from_iter_values(0..40)),
+                Arc::new(Int64Array::from_iter(
+                    (0..40).map(|i| (!(16..20).contains(&i)).then_some(i)),
+                )),
             ],
         )
         .unwrap();
@@ -491,7 +502,7 @@ mod tests {
         let range = filter_pushdown(
             &[col("v").gte("10"), col("v").lt("14")],
             &[],
-            &schema(),
+            &paged_schema(),
             false,
         )
         .unwrap();
@@ -510,7 +521,7 @@ mod tests {
         let both = filter_pushdown(
             &[col("id").gte("k13"), col("v").lte("21")],
             &[],
-            &schema(),
+            &paged_schema(),
             false,
         )
         .unwrap();
@@ -527,12 +538,80 @@ mod tests {
         assert_eq!(ids.len(), 9);
 
         // A filter every page may match selects nothing away: no opinion.
-        let all = filter_pushdown(&[col("v").ne("5")], &[], &schema(), false).unwrap();
+        let all = filter_pushdown(&[col("v").ne("5")], &[], &paged_schema(), false).unwrap();
         assert!(ids_through_pages(&all, file.clone(), true).0.is_none());
 
         // Nor without a page index to judge by.
         let builder = ParquetRecordBatchReaderBuilder::try_new(file).unwrap();
         assert!((range.pages.as_ref().unwrap())(builder.metadata(), &[0]).is_none());
+    }
+
+    /// A page whose filter column is all null has no min or max to judge it
+    /// by, so it is kept, and the row filter drops its rows: the rows read are
+    /// the same as without the page selection.
+    #[test]
+    fn test_an_all_null_page_is_kept() {
+        let file = paged_parquet_file();
+        let footer = ParquetRecordBatchReaderBuilder::try_new_with_options(
+            file.clone(),
+            ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Required),
+        )
+        .unwrap()
+        .metadata()
+        .clone();
+        let n = footer
+            .file_metadata()
+            .schema_descr()
+            .columns()
+            .iter()
+            .position(|c| c.name() == "n")
+            .unwrap();
+        let pages = footer.offset_index().unwrap()[0][n].page_locations();
+        assert_eq!(pages.len(), 10);
+        assert_eq!(pages[4].first_row_index, 16);
+        let column_index = &footer.column_index().unwrap()[0][n];
+        assert!(column_index.is_null_page(4), "the fifth page is all null");
+
+        // Pages 0..7 hold n < 28 and are ruled out, but for the all-null one.
+        let high = filter_pushdown(&[col("n").gte("30")], &[], &paged_schema(), false).unwrap();
+        let (selection, ids) = ids_through_pages(&high, file.clone(), true);
+        assert_eq!(
+            selection.unwrap().iter().copied().collect::<Vec<_>>(),
+            vec![
+                RowSelector::skip(16),
+                RowSelector::select(4),
+                RowSelector::skip(8),
+                RowSelector::select(12),
+            ]
+        );
+        let expected: Vec<String> = (30..40).map(|i| format!("k{i:02}")).collect();
+        assert_eq!(ids, expected);
+        assert_eq!(ids_through_pages(&high, file.clone(), false).1, ids);
+
+        // Beside a filter on another column, the null page is still kept
+        // where that column keeps its rows.
+        let both = filter_pushdown(
+            &[col("v").gte("12"), col("v").lt("24"), col("n").ne("13")],
+            &[],
+            &paged_schema(),
+            false,
+        )
+        .unwrap();
+        let (selection, ids) = ids_through_pages(&both, file.clone(), true);
+        assert_eq!(
+            selection.unwrap().iter().copied().collect::<Vec<_>>(),
+            vec![
+                RowSelector::skip(12),
+                RowSelector::select(12),
+                RowSelector::skip(16),
+            ]
+        );
+        let expected: Vec<String> = [12, 14, 15, 20, 21, 22, 23]
+            .iter()
+            .map(|i| format!("k{i:02}"))
+            .collect();
+        assert_eq!(ids, expected);
+        assert_eq!(ids_through_pages(&both, file, false).1, ids);
     }
 
     /// Page statistics leave NaN out as row-group statistics do, so a pushdown

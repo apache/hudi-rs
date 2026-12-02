@@ -92,7 +92,8 @@ pub type RowGroupSelector =
 /// It saves IO the way a [`RowGroupSelector`] does, one level down: a page
 /// holding only deselected rows is never fetched. It carries the same
 /// obligation to be CONSERVATIVE, and the parquet reader honours it only on a
-/// read that also has a row-group selector.
+/// read that also has a row-group selector, and only when that selector
+/// returns `Some`.
 pub(crate) type PageSelector = Arc<
     dyn Fn(
             &parquet::file::metadata::ParquetMetaData,
