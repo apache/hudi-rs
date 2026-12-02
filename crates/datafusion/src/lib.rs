@@ -197,6 +197,11 @@ struct FileSliceCache {
 
 impl FileSliceCache {
     fn insert(&mut self, key: FileSliceCacheKey, slices: Arc<Vec<FileSlice>>) {
+        // Concurrent scans with the same filters can both miss and resolve;
+        // the first to finish keeps its entry.
+        if self.entries.contains_key(&key) {
+            return;
+        }
         if self.entries.len() >= FILE_SLICE_CACHE_CAPACITY
             && let Some(oldest) = self.insertion_order.pop_front()
         {
@@ -383,18 +388,19 @@ impl HudiDataSource {
     /// Resolve file slices through the per-provider cache; see
     /// [`Self::file_slice_cache`] for why reuse is sound.
     ///
-    /// The lock is held across the resolution on purpose: the file-system
-    /// view keeps one shared partition map, and two resolutions with
-    /// different pruners interleaving on it can cross-contaminate each
-    /// other's slice sets. Serializing resolution per provider keeps every
-    /// cached entry the product of a single, isolated listing (and resolves
-    /// each key at most once).
+    /// The lock covers only the lookup and the insert, so scans with
+    /// different filters list concurrently.
     async fn get_file_slices_cached(
         &self,
         pushdown_filters: &[(String, String, String)],
     ) -> Result<Vec<FileSlice>> {
-        let mut cache = self.file_slice_cache.lock().await;
-        if let Some(slices) = cache.entries.get(pushdown_filters) {
+        if let Some(slices) = self
+            .file_slice_cache
+            .lock()
+            .await
+            .entries
+            .get(pushdown_filters)
+        {
             return Ok(slices.as_ref().clone());
         }
         let read_options =
@@ -405,7 +411,10 @@ impl HudiDataSource {
             .await
             .map_err(|e| external_error("Failed to get file slices from Hudi table", e))?;
         let shared = Arc::new(slices);
-        cache.insert(pushdown_filters.to_vec(), Arc::clone(&shared));
+        self.file_slice_cache
+            .lock()
+            .await
+            .insert(pushdown_filters.to_vec(), Arc::clone(&shared));
         Ok(shared.as_ref().clone())
     }
 
