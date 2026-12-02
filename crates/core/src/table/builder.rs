@@ -451,7 +451,8 @@ impl OptionResolver {
             }
         }
 
-        // Keys that `HudiTableConfig` does not model: compare the raw strings.
+        // Keys that `HudiTableConfig` does not model: compare the raw strings. Read configs are
+        // not table configs, so a persisted one is a default rather than a conflict source.
         let modeled_keys: HashSet<&str> = configs
             .iter()
             .flat_map(|config| {
@@ -459,7 +460,10 @@ impl OptionResolver {
             })
             .collect();
         for (key, table_raw) in table_properties {
-            if modeled_keys.contains(key.as_str()) || Self::is_writer_managed_key(key) {
+            if modeled_keys.contains(key.as_str())
+                || Self::is_writer_managed_key(key)
+                || HudiReadConfig::scope_of_key(key).is_some()
+            {
                 continue;
             }
             if let Some(user_raw) = user_options.get(key)
@@ -638,6 +642,13 @@ mod tests {
     }
 
     #[test]
+    fn test_table_type_aliases_that_parse_equal_are_not_conflicts() {
+        let table = map(&[("hoodie.table.type", "COPY_ON_WRITE")]);
+        let user = map(&[("hoodie.table.type", "cow")]);
+        assert!(OptionResolver::validate_no_conflicts_with_table_properties(&user, &table).is_ok());
+    }
+
+    #[test]
     fn test_unparseable_value_that_differs_is_a_conflict() {
         // "maybe" does not parse as a boolean, so the raw-string fallback decides.
         let table = map(&[("hoodie.populate.meta.fields", "true")]);
@@ -795,6 +806,14 @@ mod tests {
     fn test_unmodeled_writer_managed_keys_are_exempt() {
         let table = map(&[("hoodie.table.metadata.partitions.inflight", "")]);
         let user = map(&[("hoodie.table.metadata.partitions.inflight", "column_stats")]);
+        assert!(OptionResolver::validate_no_conflicts_with_table_properties(&user, &table).is_ok());
+    }
+
+    #[test]
+    fn test_persisted_read_config_is_not_a_conflict() {
+        let key = HudiReadConfig::InputPartitions.as_ref();
+        let table = map(&[(key, "4")]);
+        let user = map(&[(key, "8")]);
         assert!(OptionResolver::validate_no_conflicts_with_table_properties(&user, &table).is_ok());
     }
 
