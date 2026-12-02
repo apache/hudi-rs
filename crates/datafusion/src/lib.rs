@@ -234,8 +234,9 @@ impl HudiDataSource {
     /// [`Table::new_with_options`](hudi_core::table::Table::new_with_options).
     ///
     /// The provider also reads `hoodie.read.input.partitions` (default `0`, which defers to
-    /// DataFusion's `target_partitions`), `hoodie.read.use.read_optimized.mode`, and
-    /// `hoodie.read.file.slice.read.concurrency` from these options.
+    /// DataFusion's `target_partitions`), `hoodie.read.use.read_optimized.mode`,
+    /// `hoodie.read.file.slice.read.concurrency`, and [`SCHEMA_FORCE_VIEW_TYPES`] (default
+    /// `true`) from these options.
     ///
     /// # Errors
     ///
@@ -1871,8 +1872,8 @@ mod tests {
         }
     }
 
-    /// The version-1 reader yields batches in the base file's types rather than
-    /// the table schema's; reads through it work with view types on or off.
+    /// Reads through the version-1 reader return the declared types with view
+    /// types on or off.
     #[tokio::test]
     async fn merge_on_read_scan_with_reader_v1_reads_under_either_view_setting() {
         use hudi_test::SampleTable::V6SimplekeygenNonhivestyle;
@@ -1886,6 +1887,7 @@ mod tests {
             )
             .await
             .unwrap();
+            let declared = ds.schema();
             let ctx = SessionContext::new();
             ctx.register_table("t", Arc::new(ds)).unwrap();
             let batches = ctx
@@ -1895,6 +1897,16 @@ mod tests {
                 .collect()
                 .await
                 .unwrap();
+            for batch in &batches {
+                for (field, declared) in batch.schema().fields().iter().zip(declared.fields()) {
+                    assert_eq!(
+                        field.data_type(),
+                        declared.data_type(),
+                        "view types {view}: {}",
+                        field.name()
+                    );
+                }
+            }
             let names: Vec<String> = batches
                 .iter()
                 .flat_map(|b| hudi_test::util::get_str_column(b, "name"))
