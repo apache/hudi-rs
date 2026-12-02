@@ -121,16 +121,22 @@ impl FileGroupReaderSchemaHandler {
         self
     }
 
-    /// Builder parity for the FFI path, which supplies Avro JSON; this crate's
+    /// Builder parity for an FFI caller supplying Avro JSON; this crate's
     /// callers supply Arrow schemas.
-    #[cfg(test)]
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "no production caller supplies Avro JSON yet, so the Avro-JSON reader-schema path that reads these fields runs only under tests"
+        )
+    )]
     pub fn with_data_schema_json(mut self, json: String) -> Self {
         self.data_schema_json = Some(json);
         self
     }
 
     /// Builder parity for the FFI path — see `with_data_schema_json`.
-    #[cfg(test)]
+    #[cfg_attr(not(test), expect(dead_code, reason = "see `with_data_schema_json`"))]
     pub fn with_requested_schema_json(mut self, json: String) -> Self {
         self.requested_schema_json = Some(json);
         self

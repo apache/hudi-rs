@@ -67,8 +67,8 @@ use std::sync::Arc;
 ///
 /// ## Construction
 ///
-/// Use [`HoodieFileGroupReader::builder()`] for the builder pattern, or construct
-/// directly with [`HoodieFileGroupReader::new()`].
+/// Construct with [`HoodieFileGroupReader::new()`]; `FileGroupReader` does so
+/// through `adapter`. `HoodieFileGroupReader::builder()` exists for tests only.
 pub struct HoodieFileGroupReader {
     // ── Context (mirrors Java's HoodieReaderContext<T>) ────────────────
     /// Reader context carrying merge mode, instant range, and config maps.
@@ -398,8 +398,8 @@ impl HoodieFileGroupReader {
         })
     }
 
-    /// Java-parity surface reached only by the test harness, which drives the engine
-    /// the way an FFI caller would; `FileGroupReader` goes through `adapter`.
+    /// Java-parity surface reached only by tests, including the harness, which drives
+    /// the engine the way an FFI caller would; `FileGroupReader` goes through `adapter`.
     /// Create a builder for configuring the reader.
     #[cfg(test)]
     pub fn builder() -> HoodieFileGroupReaderBuilder {
@@ -1257,12 +1257,12 @@ pub struct HoodieFileGroupReaderBuilder {
     repair_risk_columns: Option<Vec<String>>,
 }
 
-/// Reached only from the test harness — see the builder's own note.
+/// Reached only from tests — see the builder's own note.
 #[cfg_attr(
     not(test),
     expect(
         dead_code,
-        reason = "only the `harness` test module builds the engine this way; `FileGroupReader` goes through `adapter`"
+        reason = "only tests build the engine this way; `FileGroupReader` goes through `adapter`"
     )
 )]
 impl HoodieFileGroupReaderBuilder {
