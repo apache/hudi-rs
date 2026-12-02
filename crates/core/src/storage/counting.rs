@@ -25,8 +25,8 @@
 //! cannot tell them apart.
 
 use std::fmt::{Display, Formatter};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use futures::stream::BoxStream;
@@ -46,6 +46,8 @@ pub(crate) struct RequestCounts {
     /// Reads in flight now, and the most that ever were at once.
     in_flight: AtomicUsize,
     max_in_flight: AtomicUsize,
+    /// Prefixes listed with a delimiter, in request order.
+    listed_prefixes: Mutex<Vec<String>>,
 }
 
 impl RequestCounts {
@@ -60,6 +62,13 @@ impl RequestCounts {
     /// The most reads (of either kind) that were in flight at once.
     pub(crate) fn max_in_flight(&self) -> usize {
         self.max_in_flight.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn listed_prefixes(&self) -> Vec<String> {
+        self.listed_prefixes
+            .lock()
+            .map(|prefixes| prefixes.clone())
+            .unwrap_or_default()
     }
 }
 
@@ -136,6 +145,9 @@ impl ObjectStore for CountingObjectStore {
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
+        if let Ok(mut prefixes) = self.counts.listed_prefixes.lock() {
+            prefixes.push(prefix.map(Path::to_string).unwrap_or_default());
+        }
         self.inner.list_with_delimiter(prefix).await
     }
 
