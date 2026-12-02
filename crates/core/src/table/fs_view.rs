@@ -58,11 +58,13 @@ pub struct FileSystemView {
 /// That state now cannot be written down.
 ///
 /// The set is built by the data table, which holds both timelines, and handed in
-/// because this view holds only the metadata one.
+/// because this view holds only the metadata one. The data table reads the
+/// `files` partition records with that set too.
 #[derive(Clone, Copy)]
 pub(crate) struct MetadataListing<'a> {
     pub table: &'a Table,
     pub valid_instants: &'a std::collections::HashSet<String>,
+    pub files: &'a HashMap<String, FilesPartitionRecord>,
 }
 
 impl FileSystemView {
@@ -465,8 +467,8 @@ impl FileSystemView {
     /// * `file_pruner` - Filters files based on column statistics
     /// * `table_schema` - Table schema for statistics extraction
     /// * `timeline_view` - The timeline view containing query context
-    /// * `metadata_table` - Metadata table to list from, with the instants whose
-    ///   log blocks it may read, or [`None`] to list from storage
+    /// * `metadata_table` - Metadata table listing to load from, or [`None`] to
+    ///   list from storage
     pub(crate) async fn get_file_slices(
         &self,
         partition_pruner: &PartitionPruner,
@@ -476,23 +478,13 @@ impl FileSystemView {
         metadata_table: Option<MetadataListing<'_>>,
         estimator: Option<&FileStatsEstimator>,
     ) -> Result<Vec<FileSlice>> {
-        let files_partition_records = match metadata_table {
-            Some(listing) => Some(
-                listing
-                    .table
-                    .fetch_files_partition_records(partition_pruner, listing.valid_instants)
-                    .await?,
-            ),
-            None => None,
-        };
-
         let file_groups = self
             .load_file_groups(
                 partition_pruner,
                 file_pruner,
                 table_schema,
                 timeline_view,
-                files_partition_records.as_ref(),
+                metadata_table.map(|listing| listing.files),
                 metadata_table,
                 estimator,
             )
@@ -1181,6 +1173,10 @@ mod tests {
             !valid_instants.is_empty(),
             "the fixture must yield a non-empty valid-instant set, or this reads nothing"
         );
+        let files = metadata_table
+            .fetch_files_partition_records(&partition_pruner, &valid_instants)
+            .await
+            .unwrap();
 
         let file_slices = hudi_table
             .file_system_view
@@ -1192,6 +1188,7 @@ mod tests {
                 Some(MetadataListing {
                     table: metadata_table,
                     valid_instants: &valid_instants,
+                    files: &files,
                 }),
                 None,
             )

@@ -552,7 +552,7 @@ impl HoodieFileGroupReader {
     ) -> Result<futures::stream::BoxStream<'static, Result<RecordBatch>>> {
         // Stage timing (perf harness): opening the base file. Only the open —
         // the per-row-group decode is paid lazily, inside the merge.
-        let base = if self.defers_base_open() {
+        let base = if self.input_split.has_log_files() {
             None
         } else {
             Some(profile_once!(
@@ -574,7 +574,7 @@ impl HoodieFileGroupReader {
         // Stage timing (perf harness): only the open, same as `open_stream` —
         // the decode happens lazily while `collect_into_one_batch` drives the
         // stream, so it lands in the merge loop rather than in `base_read_us`.
-        let base = if self.defers_base_open() {
+        let base = if self.input_split.has_log_files() {
             None
         } else {
             Some(profile_once!(
@@ -661,7 +661,7 @@ impl HoodieFileGroupReader {
     ///   └─ recordBufferLoader.getRecordBuffer(...)
     ///        → FileGroupMergeStream::new_buffered(...)
     /// ```
-    /// Whether the base file is opened after the log scan rather than before:
+    /// Whether the base file is opened after the log scan rather than alongside it:
     /// a merging read with a known merge schema, so the scan can say which
     /// base columns the merge doesn't need.
     fn defers_base_open(&self) -> bool {
@@ -731,27 +731,45 @@ impl HoodieFileGroupReader {
             self.input_split.log_file_paths.len(),
             self.reader_context.latest_commit_time,
         );
-        // A base file opened after the scan fetches its footer alongside it, so
-        // the open is not one more round trip after the scan's.
-        let footer = match &base {
-            None => self.base_footer_prefetch(),
-            Some(_) => None,
+        // A base file read with no merge schema is opened alongside the scan,
+        // and one opened after the scan fetches its footer alongside it, so
+        // neither open is one more round trip after the scan's.
+        // Callers open the base up front only for a slice without log files.
+        debug_assert!(base.is_none());
+        let opens_with_scan = !self.defers_base_open();
+        let (footer, prefetched) = if opens_with_scan {
+            (None, self.prefetched_base_footer.take())
+        } else {
+            (self.base_footer_prefetch(), None)
         };
+        let mut read_stats = std::mem::take(&mut self.read_stats);
         let scan = self.record_buffer_loader.get_record_buffer(
             self.reader_context.clone(),
             self.storage.clone(),
             &self.input_split,
             &self.reader_parameters,
-            &mut self.read_stats,
+            &mut read_stats,
         );
-        let (load_result, footer) = match footer {
-            Some(footer) => {
-                let (scanned, footer) = futures::join!(scan, footer);
-                (scanned, footer)
-            }
-            None => (scan.await, None),
+        // The first failure drops the other branch's reads.
+        let joined = if opens_with_scan {
+            let open = async {
+                let start = std::time::Instant::now();
+                let opened = self.open_base_source(prefetched).await?;
+                Ok((opened, start.elapsed().as_micros() as u64))
+            };
+            futures::try_join!(scan, open).map(|(scanned, opened)| (scanned, None, Some(opened)))
+        } else if let Some(footer) = footer {
+            let (scanned, footer) = futures::join!(scan, footer);
+            scanned.map(|scanned| (scanned, footer, None))
+        } else {
+            scan.await.map(|scanned| (scanned, None, None))
         };
-        let load_result = load_result?;
+        self.read_stats = read_stats;
+        let (load_result, footer, opened) = joined?;
+        let opened = opened.map(|(opened, open_us)| {
+            self.read_stats.base_read_us = open_us;
+            opened
+        });
         self.prefetched_base_footer = footer;
 
         let mut record_buffer = load_result.record_buffer;
@@ -761,7 +779,7 @@ impl HoodieFileGroupReader {
         // columns the merge can do without. A column is left unread only when
         // the output doesn't carry it either and no filter is evaluated on the
         // way, since a filter may read any merge column.
-        let base = match base {
+        let base = match opened {
             Some(base) => base,
             None => {
                 let merge_schema =
@@ -1002,6 +1020,13 @@ impl HoodieFileGroupReader {
     ///
     /// Mirrors Java's `HoodieFileGroupReader.makeBaseFileIterator()`.
     async fn base_file_source(&mut self) -> Result<BaseSource> {
+        let prefetched = self.prefetched_base_footer.take();
+        self.open_base_source(prefetched).await
+    }
+
+    /// [`Self::base_file_source`] with the footer prefetch, if any, already
+    /// taken, so the open can run while the log scan holds the read stats.
+    async fn open_base_source(&self, prefetched: Option<BaseFooter>) -> Result<BaseSource> {
         let Some(path) = self.input_split.base_file_path.clone() else {
             // Log-only file group — empty base. Use the required_schema
             // as the reported schema when available; otherwise an empty
@@ -1090,17 +1115,18 @@ impl HoodieFileGroupReader {
         // because its schema is only known once the file has been read, so the
         // instant-range decision below cannot be made before reading it.
         let Some(required_schema) = self.schema_handler.required_schema.clone() else {
+            let mut options = base_read_options(
+                row_filter.clone(),
+                row_group_selector.clone(),
+                key_predicate.clone(),
+                use_position,
+            );
+            if let Some(size) = self.input_split.base_file_size {
+                options = options.with_known_file_size(size);
+            }
             let batch = self
                 .base_file_reader()?
-                .read_data(
-                    &path,
-                    base_read_options(
-                        row_filter.clone(),
-                        row_group_selector.clone(),
-                        key_predicate.clone(),
-                        use_position,
-                    ),
-                )
+                .read_data(&path, options)
                 .await
                 .map_err(|e| {
                     CoreError::ReadFileSliceError(format!(
@@ -1275,7 +1301,7 @@ impl HoodieFileGroupReader {
         if let Some(size) = self.input_split.base_file_size {
             open_options = open_options.with_known_file_size(size);
         }
-        let opened = match self.prefetched_base_footer.take() {
+        let opened = match prefetched {
             // Only a parquet base file is prefetched, and its reader takes the
             // footer directly. The prefetch learned the size if the split did
             // not carry it, so the open needs no lookup of its own either.
