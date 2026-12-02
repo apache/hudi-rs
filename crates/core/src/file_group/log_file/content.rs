@@ -1061,7 +1061,8 @@ mod tests {
             .iter()
             .map(|f| f.name().clone())
             .collect();
-        let delete_context = DeleteContext::from_reader_schema(reader_schema);
+        let delete_context =
+            DeleteContext::from_props(&HashMap::new()).with_reader_schema(reader_schema);
         let record_context = RecordContext::default();
         for projection in [None, Some(Arc::new(columns))] {
             let narrowed = projection.is_some();
