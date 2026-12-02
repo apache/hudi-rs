@@ -597,6 +597,8 @@ pub enum SampleTable {
     V6Empty,
     V6Nonpartitioned,
     V6NonpartitionedRollback,
+    V6SchemaOnReadAddColumn,
+    V6SchemaOnReadRename,
     V6SimplekeygenHivestyleNoMetafields,
     V6SimplekeygenNonhivestyle,
     V6SimplekeygenNonhivestyleOverwritetable,
@@ -610,6 +612,7 @@ pub enum SampleTable {
     V8SimplekeygenNonhivestyle,
     V9CleanKeepLatestCommits,
     V9CleanKeepLatestFileVersions,
+    V9NestedOrderingField,
     V9NonpartitionedRollback,
     V9TimebasedkeygenEpochmillis,
     V9TimebasedkeygenNonhivestyle,
@@ -676,6 +679,7 @@ impl SampleTable {
     pub fn available_formats(&self) -> &'static [TableFormat] {
         match self {
             Self::V6CleanKeepLatestCommits
+            | Self::V6SchemaOnReadAddColumn
             | Self::V6TimebasedkeygenNonhivestyle
             | Self::V6TimebasedkeygenHivestyleDay
             | Self::V6TimebasedkeygenHivestyleHour
@@ -694,9 +698,12 @@ impl SampleTable {
 
             Self::V6NonpartitionedRollback => MOR_PARQUET,
 
-            Self::V9NonpartitionedRollback | Self::V9LanceNonhivestyle => MOR_AVRO,
+            Self::V9NestedOrderingField
+            | Self::V9NonpartitionedRollback
+            | Self::V9LanceNonhivestyle => MOR_AVRO,
 
-            Self::V9TimebasedkeygenNonhivestyle
+            Self::V6SchemaOnReadRename
+            | Self::V9TimebasedkeygenNonhivestyle
             | Self::V9TxnsComplexMeta
             | Self::V9TxnsComplexNometa
             | Self::V9TxnsNonpartMeta
