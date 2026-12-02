@@ -37,7 +37,7 @@ use crate::file_group::reader_v2::buffered_record::{BufferedRecord, OrderingValu
 use crate::file_group::reader_v2::delete_context::DeleteContext;
 use crate::keygen::record_key::{construct_record_key, render_key_field};
 use crate::metadata::meta_field::MetaField;
-use crate::util::arrow::nested_column;
+use crate::util::arrow::{borrowed_nested_column, nested_column};
 use arrow_array::{Array, ListArray, RecordBatch, StringArray, StructArray, UnionArray};
 use arrow_schema::{DataType, SchemaRef};
 use std::collections::HashMap;
@@ -95,8 +95,10 @@ pub enum OrderingAccessor<'b> {
     Decimal(&'b arrow_array::Decimal128Array),
     /// Multi-field (composite) ordering — `OrderingValue::Composite` cannot be
     /// built lazily from a single column, so it is precomputed eagerly via
-    /// [`RecordContext::get_ordering_values`] and indexed by row. Only composite
-    /// ordering pays the full-batch allocation.
+    /// [`RecordContext::get_ordering_values`] and indexed by row. Composite
+    /// ordering, and a nested single field under a struct with null rows (whose
+    /// column must be copied to carry the struct's nulls), pay the full-batch
+    /// allocation.
     Precomputed(Vec<Option<OrderingValue>>),
 }
 
@@ -630,9 +632,12 @@ impl RecordContext {
                 Ok(col_idx) => Ok(OrderingAccessor::from_column(
                     batch.column(col_idx).as_ref(),
                 )),
-                // A nested field (`meta.ts`): its column is derived from the
-                // parent struct, so it cannot be borrowed and takes the eager path.
-                Err(_) => self.precomputed_ordering_accessor(batch),
+                // A nested field (`meta.ts`) is borrowed from its parent struct
+                // unless the struct has null rows, which need the eager path.
+                Err(_) => match borrowed_nested_column(batch, field_name) {
+                    Some(column) => Ok(OrderingAccessor::from_column(column.as_ref())),
+                    None => self.precomputed_ordering_accessor(batch),
+                },
             },
             // Multi-field (composite) ordering: build the per-row composite
             // values eagerly via the shared path, then index into them. Returns
@@ -2719,6 +2724,25 @@ mod tests {
             .map(|i| accessor.value_at(i))
             .collect();
         assert_eq!(lazy, expected);
+
+        // Without null struct rows the child column is borrowed, not copied.
+        let no_null_rows = RecordBatch::try_new(
+            batch.schema(),
+            vec![
+                batch.column(0).clone(),
+                Arc::new(StructArray::from(vec![(
+                    Arc::new(Field::new("ts", DataType::Int64, true)),
+                    Arc::new(Int64Array::from(vec![Some(5), Some(7), None])) as ArrayRef,
+                )])),
+            ],
+        )
+        .unwrap();
+        let accessor = ctx.ordering_accessor(&no_null_rows).unwrap();
+        assert!(matches!(accessor, OrderingAccessor::Int64(_)));
+        assert_eq!(
+            (0..3).map(|i| accessor.value_at(i)).collect::<Vec<_>>(),
+            ctx.get_ordering_values(&no_null_rows).unwrap().unwrap()
+        );
 
         for unresolved in ["meta.absent", "meta.ts.deeper", "absent.ts", "id.ts"] {
             let ctx = ctx_for(unresolved);

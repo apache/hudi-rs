@@ -173,6 +173,23 @@ pub fn nested_column(batch: &RecordBatch, path: &str) -> Result<Option<ArrayRef>
     Ok(Some(make_array(data)))
 }
 
+/// The column at `path` borrowed from `batch`, or `None` when it is absent or
+/// an enclosing struct has a null row. Such a row needs the struct's nulls
+/// applied to the child, which [`nested_column`] does by copying.
+pub fn borrowed_nested_column<'b>(batch: &'b RecordBatch, path: &str) -> Option<&'b ArrayRef> {
+    let indices = nested_field_indices(batch.schema_ref().fields(), path)?;
+    let (first, rest) = indices.split_first()?;
+    let mut column = batch.column(*first);
+    for &index in rest {
+        let parent = column.as_struct_opt()?;
+        if parent.null_count() > 0 {
+            return None;
+        }
+        column = parent.column(index);
+    }
+    Some(column)
+}
+
 /// Project a [`RecordBatch`] to a subset of columns by name. Returns the batch
 /// unchanged when `projection` is `None`. Errors when any name is not present in
 /// the batch's schema.

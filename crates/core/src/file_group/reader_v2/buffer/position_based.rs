@@ -91,6 +91,7 @@ use crate::file_group::reader_v2::delete_context::DeleteContext;
 use crate::file_group::reader_v2::merge_iterator::DEFAULT_BATCH_SIZE;
 use crate::file_group::reader_v2::reader_context::ReaderContext;
 use crate::file_group::reader_v2::update_processor::UpdateStats;
+use crate::util::arrow::nested_column;
 
 /// A merge buffer that matches base rows to log records by base-file row
 /// position. See the module docs. Wraps a [`KeyBasedFileGroupRecordBuffer`] and
@@ -185,7 +186,7 @@ fn owned_ordering_bytes(block: &PositionMergeBlock, ordering_fields: &[String]) 
             .map(|batch| {
                 let strings: usize = ordering_fields
                     .iter()
-                    .filter_map(|field| batch.column_by_name(field))
+                    .filter_map(|field| nested_column(batch, field).ok().flatten())
                     .map(|column| string_value_bytes(column.as_ref()))
                     .sum();
                 strings + batch.num_rows() * composite
@@ -2826,6 +2827,31 @@ mod tests {
             buffer.current_in_memory_bytes(),
             (batch_bytes + POSITION_MERGE_ENTRY_BYTES) as u64
         );
+    }
+
+    /// A nested string ordering field's bytes are charged like a top-level one.
+    #[test]
+    fn owned_ordering_bytes_charges_a_nested_string_field() {
+        let k = Arc::new(Field::new("k", DataType::Utf8, true));
+        let long = "k".repeat(1 << 10);
+        let meta = StructArray::from(vec![(
+            k.clone(),
+            Arc::new(StringArray::from(vec![long.as_str()])) as ArrayRef,
+        )]);
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "meta",
+                meta.data_type().clone(),
+                true,
+            )])),
+            vec![Arc::new(meta) as ArrayRef],
+        )
+        .unwrap();
+        let block = PositionMergeBlock::Data {
+            positions: vec![0],
+            batches: vec![batch],
+        };
+        assert!(owned_ordering_bytes(&block, &["meta.k".to_string()]) >= 1 << 10);
     }
 
     /// The string bytes of a delete block's ordering column are found through
