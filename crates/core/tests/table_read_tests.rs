@@ -457,6 +457,7 @@ mod v6_tables {
         use std::path::PathBuf;
 
         const UPDATE_A: &str = "20261107230652758";
+        const COMPACTION: &str = "20261107230653491";
         const UPDATE_B: &str = "20261107230654610";
 
         async fn fares(
@@ -515,6 +516,49 @@ mod v6_tables {
                         "reader version {reader_version} {options:?}"
                     );
                 }
+            }
+            Ok(())
+        }
+
+        /// An inflight compaction has written a partial base file at its
+        /// instant. The partial file is excluded, and the logs named by the
+        /// compaction instant still merge into the prior slice.
+        #[tokio::test]
+        async fn test_excludes_the_partial_base_file_of_an_inflight_compaction() -> Result<()> {
+            let zip = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(
+                "../test/data/quickstart_trips_table/mor/avro/table_pending_compaction_v6.zip",
+            );
+            let table_dir = hudi_test::extract_test_table_fresh(&zip)
+                .join(QuickstartTripsTable::MorPendingCompactionV6.as_ref());
+            let hoodie = table_dir.join(".hoodie");
+            std::fs::copy(
+                hoodie.join(format!("{COMPACTION}.compaction.requested")),
+                hoodie.join(format!("{COMPACTION}.compaction.inflight")),
+            )
+            .unwrap();
+            let base_file = std::fs::read_dir(&table_dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| path.extension().is_some_and(|ext| ext == "parquet"))
+                .unwrap();
+            let base_name = base_file.file_name().unwrap().to_str().unwrap();
+            let (prefix, _) = base_name.rsplit_once('_').unwrap();
+            std::fs::copy(
+                &base_file,
+                table_dir.join(format!("{prefix}_{COMPACTION}.parquet")),
+            )
+            .unwrap();
+            for reader_version in ["1", "2"] {
+                assert_eq!(
+                    fares(
+                        table_dir.to_str().unwrap(),
+                        reader_version,
+                        ReadOptions::new()
+                    )
+                    .await?,
+                    rows(&[("a", 11.0), ("b", 22.0), ("c", 33.0), ("d", 40.0)]),
+                    "reader version {reader_version}"
+                );
             }
             Ok(())
         }
