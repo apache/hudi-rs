@@ -678,6 +678,7 @@ impl Timeline {
             completed_commits: self.get_completed_commits_in_range(None, Some(completion_time))?,
             earliest_active_instant: self.earliest_active_instant.clone(),
             pending_instants: self.pending_instants.clone(),
+            pending_compactions: self.pending_compactions.clone(),
             listed: self.listed.clone(),
         })
     }
