@@ -251,7 +251,7 @@ impl Table {
             return Ok(());
         };
         let file_slices = self.get_file_slices_inner(&latest, &[], false).await?;
-        refuse_bootstrap_skeletons(&file_slices)
+        refuse_bootstrap_skeletons(&self.hudi_configs, &file_slices)
     }
 
     /// Get or initialize the cached `FileStatsEstimator` for this **data table**.
@@ -731,7 +731,7 @@ impl Table {
     /// still a METADATA_ONLY bootstrap skeleton.
     pub async fn get_file_slices(&self, options: &ReadOptions) -> Result<Vec<FileSlice>> {
         let file_slices = self.plan_file_slices(options).await?;
-        refuse_bootstrap_skeletons(&file_slices)?;
+        refuse_bootstrap_skeletons(&self.hudi_configs, &file_slices)?;
         Ok(file_slices)
     }
 
@@ -1430,7 +1430,7 @@ impl Table {
         let file_slices = self
             .get_file_slices_inner(timestamp, &prepared.filters, base_file_only)
             .await?;
-        refuse_bootstrap_skeletons(&file_slices)?;
+        refuse_bootstrap_skeletons(&self.hudi_configs, &file_slices)?;
         // The table's current schema, not the base file's: a base file written
         // before a column was widened or added would otherwise force the newer
         // records back into its own narrower shape.
@@ -1450,7 +1450,7 @@ impl Table {
         let file_slices = self
             .get_file_slices_between_inner(start, end, &prepared.filters, base_file_only)
             .await?;
-        refuse_bootstrap_skeletons(&file_slices)?;
+        refuse_bootstrap_skeletons(&self.hudi_configs, &file_slices)?;
 
         // The table's current schema, not the base file's: a base file written
         // before a column was widened or added would otherwise force the newer
@@ -1592,7 +1592,7 @@ impl Table {
         let file_slices = self
             .get_file_slices_inner(timestamp, &prepared.filters, base_file_only)
             .await?;
-        refuse_bootstrap_skeletons(&file_slices)?;
+        refuse_bootstrap_skeletons(&self.hudi_configs, &file_slices)?;
 
         if file_slices.is_empty() {
             return Ok(Box::pin(stream::empty()));
@@ -1803,13 +1803,21 @@ fn parse_write_filter(filter: &str) -> Result<Filter> {
 /// Java `HoodieTableConfig.BOOTSTRAP_BASE_PATH`, set on a bootstrapped table.
 pub(crate) const BOOTSTRAP_BASE_PATH: &str = "hoodie.bootstrap.base.path";
 
+/// Whether `base_file` is a METADATA_ONLY bootstrap skeleton: its instant is the
+/// bootstrap sentinel and the table was bootstrapped. Every skeleton guard uses
+/// this one predicate.
+pub(crate) fn is_bootstrap_skeleton(hudi_configs: &HudiConfigs, base_file: &BaseFile) -> bool {
+    hudi_configs.get_raw(BOOTSTRAP_BASE_PATH).is_some()
+        && base_file.is_metadata_bootstrap_skeleton()
+}
+
 /// Refuse file slices that include a METADATA_ONLY bootstrap skeleton, whose data
 /// columns this crate does not merge in from the bootstrap source.
-fn refuse_bootstrap_skeletons(file_slices: &[FileSlice]) -> Result<()> {
+fn refuse_bootstrap_skeletons(hudi_configs: &HudiConfigs, file_slices: &[FileSlice]) -> Result<()> {
     let Some(skeleton) = file_slices.iter().find(|fs| {
         fs.base_file
             .as_ref()
-            .is_some_and(BaseFile::is_metadata_bootstrap_skeleton)
+            .is_some_and(|base_file| is_bootstrap_skeleton(hudi_configs, base_file))
     }) else {
         return Ok(());
     };

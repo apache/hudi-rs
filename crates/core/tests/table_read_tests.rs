@@ -1769,7 +1769,14 @@ mod v9_tables {
                         .with_start_timestamp(&bootstrapped)
                 };
 
-                assert_refused(table.read(&ReadOptions::new()).await, "snapshot", format);
+                // The table-level guard names the file group, before any read.
+                match table.read(&ReadOptions::new()).await {
+                    Err(CoreError::Unsupported(msg)) => assert!(
+                        msg.contains("file group '"),
+                        "snapshot on {format:?}: expected the table-level refusal: {msg}"
+                    ),
+                    other => panic!("snapshot on {format:?}: expected Unsupported, got {other:?}"),
+                }
                 let stream = match table.read_stream(&ReadOptions::new()).await {
                     Ok(stream) => stream.try_collect::<Vec<_>>().await,
                     Err(e) => Err(e),

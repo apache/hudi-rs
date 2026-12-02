@@ -42,7 +42,7 @@ use crate::storage::Storage;
 
 use crate::file_group::base_file::BaseFile;
 use crate::table::builder::OptionResolver;
-use crate::table::{BOOTSTRAP_BASE_PATH, ReadOptions};
+use crate::table::{BOOTSTRAP_BASE_PATH, ReadOptions, is_bootstrap_skeleton};
 use crate::timeline::selector::InstantRange;
 use crate::util::arrow::project_batch_by_names;
 use arrow::compute::and;
@@ -964,12 +964,11 @@ impl FileGroupReader {
     /// table. It holds only the meta fields, and reading it alone returns NULL
     /// for every data column, which stay in the bootstrap source.
     fn refuse_bootstrap_skeleton(&self, base_file_path: &str) -> Result<()> {
-        if self.hudi_configs.get_raw(BOOTSTRAP_BASE_PATH).is_none() {
-            return Ok(());
-        }
         let file_name = base_file_path.rsplit('/').next().unwrap_or(base_file_path);
         // A name that does not parse is left for the read to report.
-        if BaseFile::from_str(file_name).is_ok_and(|f| f.is_metadata_bootstrap_skeleton()) {
+        if BaseFile::from_str(file_name)
+            .is_ok_and(|f| is_bootstrap_skeleton(&self.hudi_configs, &f))
+        {
             return Err(CoreError::Unsupported(format!(
                 "METADATA_ONLY bootstrap skeleton base files are not yet supported: \
                  '{base_file_path}' has its data columns under {BOOTSTRAP_BASE_PATH}"
