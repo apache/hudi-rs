@@ -1796,6 +1796,42 @@ mod tests {
         }
     }
 
+    /// Every column reads the same values with view types on and off, on the
+    /// full scan and on the partition-filter path, whose `Exact` equality
+    /// filter arrives as a view-typed literal.
+    #[tokio::test]
+    async fn view_types_return_the_same_rows_as_utf8() {
+        use hudi_test::SampleTable::V9TxnsSimpleMeta;
+        async fn render(path: &str, view: bool, sql: &str) -> String {
+            let ctx = SessionContext::new();
+            let ds = HudiDataSource::new_with_options(
+                path,
+                [(SCHEMA_FORCE_VIEW_TYPES, if view { "true" } else { "false" })],
+            )
+            .await
+            .unwrap();
+            ctx.register_table("t", Arc::new(ds)).unwrap();
+            let batches = ctx.sql(sql).await.unwrap().collect().await.unwrap();
+            arrow::util::pretty::pretty_format_batches(&batches)
+                .unwrap()
+                .to_string()
+        }
+        let queries = [
+            "SELECT * FROM t ORDER BY _hoodie_record_key",
+            "SELECT * FROM t WHERE region = 'us' ORDER BY _hoodie_record_key",
+        ];
+        for path in [
+            V9TxnsSimpleMeta.path_to_cow(),
+            V9TxnsSimpleMeta.path_to_mor_avro(),
+        ] {
+            for sql in queries {
+                let view = render(&path, true, sql).await;
+                assert!(view.lines().count() > 4, "{path} {sql}: no rows");
+                assert_eq!(view, render(&path, false, sql).await, "{path} {sql}");
+            }
+        }
+    }
+
     /// The merge-on-read scan goes through `HudiScanExec`, whose batches come
     /// from the reader in storage types; they must arrive in the declared view
     /// types with the same values the `Utf8` configuration returns.

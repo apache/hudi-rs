@@ -794,6 +794,12 @@ This workspace applies the same setting from `build-wrapper.sh` on macOS arm64 o
 slows compilation noticeably. It goes away once a Lance release shares the workspace's arrow major
 ([#844](https://github.com/apache/hudi-rs/issues/844)).
 
+The table provider reads string and binary columns as `Utf8View` / `BinaryView` by default,
+following `datafusion.execution.parquet.schema_force_view_types`. Code that downcasts these
+columns to `StringArray` or `BinaryArray` should set that option to `false` (as a session `SET`
+or a `CREATE EXTERNAL TABLE` option for `HudiTableFactory`, or through `new_with_options` for a
+provider built directly, which does not see a session-level `SET`) or handle both array types.
+
 <details>
 <summary>Add crate hudi with datafusion feature to your application to query a Hudi table.</summary>
 
