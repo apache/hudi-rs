@@ -106,6 +106,9 @@ pub(crate) struct ListedInstants {
     /// The latest completed clean, which bounds how far back time travel can
     /// read.
     pub latest_clean: Option<Instant>,
+    /// [`Self::latest_clean`]'s earliest commit to retain, decoded once: a
+    /// DataFusion scan plans more than once per query.
+    pub retained_by_latest_clean: Arc<tokio::sync::OnceCell<Option<String>>>,
 }
 
 pub const EARLIEST_START_TIMESTAMP: &str = "19700101000000000";
@@ -199,6 +202,7 @@ impl Timeline {
             latest_clean: TimelineLoader::instants_from_files(&files, &cleans, true)
                 .into_iter()
                 .next(),
+            retained_by_latest_clean: Arc::default(),
         };
         Ok(TimelineLoader::instants_from_files(&files, selector, false))
     }
@@ -501,17 +505,23 @@ impl Timeline {
         let Some(clean) = &self.listed.latest_clean else {
             return Ok(());
         };
-        let metadata = self
-            .load_instant_bytes(clean)
-            .await
-            .and_then(|bytes| CleanMetadata::from_avro_bytes(&bytes))
-            .map_err(|e| {
-                CoreError::Timeline(format!(
-                    "Failed to read clean instant {}: {e}",
-                    clean.timestamp
-                ))
-            })?;
-        match metadata.earliest_commit_to_retain() {
+        let retained = self
+            .listed
+            .retained_by_latest_clean
+            .get_or_try_init(|| async {
+                self.load_instant_bytes(clean)
+                    .await
+                    .and_then(|bytes| CleanMetadata::from_avro_bytes(&bytes))
+                    .map(|metadata| metadata.earliest_commit_to_retain().map(str::to_string))
+                    .map_err(|e| {
+                        CoreError::Timeline(format!(
+                            "Failed to read clean instant {}: {e}",
+                            clean.timestamp
+                        ))
+                    })
+            })
+            .await?;
+        match retained.as_deref() {
             Some(retained) if timestamp < retained => Err(CoreError::InvalidValue(format!(
                 "Cleaner cleaned up the timestamp of interest: '{timestamp}' is earlier than \
                  '{retained}', the earliest commit retained by clean {}. Please ensure \

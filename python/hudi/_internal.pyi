@@ -127,7 +127,9 @@ class HudiReadOptions:
         (``hoodie.table.timeline.timezone``).
 
         A read fails when the timestamp is older than the latest clean allows, since the
-        cleaner may have deleted files the snapshot needs.
+        cleaner may have deleted files the snapshot needs. With ``KEEP_LATEST_FILE_VERSIONS``
+        only timestamps before the first active commit are refused; a later as-of may still
+        miss file versions the cleaner removed.
         """
         ...
     def with_start_timestamp(self, timestamp: str) -> "HudiReadOptions":

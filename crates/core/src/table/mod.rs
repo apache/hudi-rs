@@ -718,8 +718,8 @@ impl Table {
     /// The file slices a snapshot read at `timestamp` plans, after refusing an
     /// explicit `as_of_timestamp` the cleaner has cleaned (see
     /// [`Timeline::validate_timestamp_as_of`]). A read with no `as_of_timestamp`
-    /// targets the latest commit, which a clean always retains, so it skips the
-    /// extra timeline listing.
+    /// targets the latest commit, which a clean always retains, so it skips
+    /// reading the clean metadata.
     async fn get_snapshot_file_slices(
         &self,
         prepared: &ReadOptions,
