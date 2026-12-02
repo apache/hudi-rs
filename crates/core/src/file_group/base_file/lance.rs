@@ -42,7 +42,6 @@ use object_store::path::Path as ObjPath;
 use object_store_lance::path::Path as LancePath;
 use tokio::sync::OnceCell;
 
-use super::lance_arrow;
 use super::lance_object_store::LanceObjectStoreAdapter;
 use super::reader::{BaseFileReadOptions, BaseFileReader, BaseFileStream};
 use crate::statistics::{ColumnStatistics, StatisticsContainer, StatsGranularity};
@@ -238,13 +237,7 @@ impl LanceBaseFileReader {
         let (reader, _) = self
             .open_file_reader_with_metadata(relative_path, None, None)
             .await?;
-        Self::file_schema(&reader)
-    }
-
-    /// The Lance file's schema in the workspace's arrow.
-    fn file_schema(reader: &FileReader) -> Result<arrow_schema::Schema> {
-        let lance_schema = arrow_schema_lance::Schema::from(reader.schema().as_ref());
-        lance_arrow::schema_to_host(&lance_schema)
+        Ok(arrow_schema::Schema::from(reader.schema().as_ref()))
     }
 
     /// Build a single zero-column [`RecordBatch`] with the Lance file's
@@ -332,12 +325,10 @@ impl BaseFileReader for LanceBaseFileReader {
                     ))
                 })?;
 
-            let arrow_schema: SchemaRef =
-                Arc::new(lance_arrow::schema_to_host(lance_stream.schema().as_ref())?);
+            let arrow_schema = lance_stream.schema().clone();
 
-            let batch_schema = arrow_schema.clone();
             let mapped_stream = lance_stream
-                .map(move |result| lance_arrow::batch_to_host(result?, batch_schema.clone()))
+                .map(|result| result.map_err(StorageError::from))
                 .boxed();
 
             Ok(BaseFileStream::new(arrow_schema, mapped_stream))
@@ -382,7 +373,7 @@ impl BaseFileReader for LanceBaseFileReader {
             // pruning falls back to "include".
             let mut col_stats = StatisticsContainer::new(StatsGranularity::File);
             col_stats.num_rows = Some(num_rows);
-            let file_schema = Self::file_schema(&reader)?;
+            let file_schema = arrow_schema::Schema::from(reader.schema().as_ref());
             for field in file_schema.fields() {
                 let field_name = field.name().clone();
                 col_stats.columns.insert(

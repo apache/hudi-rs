@@ -91,14 +91,14 @@ fn inject_avro_java_string_props_value(value: &mut serde_json::Value) {
     match value {
         serde_json::Value::Object(map) => {
             match map.get("type").cloned() {
-                Some(serde_json::Value::String(t)) if t == "string" => {
-                    // Avoid re-expanding `{"type":"string","avro.java.string":"String"}`.
-                    if !map.contains_key("avro.java.string") {
-                        map.insert(
-                            "type".to_string(),
-                            serde_json::json!({"type": "string", "avro.java.string": "String"}),
-                        );
-                    }
+                // Avoid re-expanding `{"type":"string","avro.java.string":"String"}`.
+                Some(serde_json::Value::String(t))
+                    if t == "string" && !map.contains_key("avro.java.string") =>
+                {
+                    map.insert(
+                        "type".to_string(),
+                        serde_json::json!({"type": "string", "avro.java.string": "String"}),
+                    );
                 }
                 Some(serde_json::Value::String(t)) if t == "map" => {
                     map.entry("avro.java.string".to_string())
