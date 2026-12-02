@@ -966,6 +966,9 @@ class HudiDataFusionDataSource:
         """
         Initializes the HudiDataFusionDataSource.
 
+        String and binary columns are read as ``Utf8``/``Binary`` unless ``options`` sets
+        ``datafusion.execution.parquet.schema_force_view_types`` to ``true``.
+
         Parameters:
             base_uri (str): The base URI of the Hudi table.
             options (Optional[List[Tuple[str, str]]]): Additional configuration options (optional).

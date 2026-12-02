@@ -781,6 +781,12 @@ bindings) are not tied to these versions. The `hudi[datafusion]` extra first shi
 | 0.4 | 46 | 54 | not available |
 | 0.3 | 43 | 53 | not available |
 
+The table provider reads string and binary columns as `Utf8View` / `BinaryView` by default,
+following `datafusion.execution.parquet.schema_force_view_types`. Code that downcasts these
+columns to `StringArray` or `BinaryArray` should set that option to `false` (as a session `SET`
+or a `CREATE EXTERNAL TABLE` option for `HudiTableFactory`, or through `new_with_options` for a
+provider built directly, which does not see a session-level `SET`) or handle both array types.
+
 <details>
 <summary>Add crate hudi with datafusion feature to your application to query a Hudi table.</summary>
 
