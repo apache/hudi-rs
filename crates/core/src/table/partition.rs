@@ -508,6 +508,68 @@ mod tests {
     }
 
     #[test]
+    fn test_is_table_partitioned_keygen_declarations() {
+        // Declaring partition fields alone keeps the table partitioned.
+        let configs = HudiConfigs::new([("hoodie.table.partition.fields", "ts")]);
+        assert!(is_table_partitioned(&configs).unwrap());
+
+        // The non-partitioned key generator class cancels the partition fields.
+        let configs = HudiConfigs::new([
+            ("hoodie.table.partition.fields", "ts"),
+            (
+                "hoodie.table.keygenerator.class",
+                "org.apache.hudi.keygen.NonpartitionedKeyGenerator",
+            ),
+        ]);
+        assert!(!is_table_partitioned(&configs).unwrap());
+
+        // So does the short key-generator type, in either accepted spelling.
+        for keygen_type in ["non_partition", "NON_PARTITION_AVRO"] {
+            let configs = HudiConfigs::new([
+                ("hoodie.table.partition.fields", "ts"),
+                ("hoodie.table.keygenerator.type", keygen_type),
+            ]);
+            assert!(!is_table_partitioned(&configs).unwrap(), "{keygen_type}");
+        }
+    }
+
+    #[test]
+    fn test_should_include_tolerates_foreign_field_and_comparison_error() {
+        // Fail-open arms of should_include: a filter whose field is not among the path
+        // segments, and a comparison that fails on a type mismatch, must both keep the
+        // partition rather than silently dropping data.
+        let new_pruner = || {
+            let pruner = PartitionPruner::new(
+                &[Filter::try_from(("count", ">", "5")).unwrap()],
+                &create_test_schema(),
+                &create_hudi_configs(false, false),
+            )
+            .unwrap();
+            assert!(!pruner.is_empty());
+            pruner
+        };
+
+        // The bound field `count` is not part of this path's segment map.
+        let mut foreign_field = new_pruner();
+        foreign_field.schema = Arc::new(Schema::new(vec![Field::new(
+            "date",
+            DataType::Date32,
+            false,
+        )]));
+        assert!(foreign_field.should_include("2023-02-01"));
+
+        // The same Int32-bound filter meets a Utf8 segment value: the arrow kernel
+        // rejects the comparison and the partition is kept.
+        let mut mismatched = new_pruner();
+        mismatched.schema = Arc::new(Schema::new(vec![Field::new(
+            "count",
+            DataType::Utf8,
+            false,
+        )]));
+        assert!(mismatched.should_include("not_a_number"));
+    }
+
+    #[test]
     fn test_hoodie_partition_path_whole_path_pruning() {
         // A timestamp key generator rewrites a source-column predicate into a predicate on
         // the opaque whole-path meta field, so the pruner holds a single-field schema and
