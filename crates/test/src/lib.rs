@@ -624,6 +624,7 @@ pub enum SampleTable {
     V8Nonpartitioned,
     V8SimplekeygenHivestyleNoMetafields,
     V8SimplekeygenNonhivestyle,
+    V9MetadataOnlyBootstrap,
     V9CleanKeepLatestCommits,
     V9CleanKeepLatestFileVersions,
     V9NestedOrderingField,
@@ -716,7 +717,8 @@ impl SampleTable {
             | Self::V9NonpartitionedRollback
             | Self::V9LanceNonhivestyle => MOR_AVRO,
 
-            Self::V6SchemaOnReadRename
+            Self::V9MetadataOnlyBootstrap
+            | Self::V6SchemaOnReadRename
             | Self::V9TimebasedkeygenNonhivestyle
             | Self::V9TxnsComplexMeta
             | Self::V9TxnsComplexNometa

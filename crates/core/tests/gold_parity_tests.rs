@@ -81,10 +81,10 @@ const NULL_TOKEN: &str = "<null>";
 ///
 /// Lance fixtures have no Spark snapshot; `table_hfile_log_block` was dumped
 /// against a reader with no HFile support, so what it should assert is still an
-/// open question. The schema-on-read fixtures are asserted directly in
-/// `table_read_tests`: a renamed column is refused, so there is no read to
-/// compare. Asserted rather than printed so a fixture cannot quietly stop
-/// being compared.
+/// open question; `v9_metadata_only_bootstrap` is refused rather than read. The
+/// schema-on-read fixtures are asserted directly in `table_read_tests`: a
+/// renamed column is refused, so there is no read to compare. Asserted rather
+/// than printed so a fixture cannot quietly stop being compared.
 const EXPECTED_WITHOUT_GOLD: &[&str] = &[
     "table_hfile_log_block [MorAvro]",
     "v6_schema_on_read_add_column [Cow]",
@@ -99,6 +99,8 @@ const EXPECTED_WITHOUT_GOLD: &[&str] = &[
     "v9_lance_nonpartitioned [Cow]",
     "v9_lance_txns_nonpart [Cow]",
     "v9_lance_txns_simple [Cow]",
+    "v9_metadata_only_bootstrap [Cow]",
+    "v9_metadata_only_bootstrap [MorAvro]",
     "v9_trips_lance [Cow]",
     "v9_trips_lance [MorAvro]",
 ];
