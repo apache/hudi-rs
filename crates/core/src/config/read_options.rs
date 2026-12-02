@@ -43,7 +43,7 @@ use crate::expr::filter::{Filter, from_str_tuples};
 ///
 /// # Example
 ///
-/// ```no_run
+/// ```
 /// # fn main() -> hudi_core::error::Result<()> {
 /// use hudi_core::table::{QueryType, ReadOptions};
 ///

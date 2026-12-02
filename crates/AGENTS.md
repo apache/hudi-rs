@@ -51,8 +51,11 @@ impl TableBuilder {
 ```
 
 - **Public items must have doc comments** (examples for non-trivial APIs; note panics, errors,
-  safety). Examples run as doctests in CI. Write one that needs a real table as `no_run` with
-  hidden (`# `) setup lines so it still compiles; avoid `ignore`, which is not compiled at all.
+  safety). Examples run as doctests in CI. For one that needs a real table, prefer hidden (`# `)
+  lines that build a small table in a `tempfile::tempdir()` so the example runs and asserts, as
+  the crate-level examples in `crates/core/src/lib.rs` and `crates/hudi/src/lib.rs` do; where
+  that is not practical, mark it `no_run` with hidden setup lines so it still compiles. Avoid
+  `ignore`, which is not compiled at all.
   A sketch on an item not reachable outside the crate (for example in a `pub(crate)` module)
   goes in a `text` block.
 
