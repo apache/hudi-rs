@@ -78,8 +78,7 @@ pub struct FileGroupReader {
     /// committed. Without these the scan merges such a block, because it sorts
     /// below the latest instant and passes every other gate. Only a caller
     /// holding the timeline can supply them; one reading from paths alone (the
-    /// cxx bridge, [`Self::new_with_resolved_options`]) leaves the gate off, as
-    /// it always was.
+    /// cxx bridge, [`Self::new_with_resolved_options`]) leaves the gate off.
     completion_gate_inputs: Option<Arc<CompletionGateInputs>>,
 }
 
@@ -219,10 +218,7 @@ impl FileGroupReader {
     /// `storage_options` is the full storage option
     /// set: nothing is read from environment variables or `hudi-defaults.conf`
     /// here. The options are validated the way [`Self::new_with_options`]
-    /// validates what it loads, but nothing is loaded: an engine that planned a
-    /// read on its driver already holds the table properties and schema, and a
-    /// task that fetched them again would pay a round trip per task for data the
-    /// plan can carry. Pair it with [`Self::with_data_schema`] so an evolved
+    /// validates what it loads. Pair it with [`Self::with_data_schema`] so an evolved
     /// table reads against its current schema rather than each base file's.
     ///
     /// Every `hoodie.read.*` option that steers the merge (the reader version,
@@ -423,8 +419,8 @@ impl FileGroupReader {
     /// with it forces the newer records back into the older shape: an i64 read as
     /// i32, an f64 as f32, an added column dropped. Wrong values, not an error.
     ///
-    /// Only a caller reading from paths with no schema at all — the cxx bridge, or
-    /// [`Self::new_with_resolved_options`] without [`Self::with_data_schema`] —
+    /// Only a caller reading from paths with no schema at all (the cxx bridge, or
+    /// [`Self::new_with_resolved_options`] without [`Self::with_data_schema`])
     /// falls back to the base file. Reading its footer costs one request; the
     /// engine reads it again when it opens the file, and collapsing the two
     /// into one request is not yet done.
