@@ -27,6 +27,7 @@ pub mod avsc;
 pub mod batch_evolution;
 pub mod delete;
 pub mod extended_promotion;
+pub(crate) mod history;
 pub mod parquet_list_norm;
 pub mod resolver;
 
