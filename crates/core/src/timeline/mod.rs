@@ -35,6 +35,7 @@ use crate::error::CoreError;
 use crate::file_group::FileGroup;
 use crate::file_group::builder::replaced_file_groups_from_replace_commit;
 use crate::file_group::reader_v2::reader_context::CompletionGateInputs;
+use crate::metadata::clean::CleanMetadata;
 use crate::schema::resolver::{
     resolve_avro_schema_from_commit_metadata, resolve_data_schema_from_commit_metadata,
 };
@@ -102,6 +103,12 @@ pub(crate) struct ListedInstants {
     /// The greatest requested or completion time listed, across every action.
     /// An instant created after the listing sorts above it.
     pub latest: Option<String>,
+    /// The latest completed clean, which bounds how far back time travel can
+    /// read.
+    pub latest_clean: Option<Instant>,
+    /// [`Self::latest_clean`]'s earliest commit to retain, decoded once: a
+    /// DataFusion scan plans more than once per query.
+    pub retained_by_latest_clean: Arc<tokio::sync::OnceCell<Option<String>>>,
 }
 
 pub const EARLIEST_START_TIMESTAMP: &str = "19700101000000000";
@@ -177,6 +184,13 @@ impl Timeline {
             None,
             None,
         )?;
+        let cleans = TimelineSelector::actions_in_range(
+            &[Action::Clean],
+            &[State::Completed],
+            self.hudi_configs.clone(),
+            None,
+            None,
+        )?;
         self.listed = ListedInstants {
             pending: TimelineLoader::pending_instant_times(&files),
             rollbacks_and_restores: TimelineLoader::instants_from_files(
@@ -185,6 +199,10 @@ impl Timeline {
                 false,
             ),
             latest: TimelineLoader::latest_instant_time(&files),
+            latest_clean: TimelineLoader::instants_from_files(&files, &cleans, true)
+                .into_iter()
+                .next(),
+            retained_by_latest_clean: Arc::default(),
         };
         Ok(TimelineLoader::instants_from_files(&files, selector, false))
     }
@@ -472,6 +490,60 @@ impl Timeline {
         ))
     }
 
+    /// Refuse a time-travel timestamp the latest completed clean may have
+    /// deleted data for, as Java's `TimelineUtils.validateTimestampAsOf` does.
+    ///
+    /// The bound is the clean's earliest commit to retain. A clean that records
+    /// none (`KEEP_LATEST_FILE_VERSIONS`) bounds the timestamp by the active
+    /// timeline's first completed commit instead. Without the check a read at a
+    /// cleaned instant skips every file group the clean emptied and returns the
+    /// rest as if it were the whole table.
+    ///
+    /// The clean comes from the listing the handle opened on, so the check and
+    /// the plan it guards see the same timeline.
+    pub(crate) async fn validate_timestamp_as_of(&self, timestamp: &str) -> Result<()> {
+        let Some(clean) = &self.listed.latest_clean else {
+            return Ok(());
+        };
+        let retained = self
+            .listed
+            .retained_by_latest_clean
+            .get_or_try_init(|| async {
+                self.load_instant_bytes(clean)
+                    .await
+                    .and_then(|bytes| CleanMetadata::from_avro_bytes(&bytes))
+                    .map(|metadata| metadata.earliest_commit_to_retain().map(str::to_string))
+                    .map_err(|e| {
+                        CoreError::Timeline(format!(
+                            "Failed to read clean instant {}: {e}",
+                            clean.timestamp
+                        ))
+                    })
+            })
+            .await?;
+        match retained.as_deref() {
+            Some(retained) if timestamp < retained => Err(CoreError::InvalidValue(format!(
+                "Cleaner cleaned up the timestamp of interest: '{timestamp}' is earlier than \
+                 '{retained}', the earliest commit retained by clean {}. Please ensure \
+                 sufficient commits are retained with the cleaner for a time travel query \
+                 to work.",
+                clean.timestamp
+            ))),
+            Some(_) => Ok(()),
+            None => match self.completed_commits.first() {
+                Some(first) if timestamp < first.timestamp.as_str() => {
+                    Err(CoreError::InvalidValue(format!(
+                        "Please ensure sufficient commits are retained (uncleaned and \
+                         un-archived) for a time travel query to work: '{timestamp}' is \
+                         earlier than the first active commit '{}'.",
+                        first.timestamp
+                    )))
+                }
+                _ => Ok(()),
+            },
+        }
+    }
+
     /// Get the latest [apache_avro::schema::Schema] as [String] from the [Timeline].
     ///
     /// ### Note
@@ -555,6 +627,30 @@ impl Timeline {
             end_timestamp,
         )?;
         selector.select(self)
+    }
+
+    /// This timeline as it stood at `completion_time`: a commit that completed
+    /// after it no longer counts as completed, even if it was requested before.
+    ///
+    /// On layout v1, which records no completion times, `completion_time`
+    /// bounds requested times instead, as in
+    /// [`Self::get_completed_commits_in_range`].
+    ///
+    /// Only the completed commits are truncated, which is what planning file
+    /// slices reads. The pending instants and the listing are the handle's, so
+    /// the log-block gate and the metadata table's valid instants must keep
+    /// reading the untruncated timeline.
+    pub(crate) fn as_of_completion_time(&self, completion_time: &str) -> Result<Self> {
+        Ok(Self {
+            hudi_configs: self.hudi_configs.clone(),
+            storage: self.storage.clone(),
+            active_loader: self.active_loader.clone(),
+            archived_loader: self.archived_loader.clone(),
+            completed_commits: self.get_completed_commits_in_range(None, Some(completion_time))?,
+            earliest_active_instant: self.earliest_active_instant.clone(),
+            pending_instants: self.pending_instants.clone(),
+            listed: self.listed.clone(),
+        })
     }
 
     pub(crate) async fn get_file_groups_between(
@@ -1053,6 +1149,47 @@ mod tests {
         let timestamp = timeline.get_latest_commit_timestamp_as_option();
         assert!(timestamp.is_some());
         assert!(!timestamp.unwrap().is_empty());
+    }
+
+    /// On layout v2 a commit requested before the bound but completed after it
+    /// is dropped; layout v1 records no completion times and keeps every commit
+    /// requested by the bound.
+    #[tokio::test]
+    async fn test_as_of_completion_time_drops_commits_completed_after_it() {
+        for (base_url, file_names, kept) in [
+            (
+                SampleTable::V8Nonpartitioned.url_to_cow(),
+                [
+                    "20240101000001000_20240101000002000.commit",
+                    "20240101000003000_20240101000009000.commit",
+                    "20240101000004000_20240101000005000.commit",
+                ],
+                vec!["20240101000001000", "20240101000004000"],
+            ),
+            (
+                SampleTable::V6Nonpartitioned.url_to_cow(),
+                [
+                    "20240101000001000.commit",
+                    "20240101000003000.commit",
+                    "20240101000006000.commit",
+                ],
+                vec!["20240101000001000", "20240101000003000"],
+            ),
+        ] {
+            let mut timeline = create_test_timeline(base_url).await;
+            timeline.completed_commits = file_names
+                .iter()
+                .map(|name| Instant::from_str(name).unwrap())
+                .collect();
+
+            let as_of = timeline.as_of_completion_time("20240101000005000").unwrap();
+            let requested: Vec<&str> = as_of
+                .completed_commits
+                .iter()
+                .map(|instant| instant.timestamp.as_str())
+                .collect();
+            assert_eq!(requested, kept);
+        }
     }
 
     /// Regression test: a completed instant is not also reported as pending.

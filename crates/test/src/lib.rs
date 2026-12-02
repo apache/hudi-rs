@@ -592,6 +592,7 @@ impl QuickstartTripsTable {
 #[derive(Debug, EnumString, AsRefStr, EnumIter)]
 #[strum(serialize_all = "snake_case")]
 pub enum SampleTable {
+    V6CleanKeepLatestCommits,
     V6ComplexkeygenHivestyle,
     V6Empty,
     V6Nonpartitioned,
@@ -610,6 +611,8 @@ pub enum SampleTable {
     V8SimplekeygenHivestyleNoMetafields,
     V8SimplekeygenNonhivestyle,
     V9MetadataOnlyBootstrap,
+    V9CleanKeepLatestCommits,
+    V9CleanKeepLatestFileVersions,
     V9NestedOrderingField,
     V9NonpartitionedRollback,
     V9TimebasedkeygenEpochmillis,
@@ -676,7 +679,8 @@ impl SampleTable {
 
     pub fn available_formats(&self) -> &'static [TableFormat] {
         match self {
-            Self::V6SchemaOnReadAddColumn
+            Self::V6CleanKeepLatestCommits
+            | Self::V6SchemaOnReadAddColumn
             | Self::V6TimebasedkeygenNonhivestyle
             | Self::V6TimebasedkeygenHivestyleDay
             | Self::V6TimebasedkeygenHivestyleHour
@@ -685,6 +689,8 @@ impl SampleTable {
             | Self::V8Nonpartitioned
             | Self::V8SimplekeygenHivestyleNoMetafields
             | Self::V8SimplekeygenNonhivestyle
+            | Self::V9CleanKeepLatestCommits
+            | Self::V9CleanKeepLatestFileVersions
             | Self::V9TimebasedkeygenEpochmillis
             | Self::V9TimebasedkeygenUnixtimestamp
             | Self::V9LanceNonpartitioned

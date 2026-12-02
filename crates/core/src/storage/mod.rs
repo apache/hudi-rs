@@ -84,6 +84,25 @@ pub type RowFilterBuilder = Arc<
 pub type RowGroupSelector =
     Arc<dyn Fn(&parquet::file::metadata::ParquetMetaData) -> Option<Vec<usize>> + Send + Sync>;
 
+/// Chooses which rows of the row groups a read keeps, from the file's page
+/// index. Given the footer with its page index loaded and the row groups the
+/// read will scan, in order, it returns a selection over the rows of those row
+/// groups. Returning `None` means "no opinion, read every row of them".
+///
+/// It saves IO the way a [`RowGroupSelector`] does, one level down: a page
+/// holding only deselected rows is never fetched. It carries the same
+/// obligation to be CONSERVATIVE, and the parquet reader honours it only on a
+/// read that also has a row-group selector, and only when that selector
+/// returns `Some`.
+pub(crate) type PageSelector = Arc<
+    dyn Fn(
+            &parquet::file::metadata::ParquetMetaData,
+            &[usize],
+        ) -> Option<parquet::arrow::arrow_reader::RowSelection>
+        + Send
+        + Sync,
+>;
+
 #[derive(Clone, Debug)]
 pub struct Storage {
     pub(crate) base_url: Arc<Url>,
@@ -177,6 +196,10 @@ pub struct ReadVolume {
     /// post-scan filter, they did not lose rows. Rising on a table that should be
     /// all-micros is the signal worth chasing.
     pub pushdown_suppressed_by_repair: AtomicU64,
+    /// Rows of the row groups read that the page selector ruled out, so the
+    /// pages holding only them were never fetched. Zero when no page selector
+    /// ran or it kept every row.
+    pub rows_skipped_by_page_index: AtomicU64,
     /// Rows the file contains, from parquet metadata.
     pub file_rows: AtomicU64,
     /// Rows the stream actually yielded, after any row filter. `file_rows -
@@ -222,6 +245,11 @@ impl ReadVolume {
     pub(crate) fn record_pushdown_suppressed_by_repair(&self) {
         self.pushdown_suppressed_by_repair
             .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn add_rows_skipped_by_page_index(&self, n: u64) {
+        self.rows_skipped_by_page_index
+            .fetch_add(n, Ordering::Relaxed);
     }
 
     pub(crate) fn add_rows_out(&self, n: u64) {
