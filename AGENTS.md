@@ -3,8 +3,8 @@
 ## Project
 
 Native Rust implementation of [Apache Hudi](https://hudi.apache.org) with Python (PyO3) and C++
-([`cxx`](https://cxx.rs)) bindings. Apache 2.0. Rust workspace, edition `2024`. MSRV is `1.94.1`;
-the dev toolchain is pinned to Rust `1.94`. Python `>=3.10`. Key traits: async-first (tokio),
+([`cxx`](https://cxx.rs)) bindings. Apache 2.0. Rust workspace, edition `2024`. MSRV is `1.95.0`;
+the dev toolchain is pinned to Rust `1.95`. Python `>=3.10`. Key traits: async-first (tokio),
 Arrow-native, `object_store` for all I/O, timeline-based MVCC.
 
 ```
@@ -42,10 +42,7 @@ Point users and coding agents at these; the Java Hudi docs cover Spark and Flink
 
 The [`Makefile`](./Makefile) is the canonical command surface — **prefer `make <target>`** so agents
 and humans run what CI runs. Cargo / maturin go through [`build-wrapper.sh`](./build-wrapper.sh)
-(macOS 26+ SDK env vars; on macOS arm64 it also builds dependencies at opt-level 1, without which
-the `hudi-datafusion` test binaries and the Python extension fail to link, see
-[#844](https://github.com/apache/hudi-rs/issues/844)). On an arm64 Mac, run `cargo test` for
-`hudi-datafusion` through the wrapper: `./build-wrapper.sh cargo test -p hudi-datafusion`.
+(macOS 26+ SDK env vars).
 
 ```bash
 make setup-venv && source .venv/bin/activate
@@ -53,7 +50,7 @@ make develop                 # build workspace + install Python binding via matu
 make format check test       # the pre-PR loop CI runs
 make test-rust-doc           # rustdoc examples as doctests; also run by `make test-rust`
 make test-demo-ci            # integration runner regression tests; no Docker required
-cargo +1.94.1 check --workspace --all-targets --all-features  # optional MSRV sanity check
+cargo +1.95.0 check --workspace --all-targets --all-features  # optional MSRV sanity check
 
 cargo test -p hudi-core                                        # one crate
 cargo test -p hudi-core table::tests::hudi_table_get_schema    # one test
