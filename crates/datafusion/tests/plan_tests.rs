@@ -614,7 +614,7 @@ mod dispatch_tests {
             "Partition-filtered plan should preserve configured input_partitions=2. Plan: {filtered_plan}"
         );
         assert!(
-            filtered_plan.contains("partitions=1"),
+            filtered_plan.contains("HudiScanExec: input_partitions=2, partitions=1,"),
             "Partition filter should reduce the scan to 1 execution partition. Plan: {filtered_plan}"
         );
         assert!(

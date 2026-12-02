@@ -106,8 +106,8 @@ fn filter_field_matches_partition_column(filter_field: &str, partition_column: &
 /// The provider reads the table as of its creation, including its schema and statistics; create
 /// a new provider to see later commits.
 ///
-/// Copy-on-write and read-optimized scans of parquet base files go through DataFusion's parquet
-/// source, so the session's `datafusion.execution.parquet.*` options apply as they do to a plain
+/// Copy-on-write and read-optimized scans of parquet base files whose sizes are known go through
+/// DataFusion's parquet source, so the session's `datafusion.execution.parquet.*` options apply as they do to a plain
 /// parquet table. In particular, filters are evaluated during decoding (late materialization)
 /// only when `datafusion.execution.parquet.pushdown_filters` is set.
 ///
@@ -698,7 +698,6 @@ impl HudiDataSource {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn scan_parquet(
         &self,
         state: &dyn Session,

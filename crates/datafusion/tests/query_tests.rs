@@ -510,6 +510,38 @@ async fn test_hudi_scan_exec_strips_filters_on_dropped_partition_columns() {
         err_message.contains("byteField"),
         "dropped partition projection error should name byteField, got: {err_message}"
     );
+
+    // A read-optimized scan goes through the parquet source, whose files hold
+    // no `byteField`; the filter is answered by partition pruning alone.
+    let ro_ctx = SessionContext::new();
+    let ro = HudiDataSource::new_with_options(
+        table_path.to_str().unwrap(),
+        [
+            (UseReadOptimizedMode.as_ref(), "true"),
+            (HudiInternalConfig::SkipConfigValidation.as_ref(), "true"),
+        ],
+    )
+    .await
+    .unwrap();
+    ro_ctx.register_table("sample", Arc::new(ro)).unwrap();
+    let ro_rows = id_name_active_rows(&ro_ctx.sql(sql).await.unwrap().collect().await.unwrap());
+    let expected = Table::new_with_options(
+        table_path.to_str().unwrap(),
+        [(HudiInternalConfig::SkipConfigValidation.as_ref(), "true")],
+    )
+    .await
+    .unwrap()
+    .read(
+        &ReadOptions::new()
+            .with_hudi_option(UseReadOptimizedMode.as_ref(), "true")
+            .with_filters([("byteField", "=", "10")])
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    let expected = id_name_active_rows(&expected);
+    assert!(!expected.is_empty(), "the partition holds base file rows");
+    assert_eq!(ro_rows, expected);
 }
 
 /// Partition pruning keeps the default partition for `city = ''`, and that
