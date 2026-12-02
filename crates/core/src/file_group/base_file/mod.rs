@@ -107,10 +107,11 @@ impl BaseFile {
         )
     }
 
-    /// Whether this is a METADATA_ONLY bootstrap skeleton: a base file holding
-    /// only the meta fields, whose data columns stay in the bootstrap source.
-    /// Java identifies one by its instant, as here
+    /// Whether this file carries the METADATA_ONLY bootstrap instant, which
+    /// marks a skeleton holding only the meta fields
     /// (`AbstractTableFileSystemView#addBootstrapBaseFileIfPresent`).
+    /// `table::is_bootstrap_skeleton` also requires the table to be
+    /// bootstrapped.
     pub fn is_metadata_bootstrap_skeleton(&self) -> bool {
         self.commit_timestamp == METADATA_BOOTSTRAP_INSTANT_TS
     }
