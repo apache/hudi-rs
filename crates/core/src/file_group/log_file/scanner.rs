@@ -314,29 +314,27 @@ impl LogFileScanner {
                         records: hfile_records,
                     });
                 }
-                LogBlockContent::Records(batches) => {
-                    if block.block_type == BlockType::Delete {
-                        let mut records = Vec::new();
-                        for (batch, _) in &batches.delete_batches {
-                            if let Some(keys) = batch
-                                .column_by_name("recordKey")
-                                .and_then(|c| c.as_any().downcast_ref::<arrow_array::StringArray>())
-                            {
-                                for i in 0..keys.len() {
-                                    if !keys.is_null(i) {
-                                        records.push(crate::hfile::HFileRecord::from_str_key(
-                                            keys.value(i),
-                                            Vec::new(),
-                                        ));
-                                    }
+                LogBlockContent::Records(batches) if block.block_type == BlockType::Delete => {
+                    let mut records = Vec::new();
+                    for (batch, _) in &batches.delete_batches {
+                        if let Some(keys) = batch
+                            .column_by_name("recordKey")
+                            .and_then(|c| c.as_any().downcast_ref::<arrow_array::StringArray>())
+                        {
+                            for i in 0..keys.len() {
+                                if !keys.is_null(i) {
+                                    records.push(crate::hfile::HFileRecord::from_str_key(
+                                        keys.value(i),
+                                        Vec::new(),
+                                    ));
                                 }
                             }
                         }
-                        groups.push(HFileRecordGroup {
-                            schema: None,
-                            records,
-                        });
                     }
+                    groups.push(HFileRecordGroup {
+                        schema: None,
+                        records,
+                    });
                 }
                 _ => {}
             }
