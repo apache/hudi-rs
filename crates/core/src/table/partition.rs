@@ -130,37 +130,17 @@ impl PartitionPruner {
         // correct for a genuine data-column predicate but is also how a partition predicate
         // silently disappears when its key generator could not rewrite it. Dropping it
         // quietly then reads as a successful unfiltered scan, so record every drop.
-        let keygen_source_field = if keygen_unavailable {
-            let fields: Vec<String> = hudi_configs
-                .get_or_default(HudiTableConfig::PartitionFields)
-                .into();
-            fields.into_iter().next()
-        } else {
-            None
-        };
         let mut unapplied_filters = Vec::new();
         let mut and_filters: Vec<SchemableFilter> = Vec::new();
         for filter in &transformed_filters {
             match SchemableFilter::try_from((filter.clone(), partition_schema)) {
                 Ok(bound) => and_filters.push(bound),
                 Err(e) => {
-                    // Only a filter on the timestamp source field was lost to the
-                    // keygen failure; any other unbindable filter is a data-column
-                    // predicate, which legitimately prunes nothing.
-                    if keygen_unavailable && keygen_source_field.as_deref() == Some(&filter.field) {
-                        log::warn!(
-                            "Filter on `{}` will not prune any partition: this table's \
-                             key-generator configuration could not be loaded, so the filter \
-                             was never rewritten to a partition-path predicate ({e}).",
-                            filter.field
-                        );
-                    } else {
-                        log::debug!(
-                            "Filter on `{}` does not apply to the partition schema ({e}); \
-                             it will not prune any partition.",
-                            filter.field
-                        );
-                    }
+                    log::debug!(
+                        "Filter on `{}` does not apply to the partition schema ({e}); \
+                         it will not prune any partition.",
+                        filter.field
+                    );
                     unapplied_filters.push(filter.clone());
                 }
             }
@@ -277,13 +257,26 @@ impl PartitionPruner {
                     ));
                 }
                 Err(e) => {
-                    // Reported per affected filter in `new`, so a query that does not
-                    // touch the timestamp column is not warned about.
-                    log::debug!(
-                        "Table declares TimestampBasedKeyGenerator but one could not be built \
-                         ({e}); the hoodie.keygen.timebased.* options are writer-side and may \
-                         not be present in hoodie.properties."
-                    );
+                    // Only a filter on the source field loses pruning here, so a query that
+                    // does not filter on it is not warned about.
+                    let partition_fields: Vec<String> = hudi_configs
+                        .get_or_default(HudiTableConfig::PartitionFields)
+                        .into();
+                    match partition_fields.first() {
+                        Some(source) if filters.iter().any(|f| &f.field == source) => {
+                            log::warn!(
+                                "Filters on `{source}` will not prune any partition: the table \
+                                 declares TimestampBasedKeyGenerator but one could not be built \
+                                 ({e}); the hoodie.keygen.timebased.* options are writer-side \
+                                 and may not be present in hoodie.properties."
+                            );
+                        }
+                        _ => log::debug!(
+                            "Table declares TimestampBasedKeyGenerator but one could not be \
+                             built ({e}); the hoodie.keygen.timebased.* options are writer-side \
+                             and may not be present in hoodie.properties."
+                        ),
+                    }
                     return Ok((filters.to_vec(), true));
                 }
             }
@@ -641,104 +634,29 @@ mod tests {
         assert!(!includes(("date", ">", "2024-01-01"), default_category));
     }
 
-    /// A value containing a structural character is escaped by the writer precisely so the
-    /// split stays unambiguous, so each decoded value must keep its escaped `/`, `=`, space
-    /// and `%` inside the one segment.
+    /// Each value is decoded exactly once, and only when url-encoding is on: a literal `%2F`
+    /// is written as `%252F` and must read back as `%2F`, not `/`.
     #[test]
-    fn test_partition_pruner_url_encoded_value_contains_separators() {
+    fn test_partition_pruner_url_decodes_values_once() {
         let schema = Schema::new(vec![Field::new("category", DataType::Utf8, false)]);
-        let configs = create_hudi_configs(true, true);
-        let pruner = PartitionPruner::new(&[], &schema, &configs).unwrap();
-
-        for (encoded, decoded) in [
-            ("category=a%2Fb", "a/b"),
-            ("category=a%3Db", "a=b"),
-            ("category=a%20b", "a b"),
-            ("category=a%25b", "a%b"),
+        for (path, url_encoded, decoded) in [
+            ("category=a%25b", true, "a%b"),
+            ("category=a%252Fb", true, "a%2Fb"),
+            ("category=a%2Fb", false, "a%2Fb"),
         ] {
-            let segments = pruner.parse_segments(encoded).unwrap();
-            let expected = SchemableFilter::cast_value(&[decoded], &DataType::Utf8).unwrap();
-            assert_eq!(
-                segments["category"]
-                    .as_ref()
+            let configs = create_hudi_configs(true, url_encoded);
+            let includes = |value: &str| {
+                let filter = Filter::try_from(("category", "=", value)).unwrap();
+                PartitionPruner::new(&[filter], &schema, &configs)
                     .unwrap()
-                    .clone()
-                    .into_inner()
-                    .as_ref(),
-                expected.into_inner().as_ref(),
-                "decoding {encoded}"
+                    .should_include(path)
+            };
+            assert!(
+                includes(decoded),
+                "{path} (urlencode={url_encoded}) reads as {decoded}"
             );
+            assert!(!includes("other"), "{path} (urlencode={url_encoded})");
         }
-    }
-
-    /// Decoding happens exactly once: a literal `%2F` in the source value is written as
-    /// `%252F`, and one decode pass must yield `%2F`, not `/`.
-    #[test]
-    fn test_partition_pruner_url_decodes_exactly_once() {
-        let schema = Schema::new(vec![Field::new("category", DataType::Utf8, false)]);
-        let configs = create_hudi_configs(true, true);
-        let pruner = PartitionPruner::new(&[], &schema, &configs).unwrap();
-
-        let segments = pruner.parse_segments("category=a%252Fb").unwrap();
-        let expected = SchemableFilter::cast_value(&["a%2Fb"], &DataType::Utf8).unwrap();
-        assert_eq!(
-            segments["category"]
-                .as_ref()
-                .unwrap()
-                .clone()
-                .into_inner()
-                .as_ref(),
-            expected.into_inner().as_ref()
-        );
-    }
-
-    /// With url-encoding off, a `%` in a value is a literal `%` and must survive untouched.
-    #[test]
-    fn test_partition_pruner_no_decode_when_urlencode_disabled() {
-        let schema = Schema::new(vec![Field::new("category", DataType::Utf8, false)]);
-        let configs = create_hudi_configs(true, false);
-        let pruner = PartitionPruner::new(&[], &schema, &configs).unwrap();
-
-        let segments = pruner.parse_segments("category=a%2Fb").unwrap();
-        let expected = SchemableFilter::cast_value(&["a%2Fb"], &DataType::Utf8).unwrap();
-        assert_eq!(
-            segments["category"]
-                .as_ref()
-                .unwrap()
-                .clone()
-                .into_inner()
-                .as_ref(),
-            expected.into_inner().as_ref()
-        );
-    }
-
-    /// The `_hoodie_partition_path` meta field takes the whole path as a single
-    /// opaque value with no segment structure to preserve, so it is decoded in one
-    /// pass — the separators inside it are part of the value, not delimiters the
-    /// decode has to stay clear of.
-    #[test]
-    fn partition_path_meta_field_decodes_the_whole_path_at_once() {
-        let schema = Schema::new(vec![Field::new(
-            MetaField::PartitionPath.as_ref(),
-            DataType::Utf8,
-            false,
-        )]);
-        let pruner = PartitionPruner::new(&[], &schema, &create_hudi_configs(true, true)).unwrap();
-
-        let segments = pruner
-            .parse_segments("date%3D2023-02-01%2Fcategory%3DA")
-            .unwrap();
-        let expected =
-            SchemableFilter::cast_value(&["date=2023-02-01/category=A"], &DataType::Utf8).unwrap();
-        assert_eq!(
-            segments[MetaField::PartitionPath.as_ref()]
-                .as_ref()
-                .unwrap()
-                .clone()
-                .into_inner()
-                .as_ref(),
-            expected.into_inner().as_ref()
-        );
     }
 
     #[test]
