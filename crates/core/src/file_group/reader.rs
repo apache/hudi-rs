@@ -2456,6 +2456,205 @@ mod tests {
         Ok(())
     }
 
+    const POSITIONED_BASE_INSTANT: &str = "20260816160946106";
+    const POSITIONED_BASE_FILE: &str = "f1-0_0-1-0_20260816160946106.parquet";
+    const POSITIONED_LOG_FILE: &str = ".f1-0_20260816160949986.log.1_0-1-0";
+
+    /// A table directory with one base file holding `k0` and `k1`, and one log
+    /// file whose Avro data block updates `k0`, at base position 0, with
+    /// `payload`. With `deleted`, the log record also carries a set
+    /// `_hoodie_is_deleted`, a field the base file was written without.
+    fn positioned_update_slice(payload: &str, deleted: bool) -> tempfile::TempDir {
+        use crate::file_group::log_file::writer::write_log_block;
+        use crate::file_group::log_file::{BlockMetadataKey, BlockType};
+        use apache_avro::types::Value;
+        use base64::Engine;
+        use hudi_test::QuickstartTripsTable;
+
+        let dir = tempfile::tempdir().unwrap();
+        // Any merge-on-read table's properties serve: the slice is read by path.
+        let props = PathBuf::from(".hoodie").join("hoodie.properties");
+        std::fs::create_dir(dir.path().join(".hoodie")).unwrap();
+        std::fs::copy(
+            PathBuf::from(QuickstartTripsTable::MorPartialUpdateEventTime.path_to_mor_avro())
+                .join(&props),
+            dir.path().join(&props),
+        )
+        .unwrap();
+
+        let key = MetaField::RecordKey.as_ref();
+        let base_schema = Arc::new(Schema::new(vec![
+            Field::new(key, DataType::Utf8, false),
+            Field::new("payload", DataType::Utf8, false),
+            Field::new("ts", DataType::Int64, false),
+        ]));
+        let base = RecordBatch::try_new(
+            base_schema.clone(),
+            vec![
+                Arc::new(StringArray::from(vec!["k0", "k1"])),
+                Arc::new(StringArray::from(vec!["base0", "base1"])),
+                Arc::new(Int64Array::from(vec![1, 1])),
+            ],
+        )
+        .unwrap();
+        let file = std::fs::File::create(dir.path().join(POSITIONED_BASE_FILE)).unwrap();
+        let mut writer = parquet::arrow::ArrowWriter::try_new(file, base_schema, None).unwrap();
+        writer.write(&base).unwrap();
+        writer.close().unwrap();
+
+        let mut schema_fields = vec![
+            serde_json::json!({"name": key, "type": "string"}),
+            serde_json::json!({"name": "payload", "type": "string"}),
+            serde_json::json!({"name": "ts", "type": "long"}),
+        ];
+        let mut record = vec![
+            (key.to_string(), Value::String("k0".to_string())),
+            ("payload".to_string(), Value::String(payload.to_string())),
+            ("ts".to_string(), Value::Long(2)),
+        ];
+        if deleted {
+            schema_fields
+                .push(serde_json::json!({"name": "_hoodie_is_deleted", "type": "boolean"}));
+            record.push(("_hoodie_is_deleted".to_string(), Value::Boolean(true)));
+        }
+        let schema_json =
+            serde_json::json!({"name": "r", "type": "record", "fields": schema_fields}).to_string();
+        let schema = apache_avro::Schema::parse_str(&schema_json).unwrap();
+        let datum = apache_avro::to_avro_datum(&schema, Value::Record(record)).unwrap();
+        // Block version, record count, then the record behind its length.
+        let mut content = Vec::new();
+        content.extend(3u32.to_be_bytes());
+        content.extend(1u32.to_be_bytes());
+        content.extend((datum.len() as u32).to_be_bytes());
+        content.extend(datum);
+        let mut positions = Vec::new();
+        roaring::RoaringTreemap::from_iter([0u64])
+            .serialize_into(&mut positions)
+            .unwrap();
+        let header = HashMap::from([
+            (
+                BlockMetadataKey::InstantTime,
+                "20260816160949986".to_string(),
+            ),
+            (BlockMetadataKey::Schema, schema_json),
+            (
+                BlockMetadataKey::BaseFileInstantTimeOfRecordPositions,
+                POSITIONED_BASE_INSTANT.to_string(),
+            ),
+            (
+                BlockMetadataKey::RecordPositions,
+                base64::engine::general_purpose::STANDARD.encode(&positions),
+            ),
+        ]);
+        std::fs::write(
+            dir.path().join(POSITIONED_LOG_FILE),
+            write_log_block(BlockType::AvroData, header, &content),
+        )
+        .unwrap();
+        dir
+    }
+
+    /// Read [`positioned_update_slice`] merging by position or by record key,
+    /// as `(key, payload length)` rows in key order.
+    async fn read_positioned_update_slice(
+        dir: &tempfile::TempDir,
+        use_positions: bool,
+        extra: &[(&str, &str)],
+    ) -> Result<Vec<(String, usize)>> {
+        let mut options = vec![
+            (
+                HudiReadConfig::FileGroupReaderVersion.as_ref().to_string(),
+                "2".to_string(),
+            ),
+            (
+                HudiReadConfig::MergeUseRecordPositions.as_ref().to_string(),
+                use_positions.to_string(),
+            ),
+        ];
+        options.extend(extra.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+        let reader =
+            FileGroupReader::new_with_options(dir.path().to_str().unwrap(), options).await?;
+        let batch = reader
+            .read_file_slice_from_paths(
+                POSITIONED_BASE_FILE,
+                [POSITIONED_LOG_FILE],
+                &ReadOptions::new(),
+            )
+            .await?;
+        let column = |name: &str| {
+            batch
+                .column_by_name(name)
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap()
+                .clone()
+        };
+        let (keys, payloads) = (column(MetaField::RecordKey.as_ref()), column("payload"));
+        let mut rows: Vec<(String, usize)> = (0..batch.num_rows())
+            .map(|i| (keys.value(i).to_string(), payloads.value(i).len()))
+            .collect();
+        rows.sort();
+        Ok(rows)
+    }
+
+    /// A log record carrying a set `_hoodie_is_deleted` that the reader's
+    /// schema, taken from the base file, does not have. The merge by record key
+    /// keeps the record as an update, and the merge by position must return
+    /// the same rows.
+    #[tokio::test]
+    async fn position_and_key_merges_agree_on_a_delete_field_the_base_file_lacks() -> Result<()> {
+        let dir = positioned_update_slice("changed", true);
+        let by_key = read_positioned_update_slice(&dir, false, &[]).await?;
+        let by_position = read_positioned_update_slice(&dir, true, &[]).await?;
+        assert_eq!(
+            by_key,
+            vec![("k0".to_string(), "changed".len()), ("k1".to_string(), 5)]
+        );
+        assert_eq!(by_position, by_key);
+        Ok(())
+    }
+
+    /// A 4 MiB log record under a 1 MiB hard cap on the merge's memory. The
+    /// merge by record key spills it, or fails the read when the build has no
+    /// spill tier, and the merge by position must end the same way rather than
+    /// hold the record in memory past the cap.
+    #[tokio::test]
+    async fn position_and_key_merges_agree_under_the_hard_memory_cap() -> Result<()> {
+        use crate::file_group::reader_v2::buffer::spillable_map::{
+            CONFIG_MAX_PEAK_MEMORY, CONFIG_SPILLABLE_MAP_PATH,
+        };
+
+        let large = 4 * 1024 * 1024;
+        let dir = positioned_update_slice(&"x".repeat(large), false);
+        let spill_dir = tempfile::tempdir().unwrap();
+        let capped = [
+            (CONFIG_MAX_PEAK_MEMORY, "1048576"),
+            (
+                CONFIG_SPILLABLE_MAP_PATH,
+                spill_dir.path().to_str().unwrap(),
+            ),
+        ];
+        let by_key = read_positioned_update_slice(&dir, false, &capped).await;
+        let by_position = read_positioned_update_slice(&dir, true, &capped).await;
+        #[cfg(feature = "spill-rocksdb")]
+        {
+            let by_key = by_key?;
+            assert_eq!(
+                by_key,
+                vec![("k0".to_string(), large), ("k1".to_string(), 5)]
+            );
+            assert_eq!(by_position?, by_key);
+        }
+        #[cfg(not(feature = "spill-rocksdb"))]
+        {
+            let by_key = by_key.unwrap_err();
+            assert!(matches!(by_key, CoreError::Unsupported(_)), "{by_key}");
+            assert_eq!(by_position.unwrap_err().to_string(), by_key.to_string());
+        }
+        Ok(())
+    }
+
     /// Regression test: no row an incremental read returns may sit outside its
     /// window, including a compacted base row that no log record replaces.
     ///
