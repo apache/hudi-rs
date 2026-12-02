@@ -1103,10 +1103,10 @@ impl Table {
                 // `_hoodie_commit_time` is the only record of which rows of a
                 // rewritten file a commit changed. Java's `IncrementalRelationV1/V2`
                 // and the MOR relations refuse it for the same reason.
-                let populates_meta_fields = self
+                let populates_meta_fields: bool = self
                     .hudi_configs
-                    .try_get(HudiTableConfig::PopulatesMetaFields)?
-                    .is_none_or(bool::from);
+                    .get_or_default(HudiTableConfig::PopulatesMetaFields)
+                    .into();
                 if !populates_meta_fields {
                     return Err(CoreError::Unsupported(
                         "Incremental queries are not supported when meta fields are disabled \
