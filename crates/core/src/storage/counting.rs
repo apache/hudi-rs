@@ -52,6 +52,8 @@ pub(crate) struct RequestCounts {
     lists: AtomicUsize,
     /// Whole-object and multipart writes.
     puts: AtomicUsize,
+    /// Bytes returned by reads.
+    bytes_read: AtomicUsize,
 }
 
 impl RequestCounts {
@@ -81,6 +83,10 @@ impl RequestCounts {
 
     pub(crate) fn puts(&self) -> usize {
         self.puts.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn bytes_read(&self) -> usize {
+        self.bytes_read.load(Ordering::Relaxed)
     }
 }
 
@@ -162,11 +168,17 @@ impl ObjectStore for CountingObjectStore {
         if let Some(delay) = delay {
             tokio::time::sleep(delay).await;
         }
+        let head = options.head;
         let now = self.counts.in_flight.fetch_add(1, Ordering::Relaxed) + 1;
         self.counts.max_in_flight.fetch_max(now, Ordering::Relaxed);
         let result = self.inner.get_opts(location, options).await;
         self.counts.in_flight.fetch_sub(1, Ordering::Relaxed);
-        result
+        let result = result?;
+        if !head {
+            let read = (result.range.end - result.range.start) as usize;
+            self.counts.bytes_read.fetch_add(read, Ordering::Relaxed);
+        }
+        Ok(result)
     }
 
     fn delete_stream(

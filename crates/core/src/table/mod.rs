@@ -3930,4 +3930,486 @@ mod tests {
         let file_slices = table.get_file_slices(&ReadOptions::new()).await.unwrap();
         assert!(!file_slices.is_empty());
     }
+
+    /// The rows of `batches` restricted to `columns`, each rendered as one
+    /// string and sorted, so two reads compare regardless of batch boundaries
+    /// and row order.
+    fn sorted_rows(batches: &[RecordBatch], columns: &[String]) -> Vec<String> {
+        use arrow::array::{Array, make_array};
+        use arrow::util::display::array_value_to_string;
+        let mut rows = Vec::new();
+        for batch in batches {
+            let arrays: Vec<_> = columns
+                .iter()
+                .map(|c| {
+                    let column = batch
+                        .column_by_name(c)
+                        .unwrap_or_else(|| panic!("column '{c}' missing from the read"))
+                        .clone();
+                    // Formatting a timestamp in a named zone such as "UTC" needs
+                    // arrow's chrono-tz, which a build without default features
+                    // leaves out, so the zone is dropped and the instant kept.
+                    match column.data_type() {
+                        DataType::Timestamp(unit, Some(_)) => make_array(
+                            column
+                                .to_data()
+                                .into_builder()
+                                .data_type(DataType::Timestamp(*unit, None))
+                                .build()
+                                .unwrap(),
+                        ),
+                        _ => column,
+                    }
+                })
+                .collect();
+            for i in 0..batch.num_rows() {
+                let row: Vec<String> = arrays
+                    .iter()
+                    .map(|a| array_value_to_string(a, i).unwrap())
+                    .collect();
+                rows.push(row.join("|"));
+            }
+        }
+        rows.sort();
+        rows
+    }
+
+    /// The table's columns a merge does not need on its own: not a meta field,
+    /// a record key or an ordering field. Projecting to these is what makes the
+    /// merge-on-read reader add its own columns back.
+    async fn columns_the_merge_does_not_need(table: &Table) -> Vec<String> {
+        let keys: Vec<String> = table
+            .hudi_configs
+            .try_get(HudiTableConfig::RecordKeyFields)
+            .unwrap()
+            .map(Into::into)
+            .unwrap_or_default();
+        let ordering: Vec<String> = table
+            .hudi_configs
+            .try_get(HudiTableConfig::OrderingFields)
+            .unwrap()
+            .map(Into::into)
+            .unwrap_or_default();
+        table
+            .get_schema()
+            .await
+            .unwrap()
+            .fields()
+            .iter()
+            .map(|f| f.name().to_string())
+            .filter(|n| !n.starts_with("_hoodie_") && !keys.contains(n) && !ordering.contains(n))
+            .collect()
+    }
+
+    async fn collect_stream(table: &Table, options: &ReadOptions) -> Vec<RecordBatch> {
+        use futures::StreamExt;
+        let mut stream = table.read_stream(options).await.unwrap();
+        let mut batches = Vec::new();
+        while let Some(batch) = stream.next().await {
+            batches.push(batch.unwrap());
+        }
+        batches
+    }
+
+    /// A projected merge-on-read read returns exactly what the full read
+    /// returns for the same columns, eagerly and streamed, though the reader
+    /// now reads only the projection plus the columns the merge needs. Covers
+    /// event-time and commit-time ordering, a delete block, and a column added
+    /// after the base file was written.
+    #[tokio::test]
+    async fn test_v2_projected_read_matches_the_full_read() {
+        use crate::config::read::HudiReadConfig;
+        use hudi_test::QuickstartTripsTable;
+
+        for fixture in [
+            QuickstartTripsTable::V8Trips8I3U1D,
+            QuickstartTripsTable::V9Mor8I4UCommitTime,
+            QuickstartTripsTable::V9MorNonpart3Commits,
+            QuickstartTripsTable::MorEvoAddCol,
+        ] {
+            let table = Table::new(&fixture.path_to_mor_avro()).await.unwrap();
+            let full_options = ReadOptions::new()
+                .with_hudi_option(HudiReadConfig::FileGroupReaderVersion.as_ref(), "2");
+            let full = table.read(&full_options).await.unwrap();
+
+            let candidates = columns_the_merge_does_not_need(&table).await;
+            assert!(
+                !candidates.is_empty(),
+                "{fixture:?} has no column to project"
+            );
+            let mut reversed = candidates.clone();
+            reversed.reverse();
+            for projection in [vec![candidates[0].clone()], reversed] {
+                let expected = sorted_rows(&full, &projection);
+                let options = full_options.clone().with_projection(projection.clone());
+
+                let eager = table.read(&options).await.unwrap();
+                assert_eq!(
+                    sorted_rows(&eager, &projection),
+                    expected,
+                    "{fixture:?} eager {projection:?}"
+                );
+
+                let streamed = collect_stream(&table, &options).await;
+                assert_eq!(
+                    sorted_rows(&streamed, &projection),
+                    expected,
+                    "{fixture:?} streamed {projection:?}"
+                );
+                for batch in eager.iter().chain(streamed.iter()) {
+                    let names: Vec<String> = batch
+                        .schema()
+                        .fields()
+                        .iter()
+                        .map(|f| f.name().to_string())
+                        .collect();
+                    assert_eq!(
+                        names, projection,
+                        "{fixture:?} keeps the projection's order"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Reads `table` projected to `projection`, eagerly and streamed, and checks
+    /// both return what `full` (the unprojected read with `options`) holds for
+    /// those columns.
+    async fn assert_projection_matches_full_read(
+        table: &Table,
+        options: &ReadOptions,
+        full: &[RecordBatch],
+        projection: &[String],
+        label: &str,
+    ) {
+        let expected = sorted_rows(full, projection);
+        let options = options.clone().with_projection(projection.to_vec());
+        let eager = table.read(&options).await.unwrap();
+        assert_eq!(
+            sorted_rows(&eager, projection),
+            expected,
+            "{label} eager {projection:?}"
+        );
+        let streamed = collect_stream(table, &options).await;
+        assert_eq!(
+            sorted_rows(&streamed, projection),
+            expected,
+            "{label} streamed {projection:?}"
+        );
+    }
+
+    /// A record from a partial-update block stays partial when it happens to
+    /// carry every projected column. `k1`'s second update holds only `ts` and `b`
+    /// and loses on ordering to its first, which holds `ts` and `a`; the fold
+    /// must still take `b` from the loser, so a read projected to `b` sees
+    /// `b-low`, not the base file's `b-init`. `k2` folds the other way round.
+    /// With the spill tier, a 1 KiB merge budget spills every record, so the
+    /// partial mark has to survive the round trip.
+    #[tokio::test]
+    async fn test_v2_projected_read_folds_a_partial_update_covering_the_projection() {
+        use crate::config::read::HudiReadConfig;
+        use hudi_test::QuickstartTripsTable;
+
+        let mut budgets: Vec<Vec<(&str, &str)>> = vec![vec![]];
+        if cfg!(feature = "spill-rocksdb") {
+            budgets.push(vec![("hoodie.memory.merge.max.size", "1024")]);
+        }
+        for budget in budgets {
+            let table = Table::new_with_options(
+                &QuickstartTripsTable::MorPartialUpdateEventTime.path_to_mor_avro(),
+                budget.clone(),
+            )
+            .await
+            .unwrap();
+            let options = ReadOptions::new()
+                .with_hudi_option(HudiReadConfig::FileGroupReaderVersion.as_ref(), "2");
+            let full = table.read(&options).await.unwrap();
+            let key = MetaField::RecordKey.as_ref().to_string();
+            assert_eq!(
+                sorted_rows(&full, &[key.clone(), "a".to_string(), "b".to_string()]),
+                vec!["k1|a-high|b-low", "k2|a-low|b-high"],
+                "{budget:?}"
+            );
+            for projection in [
+                vec!["b".to_string()],
+                vec![key.clone(), "b".to_string()],
+                vec![key.clone(), "a".to_string()],
+                vec![key.clone(), "a".to_string(), "b".to_string()],
+            ] {
+                assert_projection_matches_full_read(
+                    &table,
+                    &options,
+                    &full,
+                    &projection,
+                    "partial update",
+                )
+                .await;
+            }
+        }
+    }
+
+    /// `log`, a log file of Avro data blocks, with each block rewritten as an
+    /// HFile data block that keeps the block's header and its records' bytes.
+    async fn avro_log_as_hfile_log(dir: &std::path::Path, log: &str) -> Vec<u8> {
+        use crate::file_group::log_file::reader::LogFileReader;
+        use crate::file_group::log_file::writer::write_log_block;
+        use crate::file_group::log_file::{BlockMetadataKey, BlockType};
+        use apache_avro::types::Value;
+
+        let storage = Storage::new_with_base_url(
+            crate::storage::util::parse_uri(dir.to_str().unwrap()).unwrap(),
+        )
+        .unwrap();
+        let mut reader = LogFileReader::new(Arc::new(HudiConfigs::empty()), storage, log)
+            .await
+            .unwrap();
+        let mut rewritten = Vec::new();
+        for block in reader
+            .read_all_blocks_metadata_only_unbounded()
+            .await
+            .unwrap()
+        {
+            assert_eq!(block.block_type, BlockType::AvroData);
+            let schema =
+                apache_avro::Schema::parse_str(&block.header[&BlockMetadataKey::Schema]).unwrap();
+            // Content length, block version, record count, then each record
+            // behind its length.
+            let content = block
+                .resident_content
+                .expect("a small log file is resident");
+            let count = u32::from_be_bytes(content[12..16].try_into().unwrap());
+            let mut at = 16;
+            let mut entries = Vec::new();
+            for _ in 0..count {
+                let len = u32::from_be_bytes(content[at..at + 4].try_into().unwrap()) as usize;
+                let datum = content[at + 4..at + 4 + len].to_vec();
+                at += 4 + len;
+                let Value::Record(fields) =
+                    apache_avro::from_avro_datum(&schema, &mut datum.as_slice(), None).unwrap()
+                else {
+                    panic!("a log record is an Avro record");
+                };
+                let key = fields
+                    .into_iter()
+                    .find(|(name, _)| name == MetaField::RecordKey.as_ref())
+                    .map(|(_, value)| match value {
+                        Value::Union(_, inner) => *inner,
+                        other => other,
+                    });
+                let Some(Value::String(key)) = key else {
+                    panic!("a log record carries its record key");
+                };
+                entries.push((key, datum));
+            }
+            let hfile =
+                crate::hfile::HFileWriter::write(&entries, std::collections::BTreeMap::new())
+                    .unwrap();
+            rewritten.extend(write_log_block(BlockType::HfileData, block.header, &hfile));
+        }
+        rewritten
+    }
+
+    /// The fold of a partial update does not depend on the block format that
+    /// carries it. The two updates of the test above, rewritten as HFile data
+    /// blocks with the same headers and records, give the same full read, and
+    /// every projected read returns what the full read holds.
+    #[tokio::test]
+    async fn test_v2_projected_read_folds_a_partial_update_in_an_hfile_block() {
+        use crate::config::read::HudiReadConfig;
+        use hudi_test::QuickstartTripsTable;
+
+        fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+            std::fs::create_dir_all(to).unwrap();
+            for entry in std::fs::read_dir(from).unwrap() {
+                let entry = entry.unwrap();
+                let target = to.join(entry.file_name());
+                if entry.file_type().unwrap().is_dir() {
+                    copy_dir(&entry.path(), &target);
+                } else {
+                    std::fs::copy(entry.path(), target).unwrap();
+                }
+            }
+        }
+
+        let fixture = QuickstartTripsTable::MorPartialUpdateEventTime.path_to_mor_avro();
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("table");
+        copy_dir(std::path::Path::new(&fixture), &dir);
+        let logs: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".log."))
+            .collect();
+        assert_eq!(logs.len(), 2, "one log file per partial update");
+        for log in &logs {
+            let rewritten = avro_log_as_hfile_log(&dir, log).await;
+            std::fs::write(dir.join(log), rewritten).unwrap();
+        }
+
+        let table = Table::new(dir.to_str().unwrap()).await.unwrap();
+        let options = ReadOptions::new()
+            .with_hudi_option(HudiReadConfig::FileGroupReaderVersion.as_ref(), "2");
+        let full = table.read(&options).await.unwrap();
+        let key = MetaField::RecordKey.as_ref().to_string();
+        assert_eq!(
+            sorted_rows(&full, &[key.clone(), "a".to_string(), "b".to_string()]),
+            vec!["k1|a-high|b-low", "k2|a-low|b-high"]
+        );
+        for projection in [
+            vec!["b".to_string()],
+            vec![key.clone(), "b".to_string()],
+            vec![key.clone(), "a".to_string()],
+            vec![key.clone(), "a".to_string(), "b".to_string()],
+        ] {
+            assert_projection_matches_full_read(
+                &table,
+                &options,
+                &full,
+                &projection,
+                "partial update in an HFile block",
+            )
+            .await;
+        }
+    }
+
+    /// A projection over a slice merged by record position, over a table whose
+    /// record key is a composite of data columns with no meta fields, and an
+    /// empty projection (a row count) all return what the full read returns.
+    #[tokio::test]
+    async fn test_v2_projected_read_matches_the_full_read_for_other_merge_shapes() {
+        use crate::config::read::HudiReadConfig;
+        use hudi_test::{QuickstartTripsTable, SampleTable};
+
+        let v2 = ReadOptions::new()
+            .with_hudi_option(HudiReadConfig::FileGroupReaderVersion.as_ref(), "2");
+
+        let positions =
+            Table::new(&QuickstartTripsTable::MorLayoutDuplicateKeys.path_to_mor_avro())
+                .await
+                .unwrap();
+        let by_position = v2
+            .clone()
+            .with_hudi_option(HudiReadConfig::MergeUseRecordPositions.as_ref(), "true");
+        let full = positions.read(&by_position).await.unwrap();
+        let projection = vec![columns_the_merge_does_not_need(&positions).await[0].clone()];
+        assert_projection_matches_full_read(
+            &positions,
+            &by_position,
+            &full,
+            &projection,
+            "record positions",
+        )
+        .await;
+
+        let virtual_key = Table::new(&SampleTable::V9TxnsComplexNometa.path_to_mor_avro())
+            .await
+            .unwrap();
+        let full = virtual_key.read(&v2).await.unwrap();
+        let candidates = columns_the_merge_does_not_need(&virtual_key).await;
+        assert!(!candidates.is_empty());
+        assert_projection_matches_full_read(
+            &virtual_key,
+            &v2,
+            &full,
+            &candidates[..1],
+            "composite key without meta fields",
+        )
+        .await;
+
+        let trips = Table::new(&QuickstartTripsTable::V8Trips8I3U1D.path_to_mor_avro())
+            .await
+            .unwrap();
+        let full_rows: usize = trips
+            .read(&v2)
+            .await
+            .unwrap()
+            .iter()
+            .map(|b| b.num_rows())
+            .sum();
+        let count_only = v2.clone().with_projection(Vec::<String>::new());
+        let eager_rows: usize = trips
+            .read(&count_only)
+            .await
+            .unwrap()
+            .iter()
+            .map(|b| b.num_rows())
+            .sum();
+        let streamed_rows: usize = collect_stream(&trips, &count_only)
+            .await
+            .iter()
+            .map(|b| b.num_rows())
+            .sum();
+        assert_eq!((eager_rows, streamed_rows), (full_rows, full_rows));
+    }
+
+    /// The projection reaches the base file: a projected merge-on-read read
+    /// fetches fewer bytes than the full read of the same slices.
+    #[tokio::test]
+    async fn test_v2_projected_read_fetches_fewer_bytes() {
+        use crate::config::read::HudiReadConfig;
+        use crate::storage::counting::CountingObjectStore;
+        use crate::table::builder::TableBuilder;
+        use hudi_test::QuickstartTripsTable;
+        use object_store::local::LocalFileSystem;
+
+        let (store, counts) = CountingObjectStore::new(Arc::new(LocalFileSystem::new()));
+        let table =
+            TableBuilder::from_base_uri(&QuickstartTripsTable::V8Trips8I3U1D.path_to_mor_avro())
+                .with_object_store(store)
+                .build()
+                .await
+                .unwrap();
+        let options = ReadOptions::new()
+            .with_hudi_option(HudiReadConfig::FileGroupReaderVersion.as_ref(), "2");
+        let projection = vec![columns_the_merge_does_not_need(&table).await[0].clone()];
+
+        // Warm up anything a first read caches (schema, metadata table), so the
+        // two measured reads differ only in the columns they decode.
+        collect_stream(&table, &options).await;
+
+        let before = counts.bytes_read();
+        let full = collect_stream(&table, &options).await;
+        let full_bytes = counts.bytes_read() - before;
+
+        let before = counts.bytes_read();
+        let projected =
+            collect_stream(&table, &options.clone().with_projection(projection.clone())).await;
+        let projected_bytes = counts.bytes_read() - before;
+
+        assert_eq!(
+            sorted_rows(&projected, &projection),
+            sorted_rows(&full, &projection)
+        );
+        assert!(
+            projected_bytes < full_bytes,
+            "a projected read must fetch fewer bytes: projected {projected_bytes}, full {full_bytes}"
+        );
+    }
+
+    /// An incremental read narrows rows by `_hoodie_commit_time` after the
+    /// merge, so a projection without that column still gets it from the
+    /// reader and returns what the full incremental read returns.
+    #[tokio::test]
+    async fn test_v2_projected_incremental_read_matches_the_full_read() {
+        use crate::config::read::HudiReadConfig;
+        use hudi_test::QuickstartTripsTable;
+
+        let table = Table::new(&QuickstartTripsTable::V9MorCompactedIncremental.path_to_mor_avro())
+            .await
+            .unwrap();
+        let options = ReadOptions::new()
+            .with_hudi_option(HudiReadConfig::FileGroupReaderVersion.as_ref(), "2")
+            .with_query_type(QueryType::Incremental)
+            .with_start_timestamp("20260807223527000")
+            .with_end_timestamp("20260807223532000");
+        let full = table.read(&options).await.unwrap();
+        let projection = vec![columns_the_merge_does_not_need(&table).await[0].clone()];
+        let projected = table
+            .read(&options.clone().with_projection(projection.clone()))
+            .await
+            .unwrap();
+        let expected = sorted_rows(&full, &projection);
+        assert!(!expected.is_empty(), "the window must admit some rows");
+        assert_eq!(sorted_rows(&projected, &projection), expected);
+    }
 }
