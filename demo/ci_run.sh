@@ -48,17 +48,15 @@ if [ -z "$app_path" ]; then
 fi
 
 app_path_in_container="/opt/hudi-rs/demo/apps/$app_path"
+# The Rust apps depend on crates/hudi by path and need no Python binding; the
+# hudi-table-api/python app builds that binding in this same container.
 if [ "$app_path" = "datafusion" ]; then
   docker compose exec -T runner /bin/bash -c "
-    source /opt/.venv/bin/activate && \
-    cd /opt/hudi-rs && make setup develop && \
     cd $app_path_in_container && \
     cargo run -- --no-build --no-tests
     "
 elif [ "$app_path" = "hudi-table-api/rust" ]; then
   docker compose exec -T runner /bin/bash -c "
-    source /opt/.venv/bin/activate && \
-    cd /opt/hudi-rs && make setup develop && \
     cd $app_path_in_container && \
     cargo run -- --no-build --no-tests
     "
