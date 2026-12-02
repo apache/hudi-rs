@@ -62,7 +62,7 @@ Per-slice reads — reading a single `FileSlice` the caller already selected (ty
 | `with_end_timestamp(ts)`     | `hoodie.read.end.timestamp`                  | everything committed so far (Incremental only) |
 | `with_batch_size(n)`         | `hoodie.read.stream.batch_size`              | `1024` (streaming, base-file-only slices) |
 
-`with_batch_size` scope: it sizes the batches of a slice that has **no log files**, which is read straight from the base file. A slice **with** log files is merged, and the merge sizes its own chunks (`MERGE_CHUNK_ROWS`) so that one chunk of merging is a bounded amount of synchronous work; `hoodie.read.stream.batch_size` has no effect there. The two happen to agree at 1024 today.
+`with_batch_size` scope: it sizes the batches of a slice that has **no log files**, which is read straight from the base file. A slice **with** log files is merged. The merge by record key sizes its own chunks (`MERGE_CHUNK_ROWS`, 1024) so that one chunk of merging is a bounded amount of synchronous work; `hoodie.read.stream.batch_size` has no effect there. A merge that settles on the vectorized position-based merge reads the base in `hoodie.read.stream.batch_size` rows, never fewer than 1024, and puts the log rows that replace base rows at the end of each base batch, so the batch size also decides where those rows land. An eager read passes the batch size to the merge the same way, so it returns the rows in the order a streaming read with the same options emits them.
 
 Timestamp resolution: all four public entry points — `read`, `read_stream`, `get_file_slices`, and `create_file_group_reader_with_options` — go through a single `prepare_reader_options` step that (1) strips timestamps irrelevant to the query type (snapshot discards `start/end_timestamp`; incremental discards `as_of_timestamp`) and (2) resolves the remaining timestamps into the `EndTimestamp` / `StartTimestamp` that `FileGroupReader` needs for log-scan bounds and commit-time filtering. Callers may set all three for convenience; only the applicable ones take effect.
 
@@ -310,7 +310,7 @@ Streaming yields true streaming batches when the slice is base-file-only or `hoo
 
 ### `batch_size` and `projection`
 
-`batch_size` controls rows per batch for streaming reads (default 1024); eager reads return one merged batch per file slice and ignore `batch_size`. Streaming pushes `projection` down to the parquet reader; eager reads project after merging. When `projection` is combined with `filters` on data columns not in `projection`, the read transparently widens to read those columns, then projects back down after the filter mask runs.
+`batch_size` controls rows per batch for streaming reads (default 1024); eager reads return one merged batch per file slice, which `batch_size` does not split, with the rows in the order a streaming read with the same `batch_size` emits them. Streaming pushes `projection` down to the parquet reader; eager reads project after merging. When `projection` is combined with `filters` on data columns not in `projection`, the read transparently widens to read those columns, then projects back down after the filter mask runs.
 
 ### Timestamps
 
