@@ -19,28 +19,33 @@
 
 use std::sync::Arc;
 
-use arrow_array::RecordBatch;
+use arrow_array::{Array, RecordBatch};
 use arrow_schema::{ArrowError, DataType, Schema};
-use parquet::arrow::arrow_reader::{ArrowPredicateFn, RowFilter};
+use parquet::arrow::arrow_reader::statistics::StatisticsConverter;
+use parquet::arrow::arrow_reader::{ArrowPredicateFn, RowFilter, RowSelection, RowSelector};
 use parquet::arrow::{ProjectionMask, parquet_to_arrow_schema};
 use parquet::file::metadata::ParquetMetaData;
 
 use crate::expr::filter::{Filter, filters_to_row_mask};
 use crate::metadata::meta_field::MetaField;
-use crate::statistics::StatisticsContainer;
-use crate::storage::{RowFilterBuilder, RowGroupSelector};
+use crate::statistics::{ColumnStatistics, StatisticsContainer, StatsGranularity};
+use crate::storage::{PageSelector, RowFilterBuilder, RowGroupSelector};
 use crate::table::file_pruner::FilePruner;
 
 /// The caller's filters compiled for the parquet reader: a row-group selector
-/// over the footer statistics and a row filter that decodes the filter
-/// columns first and the rest only for the rows that pass.
+/// over the footer statistics, a page selector over the page index of the row
+/// groups that survive, and a row filter that decodes the filter columns first
+/// and the rest only for the rows that pass.
 ///
-/// Both are conservative. A file without one of the filter columns gets no
-/// row filter, and a row group without statistics is kept; the row-level mask
-/// the reader applies afterwards still decides every row.
+/// All are conservative. A file without one of the filter columns gets no
+/// row filter, and a row group or page without statistics is kept; the
+/// row-level mask the reader applies afterwards still decides every row.
 pub(crate) struct FilterPushdown {
     pub row_filter: RowFilterBuilder,
     pub row_groups: RowGroupSelector,
+    /// `None` when no filter can be judged by page statistics (every one is
+    /// on a float column), so a read does not fetch a page index for nothing.
+    pub pages: Option<PageSelector>,
     /// Every filter is on a record key field, which no log record can change,
     /// so the filter may drop base rows before a merge-on-read merge. Always
     /// true for a slice that merges, which keeps only those filters.
@@ -134,6 +139,8 @@ pub(crate) fn filter_pushdown(
         .cloned()
         .collect();
     let group_types = table_types;
+    let for_pages = for_groups.clone();
+    let page_types = group_types.clone();
     let row_groups: RowGroupSelector = Arc::new(move |metadata: &ParquetMetaData| {
         let file = metadata.file_metadata();
         let schema =
@@ -153,11 +160,141 @@ pub(crate) fn filter_pushdown(
                 .collect(),
         )
     });
+    let pages = (!for_pages.is_empty()).then(|| -> PageSelector {
+        Arc::new(move |metadata: &ParquetMetaData, row_groups: &[usize]| {
+            let file = metadata.file_metadata();
+            let schema =
+                parquet_to_arrow_schema(file.schema_descr(), file.key_value_metadata()).ok()?;
+            if !same_types(&schema, &page_types) {
+                return None;
+            }
+            page_selection(metadata, &schema, &for_pages, row_groups)
+        })
+    });
     Some(FilterPushdown {
         row_filter,
         row_groups,
+        pages,
         mor_pk_safe,
     })
+}
+
+/// The rows of `row_groups`, in order, that no page statistics rule out, or
+/// `None` when the page index rules out none of them.
+///
+/// Each filter column is judged on its own pages, since every column cuts its
+/// pages at different rows, and a row is kept only when every column keeps the
+/// page holding it, matching the AND of the filters. A page is judged by the
+/// same [`FilePruner`] that judges files and row groups, over its min and max.
+fn page_selection(
+    metadata: &ParquetMetaData,
+    schema: &Schema,
+    filters: &[Filter],
+    row_groups: &[usize],
+) -> Option<RowSelection> {
+    // Without both halves of the page index there is nothing to judge pages by.
+    if metadata.column_index().is_none() || metadata.offset_index().is_none() {
+        return None;
+    }
+    let parquet_schema = metadata.file_metadata().schema_descr();
+    let mut columns: Vec<&str> = filters.iter().map(|f| f.field.as_str()).collect();
+    columns.sort_unstable();
+    columns.dedup();
+    let judges: Vec<(&str, StatisticsConverter, FilePruner)> = columns
+        .into_iter()
+        .filter_map(|name| {
+            let converter = StatisticsConverter::try_new(name, schema, parquet_schema).ok()?;
+            let own: Vec<Filter> = filters
+                .iter()
+                .filter(|f| f.field == name)
+                .cloned()
+                .collect();
+            let pruner = FilePruner::new(&own, schema, &Schema::empty()).ok()?;
+            Some((name, converter, pruner))
+        })
+        .collect();
+
+    let mut selectors = Vec::new();
+    let mut skipped = false;
+    for row_group in row_groups {
+        let num_rows = usize::try_from(metadata.row_groups().get(*row_group)?.num_rows()).ok()?;
+        let mut kept: Option<RowSelection> = None;
+        for (name, converter, pruner) in &judges {
+            // A column without a usable page index for this row group keeps
+            // all of its rows, which leaves the other columns to decide.
+            let Some(pages) =
+                column_page_selection(metadata, name, converter, pruner, *row_group, num_rows)
+            else {
+                continue;
+            };
+            kept = Some(match kept {
+                Some(kept) => kept.intersection(&pages),
+                None => pages,
+            });
+        }
+        match kept {
+            Some(kept) => {
+                skipped |= kept.row_count() < num_rows;
+                selectors.extend(kept.iter().copied());
+            }
+            None => selectors.push(RowSelector::select(num_rows)),
+        }
+    }
+    skipped.then(|| RowSelection::from(selectors))
+}
+
+/// The rows of one row group that `pruner` keeps, judged page by page on the
+/// page statistics of column `name`, or `None` when the column has no usable
+/// page index there.
+fn column_page_selection(
+    metadata: &ParquetMetaData,
+    name: &str,
+    converter: &StatisticsConverter,
+    pruner: &FilePruner,
+    row_group: usize,
+    num_rows: usize,
+) -> Option<RowSelection> {
+    let column_index = metadata.column_index()?;
+    let offset_index = metadata.offset_index()?;
+    let column = converter.parquet_column_index()?;
+    let locations = offset_index.get(row_group)?.get(column)?.page_locations();
+    let mins = converter
+        .data_page_mins(column_index, offset_index, [&row_group])
+        .ok()?;
+    let maxes = converter
+        .data_page_maxes(column_index, offset_index, [&row_group])
+        .ok()?;
+    if locations.is_empty() || mins.len() != locations.len() || maxes.len() != locations.len() {
+        return None;
+    }
+    let mut pages = Vec::with_capacity(locations.len());
+    for (page, location) in locations.iter().enumerate() {
+        let start = usize::try_from(location.first_row_index).ok()?;
+        let end = match locations.get(page + 1) {
+            Some(next) => usize::try_from(next.first_row_index).ok()?,
+            None => num_rows,
+        };
+        let rows = end.checked_sub(start)?;
+        // A page's bounds hold its rows as a row group's hold its own, and the
+        // pruner reads only the bounds.
+        let mut stats = StatisticsContainer::new(StatsGranularity::RowGroup);
+        stats.num_rows = i64::try_from(rows).ok();
+        stats.columns.insert(
+            name.to_string(),
+            ColumnStatistics {
+                column_name: name.to_string(),
+                data_type: mins.data_type().clone(),
+                min_value: mins.is_valid(page).then(|| mins.slice(page, 1)),
+                max_value: maxes.is_valid(page).then(|| maxes.slice(page, 1)),
+            },
+        );
+        pages.push(if pruner.should_include(&stats) {
+            RowSelector::select(rows)
+        } else {
+            RowSelector::skip(rows)
+        });
+    }
+    Some(RowSelection::from(pages))
 }
 
 #[cfg(test)]
@@ -168,7 +305,8 @@ mod tests {
     use arrow_schema::{DataType, Field};
     use bytes::Bytes;
     use parquet::arrow::ArrowWriter;
-    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    use parquet::arrow::arrow_reader::{ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
+    use parquet::file::metadata::PageIndexPolicy;
     use parquet::file::properties::WriterProperties;
 
     fn schema() -> Schema {
@@ -266,6 +404,156 @@ mod tests {
 
         let none = filter_pushdown(&[col("v").gt("100")], &[], &schema(), false).unwrap();
         assert_eq!(ids_through(&none, file), (vec![], vec![]));
+    }
+
+    /// Forty rows `k00..k39` with values `0..39` in one row group of
+    /// four-row pages.
+    fn paged_parquet_file() -> Bytes {
+        let schema = Arc::new(schema());
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from(
+                    (0..40).map(|i| format!("k{i:02}")).collect::<Vec<_>>(),
+                )),
+                Arc::new(Int64Array::from_iter_values(0..40)),
+            ],
+        )
+        .unwrap();
+        let props = WriterProperties::builder()
+            .set_dictionary_enabled(false)
+            .set_data_page_row_count_limit(4)
+            .set_write_batch_size(4)
+            .build();
+        let mut out = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut out, schema, Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        Bytes::from(out)
+    }
+
+    /// The ids a read returns, and the rows it decodes before the row filter,
+    /// with the page selection the pushdown picks applied when `pages` is set.
+    fn ids_through_pages(
+        pushdown: &FilterPushdown,
+        file: Bytes,
+        pages: bool,
+    ) -> (Option<RowSelection>, Vec<String>) {
+        let builder = ParquetRecordBatchReaderBuilder::try_new_with_options(
+            file,
+            ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Required),
+        )
+        .unwrap();
+        let selection = pages
+            .then(|| (pushdown.pages.as_ref().unwrap())(builder.metadata(), &[0]))
+            .flatten();
+        let filter = (pushdown.row_filter)(builder.parquet_schema(), builder.schema()).unwrap();
+        let mut builder = builder.with_row_filter(filter);
+        if let Some(selection) = selection.clone() {
+            builder = builder.with_row_selection(selection);
+        }
+        let ids = builder
+            .build()
+            .unwrap()
+            .map(|b| b.unwrap())
+            .flat_map(|b| {
+                b.column(0)
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.unwrap().to_string())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        (selection, ids)
+    }
+
+    /// Pages whose statistics rule out the filter are skipped, each filter
+    /// column judged on its own pages and the rows kept where all of them
+    /// keep their page, and the rows read are the same either way.
+    #[test]
+    fn test_pushdown_selects_pages_of_a_row_group() {
+        let file = paged_parquet_file();
+        let footer = ParquetRecordBatchReaderBuilder::try_new_with_options(
+            file.clone(),
+            ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Required),
+        )
+        .unwrap()
+        .metadata()
+        .clone();
+        assert_eq!(footer.num_row_groups(), 1);
+        assert_eq!(
+            footer.offset_index().unwrap()[0][0].page_locations().len(),
+            10
+        );
+
+        let range = filter_pushdown(
+            &[col("v").gte("10"), col("v").lt("14")],
+            &[],
+            &schema(),
+            false,
+        )
+        .unwrap();
+        let (selection, ids) = ids_through_pages(&range, file.clone(), true);
+        assert_eq!(
+            selection.unwrap().iter().copied().collect::<Vec<_>>(),
+            vec![
+                RowSelector::skip(8),
+                RowSelector::select(8),
+                RowSelector::skip(24)
+            ]
+        );
+        assert_eq!(ids, ["k10", "k11", "k12", "k13"]);
+        assert_eq!(ids_through_pages(&range, file.clone(), false).1, ids);
+
+        let both = filter_pushdown(
+            &[col("id").gte("k13"), col("v").lte("21")],
+            &[],
+            &schema(),
+            false,
+        )
+        .unwrap();
+        let (selection, ids) = ids_through_pages(&both, file.clone(), true);
+        assert_eq!(
+            selection.unwrap().iter().copied().collect::<Vec<_>>(),
+            vec![
+                RowSelector::skip(12),
+                RowSelector::select(12),
+                RowSelector::skip(16)
+            ]
+        );
+        assert_eq!(ids_through_pages(&both, file.clone(), false).1, ids);
+        assert_eq!(ids.len(), 9);
+
+        // A filter every page may match selects nothing away: no opinion.
+        let all = filter_pushdown(&[col("v").ne("5")], &[], &schema(), false).unwrap();
+        assert!(ids_through_pages(&all, file.clone(), true).0.is_none());
+
+        // Nor without a page index to judge by.
+        let builder = ParquetRecordBatchReaderBuilder::try_new(file).unwrap();
+        assert!((range.pages.as_ref().unwrap())(builder.metadata(), &[0]).is_none());
+    }
+
+    /// Page statistics leave NaN out as row-group statistics do, so a pushdown
+    /// whose every filter is on a float column has no page selector, and a read
+    /// fetches no page index for it. One other filter brings it back.
+    #[test]
+    fn test_float_only_filters_select_no_pages() {
+        let schema = Schema::new(vec![
+            Field::new("id", DataType::Utf8, false),
+            Field::new("f", DataType::Float64, false),
+        ]);
+        let floats = filter_pushdown(&[col("f").gt("1.5")], &[], &schema, false).unwrap();
+        assert!(floats.pages.is_none());
+        let mixed = filter_pushdown(
+            &[col("f").gt("1.5"), col("id").eq("k1")],
+            &[],
+            &schema,
+            false,
+        )
+        .unwrap();
+        assert!(mixed.pages.is_some());
     }
 
     /// A slice that merges keeps only the record key half of a mixed filter.
