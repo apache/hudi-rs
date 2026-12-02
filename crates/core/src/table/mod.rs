@@ -173,6 +173,17 @@ impl Table {
             .await
     }
 
+    /// The metadata table with its timeline as it is in storage now: the cached
+    /// instance, with its timeline reloaded unless this call opens it.
+    pub(crate) async fn metadata_table_now(&self) -> Result<Table> {
+        let reload = self.cached_metadata_table.initialized();
+        let mut mdt = self.get_or_init_metadata_table().await?.clone();
+        if reload {
+            mdt.timeline.reload_completed_commits().await?;
+        }
+        Ok(mdt)
+    }
+
     /// Drop the metadata-table handle and the file-stats sample, after the
     /// timeline has been reloaded around a write.
     pub(crate) fn clear_read_caches(&mut self) {
@@ -733,9 +744,9 @@ impl Table {
             FilePruner::empty()
         };
 
-        // Use cached metadata table instance if enabled
+        // The metadata table as it is in storage now, if enabled
         let metadata_table = if self.is_metadata_table_enabled() {
-            match self.get_or_init_metadata_table().await {
+            match self.metadata_table_now().await {
                 Ok(mdt) => Some(mdt),
                 Err(e) => {
                     log::warn!(
@@ -755,11 +766,17 @@ impl Table {
         // Built here rather than inside the view: it needs the data table's
         // timeline as well as the metadata table's, and only this scope holds
         // both.
-        let valid_instants = match metadata_table {
-            Some(mdt) => Some(self.valid_instant_timestamps(mdt).await?),
+        let valid_instants = match &metadata_table {
+            Some(mdt) => match self.metadata_table_past_snapshot(mdt).await? {
+                Some(reason) => {
+                    log::warn!("{reason}; listing storage for this plan");
+                    None
+                }
+                None => Some(self.valid_instant_timestamps(mdt).await?),
+            },
             None => None,
         };
-        let metadata_listing = match (metadata_table, valid_instants.as_ref()) {
+        let metadata_listing = match (&metadata_table, valid_instants.as_ref()) {
             (Some(table), Some(valid_instants)) => Some(crate::table::fs_view::MetadataListing {
                 table,
                 valid_instants,
@@ -1634,8 +1651,7 @@ impl Table {
         let partition_schema = self.get_partition_schema().await.ok()?;
         let hudi_configs = self.hudi_configs.as_ref();
         let partition_pruner = PartitionPruner::new(&[], &partition_schema, hudi_configs).ok()?;
-        let mdt = self.get_or_init_metadata_table().await.ok()?;
-        let valid = self.valid_instant_timestamps(mdt).await.ok()?;
+        let (mdt, valid) = self.metadata_table_as_of_snapshot().await.ok()?;
         let records = mdt
             .fetch_files_partition_records(&partition_pruner, &valid)
             .await
