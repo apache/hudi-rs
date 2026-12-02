@@ -1442,6 +1442,123 @@ mod tests {
         assert_eq!(volume.row_groups_read.load(Relaxed), 1);
     }
 
+    /// A filtered slice read skips the pages of a surviving row group that the
+    /// page index rules out: one row group cut into 1024-row pages, and a key
+    /// filter only one of those pages can match.
+    #[tokio::test]
+    async fn test_filters_prune_pages_of_a_slice_read() {
+        use crate::table::Table;
+        use arrow_array::{Int64Array, StringArray};
+        use arrow_schema::{DataType, Field, Schema};
+        use parquet::arrow::arrow_reader::{ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
+        use parquet::file::metadata::PageIndexPolicy;
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut table = Table::create(dir.path().to_str().unwrap())
+            .with_table_name("t")
+            .with_record_key_fields(["id"])
+            // A page is cut at every write batch once it passes this size.
+            .with_option("hoodie.parquet.page.size", "1")
+            .with_option("hoodie.parquet.dictionary.enabled", "false")
+            .create()
+            .await
+            .unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Utf8, false),
+            Field::new("value", DataType::Int64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(
+                    (0..4096).map(|i| format!("k{i:04}")).collect::<Vec<_>>(),
+                )),
+                Arc::new(Int64Array::from_iter_values(0..4096)),
+            ],
+        )
+        .unwrap();
+        table.append([batch]).await.unwrap();
+        let base_file = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .find(|name| name.ends_with(".parquet"))
+            .unwrap();
+
+        // The file has to have several pages in its one row group for the
+        // read below to have anything to skip.
+        let file = std::fs::File::open(dir.path().join(&base_file)).unwrap();
+        let footer = ParquetRecordBatchReaderBuilder::try_new_with_options(
+            file,
+            ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Required),
+        )
+        .unwrap()
+        .metadata()
+        .clone();
+        assert_eq!(footer.num_row_groups(), 1);
+        let row_group = footer.row_group(0);
+        let id_column = row_group
+            .columns()
+            .iter()
+            .position(|c| c.column_descr().name() == "id")
+            .unwrap();
+        let pages = footer.offset_index().unwrap()[0][id_column].page_locations();
+        assert!(
+            pages.len() > 2,
+            "expected several pages, got {}",
+            pages.len()
+        );
+        // Every row but those of the one page that can hold the key.
+        let rows = row_group.num_rows() as u64;
+        let page = pages
+            .iter()
+            .rposition(|p| p.first_row_index <= 2500)
+            .unwrap();
+        let page_end = pages
+            .get(page + 1)
+            .map_or(rows, |next| next.first_row_index as u64);
+        let skippable = rows - (page_end - pages[page].first_row_index as u64);
+        let row_group_bytes: i64 = row_group
+            .columns()
+            .iter()
+            .map(|c| c.compressed_size())
+            .sum();
+
+        let table = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+        let reader = table
+            .create_file_group_reader_with_options(
+                Some(&ReadOptions::new()),
+                std::iter::empty::<(&str, &str)>(),
+            )
+            .await
+            .unwrap();
+        let volume = reader.storage.read_volume();
+        let options = ReadOptions::new()
+            .with_filters([("id", "=", "k2500")])
+            .unwrap();
+        let batch = reader
+            .read_file_slice_from_paths(&base_file, Vec::<String>::new(), &options)
+            .await
+            .unwrap();
+        assert_eq!(batch.num_rows(), 1);
+        let values = batch
+            .column_by_name("value")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        assert_eq!(values.value(0), 2500);
+        assert_eq!(volume.row_groups_read.load(Relaxed), 1);
+        // Reading the whole row group fetches every column chunk in full.
+        let bytes_read = volume.bytes_read.load(Relaxed);
+        assert!(
+            bytes_read < row_group_bytes as u64,
+            "read {bytes_read} bytes, the whole row group is {row_group_bytes}"
+        );
+        assert_eq!(volume.rows_skipped_by_page_index.load(Relaxed), skippable);
+    }
+
     /// On a slice whose log files merge, the record key half of a mixed
     /// filter still reaches the parquet reader, and the merged update wins.
     #[tokio::test]

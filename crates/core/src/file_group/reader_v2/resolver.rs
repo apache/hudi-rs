@@ -100,6 +100,7 @@ pub(crate) fn resolve_reader_context(
         // primary-key-safety gate is irrelevant.
         row_filter_builder: None,
         row_group_selector: None,
+        page_selector: None,
         key_predicate: None,
         mor_pk_safe: false,
         // No pushed predicate, so no column can be misread by one and the

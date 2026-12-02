@@ -146,6 +146,7 @@ fn build_reader(
         // every file the logical timestamp repair would reinterpret.
         context.row_filter_builder = Some(pushdown.row_filter);
         context.row_group_selector = Some(pushdown.row_groups);
+        context.page_selector = pushdown.pages;
         // A merge by row position pairs log records with base rows one to one,
         // so nothing may drop records from either side before it.
         context.mor_pk_safe = pushdown.mor_pk_safe && !context.should_merge_use_record_position;

@@ -28,10 +28,14 @@ use futures::{FutureExt, StreamExt, TryFutureExt, TryStreamExt};
 use object_store::ObjectStore;
 use object_store::ObjectStoreExt;
 use object_store::path::Path as ObjPath;
-use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
+use parquet::arrow::arrow_reader::{
+    ArrowReaderMetadata, ArrowReaderOptions, RowSelection, RowSelector,
+};
 use parquet::arrow::async_reader::{AsyncFileReader, MetadataFetch};
 use parquet::arrow::{ParquetRecordBatchStreamBuilder, RowNumber, parquet_to_arrow_schema};
-use parquet::file::metadata::{ColumnChunkMetaData, ParquetMetaData, ParquetMetaDataReader};
+use parquet::file::metadata::{
+    ColumnChunkMetaData, PageIndexPolicy, ParquetMetaData, ParquetMetaDataReader,
+};
 
 use super::reader::{
     BaseFileReadOptions, BaseFileReader, BaseFileStream, ChooseReadOptions, FooterSchemas,
@@ -39,10 +43,10 @@ use super::reader::{
 use crate::schema::parquet_list_norm::normalize_parquet_metadata;
 use crate::statistics::StatisticsContainer;
 use crate::storage::ReadVolume;
-use crate::storage::Storage;
 use crate::storage::error::{Result, StorageError};
 use crate::storage::file_metadata::FileMetadata;
 use crate::storage::util::join_url_segments;
+use crate::storage::{PageSelector, Storage};
 use crate::util::concurrency::AbortOnDrop;
 
 fn to_parquet_err(e: object_store::Error) -> parquet::errors::ParquetError {
@@ -461,9 +465,96 @@ struct ReadPlan {
     row_groups: Vec<usize>,
     /// Whether a row filter is installed.
     filtered: bool,
+    /// Row groups a page selection reads only part of, which are not
+    /// prefetched: the prefetch fetches whole column chunks, which are exactly
+    /// the bytes skipping pages saves. Row groups the selection keeps whole
+    /// are prefetched as without one.
+    partly_selected: BTreeSet<usize>,
+}
+
+impl ReadPlan {
+    /// The plan of a read of `row_groups` of the file `metadata` describes, in
+    /// that order, with the page selection `rows` over them if any.
+    ///
+    /// The stream skips a row group the selection keeps no row of, so it is
+    /// left out of the read order and the prefetch moves on to the next one
+    /// the stream reads.
+    fn new(
+        metadata: &ParquetMetaData,
+        row_groups: Vec<usize>,
+        filtered: bool,
+        rows: Option<&RowSelection>,
+    ) -> Self {
+        let Some(rows) = rows else {
+            return Self {
+                row_groups,
+                filtered,
+                partly_selected: BTreeSet::new(),
+            };
+        };
+        let selected = rows_selected_per_row_group(
+            rows,
+            row_groups.iter().map(|&rg| {
+                metadata
+                    .row_groups()
+                    .get(rg)
+                    .map_or(0, |group| group.num_rows().max(0) as usize)
+            }),
+        );
+        let mut order = Vec::with_capacity(row_groups.len());
+        let mut partly_selected = BTreeSet::new();
+        for (rg, (selected, total)) in row_groups.into_iter().zip(selected) {
+            if selected == 0 {
+                continue;
+            }
+            if selected < total {
+                partly_selected.insert(rg);
+            }
+            order.push(rg);
+        }
+        Self {
+            row_groups: order,
+            filtered,
+            partly_selected,
+        }
+    }
 }
 
 type ReadPlanCell = Arc<OnceLock<ReadPlan>>;
+
+/// How many rows `selection` keeps of each row group, as `(selected, total)`,
+/// for row groups of `row_counts` rows read in that order. Rows past the end of
+/// the selection count as not selected.
+fn rows_selected_per_row_group(
+    selection: &RowSelection,
+    row_counts: impl IntoIterator<Item = usize>,
+) -> Vec<(usize, usize)> {
+    let mut selectors = selection.iter().copied();
+    let mut carried: Option<RowSelector> = None;
+    row_counts
+        .into_iter()
+        .map(|total| {
+            let (mut left, mut selected) = (total, 0);
+            while left > 0 {
+                let Some(selector) = carried.take().or_else(|| selectors.next()) else {
+                    break;
+                };
+                let taken = selector.row_count.min(left);
+                if !selector.skip {
+                    selected += taken;
+                }
+                left -= taken;
+                if taken < selector.row_count {
+                    carried = Some(RowSelector {
+                        row_count: selector.row_count - taken,
+                        skip: selector.skip,
+                    });
+                }
+            }
+            (selected, total)
+        })
+        .collect()
+}
 
 /// `AsyncFileReader` wrapper that fetches the next row group's column chunks
 /// while the current one decodes.
@@ -606,6 +697,7 @@ where
         let Some(ReadPlan {
             row_groups: order,
             filtered,
+            partly_selected,
         }) = plan.get()
         else {
             return;
@@ -631,6 +723,7 @@ where
         let next = position + 1;
         let Some(row_group) = order
             .get(next)
+            .filter(|rg| !partly_selected.contains(rg))
             .and_then(|&rg| self.metadata.row_groups().get(rg))
         else {
             return;
@@ -736,6 +829,20 @@ where
     }
 }
 
+/// How [`ParquetBaseFileReader::open_file`] fetches a footer: with the size
+/// hint, and with the page index alongside.
+#[derive(Clone, Copy)]
+struct FooterFetch {
+    hint: bool,
+    page_index: bool,
+}
+
+/// A file whose footer is open, before a stream is built over it.
+struct OpenedFile {
+    reader: ObjectStoreReader,
+    metadata: ArrowReaderMetadata,
+}
+
 /// The builder every read here is driven from: an object-store reader that
 /// splits large remote reads, with the read-volume counters and the row-group
 /// prefetch wrapped around it.
@@ -748,11 +855,34 @@ type CountedBuilder = ParquetRecordBatchStreamBuilder<
 /// Reads Parquet files directly via `object_store` and the `parquet` crate.
 pub struct ParquetBaseFileReader {
     storage: Arc<Storage>,
+    /// Picks the rows of the surviving row groups to read from the page index.
+    ///
+    /// On the reader rather than on [`BaseFileReadOptions`], whose fields are
+    /// all public, so the options struct stays as released. A read honours it
+    /// only when its options carry a row-group selector: it carries the same
+    /// safety obligation, so every gate that withdraws row-group pruning from a
+    /// read withdraws page pruning with it.
+    page_selector: Option<PageSelector>,
 }
 
 impl ParquetBaseFileReader {
     pub fn new(storage: Arc<Storage>) -> Self {
-        Self { storage }
+        Self {
+            storage,
+            page_selector: None,
+        }
+    }
+
+    /// Prune the pages of the row groups a read keeps with `selector`. See
+    /// [`Self::page_selector`].
+    pub(crate) fn with_page_selector(mut self, selector: PageSelector) -> Self {
+        self.page_selector = Some(selector);
+        self
+    }
+
+    /// Whether a read with `options` selects pages: see [`Self::page_selector`].
+    fn selects_pages(&self, options: &BaseFileReadOptions) -> bool {
+        self.page_selector.is_some() && options.row_group_selector.is_some()
     }
 
     async fn object_path_and_size(&self, relative_path: &str) -> Result<(ObjPath, u64)> {
@@ -787,7 +917,8 @@ impl ParquetBaseFileReader {
     /// A merging read opens its base file only once the log scan has said which
     /// columns the merge needs, and the footer it then fetches is one more round
     /// trip after the scan's. Fetched alongside the scan instead, the open
-    /// starts from it.
+    /// starts from it. A reader with a page selector fetches the page index
+    /// with it, as [`Self::load_footer`] does for an open.
     pub(crate) async fn fetch_metadata(
         &self,
         relative_path: &str,
@@ -796,10 +927,41 @@ impl ParquetBaseFileReader {
         let (obj_path, file_size) = self
             .object_path_knowing(relative_path, known_file_size)
             .await?;
-        let metadata = Self::object_reader(&self.storage, obj_path, file_size, true)
-            .get_metadata(None)
-            .await?;
+        let mut reader = Self::object_reader(&self.storage, obj_path, file_size, true);
+        let metadata = Self::load_footer(&mut reader, self.page_selector.is_some()).await?;
         Ok((metadata, file_size))
+    }
+
+    /// The footer `reader` reads, with the page index when `page_index` is set
+    /// and the footer comes in one hinted fetch of the file's tail.
+    ///
+    /// Writers put the page index just before the footer, so it usually lies in
+    /// the bytes that fetch has already brought, and parsing it from there
+    /// costs no request of its own. A footer read by its length brings no such
+    /// bytes, and its page index is left to [`Self::with_page_index`], which
+    /// loads it only once the row-group selector has kept some row group. A
+    /// page index that does not load leaves the footer to be read without it,
+    /// so the read goes unpruned rather than failing.
+    async fn load_footer(
+        reader: &mut ObjectStoreReader,
+        page_index: bool,
+    ) -> Result<Arc<ParquetMetaData>> {
+        if !page_index || reader.footer_size_hint.is_none() {
+            return Ok(reader.get_metadata(None).await?);
+        }
+        let with_index =
+            ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Optional);
+        match reader.get_metadata(Some(&with_index)).await {
+            Ok(metadata) => Ok(metadata),
+            Err(e) => {
+                log::debug!(
+                    "loading the footer of '{}' with its page index failed ({e}); \
+                     loading it without",
+                    reader.path
+                );
+                Ok(reader.get_metadata(None).await?)
+            }
+        }
     }
 
     fn object_reader(
@@ -838,8 +1000,30 @@ impl ParquetBaseFileReader {
         footer_hint: bool,
         prefetched: Option<Arc<ParquetMetaData>>,
     ) -> Result<(CountedBuilder, ReadPlanCell)> {
-        let mut reader =
-            Self::object_reader(&self.storage, obj_path.clone(), file_size, footer_hint);
+        let file = self
+            .open_file(
+                obj_path,
+                file_size,
+                row_index_column,
+                FooterFetch {
+                    hint: footer_hint,
+                    page_index: false,
+                },
+                prefetched,
+            )
+            .await?;
+        Ok(self.builder_for(file))
+    }
+
+    async fn open_file(
+        &self,
+        obj_path: ObjPath,
+        file_size: u64,
+        row_index_column: Option<&str>,
+        footer: FooterFetch,
+        prefetched: Option<Arc<ParquetMetaData>>,
+    ) -> Result<OpenedFile> {
+        let mut reader = Self::object_reader(&self.storage, obj_path, file_size, footer.hint);
 
         // Load and normalize the footer once; `ArrowReaderMetadata` then holds
         // it for the stream builder so column-chunk reads do not re-parse. A
@@ -847,31 +1031,68 @@ impl ParquetBaseFileReader {
         // back unchanged.
         let normalized = match prefetched {
             Some(metadata) => normalize_parquet_metadata(metadata),
-            None => reader.get_metadata(None).await?,
+            None => Self::load_footer(&mut reader, footer.page_index).await?,
         };
-        let arrow_metadata = ArrowReaderMetadata::try_new(
+        let metadata = ArrowReaderMetadata::try_new(
             normalized,
             Self::arrow_reader_options(row_index_column)?,
         )?;
+        Ok(OpenedFile { reader, metadata })
+    }
 
+    /// The stream builder over an open file, with the read-volume counters
+    /// and the row-group prefetch wrapped around its reader.
+    fn builder_for(&self, file: OpenedFile) -> (CountedBuilder, ReadPlanCell) {
+        let path = file.reader.path.clone();
         let reader = CountingReader {
             inner: SplittingReader::new(
-                reader,
+                file.reader,
                 StoreParts {
                     store: self.storage.object_store.clone(),
-                    path: obj_path,
+                    path,
                 },
                 self.storage.base_url.scheme() != "file",
             ),
             volume: self.storage.read_volume.clone(),
         };
         let plan = ReadPlanCell::default();
-        let reader =
-            PrefetchingReader::new(reader, arrow_metadata.metadata().clone(), plan.clone());
-        Ok((
-            ParquetRecordBatchStreamBuilder::new_with_metadata(reader, arrow_metadata),
+        let reader = PrefetchingReader::new(reader, file.metadata.metadata().clone(), plan.clone());
+        (
+            ParquetRecordBatchStreamBuilder::new_with_metadata(reader, file.metadata),
             plan,
-        ))
+        )
+    }
+
+    /// The footer of `file` with its page index loaded, when the file has one
+    /// and the footer does not carry it already.
+    ///
+    /// A footer fetched with the hint carries its page index already (see
+    /// [`Self::load_footer`]) and costs nothing here. One read by its length,
+    /// or one whose page index failed to load with it, fetches the page index
+    /// here, once the row-group selector has kept some row group. Fetched like
+    /// the footer, outside the read-volume counters, which count data pages
+    /// only.
+    async fn with_page_index(
+        &self,
+        file: &OpenedFile,
+        row_index_column: Option<&str>,
+    ) -> Result<ArrowReaderMetadata> {
+        let footer = file.metadata.metadata();
+        if footer.column_index().is_some() && footer.offset_index().is_some() {
+            return Ok(file.metadata.clone());
+        }
+        let mut loader = ParquetMetaDataReader::new_with_metadata(footer.as_ref().clone())
+            .with_page_index_policy(PageIndexPolicy::Optional);
+        loader
+            .load_page_index(UncountedStoreFetch {
+                store: &file.reader.store,
+                path: &file.reader.path,
+            })
+            .await?;
+        Ok(ArrowReaderMetadata::try_new(
+            Arc::new(loader.finish()?),
+            Self::arrow_reader_options(row_index_column)?,
+        )?)
     }
 
     async fn open_builder(
@@ -893,18 +1114,26 @@ impl ParquetBaseFileReader {
     /// its end, or a footer that does not parse). That open is retried once
     /// with the size looked up, so a stale size costs a request rather than
     /// the read.
+    ///
+    /// `page_index` asks for the page index with the footer, for a read that
+    /// may select pages.
     async fn open_for_stream(
         &self,
         relative_path: &str,
         row_index_column: Option<&str>,
         known_file_size: Option<u64>,
+        page_index: bool,
         prefetched: Option<Arc<ParquetMetaData>>,
-    ) -> Result<(CountedBuilder, ReadPlanCell)> {
+    ) -> Result<OpenedFile> {
+        let footer = FooterFetch {
+            hint: true,
+            page_index,
+        };
         if let Some(size) = known_file_size {
             let obj_url = join_url_segments(&self.storage.base_url, &[relative_path])?;
             let obj_path = ObjPath::from_url_path(obj_url.path())?;
             match self
-                .open_builder_with_size(obj_path, size, row_index_column, true, prefetched)
+                .open_file(obj_path, size, row_index_column, footer, prefetched)
                 .await
             {
                 Ok(opened) => return Ok(opened),
@@ -915,11 +1144,11 @@ impl ParquetBaseFileReader {
             }
             let (obj_path, file_size) = self.object_path_and_size(relative_path).await?;
             return self
-                .open_builder_with_size(obj_path, file_size, row_index_column, true, None)
+                .open_file(obj_path, file_size, row_index_column, footer, None)
                 .await;
         }
         let (obj_path, file_size) = self.object_path_and_size(relative_path).await?;
-        self.open_builder_with_size(obj_path, file_size, row_index_column, true, prefetched)
+        self.open_file(obj_path, file_size, row_index_column, footer, prefetched)
             .await
     }
 
@@ -930,11 +1159,8 @@ impl ParquetBaseFileReader {
     /// conversion: the two differ on a file with an embedded Arrow schema, and
     /// a caller comparing this against a table schema to decide whether each
     /// batch needs reconciling must see the types the batches will carry.
-    fn stream_schema(
-        builder: &CountedBuilder,
-        row_index_column: Option<&str>,
-    ) -> arrow_schema::SchemaRef {
-        let schema = builder.schema();
+    fn stream_schema(file: &OpenedFile, row_index_column: Option<&str>) -> arrow_schema::SchemaRef {
+        let schema = file.metadata.schema();
         let Some(name) = row_index_column else {
             return schema.clone();
         };
@@ -950,16 +1176,20 @@ impl ParquetBaseFileReader {
         ))
     }
 
-    /// Build the stream from an open builder; shared by both stream entry points
+    /// Build the stream from an open file; shared by both stream entry points
     /// so they cannot wire the row-position column or the volume counters
     /// differently.
-    fn stream_from_builder(
+    async fn stream_from_file(
         &self,
-        builder: CountedBuilder,
-        plan: &ReadPlanCell,
+        file: OpenedFile,
         options: &BaseFileReadOptions,
     ) -> Result<BaseFileStream> {
-        let builder = self.apply_options(builder, options, plan)?;
+        let row_groups = self.select_row_groups(file.metadata.metadata(), options);
+        let (file, rows) = self
+            .select_pages(file, row_groups.as_deref(), options)
+            .await;
+        let (builder, plan) = self.builder_for(file);
+        let builder = self.apply_options(builder, options, &plan, row_groups, rows)?;
         let full_schema = builder.schema().clone();
         let stream = builder.build()?;
         let schema = Self::schema_with_row_index(
@@ -982,11 +1212,92 @@ impl ParquetBaseFileReader {
         Ok(BaseFileStream::new(schema, mapped_stream))
     }
 
+    /// The row groups the read keeps, from the selector over the footer
+    /// statistics, or `None` to read them all.
+    ///
+    /// Run before the stream is built, and so before the row filter is
+    /// installed: a group excluded here is never fetched, so the filter only
+    /// ever sees groups that survived.
+    fn select_row_groups(
+        &self,
+        metadata: &ParquetMetaData,
+        options: &BaseFileReadOptions,
+    ) -> Option<Vec<usize>> {
+        let volume = &self.storage.read_volume;
+        let total_row_groups = metadata.num_row_groups();
+        let keep = options.row_group_selector.as_ref().and_then(|select| {
+            // Count the CALL, not just a successful prune, so "ran and found
+            // nothing" stays distinguishable from "never installed".
+            volume.record_selector_call();
+            select(metadata)
+        });
+        if let Some(keep) = &keep {
+            // A selector that names a row group the file does not have is a bug
+            // in the selector. parquet-rs does not validate the indices; the
+            // read panics when the stream reaches the bad index, release builds
+            // included. The `debug_assert!` surfaces the bug at this choke
+            // point with a clear message in tests; no release check is added
+            // because the failure is already loud, a panic rather than lost
+            // rows.
+            debug_assert!(
+                keep.iter().all(|&i| i < total_row_groups),
+                "selector returned an out-of-range row-group index"
+            );
+        }
+        volume.add_row_groups_read(keep.as_ref().map_or(total_row_groups, Vec::len) as u64);
+        keep
+    }
+
+    /// The file, with its page index if one was loaded, and the rows of the
+    /// kept row groups the page selector keeps, or `None` to read them all.
+    ///
+    /// Pages are selected only when the row-group selector gave an opinion. One
+    /// without (a filter column the file lacks, or stores as another type)
+    /// leaves the page selector without one for the same reason, so the page
+    /// index is not fetched for it. Nor is it fetched when no row group
+    /// survived, and a page index that cannot be loaded leaves the read
+    /// unpruned rather than failing it.
+    async fn select_pages(
+        &self,
+        file: OpenedFile,
+        row_groups: Option<&[usize]>,
+        options: &BaseFileReadOptions,
+    ) -> (OpenedFile, Option<RowSelection>) {
+        let Some(select) = self
+            .page_selector
+            .as_ref()
+            .filter(|_| self.selects_pages(options))
+        else {
+            return (file, None);
+        };
+        let Some(row_groups) = row_groups.filter(|row_groups| !row_groups.is_empty()) else {
+            return (file, None);
+        };
+        match self
+            .with_page_index(&file, options.row_index_column.as_deref())
+            .await
+        {
+            Ok(metadata) => {
+                let rows = select(metadata.metadata(), row_groups);
+                (OpenedFile { metadata, ..file }, rows)
+            }
+            Err(e) => {
+                log::debug!(
+                    "loading the page index of '{}' failed ({e}); reading its pages unpruned",
+                    file.reader.path
+                );
+                (file, None)
+            }
+        }
+    }
+
     fn apply_options(
         &self,
         mut builder: CountedBuilder,
         options: &BaseFileReadOptions,
         plan: &ReadPlanCell,
+        row_groups: Option<Vec<usize>>,
+        rows: Option<RowSelection>,
     ) -> Result<CountedBuilder> {
         // What the file holds, taken from the footer that has already been
         // fetched, so it costs no extra IO. Recorded here rather than at every
@@ -1035,33 +1346,18 @@ impl ParquetBaseFileReader {
             builder = builder.with_projection(projection_mask);
         }
 
-        // Prune row groups from footer statistics, BEFORE the row filter is
-        // installed: a group excluded here is never fetched, so the filter only
-        // ever sees groups that survived.
-        let volume = &self.storage.read_volume;
-        let total_row_groups = builder.metadata().num_row_groups();
-        let mut row_groups: Vec<usize> = (0..total_row_groups).collect();
-        if let Some(keep) = options.row_group_selector.as_ref().and_then(|select| {
-            // Count the CALL, not just a successful prune, so "ran and found
-            // nothing" stays distinguishable from "never installed".
-            volume.record_selector_call();
-            select(builder.metadata())
-        }) {
-            // A selector that names a row group the file does not have is a bug
-            // in the selector. parquet-rs does not validate the indices; the
-            // read panics when the stream reaches the bad index, release builds
-            // included. The `debug_assert!` surfaces the bug at this choke
-            // point with a clear message in tests; no release check is added
-            // because the failure is already loud, a panic rather than lost
-            // rows.
-            debug_assert!(
-                keep.iter().all(|&i| i < total_row_groups),
-                "selector returned an out-of-range row-group index"
-            );
-            row_groups = keep.clone();
-            builder = builder.with_row_groups(keep);
+        let read_order: Vec<usize> = match row_groups {
+            Some(keep) => {
+                builder = builder.with_row_groups(keep.clone());
+                keep
+            }
+            None => (0..builder.metadata().num_row_groups()).collect(),
+        };
+        if let Some(rows) = &rows {
+            self.storage
+                .read_volume
+                .add_rows_skipped_by_page_index(rows.skipped_row_count() as u64);
         }
-        volume.add_row_groups_read(row_groups.len() as u64);
 
         // Built here rather than by the caller because the predicate has to be
         // resolved against the file's own schema, which only exists once the
@@ -1072,10 +1368,15 @@ impl ParquetBaseFileReader {
             .row_filter
             .as_ref()
             .and_then(|build| build(builder.parquet_schema(), builder.schema().as_ref()));
-        let _ = plan.set(ReadPlan {
-            row_groups,
-            filtered: row_filter.is_some(),
-        });
+        let _ = plan.set(ReadPlan::new(
+            builder.metadata(),
+            read_order,
+            row_filter.is_some(),
+            rows.as_ref(),
+        ));
+        if let Some(rows) = rows {
+            builder = builder.with_row_selection(rows);
+        }
         if let Some(row_filter) = row_filter {
             builder = builder.with_row_filter(row_filter);
         }
@@ -1169,18 +1470,22 @@ impl ParquetBaseFileReader {
         choose: ChooseReadOptions<'_>,
         prefetched: Option<Arc<ParquetMetaData>>,
     ) -> Result<BaseFileStream> {
-        let (builder, plan) = self
+        // The chosen options decide whether pages are selected, and they come
+        // after the open, so a read with a page selector asks for the page
+        // index whenever it may want it.
+        let file = self
             .open_for_stream(
                 relative_path,
                 open_options.row_index_column.as_deref(),
                 open_options.known_file_size,
+                self.page_selector.is_some(),
                 prefetched,
             )
             .await?;
         let schemas = FooterSchemas {
-            stream: Self::stream_schema(&builder, open_options.row_index_column.as_deref()),
+            stream: Self::stream_schema(&file, open_options.row_index_column.as_deref()),
             file: Arc::new(parquet_to_arrow_schema(
-                builder.metadata().file_metadata().schema_descr(),
+                file.metadata.metadata().file_metadata().schema_descr(),
                 None,
             )?),
         };
@@ -1189,7 +1494,7 @@ impl ParquetBaseFileReader {
         // how the file was opened, only what is read from it.
         options.row_index_column = open_options.row_index_column;
         options.known_file_size = open_options.known_file_size;
-        self.stream_from_builder(builder, &plan, &options)
+        self.stream_from_file(file, &options).await
     }
 }
 
@@ -1200,15 +1505,16 @@ impl BaseFileReader for ParquetBaseFileReader {
         options: BaseFileReadOptions,
     ) -> BoxFuture<'a, Result<BaseFileStream>> {
         Box::pin(async move {
-            let (builder, plan) = self
+            let file = self
                 .open_for_stream(
                     relative_path,
                     options.row_index_column.as_deref(),
                     options.known_file_size,
+                    self.selects_pages(&options),
                     None,
                 )
                 .await?;
-            self.stream_from_builder(builder, &plan, &options)
+            self.stream_from_file(file, &options).await
         })
     }
 
@@ -1389,6 +1695,98 @@ mod tests {
 
         let batch = reader.read_data("a.parquet", opts).await.unwrap();
         assert_eq!(batch.num_rows(), 0, "the predicate rejected every row");
+    }
+
+    /// A page selector prunes only on a read whose row-group selector gave an
+    /// opinion, and the rows it skips are counted. Without a row-group selector
+    /// (the condition every pruning gate withdraws), or with one that has no
+    /// opinion, the page index of a file below the footer hint is not fetched
+    /// and the selector is not asked.
+    #[tokio::test]
+    async fn test_page_selector_prunes_only_beside_a_row_group_selection() {
+        use crate::storage::counting::CountingObjectStore;
+        use arrow_array::Int64Array;
+        use parquet::arrow::arrow_reader::{RowSelection, RowSelector};
+        use parquet::file::properties::WriterProperties;
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let dir = TempDir::new().unwrap();
+        let schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+            "v",
+            arrow_schema::DataType::Int64,
+            false,
+        )]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int64Array::from_iter_values(0..40)) as ArrayRef],
+        )
+        .unwrap();
+        let props = WriterProperties::builder()
+            .set_data_page_row_count_limit(4)
+            .set_write_batch_size(4)
+            .build();
+        let file = File::create(dir.path().join("paged.parquet")).unwrap();
+        let mut writer = ArrowWriter::try_new(file, schema, Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+
+        let (store, counts) =
+            CountingObjectStore::new(Arc::new(object_store::local::LocalFileSystem::new()));
+        let storage = Storage::new_with_object_store(
+            Url::from_directory_path(dir.path()).unwrap(),
+            store,
+            Arc::new(crate::config::HudiConfigs::empty()),
+        );
+        let volume = storage.read_volume();
+        let asked = Arc::new(AtomicUsize::new(0));
+        let asked_by_reader = asked.clone();
+        let reader = ParquetBaseFileReader::new(storage).with_page_selector(Arc::new(
+            move |footer: &ParquetMetaData, _: &[usize]| {
+                asked_by_reader.fetch_add(1, Relaxed);
+                // The reader loads the page index before asking.
+                footer.offset_index().map(|_| {
+                    RowSelection::from(vec![
+                        RowSelector::skip(8),
+                        RowSelector::select(4),
+                        RowSelector::skip(28),
+                    ])
+                })
+            },
+        ));
+        let gets = |options: BaseFileReadOptions| {
+            let (reader, counts) = (&reader, &counts);
+            async move {
+                let before = counts.gets();
+                let batch = reader.read_data("paged.parquet", options).await.unwrap();
+                let values = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .values()
+                    .to_vec();
+                (values, counts.gets() - before)
+            }
+        };
+
+        let (unpruned, plain_gets) = gets(BaseFileReadOptions::default()).await;
+        assert_eq!(unpruned, (0..40).collect::<Vec<_>>());
+
+        let no_opinion = BaseFileReadOptions::default().with_row_group_selector(Arc::new(|_| None));
+        let (values, no_opinion_gets) = gets(no_opinion).await;
+        assert_eq!(values, unpruned, "every row group, every row");
+        assert_eq!(no_opinion_gets, plain_gets, "no page index fetched");
+        assert_eq!(asked.load(Relaxed), 0);
+        assert_eq!(volume.rows_skipped_by_page_index.load(Relaxed), 0);
+
+        let kept =
+            BaseFileReadOptions::default().with_row_group_selector(Arc::new(|_| Some(vec![0])));
+        let (values, kept_gets) = gets(kept).await;
+        assert_eq!(values, vec![8, 9, 10, 11]);
+        assert_eq!(kept_gets, plain_gets + 1, "the page index, fetched once");
+        assert_eq!(asked.load(Relaxed), 1);
+        assert_eq!(volume.rows_skipped_by_page_index.load(Relaxed), 36);
     }
 
     /// Footer-only work (schema / metadata) must not move the column-chunk
@@ -1962,11 +2360,24 @@ mod tests {
             row_groups: Vec<usize>,
             filtered: bool,
         ) -> AskLog<PrefetchingReader<MemReader>> {
+            prefetching_with(
+                inner,
+                meta,
+                ReadPlan {
+                    row_groups,
+                    filtered,
+                    partly_selected: BTreeSet::new(),
+                },
+            )
+        }
+
+        fn prefetching_with(
+            inner: MemReader,
+            meta: &ArrowReaderMetadata,
+            plan: ReadPlan,
+        ) -> AskLog<PrefetchingReader<MemReader>> {
             let log = inner.log.clone();
-            let plan = ReadPlanCell::new(OnceLock::from(ReadPlan {
-                row_groups,
-                filtered,
-            }));
+            let plan = ReadPlanCell::new(OnceLock::from(plan));
             AskLog {
                 inner: PrefetchingReader::new(inner, meta.metadata().clone(), plan),
                 log,
@@ -2307,6 +2718,118 @@ mod tests {
             assert_eq!(later_fetches, expected);
         }
 
+        /// A selection is split at row-group boundaries: a group it keeps
+        /// whole, one it keeps part of, and one it keeps nothing of, which
+        /// the stream skips and so leaves the read order.
+        #[test]
+        fn a_selection_is_split_by_row_group() {
+            let selection = RowSelection::from(vec![
+                RowSelector::skip(13),
+                RowSelector::select(4),
+                RowSelector::skip(13),
+                RowSelector::select(13),
+                RowSelector::skip(7),
+            ]);
+            assert_eq!(
+                rows_selected_per_row_group(&selection, [10; 5]),
+                vec![(0, 10), (4, 10), (0, 10), (10, 10), (3, 10)]
+            );
+            assert_eq!(
+                rows_selected_per_row_group(
+                    &RowSelection::from(vec![RowSelector::select(5)]),
+                    [10]
+                ),
+                vec![(5, 10)],
+                "rows past the end of the selection are not selected"
+            );
+
+            let data = parquet_bytes(5);
+            let meta = metadata(&data, true);
+            let plan = ReadPlan::new(meta.metadata(), (0..5).collect(), false, Some(&selection));
+            assert_eq!(plan.row_groups, vec![1, 3, 4]);
+            assert_eq!(plan.partly_selected, BTreeSet::from([1, 4]));
+            let plan = ReadPlan::new(meta.metadata(), vec![4, 2], true, None);
+            assert_eq!(plan.row_groups, vec![4, 2]);
+            assert!(plan.partly_selected.is_empty());
+        }
+
+        /// A selection that skips one page of one row group keeps the
+        /// prefetch for every row group it reads whole: those are fetched
+        /// ahead as whole chunks, once, while the group it reads part of is
+        /// fetched page by page and its skipped page never.
+        #[tokio::test]
+        async fn a_page_selection_prefetches_the_row_groups_it_keeps_whole() {
+            let data = parquet_bytes(5);
+            let meta = metadata(&data, true);
+            // Every row but the first page (two rows) of group 2.
+            let selection = RowSelection::from(vec![
+                RowSelector::select(20),
+                RowSelector::skip(2),
+                RowSelector::select(28),
+            ]);
+            let plan = ReadPlan::new(meta.metadata(), (0..5).collect(), false, Some(&selection));
+            assert_eq!(plan.partly_selected, BTreeSet::from([2]));
+
+            let scan = Scan::default().with_selection(selection);
+            let plain = scan
+                .collect(MemReader::new(data.clone()), &meta)
+                .await
+                .unwrap();
+            let reader = MemReader::new(data.clone());
+            let log = reader.log.clone();
+            let prefetched = scan
+                .collect(prefetching_with(reader, &meta, plan), &meta)
+                .await
+                .unwrap();
+            assert_eq!(prefetched, plain);
+
+            let events = log.lock().unwrap().clone();
+            let first = |chunk: &Range<u64>, ask: bool| {
+                events.iter().position(|e| match e {
+                    Event::Ask(r) if ask => r.iter().any(|r| contains(chunk, r)),
+                    Event::Fetch(r) if !ask => r.iter().any(|r| contains(chunk, r)),
+                    _ => false,
+                })
+            };
+            let fetches = fetched(&log);
+            for rg in [1, 3, 4] {
+                for column in 0..3 {
+                    let whole = chunk(meta.metadata(), rg, column);
+                    let fetch = first(&whole, false).expect("the chunk was fetched");
+                    let ask = first(&whole, true).expect("the stream asked for the chunk");
+                    assert!(
+                        fetch < ask,
+                        "row group {rg} column {column} not fetched ahead"
+                    );
+                    assert_eq!(
+                        fetches
+                            .iter()
+                            .filter(|r| contains(&whole, r))
+                            .collect::<Vec<_>>(),
+                        vec![&whole],
+                        "row group {rg} column {column}: fetched whole, once"
+                    );
+                }
+            }
+            let offset_index = meta.metadata().offset_index().unwrap();
+            for (column, pages) in offset_index[2].iter().enumerate() {
+                let whole = chunk(meta.metadata(), 2, column);
+                assert!(
+                    !fetches.contains(&whole),
+                    "column {column} of the partly selected group was fetched whole"
+                );
+                let page = &pages.page_locations()[0];
+                let skipped =
+                    page.offset as u64..page.offset as u64 + page.compressed_page_size as u64;
+                assert!(
+                    fetches
+                        .iter()
+                        .all(|r| r.end <= skipped.start || skipped.end <= r.start),
+                    "column {column}: the skipped page was fetched"
+                );
+            }
+        }
+
         /// A failed prefetch falls back to a normal fetch; only when that fails
         /// too does the read return the error.
         #[tokio::test]
@@ -2564,6 +3087,7 @@ mod tests {
                     let plan = ReadPlanCell::new(OnceLock::from(ReadPlan {
                         row_groups: scan.read_order(&meta),
                         filtered: scan.filter.is_some(),
+                        partly_selected: BTreeSet::new(),
                     }));
                     let reader = PrefetchingReader::new(
                         splitting(reader, PART),
@@ -2990,5 +3514,82 @@ mod tests {
         assert_eq!(heads, 1, "the retry looks the size up once");
         let (_, heads, _) = read_counting_requests(1_000, 1_000, |size| Some(size - 1)).await;
         assert_eq!(heads, 1, "the retry looks the size up once");
+    }
+
+    /// A filtered read of a file large enough for the footer hint parses the
+    /// page index out of the footer's fetch rather than fetching it again, and
+    /// the footer a merging read prefetches carries it too.
+    #[tokio::test]
+    async fn test_a_filtered_read_takes_the_page_index_from_the_footer_fetch() {
+        use crate::expr::filter::col;
+        use crate::file_group::pushdown::filter_pushdown;
+        use crate::storage::counting::CountingObjectStore;
+        use arrow_array::Int64Array;
+        #[allow(unused_imports)]
+        use object_store::ObjectStore;
+        use object_store::PutPayload;
+        use parquet::file::properties::WriterProperties;
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let rows = 1_000_000_i64;
+        let schema = arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+            "id",
+            arrow_schema::DataType::Int64,
+            false,
+        )]);
+        let batch = RecordBatch::try_new(
+            Arc::new(schema.clone()),
+            vec![Arc::new(Int64Array::from_iter_values(0..rows)) as ArrayRef],
+        )
+        .unwrap();
+        let props = WriterProperties::builder()
+            .set_dictionary_enabled(false)
+            .build();
+        let mut bytes = Vec::new();
+        let mut writer =
+            ArrowWriter::try_new(&mut bytes, Arc::new(schema.clone()), Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let file_size = bytes.len() as u64;
+        assert!(file_size >= FOOTER_HINT_MIN_FILE_SIZE, "{file_size} bytes");
+
+        let memory = object_store::memory::InMemory::new();
+        memory
+            .put(
+                &ObjPath::from("table/paged.parquet"),
+                PutPayload::from(bytes),
+            )
+            .await
+            .unwrap();
+        let (store, counts) = CountingObjectStore::new(Arc::new(memory));
+        let storage = Storage::new_with_object_store(
+            Url::parse("memory:///table/").unwrap(),
+            store,
+            Arc::new(crate::config::HudiConfigs::empty()),
+        );
+        let volume = storage.read_volume();
+        let pushdown = filter_pushdown(&[col("id").eq("500000")], &[], &schema, false).unwrap();
+        let reader =
+            ParquetBaseFileReader::new(storage).with_page_selector(pushdown.pages.unwrap());
+        let options = BaseFileReadOptions::default()
+            .with_known_file_size(file_size)
+            .with_row_group_selector(pushdown.row_groups)
+            .with_row_filter(pushdown.row_filter);
+        let read = reader.read_data("paged.parquet", options).await.unwrap();
+        assert_eq!(read.num_rows(), 1);
+        assert!(volume.rows_skipped_by_page_index.load(Relaxed) > 0);
+        assert_eq!(
+            (counts.heads(), counts.gets()),
+            (0, 2),
+            "one fetch for the footer and its page index, one for the matching page"
+        );
+
+        let before = counts.gets();
+        let (footer, _) = reader
+            .fetch_metadata("paged.parquet", Some(file_size))
+            .await
+            .unwrap();
+        assert_eq!(counts.gets() - before, 1, "the page index came with it");
+        assert!(footer.column_index().is_some() && footer.offset_index().is_some());
     }
 }
