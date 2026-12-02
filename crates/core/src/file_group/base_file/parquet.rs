@@ -780,25 +780,75 @@ impl ParquetBaseFileReader {
         Ok(options.with_virtual_columns(vec![row_number])?)
     }
 
+    /// Fetch a file's footer, and its size, to open it later with
+    /// [`Self::read_stream_with_footer`] and
+    /// [`BaseFileReadOptions::with_known_file_size`].
+    ///
+    /// A merging read opens its base file only once the log scan has said which
+    /// columns the merge needs, and the footer it then fetches is one more round
+    /// trip after the scan's. Fetched alongside the scan instead, the open
+    /// starts from it.
+    pub(crate) async fn fetch_metadata(
+        &self,
+        relative_path: &str,
+        known_file_size: Option<u64>,
+    ) -> Result<(Arc<ParquetMetaData>, u64)> {
+        let (obj_path, file_size) = self
+            .object_path_knowing(relative_path, known_file_size)
+            .await?;
+        let metadata = Self::object_reader(&self.storage, obj_path, file_size, true)
+            .get_metadata(None)
+            .await?;
+        Ok((metadata, file_size))
+    }
+
+    fn object_reader(
+        storage: &Storage,
+        obj_path: ObjPath,
+        file_size: u64,
+        footer_hint: bool,
+    ) -> ObjectStoreReader {
+        let reader = ObjectStoreReader::new(storage.object_store.clone(), obj_path, file_size);
+        if footer_hint && file_size >= FOOTER_HINT_MIN_FILE_SIZE {
+            reader.with_footer_size_hint(FOOTER_SIZE_HINT)
+        } else {
+            reader
+        }
+    }
+
+    async fn object_path_knowing(
+        &self,
+        relative_path: &str,
+        known_file_size: Option<u64>,
+    ) -> Result<(ObjPath, u64)> {
+        match known_file_size {
+            Some(size) => {
+                let obj_url = join_url_segments(&self.storage.base_url, &[relative_path])?;
+                Ok((ObjPath::from_url_path(obj_url.path())?, size))
+            }
+            None => self.object_path_and_size(relative_path).await,
+        }
+    }
+
     async fn open_builder_with_size(
         &self,
         obj_path: ObjPath,
         file_size: u64,
         row_index_column: Option<&str>,
         footer_hint: bool,
+        prefetched: Option<Arc<ParquetMetaData>>,
     ) -> Result<(CountedBuilder, ReadPlanCell)> {
-        let mut reader = ObjectStoreReader::new(
-            self.storage.object_store.clone(),
-            obj_path.clone(),
-            file_size,
-        );
-        if footer_hint && file_size >= FOOTER_HINT_MIN_FILE_SIZE {
-            reader = reader.with_footer_size_hint(FOOTER_SIZE_HINT);
-        }
+        let mut reader =
+            Self::object_reader(&self.storage, obj_path.clone(), file_size, footer_hint);
 
         // Load and normalize the footer once; `ArrowReaderMetadata` then holds
-        // it for the stream builder so column-chunk reads do not re-parse.
-        let normalized = reader.get_metadata(None).await?;
+        // it for the stream builder so column-chunk reads do not re-parse. A
+        // footer handed in is normalized here too; one that already is comes
+        // back unchanged.
+        let normalized = match prefetched {
+            Some(metadata) => normalize_parquet_metadata(metadata),
+            None => reader.get_metadata(None).await?,
+        };
         let arrow_metadata = ArrowReaderMetadata::try_new(
             normalized,
             Self::arrow_reader_options(row_index_column)?,
@@ -830,7 +880,7 @@ impl ParquetBaseFileReader {
         row_index_column: Option<&str>,
     ) -> Result<(CountedBuilder, ReadPlanCell)> {
         let (obj_path, file_size) = self.object_path_and_size(relative_path).await?;
-        self.open_builder_with_size(obj_path, file_size, row_index_column, false)
+        self.open_builder_with_size(obj_path, file_size, row_index_column, false, None)
             .await
     }
 
@@ -848,12 +898,13 @@ impl ParquetBaseFileReader {
         relative_path: &str,
         row_index_column: Option<&str>,
         known_file_size: Option<u64>,
+        prefetched: Option<Arc<ParquetMetaData>>,
     ) -> Result<(CountedBuilder, ReadPlanCell)> {
         if let Some(size) = known_file_size {
             let obj_url = join_url_segments(&self.storage.base_url, &[relative_path])?;
             let obj_path = ObjPath::from_url_path(obj_url.path())?;
             match self
-                .open_builder_with_size(obj_path, size, row_index_column, true)
+                .open_builder_with_size(obj_path, size, row_index_column, true, prefetched)
                 .await
             {
                 Ok(opened) => return Ok(opened),
@@ -862,9 +913,13 @@ impl ParquetBaseFileReader {
                      looking the size up and retrying"
                 ),
             }
+            let (obj_path, file_size) = self.object_path_and_size(relative_path).await?;
+            return self
+                .open_builder_with_size(obj_path, file_size, row_index_column, true, None)
+                .await;
         }
         let (obj_path, file_size) = self.object_path_and_size(relative_path).await?;
-        self.open_builder_with_size(obj_path, file_size, row_index_column, true)
+        self.open_builder_with_size(obj_path, file_size, row_index_column, true, prefetched)
             .await
     }
 
@@ -1077,7 +1132,7 @@ impl ParquetBaseFileReader {
     ) -> Result<(ParquetMetaData, u64)> {
         let (obj_path, file_size) = self.object_path_and_size(relative_path).await?;
         let (builder, _) = self
-            .open_builder_with_size(obj_path, file_size, None, false)
+            .open_builder_with_size(obj_path, file_size, None, false, None)
             .await?;
         Ok((builder.metadata().as_ref().clone(), file_size))
     }
@@ -1093,6 +1148,51 @@ impl ParquetBaseFileReader {
     }
 }
 
+impl ParquetBaseFileReader {
+    /// [`BaseFileReader::read_stream_with_schema`] over a footer fetched
+    /// earlier with [`Self::fetch_metadata`], so the open reads none.
+    pub(crate) async fn read_stream_with_footer(
+        &self,
+        relative_path: &str,
+        open_options: BaseFileReadOptions,
+        choose: ChooseReadOptions<'_>,
+        footer: Arc<ParquetMetaData>,
+    ) -> Result<BaseFileStream> {
+        self.open_and_choose(relative_path, open_options, choose, Some(footer))
+            .await
+    }
+
+    async fn open_and_choose(
+        &self,
+        relative_path: &str,
+        open_options: BaseFileReadOptions,
+        choose: ChooseReadOptions<'_>,
+        prefetched: Option<Arc<ParquetMetaData>>,
+    ) -> Result<BaseFileStream> {
+        let (builder, plan) = self
+            .open_for_stream(
+                relative_path,
+                open_options.row_index_column.as_deref(),
+                open_options.known_file_size,
+                prefetched,
+            )
+            .await?;
+        let schemas = FooterSchemas {
+            stream: Self::stream_schema(&builder, open_options.row_index_column.as_deref()),
+            file: Arc::new(parquet_to_arrow_schema(
+                builder.metadata().file_metadata().schema_descr(),
+                None,
+            )?),
+        };
+        let mut options = choose(&schemas)?;
+        // The open already honoured these; the chosen options cannot change
+        // how the file was opened, only what is read from it.
+        options.row_index_column = open_options.row_index_column;
+        options.known_file_size = open_options.known_file_size;
+        self.stream_from_builder(builder, &plan, &options)
+    }
+}
+
 impl BaseFileReader for ParquetBaseFileReader {
     fn read_stream<'a>(
         &'a self,
@@ -1105,6 +1205,7 @@ impl BaseFileReader for ParquetBaseFileReader {
                     relative_path,
                     options.row_index_column.as_deref(),
                     options.known_file_size,
+                    None,
                 )
                 .await?;
             self.stream_from_builder(builder, &plan, &options)
@@ -1119,28 +1220,7 @@ impl BaseFileReader for ParquetBaseFileReader {
         open_options: BaseFileReadOptions,
         choose: ChooseReadOptions<'a>,
     ) -> BoxFuture<'a, Result<BaseFileStream>> {
-        Box::pin(async move {
-            let (builder, plan) = self
-                .open_for_stream(
-                    relative_path,
-                    open_options.row_index_column.as_deref(),
-                    open_options.known_file_size,
-                )
-                .await?;
-            let schemas = FooterSchemas {
-                stream: Self::stream_schema(&builder, open_options.row_index_column.as_deref()),
-                file: Arc::new(parquet_to_arrow_schema(
-                    builder.metadata().file_metadata().schema_descr(),
-                    None,
-                )?),
-            };
-            let mut options = choose(&schemas)?;
-            // The open already honoured these; the chosen options cannot change
-            // how the file was opened, only what is read from it.
-            options.row_index_column = open_options.row_index_column;
-            options.known_file_size = open_options.known_file_size;
-            self.stream_from_builder(builder, &plan, &options)
-        })
+        Box::pin(self.open_and_choose(relative_path, open_options, choose, None))
     }
 
     /// Answered from the footer alone: no stream is built, and no read-volume
@@ -1160,7 +1240,7 @@ impl BaseFileReader for ParquetBaseFileReader {
         Box::pin(async move {
             let (obj_path, file_size) = self.object_path_and_size(relative_path).await?;
             let (builder, _) = self
-                .open_builder_with_size(obj_path, file_size, None, false)
+                .open_builder_with_size(obj_path, file_size, None, false, None)
                 .await?;
             let parquet_meta = builder.metadata().as_ref();
 

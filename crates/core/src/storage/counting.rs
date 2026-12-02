@@ -25,7 +25,7 @@
 //! cannot tell them apart.
 
 use std::fmt::{Display, Formatter};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -110,6 +110,9 @@ pub(crate) struct CountingObjectStore {
     /// Reads of a path ending in the first part wait the second before they
     /// start, so a test can make one request finish after a later one.
     delays: std::sync::Mutex<Vec<(String, std::time::Duration)>>,
+    /// Report a ranged read's length as the object's size, as a store that
+    /// does not parse the response's total size would.
+    range_len_as_size: AtomicBool,
 }
 
 impl CountingObjectStore {
@@ -120,6 +123,7 @@ impl CountingObjectStore {
                 inner,
                 counts: counts.clone(),
                 delays: std::sync::Mutex::new(Vec::new()),
+                range_len_as_size: AtomicBool::new(false),
             }),
             counts,
         )
@@ -131,6 +135,11 @@ impl CountingObjectStore {
             .lock()
             .unwrap()
             .push((suffix.to_string(), delay));
+    }
+
+    /// From now on, report each ranged read's length as the object's size.
+    pub(crate) fn report_range_len_as_size(&self) {
+        self.range_len_as_size.store(true, Ordering::Relaxed);
     }
 }
 
@@ -198,10 +207,13 @@ impl ObjectStore for CountingObjectStore {
         self.counts.max_in_flight.fetch_max(now, Ordering::Relaxed);
         let result = self.inner.get_opts(location, options).await;
         self.counts.in_flight.fetch_sub(1, Ordering::Relaxed);
-        let result = result?;
+        let mut result = result?;
         if !head {
             let read = (result.range.end - result.range.start) as usize;
             self.counts.bytes_read.fetch_add(read, Ordering::Relaxed);
+            if self.range_len_as_size.load(Ordering::Relaxed) {
+                result.meta.size = read as u64;
+            }
         }
         Ok(result)
     }
