@@ -44,8 +44,10 @@ on:
       - 'LICENSE'
       - 'NOTICE'
 
+# A pull request keeps only its latest run. A push gets a group per commit, so every commit landed
+# on main or a release branch keeps its own result instead of showing as cancelled.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}-${{ github.event_name == 'push' && github.sha || 'latest' }}
   cancel-in-progress: true
 
 jobs:
@@ -190,7 +192,8 @@ jobs:
 
   rust-tests-windows:
     runs-on: windows-2025
-    # disable until https://github.com/apache/hudi-rs/issues/445 is resolved
+    # disabled: the workspace does not build and pass on Windows yet (local drive-letter
+    # table paths, Unix-only fg-bench rusage, TZ-based tests)
     if: false    
     steps:
       - uses: actions/checkout@v7
@@ -235,7 +238,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'pull_request' }}
 
       - name: install uv and set the python version
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version: "0.7.19"
           python-version: ${{ matrix.python-version }}
@@ -287,6 +290,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
+      - name: Test integration runner exit statuses
+        run: make test-demo-ci
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Pre-pull base images

@@ -36,7 +36,7 @@ use crate::storage::error::Result;
 use crate::storage::error::StorageError::{self, Creation, InvalidPath};
 use crate::storage::file_metadata::FileMetadata;
 use crate::storage::reader::StorageReader;
-use crate::storage::util::join_url_segments;
+use crate::storage::util::{join_path_segments, join_url_segments};
 
 #[cfg(test)]
 pub(crate) mod counting;
@@ -109,9 +109,9 @@ pub struct Storage {
 /// which makes them exact and independent of the OS page cache: a warm re-read
 /// reports the same bytes as a cold one. Wall-clock does not have that property,
 /// which is what makes these the transferable numbers when comparing read paths.
-/// The boundary also bounds the scope: footer fetches happen before the
-/// counting wrapper is installed and log-file IO never crosses it, so these
-/// two count base-file column-chunk reads only.
+/// The boundary also bounds the scope: footer fetches take an uncounted path
+/// inside that reader and log-file IO never crosses it, so these two count
+/// base-file column-chunk reads only.
 ///
 /// All fields are `AtomicU64` under an `Arc` because the parquet stream is
 /// polled on whichever worker thread drives it, while a consumer may read the
@@ -491,15 +491,8 @@ pub async fn get_leaf_dirs(storage: &Storage, subdir: Option<&str>) -> Result<Ve
         leaf_dirs.push(subdir.unwrap_or_default().to_owned());
     } else {
         for child_dir in child_dirs {
-            let mut next_subdir = PathBuf::new();
-            if let Some(curr) = subdir {
-                next_subdir.push(curr);
-            }
-            next_subdir.push(child_dir);
-            let next_subdir = next_subdir
-                .to_str()
-                .ok_or_else(|| InvalidPath(format!("Failed to convert path: {next_subdir:?}")))?;
-            let curr_leaf_dir = get_leaf_dirs(storage, Some(next_subdir)).await?;
+            let next_subdir = join_path_segments(subdir.unwrap_or_default(), &child_dir);
+            let curr_leaf_dir = get_leaf_dirs(storage, Some(&next_subdir)).await?;
             leaf_dirs.extend(curr_leaf_dir);
         }
     }
