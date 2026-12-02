@@ -464,7 +464,7 @@ impl Storage {
     /// or a reported size equal to the window, falls back to that lookup. A caller that starts elsewhere, such as
     /// an HFile's trailer, would pay for a window it does not read, and uses the
     /// other open.
-    pub async fn get_streaming_storage_reader_from_start(
+    pub(crate) async fn get_streaming_storage_reader_from_start(
         &self,
         relative_path: &str,
     ) -> Result<StorageReader> {

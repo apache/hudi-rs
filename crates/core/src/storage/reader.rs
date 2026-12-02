@@ -352,7 +352,7 @@ impl StorageReader {
     /// [`Self::new_streaming`] with the window at the start of the file already
     /// fetched, which a caller that had to learn the file's size can get from
     /// the same request.
-    pub fn new_streaming_with_first_window(
+    pub(crate) fn new_streaming_with_first_window(
         object_store: Arc<dyn ObjectStore>,
         object_meta: ObjectMeta,
         window_size: u64,
