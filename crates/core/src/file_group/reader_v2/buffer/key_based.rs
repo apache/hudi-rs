@@ -841,15 +841,24 @@ impl KeyBasedFileGroupRecordBuffer {
             })
     }
 
-    /// The schema a log record's partiality is judged against: the data schema
-    /// rather than the projection, so a projected read folds the same pairs the
-    /// full read does.
+    /// The schema a log record's partiality is judged against: the schema a
+    /// full record arrives at. Without an Avro reader schema a full block is
+    /// decoded at its writer schema, so that is the data schema, and a projected
+    /// read folds the same pairs the full read does. With one, an Avro or HFile
+    /// block not marked partial is resolved to the required schema, which a full
+    /// record then carries in full. A parquet block is still decoded at its
+    /// writer schema, so on this path one written before a column was added is
+    /// judged against the projection.
     fn log_partial_target(&self) -> Option<&SchemaRef> {
-        self.reader_context
-            .schema_handler
-            .data_schema
-            .as_ref()
-            .or(self.base.reader_schema.as_ref())
+        let handler = &self.reader_context.schema_handler;
+        if handler.reader_schema_json.is_some() {
+            self.base.reader_schema.as_ref()
+        } else {
+            handler
+                .data_schema
+                .as_ref()
+                .or(self.base.reader_schema.as_ref())
+        }
     }
 
     /// One log record into the merge map. `inc_is_partial` says whether the
@@ -7046,6 +7055,90 @@ mod tests {
             Field::new("note", DataType::Utf8, true),
         ]));
         assert_eq!(note_of(Some(projected)), "late");
+    }
+
+    /// On the Avro JSON read path a full block is resolved to the required
+    /// schema, so a full record lacks the data-schema columns the read leaves
+    /// out. Judged partial against the data schema, it would take the fold and
+    /// skip the IGNORE_DEFAULTS fill, keeping the winner's null `payload`.
+    #[test]
+    fn test_json_path_full_records_under_a_projection_are_not_partial() {
+        let data_json = r#"{"type":"record","name":"rec","fields":[
+            {"name":"_hoodie_record_key","type":"string"},
+            {"name":"payload","type":["null","string"],"default":null},
+            {"name":"ts","type":"long"},
+            {"name":"region","type":["null","string"],"default":null}]}"#;
+        let requested_json = r#"{"type":"record","name":"rec","fields":[
+            {"name":"_hoodie_record_key","type":"string"},
+            {"name":"payload","type":["null","string"],"default":null},
+            {"name":"ts","type":"long"}]}"#;
+        let to_arrow = |json: &str| {
+            Arc::new(crate::schema::resolver::avro_json_to_arrow_schema(json).unwrap())
+        };
+        let merge_mode = "EVENT_TIME_ORDERING";
+        let mut ctx = ReaderContext::empty();
+        ctx.table_config.insert(
+            HudiTableConfig::OrderingFields.as_ref().to_string(),
+            "ts".to_string(),
+        );
+        ctx.table_config.insert(
+            PARTIAL_UPDATE_MODE.to_string(),
+            PARTIAL_UPDATE_MODE_IGNORE_DEFAULTS.to_string(),
+        );
+        ctx.rebuild_record_context(String::new());
+        let mut handler = FileGroupReaderSchemaHandler::new()
+            .with_table_schema(to_arrow(data_json))
+            .with_data_schema(to_arrow(data_json))
+            .with_requested_schema(to_arrow(requested_json))
+            .with_data_schema_json(data_json.to_string())
+            .with_requested_schema_json(requested_json.to_string());
+        let key_field = ctx.record_key_field().to_string();
+        let ordering = ctx.record_context.ordering_field_names.clone();
+        handler
+            .prepare_required_schema(
+                true,
+                &[key_field],
+                &ordering,
+                &ctx.table_config,
+                false,
+                merge_mode,
+            )
+            .unwrap();
+        assert!(handler.reader_schema_json.is_some());
+        ctx.schema_handler = handler;
+        let mut buffer =
+            KeyBasedFileGroupRecordBuffer::new(Arc::new(ctx), merge_mode.to_string(), false)
+                .unwrap();
+        let schema = buffer.base.reader_schema.clone().unwrap();
+        let row = |payload: Option<&str>, ts: i64| {
+            let columns = schema
+                .fields()
+                .iter()
+                .map(|f| -> ArrayRef {
+                    match f.name().as_str() {
+                        "_hoodie_record_key" => Arc::new(StringArray::from(vec!["1"])),
+                        "payload" => Arc::new(StringArray::from(vec![payload])),
+                        "ts" => Arc::new(Int64Array::from(vec![ts])),
+                        other => panic!("unexpected required column {other}"),
+                    }
+                })
+                .collect();
+            let batch = RecordBatch::try_new(schema.clone(), columns).unwrap();
+            BufferedRecord::new_data("1".to_string(), batch, Some(OrderingValue::Long(ts)))
+        };
+        buffer
+            .process_next_data_record(row(Some("full-value"), 1), "1")
+            .unwrap();
+        buffer.process_next_data_record(row(None, 2), "1").unwrap();
+        buffer.set_base_file_iterator(vec![]);
+
+        let out = Box::new(buffer).merge_and_collect().unwrap();
+        let payloads = out
+            .column(out.schema().index_of("payload").unwrap())
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert_eq!(payloads.value(0), "full-value");
     }
 
     /// The folded union carries the WINNER's ordering value: a later update at ts=5
