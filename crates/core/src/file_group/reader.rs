@@ -44,6 +44,7 @@ use crate::table::ReadOptions;
 use crate::table::builder::OptionResolver;
 use crate::table::validation::validate_configs;
 use crate::timeline::selector::InstantRange;
+use crate::timeline::util::format_timestamp;
 use crate::util::arrow::project_batch_by_names;
 use arrow::compute::and;
 use arrow::compute::filter_record_batch;
@@ -211,7 +212,11 @@ impl FileGroupReader {
     /// `hoodie.memory.merge.max.size`, `hoodie.memory.merge.max.peak.size`,
     /// `hoodie.memory.spillable.map.path`,
     /// `hoodie.common.spillable.diskmap.type`), which take their defaults on
-    /// every task when left out. `storage_options` is the full storage option
+    /// every task when left out, plus any write config the table was written
+    /// with that the merge reads and `hoodie.properties` may not hold, such as
+    /// a custom delete marker (`hoodie.payload.delete.field`,
+    /// `hoodie.payload.delete.marker`) or `hoodie.datasource.write.payload.class`.
+    /// `storage_options` is the full storage option
     /// set: nothing is read from environment variables or `hudi-defaults.conf`
     /// here. The options are validated the way [`Self::new_with_options`]
     /// validates what it loads, but nothing is loaded: an engine that planned a
@@ -237,7 +242,11 @@ impl FileGroupReader {
     /// to an instant passes the instant's requested time as
     /// `hoodie.read.end.timestamp`: `hoodie.read.as.of.timestamp` is resolved
     /// against the timeline by [`Table`](crate::table::Table) and is rejected
-    /// here, since nothing on this path would honour it.
+    /// here, since nothing on this path would honour it. A snapshot read passes
+    /// the latest completed instant the same way, as a `Table` read does;
+    /// without an end bound the log scan admits blocks of a delta commit still
+    /// being written. Both bounds accept the forms a `Table` read accepts and
+    /// are converted to the instant format in the table's timeline timezone.
     ///
     /// Below table version 8 a reader built here can return rows of a delta
     /// commit that never completed: its log-block scan admits that commit's
@@ -245,6 +254,13 @@ impl FileGroupReader {
     /// timeline. From version 8 the file slice itself excludes such log files,
     /// so a caller that builds slices from a version 8 or later timeline loses
     /// nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the options fail validation (for example an
+    /// unsupported table version), if they set `hoodie.read.as.of.timestamp` or
+    /// a scan budget, if a start or end timestamp does not parse, or if the
+    /// storage options cannot build a store for `base_uri`.
     pub fn new_with_resolved_options<I, K, V, S, SK, SV>(
         base_uri: &str,
         hudi_options: I,
@@ -266,6 +282,17 @@ impl FileGroupReader {
             HudiTableConfig::BasePath.as_ref().to_string(),
             base_uri.to_string(),
         );
+        // The bounds are compared against instant times as strings, so they
+        // take the instant format whatever form the caller gave them in, as
+        // they do on a `Table` read.
+        let timezone: String = HudiConfigs::new(hudi_options.clone())
+            .get_or_default(HudiTableConfig::TimelineTimezone)
+            .into();
+        for key in [HudiReadConfig::StartTimestamp, HudiReadConfig::EndTimestamp] {
+            if let Some(value) = hudi_options.get_mut(key.as_ref()) {
+                *value = format_timestamp(value, &timezone)?;
+            }
+        }
         let hudi_configs = Arc::new(HudiConfigs::new(hudi_options));
         validate_configs(&hudi_configs)?;
         Self::reject_scan_budget(&hudi_configs)?;
@@ -281,7 +308,7 @@ impl FileGroupReader {
             .into_iter()
             .map(|(k, v)| (k.as_ref().to_string(), v.into()))
             .collect();
-        Self::new_with_overrides(hudi_configs, HashMap::new(), storage_options)
+        Self::new_with_overrides(None, hudi_configs, HashMap::new(), storage_options)
     }
 
     fn resolve_read_options(&self, options: &ReadOptions) -> Result<ReadOptions> {
@@ -1829,6 +1856,30 @@ mod tests {
             err.to_string().contains("extra"),
             "the error must name the missing column, got: {err}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_new_with_resolved_options_normalizes_the_window_bounds() -> Result<()> {
+        let mut props = table_properties_of(&get_base_uri_with_valid_props_minimum());
+        props.insert(
+            HudiReadConfig::StartTimestamp.as_ref().to_string(),
+            "2024-04-18T17:35:51Z".to_string(),
+        );
+        props.insert(
+            HudiReadConfig::EndTimestamp.as_ref().to_string(),
+            "20240418173551906".to_string(),
+        );
+        let reader = FileGroupReader::new_with_resolved_options(
+            &get_non_existent_base_uri(),
+            props,
+            empty_options(),
+        )?;
+        let bound = |key: HudiReadConfig| -> String {
+            reader.hudi_configs.try_get(key).unwrap().unwrap().into()
+        };
+        assert_eq!(bound(HudiReadConfig::StartTimestamp), "20240418173551000");
+        assert_eq!(bound(HudiReadConfig::EndTimestamp), "20240418173551906");
         Ok(())
     }
 
