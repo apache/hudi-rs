@@ -26,7 +26,6 @@ use chrono::{DateTime, Utc};
 use std::collections::HashSet;
 use std::sync::Arc;
 
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct InstantRange {
     timezone: String,
@@ -89,6 +88,14 @@ impl InstantRange {
     /// Whether this range admits by explicit membership rather than by bounds.
     pub fn is_exact_match(&self) -> bool {
         self.explicit_instants.is_some()
+    }
+
+    /// Whether this range can leave out records an earlier commit wrote: it has
+    /// a start bound or admits by membership. A range with an end bound alone
+    /// excludes only later instants, which a file slice read up to that end
+    /// already leaves out.
+    pub fn is_bounded_below(&self) -> bool {
+        self.start_timestamp.is_some() || self.explicit_instants.is_some()
     }
 
     /// Create a new [InstantRange] with a closed end timestamp range.
@@ -210,7 +217,6 @@ impl InstantRange {
     }
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq)]
 pub struct TimelineSelector {
     timezone: String,
@@ -237,7 +243,6 @@ pub struct TimelineSelector {
     timeline_layout_version: isize,
 }
 
-#[allow(dead_code)]
 impl TimelineSelector {
     fn get_timezone_from_configs(hudi_configs: &HudiConfigs) -> String {
         hudi_configs

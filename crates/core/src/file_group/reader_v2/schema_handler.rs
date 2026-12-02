@@ -121,16 +121,22 @@ impl FileGroupReaderSchemaHandler {
         self
     }
 
-    /// Builder parity for the FFI path, which supplies Avro JSON; this crate's
+    /// Builder parity for an FFI caller supplying Avro JSON; this crate's
     /// callers supply Arrow schemas.
-    #[allow(dead_code)]
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "no production caller supplies Avro JSON yet, so the Avro-JSON reader-schema path that reads these fields runs only under tests"
+        )
+    )]
     pub fn with_data_schema_json(mut self, json: String) -> Self {
         self.data_schema_json = Some(json);
         self
     }
 
     /// Builder parity for the FFI path — see `with_data_schema_json`.
-    #[allow(dead_code)]
+    #[cfg_attr(not(test), expect(dead_code, reason = "see `with_data_schema_json`"))]
     pub fn with_requested_schema_json(mut self, json: String) -> Self {
         self.requested_schema_json = Some(json);
         self
@@ -149,7 +155,7 @@ impl FileGroupReaderSchemaHandler {
     /// Mirrors Java's `FileGroupReaderSchemaHandler.getSchemaForUpdates()`.
     /// Partial-update surface for the FFI path; the merge resolves the update schema
     /// per block instead.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn schema_for_updates(&self) -> Option<&SchemaRef> {
         self.schema_for_updates.as_ref()
     }
@@ -159,7 +165,10 @@ impl FileGroupReaderSchemaHandler {
     /// Mirrors Java's `FileGroupReaderSchemaHandler.setSchemaForUpdates(Schema)`.
     /// Used by streaming buffer loaders for incoming records without metadata.
     /// See `schema_for_updates`.
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "Java's `setSchemaForUpdates`; the merge resolves the update schema per log block, so nothing sets it"
+    )]
     pub fn set_schema_for_updates(&mut self, schema: SchemaRef) {
         self.schema_for_updates = Some(schema);
     }

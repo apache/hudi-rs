@@ -20,10 +20,9 @@ use crate::Result;
 use crate::config::table::TimelineTimezoneValue;
 use crate::error::CoreError;
 use crate::metadata::HUDI_METADATA_DIR;
-use crate::storage::error::StorageError;
+use crate::storage::util::join_path_segments;
 use chrono::{DateTime, Local, NaiveDateTime, TimeZone, Timelike, Utc};
 use std::cmp::Ordering;
-use std::path::PathBuf;
 use std::str::FromStr;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -89,7 +88,6 @@ impl Action {
 }
 
 /// The [State] of an [Instant] represents the status of the action performed on the table.
-#[allow(dead_code)]
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub enum State {
     Requested,
@@ -128,7 +126,6 @@ impl AsRef<str> for State {
 /// `{requestedTimestamp}_{completionTimestamp}.{action}` instead of `{timestamp}.{action}`.
 /// The `timestamp` field stores the requested timestamp, and `completion_timestamp` stores
 /// the completion timestamp for v8+ completed instants.
-#[allow(dead_code)]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Instant {
     /// The timestamp when the action was requested (used for ordering and identification).
@@ -383,15 +380,7 @@ impl Instant {
     /// Get the relative path with a specified base directory.
     /// Use `.hoodie/` for pre-v8 tables (Layout Version 1) or `.hoodie/timeline/` for v8+ tables (Layout Version 2).
     pub fn relative_path_with_base(&self, base_dir: &str) -> Result<String> {
-        let mut commit_file_path = PathBuf::from(base_dir);
-        commit_file_path.push(self.file_name());
-        commit_file_path
-            .to_str()
-            .ok_or(StorageError::InvalidPath(format!(
-                "Failed to get file path for {self:?}"
-            )))
-            .map_err(CoreError::Storage)
-            .map(|s| s.to_string())
+        Ok(join_path_segments(base_dir, &self.file_name()))
     }
 
     pub fn is_replacecommit(&self) -> bool {
@@ -525,6 +514,10 @@ mod tests {
         );
     }
 
+    // This test fixes the timezone via the POSIX `TZ` environment variable,
+    // which the `chrono`/OS local-time path honors on Unix but not on Windows
+    // (Windows ignores `TZ` and uses the OS timezone). Exercised off-Windows.
+    #[cfg(not(windows))]
     #[test]
     #[serial(env_vars)]
     fn test_create_instant_using_local_timezone() {

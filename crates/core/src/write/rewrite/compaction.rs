@@ -31,6 +31,7 @@ use crate::file_group::base_file::BaseFile;
 use crate::file_group::file_slice::FileSlice;
 use crate::file_group::log_file::LogFile;
 use crate::metadata::compaction::{CompactionOperation, CompactionPlan, CompactionStrategy};
+use crate::table::builder::TableBuilder;
 use crate::write::markers::Marker;
 
 /// Result of a compaction.
@@ -63,9 +64,21 @@ const DEFAULT_COMPACT_NUM_DELTA_COMMITS: usize = 5;
 
 type CompactionHandle = tokio::task::JoinHandle<Result<CompactionResult>>;
 
+/// A registered background compaction.
+struct AsyncCompaction {
+    handle: CompactionHandle,
+    /// The injected store's address is part of the entry's key. A weak
+    /// reference keeps the store's allocation, and so that address, from going
+    /// to a later store while the entry is registered, without keeping the
+    /// store itself alive once its compaction has finished.
+    _injected_store: Option<std::sync::Weak<dyn object_store::ObjectStore>>,
+}
+
+type AsyncCompactions = HashMap<String, AsyncCompaction>;
+
 /// Background compactions by table base path, one at most per table.
-fn async_compactions() -> &'static std::sync::Mutex<HashMap<String, CompactionHandle>> {
-    static REGISTRY: std::sync::OnceLock<std::sync::Mutex<HashMap<String, CompactionHandle>>> =
+fn async_compactions() -> &'static std::sync::Mutex<AsyncCompactions> {
+    static REGISTRY: std::sync::OnceLock<std::sync::Mutex<AsyncCompactions>> =
         std::sync::OnceLock::new();
     REGISTRY.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
@@ -77,14 +90,30 @@ fn table_base_path(table: &Table) -> String {
         .into()
 }
 
-/// Whether a background compaction of the table is still running.
+/// The table's entry in the background-compaction registry: its base path,
+/// and its store when that was injected, since handles over different injected
+/// stores at one URI are different tables to their callers.
+fn async_compaction_key(table: &Table) -> String {
+    let base_path = table_base_path(table);
+    if table.storage.object_store_injected {
+        let store = std::sync::Arc::as_ptr(&table.storage.object_store) as *const ();
+        format!("{base_path}#{store:p}")
+    } else {
+        base_path
+    }
+}
+
+/// Whether a background compaction of the table is still running, through
+/// any handle's store.
 fn async_compaction_running(base_path: &str) -> bool {
     let registry = async_compactions()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    registry
-        .get(base_path)
-        .is_some_and(|handle| !handle.is_finished())
+    registry.iter().any(|(key, entry)| {
+        key.strip_prefix(base_path)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('#'))
+            && !entry.handle.is_finished()
+    })
 }
 
 /// Waits for the table's background compaction, if one was started, and
@@ -93,7 +122,8 @@ pub(crate) async fn await_async_compaction(table: &Table) -> Result<Option<Compa
     let handle = async_compactions()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .remove(&table_base_path(table));
+        .remove(&async_compaction_key(table))
+        .map(|entry| entry.handle);
     match handle {
         Some(handle) => handle
             .await
@@ -198,10 +228,10 @@ pub(crate) async fn maybe_compact_inline(table: &mut Table) {
         }
         return;
     }
-    let base_path = table_base_path(table);
-    if async_compaction_running(&base_path) {
+    if async_compaction_running(&table_base_path(table)) {
         return;
     }
+    let key = async_compaction_key(table);
     // The task gets its own handle: this one goes back to the caller, whose
     // next write must not see the compaction's half-built state.
     let options: Vec<(String, String)> = table
@@ -209,17 +239,39 @@ pub(crate) async fn maybe_compact_inline(table: &mut Table) {
         .into_iter()
         .chain(table.storage_options())
         .collect();
-    let task_base_path = base_path.clone();
+    let task_base_path = table_base_path(table);
+    // Options cannot carry an injected store, so the task derives from it.
+    let injected = table
+        .storage
+        .object_store_injected
+        .then(|| table.storage.clone());
+    let injected_store = injected
+        .as_ref()
+        .map(|storage| std::sync::Arc::downgrade(&storage.object_store));
     let handle = tokio::spawn(async move {
-        let mut table = Table::new_with_options(&task_base_path, options).await?;
+        // `options` are this table's resolved configs, so skip the conflict check against
+        // `hoodie.properties`; a persisted change since opening must not fail the compaction.
+        let mut builder = TableBuilder::from_base_uri(&task_base_path).with_options(options);
+        if let Some(storage) = injected {
+            builder = builder.with_shared_storage(storage);
+        }
+        let mut table = builder.build_with_resolved_options().await?;
         compact_table(&mut table).await
     });
     let previous = async_compactions()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(base_path, handle);
+        .insert(
+            key,
+            AsyncCompaction {
+                handle,
+                _injected_store: injected_store,
+            },
+        );
     // A finished compaction nobody awaited: its outcome is only logged.
-    if let Some(Some(outcome)) = previous.map(futures::FutureExt::now_or_never) {
+    if let Some(Some(outcome)) =
+        previous.map(|entry| futures::FutureExt::now_or_never(entry.handle))
+    {
         match outcome {
             Ok(Ok(_)) => {}
             Ok(Err(error)) => log::warn!("background compaction failed: {error}"),
@@ -1158,6 +1210,157 @@ mod tests {
         assert_eq!(
             data_only(&snapshot(&table).await),
             vec![("a".into(), "sf".into(), 2, 11)]
+        );
+    }
+
+    /// Two handles over different injected stores at one URI are different
+    /// tables to this process: the background compaction one starts is awaited
+    /// through that handle, never handed to the other.
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_async_compaction_is_not_shared_across_injected_stores() {
+        use object_store::local::LocalFileSystem;
+
+        let dir = tempfile::tempdir().unwrap();
+        mor_table(dir.path(), &[]).await;
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let table = TableBuilder::from_base_uri(dir.path().to_str().unwrap())
+                .with_hudi_options([
+                    ("hoodie.datasource.compaction.async.enable", "true"),
+                    ("hoodie.compact.inline.max.delta.commits", "2"),
+                ])
+                .with_object_store(Arc::new(LocalFileSystem::new()))
+                .build()
+                .await
+                .unwrap();
+            handles.push(table);
+        }
+        let b = handles.pop().unwrap();
+        let mut a = handles.pop().unwrap();
+        a.append([batch(&[("a", "sf", 1, 10)])]).await.unwrap();
+        a.upsert([batch(&[("a", "sf", 2, 11)])]).await.unwrap();
+
+        assert!(
+            await_async_compaction(&b).await.unwrap().is_none(),
+            "the other store's handle started no compaction"
+        );
+        assert!(
+            await_async_compaction(&a).await.unwrap().is_some(),
+            "a compaction was started"
+        );
+    }
+
+    /// A finished background compaction that nobody awaited stays registered
+    /// under its store's address after the store is dropped. The entry keeps
+    /// the store's allocation, so no later store can take that address and be
+    /// handed the dropped store's outcome.
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_a_registered_compaction_keeps_its_store_address_from_reuse() {
+        use object_store::local::LocalFileSystem;
+
+        let dir = tempfile::tempdir().unwrap();
+        mor_table(dir.path(), &[]).await;
+        let store: Arc<dyn object_store::ObjectStore> = Arc::new(LocalFileSystem::new());
+        let address = Arc::as_ptr(&store) as *const ();
+        let probe = Arc::downgrade(&store);
+        let mut table = TableBuilder::from_base_uri(dir.path().to_str().unwrap())
+            .with_hudi_options([
+                ("hoodie.datasource.compaction.async.enable", "true"),
+                ("hoodie.compact.inline.max.delta.commits", "2"),
+            ])
+            .with_object_store(store)
+            .build()
+            .await
+            .unwrap();
+        table.append([batch(&[("a", "sf", 1, 10)])]).await.unwrap();
+        table.upsert([batch(&[("a", "sf", 2, 11)])]).await.unwrap();
+        let key = async_compaction_key(&table);
+        while !async_compactions().lock().unwrap()[&key]
+            .handle
+            .is_finished()
+        {
+            tokio::task::yield_now().await;
+        }
+        drop(table);
+
+        let entry = async_compactions().lock().unwrap().remove(&key).unwrap();
+        assert_eq!(probe.strong_count(), 0, "the store itself is dropped");
+        assert_eq!(
+            entry
+                ._injected_store
+                .as_ref()
+                .map(|store| store.as_ptr() as *const ()),
+            Some(address),
+            "the entry holds the store's allocation"
+        );
+    }
+
+    /// A write skips its background compaction while one of the same table runs
+    /// through another handle's store: the two would contend for the table, and
+    /// the second would fail on the in-progress guard.
+    #[tokio::test]
+    async fn test_a_compaction_through_another_store_counts_as_running() {
+        let base = "file:///compaction-registry-test/t";
+        let key = format!("{base}#0x1");
+        let pending = tokio::spawn(futures::future::pending::<Result<CompactionResult>>());
+        async_compactions().lock().unwrap().insert(
+            key.clone(),
+            AsyncCompaction {
+                handle: pending,
+                _injected_store: None,
+            },
+        );
+        let running = async_compaction_running(base);
+        let other_table_running = async_compaction_running("file:///compaction-registry-test/t2");
+        if let Some(entry) = async_compactions().lock().unwrap().remove(&key) {
+            entry.handle.abort();
+        }
+        assert!(running);
+        assert!(!other_table_running);
+    }
+
+    /// On the current-thread runtime the spawned compaction runs only once the
+    /// test awaits it, on the test's thread, so the store counts taken around
+    /// that await are the compaction's alone and the thread-local build
+    /// counter sees the task's stores too.
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_async_compaction_with_injected_store_uses_only_that_store() {
+        use crate::storage::counting::CountingObjectStore;
+        use crate::storage::object_stores_built;
+        use object_store::local::LocalFileSystem;
+
+        let dir = tempfile::tempdir().unwrap();
+        mor_table(dir.path(), &[]).await;
+        let (store, counts) = CountingObjectStore::new(Arc::new(LocalFileSystem::new()));
+        let before = object_stores_built();
+        let mut table = TableBuilder::from_base_uri(dir.path().to_str().unwrap())
+            .with_hudi_options([
+                ("hoodie.datasource.compaction.async.enable", "true"),
+                ("hoodie.compact.inline.max.delta.commits", "2"),
+            ])
+            .with_object_store(store)
+            .build()
+            .await
+            .unwrap();
+        table.append([batch(&[("a", "sf", 1, 10)])]).await.unwrap();
+        table.upsert([batch(&[("a", "sf", 2, 11)])]).await.unwrap();
+
+        let (gets, puts) = (counts.gets(), counts.puts());
+        let result = await_async_compaction(&table)
+            .await
+            .unwrap()
+            .expect("a compaction was started");
+        assert_eq!((result.num_file_groups, result.num_log_files), (1, 1));
+        assert!(counts.gets() > gets, "the compaction reads the log file");
+        assert!(
+            counts.puts() > puts,
+            "the compaction writes its plan, base file and commit"
+        );
+        assert_eq!(completed_commits(dir.path()).len(), 1);
+        assert_eq!(
+            object_stores_built(),
+            before,
+            "a table with an injected store builds no store of its own"
         );
     }
 }
