@@ -1801,7 +1801,7 @@ fn parse_write_filter(filter: &str) -> Result<Filter> {
 }
 
 /// Java `HoodieTableConfig.BOOTSTRAP_BASE_PATH`, set on a bootstrapped table.
-const BOOTSTRAP_BASE_PATH: &str = "hoodie.bootstrap.base.path";
+pub(crate) const BOOTSTRAP_BASE_PATH: &str = "hoodie.bootstrap.base.path";
 
 /// Refuse file slices that include a METADATA_ONLY bootstrap skeleton, whose data
 /// columns this crate does not merge in from the bootstrap source.

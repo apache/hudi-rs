@@ -40,8 +40,9 @@ use crate::merge::record_merger::RecordMerger;
 use crate::metadata::meta_field::MetaField;
 use crate::storage::Storage;
 
-use crate::table::ReadOptions;
+use crate::file_group::base_file::BaseFile;
 use crate::table::builder::OptionResolver;
+use crate::table::{BOOTSTRAP_BASE_PATH, ReadOptions};
 use crate::timeline::selector::InstantRange;
 use crate::util::arrow::project_batch_by_names;
 use arrow::compute::and;
@@ -51,6 +52,7 @@ use futures::stream::BoxStream;
 use futures::{StreamExt, TryFutureExt};
 use std::collections::HashMap;
 use std::convert::TryFrom;
+use std::str::FromStr;
 use std::sync::Arc;
 
 /// The reader that handles all read operations against a file group.
@@ -763,6 +765,7 @@ impl FileGroupReader {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
+        self.refuse_bootstrap_skeleton(base_file_path)?;
         let options = self.resolve_read_options(options)?;
         let log_file_paths: Vec<String> = log_file_paths
             .into_iter()
@@ -957,6 +960,24 @@ impl FileGroupReader {
         .await
     }
 
+    /// Refuse a METADATA_ONLY bootstrap skeleton base file of a bootstrapped
+    /// table. It holds only the meta fields, and reading it alone returns NULL
+    /// for every data column, which stay in the bootstrap source.
+    fn refuse_bootstrap_skeleton(&self, base_file_path: &str) -> Result<()> {
+        if self.hudi_configs.get_raw(BOOTSTRAP_BASE_PATH).is_none() {
+            return Ok(());
+        }
+        let file_name = base_file_path.rsplit('/').next().unwrap_or(base_file_path);
+        // A name that does not parse is left for the read to report.
+        if BaseFile::from_str(file_name).is_ok_and(|f| f.is_metadata_bootstrap_skeleton()) {
+            return Err(CoreError::Unsupported(format!(
+                "METADATA_ONLY bootstrap skeleton base files are not yet supported: \
+                 '{base_file_path}' has its data columns under {BOOTSTRAP_BASE_PATH}"
+            )));
+        }
+        Ok(())
+    }
+
     async fn read_file_slice_from_paths_stream_inner<I, S>(
         &self,
         base_file_path: &str,
@@ -968,6 +989,7 @@ impl FileGroupReader {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
+        self.refuse_bootstrap_skeleton(base_file_path)?;
         let options = self.resolve_read_options(options)?;
         if options.is_read_optimized()? {
             return self
@@ -3379,6 +3401,52 @@ mod file_group_reader_version_tests {
             reader.file_group_reader_version()?,
             FileGroupReaderVersion::One
         );
+        Ok(())
+    }
+
+    /// A per-slice read, as an engine planning with its own file system view
+    /// makes through the FFI, refuses a bootstrap skeleton base file.
+    #[tokio::test]
+    async fn a_bootstrap_skeleton_is_refused_by_a_per_slice_read() -> Result<()> {
+        let fixture = hudi_test::SampleTable::V9MetadataOnlyBootstrap;
+        for &format in fixture.available_formats() {
+            let path = fixture.path(format);
+            let table = crate::table::Table::new(&path).await?;
+            let skeleton = table
+                .plan_file_slices(&ReadOptions::new())
+                .await?
+                .into_iter()
+                .find(|fs| {
+                    fs.base_file
+                        .as_ref()
+                        .is_some_and(BaseFile::is_metadata_bootstrap_skeleton)
+                })
+                .expect("the fixture keeps a skeleton slice");
+            let base = skeleton.base_file_relative_path()?.unwrap();
+            let reader =
+                FileGroupReader::new_with_options(&path, crate::config::util::empty_options())
+                    .await?;
+            let refused = |result: Result<()>| matches!(result, Err(CoreError::Unsupported(msg)) if msg.contains("bootstrap skeleton"));
+            let no_logs = Vec::<String>::new;
+            assert!(
+                refused(
+                    reader
+                        .read_file_slice_from_paths(&base, no_logs(), &ReadOptions::new())
+                        .await
+                        .map(|_| ())
+                ),
+                "{format:?}: eager read"
+            );
+            assert!(
+                refused(
+                    reader
+                        .read_file_slice_from_paths_stream(&base, no_logs(), &ReadOptions::new())
+                        .await
+                        .map(|_| ())
+                ),
+                "{format:?}: stream read"
+            );
+        }
         Ok(())
     }
 }
