@@ -835,18 +835,18 @@ impl Table {
     ) -> Result<Vec<FileSlice>> {
         // The schema history check lists storage on its own, so it runs while
         // the plan reads. Its refusal names the real reason a plan of such a
-        // table can fail, so it is reported ahead of the plan's own error.
-        let (history, file_slices) = futures::join!(
-            self.ensure_readable_schema_history(),
-            Box::pin(self.get_file_slices_in_view(
+        // table can fail, so it is reported ahead of the plan's own error, and
+        // as soon as it is known: it drops the plan still in flight.
+        let ((), file_slices) = futures::try_join!(self.ensure_readable_schema_history(), async {
+            Ok(Box::pin(self.get_file_slices_in_view(
                 timestamp,
                 self.timeline.create_view_as_of(timestamp),
                 filters,
                 base_file_only,
                 KeyLookup::UseIndex,
             ))
-        );
-        history?;
+            .await)
+        })?;
         file_slices
     }
 
@@ -4970,6 +4970,36 @@ mod tests {
 
     /// A plan that fails on its filters returns once the schema is read, rather
     /// than after the metadata table opens alongside it.
+    /// A table whose schema history the reader refuses stops planning once the
+    /// refusal is known, rather than finishing the plan it would discard.
+    #[tokio::test]
+    async fn a_refused_schema_history_drops_the_plan_in_flight() -> Result<()> {
+        use crate::storage::recording::{Request, record_storage_requests};
+
+        let base_uri = SampleTable::V6SchemaOnReadRename.path_to_cow_fresh();
+        let recording = record_storage_requests(std::time::Duration::from_millis(50), false);
+        let table = Table::new(&base_uri).await?;
+        let plan_start = std::time::Instant::now();
+        let err = table
+            .get_file_slices(&ReadOptions::new())
+            .await
+            .unwrap_err();
+        // Only reads that complete are recorded; the dropped ones are not.
+        let plan: Vec<Request> = recording
+            .log
+            .requests()
+            .into_iter()
+            .filter(|r| r.start >= plan_start)
+            .collect();
+        drop(recording);
+
+        assert!(matches!(err, CoreError::Unsupported(_)), "{err}");
+        // The history check's own two rounds: list `.hoodie/.schema`, then read
+        // the latest schema commit. Finishing the plan takes four more.
+        assert_eq!(sequential_rounds(&plan), 2, "{plan:#?}");
+        Ok(())
+    }
+
     #[tokio::test]
     async fn a_plan_with_an_invalid_filter_fails_without_waiting_for_the_metadata_table()
     -> Result<()> {
