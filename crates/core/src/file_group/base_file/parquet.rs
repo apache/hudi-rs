@@ -160,11 +160,11 @@ impl AsyncFileReader for ObjectStoreReader {
 /// so 1.5 MiB serves such a footer in one request with room to spare. A larger
 /// footer costs one more request, as it would without the hint.
 ///
-/// Used only by the stream reads, which go on to read the file's data, and only
-/// on a file at least [`FOOTER_HINT_MIN_FILE_SIZE`] long. A footer-only open
-/// (planning-time statistics, a schema lookup) reads the footer by its length,
-/// and a smaller file would be fetched whole by the hint and then again chunk
-/// by chunk.
+/// Used by the stream reads, which go on to read the file's data, and by the
+/// row-count estimate's footer read at the size its commit recorded, and only on
+/// a file at least [`FOOTER_HINT_MIN_FILE_SIZE`] long. Any other footer-only
+/// open (a schema lookup) reads the footer by its length, and a smaller file
+/// would be fetched whole by the hint and then again chunk by chunk.
 const FOOTER_SIZE_HINT: usize = 1536 * 1024;
 
 /// The smallest file the footer hint is used on: four times the hint, so the
@@ -1731,13 +1731,8 @@ mod tests {
         writer.write(&batch).unwrap();
         writer.close().unwrap();
 
-        let (store, counts) =
-            CountingObjectStore::new(Arc::new(object_store::local::LocalFileSystem::new()));
-        let storage = Storage::new_with_object_store(
-            Url::from_directory_path(dir.path()).unwrap(),
-            store,
-            Arc::new(crate::config::HudiConfigs::empty()),
-        );
+        let (storage, counts) =
+            CountingObjectStore::local_storage(Url::from_directory_path(dir.path()).unwrap());
         let volume = storage.read_volume();
         let asked = Arc::new(AtomicUsize::new(0));
         let asked_by_reader = asked.clone();
@@ -3343,7 +3338,6 @@ mod tests {
         /// in parts.
         #[tokio::test]
         async fn local_reads_are_not_split() {
-            use crate::config::HudiConfigs;
             use crate::storage::counting::CountingObjectStore;
             use arrow_schema::{DataType, Field, Schema};
             use url::Url;
@@ -3367,10 +3361,7 @@ mod tests {
             writer.close().unwrap();
 
             async fn read_counting_gets(base_url: Url) -> (usize, usize) {
-                let (store, counts) =
-                    CountingObjectStore::new(Arc::new(object_store::local::LocalFileSystem::new()));
-                let storage =
-                    Storage::new_with_object_store(base_url, store, Arc::new(HudiConfigs::empty()));
+                let (storage, counts) = CountingObjectStore::local_storage(base_url);
                 let reader = ParquetBaseFileReader::new(storage);
                 let chunk = reader
                     .get_parquet_metadata("large.parquet")

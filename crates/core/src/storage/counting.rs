@@ -129,6 +129,20 @@ impl CountingObjectStore {
         )
     }
 
+    /// Storage at `base_url` over the local filesystem, with no configs, that
+    /// counts its requests.
+    pub(crate) fn local_storage(
+        base_url: url::Url,
+    ) -> (Arc<crate::storage::Storage>, Arc<RequestCounts>) {
+        let (store, counts) = Self::new(Arc::new(object_store::local::LocalFileSystem::new()));
+        let storage = crate::storage::Storage::new_with_object_store(
+            base_url,
+            store,
+            Arc::new(crate::config::HudiConfigs::empty()),
+        );
+        (storage, counts)
+    }
+
     /// Delay every read of a path ending in `suffix` by `delay`.
     pub(crate) fn delay_reads(&self, suffix: &str, delay: std::time::Duration) {
         self.delays

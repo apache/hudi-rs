@@ -130,6 +130,13 @@ pub(crate) struct MetadataSnapshot {
     files: HashMap<String, FilesPartitionRecord>,
 }
 
+/// What a plan reads through the metadata table: the snapshot, and the
+/// `column_stats` read beside it when the plan prunes with them.
+type MetadataRead = (
+    Arc<MetadataSnapshot>,
+    Option<Result<crate::write::metadata::ColumnStatsSource>>,
+);
+
 impl Clone for Table {
     fn clone(&self) -> Self {
         Self {
@@ -200,6 +207,27 @@ enum KeyLookup {
     Skip,
 }
 
+/// The `files` partition records `files` reads, with what `stats` reads
+/// alongside them. A plan whose filters keep no file looks nothing up, so
+/// `stats` is then dropped rather than awaited.
+async fn files_with_stats<R, T>(
+    files: impl std::future::Future<Output = Result<HashMap<String, R>>>,
+    stats: impl std::future::Future<Output = Result<Option<T>>>,
+) -> Result<(HashMap<String, R>, Option<T>)> {
+    futures::pin_mut!(files, stats);
+    match futures::future::select(files, stats).await {
+        futures::future::Either::Left((files, stats)) => {
+            let files = files?;
+            let stats = if files.is_empty() { None } else { stats.await? };
+            Ok((files, stats))
+        }
+        futures::future::Either::Right((stats, files)) => {
+            let stats = stats?;
+            Ok((files.await?, stats))
+        }
+    }
+}
+
 impl Table {
     /// Get or initialize the cached metadata table instance.
     ///
@@ -257,12 +285,16 @@ impl Table {
     /// Read what a plan lists through `mdt`, or `None` when the metadata table
     /// cannot be read as of this snapshot. A read of the whole table is kept
     /// for the plans after it.
+    ///
+    /// The `column_stats` a pruning plan looks its files up in are read with the
+    /// files and returned beside the snapshot, not in it: they serve one lookup.
     async fn read_metadata_snapshot(
         &self,
         mdt: Table,
         partition_pruner: &PartitionPruner,
+        file_pruner: &FilePruner,
         whole_table: bool,
-    ) -> Result<Option<Arc<MetadataSnapshot>>> {
+    ) -> Result<Option<MetadataRead>> {
         // Checked here rather than inside the view: it needs the data table's
         // timeline as well as the metadata table's, and only this scope holds
         // both.
@@ -271,9 +303,34 @@ impl Table {
             return Ok(None);
         }
         let valid_instants = self.valid_instant_timestamps(&mdt).await?;
-        let files = mdt
-            .fetch_files_partition_records(partition_pruner, &valid_instants)
-            .await?;
+        // The stats are read while the files are: the lookup keys need the
+        // files, the reads do not. A failed read is the pruning's to report.
+        let column_stats = async {
+            let format = self.file_system_view.configured_base_file_format()?;
+            if !self
+                .file_system_view
+                .prunes_with_mdt_column_stats(file_pruner, format.as_ref())
+            {
+                return Ok::<_, CoreError>(None);
+            }
+            Ok(Some(
+                crate::write::metadata::ColumnStatsSource::read(
+                    self.file_system_view.storage.clone(),
+                    self.hudi_configs.clone(),
+                    &valid_instants,
+                    Some(&mdt.timeline),
+                    self.hudi_configs
+                        .get_or_default(crate::config::plan::HudiPlanConfig::ListingParallelism)
+                        .into(),
+                )
+                .await,
+            ))
+        };
+        let (files, column_stats) = files_with_stats(
+            mdt.fetch_files_partition_records(partition_pruner, &valid_instants),
+            column_stats,
+        )
+        .await?;
         let listed = &self.timeline.listed;
         let snapshot = Arc::new(MetadataSnapshot {
             latest: listed.latest.clone(),
@@ -288,7 +345,7 @@ impl Table {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(snapshot.clone());
         }
-        Ok(Some(snapshot))
+        Ok(Some((snapshot, column_stats)))
     }
 
     /// Drop the metadata-table handle and the file-stats sample, after the
@@ -417,7 +474,7 @@ impl Table {
             return None;
         }
 
-        let path = self
+        let (path, recorded_size) = self
             .sample_base_file_path_at_or_before(sample_at_timestamp)
             .await?;
         if !BaseFileFormatValue::Parquet.matches_extension(&path) {
@@ -426,7 +483,13 @@ impl Table {
 
         self.cached_estimator
             .get_or_try_init(|| async {
-                FileStatsEstimator::from_parquet_footer(&self.file_system_view.storage, &path).await
+                let storage = &self.file_system_view.storage;
+                match recorded_size {
+                    Some(size) => {
+                        FileStatsEstimator::from_parquet_footer_of_size(storage, &path, size).await
+                    }
+                    None => FileStatsEstimator::from_parquet_footer(storage, &path).await,
+                }
             })
             .await
             .map(Some)
@@ -439,7 +502,9 @@ impl Table {
             })
     }
 
-    /// Sample one base file path active at or before the given timestamp.
+    /// Sample one base file path active at or before the given timestamp, with
+    /// the size its commit recorded for it when that commit wrote the file
+    /// (see [`HoodieCommitMetadata::base_file_size`]).
     ///
     /// Walks completed commits ≤ `timestamp` in reverse (latest-first) and
     /// returns the first recorded base-file path. This handles MOR tables
@@ -452,7 +517,7 @@ impl Table {
     pub(crate) async fn sample_base_file_path_at_or_before(
         &self,
         timestamp: &str,
-    ) -> Option<String> {
+    ) -> Option<(String, Option<u64>)> {
         let commits = self
             .timeline
             .get_completed_instants_at_or_before(timestamp)
@@ -468,7 +533,8 @@ impl Table {
             // `partition_to_write_stats` is a HashMap, so raw iteration order is
             // non-deterministic across process runs.
             if let Some(path) = parsed.iter_base_file_paths().min() {
-                return Some(path);
+                let size = parsed.base_file_size(&path);
+                return Some((path, size));
             }
         }
         None
@@ -1007,9 +1073,9 @@ impl Table {
             let whole_table =
                 !partition_pruner.is_table_partitioned() || partition_pruner.is_empty();
             let metadata = match (cached, metadata_table) {
-                (Some(snapshot), _) if whole_table => Some(snapshot),
+                (Some(snapshot), _) if whole_table => Some((snapshot, None)),
                 (_, Some(mdt)) => {
-                    self.read_metadata_snapshot(mdt, &partition_pruner, whole_table)
+                    self.read_metadata_snapshot(mdt, &partition_pruner, &file_pruner, whole_table)
                         .await?
                 }
                 (_, None) => None,
@@ -1030,14 +1096,14 @@ impl Table {
             futures::try_join!(plan, async {
                 Ok(self.get_or_init_estimator(timestamp).await)
             })?;
-        let metadata_listing =
-            metadata
-                .as_deref()
-                .map(|snapshot| crate::table::fs_view::MetadataListing {
-                    table: &snapshot.table,
-                    valid_instants: &snapshot.valid_instants,
-                    files: &snapshot.files,
-                });
+        let metadata_listing = metadata.as_ref().map(|(snapshot, column_stats)| {
+            crate::table::fs_view::MetadataListing {
+                table: &snapshot.table,
+                valid_instants: &snapshot.valid_instants,
+                files: &snapshot.files,
+                column_stats: column_stats.as_ref(),
+            }
+        });
 
         let mut file_slices = self
             .file_system_view
@@ -3528,6 +3594,21 @@ mod tests {
         assert!(table.cached_estimator.get().is_none());
     }
 
+    /// The sample carries the size its commit recorded for it, which is the
+    /// file's size on disk.
+    #[tokio::test]
+    async fn test_sample_base_file_recorded_size() -> Result<()> {
+        let base = SampleTable::V9TxnsNonpartMeta.path_to_cow();
+        let table = Table::new(&base).await?;
+        let ts = table.timeline.get_latest_commit_timestamp()?;
+        let (path, size) = table.sample_base_file_path_at_or_before(&ts).await.unwrap();
+        let on_disk = std::fs::metadata(std::path::Path::new(&base).join(&path))
+            .unwrap()
+            .len();
+        assert_eq!(size, Some(on_disk), "{path}");
+        Ok(())
+    }
+
     /// Regression test: the slice fan-out honours
     /// `hoodie.read.file.slice.read.concurrency`.
     ///
@@ -5230,6 +5311,13 @@ mod tests {
         assert!(overlap(&commit, &mdt_properties), "{plan:#?}");
         assert!(overlap(&footer, &mdt_reads), "{plan:#?}");
         assert!(overlap(&column_stats_dir, &record_index_dir), "{plan:#?}");
+        // The sample's footer is read at the size its commit recorded, without
+        // first asking the store for it. The count catches a size lookup only
+        // because the recorder logs a HEAD as a `Get`: one would make it three.
+        let sampled: std::collections::HashSet<&str> =
+            footer.iter().map(|r| r.path.as_str()).collect();
+        assert_eq!(sampled.len(), 1, "{plan:#?}");
+        assert_eq!(footer.len(), 2, "{plan:#?}");
         assert_eq!(hfile.len(), 1, "{plan:#?}");
         assert!(overlap(&hfile, &mdt_logs), "{plan:#?}");
         let rounds = sequential_rounds(&plan);
@@ -5292,6 +5380,101 @@ mod tests {
         assert!(err.to_string().contains("no_such_field"), "{err}");
         let rounds = sequential_rounds(&plan);
         assert_eq!(rounds, 1, "{plan:#?}");
+        Ok(())
+    }
+
+    /// A plan that prunes with the metadata table's `column_stats` reads that
+    /// partition without waiting for the `files` partition, since only looking
+    /// the files up in it needs the files.
+    #[tokio::test]
+    async fn a_pruning_plan_reads_column_stats_with_the_files_partition() -> Result<()> {
+        use crate::storage::recording::{Request, RequestKind, record_storage_requests};
+
+        let base_uri = SampleTable::V9TxnsSimpleMeta.path_to_cow_fresh();
+        let recording = record_storage_requests(std::time::Duration::from_millis(50), false);
+        let table = Table::new(&base_uri).await?;
+        let options = ReadOptions::new().with_filters([("txn_ts", ">=", "1700800000000")])?;
+        let plan_start = std::time::Instant::now();
+        let file_slices = table.get_file_slices(&options).await?;
+        let plan: Vec<Request> = recording
+            .log
+            .requests()
+            .into_iter()
+            .filter(|r| r.start >= plan_start)
+            .collect();
+        drop(recording);
+
+        let unfiltered = table.get_file_slices(&ReadOptions::new()).await?;
+        assert!(
+            !file_slices.is_empty() && file_slices.len() < unfiltered.len(),
+            "the filter must prune some files but not all"
+        );
+        let reads = |dir: &str| -> Vec<&Request> {
+            plan.iter()
+                .filter(|r| r.kind == RequestKind::Get && r.path.contains(dir))
+                .collect()
+        };
+        let files = reads("/.hoodie/metadata/files/");
+        let column_stats = reads("/.hoodie/metadata/column_stats/");
+        assert!(!files.is_empty() && !column_stats.is_empty(), "{plan:#?}");
+        // No column_stats read waits for a files read to finish.
+        assert!(
+            column_stats
+                .iter()
+                .all(|c| files.iter().all(|f| c.start < f.end)),
+            "{plan:#?}"
+        );
+        // The stats read pruned the plan: no data file footer was read for it.
+        // Only the row-estimate sample reads one file's footer.
+        let data_files_read: HashSet<&str> = plan
+            .iter()
+            .filter(|r| {
+                r.kind == RequestKind::Get
+                    && !r.path.contains("/.hoodie/")
+                    && r.path.ends_with(".parquet")
+            })
+            .map(|r| r.path.as_str())
+            .collect();
+        assert!(
+            unfiltered.len() > 2 && data_files_read.len() <= 1,
+            "{data_files_read:?}: {plan:#?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_stats_read_is_dropped_when_no_file_is_kept() -> Result<()> {
+        use futures::FutureExt;
+        use futures::future::{pending, ready};
+
+        let record = |name: &str| HashMap::from([(name.to_string(), 0u8)]);
+        // Nothing kept: the stats read is not awaited.
+        let (files, stats) = files_with_stats(
+            ready(Ok(HashMap::<String, u8>::new())),
+            pending::<Result<Option<u8>>>(),
+        )
+        .now_or_never()
+        .expect("the stats read must not be awaited")?;
+        assert!(files.is_empty() && stats.is_none());
+        // Files kept: the stats read is awaited, whichever finishes first.
+        let (files, stats) = files_with_stats(ready(Ok(record("p"))), ready(Ok(Some(1u8)))).await?;
+        assert_eq!((files.len(), stats), (1, Some(1)));
+        let slow_files = async {
+            tokio::task::yield_now().await;
+            Ok(record("p"))
+        };
+        let (_, stats) = files_with_stats(slow_files, ready(Ok(Some(2u8)))).await?;
+        assert_eq!(stats, Some(2));
+        // A failed files read fails without waiting on the stats read.
+        let failed = files_with_stats(
+            ready(Err::<HashMap<String, u8>, _>(CoreError::MetadataTable(
+                "boom".into(),
+            ))),
+            pending::<Result<Option<u8>>>(),
+        )
+        .now_or_never()
+        .expect("the stats read must not be awaited");
+        assert!(failed.is_err());
         Ok(())
     }
 }
