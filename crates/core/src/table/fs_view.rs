@@ -27,6 +27,7 @@ use crate::Result;
 use crate::config::HudiConfigs;
 use crate::config::plan::HudiPlanConfig::ListingParallelism;
 use crate::config::table::BaseFileFormatValue;
+use crate::error::CoreError;
 use crate::file_group::FileGroup;
 use crate::file_group::base_file::parquet::ParquetBaseFileReader;
 use crate::file_group::base_file::reader::BaseFileReader;
@@ -40,6 +41,7 @@ use crate::table::file_pruner::FilePruner;
 use crate::table::listing::FileLister;
 use crate::table::partition::PartitionPruner;
 use crate::timeline::view::TimelineView;
+use crate::write::metadata::ColumnStatsSource;
 
 /// A view of the Hudi table's data files (files stored outside the `.hoodie/` directory) in the file system. It provides APIs to load and
 /// access the file groups and file slices.
@@ -59,12 +61,14 @@ pub struct FileSystemView {
 ///
 /// The set is built by the data table, which holds both timelines, and handed in
 /// because this view holds only the metadata one. The data table reads the
-/// `files` partition records with that set too.
+/// `files` partition records with that set too, and the `column_stats`
+/// partition when the plan prunes with it.
 #[derive(Clone, Copy)]
 pub(crate) struct MetadataListing<'a> {
     pub table: &'a Table,
     pub valid_instants: &'a std::collections::HashSet<String>,
     pub files: &'a HashMap<String, FilesPartitionRecord>,
+    pub column_stats: Option<&'a Result<ColumnStatsSource>>,
 }
 
 impl FileSystemView {
@@ -178,6 +182,30 @@ impl FileSystemView {
         Ok(partition_to_file_groups)
     }
 
+    /// Whether a plan with `file_pruner` prunes its base files with the
+    /// metadata table's `column_stats` partition.
+    pub(crate) fn prunes_with_mdt_column_stats(
+        &self,
+        file_pruner: &FilePruner,
+        configured_base_file_format: Option<&BaseFileFormatValue>,
+    ) -> bool {
+        use crate::metadata::table::records::MetadataPartitionType;
+
+        if file_pruner.is_empty() {
+            return false;
+        }
+        if configured_base_file_format.is_some_and(|f| !matches!(f, BaseFileFormatValue::Parquet)) {
+            return false;
+        }
+        let metadata_partitions: Vec<String> = self
+            .hudi_configs
+            .get_or_default(crate::config::table::HudiTableConfig::MetadataTablePartitions)
+            .into();
+        metadata_partitions
+            .iter()
+            .any(|p| p == MetadataPartitionType::ColumnStats.partition_name())
+    }
+
     /// Prune file groups with MDT `column_stats` ranges when the partition is
     /// enabled, avoiding a parquet-footer read per candidate file.
     ///
@@ -193,29 +221,13 @@ impl FileSystemView {
         configured_base_file_format: Option<&BaseFileFormatValue>,
         metadata_table: Option<MetadataListing<'_>>,
     ) -> bool {
-        use crate::metadata::table::records::MetadataPartitionType;
-
         // Without the metadata table and its valid-instant set (storage-listed
         // view) the stats logs cannot be fenced; fall back to footers rather
         // than read unfenced.
         let Some(metadata_table) = metadata_table else {
             return false;
         };
-
-        if file_pruner.is_empty() {
-            return false;
-        }
-        if configured_base_file_format.is_some_and(|f| !matches!(f, BaseFileFormatValue::Parquet)) {
-            return false;
-        }
-        let metadata_partitions: Vec<String> = self
-            .hudi_configs
-            .get_or_default(crate::config::table::HudiTableConfig::MetadataTablePartitions)
-            .into();
-        if !metadata_partitions
-            .iter()
-            .any(|p| p == MetadataPartitionType::ColumnStats.partition_name())
-        {
+        if !self.prunes_with_mdt_column_stats(file_pruner, configured_base_file_format) {
             return false;
         }
 
@@ -257,16 +269,22 @@ impl FileSystemView {
             return false;
         }
 
-        let stats = match crate::write::metadata::load_column_stats_records(
-            self.storage.clone(),
-            self.hudi_configs.clone(),
-            &wanted,
-            metadata_table.valid_instants,
-            Some(&metadata_table.table.timeline),
-            self.hudi_configs.get_or_default(ListingParallelism).into(),
-        )
-        .await
-        {
+        let stats = match metadata_table.column_stats {
+            Some(Ok(source)) => source.lookup(&wanted),
+            Some(Err(e)) => Err(CoreError::MetadataTable(e.to_string())),
+            None => {
+                crate::write::metadata::load_column_stats_records(
+                    self.storage.clone(),
+                    self.hudi_configs.clone(),
+                    &wanted,
+                    metadata_table.valid_instants,
+                    Some(&metadata_table.table.timeline),
+                    self.hudi_configs.get_or_default(ListingParallelism).into(),
+                )
+                .await
+            }
+        };
+        let stats = match stats {
             Ok(stats) => stats,
             Err(e) => {
                 log::warn!("MDT column_stats load failed, falling back to footers: {e}");
@@ -1189,6 +1207,7 @@ mod tests {
                     table: metadata_table,
                     valid_instants: &valid_instants,
                     files: &files,
+                    column_stats: None,
                 }),
                 None,
             )
