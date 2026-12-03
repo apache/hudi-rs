@@ -252,6 +252,22 @@ impl HoodieCommitMetadata {
             })
     }
 
+    /// The size the commit recorded for the base file at `base_path`, a path
+    /// from [`Self::iter_base_file_paths`], when one of its write stats wrote
+    /// that file. A stat of log blocks appended to a file group names the base
+    /// file too, with the log file's size.
+    pub(crate) fn base_file_size(&self, base_path: &str) -> Option<u64> {
+        self.iter_write_stats().find_map(|(_, stat)| {
+            let wrote_base = stat.path.as_deref() == Some(base_path)
+                && stat.log_files.as_ref().is_none_or(|logs| logs.is_empty());
+            wrote_base
+                .then_some(stat.file_size_in_bytes)
+                .flatten()
+                .and_then(|size| u64::try_from(size).ok())
+                .filter(|&size| size > 0)
+        })
+    }
+
     /// Iterate over relative base-file paths recorded in the commit's write stats.
     ///
     /// Uses dedicated fields from `HoodieWriteStat`:
@@ -737,6 +753,60 @@ mod tests {
                 "p1/fid-0_0-7-24_20240418173200000.parquet".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn test_base_file_size_only_from_a_stat_that_wrote_the_base_file() {
+        let json = json!({
+            "partitionToWriteStats": {
+                "p1": [{
+                    "fileId": "fid-0",
+                    "path": "p1/fid-0_0-7-24_20240418173200000.parquet",
+                    "fileSizeInBytes": 4096
+                }],
+                "p2": [{
+                    "fileId": "fid-1",
+                    "baseFile": "fid-1_0-7-24_20240418173200000.parquet",
+                    "path": "p2/.fid-1_20240418173200000.log.1_0-1-2",
+                    "logFiles": [".fid-1_20240418173200000.log.1_0-1-2"],
+                    "fileSizeInBytes": 512
+                }],
+                "p3": [{
+                    "fileId": "fid-2",
+                    "baseFile": "fid-2_0-7-24_20240418173200000.parquet",
+                    "path": "p3/fid-2_0-7-24_20240418173200000.parquet",
+                    "logFiles": [".fid-2_20240418173200000.log.1_0-1-2"],
+                    "fileSizeInBytes": 512
+                }],
+                "p4": [{
+                    "fileId": "fid-3",
+                    "path": "p4/fid-3_0-7-24_20240418173200000.parquet",
+                    "fileSizeInBytes": 0
+                }],
+                "p5": [{
+                    "fileId": "fid-4",
+                    "baseFile": "fid-4_0-7-24_20240418173200000.parquet",
+                    "path": "p5/fid-4_0-7-24_20240418173200000.parquet",
+                    "logFiles": [],
+                    "fileSizeInBytes": 2048
+                }]
+            }
+        });
+        let metadata: HoodieCommitMetadata = serde_json::from_value(json).unwrap();
+        let size = |path: &str| metadata.base_file_size(path);
+
+        assert_eq!(
+            size("p1/fid-0_0-7-24_20240418173200000.parquet"),
+            Some(4096)
+        );
+        assert_eq!(
+            size("p5/fid-4_0-7-24_20240418173200000.parquet"),
+            Some(2048)
+        );
+        assert_eq!(size("p2/fid-1_0-7-24_20240418173200000.parquet"), None);
+        assert_eq!(size("p3/fid-2_0-7-24_20240418173200000.parquet"), None);
+        assert_eq!(size("p4/fid-3_0-7-24_20240418173200000.parquet"), None);
+        assert_eq!(size("p1/fid-0_0-7-24_20240418173200001.parquet"), None);
     }
 
     #[test]

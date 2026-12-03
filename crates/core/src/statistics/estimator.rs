@@ -55,6 +55,38 @@ impl FileStatsEstimator {
         let (parquet_meta, file_size) = ParquetBaseFileReader::new(storage.clone())
             .get_parquet_metadata_and_size(relative_path)
             .await?;
+        Ok(Self::from_metadata(&parquet_meta, file_size))
+    }
+
+    /// [`Self::from_parquet_footer`] of a file whose size a commit recorded,
+    /// which reads the footer in one request rather than first asking the
+    /// store for the size. A recorded size that does not match the file falls
+    /// back to asking.
+    pub(crate) async fn from_parquet_footer_of_size(
+        storage: &Arc<Storage>,
+        relative_path: &str,
+        recorded_size: u64,
+    ) -> Result<Self> {
+        let reader = ParquetBaseFileReader::new(storage.clone());
+        match reader
+            .fetch_metadata(relative_path, Some(recorded_size))
+            .await
+        {
+            Ok((parquet_meta, file_size)) => Ok(Self::from_metadata(&parquet_meta, file_size)),
+            Err(e) => {
+                log::debug!(
+                    "Reading the footer of '{relative_path}' at its recorded size \
+                     {recorded_size} failed, asking the store for its size: {e}"
+                );
+                Self::from_parquet_footer(storage, relative_path).await
+            }
+        }
+    }
+
+    fn from_metadata(
+        parquet_meta: &parquet::file::metadata::ParquetMetaData,
+        file_size: u64,
+    ) -> Self {
         let on_disk: i64 = parquet_meta
             .row_groups()
             .iter()
@@ -78,11 +110,11 @@ impl FileStatsEstimator {
             0.0
         };
 
-        Ok(Self {
+        Self {
             avg_row_size_on_disk,
             compression_ratio,
             file_overhead_bytes: file_size.saturating_sub(on_disk.max(0) as u64),
-        })
+        }
     }
 
     /// Estimate metadata fields from on-disk size.
@@ -273,6 +305,86 @@ mod tests {
         };
         within_one_percent(from_small.estimate(large_size).1, large_rows);
         within_one_percent(from_large.estimate(small_size).1, small_rows);
+    }
+
+    fn fields(estimator: &FileStatsEstimator) -> (f64, f64, u64) {
+        (
+            estimator.avg_row_size_on_disk,
+            estimator.compression_ratio,
+            estimator.file_overhead_bytes,
+        )
+    }
+
+    /// Storage over `dir` that counts its requests.
+    fn counting_storage_at(
+        dir: &Path,
+    ) -> (Arc<Storage>, Arc<crate::storage::counting::RequestCounts>) {
+        let (store, counts) = crate::storage::counting::CountingObjectStore::new(Arc::new(
+            object_store::local::LocalFileSystem::new(),
+        ));
+        let storage = Storage::new_with_object_store(
+            Url::from_directory_path(dir).unwrap(),
+            store,
+            Arc::new(HudiConfigs::empty()),
+        );
+        (storage, counts)
+    }
+
+    /// A recorded size that matches the file reads its footer with no metadata
+    /// lookup, in one request on a file large enough for the footer hint, and
+    /// gives the estimator the lookup does.
+    #[tokio::test]
+    async fn test_from_parquet_footer_of_size_reads_the_footer_without_a_lookup() {
+        let temp_dir = tempdir().unwrap();
+        let (storage, counts) = counting_storage_at(temp_dir.path());
+        write_parquet_file_with_footer(&temp_dir.path().join("small.parquet"), 10_000, 1_000);
+        write_parquet_file_with_footer(&temp_dir.path().join("large.parquet"), 1_000_000, 860_000);
+
+        for (name, footer_gets) in [("small.parquet", 2), ("large.parquet", 1)] {
+            let size = std::fs::metadata(temp_dir.path().join(name)).unwrap().len();
+            let looked_up = FileStatsEstimator::from_parquet_footer(&storage, name)
+                .await
+                .unwrap();
+
+            let (heads, gets) = (counts.heads(), counts.gets());
+            let recorded = FileStatsEstimator::from_parquet_footer_of_size(&storage, name, size)
+                .await
+                .unwrap();
+            assert_eq!(counts.heads() - heads, 0, "{name}");
+            assert_eq!(counts.gets() - gets, footer_gets, "{name}");
+            assert_eq!(fields(&recorded), fields(&looked_up), "{name}");
+        }
+    }
+
+    /// A recorded size that does not match the file, larger or smaller, falls
+    /// back to looking the size up and still estimates the file's own rows.
+    #[tokio::test]
+    async fn test_from_parquet_footer_of_size_falls_back_on_a_wrong_size() {
+        let temp_dir = tempdir().unwrap();
+        let (storage, counts) = counting_storage_at(temp_dir.path());
+        let rows = 10_000;
+        write_parquet_file_with_footer(&temp_dir.path().join("sample.parquet"), rows, 1_000);
+        let size = std::fs::metadata(temp_dir.path().join("sample.parquet"))
+            .unwrap()
+            .len();
+        let looked_up = FileStatsEstimator::from_parquet_footer(&storage, "sample.parquet")
+            .await
+            .unwrap();
+
+        for wrong in [size + 4096, size + 1, size - 1, size / 2, 8] {
+            let heads = counts.heads();
+            let estimator =
+                FileStatsEstimator::from_parquet_footer_of_size(&storage, "sample.parquet", wrong)
+                    .await
+                    .unwrap();
+            assert_eq!(
+                counts.heads() - heads,
+                1,
+                "recorded {wrong} of {size} bytes"
+            );
+            assert_eq!(fields(&estimator), fields(&looked_up), "recorded {wrong}");
+            assert_eq!(estimator.estimate(size).1, rows, "recorded {wrong}");
+        }
     }
 
     #[test]

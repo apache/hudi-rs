@@ -329,7 +329,7 @@ impl Table {
             return None;
         }
 
-        let path = self
+        let (path, recorded_size) = self
             .sample_base_file_path_at_or_before(sample_at_timestamp)
             .await?;
         if !BaseFileFormatValue::Parquet.matches_extension(&path) {
@@ -338,7 +338,13 @@ impl Table {
 
         self.cached_estimator
             .get_or_try_init(|| async {
-                FileStatsEstimator::from_parquet_footer(&self.file_system_view.storage, &path).await
+                let storage = &self.file_system_view.storage;
+                match recorded_size {
+                    Some(size) => {
+                        FileStatsEstimator::from_parquet_footer_of_size(storage, &path, size).await
+                    }
+                    None => FileStatsEstimator::from_parquet_footer(storage, &path).await,
+                }
             })
             .await
             .map(Some)
@@ -351,7 +357,9 @@ impl Table {
             })
     }
 
-    /// Sample one base file path active at or before the given timestamp.
+    /// Sample one base file path active at or before the given timestamp, with
+    /// the size its commit recorded for it when that commit wrote the file
+    /// (see [`HoodieCommitMetadata::base_file_size`]).
     ///
     /// Walks completed commits ≤ `timestamp` in reverse (latest-first) and
     /// returns the first recorded base-file path. This handles MOR tables
@@ -364,7 +372,7 @@ impl Table {
     pub(crate) async fn sample_base_file_path_at_or_before(
         &self,
         timestamp: &str,
-    ) -> Option<String> {
+    ) -> Option<(String, Option<u64>)> {
         let commits = self
             .timeline
             .get_completed_instants_at_or_before(timestamp)
@@ -380,7 +388,8 @@ impl Table {
             // `partition_to_write_stats` is a HashMap, so raw iteration order is
             // non-deterministic across process runs.
             if let Some(path) = parsed.iter_base_file_paths().min() {
-                return Some(path);
+                let size = parsed.base_file_size(&path);
+                return Some((path, size));
             }
         }
         None
@@ -3448,6 +3457,35 @@ mod tests {
         assert!(table.cached_estimator.get().is_none());
     }
 
+    /// The sample carries the size its commit recorded only when that commit
+    /// wrote the base file: a COW commit does, and a deltacommit that appended
+    /// a log to the file group names the base file with the log's size.
+    #[tokio::test]
+    async fn test_sample_base_file_recorded_size() -> Result<()> {
+        use hudi_test::QuickstartTripsTable;
+
+        let base = SampleTable::V9TxnsNonpartMeta.path_to_cow();
+        let table = Table::new(&base).await?;
+        let ts = table.timeline.get_latest_commit_timestamp()?;
+        let (path, size) = table.sample_base_file_path_at_or_before(&ts).await.unwrap();
+        let on_disk = std::fs::metadata(std::path::Path::new(&base).join(&path))
+            .unwrap()
+            .len();
+        assert_eq!(size, Some(on_disk), "{path}");
+
+        // The latest deltacommit only appended a log file to this base file.
+        let base = QuickstartTripsTable::V6Trips8I1U.path_to_mor_avro();
+        let table = Table::new(&base).await?;
+        let ts = table.timeline.get_latest_commit_timestamp()?;
+        let (path, size) = table.sample_base_file_path_at_or_before(&ts).await.unwrap();
+        assert_eq!(
+            path,
+            "city=san_francisco/d0304c53-6fd2-4b7a-a9d6-5ff632f79224-0_0-13-60_20250331030642808.parquet"
+        );
+        assert_eq!(size, None);
+        Ok(())
+    }
+
     /// Regression test: the slice fan-out honours
     /// `hoodie.read.file.slice.read.concurrency`.
     ///
@@ -4961,6 +4999,12 @@ mod tests {
         assert!(overlap(&commit, &mdt_properties), "{plan:#?}");
         assert!(overlap(&footer, &mdt_reads), "{plan:#?}");
         assert!(overlap(&column_stats_dir, &record_index_dir), "{plan:#?}");
+        // The sample's footer is read at the size its commit recorded, without
+        // first asking the store for it.
+        let sampled: std::collections::HashSet<&str> =
+            footer.iter().map(|r| r.path.as_str()).collect();
+        assert_eq!(sampled.len(), 1, "{plan:#?}");
+        assert_eq!(footer.len(), 2, "{plan:#?}");
         assert_eq!(hfile.len(), 1, "{plan:#?}");
         assert!(overlap(&hfile, &mdt_logs), "{plan:#?}");
         let rounds = sequential_rounds(&plan);

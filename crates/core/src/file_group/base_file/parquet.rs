@@ -160,11 +160,11 @@ impl AsyncFileReader for ObjectStoreReader {
 /// so 1.5 MiB serves such a footer in one request with room to spare. A larger
 /// footer costs one more request, as it would without the hint.
 ///
-/// Used only by the stream reads, which go on to read the file's data, and only
-/// on a file at least [`FOOTER_HINT_MIN_FILE_SIZE`] long. A footer-only open
-/// (planning-time statistics, a schema lookup) reads the footer by its length,
-/// and a smaller file would be fetched whole by the hint and then again chunk
-/// by chunk.
+/// Used by the stream reads, which go on to read the file's data, and by the
+/// row-count estimate's footer read at the size its commit recorded, and only on
+/// a file at least [`FOOTER_HINT_MIN_FILE_SIZE`] long. Any other footer-only
+/// open (a schema lookup) reads the footer by its length, and a smaller file
+/// would be fetched whole by the hint and then again chunk by chunk.
 const FOOTER_SIZE_HINT: usize = 1536 * 1024;
 
 /// The smallest file the footer hint is used on: four times the hint, so the
