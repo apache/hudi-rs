@@ -833,15 +833,21 @@ impl Table {
         filters: &[Filter],
         base_file_only: bool,
     ) -> Result<Vec<FileSlice>> {
-        self.ensure_readable_schema_history().await?;
-        Box::pin(self.get_file_slices_in_view(
-            timestamp,
-            self.timeline.create_view_as_of(timestamp),
-            filters,
-            base_file_only,
-            KeyLookup::UseIndex,
-        ))
-        .await
+        // The schema history check lists storage on its own, so it runs while
+        // the plan reads. Its refusal names the real reason a plan of such a
+        // table can fail, so it is reported ahead of the plan's own error.
+        let (history, file_slices) = futures::join!(
+            self.ensure_readable_schema_history(),
+            Box::pin(self.get_file_slices_in_view(
+                timestamp,
+                self.timeline.create_view_as_of(timestamp),
+                filters,
+                base_file_only,
+                KeyLookup::UseIndex,
+            ))
+        );
+        history?;
+        file_slices
     }
 
     /// The file slices the timeline view as of `timestamp` sees, pruned by
