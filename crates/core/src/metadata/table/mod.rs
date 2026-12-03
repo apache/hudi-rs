@@ -54,14 +54,13 @@ use crate::config::table::HudiTableConfig::{
     MetadataTableEnabled, MetadataTablePartitions, PartitionFields, TableVersion,
 };
 use crate::error::CoreError;
-use crate::expr::filter::from_str_tuples;
 use crate::metadata::METADATA_TABLE_PARTITION_FIELD;
 use crate::metadata::rollback::{RestoreMetadata, RollbackMetadata, RollbackPlan};
+use crate::storage::file_metadata::FileMetadata;
 use crate::storage::util::join_url_segments;
 use crate::table::ReadOptions;
 use crate::table::Table;
 use crate::table::builder::TableBuilder;
-use crate::table::file_pruner::FilePruner;
 use crate::table::partition::PartitionPruner;
 use crate::timeline::instant::{Action, Instant, State};
 use crate::timeline::selector::TimelineSelector;
@@ -282,24 +281,46 @@ impl Table {
         partition_pruner: &PartitionPruner,
         valid_instants: &HashSet<String>,
     ) -> Result<HashMap<String, FilesPartitionRecord>> {
+        self.fetch_files_partition_records_listed(partition_pruner, valid_instants, None)
+            .await
+    }
+
+    /// [`Self::fetch_files_partition_records`] from a listing of the `files`
+    /// partition already taken, when given.
+    pub(crate) async fn fetch_files_partition_records_listed(
+        &self,
+        partition_pruner: &PartitionPruner,
+        valid_instants: &HashSet<String>,
+        listed: Option<Vec<FileMetadata>>,
+    ) -> Result<HashMap<String, FilesPartitionRecord>> {
+        let Some((reader, file_slices)) = self.files_partition_reader(listed).await? else {
+            return Ok(HashMap::new());
+        };
+        let reader = reader.with_valid_instants(valid_instants.clone());
+
         // Non-partitioned table: directly fetch "." record
         if !partition_pruner.is_table_partitioned() {
             return self
                 .read_files_partition(
+                    &reader,
+                    &file_slices,
                     &[FilesPartitionRecord::NON_PARTITIONED_NAME],
-                    valid_instants,
                 )
                 .await;
         }
 
         // Partitioned table without filters: read all records
         if partition_pruner.is_empty() {
-            return self.read_files_partition(&[], valid_instants).await;
+            return self.read_files_partition(&reader, &file_slices, &[]).await;
         }
 
         // Partitioned table with filters: prune partitions first, then read only matching records
         let all_partitions_records = self
-            .read_files_partition(&[FilesPartitionRecord::ALL_PARTITIONS_KEY], valid_instants)
+            .read_files_partition(
+                &reader,
+                &file_slices,
+                &[FilesPartitionRecord::ALL_PARTITIONS_KEY],
+            )
             .await?;
 
         let partition_names: Vec<&str> = all_partitions_records
@@ -316,10 +337,11 @@ impl Table {
             return Ok(HashMap::new());
         }
 
-        self.read_files_partition(&pruned, valid_instants).await
+        self.read_files_partition(&reader, &file_slices, &pruned)
+            .await
     }
 
-    /// Read records from the `files` partition.
+    /// Read records from the `files` partition's `file_slices` with `reader`.
     ///
     /// If keys is empty, reads all records. Otherwise, reads only the specified keys.
     ///
@@ -327,13 +349,10 @@ impl Table {
     /// Must be called on a METADATA table instance.
     async fn read_files_partition(
         &self,
+        reader: &v2_reader::MetadataTableV2Reader,
+        file_slices: &[crate::file_group::file_slice::FileSlice],
         keys: &[&str],
-        valid_instants: &HashSet<String>,
     ) -> Result<HashMap<String, FilesPartitionRecord>> {
-        let Some((reader, file_slices)) = self.files_partition_reader().await? else {
-            return Ok(HashMap::new());
-        };
-        let reader = reader.with_valid_instants(valid_instants.clone());
         // Each slice holds a disjoint set of keys -- a metadata partition shards
         // by hashing the record key -- so the per-slice maps combine by insertion
         // with no merge rule needed. Bounded fan-out, the same ceiling the data
@@ -341,7 +360,7 @@ impl Table {
         // a table scan would.
         // Only the shards the keys route to. On a partition with ten file
         // groups a single-key lookup opens one slice, not ten.
-        let targets = routing::slices_for_keys(&file_slices, keys);
+        let targets = routing::slices_for_keys(file_slices, keys);
         let per_slice = crate::util::concurrency::bounded_in_order(
             &targets,
             self.bounded_read_concurrency_for(&targets),
@@ -411,13 +430,14 @@ impl Table {
     /// routing be checked against real file ids rather than synthetic ones.
     async fn files_partition_reader(
         &self,
+        listed: Option<Vec<FileMetadata>>,
     ) -> Result<
         Option<(
             v2_reader::MetadataTableV2Reader,
             Vec<crate::file_group::file_slice::FileSlice>,
         )>,
     > {
-        self.partition_reader(FilesPartitionRecord::PARTITION_NAME)
+        self.partition_reader_listed(FilesPartitionRecord::PARTITION_NAME, listed)
             .await
     }
 
@@ -436,33 +456,41 @@ impl Table {
             Vec<crate::file_group::file_slice::FileSlice>,
         )>,
     > {
+        self.partition_reader_listed(partition, None).await
+    }
+
+    /// [`Self::partition_reader`] from a listing of the partition already
+    /// taken, when given.
+    async fn partition_reader_listed(
+        &self,
+        partition: &str,
+        listed: Option<Vec<FileMetadata>>,
+    ) -> Result<
+        Option<(
+            v2_reader::MetadataTableV2Reader,
+            Vec<crate::file_group::file_slice::FileSlice>,
+        )>,
+    > {
         let Some(timestamp) = self.timeline.get_latest_commit_timestamp_as_option() else {
             return Ok(None);
         };
 
         let timeline_view = self.timeline.create_view_as_of(timestamp).await?;
 
-        let filters = from_str_tuples([(METADATA_TABLE_PARTITION_FIELD, "=", partition)])?;
-        let partition_schema = self.get_partition_schema().await?;
-        let partition_pruner =
-            PartitionPruner::new(&filters, &partition_schema, self.hudi_configs.as_ref())?;
-
-        // Use empty file pruner for metadata table - no column stats pruning needed
-        // Use empty schema since the pruner is empty and won't use the schema
-        let file_pruner = FilePruner::empty();
-        let table_schema = Schema::empty();
-
-        // MDT itself uses HFile base files; no estimator applies here.
-        let file_slices = self
+        let early_listing = listed.is_some();
+        let mut file_slices = self
             .file_system_view
-            .get_file_slices_by_storage_listing(
-                &partition_pruner,
-                &file_pruner,
-                &table_schema,
-                &timeline_view,
-                None,
-            )
+            .get_file_slices_of_partition(partition, &timeline_view, listed)
             .await?;
+        // A listing taken before the timeline loaded can be older than it and
+        // find the partition empty, so a partition that listing finds nothing
+        // in is listed again.
+        if file_slices.is_empty() && early_listing {
+            file_slices = self
+                .file_system_view
+                .get_file_slices_of_partition(partition, &timeline_view, None)
+                .await?;
+        }
 
         // No refusal on the slice count. `files` is one file group in practice,
         // but the partitions that shard -- record index above all -- are many by
