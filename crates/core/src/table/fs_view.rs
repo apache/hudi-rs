@@ -36,6 +36,7 @@ use crate::file_group::file_slice::FileSlice;
 use crate::metadata::table::records::FilesPartitionRecord;
 use crate::statistics::estimator::FileStatsEstimator;
 use crate::storage::Storage;
+use crate::storage::file_metadata::FileMetadata;
 use crate::table::Table;
 use crate::table::file_pruner::FilePruner;
 use crate::table::listing::FileLister;
@@ -182,16 +183,17 @@ impl FileSystemView {
         Ok(partition_to_file_groups)
     }
 
-    /// Whether a plan with `file_pruner` prunes its base files with the
-    /// metadata table's `column_stats` partition.
-    pub(crate) fn prunes_with_mdt_column_stats(
+    /// Whether a plan whose file-pruning filters reference `filter_columns`
+    /// prunes its base files with the metadata table's `column_stats`: it needs
+    /// a filter column, Parquet base files, and the partition enabled.
+    pub(crate) fn prunes_with_mdt_column_stats<'a>(
         &self,
-        file_pruner: &FilePruner,
+        mut filter_columns: impl Iterator<Item = &'a str>,
         configured_base_file_format: Option<&BaseFileFormatValue>,
     ) -> bool {
         use crate::metadata::table::records::MetadataPartitionType;
 
-        if file_pruner.is_empty() {
+        if filter_columns.next().is_none() {
             return false;
         }
         if configured_base_file_format.is_some_and(|f| !matches!(f, BaseFileFormatValue::Parquet)) {
@@ -227,7 +229,10 @@ impl FileSystemView {
         let Some(metadata_table) = metadata_table else {
             return false;
         };
-        if !self.prunes_with_mdt_column_stats(file_pruner, configured_base_file_format) {
+        if !self.prunes_with_mdt_column_stats(
+            file_pruner.referenced_columns(),
+            configured_base_file_format,
+        ) {
             return false;
         }
 
@@ -511,38 +516,35 @@ impl FileSystemView {
         Ok(Self::collect_file_slices(&file_groups, timeline_view))
     }
 
-    /// Get file slices using storage listing only.
-    ///
-    /// This method always lists files from storage, which is needed
-    /// for metadata table's own file listing flow to avoid async recursion.
-    ///
-    /// # Arguments
-    /// * `partition_pruner` - Filters which partitions to include
-    /// * `file_pruner` - Filters files based on column statistics
-    /// * `table_schema` - Table schema for statistics extraction
-    /// * `timeline_view` - The timeline view containing query context
-    pub(crate) async fn get_file_slices_by_storage_listing(
+    /// The file slices of the partition at `partition_path`, from `listed` or
+    /// else listed from storage, without first discovering the table's
+    /// partitions: one listing where discovery takes three. A metadata table's
+    /// partition path is its partition name.
+    pub(crate) async fn get_file_slices_of_partition(
         &self,
-        partition_pruner: &PartitionPruner,
-        file_pruner: &FilePruner,
-        table_schema: &Schema,
+        partition_path: &str,
         timeline_view: &TimelineView,
-        estimator: Option<&FileStatsEstimator>,
+        listed: Option<Vec<FileMetadata>>,
     ) -> Result<Vec<FileSlice>> {
-        // Pass None to force storage listing (avoids recursion for metadata table)
-        let file_groups = self
-            .load_file_groups(
-                partition_pruner,
-                file_pruner,
-                table_schema,
-                timeline_view,
-                None,
-                None,
-                estimator,
-            )
-            .await?;
-
-        Ok(Self::collect_file_slices(&file_groups, timeline_view))
+        let lister = FileLister::new(
+            self.hudi_configs.clone(),
+            self.storage.clone(),
+            PartitionPruner::empty(),
+        );
+        let file_groups = match listed {
+            Some(listed) => {
+                lister.file_groups_from_listing(partition_path, listed, timeline_view, None)?
+            }
+            None => {
+                lister
+                    .list_file_groups_for_partition(partition_path, timeline_view, None)
+                    .await?
+            }
+        };
+        Ok(Self::collect_file_slices(
+            &[(partition_path.to_string(), file_groups)],
+            timeline_view,
+        ))
     }
 }
 
@@ -1294,7 +1296,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fs_view_get_file_slices_by_storage_listing() {
+    async fn fs_view_get_file_slices_without_metadata_table_lists_storage() {
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
         let hudi_table = Table::new(base_url.path()).await.unwrap();
         let latest_timestamp = hudi_table.timeline.get_latest_commit_timestamp().unwrap();
@@ -1309,11 +1311,12 @@ mod tests {
 
         let file_slices = hudi_table
             .file_system_view
-            .get_file_slices_by_storage_listing(
+            .get_file_slices(
                 &partition_pruner,
                 &file_pruner,
                 &table_schema,
                 &timeline_view,
+                None,
                 None,
             )
             .await
@@ -1408,11 +1411,12 @@ mod tests {
 
         let all_slices = hudi_table
             .file_system_view
-            .get_file_slices_by_storage_listing(
+            .get_file_slices(
                 &PartitionPruner::empty(),
                 &FilePruner::empty(),
                 &table_schema,
                 &timeline_view,
+                None,
                 None,
             )
             .await
@@ -1430,11 +1434,12 @@ mod tests {
         .unwrap();
         let file_slices = hudi_table
             .file_system_view
-            .get_file_slices_by_storage_listing(
+            .get_file_slices(
                 &partition_pruner,
                 &FilePruner::empty(),
                 &table_schema,
                 &timeline_view,
+                None,
                 None,
             )
             .await
