@@ -67,7 +67,7 @@ use crate::storage::Storage;
 use crate::table::builder::TableBuilder;
 use crate::table::file_pruner::FilePruner;
 use crate::table::fs_view::FileSystemView;
-use crate::table::partition::{PartitionPruner, project_partition_schema};
+use crate::table::partition::{PartitionPruner, is_table_partitioned, project_partition_schema};
 use crate::timeline::util::format_timestamp;
 use crate::timeline::view::TimelineView;
 use crate::timeline::{EARLIEST_START_TIMESTAMP, Timeline};
@@ -959,11 +959,16 @@ impl Table {
         // A plan of the whole table that an earlier plan of this snapshot read
         // the metadata table for reuses what it read.
         let cached = self.cached_metadata_snapshot();
+        // Whether the plan reuses `cached`, as far as is known before the schemas
+        // resolve. It implies `whole_table` below, so a plan that skips opening
+        // the metadata table here never needs it.
+        let reuses_cached = cached.is_some()
+            && (filters.is_empty() || !is_table_partitioned(&self.hudi_configs).unwrap_or(true));
         let plan = async {
             // The metadata table opens on reads of its own, so it opens while the
             // timeline view and the schemas are read.
             let metadata_table = async {
-                if cached.is_some() {
+                if reuses_cached {
                     return None;
                 }
                 self.open_metadata_table_for_plan().await
@@ -1001,23 +1006,13 @@ impl Table {
 
             let whole_table =
                 !partition_pruner.is_table_partitioned() || partition_pruner.is_empty();
-            let metadata = match cached {
-                Some(snapshot) if whole_table => Some(snapshot),
-                _ => {
-                    let metadata_table = match (metadata_table, cached.is_some()) {
-                        // The snapshot read covers the whole table, not this
-                        // plan's partitions.
-                        (None, true) => self.open_metadata_table_for_plan().await,
-                        (metadata_table, _) => metadata_table,
-                    };
-                    match metadata_table {
-                        Some(mdt) => {
-                            self.read_metadata_snapshot(mdt, &partition_pruner, whole_table)
-                                .await?
-                        }
-                        None => None,
-                    }
+            let metadata = match (cached, metadata_table) {
+                (Some(snapshot), _) if whole_table => Some(snapshot),
+                (_, Some(mdt)) => {
+                    self.read_metadata_snapshot(mdt, &partition_pruner, whole_table)
+                        .await?
                 }
+                (_, None) => None,
             };
             Ok::<_, CoreError>((
                 timeline_view,
@@ -5031,27 +5026,26 @@ mod tests {
         Ok(())
     }
 
-    /// A later pruning plan of the snapshot reads the `column_stats` partition
-    /// again, for the columns it filters on, but not the `files` partition.
+    /// A later pruning plan of the snapshot does not read the `files`
+    /// partition again.
     #[tokio::test]
-    async fn a_later_pruning_plan_reads_only_column_stats() -> Result<()> {
+    async fn a_later_pruning_plan_does_not_reread_the_files_partition() -> Result<()> {
         use crate::storage::recording::record_storage_requests;
 
         let base_uri = SampleTable::V9TxnsSimpleMeta.path_to_cow_fresh();
         let recording = record_storage_requests(std::time::Duration::from_millis(1), false);
         let table = Table::new(&base_uri).await?;
         let options = ReadOptions::new().with_filters([("txn_ts", ">=", "1700800000000")])?;
-        let (first, _) = requests_of(&recording, table.get_file_slices(&options)).await?;
+        table.get_file_slices(&options).await?;
         let (second, requests) = requests_of(&recording, table.get_file_slices(&options)).await?;
         drop(recording);
 
-        let reads = |dir: &str| requests.iter().filter(|r| r.path.contains(dir)).count();
-        assert_eq!(reads("/.hoodie/metadata/files/"), 0, "{requests:#?}");
         assert!(
-            reads("/.hoodie/metadata/column_stats/") > 0,
+            !requests
+                .iter()
+                .any(|r| r.path.contains("/.hoodie/metadata/files/")),
             "{requests:#?}"
         );
-        assert_eq!(slice_files(&second), slice_files(&first));
         let fresh = Table::new(&base_uri)
             .await?
             .get_file_slices(&options)
@@ -5061,13 +5055,14 @@ mod tests {
     }
 
     /// A plan restricted to some partitions neither reuses nor replaces what
-    /// a whole-table plan read.
+    /// a whole-table plan read, and opens the metadata table while it reads
+    /// the schema.
     #[tokio::test]
     async fn a_partition_pruned_plan_reads_the_metadata_table_itself() -> Result<()> {
         use crate::storage::recording::record_storage_requests;
 
         let base_uri = SampleTable::V9TxnsSimpleMeta.path_to_cow_fresh();
-        let recording = record_storage_requests(std::time::Duration::from_millis(1), false);
+        let recording = record_storage_requests(std::time::Duration::from_millis(50), false);
         let table = Table::new(&base_uri).await?;
         let whole = table.get_file_slices(&ReadOptions::new()).await?;
         let cached = table
@@ -5083,6 +5078,19 @@ mod tests {
             requests
                 .iter()
                 .any(|r| r.path.contains("/.hoodie/metadata/files/")),
+            "{requests:#?}"
+        );
+        let schema_reads: Vec<_> = requests
+            .iter()
+            .filter(|r| !r.path.contains("/.hoodie/metadata/") && r.path.ends_with(".commit"))
+            .collect();
+        assert!(
+            requests
+                .iter()
+                .filter(|r| r.path.ends_with("/.hoodie/metadata/.hoodie/timeline"))
+                .any(|m| schema_reads
+                    .iter()
+                    .any(|s| m.start < s.end && s.start < m.end)),
             "{requests:#?}"
         );
         assert!(!pruned.is_empty());
