@@ -1373,63 +1373,199 @@ pub(crate) async fn load_column_stats_records(
     if wanted.is_empty() {
         return Ok(HashMap::new());
     }
+    let (base_paths, log_paths) = column_stats_slices(storage.as_ref(), mdt_timeline).await?;
+    let sorted_keys = sorted_keys(wanted);
+
+    // The keys are known, so each base is looked up as soon as it is read and
+    // dropped before the next: bases are read whole, and only one is held at a
+    // time. They overlap the log fetch, not each other. Every base merges
+    // before any log block, in slice order.
+    let read_bases = async {
+        let mut merged: HashMap<String, ColumnStatsMetadata> = HashMap::new();
+        for base in &base_paths {
+            let (reader, schema) = open_column_stats_base(storage.as_ref(), base).await?;
+            merge_column_stats_base(&mut merged, wanted, &sorted_keys, base, reader, schema)?;
+        }
+        Ok(merged)
+    };
+    let read_logs = read_column_stats_logs(
+        &storage,
+        &hudi_configs,
+        log_paths,
+        valid_instants,
+        log_read_concurrency,
+    );
+    let (mut merged, log_groups) = futures::future::try_join(read_bases, read_logs).await?;
+    merge_column_stats_logs(&mut merged, wanted, &log_groups)?;
+    Ok(merged)
+}
+
+/// The base and log files of the latest `column_stats` slices, fenced as in
+/// [`mdt_partition_latest_slices_fenced`].
+async fn column_stats_slices(
+    storage: &Storage,
+    mdt_timeline: Option<&crate::timeline::Timeline>,
+) -> Result<(Vec<String>, Vec<String>)> {
     let partition = MetadataPartitionType::ColumnStats.partition_name();
     let mut base_paths = Vec::new();
     let mut log_paths = Vec::new();
     for (_, base, logs) in
-        mdt_partition_latest_slices_fenced(storage.as_ref(), partition, mdt_timeline).await?
+        mdt_partition_latest_slices_fenced(storage, partition, mdt_timeline).await?
     {
         base_paths.extend(base);
         log_paths.extend(logs);
     }
+    Ok((base_paths, log_paths))
+}
 
+fn sorted_keys(wanted: &HashMap<String, (String, String)>) -> Vec<&str> {
     let mut sorted_keys: Vec<&str> = wanted.keys().map(String::as_str).collect();
     sorted_keys.sort_unstable();
+    sorted_keys
+}
 
-    // Bases are read whole, so one at a time: they overlap the log fetch, not
-    // each other. Every base merges before any log block, in slice order.
-    let read_bases = async {
-        let mut merged: HashMap<String, ColumnStatsMetadata> = HashMap::new();
-        for base in &base_paths {
-            let mut reader = HFileReader::open(storage.as_ref(), base)
-                .await
-                .map_err(|e| {
-                    crate::error::CoreError::HFile(format!("failed to open {base}: {e:?}"))
-                })?;
-            let schema = reader
-                .get_avro_schema()
-                .map_err(|e| {
-                    crate::error::CoreError::HFile(format!("failed to read {base}: {e:?}"))
-                })?
-                .cloned();
-            let records = reader.lookup_records(&sorted_keys).map_err(|e| {
-                crate::error::CoreError::HFile(format!("failed to read {base}: {e:?}"))
-            })?;
-            for (_, record) in records {
-                let Some(record) = record else { continue };
-                apply_column_stats_record(&mut merged, wanted, &record, schema.as_ref())?;
-            }
-        }
-        Ok(merged)
-    };
-    let read_logs = async {
-        if log_paths.is_empty() {
-            return Ok(Vec::new());
-        }
-        // Only log blocks from instants in the caller's valid set are trusted
-        // (Java getValidInstantTimestamps); orphan MDT commits are skipped.
-        let scanner = LogFileScanner::new(hudi_configs.clone(), storage.clone())
-            .with_read_concurrency(log_read_concurrency);
-        let range = InstantRange::exact_match(valid_instants.iter().cloned(), "UTC");
-        scanner.scan_hfile_records(log_paths, &range).await
-    };
-    let (mut merged, log_groups) = futures::future::try_join(read_bases, read_logs).await?;
+async fn open_column_stats_base(
+    storage: &Storage,
+    base: &str,
+) -> Result<(HFileReader, Option<apache_avro::Schema>)> {
+    let reader = HFileReader::open(storage, base)
+        .await
+        .map_err(|e| crate::error::CoreError::HFile(format!("failed to open {base}: {e:?}")))?;
+    let schema = reader
+        .get_avro_schema()
+        .map_err(|e| crate::error::CoreError::HFile(format!("failed to read {base}: {e:?}")))?
+        .cloned();
+    Ok((reader, schema))
+}
+
+fn merge_column_stats_base(
+    merged: &mut HashMap<String, ColumnStatsMetadata>,
+    wanted: &HashMap<String, (String, String)>,
+    sorted_keys: &[&str],
+    base: &str,
+    mut reader: HFileReader,
+    schema: Option<apache_avro::Schema>,
+) -> Result<()> {
+    let records = reader
+        .lookup_records(sorted_keys)
+        .map_err(|e| crate::error::CoreError::HFile(format!("failed to read {base}: {e:?}")))?;
+    for (_, record) in records {
+        let Some(record) = record else { continue };
+        apply_column_stats_record(merged, wanted, &record, schema.as_ref())?;
+    }
+    Ok(())
+}
+
+async fn read_column_stats_logs(
+    storage: &std::sync::Arc<Storage>,
+    hudi_configs: &std::sync::Arc<crate::config::HudiConfigs>,
+    log_paths: Vec<String>,
+    valid_instants: &std::collections::HashSet<String>,
+    log_read_concurrency: usize,
+) -> Result<Vec<HFileRecordGroup>> {
+    if log_paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Only log blocks from instants in the caller's valid set are trusted
+    // (Java getValidInstantTimestamps); orphan MDT commits are skipped.
+    let scanner = LogFileScanner::new(hudi_configs.clone(), storage.clone())
+        .with_read_concurrency(log_read_concurrency);
+    let range = InstantRange::exact_match(valid_instants.iter().cloned(), "UTC");
+    scanner.scan_hfile_records(log_paths, &range).await
+}
+
+fn merge_column_stats_logs(
+    merged: &mut HashMap<String, ColumnStatsMetadata>,
+    wanted: &HashMap<String, (String, String)>,
+    log_groups: &[HFileRecordGroup],
+) -> Result<()> {
     for HFileRecordGroup { schema, records } in log_groups {
-        for record in &records {
-            apply_column_stats_record(&mut merged, wanted, record, schema.as_deref())?;
+        for record in records {
+            apply_column_stats_record(merged, wanted, record, schema.as_deref())?;
         }
     }
-    Ok(merged)
+    Ok(())
+}
+
+/// The latest slices of the metadata table's `column_stats` partition, read
+/// before the keys to look up are known: every base HFile opened and every log
+/// block of a valid instant scanned. Looking keys up reads nothing more.
+///
+/// It holds every base at once until the one lookup it serves, which releases
+/// each as it is done with it, so its peak memory is the sum of the partition's
+/// base files rather than the largest one. A caller that already knows its keys
+/// uses [`load_column_stats_records`] instead.
+pub(crate) struct ColumnStatsSource {
+    read: std::sync::Mutex<Option<ReadColumnStats>>,
+}
+
+struct ReadColumnStats {
+    /// Each base with its path and schema, in slice order.
+    bases: Vec<(String, HFileReader, Option<apache_avro::Schema>)>,
+    logs: Vec<HFileRecordGroup>,
+}
+
+impl ColumnStatsSource {
+    /// See [`load_column_stats_records`] for the arguments.
+    pub(crate) async fn read(
+        storage: std::sync::Arc<Storage>,
+        hudi_configs: std::sync::Arc<crate::config::HudiConfigs>,
+        valid_instants: &std::collections::HashSet<String>,
+        mdt_timeline: Option<&crate::timeline::Timeline>,
+        log_read_concurrency: usize,
+    ) -> Result<Self> {
+        let (base_paths, log_paths) = column_stats_slices(storage.as_ref(), mdt_timeline).await?;
+
+        // Bases are read whole, so one at a time: they overlap the log fetch,
+        // not each other.
+        let read_bases = async {
+            let mut bases = Vec::with_capacity(base_paths.len());
+            for base in base_paths {
+                let (reader, schema) = open_column_stats_base(storage.as_ref(), &base).await?;
+                bases.push((base, reader, schema));
+            }
+            Ok(bases)
+        };
+        let read_logs = read_column_stats_logs(
+            &storage,
+            &hudi_configs,
+            log_paths,
+            valid_instants,
+            log_read_concurrency,
+        );
+        let (bases, logs) = futures::future::try_join(read_bases, read_logs).await?;
+        Ok(Self {
+            read: std::sync::Mutex::new(Some(ReadColumnStats { bases, logs })),
+        })
+    }
+
+    /// The merged stats of the `wanted` keys: every base merges before any log
+    /// block, in slice order. A source serves one lookup; a second fails.
+    pub(crate) fn lookup(
+        &self,
+        wanted: &HashMap<String, (String, String)>,
+    ) -> Result<HashMap<String, ColumnStatsMetadata>> {
+        let read = self
+            .read
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .ok_or_else(|| {
+                crate::error::CoreError::MetadataTable(
+                    "the column_stats partition read was already looked up".to_string(),
+                )
+            })?;
+        let mut merged: HashMap<String, ColumnStatsMetadata> = HashMap::new();
+        if wanted.is_empty() {
+            return Ok(merged);
+        }
+        let sorted_keys = sorted_keys(wanted);
+        for (base, reader, schema) in read.bases {
+            merge_column_stats_base(&mut merged, wanted, &sorted_keys, &base, reader, schema)?;
+        }
+        merge_column_stats_logs(&mut merged, wanted, &read.logs)?;
+        Ok(merged)
+    }
 }
 
 fn apply_column_stats_record(
