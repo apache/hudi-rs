@@ -247,17 +247,22 @@ impl Table {
             let dir = format!(".hoodie/metadata/{partition}");
             async move { storage.list_files(Some(&dir)).await.ok() }
         };
-        let column_stats = MetadataPartitionType::ColumnStats.partition_name();
-        let may_prune = base_file_only
-            && !filters.is_empty()
-            && self
-                .get_metadata_table_partitions()
-                .iter()
-                .any(|p| p == column_stats);
+        // The read's file pruner also drops filters the table schema cannot
+        // bind, which is not read yet, so this may list for a plan that then
+        // does not prune.
+        let may_prune = base_file_only && {
+            let partition_fields = self.partition_field_names().unwrap_or_default();
+            self.file_system_view.may_prune_with_mdt_column_stats(
+                filters
+                    .iter()
+                    .map(|f| f.field.as_str())
+                    .filter(|field| !partition_fields.iter().any(|p| p == field)),
+            )
+        };
         let (files, column_stats) =
             futures::join!(list(FilesPartitionRecord::PARTITION_NAME), async {
                 if may_prune {
-                    list(column_stats).await
+                    list(MetadataPartitionType::ColumnStats.partition_name()).await
                 } else {
                     None
                 }
@@ -786,29 +791,41 @@ impl Table {
     /// For regular tables, returns the partition fields with their actual data types
     /// derived from the table schema.
     pub async fn get_partition_schema(&self) -> Result<Schema> {
-        if self.is_metadata_table() {
+        if let Some(field) = self.partition_path_field()? {
             return Ok(Schema::new(vec![Field::new(
-                METADATA_TABLE_PARTITION_FIELD,
+                field,
                 arrow_schema::DataType::Utf8,
                 false,
             )]));
+        }
+
+        let schema = self.get_schema().await?;
+        project_partition_schema(&schema, &self.partition_field_names()?)
+    }
+
+    /// The single string field a table partitions by when its partition path
+    /// is not a projection of data columns.
+    fn partition_path_field(&self) -> Result<Option<&'static str>> {
+        if self.is_metadata_table() {
+            return Ok(Some(METADATA_TABLE_PARTITION_FIELD));
         }
 
         // Timestamp-based keygen: the source field is transformed into partition path
         // strings, so use a single _hoodie_partition_path field.
         if is_timestamp_based_keygen(&self.hudi_configs)? {
-            return Ok(Schema::new(vec![Field::new(
-                MetaField::PartitionPath.as_ref(),
-                arrow_schema::DataType::Utf8,
-                false,
-            )]));
+            return Ok(Some(MetaField::PartitionPath.as_ref()));
         }
 
-        let partition_field_names: Vec<String> =
-            self.hudi_configs.get_or_default(PartitionFields).into();
+        Ok(None)
+    }
 
-        let schema = self.get_schema().await?;
-        project_partition_schema(&schema, &partition_field_names)
+    /// The names of the [`Self::get_partition_schema`] fields, which need no
+    /// read of the table schema.
+    fn partition_field_names(&self) -> Result<Vec<String>> {
+        Ok(match self.partition_path_field()? {
+            Some(field) => vec![field.to_string()],
+            None => self.hudi_configs.get_or_default(PartitionFields).into(),
+        })
     }
 
     /// Get the [Timeline] of the table.
@@ -5048,17 +5065,20 @@ mod tests {
     #[tokio::test]
     async fn a_pruning_plan_lists_metadata_partitions_while_the_metadata_table_opens() -> Result<()>
     {
+        use crate::config::read::HudiReadConfig;
         use crate::expr::filter::from_str_tuples;
         use crate::storage::recording::{Request, RequestKind, record_storage_requests};
         use crate::table::fs_view::MetadataListing;
+        use hudi_test::TableFormat;
 
+        /// The base files of `slices`: a plan that prunes with `column_stats`
+        /// reads base files only.
         fn slice_files(slices: &[FileSlice]) -> Vec<String> {
             let mut files: Vec<String> = slices
                 .iter()
-                .map(|fs| {
-                    let base = fs.base_file.as_ref().map(|b| b.file_name());
-                    let logs: Vec<String> = fs.log_files.iter().map(|l| l.file_name()).collect();
-                    format!("{}/{base:?}/{logs:?}", fs.partition_path)
+                .filter_map(|fs| {
+                    let base = fs.base_file.as_ref()?;
+                    Some(format!("{}/{}", fs.partition_path, base.file_name()))
                 })
                 .collect();
             files.sort();
@@ -5101,11 +5121,40 @@ mod tests {
         }
 
         let txn_ts = ("txn_ts", ">=", "1700800000000");
-        for filters in [vec![txn_ts], vec![txn_ts, ("region", "!=", "eu")]] {
-            let base_uri = SampleTable::V9TxnsSimpleMeta.path_to_cow_fresh();
+        let snapshot = ReadOptions::new();
+        let read_optimized = ReadOptions::new()
+            .with_hudi_option(HudiReadConfig::UseReadOptimizedMode.as_ref(), "true");
+        for (sample, format, read, filters) in [
+            (
+                SampleTable::V9TxnsSimpleMeta,
+                TableFormat::Cow,
+                &snapshot,
+                vec![txn_ts],
+            ),
+            (
+                SampleTable::V9TxnsSimpleMeta,
+                TableFormat::Cow,
+                &snapshot,
+                vec![txn_ts, ("region", "!=", "eu")],
+            ),
+            (
+                SampleTable::V9TxnsSimpleMeta,
+                TableFormat::MorAvro,
+                &read_optimized,
+                vec![txn_ts],
+            ),
+            (
+                SampleTable::V9TxnsNonpartMeta,
+                TableFormat::Cow,
+                &snapshot,
+                vec![("txn_ts", ">=", "1700650000000")],
+            ),
+        ] {
+            let filters_desc = format!("{sample:?} {format:?} {filters:?}");
+            let base_uri = sample.path_fresh(format);
             let recording = record_storage_requests(std::time::Duration::from_millis(50), false);
             let table = Table::new(&base_uri).await?;
-            let options = ReadOptions::new().with_filters(filters.clone())?;
+            let options = read.clone().with_filters(filters.clone())?;
             let plan_start = std::time::Instant::now();
             let file_slices = table.get_file_slices(&options).await?;
             let plan: Vec<Request> = recording
@@ -5124,12 +5173,12 @@ mod tests {
             };
             let files_listings = listings_of("files");
             let column_stats_listings = listings_of("column_stats");
-            assert_eq!(files_listings.len(), 1, "{filters:?}: {plan:#?}");
-            assert_eq!(column_stats_listings.len(), 1, "{filters:?}: {plan:#?}");
+            assert_eq!(files_listings.len(), 1, "{filters_desc}: {plan:#?}");
+            assert_eq!(column_stats_listings.len(), 1, "{filters_desc}: {plan:#?}");
             assert!(
                 plan.iter().any(|r| r.kind == RequestKind::Get
                     && r.path.contains("/.hoodie/metadata/column_stats/")),
-                "the plan must prune with column_stats: {filters:?}: {plan:#?}"
+                "the plan must prune with column_stats: {filters_desc}: {plan:#?}"
             );
             let mdt_properties: Vec<&Request> = plan
                 .iter()
@@ -5145,20 +5194,66 @@ mod tests {
                     .all(|l| mdt_properties
                         .iter()
                         .any(|p| l.start < p.end && p.start < l.end)),
-                "{filters:?}: {plan:#?}"
+                "{filters_desc}: {plan:#?}"
             );
 
-            let unfiltered = table.get_file_slices(&ReadOptions::new()).await?;
+            let unfiltered = table.get_file_slices(read).await?;
             assert!(
                 !file_slices.is_empty() && file_slices.len() < unfiltered.len(),
-                "the filters must prune some files but not all: {filters:?}"
+                "the filters must prune some files but not all: {filters_desc}"
             );
             let expected =
                 plan_without_listings(&table, &from_str_tuples(filters.clone())?).await?;
             assert_eq!(
                 slice_files(&file_slices),
                 slice_files(&expected),
-                "{filters:?}"
+                "{filters_desc}"
+            );
+        }
+        Ok(())
+    }
+
+    /// A plan whose read cannot prune with `column_stats` does not list it: one
+    /// filtered only on partition columns, `_hoodie_partition_path` under a
+    /// timestamp-based key generator among them, or one over non-Parquet base
+    /// files.
+    #[tokio::test]
+    async fn a_plan_that_cannot_prune_with_column_stats_does_not_list_it() -> Result<()> {
+        use crate::storage::recording::{Request, RequestKind, record_storage_requests};
+
+        for (sample, filter) in [
+            (SampleTable::V9TxnsSimpleMeta, ("region", "!=", "eu")),
+            (
+                SampleTable::V9TimebasedkeygenNonhivestyle,
+                (MetaField::PartitionPath.as_ref(), "!=", "x"),
+            ),
+            (SampleTable::V9LanceTxnsSimple, ("txn_ts", ">=", "0")),
+        ] {
+            let recording = record_storage_requests(std::time::Duration::from_millis(50), false);
+            let table = Table::new(&sample.path_to_cow_fresh()).await?;
+            let options = ReadOptions::new().with_filters([filter])?;
+            let plan_start = std::time::Instant::now();
+            let file_slices = table.get_file_slices(&options).await?;
+            let plan: Vec<Request> = recording
+                .log
+                .requests()
+                .into_iter()
+                .filter(|r| r.start >= plan_start)
+                .collect();
+            drop(recording);
+
+            assert!(!file_slices.is_empty(), "{sample:?}");
+            assert!(
+                plan.iter()
+                    .any(|r| r.kind == RequestKind::List
+                        && r.path.ends_with(".hoodie/metadata/files")),
+                "the plan must list through the metadata table: {sample:?}: {plan:#?}"
+            );
+            assert!(
+                !plan
+                    .iter()
+                    .any(|r| r.path.contains(".hoodie/metadata/column_stats")),
+                "{sample:?}: {plan:#?}"
             );
         }
         Ok(())
