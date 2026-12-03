@@ -86,6 +86,8 @@ struct Recorder {
     log: Arc<RequestLog>,
     delay: Duration,
     fail_next_list: Arc<AtomicBool>,
+    /// When set, only a LIST of a path ending in it can fail.
+    fail_list_of: Option<Arc<str>>,
     first_list_hook: Option<Arc<FirstListHook>>,
     floor_get_last_modified: bool,
 }
@@ -124,7 +126,16 @@ impl Drop for RecordingGuard {
 /// Recording is per thread, so the test must run on a current-thread runtime,
 /// which `#[tokio::test]` is by default.
 pub(crate) fn record_storage_requests(delay: Duration, fail_first_list: bool) -> RecordingGuard {
-    install(delay, fail_first_list, None, false)
+    install(delay, fail_first_list, None, None, false)
+}
+
+/// [`record_storage_requests`], failing the first LIST of a path ending in
+/// `path_suffix` and no other.
+pub(crate) fn record_storage_requests_failing_first_list_of(
+    delay: Duration,
+    path_suffix: &str,
+) -> RecordingGuard {
+    install(delay, true, Some(path_suffix.into()), None, false)
 }
 
 /// [`record_storage_requests`], also holding every GET until the first LIST
@@ -140,12 +151,19 @@ pub(crate) fn record_storage_requests_around_first_list(
         hook: Mutex::new(Some(Box::new(hook))),
         gets_released: tokio::sync::Semaphore::new(0),
     };
-    install(delay, false, Some(Arc::new(hook)), floor_get_last_modified)
+    install(
+        delay,
+        false,
+        None,
+        Some(Arc::new(hook)),
+        floor_get_last_modified,
+    )
 }
 
 fn install(
     delay: Duration,
     fail_first_list: bool,
+    fail_list_of: Option<Arc<str>>,
     first_list_hook: Option<Arc<FirstListHook>>,
     floor_get_last_modified: bool,
 ) -> RecordingGuard {
@@ -155,6 +173,7 @@ fn install(
             log: log.clone(),
             delay,
             fail_next_list: Arc::new(AtomicBool::new(fail_first_list)),
+            fail_list_of,
             first_list_hook,
             floor_get_last_modified,
         })
@@ -246,7 +265,10 @@ impl ObjectStore for RecordingObjectStore {
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
         let start = Instant::now();
         tokio::time::sleep(self.recorder.delay).await;
-        let result = if self.recorder.fail_next_list.swap(false, Ordering::SeqCst) {
+        let fails = self.recorder.fail_list_of.as_deref().is_none_or(|suffix| {
+            prefix.is_some_and(|p| p.as_ref().trim_end_matches('/').ends_with(suffix))
+        }) && self.recorder.fail_next_list.swap(false, Ordering::SeqCst);
+        let result = if fails {
             Err(object_store::Error::Generic {
                 store: "RecordingObjectStore",
                 source: "injected LIST failure".into(),

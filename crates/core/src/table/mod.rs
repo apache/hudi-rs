@@ -252,7 +252,8 @@ impl Table {
     /// List the metadata table partitions a plan reads, which needs no read of
     /// the metadata table, so it runs while the metadata table opens: `files`,
     /// and `column_stats` for a plan that may prune with it. A failed listing
-    /// is left for the read to take again.
+    /// is left for the read to take again, as is a `files` listing that finds
+    /// the partition empty.
     async fn list_metadata_partitions_for_plan(
         &self,
         filters: &[Filter],
@@ -260,7 +261,9 @@ impl Table {
     ) -> MetadataPartitionListings {
         use crate::metadata::table::records::{FilesPartitionRecord, MetadataPartitionType};
 
-        if !self.is_metadata_table_enabled() {
+        // Without declared partitions the metadata table does not open, so the
+        // plan lists storage and a listing taken here goes unused.
+        if !self.is_metadata_table_enabled() || self.get_metadata_table_partitions().is_empty() {
             return MetadataPartitionListings::default();
         }
         let storage = &self.file_system_view.storage;
@@ -1071,7 +1074,7 @@ impl Table {
                             mdt.fetch_files_partition_records_listed(
                                 &partition_pruner,
                                 &valid_instants,
-                                files_listing.as_deref(),
+                                files_listing,
                             ),
                             column_stats,
                         )
@@ -5301,6 +5304,129 @@ mod tests {
                 "{filters_desc}"
             );
         }
+        Ok(())
+    }
+
+    /// The base and log file names of `slices`, sorted, to compare two plans.
+    fn plan_file_names(slices: &[FileSlice]) -> Vec<String> {
+        let mut names: Vec<String> = slices
+            .iter()
+            .flat_map(|fs| {
+                fs.base_file
+                    .iter()
+                    .map(|b| b.file_name())
+                    .chain(fs.log_files.iter().map(|l| l.file_name()))
+            })
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// A failed early `files` listing leaves the read to list the partition
+    /// itself, and the plan is the one an unfailed listing gives.
+    #[tokio::test]
+    async fn a_plan_lists_files_again_when_the_early_listing_fails() -> Result<()> {
+        use crate::storage::recording::{
+            RequestKind, record_storage_requests_failing_first_list_of,
+        };
+
+        let base_uri = SampleTable::V9TxnsNonpartMeta.path_to_cow();
+        let recording = record_storage_requests_failing_first_list_of(
+            std::time::Duration::ZERO,
+            ".hoodie/metadata/files",
+        );
+        let table = Table::new(&base_uri).await?;
+        let file_slices = table.get_file_slices(&ReadOptions::new()).await?;
+        let files_listings = recording
+            .log
+            .requests()
+            .into_iter()
+            .filter(|r| r.kind == RequestKind::List && r.path.ends_with(".hoodie/metadata/files"))
+            .count();
+        drop(recording);
+
+        assert!(table.cached_metadata_table.initialized());
+        assert_eq!(files_listings, 2, "the failed early listing and the read's");
+        let expected = Table::new(&base_uri)
+            .await?
+            .get_file_slices(&ReadOptions::new())
+            .await?;
+        assert!(!expected.is_empty());
+        assert_eq!(plan_file_names(&file_slices), plan_file_names(&expected));
+        Ok(())
+    }
+
+    /// An early `files` listing that finds the partition empty, as one taken
+    /// while the metadata table is rebuilt can, is listed again rather than read
+    /// as an empty table.
+    #[tokio::test]
+    async fn an_empty_early_files_listing_is_listed_again() -> Result<()> {
+        fn files_of(
+            records: &HashMap<String, crate::metadata::table::records::FilesPartitionRecord>,
+        ) -> Vec<String> {
+            let mut files: Vec<String> = records
+                .iter()
+                .flat_map(|(key, record)| record.files.keys().map(move |f| format!("{key}/{f}")))
+                .collect();
+            files.sort();
+            files
+        }
+
+        let table = Table::new(&SampleTable::V9TxnsNonpartMeta.path_to_cow()).await?;
+        let mdt = table.metadata_table_now().await?;
+        let valid_instants = table.valid_instant_timestamps(&mdt).await?;
+        let partition_pruner = PartitionPruner::empty();
+        let expected = mdt
+            .fetch_files_partition_records(&partition_pruner, &valid_instants)
+            .await?;
+        let from_empty_listing = mdt
+            .fetch_files_partition_records_listed(
+                &partition_pruner,
+                &valid_instants,
+                Some(Vec::new()),
+            )
+            .await?;
+        assert!(!files_of(&expected).is_empty());
+        assert_eq!(files_of(&from_empty_listing), files_of(&expected));
+        Ok(())
+    }
+
+    /// With the metadata table enabled but no partition declared, the metadata
+    /// table does not open and the plan lists storage, so it does not list
+    /// `files` ahead of a read that will not take the listing.
+    #[tokio::test]
+    async fn a_plan_without_declared_metadata_partitions_does_not_list_files() -> Result<()> {
+        use crate::storage::recording::{RequestKind, record_storage_requests};
+
+        let base_uri = SampleTable::V9TxnsNonpartMeta.path_to_cow_fresh();
+        let properties_path = std::path::Path::new(&base_uri).join(".hoodie/hoodie.properties");
+        let properties: String = std::fs::read_to_string(&properties_path)
+            .unwrap()
+            .lines()
+            .filter(|line| !line.starts_with("hoodie.table.metadata.partitions"))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        std::fs::write(&properties_path, properties).unwrap();
+
+        let recording = record_storage_requests(std::time::Duration::ZERO, false);
+        let table = Table::new_with_options(
+            &base_uri,
+            [(HudiTableConfig::MetadataTableEnabled.as_ref(), "true")],
+        )
+        .await?;
+        assert!(table.is_metadata_table_enabled());
+        assert!(table.get_metadata_table_partitions().is_empty());
+        let file_slices = table.get_file_slices(&ReadOptions::new()).await?;
+        let files_listings = recording
+            .log
+            .requests()
+            .into_iter()
+            .filter(|r| r.kind == RequestKind::List && r.path.ends_with(".hoodie/metadata/files"))
+            .count();
+        drop(recording);
+
+        assert!(!file_slices.is_empty());
+        assert_eq!(files_listings, 0);
         Ok(())
     }
 
