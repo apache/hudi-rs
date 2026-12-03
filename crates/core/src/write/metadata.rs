@@ -2139,11 +2139,12 @@ mod tests {
     }
 
     /// Keys with records in a base and in several logs merge in slice order,
-    /// whatever order the files are fetched in: a tombstone wins over the
-    /// records before it and yields to the ones after it, and non-tight ranges
-    /// union.
+    /// whatever order the files are fetched in, through both the streaming
+    /// load and a [`ColumnStatsSource`]: every base before any log, a
+    /// tombstone wins over the records before it and yields to the ones after
+    /// it, a tight-bound log replaces a wider base, and non-tight ranges union.
     #[tokio::test]
-    async fn test_load_column_stats_records_merges_in_slice_order() {
+    async fn test_column_stats_lookups_merge_in_slice_order() {
         fn stats(range: Option<(i64, i64)>, tight: bool) -> ColumnStatsMetadata {
             ColumnStatsMetadata {
                 file_name: "f.parquet".to_string(),
@@ -2203,6 +2204,7 @@ mod tests {
                 hfile(&[
                     ("key0", stats(Some((1, 5)), false)),
                     ("key1", stats(Some((1, 5)), false)),
+                    ("key3", stats(Some((1, 9)), false)),
                 ]),
             ),
             (
@@ -2212,6 +2214,7 @@ mod tests {
                     &[
                         ("key0", stats(Some((8, 9)), false)),
                         ("key1", stats(None, false)),
+                        ("key3", stats(Some((3, 4)), true)),
                     ],
                 ),
             ),
@@ -2249,7 +2252,7 @@ mod tests {
         }
         let storage =
             Storage::new_with_base_url(url::Url::from_directory_path(dir.path()).unwrap()).unwrap();
-        let wanted: HashMap<String, (String, String)> = ["key0", "key1", "key2"]
+        let wanted: HashMap<String, (String, String)> = ["key0", "key1", "key2", "key3"]
             .into_iter()
             .map(|key| (key.to_string(), (String::new(), String::new())))
             .collect();
@@ -2258,7 +2261,7 @@ mod tests {
 
         let configs = std::sync::Arc::new(crate::config::HudiConfigs::empty());
         for concurrency in [1, 4] {
-            let merged = load_column_stats_records(
+            let loaded = load_column_stats_records(
                 storage.clone(),
                 configs.clone(),
                 &wanted,
@@ -2268,18 +2271,38 @@ mod tests {
             )
             .await
             .unwrap();
-            let range = |key: &str| {
-                let stats = &merged[key];
-                (
-                    stats.is_deleted,
-                    stats.min_value.clone(),
-                    stats.max_value.clone(),
-                )
-            };
-            let long = |v: i64| Some(ColumnStatValue::Long(v));
-            assert_eq!(range("key0"), (false, long(0), long(9)), "{concurrency}");
-            assert_eq!(range("key1"), (false, long(7), long(8)), "{concurrency}");
-            assert!(range("key2").0, "{concurrency}: the later tombstone wins");
+            let looked_up = ColumnStatsSource::read(
+                storage.clone(),
+                configs.clone(),
+                &valid_instants,
+                None,
+                concurrency,
+                None,
+            )
+            .await
+            .unwrap()
+            .lookup(&wanted)
+            .unwrap();
+            for (path, merged) in [("load", &loaded), ("source", &looked_up)] {
+                let range = |key: &str| {
+                    let stats = &merged[key];
+                    (
+                        stats.is_deleted,
+                        stats.min_value.clone(),
+                        stats.max_value.clone(),
+                    )
+                };
+                let long = |v: i64| Some(ColumnStatValue::Long(v));
+                let case = format!("{path}, concurrency {concurrency}");
+                assert_eq!(range("key0"), (false, long(0), long(9)), "{case}");
+                assert_eq!(range("key1"), (false, long(7), long(8)), "{case}");
+                assert!(range("key2").0, "{case}: the later tombstone wins");
+                assert_eq!(
+                    range("key3"),
+                    (false, long(3), long(4)),
+                    "{case}: the tight-bound log replaces the wider base"
+                );
+            }
         }
     }
 
