@@ -123,8 +123,7 @@ pub struct Table {
 #[derive(Debug)]
 pub(crate) struct MetadataSnapshot {
     /// The data timeline listing the reads were fenced by.
-    latest: Option<String>,
-    pending: HashSet<String>,
+    listed: Arc<crate::timeline::ListedInstants>,
     table: Table,
     valid_instants: HashSet<String>,
     files: HashMap<String, FilesPartitionRecord>,
@@ -275,10 +274,9 @@ impl Table {
             .cached_metadata_snapshot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let listed = &self.timeline.listed;
         cached
             .as_ref()
-            .filter(|s| s.latest == listed.latest && s.pending == listed.pending)
+            .filter(|s| Arc::ptr_eq(&s.listed, &self.timeline.listed))
             .cloned()
     }
 
@@ -331,19 +329,21 @@ impl Table {
             column_stats,
         )
         .await?;
-        let listed = &self.timeline.listed;
         let snapshot = Arc::new(MetadataSnapshot {
-            latest: listed.latest.clone(),
-            pending: listed.pending.clone(),
+            listed: self.timeline.listed.clone(),
             table: mdt,
             valid_instants,
             files,
         });
         if whole_table {
-            *self
+            let replaced = self
                 .cached_metadata_snapshot
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(snapshot.clone());
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .replace(snapshot.clone());
+            // Dropped once the lock is released: the last reference to a
+            // snapshot frees its whole `files` map.
+            drop(replaced);
         }
         Ok(Some((snapshot, column_stats)))
     }
@@ -1026,10 +1026,19 @@ impl Table {
         // the metadata table for reuses what it read.
         let cached = self.cached_metadata_snapshot();
         // Whether the plan reuses `cached`, as far as is known before the schemas
-        // resolve. It implies `whole_table` below, so a plan that skips opening
-        // the metadata table here never needs it.
+        // resolve: no filter can prune partitions. The partition pruner binds
+        // only the declared partition fields, and `_hoodie_partition_path` under
+        // a timestamp-based key generator. It implies `whole_table` below, so a
+        // plan that skips opening the metadata table here never needs it.
         let reuses_cached = cached.is_some()
-            && (filters.is_empty() || !is_table_partitioned(&self.hudi_configs).unwrap_or(true));
+            && (!is_table_partitioned(&self.hudi_configs).unwrap_or(true) || {
+                let partition_fields: Vec<String> =
+                    self.hudi_configs.get_or_default(PartitionFields).into();
+                !filters.iter().any(|f| {
+                    f.field == MetaField::PartitionPath.as_ref()
+                        || partition_fields.contains(&f.field)
+                })
+            });
         let plan = async {
             // The metadata table opens on reads of its own, so it opens while the
             // timeline view and the schemas are read.
@@ -5107,7 +5116,8 @@ mod tests {
         Ok(())
     }
 
-    /// A later pruning plan of the snapshot does not read the `files`
+    /// A later pruning plan of the snapshot whose filters cannot prune
+    /// partitions does not open the metadata table or read the `files`
     /// partition again.
     #[tokio::test]
     async fn a_later_pruning_plan_does_not_reread_the_files_partition() -> Result<()> {
@@ -5124,7 +5134,8 @@ mod tests {
         assert!(
             !requests
                 .iter()
-                .any(|r| r.path.contains("/.hoodie/metadata/files/")),
+                .any(|r| r.path.contains("/.hoodie/metadata/files/")
+                    || r.path.ends_with("/.hoodie/metadata/.hoodie/timeline")),
             "{requests:#?}"
         );
         let fresh = Table::new(&base_uri)
@@ -5188,6 +5199,60 @@ mod tests {
         Ok(())
     }
 
+    /// A reload that lists a completed overwrite the cached read never saw, in
+    /// the data or the metadata table, misses the cache, though the overwrite
+    /// completed below the latest instant and so leaves the latest time and the
+    /// pending instants unchanged.
+    #[tokio::test]
+    async fn a_reload_listing_an_unseen_overwrite_misses_the_cache() -> Result<()> {
+        const OVERWRITE: &str = "20260307162454799";
+        fn move_overwrite(from: &std::path::Path, to: &std::path::Path) {
+            for entry in std::fs::read_dir(from).unwrap() {
+                let entry = entry.unwrap();
+                if entry.file_name().to_string_lossy().starts_with(OVERWRITE) {
+                    std::fs::rename(entry.path(), to.join(entry.file_name())).unwrap();
+                }
+            }
+        }
+
+        let base_uri = SampleTable::V9TxnsSimpleMeta.path_to_cow_fresh();
+        let timelines = [".hoodie/timeline", ".hoodie/metadata/.hoodie/timeline"]
+            .map(|dir| std::path::Path::new(&base_uri).join(dir));
+        let hidden = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        for (timeline, hidden) in timelines.iter().zip(&hidden) {
+            move_overwrite(timeline, hidden.path());
+        }
+        let mut table = Table::new(&base_uri).await?;
+        let before = table.get_file_slices(&ReadOptions::new()).await?;
+        assert!(
+            table.cached_metadata_snapshot().is_some(),
+            "the plan must list through the metadata table"
+        );
+        let (latest, pending) = (
+            table.timeline.listed.latest.clone(),
+            table.timeline.listed.pending.clone(),
+        );
+
+        for (timeline, hidden) in timelines.iter().zip(&hidden) {
+            move_overwrite(hidden.path(), timeline);
+        }
+        table.timeline.reload_completed_commits().await?;
+        assert_eq!(table.timeline.listed.latest, latest);
+        assert_eq!(table.timeline.listed.pending, pending);
+        let after = table.get_file_slices(&ReadOptions::new()).await?;
+        let fresh = Table::new(&base_uri)
+            .await?
+            .get_file_slices(&ReadOptions::new())
+            .await?;
+        assert_ne!(
+            slice_files(&before),
+            slice_files(&fresh),
+            "the overwrite must change the plan"
+        );
+        assert_eq!(slice_files(&after), slice_files(&fresh));
+        Ok(())
+    }
+
     /// A write on the handle drops what its plans read from the metadata
     /// table, so the next plan sees the write.
     #[tokio::test]
@@ -5217,13 +5282,14 @@ mod tests {
             .await?;
         table.append([batch("a")]).await?;
         table.get_file_slices(&ReadOptions::new()).await?;
-        assert!(
-            table.cached_metadata_snapshot().is_some(),
-            "the plan must list through the metadata table"
+        let read = Arc::downgrade(
+            &table
+                .cached_metadata_snapshot()
+                .expect("the plan must list through the metadata table"),
         );
 
         table.append([batch("b")]).await?;
-        assert!(table.cached_metadata_snapshot().is_none());
+        assert!(read.upgrade().is_none(), "the write must drop the read");
         let after = table.get_file_slices(&ReadOptions::new()).await?;
         let fresh = Table::new(path)
             .await?

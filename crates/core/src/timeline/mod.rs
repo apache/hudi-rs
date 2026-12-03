@@ -94,7 +94,8 @@ pub struct Timeline {
     /// The listing [`Self::completed_commits`] came from, as the metadata
     /// table's valid-instant set needs it: pending instants of every action,
     /// completed rollbacks and restores, and the latest instant time listed.
-    pub(crate) listed: ListedInstants,
+    /// Each listing is a new allocation, so its identity tells listings apart.
+    pub(crate) listed: Arc<ListedInstants>,
 }
 
 /// What a read of the metadata table takes from the data timeline, read from
@@ -169,7 +170,7 @@ impl Timeline {
             completed_commits: Vec::new(),
             earliest_active_instant: None,
             pending_instants: HashSet::new(),
-            listed: ListedInstants::default(),
+            listed: Arc::default(),
             pending_compactions: HashSet::new(),
         }
     }
@@ -215,7 +216,7 @@ impl Timeline {
             None,
             None,
         )?;
-        self.listed = ListedInstants {
+        self.listed = Arc::new(ListedInstants {
             pending: TimelineLoader::pending_instant_times(&files),
             rollbacks_and_restores: TimelineLoader::instants_from_files(
                 &files,
@@ -227,7 +228,7 @@ impl Timeline {
                 .into_iter()
                 .next(),
             retained_by_latest_clean: Arc::default(),
-        };
+        });
         Ok(TimelineLoader::instants_from_files(&files, selector, false))
     }
 
