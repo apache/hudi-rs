@@ -63,6 +63,7 @@ use crate::schema::resolver::{
 };
 use crate::statistics::estimator::FileStatsEstimator;
 use crate::storage::Storage;
+use crate::storage::file_metadata::FileMetadata;
 use crate::table::builder::TableBuilder;
 use crate::table::file_pruner::FilePruner;
 use crate::table::fs_view::FileSystemView;
@@ -108,6 +109,14 @@ pub struct Table {
     /// The first column change in the schema-on-read history that a read
     /// refuses, checked once per handle; see [`Table::ensure_readable_schema_history`].
     cached_schema_history_check: Arc<OnceCell<Option<String>>>,
+}
+
+/// Listings of the metadata table partitions a plan reads, taken while the
+/// metadata table opens.
+#[derive(Debug, Default)]
+struct MetadataPartitionListings {
+    files: Option<Vec<FileMetadata>>,
+    column_stats: Option<Vec<FileMetadata>>,
 }
 
 impl Clone for Table {
@@ -202,6 +211,61 @@ impl Table {
             mdt.timeline.reload_completed_commits().await?;
         }
         Ok(mdt)
+    }
+
+    /// The metadata table a plan lists through, or `None` when the plan lists
+    /// storage.
+    async fn open_metadata_table_for_plan(&self) -> Option<Table> {
+        if !self.is_metadata_table_enabled() {
+            return None;
+        }
+        match self.metadata_table_now().await {
+            Ok(mdt) => Some(mdt),
+            Err(e) => {
+                log::warn!("Failed to create metadata table, falling back to storage listing: {e}");
+                None
+            }
+        }
+    }
+
+    /// List the metadata table partitions a plan reads, which needs no read of
+    /// the metadata table, so it runs while the metadata table opens: `files`,
+    /// and `column_stats` for a plan that may prune with it. A failed listing
+    /// is left for the read to take again.
+    async fn list_metadata_partitions_for_plan(
+        &self,
+        filters: &[Filter],
+        base_file_only: bool,
+    ) -> MetadataPartitionListings {
+        use crate::metadata::table::records::{FilesPartitionRecord, MetadataPartitionType};
+
+        if !self.is_metadata_table_enabled() {
+            return MetadataPartitionListings::default();
+        }
+        let storage = &self.file_system_view.storage;
+        let list = |partition: &str| {
+            let dir = format!(".hoodie/metadata/{partition}");
+            async move { storage.list_files(Some(&dir)).await.ok() }
+        };
+        let column_stats = MetadataPartitionType::ColumnStats.partition_name();
+        let may_prune = base_file_only
+            && !filters.is_empty()
+            && self
+                .get_metadata_table_partitions()
+                .iter()
+                .any(|p| p == column_stats);
+        let (files, column_stats) =
+            futures::join!(list(FilesPartitionRecord::PARTITION_NAME), async {
+                if may_prune {
+                    list(column_stats).await
+                } else {
+                    None
+                }
+            });
+        MetadataPartitionListings {
+            files,
+            column_stats,
+        }
     }
 
     /// Drop the metadata-table handle and the file-stats sample, after the
@@ -872,18 +936,10 @@ impl Table {
             // The metadata table opens on reads of its own, so it opens while the
             // timeline view and the schemas are read.
             let metadata_table = async {
-                if !self.is_metadata_table_enabled() {
-                    return None;
-                }
-                match self.metadata_table_now().await {
-                    Ok(mdt) => Some(mdt),
-                    Err(e) => {
-                        log::warn!(
-                            "Failed to create metadata table, falling back to storage listing: {e}"
-                        );
-                        None
-                    }
-                }
+                futures::join!(
+                    self.open_metadata_table_for_plan(),
+                    self.list_metadata_partitions_for_plan(filters, base_file_only)
+                )
             };
             let resolved = async {
                 let (timeline_view, partition_schema, table_schema) = futures::try_join!(
@@ -901,7 +957,7 @@ impl Table {
                 Ok::<_, CoreError>((timeline_view, partition_schema, table_schema))
             };
             // A failure here drops the metadata table open still in flight.
-            let ((timeline_view, partition_schema, table_schema), metadata_table) =
+            let ((timeline_view, partition_schema, table_schema), (metadata_table, listings)) =
                 futures::try_join!(resolved, async { Ok(metadata_table.await) })?;
 
             let partition_pruner =
@@ -928,9 +984,13 @@ impl Table {
                     None => {
                         let valid_instants = self.valid_instant_timestamps(&mdt).await?;
                         let files = mdt
-                            .fetch_files_partition_records(&partition_pruner, &valid_instants)
+                            .fetch_files_partition_records_listed(
+                                &partition_pruner,
+                                &valid_instants,
+                                listings.files.as_deref(),
+                            )
                             .await?;
-                        Some((mdt, valid_instants, files))
+                        Some((mdt, valid_instants, files, listings.column_stats))
                     }
                 },
                 None => None,
@@ -951,13 +1011,17 @@ impl Table {
             futures::try_join!(plan, async {
                 Ok(self.get_or_init_estimator(timestamp).await)
             })?;
-        let metadata_listing = metadata.as_ref().map(|(table, valid_instants, files)| {
-            crate::table::fs_view::MetadataListing {
-                table,
-                valid_instants,
-                files,
-            }
-        });
+        let metadata_listing =
+            metadata
+                .as_ref()
+                .map(|(table, valid_instants, files, column_stats)| {
+                    crate::table::fs_view::MetadataListing {
+                        table,
+                        valid_instants,
+                        files,
+                        column_stats: column_stats.as_deref(),
+                    }
+                });
 
         let mut file_slices = self
             .file_system_view
@@ -4902,8 +4966,9 @@ mod tests {
     /// A cold plan through the metadata table reads what does not depend on
     /// another read alongside it: the metadata table opens while the schema is
     /// read, the row-count sample's footer is read while the metadata table is,
-    /// the metadata partitions are listed together, and the `files` slice's base
-    /// file is read with its log files, at the size its listing gave.
+    /// the `files` partition is listed without listing the others, and its
+    /// slice's base file is read with its log files, at the size its listing
+    /// gave.
     #[tokio::test]
     async fn cold_plan_reads_independent_files_concurrently() -> Result<()> {
         use crate::storage::recording::{Request, RequestKind, record_storage_requests};
@@ -4951,20 +5016,151 @@ mod tests {
         let mdt_logs = matching(RequestKind::Get, &|p| {
             p.contains("/.hoodie/metadata/files/.files-")
         });
-        let column_stats_dir = matching(RequestKind::List, &|p| {
-            p.ends_with(".hoodie/metadata/column_stats")
-        });
-        let record_index_dir = matching(RequestKind::List, &|p| {
-            p.ends_with(".hoodie/metadata/record_index")
+        let mdt_partition_listings = matching(RequestKind::List, &|p| {
+            p.contains(".hoodie/metadata") && !p.contains(".hoodie/metadata/.hoodie")
         });
 
         assert!(overlap(&commit, &mdt_properties), "{plan:#?}");
         assert!(overlap(&footer, &mdt_reads), "{plan:#?}");
-        assert!(overlap(&column_stats_dir, &record_index_dir), "{plan:#?}");
+        // The `files` partition is listed directly, not found by listing them all.
+        assert_eq!(mdt_partition_listings.len(), 1, "{plan:#?}");
+        assert!(
+            mdt_partition_listings[0]
+                .path
+                .ends_with(".hoodie/metadata/files")
+        );
+        // ... while the metadata table opens, which the listing does not need.
+        assert!(
+            overlap(&mdt_partition_listings, &mdt_properties),
+            "{plan:#?}"
+        );
         assert_eq!(hfile.len(), 1, "{plan:#?}");
         assert!(overlap(&hfile, &mdt_logs), "{plan:#?}");
         let rounds = sequential_rounds(&plan);
-        assert!(rounds <= 8, "{rounds} sequential rounds: {plan:#?}");
+        assert!(rounds <= 5, "{rounds} sequential rounds: {plan:#?}");
+        Ok(())
+    }
+
+    /// A plan that may prune with the metadata table's `column_stats` lists that
+    /// partition and `files` once each, while the metadata table opens, and its
+    /// reads take those listings: the plan matches one whose reads list the
+    /// partitions themselves.
+    #[tokio::test]
+    async fn a_pruning_plan_lists_metadata_partitions_while_the_metadata_table_opens() -> Result<()>
+    {
+        use crate::expr::filter::from_str_tuples;
+        use crate::storage::recording::{Request, RequestKind, record_storage_requests};
+        use crate::table::fs_view::MetadataListing;
+
+        fn slice_files(slices: &[FileSlice]) -> Vec<String> {
+            let mut files: Vec<String> = slices
+                .iter()
+                .map(|fs| {
+                    let base = fs.base_file.as_ref().map(|b| b.file_name());
+                    let logs: Vec<String> = fs.log_files.iter().map(|l| l.file_name()).collect();
+                    format!("{}/{base:?}/{logs:?}", fs.partition_path)
+                })
+                .collect();
+            files.sort();
+            files
+        }
+
+        /// The plan with every metadata partition listed by the read that needs it.
+        async fn plan_without_listings(
+            table: &Table,
+            filters: &[Filter],
+        ) -> Result<Vec<FileSlice>> {
+            let timestamp = table.timeline.get_latest_commit_timestamp()?;
+            let timeline_view = table.timeline.create_view_as_of(&timestamp).await?;
+            let partition_schema = table.get_partition_schema().await?;
+            let table_schema = table.get_schema_with_meta_fields().await?;
+            let partition_pruner =
+                PartitionPruner::new(filters, &partition_schema, table.hudi_configs.as_ref())?;
+            let file_pruner = FilePruner::new(filters, &table_schema, &partition_schema)?;
+            let mdt = table.metadata_table_now().await?;
+            let valid_instants = table.valid_instant_timestamps(&mdt).await?;
+            let files = mdt
+                .fetch_files_partition_records(&partition_pruner, &valid_instants)
+                .await?;
+            table
+                .file_system_view
+                .get_file_slices(
+                    &partition_pruner,
+                    &file_pruner,
+                    &table_schema,
+                    &timeline_view,
+                    Some(MetadataListing {
+                        table: &mdt,
+                        valid_instants: &valid_instants,
+                        files: &files,
+                        column_stats: None,
+                    }),
+                    None,
+                )
+                .await
+        }
+
+        let txn_ts = ("txn_ts", ">=", "1700800000000");
+        for filters in [vec![txn_ts], vec![txn_ts, ("region", "!=", "eu")]] {
+            let base_uri = SampleTable::V9TxnsSimpleMeta.path_to_cow_fresh();
+            let recording = record_storage_requests(std::time::Duration::from_millis(50), false);
+            let table = Table::new(&base_uri).await?;
+            let options = ReadOptions::new().with_filters(filters.clone())?;
+            let plan_start = std::time::Instant::now();
+            let file_slices = table.get_file_slices(&options).await?;
+            let plan: Vec<Request> = recording
+                .log
+                .requests()
+                .into_iter()
+                .filter(|r| r.start >= plan_start)
+                .collect();
+            drop(recording);
+
+            let listings_of = |partition: &str| -> Vec<&Request> {
+                let dir = format!(".hoodie/metadata/{partition}");
+                plan.iter()
+                    .filter(|r| r.kind == RequestKind::List && r.path.ends_with(&dir))
+                    .collect()
+            };
+            let files_listings = listings_of("files");
+            let column_stats_listings = listings_of("column_stats");
+            assert_eq!(files_listings.len(), 1, "{filters:?}: {plan:#?}");
+            assert_eq!(column_stats_listings.len(), 1, "{filters:?}: {plan:#?}");
+            assert!(
+                plan.iter().any(|r| r.kind == RequestKind::Get
+                    && r.path.contains("/.hoodie/metadata/column_stats/")),
+                "the plan must prune with column_stats: {filters:?}: {plan:#?}"
+            );
+            let mdt_properties: Vec<&Request> = plan
+                .iter()
+                .filter(|r| {
+                    r.path
+                        .ends_with(".hoodie/metadata/.hoodie/hoodie.properties")
+                })
+                .collect();
+            assert!(
+                files_listings
+                    .iter()
+                    .chain(&column_stats_listings)
+                    .all(|l| mdt_properties
+                        .iter()
+                        .any(|p| l.start < p.end && p.start < l.end)),
+                "{filters:?}: {plan:#?}"
+            );
+
+            let unfiltered = table.get_file_slices(&ReadOptions::new()).await?;
+            assert!(
+                !file_slices.is_empty() && file_slices.len() < unfiltered.len(),
+                "the filters must prune some files but not all: {filters:?}"
+            );
+            let expected =
+                plan_without_listings(&table, &from_str_tuples(filters.clone())?).await?;
+            assert_eq!(
+                slice_files(&file_slices),
+                slice_files(&expected),
+                "{filters:?}"
+            );
+        }
         Ok(())
     }
 

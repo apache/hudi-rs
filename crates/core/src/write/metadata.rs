@@ -1192,7 +1192,7 @@ pub(crate) async fn mdt_partition_latest_slices(
     storage: &Storage,
     partition: &str,
 ) -> Result<Vec<(String, Option<String>, Vec<String>)>> {
-    mdt_partition_latest_slices_fenced(storage, partition, None).await
+    mdt_partition_latest_slices_fenced(storage, partition, None, None).await
 }
 
 /// MDT instants a base HFile may be admitted on: completed on the active MDT
@@ -1264,20 +1264,25 @@ impl CommittedMdtInstants {
 }
 
 /// [`mdt_partition_latest_slices`], fencing bases with `mdt_timeline` when
-/// given and by listing the MDT timeline otherwise.
+/// given and by listing the MDT timeline otherwise, from `listed` when given
+/// and by listing the partition otherwise.
 async fn mdt_partition_latest_slices_fenced(
     storage: &Storage,
     partition: &str,
     mdt_timeline: Option<&crate::timeline::Timeline>,
+    listed: Option<Vec<crate::storage::file_metadata::FileMetadata>>,
 ) -> Result<Vec<(String, Option<String>, Vec<String>)>> {
     use std::str::FromStr;
     let dir = format!("{METADATA_BASE}/{partition}");
-    let listed = match storage.list_files(Some(&dir)).await {
-        Ok(files) => files,
-        Err(crate::storage::error::StorageError::ObjectStoreError(
-            object_store::Error::NotFound { .. },
-        )) => return Ok(Vec::new()),
-        Err(error) => return Err(error.into()),
+    let listed = match listed {
+        Some(files) => files,
+        None => match storage.list_files(Some(&dir)).await {
+            Ok(files) => files,
+            Err(crate::storage::error::StorageError::ObjectStoreError(
+                object_store::Error::NotFound { .. },
+            )) => return Ok(Vec::new()),
+            Err(error) => return Err(error.into()),
+        },
     };
     // Admit only bases whose instant is committed on the MDT timeline: a crash
     // between writing a compaction HFile and completing its .commit must not
@@ -1370,6 +1375,29 @@ pub(crate) async fn load_column_stats_records(
     mdt_timeline: Option<&crate::timeline::Timeline>,
     log_read_concurrency: usize,
 ) -> Result<HashMap<String, ColumnStatsMetadata>> {
+    load_column_stats_records_listed(
+        storage,
+        hudi_configs,
+        wanted,
+        valid_instants,
+        mdt_timeline,
+        log_read_concurrency,
+        None,
+    )
+    .await
+}
+
+/// [`load_column_stats_records`] from a listing of the `column_stats`
+/// partition already taken, when given.
+pub(crate) async fn load_column_stats_records_listed(
+    storage: std::sync::Arc<Storage>,
+    hudi_configs: std::sync::Arc<crate::config::HudiConfigs>,
+    wanted: &HashMap<String, (String, String)>,
+    valid_instants: &std::collections::HashSet<String>,
+    mdt_timeline: Option<&crate::timeline::Timeline>,
+    log_read_concurrency: usize,
+    listed: Option<Vec<crate::storage::file_metadata::FileMetadata>>,
+) -> Result<HashMap<String, ColumnStatsMetadata>> {
     if wanted.is_empty() {
         return Ok(HashMap::new());
     }
@@ -1377,7 +1405,8 @@ pub(crate) async fn load_column_stats_records(
     let mut base_paths = Vec::new();
     let mut log_paths = Vec::new();
     for (_, base, logs) in
-        mdt_partition_latest_slices_fenced(storage.as_ref(), partition, mdt_timeline).await?
+        mdt_partition_latest_slices_fenced(storage.as_ref(), partition, mdt_timeline, listed)
+            .await?
     {
         base_paths.extend(base);
         log_paths.extend(logs);
@@ -1924,10 +1953,25 @@ mod tests {
                 storage.as_ref(),
                 partition,
                 Some(&mdt.timeline),
+                None,
             )
             .await
             .unwrap();
             assert_eq!(fenced, listed, "{sample:?}");
+            let from_listing = mdt_partition_latest_slices_fenced(
+                storage.as_ref(),
+                partition,
+                Some(&mdt.timeline),
+                Some(
+                    storage
+                        .list_files(Some(&format!("{METADATA_BASE}/{partition}")))
+                        .await
+                        .unwrap(),
+                ),
+            )
+            .await
+            .unwrap();
+            assert_eq!(from_listing, listed, "{sample:?}");
             assert_eq!(listed.len(), 2, "{sample:?}: {listed:?}");
             assert!(
                 listed
