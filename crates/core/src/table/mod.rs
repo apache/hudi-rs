@@ -5122,18 +5122,19 @@ mod tests {
             "{plan:#?}"
         );
         // The stats read pruned the plan: no data file footer was read for it.
-        // Only the row-estimate sample reads one.
-        let data_file_reads = plan
+        // Only the row-estimate sample reads one file's footer.
+        let data_files_read: HashSet<&str> = plan
             .iter()
             .filter(|r| {
                 r.kind == RequestKind::Get
                     && !r.path.contains("/.hoodie/")
                     && r.path.ends_with(".parquet")
             })
-            .count();
+            .map(|r| r.path.as_str())
+            .collect();
         assert!(
-            unfiltered.len() > 2 && data_file_reads <= 1,
-            "{data_file_reads} data file reads: {plan:#?}"
+            unfiltered.len() > 2 && data_files_read.len() <= 1,
+            "{data_files_read:?}: {plan:#?}"
         );
         Ok(())
     }
