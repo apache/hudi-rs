@@ -4149,6 +4149,17 @@ mod schema_on_read_evolution {
                 hudi_table.get_file_slices(&ReadOptions::new()).await,
                 "file slices",
             );
+            // The refusal wins over an error the plan itself raises.
+            assert_rename_refused(
+                hudi_table
+                    .get_file_slices(&ReadOptions::new().with_filters([(
+                        "no_such_field",
+                        "=",
+                        "1",
+                    )])?)
+                    .await,
+                "file slices with an invalid filter",
+            );
             assert_rename_refused(hudi_table.read(&ReadOptions::new()).await, "snapshot");
             assert_rename_refused(
                 hudi_table

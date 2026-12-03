@@ -163,10 +163,14 @@ impl FileLister {
             .filter(|dir| !LAKE_FORMAT_METADATA_DIRS.contains(&dir.as_str()))
             .collect();
 
-        let mut partition_paths = Vec::new();
-        for dir in top_level_dirs {
-            partition_paths.extend(get_leaf_dirs(&self.storage, Some(&dir)).await?);
-        }
+        let parallelism = self.hudi_configs.get_or_default(ListingParallelism).into();
+        let leaf_dirs = crate::util::concurrency::bounded_in_order(
+            &top_level_dirs,
+            parallelism,
+            |dir| async move { Ok(get_leaf_dirs(&self.storage, Some(dir)).await?) },
+        )
+        .await?;
+        let partition_paths: Vec<String> = leaf_dirs.into_iter().flatten().collect();
 
         if partition_paths.is_empty() || self.partition_pruner.is_empty() {
             return Ok(partition_paths);

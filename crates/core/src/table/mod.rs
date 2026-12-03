@@ -72,6 +72,7 @@ use crate::timeline::view::TimelineView;
 use crate::timeline::{EARLIEST_START_TIMESTAMP, Timeline};
 use arrow::record_batch::RecordBatch;
 use arrow_schema::{DataType, Field, Schema};
+use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::OnceCell;
@@ -832,93 +833,131 @@ impl Table {
         filters: &[Filter],
         base_file_only: bool,
     ) -> Result<Vec<FileSlice>> {
-        self.ensure_readable_schema_history().await?;
-        let timeline_view = self.timeline.create_view_as_of(timestamp).await?;
-        Box::pin(self.get_file_slices_in_view(
-            &timeline_view,
-            filters,
-            base_file_only,
-            KeyLookup::UseIndex,
-        ))
-        .await
+        // The schema history check lists storage on its own, so it runs while
+        // the plan reads. Its refusal names the real reason a plan of such a
+        // table can fail, so it is reported ahead of the plan's own error, and
+        // as soon as it is known: it drops the plan still in flight.
+        let ((), file_slices) = futures::try_join!(self.ensure_readable_schema_history(), async {
+            Ok(Box::pin(self.get_file_slices_in_view(
+                timestamp,
+                self.timeline.create_view_as_of(timestamp),
+                filters,
+                base_file_only,
+                KeyLookup::UseIndex,
+            ))
+            .await)
+        })?;
+        file_slices
     }
 
-    /// The file slices `timeline_view` sees as of its timestamp, pruned by
+    /// The file slices the timeline view as of `timestamp` sees, pruned by
     /// `filters`, and narrowed by the record-level index when `key_lookup`
     /// allows it.
+    ///
+    /// `timeline_view` resolves to that view. It is a future so that building
+    /// the view overlaps the metadata table open and the schema reads.
     ///
     /// Callers box this future: inlined, a read's future nests deep enough that
     /// a caller awaiting it inside its own async code exceeds rustc's default
     /// recursion limit when computing the future's layout.
-    async fn get_file_slices_in_view(
+    async fn get_file_slices_in_view<V: Borrow<TimelineView>>(
         &self,
-        timeline_view: &TimelineView,
+        timestamp: &str,
+        timeline_view: impl Future<Output = Result<V>>,
         filters: &[Filter],
         base_file_only: bool,
         key_lookup: KeyLookup,
     ) -> Result<Vec<FileSlice>> {
-        let timestamp = timeline_view.as_of_timestamp();
-
-        let partition_schema = self.get_partition_schema().await?;
-        // Validate against the meta-inclusive schema so filters on Hudi meta fields
-        // (e.g. `_hoodie_record_key`) are accepted — those columns are present in
-        // returned batches and the row-level mask applies them. The pruners are
-        // tolerant of meta-field filters: PartitionPruner ignores non-partition
-        // columns, and FilePruner skips columns without stats.
-        let table_schema = self.get_schema_with_meta_fields().await?;
-        validate_fields_against_schemas(filters, [&table_schema, &partition_schema])?;
-
-        let partition_pruner =
-            PartitionPruner::new(filters, &partition_schema, self.hudi_configs.as_ref())?;
-
-        // File-level stats pruning using base file Parquet footers is only safe
-        // when log files cannot introduce records that contradict the base file's
-        // min/max stats — i.e., COW tables or MOR read-optimized mode.
-        let file_pruner = if base_file_only {
-            FilePruner::new(filters, &table_schema, &partition_schema)?
-        } else {
-            FilePruner::empty()
-        };
-
-        // The metadata table as it is in storage now, if enabled
-        let metadata_table = if self.is_metadata_table_enabled() {
-            match self.metadata_table_now().await {
-                Ok(mdt) => Some(mdt),
-                Err(e) => {
-                    log::warn!(
-                        "Failed to create metadata table, falling back to storage listing: {e}"
-                    );
-                    None
+        let plan = async {
+            // The metadata table opens on reads of its own, so it opens while the
+            // timeline view and the schemas are read.
+            let metadata_table = async {
+                if !self.is_metadata_table_enabled() {
+                    return None;
                 }
-            }
-        } else {
-            None
+                match self.metadata_table_now().await {
+                    Ok(mdt) => Some(mdt),
+                    Err(e) => {
+                        log::warn!(
+                            "Failed to create metadata table, falling back to storage listing: {e}"
+                        );
+                        None
+                    }
+                }
+            };
+            let resolved = async {
+                let (timeline_view, partition_schema, table_schema) = futures::try_join!(
+                    timeline_view,
+                    self.get_partition_schema(),
+                    // Validate against the meta-inclusive schema so filters on Hudi
+                    // meta fields (e.g. `_hoodie_record_key`) are accepted — those
+                    // columns are present in returned batches and the row-level mask
+                    // applies them. The pruners are tolerant of meta-field filters:
+                    // PartitionPruner ignores non-partition columns, and FilePruner
+                    // skips columns without stats.
+                    self.get_schema_with_meta_fields(),
+                )?;
+                validate_fields_against_schemas(filters, [&table_schema, &partition_schema])?;
+                Ok::<_, CoreError>((timeline_view, partition_schema, table_schema))
+            };
+            // A failure here drops the metadata table open still in flight.
+            let ((timeline_view, partition_schema, table_schema), metadata_table) =
+                futures::try_join!(resolved, async { Ok(metadata_table.await) })?;
+
+            let partition_pruner =
+                PartitionPruner::new(filters, &partition_schema, self.hudi_configs.as_ref())?;
+
+            // File-level stats pruning using base file Parquet footers is only safe
+            // when log files cannot introduce records that contradict the base file's
+            // min/max stats — i.e., COW tables or MOR read-optimized mode.
+            let file_pruner = if base_file_only {
+                FilePruner::new(filters, &table_schema, &partition_schema)?
+            } else {
+                FilePruner::empty()
+            };
+
+            // Built here rather than inside the view: it needs the data table's
+            // timeline as well as the metadata table's, and only this scope holds
+            // both.
+            let metadata = match metadata_table {
+                Some(mdt) => match self.metadata_table_past_snapshot(&mdt).await? {
+                    Some(reason) => {
+                        log::warn!("{reason}; listing storage for this plan");
+                        None
+                    }
+                    None => {
+                        let valid_instants = self.valid_instant_timestamps(&mdt).await?;
+                        let files = mdt
+                            .fetch_files_partition_records(&partition_pruner, &valid_instants)
+                            .await?;
+                        Some((mdt, valid_instants, files))
+                    }
+                },
+                None => None,
+            };
+            Ok::<_, CoreError>((
+                timeline_view,
+                table_schema,
+                partition_pruner,
+                file_pruner,
+                metadata,
+            ))
         };
 
         // Estimator-backed metadata enrichment is used by both MDT-backed loading
-        // and fallback storage listing.
-        let estimator = self.get_or_init_estimator(timestamp).await;
-
-        // Built here rather than inside the view: it needs the data table's
-        // timeline as well as the metadata table's, and only this scope holds
-        // both.
-        let valid_instants = match &metadata_table {
-            Some(mdt) => match self.metadata_table_past_snapshot(mdt).await? {
-                Some(reason) => {
-                    log::warn!("{reason}; listing storage for this plan");
-                    None
-                }
-                None => Some(self.valid_instant_timestamps(mdt).await?),
-            },
-            None => None,
-        };
-        let metadata_listing = match (&metadata_table, valid_instants.as_ref()) {
-            (Some(table), Some(valid_instants)) => Some(crate::table::fs_view::MetadataListing {
+        // and fallback storage listing. Its footer read depends on nothing the
+        // plan reads, so it runs alongside it.
+        let ((timeline_view, table_schema, partition_pruner, file_pruner, metadata), estimator) =
+            futures::try_join!(plan, async {
+                Ok(self.get_or_init_estimator(timestamp).await)
+            })?;
+        let metadata_listing = metadata.as_ref().map(|(table, valid_instants, files)| {
+            crate::table::fs_view::MetadataListing {
                 table,
                 valid_instants,
-            }),
-            _ => None,
-        };
+                files,
+            }
+        });
 
         let mut file_slices = self
             .file_system_view
@@ -926,7 +965,7 @@ impl Table {
                 &partition_pruner,
                 &file_pruner,
                 &table_schema,
-                timeline_view,
+                timeline_view.borrow(),
                 metadata_listing,
                 estimator,
             )
@@ -1119,7 +1158,8 @@ impl Table {
 
         let timeline_view = timeline.create_view_as_of(end_timestamp).await?;
         let mut file_slices: Vec<FileSlice> = Box::pin(self.get_file_slices_in_view(
-            &timeline_view,
+            end_timestamp,
+            async { Ok(&timeline_view) },
             filters,
             base_file_only,
             KeyLookup::Skip,
@@ -4841,5 +4881,148 @@ mod tests {
         let expected = sorted_rows(&full, &projection);
         assert!(!expected.is_empty(), "the window must admit some rows");
         assert_eq!(sorted_rows(&projected, &projection), expected);
+    }
+
+    /// The longest run of requests in `requests` each starting after the one
+    /// before it ended: the round trips a plan waits for one after another.
+    fn sequential_rounds(requests: &[crate::storage::recording::Request]) -> usize {
+        let mut by_end: Vec<_> = requests.iter().collect();
+        by_end.sort_by_key(|r| r.end);
+        let mut rounds = 0;
+        let mut last_end = None;
+        for request in by_end {
+            if last_end.is_none_or(|end| request.start >= end) {
+                rounds += 1;
+                last_end = Some(request.end);
+            }
+        }
+        rounds
+    }
+
+    /// A cold plan through the metadata table reads what does not depend on
+    /// another read alongside it: the metadata table opens while the schema is
+    /// read, the row-count sample's footer is read while the metadata table is,
+    /// the metadata partitions are listed together, and the `files` slice's base
+    /// file is read with its log files, at the size its listing gave.
+    #[tokio::test]
+    async fn cold_plan_reads_independent_files_concurrently() -> Result<()> {
+        use crate::storage::recording::{Request, RequestKind, record_storage_requests};
+
+        let base_uri = SampleTable::V9TxnsNonpartMeta.path_to_cow_fresh();
+        let recording = record_storage_requests(std::time::Duration::from_millis(50), false);
+        let table = Table::new(&base_uri).await?;
+        let plan_start = std::time::Instant::now();
+        let file_slices = table.get_file_slices(&ReadOptions::new()).await?;
+        let plan: Vec<Request> = recording
+            .log
+            .requests()
+            .into_iter()
+            .filter(|r| r.start >= plan_start)
+            .collect();
+        drop(recording);
+
+        assert!(!file_slices.is_empty());
+        assert!(
+            table.cached_metadata_table.initialized() && table.cached_estimator.initialized(),
+            "the plan must list through the metadata table and sample a footer"
+        );
+
+        let matching = |kind: RequestKind, wanted: &dyn Fn(&str) -> bool| -> Vec<&Request> {
+            plan.iter()
+                .filter(|r| r.kind == kind && wanted(&r.path))
+                .collect()
+        };
+        let overlap = |a: &[&Request], b: &[&Request]| {
+            a.iter()
+                .any(|x| b.iter().any(|y| x.start < y.end && y.start < x.end))
+        };
+        let commit = matching(RequestKind::Get, &|p| p.ends_with(".commit"));
+        let mdt_properties = matching(RequestKind::Get, &|p| {
+            p.ends_with(".hoodie/metadata/.hoodie/hoodie.properties")
+        });
+        let footer = matching(RequestKind::Get, &|p| {
+            !p.contains("/.hoodie/") && p.ends_with(".parquet")
+        });
+        let mdt_reads: Vec<&Request> = plan
+            .iter()
+            .filter(|r| r.path.contains("/.hoodie/metadata/"))
+            .collect();
+        let hfile = matching(RequestKind::Get, &|p| p.ends_with(".hfile"));
+        let mdt_logs = matching(RequestKind::Get, &|p| {
+            p.contains("/.hoodie/metadata/files/.files-")
+        });
+        let column_stats_dir = matching(RequestKind::List, &|p| {
+            p.ends_with(".hoodie/metadata/column_stats")
+        });
+        let record_index_dir = matching(RequestKind::List, &|p| {
+            p.ends_with(".hoodie/metadata/record_index")
+        });
+
+        assert!(overlap(&commit, &mdt_properties), "{plan:#?}");
+        assert!(overlap(&footer, &mdt_reads), "{plan:#?}");
+        assert!(overlap(&column_stats_dir, &record_index_dir), "{plan:#?}");
+        assert_eq!(hfile.len(), 1, "{plan:#?}");
+        assert!(overlap(&hfile, &mdt_logs), "{plan:#?}");
+        let rounds = sequential_rounds(&plan);
+        assert!(rounds <= 8, "{rounds} sequential rounds: {plan:#?}");
+        Ok(())
+    }
+
+    /// A plan that fails on its filters returns once the schema is read, rather
+    /// than after the metadata table opens alongside it.
+    /// A table whose schema history the reader refuses stops planning once the
+    /// refusal is known, rather than finishing the plan it would discard.
+    #[tokio::test]
+    async fn a_refused_schema_history_drops_the_plan_in_flight() -> Result<()> {
+        use crate::storage::recording::{Request, record_storage_requests};
+
+        let base_uri = SampleTable::V6SchemaOnReadRename.path_to_cow_fresh();
+        let recording = record_storage_requests(std::time::Duration::from_millis(50), false);
+        let table = Table::new(&base_uri).await?;
+        let plan_start = std::time::Instant::now();
+        let err = table
+            .get_file_slices(&ReadOptions::new())
+            .await
+            .unwrap_err();
+        // Only reads that complete are recorded; the dropped ones are not.
+        let plan: Vec<Request> = recording
+            .log
+            .requests()
+            .into_iter()
+            .filter(|r| r.start >= plan_start)
+            .collect();
+        drop(recording);
+
+        assert!(matches!(err, CoreError::Unsupported(_)), "{err}");
+        // The history check's own two rounds: list `.hoodie/.schema`, then read
+        // the latest schema commit. Finishing the plan takes four more.
+        assert_eq!(sequential_rounds(&plan), 2, "{plan:#?}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_plan_with_an_invalid_filter_fails_without_waiting_for_the_metadata_table()
+    -> Result<()> {
+        use crate::storage::recording::{Request, record_storage_requests};
+
+        let base_uri = SampleTable::V9TxnsNonpartMeta.path_to_cow_fresh();
+        let recording = record_storage_requests(std::time::Duration::from_millis(50), false);
+        let table = Table::new(&base_uri).await?;
+        let options = ReadOptions::new().with_filters([("no_such_field", "=", "1")])?;
+        let plan_start = std::time::Instant::now();
+        let err = table.get_file_slices(&options).await.unwrap_err();
+        // Only reads that complete are recorded; the dropped ones are not.
+        let plan: Vec<Request> = recording
+            .log
+            .requests()
+            .into_iter()
+            .filter(|r| r.start >= plan_start)
+            .collect();
+        drop(recording);
+
+        assert!(err.to_string().contains("no_such_field"), "{err}");
+        let rounds = sequential_rounds(&plan);
+        assert_eq!(rounds, 1, "{plan:#?}");
+        Ok(())
     }
 }
