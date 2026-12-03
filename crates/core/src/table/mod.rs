@@ -3457,13 +3457,10 @@ mod tests {
         assert!(table.cached_estimator.get().is_none());
     }
 
-    /// The sample carries the size its commit recorded only when that commit
-    /// wrote the base file: a COW commit does, and a deltacommit that appended
-    /// a log to the file group names the base file with the log's size.
+    /// The sample carries the size its commit recorded for it, which is the
+    /// file's size on disk.
     #[tokio::test]
     async fn test_sample_base_file_recorded_size() -> Result<()> {
-        use hudi_test::QuickstartTripsTable;
-
         let base = SampleTable::V9TxnsNonpartMeta.path_to_cow();
         let table = Table::new(&base).await?;
         let ts = table.timeline.get_latest_commit_timestamp()?;
@@ -3472,17 +3469,6 @@ mod tests {
             .unwrap()
             .len();
         assert_eq!(size, Some(on_disk), "{path}");
-
-        // The latest deltacommit only appended a log file to this base file.
-        let base = QuickstartTripsTable::V6Trips8I1U.path_to_mor_avro();
-        let table = Table::new(&base).await?;
-        let ts = table.timeline.get_latest_commit_timestamp()?;
-        let (path, size) = table.sample_base_file_path_at_or_before(&ts).await.unwrap();
-        assert_eq!(
-            path,
-            "city=san_francisco/d0304c53-6fd2-4b7a-a9d6-5ff632f79224-0_0-13-60_20250331030642808.parquet"
-        );
-        assert_eq!(size, None);
         Ok(())
     }
 
@@ -5000,7 +4986,8 @@ mod tests {
         assert!(overlap(&footer, &mdt_reads), "{plan:#?}");
         assert!(overlap(&column_stats_dir, &record_index_dir), "{plan:#?}");
         // The sample's footer is read at the size its commit recorded, without
-        // first asking the store for it.
+        // first asking the store for it. The count catches a size lookup only
+        // because the recorder logs a HEAD as a `Get`: one would make it three.
         let sampled: std::collections::HashSet<&str> =
             footer.iter().map(|r| r.path.as_str()).collect();
         assert_eq!(sampled.len(), 1, "{plan:#?}");

@@ -1731,13 +1731,8 @@ mod tests {
         writer.write(&batch).unwrap();
         writer.close().unwrap();
 
-        let (store, counts) =
-            CountingObjectStore::new(Arc::new(object_store::local::LocalFileSystem::new()));
-        let storage = Storage::new_with_object_store(
-            Url::from_directory_path(dir.path()).unwrap(),
-            store,
-            Arc::new(crate::config::HudiConfigs::empty()),
-        );
+        let (storage, counts) =
+            CountingObjectStore::local_storage(Url::from_directory_path(dir.path()).unwrap());
         let volume = storage.read_volume();
         let asked = Arc::new(AtomicUsize::new(0));
         let asked_by_reader = asked.clone();
@@ -3343,7 +3338,6 @@ mod tests {
         /// in parts.
         #[tokio::test]
         async fn local_reads_are_not_split() {
-            use crate::config::HudiConfigs;
             use crate::storage::counting::CountingObjectStore;
             use arrow_schema::{DataType, Field, Schema};
             use url::Url;
@@ -3367,10 +3361,7 @@ mod tests {
             writer.close().unwrap();
 
             async fn read_counting_gets(base_url: Url) -> (usize, usize) {
-                let (store, counts) =
-                    CountingObjectStore::new(Arc::new(object_store::local::LocalFileSystem::new()));
-                let storage =
-                    Storage::new_with_object_store(base_url, store, Arc::new(HudiConfigs::empty()));
+                let (storage, counts) = CountingObjectStore::local_storage(base_url);
                 let reader = ParquetBaseFileReader::new(storage);
                 let chunk = reader
                     .get_parquet_metadata("large.parquet")

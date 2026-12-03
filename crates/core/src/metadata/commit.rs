@@ -98,6 +98,28 @@ pub struct HoodieWriteStat {
     pub num_updates: Option<i64>,
 }
 
+impl HoodieWriteStat {
+    /// The size this stat recorded for the base file named `base_file_name`.
+    ///
+    /// `fileSizeInBytes` is the size of the file at `path`, so it is the base
+    /// file's only when `path` names that file. A stat of log blocks appended
+    /// to a file group names the base file in `baseFile`, while its `path` and
+    /// size are the log file's.
+    pub(crate) fn base_file_size(&self, base_file_name: &str) -> Option<u64> {
+        let path_file_name = self
+            .path
+            .as_deref()
+            .and_then(|path| std::path::Path::new(path).file_name())
+            .and_then(|name| name.to_str());
+        if path_file_name != Some(base_file_name) {
+            return None;
+        }
+        self.file_size_in_bytes
+            .and_then(|size| u64::try_from(size).ok())
+            .filter(|&size| size > 0)
+    }
+}
+
 /// Represents the metadata for a Hudi commit
 ///
 /// This struct is automatically derived to/from Avro schema using apache-avro-derive.
@@ -253,19 +275,13 @@ impl HoodieCommitMetadata {
     }
 
     /// The size the commit recorded for the base file at `base_path`, a path
-    /// from [`Self::iter_base_file_paths`], when one of its write stats wrote
-    /// that file. A stat of log blocks appended to a file group names the base
-    /// file too, with the log file's size.
+    /// from [`Self::iter_base_file_paths`], when a write stat in its partition
+    /// recorded it (see [`HoodieWriteStat::base_file_size`]).
     pub(crate) fn base_file_size(&self, base_path: &str) -> Option<u64> {
-        self.iter_write_stats().find_map(|(_, stat)| {
-            let wrote_base = stat.path.as_deref() == Some(base_path)
-                && stat.log_files.as_ref().is_none_or(|logs| logs.is_empty());
-            wrote_base
-                .then_some(stat.file_size_in_bytes)
-                .flatten()
-                .and_then(|size| u64::try_from(size).ok())
-                .filter(|&size| size > 0)
-        })
+        let (partition, name) = base_path.rsplit_once('/').unwrap_or(("", base_path));
+        self.get_partition_write_stats(partition)?
+            .iter()
+            .find_map(|stat| stat.base_file_size(name))
     }
 
     /// Iterate over relative base-file paths recorded in the commit's write stats.
@@ -756,9 +772,14 @@ mod tests {
     }
 
     #[test]
-    fn test_base_file_size_only_from_a_stat_that_wrote_the_base_file() {
+    fn test_base_file_size_only_from_a_stat_whose_path_is_the_base_file() {
         let json = json!({
             "partitionToWriteStats": {
+                "": [{
+                    "fileId": "fid-4",
+                    "path": "fid-4_0-7-24_20240418173200000.parquet",
+                    "fileSizeInBytes": 2048
+                }],
                 "p1": [{
                     "fileId": "fid-0",
                     "path": "p1/fid-0_0-7-24_20240418173200000.parquet",
@@ -776,37 +797,34 @@ mod tests {
                     "baseFile": "fid-2_0-7-24_20240418173200000.parquet",
                     "path": "p3/fid-2_0-7-24_20240418173200000.parquet",
                     "logFiles": [".fid-2_20240418173200000.log.1_0-1-2"],
-                    "fileSizeInBytes": 512
+                    "fileSizeInBytes": 1024
                 }],
                 "p4": [{
                     "fileId": "fid-3",
                     "path": "p4/fid-3_0-7-24_20240418173200000.parquet",
                     "fileSizeInBytes": 0
-                }],
-                "p5": [{
-                    "fileId": "fid-4",
-                    "baseFile": "fid-4_0-7-24_20240418173200000.parquet",
-                    "path": "p5/fid-4_0-7-24_20240418173200000.parquet",
-                    "logFiles": [],
-                    "fileSizeInBytes": 2048
                 }]
             }
         });
         let metadata: HoodieCommitMetadata = serde_json::from_value(json).unwrap();
         let size = |path: &str| metadata.base_file_size(path);
 
+        assert_eq!(size("fid-4_0-7-24_20240418173200000.parquet"), Some(2048));
         assert_eq!(
             size("p1/fid-0_0-7-24_20240418173200000.parquet"),
             Some(4096)
         );
+        // `path` names the base file, so the size is the base file's whatever
+        // `logFiles` lists.
         assert_eq!(
-            size("p5/fid-4_0-7-24_20240418173200000.parquet"),
-            Some(2048)
+            size("p3/fid-2_0-7-24_20240418173200000.parquet"),
+            Some(1024)
         );
+        // `path` names the log file the stat appended.
         assert_eq!(size("p2/fid-1_0-7-24_20240418173200000.parquet"), None);
-        assert_eq!(size("p3/fid-2_0-7-24_20240418173200000.parquet"), None);
         assert_eq!(size("p4/fid-3_0-7-24_20240418173200000.parquet"), None);
         assert_eq!(size("p1/fid-0_0-7-24_20240418173200001.parquet"), None);
+        assert_eq!(size("p2/fid-0_0-7-24_20240418173200000.parquet"), None);
     }
 
     #[test]
@@ -886,6 +904,8 @@ mod tests {
                     .to_string()
             ]
         );
+        // The deltacommit appended a log file, which its stat's `path` names.
+        assert_eq!(mor_metadata.base_file_size(&mor_paths[0]), None);
     }
 
     #[test]
