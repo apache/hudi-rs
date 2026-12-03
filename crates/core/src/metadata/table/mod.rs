@@ -1936,8 +1936,19 @@ mod tests {
 
         /// `(partition, base file name)` of every planned slice, sorted.
         async fn planned(table: &Table) -> Vec<(String, String)> {
+            planned_with(table, &[]).await
+        }
+
+        /// [`planned`] for a plan with `filters`.
+        async fn planned_with(
+            table: &Table,
+            filters: &[(&str, &str, &str)],
+        ) -> Vec<(String, String)> {
+            let options = ReadOptions::new()
+                .with_filters(filters.iter().copied())
+                .unwrap();
             let mut planned: Vec<(String, String)> = table
-                .get_file_slices(&ReadOptions::new())
+                .get_file_slices(&options)
                 .await
                 .unwrap()
                 .iter()
@@ -2468,7 +2479,8 @@ mod tests {
         /// instant long pending on the data timeline sorts below the metadata
         /// table's earliest active instant. Once that instant completes, its
         /// metadata commit may sit in a base file with its instant archived,
-        /// and the handle lists storage.
+        /// and a plan that would read the metadata table again lists storage.
+        /// The `files` records read before then still hold for the snapshot.
         #[tokio::test]
         async fn an_old_pending_instant_below_the_metadata_timeline_refuses_only_once_it_completes()
         {
@@ -2498,10 +2510,11 @@ mod tests {
                 )
                 .unwrap();
 
-                let handle = Table::new(path).await.unwrap();
+                let mut handle = Table::new(path).await.unwrap();
+                let from_metadata_table = vec![(partition.clone(), base)];
                 assert_eq!(
                     planned(&handle).await,
-                    vec![(partition.clone(), base)],
+                    from_metadata_table,
                     "[{action}] a handle on the latest snapshot plans from the metadata table"
                 );
                 if let Err(e) = handle.read_metadata_table_files_partition_arrow(&[]).await {
@@ -2522,11 +2535,214 @@ mod tests {
                         && err.to_string().contains("archived"),
                     "[{action}] got {err}"
                 );
+                assert_eq!(
+                    planned(&handle).await,
+                    from_metadata_table,
+                    "[{action}] a later plan keeps the records read for the snapshot"
+                );
+                handle.clear_read_caches();
                 assert!(
                     planned(&handle).await.contains(&(partition, unlisted)),
                     "[{action}] the handle must list storage once the instant has completed"
                 );
             }
+        }
+
+        /// The names of the files in the metadata table's `files` and
+        /// `column_stats` partitions.
+        fn metadata_partition_files(root: &std::path::Path) -> HashSet<String> {
+            let mut names = HashSet::new();
+            for partition in ["files", "column_stats"] {
+                let dir = root.join(".hoodie/metadata").join(partition);
+                for entry in std::fs::read_dir(dir).unwrap() {
+                    let name = entry.unwrap().file_name().to_string_lossy().to_string();
+                    if !name.starts_with(".hoodie_partition_metadata") {
+                        names.insert(format!("{partition}/{name}"));
+                    }
+                }
+            }
+            names
+        }
+
+        /// A handle that planned from the metadata table keeps planning the
+        /// files and the column stats of its snapshot after later writes
+        /// compact the metadata table and its cleaner removes every file the
+        /// handle's plan could have read.
+        #[tokio::test]
+        async fn a_cached_plan_keeps_its_snapshot_after_the_metadata_table_is_compacted_and_cleaned()
+         {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().to_str().unwrap();
+            table_at_c5(dir.path()).await;
+            let handle = Table::new(path).await.unwrap();
+            let at_c5 = planned(&handle).await;
+            assert_eq!(at_c5.len(), 1, "one file group: {at_c5:?}");
+            let (partition, c5_base) = at_c5[0].clone();
+            let cached = handle
+                .cached_metadata_snapshot()
+                .expect("the plan must list through the metadata table");
+            let read_at_c5 = metadata_partition_files(dir.path());
+            let none: Vec<(String, String)> = Vec::new();
+            // c5's rows all have ts 1.
+            let keeps: &[(&str, &str, &str)] = &[("ts", "=", "1")];
+            let prunes: &[(&str, &str, &str)] = &[("ts", ">", "1")];
+            assert_eq!(planned_with(&handle, keeps).await, at_c5);
+            assert_eq!(planned_with(&handle, prunes).await, none);
+
+            let mut writer = Table::new_with_options(path, [(MAX_DELTA_COMMITS, "1")])
+                .await
+                .unwrap();
+            // Each write compacts the metadata table after it commits.
+            writer.upsert([rows("sf", &[("a", 9)])]).await.unwrap();
+            clean(&writer, &partition, &c5_base).await;
+            writer.append([rows("sf", &[("c", 9)])]).await.unwrap();
+            writer.append([rows("sf", &[("d", 9)])]).await.unwrap();
+            let fresh = planned(&Table::new(path).await.unwrap()).await;
+            assert!(
+                !fresh.contains(&(partition.clone(), c5_base.clone())),
+                "{fresh:?}"
+            );
+            let mut uncached = handle.clone();
+            uncached.clear_read_caches();
+
+            for step in ["compacted", "cleaned"] {
+                if step == "cleaned" {
+                    clean_metadata_keeping_two_versions(dir.path());
+                    let remaining = metadata_partition_files(dir.path());
+                    let kept: Vec<&String> = read_at_c5.intersection(&remaining).collect();
+                    assert!(
+                        kept.is_empty(),
+                        "the cleaner must remove every file there was at c5: {kept:?}"
+                    );
+                }
+                assert_eq!(planned(&handle).await, at_c5, "[{step}]");
+                assert_eq!(planned_with(&handle, keeps).await, at_c5, "[{step}]");
+                assert_eq!(planned_with(&handle, prunes).await, none, "[{step}]");
+                assert_eq!(
+                    planned_with(&uncached, prunes).await,
+                    none,
+                    "[{step}] a plan that lists storage prunes the same"
+                );
+                assert_eq!(
+                    row_count(&handle).await,
+                    2,
+                    "[{step}] the snapshot's two rows"
+                );
+                assert!(
+                    Arc::ptr_eq(&cached, &handle.cached_metadata_snapshot().unwrap()),
+                    "[{step}] the plans must reuse the first plan's read"
+                );
+            }
+        }
+
+        /// A plan reuses an earlier plan's read only for the data timeline
+        /// listing it was read for: a clone that lists a later commit reads the
+        /// metadata table again, and the handle still plans its own snapshot
+        /// once the clone has kept its read in their shared cache.
+        #[tokio::test]
+        async fn a_cached_plan_is_not_reused_once_the_timeline_lists_a_new_commit() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().to_str().unwrap();
+            table_at_c5(dir.path()).await;
+            let handle = Table::new(path).await.unwrap();
+            let at_c5 = planned(&handle).await;
+            assert_eq!(at_c5.len(), 1, "one file group: {at_c5:?}");
+
+            let mut writer = Table::new(path).await.unwrap();
+            writer.append([rows("ny", &[("c", 3)])]).await.unwrap();
+            let fresh = planned(&Table::new(path).await.unwrap()).await;
+            assert_eq!(fresh.len(), 2, "{fresh:?}");
+            assert_eq!(planned(&handle).await, at_c5);
+
+            let mut reloaded = handle.clone();
+            reloaded.timeline.reload_completed_commits().await.unwrap();
+            assert_eq!(
+                reloaded.timeline.listed.pending, handle.timeline.listed.pending,
+                "only the latest instant listed tells the listings apart"
+            );
+            assert_eq!(
+                planned(&reloaded).await,
+                fresh,
+                "a listing with a new commit must not plan from the cached read"
+            );
+            assert_eq!(planned(&handle).await, at_c5);
+        }
+
+        /// A data instant pending when a plan read the metadata table, which
+        /// completes below the latest instant listed (as a writer whose clock
+        /// lags completes it), tells the listing apart by its pending set.
+        #[tokio::test]
+        async fn a_cached_plan_is_not_reused_once_a_pending_instant_completes() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().to_str().unwrap();
+            let pending = crate::write::append::generate_instant_time().await;
+            let completion = crate::write::append::generate_instant_time().await;
+            let writer = table_at_c5(dir.path()).await;
+            put_timeline_file(&writer, &format!("{pending}.commit.requested")).await;
+            put_timeline_file(&writer, &format!("{pending}.inflight")).await;
+            let partition = planned(&writer).await[0].0.clone();
+            let unseen = format!("pending-file_0-0-0_{pending}.parquet");
+            metadata_delta(
+                &writer,
+                &pending,
+                &[(partition.clone(), unseen.clone(), 1, false)],
+            )
+            .await;
+
+            let handle = Table::new(path).await.unwrap();
+            let at_open = planned(&handle).await;
+            assert_eq!(at_open.len(), 1, "{at_open:?}");
+            assert!(handle.timeline.listed.pending.contains(&pending));
+
+            put_timeline_file(&writer, &format!("{pending}_{completion}.commit")).await;
+            let fresh = planned(&Table::new(path).await.unwrap()).await;
+            assert!(
+                fresh.contains(&(partition, unseen)),
+                "the completed instant's file must be planned: {fresh:?}"
+            );
+            assert_eq!(planned(&handle).await, at_open);
+
+            let mut reloaded = handle.clone();
+            reloaded.timeline.reload_completed_commits().await.unwrap();
+            assert_eq!(
+                reloaded.timeline.listed.latest, handle.timeline.listed.latest,
+                "only the pending instants listed tell the listings apart"
+            );
+            assert_eq!(
+                planned(&reloaded).await,
+                fresh,
+                "a listing where the instant completed must not plan from the cached read"
+            );
+            assert_eq!(planned(&handle).await, at_open);
+        }
+
+        /// A clone that writes reads the metadata table again and sees its
+        /// write, and leaves the handle it was cloned from the read it had.
+        #[tokio::test]
+        async fn a_clone_that_writes_leaves_the_handle_its_cached_read() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().to_str().unwrap();
+            table_at_c5(dir.path()).await;
+            let handle = Table::new(path).await.unwrap();
+            let at_c5 = planned(&handle).await;
+            let cached = handle.cached_metadata_snapshot().unwrap();
+
+            let mut writer = handle.clone();
+            assert!(Arc::ptr_eq(
+                &cached,
+                &writer.cached_metadata_snapshot().unwrap()
+            ));
+            writer.append([rows("ny", &[("c", 3)])]).await.unwrap();
+            assert!(writer.cached_metadata_snapshot().is_none());
+            let fresh = planned(&Table::new(path).await.unwrap()).await;
+            assert_eq!(fresh.len(), 2, "{fresh:?}");
+            assert_eq!(planned(&writer).await, fresh);
+
+            assert_eq!(planned(&handle).await, at_c5);
+            assert!(Arc::ptr_eq(
+                &cached,
+                &handle.cached_metadata_snapshot().unwrap()
+            ));
         }
 
         /// A handle keeps planning after archival removes a rollback it listed
