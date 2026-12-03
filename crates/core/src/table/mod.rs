@@ -58,6 +58,7 @@ use crate::keygen::record_key::configured_record_key_fields;
 use crate::metadata::METADATA_TABLE_PARTITION_FIELD;
 use crate::metadata::commit::HoodieCommitMetadata;
 use crate::metadata::meta_field::MetaField;
+use crate::metadata::table::records::FilesPartitionRecord;
 use crate::schema::resolver::{
     resolve_avro_schema, resolve_avro_schema_with_meta_fields, resolve_data_schema, resolve_schema,
 };
@@ -67,7 +68,7 @@ use crate::storage::file_metadata::FileMetadata;
 use crate::table::builder::TableBuilder;
 use crate::table::file_pruner::FilePruner;
 use crate::table::fs_view::FileSystemView;
-use crate::table::partition::{PartitionPruner, project_partition_schema};
+use crate::table::partition::{PartitionPruner, is_table_partitioned, project_partition_schema};
 use crate::timeline::util::format_timestamp;
 use crate::timeline::view::TimelineView;
 use crate::timeline::{EARLIEST_START_TIMESTAMP, Timeline};
@@ -109,7 +110,32 @@ pub struct Table {
     /// The first column change in the schema-on-read history that a read
     /// refuses, checked once per handle; see [`Table::ensure_readable_schema_history`].
     cached_schema_history_check: Arc<OnceCell<Option<String>>>,
+    /// What the last whole-table plan read from the metadata table, for the
+    /// next plan of the same snapshot. Shared across clones and dropped by
+    /// [`Table::clear_read_caches`], like the metadata-table handle.
+    cached_metadata_snapshot: Arc<std::sync::Mutex<Option<Arc<MetadataSnapshot>>>>,
 }
+
+/// The metadata table as a plan of the whole table read it: the handle, the
+/// instants whose log blocks it may read, and the `files` partition records.
+///
+/// Its reads are fenced by the data snapshot, so they hold for every plan of
+/// that snapshot.
+#[derive(Debug)]
+pub(crate) struct MetadataSnapshot {
+    /// The data timeline listing the reads were fenced by.
+    listed: Arc<crate::timeline::ListedInstants>,
+    table: Table,
+    valid_instants: HashSet<String>,
+    files: HashMap<String, FilesPartitionRecord>,
+}
+
+/// What a plan reads through the metadata table: the snapshot, and the
+/// `column_stats` read beside it when the plan prunes with them.
+type MetadataRead = (
+    Arc<MetadataSnapshot>,
+    Option<Result<crate::write::metadata::ColumnStatsSource>>,
+);
 
 /// Listings of the metadata table partitions a plan reads, taken while the
 /// metadata table opens.
@@ -130,6 +156,7 @@ impl Clone for Table {
             cached_metadata_table: self.cached_metadata_table.clone(),
             cached_estimator: self.cached_estimator.clone(),
             cached_schema_history_check: self.cached_schema_history_check.clone(),
+            cached_metadata_snapshot: self.cached_metadata_snapshot.clone(),
         }
     }
 }
@@ -249,6 +276,97 @@ impl Table {
         }
     }
 
+    /// The snapshot an earlier whole-table plan read, when this handle's
+    /// timeline is still the listing it was read for.
+    pub(crate) fn cached_metadata_snapshot(&self) -> Option<Arc<MetadataSnapshot>> {
+        let cached = self
+            .cached_metadata_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cached
+            .as_ref()
+            .filter(|s| Arc::ptr_eq(&s.listed, &self.timeline.listed))
+            .cloned()
+    }
+
+    /// Read what a plan lists through `mdt`, or `None` when the metadata table
+    /// cannot be read as of this snapshot. A read of the whole table is kept
+    /// for the plans after it.
+    ///
+    /// The `column_stats` a pruning plan looks its files up in are read with the
+    /// files and returned beside the snapshot, not in it: they serve one lookup.
+    async fn read_metadata_snapshot(
+        &self,
+        mdt: Table,
+        listings: MetadataPartitionListings,
+        partition_pruner: &PartitionPruner,
+        file_pruner: &FilePruner,
+        whole_table: bool,
+    ) -> Result<Option<MetadataRead>> {
+        // Checked here rather than inside the view: it needs the data table's
+        // timeline as well as the metadata table's, and only this scope holds
+        // both.
+        if let Some(reason) = self.metadata_table_past_snapshot(&mdt).await? {
+            log::warn!("{reason}; listing storage for this plan");
+            return Ok(None);
+        }
+        let valid_instants = self.valid_instant_timestamps(&mdt).await?;
+        let MetadataPartitionListings {
+            files: files_listing,
+            column_stats: column_stats_listing,
+        } = listings;
+        // The stats are read while the files are: the lookup keys need the
+        // files, the reads do not. A failed read is the pruning's to report.
+        let column_stats = async {
+            let format = self.file_system_view.configured_base_file_format()?;
+            if !self
+                .file_system_view
+                .prunes_with_mdt_column_stats(file_pruner.referenced_columns(), format.as_ref())
+            {
+                return Ok::<_, CoreError>(None);
+            }
+            Ok(Some(
+                crate::write::metadata::ColumnStatsSource::read(
+                    self.file_system_view.storage.clone(),
+                    self.hudi_configs.clone(),
+                    &valid_instants,
+                    Some(&mdt.timeline),
+                    self.hudi_configs
+                        .get_or_default(crate::config::plan::HudiPlanConfig::ListingParallelism)
+                        .into(),
+                    column_stats_listing,
+                )
+                .await,
+            ))
+        };
+        let (files, column_stats) = files_with_stats(
+            mdt.fetch_files_partition_records_listed(
+                partition_pruner,
+                &valid_instants,
+                files_listing,
+            ),
+            column_stats,
+        )
+        .await?;
+        let snapshot = Arc::new(MetadataSnapshot {
+            listed: self.timeline.listed.clone(),
+            table: mdt,
+            valid_instants,
+            files,
+        });
+        if whole_table {
+            let replaced = self
+                .cached_metadata_snapshot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .replace(snapshot.clone());
+            // Dropped once the lock is released: the last reference to a
+            // snapshot frees its whole `files` map.
+            drop(replaced);
+        }
+        Ok(Some((snapshot, column_stats)))
+    }
+
     /// List the metadata table partitions a plan reads, which needs no read of
     /// the metadata table, so it runs while the metadata table opens: `files`,
     /// and `column_stats` for a plan that may prune with it. A failed listing
@@ -308,6 +426,7 @@ impl Table {
         self.cached_metadata_table = Arc::new(OnceCell::new());
         self.cached_estimator = Arc::new(OnceCell::new());
         self.cached_schema_history_check = Arc::new(OnceCell::new());
+        self.cached_metadata_snapshot = Arc::default();
     }
 
     /// Refuse to plan file slices when the schema-on-read history renames a
@@ -987,10 +1106,30 @@ impl Table {
         base_file_only: bool,
         key_lookup: KeyLookup,
     ) -> Result<Vec<FileSlice>> {
+        // A plan of the whole table that an earlier plan of this snapshot read
+        // the metadata table for reuses what it read.
+        let cached = self.cached_metadata_snapshot();
+        // Whether the plan reuses `cached`, as far as is known before the schemas
+        // resolve: no filter can prune partitions. The partition pruner binds
+        // only the declared partition fields, and `_hoodie_partition_path` under
+        // a timestamp-based key generator. It implies `whole_table` below, so a
+        // plan that skips opening the metadata table here never needs it.
+        let reuses_cached = cached.is_some()
+            && (!is_table_partitioned(&self.hudi_configs).unwrap_or(true) || {
+                let partition_fields: Vec<String> =
+                    self.hudi_configs.get_or_default(PartitionFields).into();
+                !filters.iter().any(|f| {
+                    f.field == MetaField::PartitionPath.as_ref()
+                        || partition_fields.contains(&f.field)
+                })
+            });
         let plan = async {
             // The metadata table opens on reads of its own, so it opens while the
             // timeline view and the schemas are read.
             let metadata_table = async {
+                if reuses_cached {
+                    return (None, MetadataPartitionListings::default());
+                }
                 futures::join!(
                     self.open_metadata_table_for_plan(),
                     self.list_metadata_partitions_for_plan(filters, base_file_only)
@@ -1027,62 +1166,21 @@ impl Table {
                 FilePruner::empty()
             };
 
-            // Built here rather than inside the view: it needs the data table's
-            // timeline as well as the metadata table's, and only this scope holds
-            // both.
-            let metadata = match metadata_table {
-                Some(mdt) => match self.metadata_table_past_snapshot(&mdt).await? {
-                    Some(reason) => {
-                        log::warn!("{reason}; listing storage for this plan");
-                        None
-                    }
-                    None => {
-                        let valid_instants = self.valid_instant_timestamps(&mdt).await?;
-                        // The stats a pruning plan looks its files up in are read
-                        // while the files are: the lookup keys need the files,
-                        // the reads do not. A failed read is the pruning's to
-                        // report.
-                        let MetadataPartitionListings {
-                            files: files_listing,
-                            column_stats: column_stats_listing,
-                        } = listings;
-                        let column_stats = async {
-                            let format = self.file_system_view.configured_base_file_format()?;
-                            if !self.file_system_view.prunes_with_mdt_column_stats(
-                                file_pruner.referenced_columns(),
-                                format.as_ref(),
-                            ) {
-                                return Ok::<_, CoreError>(None);
-                            }
-                            Ok(Some(
-                                crate::write::metadata::ColumnStatsSource::read(
-                                    self.file_system_view.storage.clone(),
-                                    self.hudi_configs.clone(),
-                                    &valid_instants,
-                                    Some(&mdt.timeline),
-                                    self.hudi_configs
-                                        .get_or_default(
-                                            crate::config::plan::HudiPlanConfig::ListingParallelism,
-                                        )
-                                        .into(),
-                                    column_stats_listing,
-                                )
-                                .await,
-                            ))
-                        };
-                        let (files, column_stats) = files_with_stats(
-                            mdt.fetch_files_partition_records_listed(
-                                &partition_pruner,
-                                &valid_instants,
-                                files_listing,
-                            ),
-                            column_stats,
-                        )
-                        .await?;
-                        Some((mdt, valid_instants, files, column_stats))
-                    }
-                },
-                None => None,
+            let whole_table =
+                !partition_pruner.is_table_partitioned() || partition_pruner.is_empty();
+            let metadata = match (cached, metadata_table) {
+                (Some(snapshot), _) if whole_table => Some((snapshot, None)),
+                (_, Some(mdt)) => {
+                    self.read_metadata_snapshot(
+                        mdt,
+                        listings,
+                        &partition_pruner,
+                        &file_pruner,
+                        whole_table,
+                    )
+                    .await?
+                }
+                (_, None) => None,
             };
             Ok::<_, CoreError>((
                 timeline_view,
@@ -1100,17 +1198,14 @@ impl Table {
             futures::try_join!(plan, async {
                 Ok(self.get_or_init_estimator(timestamp).await)
             })?;
-        let metadata_listing =
-            metadata
-                .as_ref()
-                .map(|(table, valid_instants, files, column_stats)| {
-                    crate::table::fs_view::MetadataListing {
-                        table,
-                        valid_instants,
-                        files,
-                        column_stats: column_stats.as_ref(),
-                    }
-                });
+        let metadata_listing = metadata.as_ref().map(|(snapshot, column_stats)| {
+            crate::table::fs_view::MetadataListing {
+                table: &snapshot.table,
+                valid_instants: &snapshot.valid_instants,
+                files: &snapshot.files,
+                column_stats: column_stats.as_ref(),
+            }
+        });
 
         let mut file_slices = self
             .file_system_view
@@ -5049,6 +5144,252 @@ mod tests {
         let expected = sorted_rows(&full, &projection);
         assert!(!expected.is_empty(), "the window must admit some rows");
         assert_eq!(sorted_rows(&projected, &projection), expected);
+    }
+
+    fn slice_files(slices: &[FileSlice]) -> Vec<String> {
+        let mut files: Vec<String> = slices
+            .iter()
+            .map(|fs| {
+                let base = fs.base_file.as_ref().map(|b| b.file_name());
+                let logs: Vec<String> = fs.log_files.iter().map(|l| l.file_name()).collect();
+                format!("{}/{base:?}/{logs:?}", fs.partition_path)
+            })
+            .collect();
+        files.sort();
+        files
+    }
+
+    /// The storage requests of `plan`, recorded from when it starts.
+    async fn requests_of<T>(
+        recording: &crate::storage::recording::RecordingGuard,
+        plan: impl std::future::Future<Output = Result<T>>,
+    ) -> Result<(T, Vec<crate::storage::recording::Request>)> {
+        let start = std::time::Instant::now();
+        let planned = plan.await?;
+        let requests = recording
+            .log
+            .requests()
+            .into_iter()
+            .filter(|r| r.start >= start)
+            .collect();
+        Ok((planned, requests))
+    }
+
+    /// A plan of the whole table after another of the same snapshot, on the
+    /// handle or a clone of it, reads nothing from the metadata table and plans
+    /// the same slices.
+    #[tokio::test]
+    async fn a_later_plan_of_the_snapshot_reuses_the_metadata_table_read() -> Result<()> {
+        use crate::storage::recording::record_storage_requests;
+
+        let base_uri = SampleTable::V9TxnsNonpartMeta.path_to_cow_fresh();
+        let recording = record_storage_requests(std::time::Duration::from_millis(1), false);
+        let table = Table::new(&base_uri).await?;
+        let (first, first_requests) =
+            requests_of(&recording, table.get_file_slices(&ReadOptions::new())).await?;
+        let (second, second_requests) =
+            requests_of(&recording, table.get_file_slices(&ReadOptions::new())).await?;
+        let clone = table.clone();
+        let (third, third_requests) =
+            requests_of(&recording, clone.get_file_slices(&ReadOptions::new())).await?;
+        drop(recording);
+
+        let metadata_reads = |requests: &[crate::storage::recording::Request]| {
+            requests
+                .iter()
+                .filter(|r| r.path.contains("/.hoodie/metadata/"))
+                .count()
+        };
+        assert!(!first.is_empty());
+        assert!(metadata_reads(&first_requests) > 0, "{first_requests:#?}");
+        assert_eq!(metadata_reads(&second_requests), 0, "{second_requests:#?}");
+        assert_eq!(metadata_reads(&third_requests), 0, "{third_requests:#?}");
+        assert_eq!(slice_files(&second), slice_files(&first));
+        assert_eq!(slice_files(&third), slice_files(&first));
+        Ok(())
+    }
+
+    /// A later pruning plan of the snapshot whose filters cannot prune
+    /// partitions does not open the metadata table or read the `files`
+    /// partition again.
+    #[tokio::test]
+    async fn a_later_pruning_plan_does_not_reread_the_files_partition() -> Result<()> {
+        use crate::storage::recording::record_storage_requests;
+
+        let base_uri = SampleTable::V9TxnsSimpleMeta.path_to_cow_fresh();
+        let recording = record_storage_requests(std::time::Duration::from_millis(1), false);
+        let table = Table::new(&base_uri).await?;
+        let options = ReadOptions::new().with_filters([("txn_ts", ">=", "1700800000000")])?;
+        table.get_file_slices(&options).await?;
+        let (second, requests) = requests_of(&recording, table.get_file_slices(&options)).await?;
+        drop(recording);
+
+        assert!(
+            !requests
+                .iter()
+                .any(|r| r.path.contains("/.hoodie/metadata/files/")
+                    || r.path.ends_with("/.hoodie/metadata/.hoodie/timeline")),
+            "{requests:#?}"
+        );
+        let fresh = Table::new(&base_uri)
+            .await?
+            .get_file_slices(&options)
+            .await?;
+        assert_eq!(slice_files(&second), slice_files(&fresh));
+        Ok(())
+    }
+
+    /// A plan restricted to some partitions neither reuses nor replaces what
+    /// a whole-table plan read, and opens the metadata table while it reads
+    /// the schema.
+    #[tokio::test]
+    async fn a_partition_pruned_plan_reads_the_metadata_table_itself() -> Result<()> {
+        use crate::storage::recording::record_storage_requests;
+
+        let base_uri = SampleTable::V9TxnsSimpleMeta.path_to_cow_fresh();
+        let recording = record_storage_requests(std::time::Duration::from_millis(50), false);
+        let table = Table::new(&base_uri).await?;
+        let whole = table.get_file_slices(&ReadOptions::new()).await?;
+        let cached = table
+            .cached_metadata_snapshot()
+            .expect("a whole-table plan");
+        let partition = whole[0].partition_path.clone();
+        let region = partition.strip_prefix("region=").unwrap();
+        let options = ReadOptions::new().with_filters([("region", "=", region)])?;
+        let (pruned, requests) = requests_of(&recording, table.get_file_slices(&options)).await?;
+        drop(recording);
+
+        assert!(
+            requests
+                .iter()
+                .any(|r| r.path.contains("/.hoodie/metadata/files/")),
+            "{requests:#?}"
+        );
+        let schema_reads: Vec<_> = requests
+            .iter()
+            .filter(|r| !r.path.contains("/.hoodie/metadata/") && r.path.ends_with(".commit"))
+            .collect();
+        assert!(
+            requests
+                .iter()
+                .filter(|r| r.path.ends_with("/.hoodie/metadata/.hoodie/timeline"))
+                .any(|m| schema_reads
+                    .iter()
+                    .any(|s| m.start < s.end && s.start < m.end)),
+            "{requests:#?}"
+        );
+        assert!(!pruned.is_empty());
+        assert!(pruned.iter().all(|fs| fs.partition_path == partition));
+        let fresh = Table::new(&base_uri)
+            .await?
+            .get_file_slices(&options)
+            .await?;
+        assert_eq!(slice_files(&pruned), slice_files(&fresh));
+        assert!(Arc::ptr_eq(
+            &cached,
+            &table.cached_metadata_snapshot().unwrap()
+        ));
+        Ok(())
+    }
+
+    /// A reload that lists a completed overwrite the cached read never saw, in
+    /// the data or the metadata table, misses the cache, though the overwrite
+    /// completed below the latest instant and so leaves the latest time and the
+    /// pending instants unchanged.
+    #[tokio::test]
+    async fn a_reload_listing_an_unseen_overwrite_misses_the_cache() -> Result<()> {
+        const OVERWRITE: &str = "20260307162454799";
+        fn move_overwrite(from: &std::path::Path, to: &std::path::Path) {
+            for entry in std::fs::read_dir(from).unwrap() {
+                let entry = entry.unwrap();
+                if entry.file_name().to_string_lossy().starts_with(OVERWRITE) {
+                    std::fs::rename(entry.path(), to.join(entry.file_name())).unwrap();
+                }
+            }
+        }
+
+        let base_uri = SampleTable::V9TxnsSimpleMeta.path_to_cow_fresh();
+        let timelines = [".hoodie/timeline", ".hoodie/metadata/.hoodie/timeline"]
+            .map(|dir| std::path::Path::new(&base_uri).join(dir));
+        let hidden = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        for (timeline, hidden) in timelines.iter().zip(&hidden) {
+            move_overwrite(timeline, hidden.path());
+        }
+        let mut table = Table::new(&base_uri).await?;
+        let before = table.get_file_slices(&ReadOptions::new()).await?;
+        assert!(
+            table.cached_metadata_snapshot().is_some(),
+            "the plan must list through the metadata table"
+        );
+        let (latest, pending) = (
+            table.timeline.listed.latest.clone(),
+            table.timeline.listed.pending.clone(),
+        );
+
+        for (timeline, hidden) in timelines.iter().zip(&hidden) {
+            move_overwrite(hidden.path(), timeline);
+        }
+        table.timeline.reload_completed_commits().await?;
+        assert_eq!(table.timeline.listed.latest, latest);
+        assert_eq!(table.timeline.listed.pending, pending);
+        let after = table.get_file_slices(&ReadOptions::new()).await?;
+        let fresh = Table::new(&base_uri)
+            .await?
+            .get_file_slices(&ReadOptions::new())
+            .await?;
+        assert_ne!(
+            slice_files(&before),
+            slice_files(&fresh),
+            "the overwrite must change the plan"
+        );
+        assert_eq!(slice_files(&after), slice_files(&fresh));
+        Ok(())
+    }
+
+    /// A write on the handle drops what its plans read from the metadata
+    /// table, so the next plan sees the write.
+    #[tokio::test]
+    async fn a_write_drops_the_metadata_table_read_of_earlier_plans() -> Result<()> {
+        use arrow_array::{Int64Array, RecordBatch, StringArray};
+        use arrow_schema::{DataType, Field, Schema};
+
+        let batch = |id: &str| {
+            RecordBatch::try_new(
+                Arc::new(Schema::new(vec![
+                    Field::new("id", DataType::Utf8, false),
+                    Field::new("value", DataType::Int64, false),
+                ])),
+                vec![
+                    Arc::new(StringArray::from(vec![id])),
+                    Arc::new(Int64Array::from(vec![1])),
+                ],
+            )
+            .unwrap()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        let mut table = Table::create(path)
+            .with_table_name("t")
+            .with_record_key_fields(["id"])
+            .create()
+            .await?;
+        table.append([batch("a")]).await?;
+        table.get_file_slices(&ReadOptions::new()).await?;
+        let read = Arc::downgrade(
+            &table
+                .cached_metadata_snapshot()
+                .expect("the plan must list through the metadata table"),
+        );
+
+        table.append([batch("b")]).await?;
+        assert!(read.upgrade().is_none(), "the write must drop the read");
+        let after = table.get_file_slices(&ReadOptions::new()).await?;
+        let fresh = Table::new(path)
+            .await?
+            .get_file_slices(&ReadOptions::new())
+            .await?;
+        assert_eq!(slice_files(&after), slice_files(&fresh));
+        Ok(())
     }
 
     /// The longest run of requests in `requests` each starting after the one
