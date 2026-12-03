@@ -20,6 +20,7 @@
 use crate::Result;
 use crate::file_group::base_file::parquet::ParquetBaseFileReader;
 use crate::storage::Storage;
+use crate::storage::error::StorageError;
 use std::sync::Arc;
 
 /// Cached ratios derived from a single base file sample.
@@ -27,6 +28,7 @@ use std::sync::Arc;
 ///
 /// TODO: this assumes base file format is Parquet. It should support other base file format as the table supports.
 #[derive(Clone, Debug)]
+#[cfg_attr(test, derive(PartialEq))]
 pub(crate) struct FileStatsEstimator {
     /// Average row size on disk in bytes (compressed).
     avg_row_size_on_disk: f64,
@@ -55,6 +57,45 @@ impl FileStatsEstimator {
         let (parquet_meta, file_size) = ParquetBaseFileReader::new(storage.clone())
             .get_parquet_metadata_and_size(relative_path)
             .await?;
+        Ok(Self::from_metadata(&parquet_meta, file_size))
+    }
+
+    /// [`Self::from_parquet_footer`] of a file whose size a commit recorded,
+    /// which reads the footer in one request rather than first asking the
+    /// store for the size.
+    ///
+    /// A recorded size that does not match the file falls back to asking.
+    /// Some writers record more than the file's size (Flink writers that sum
+    /// the sizes of a file's mini-batch writes), so on their tables the read at
+    /// the recorded size always fails and the fallback is what reads the
+    /// footer. A file that does not exist fails without the fallback, since its
+    /// size cannot be asked either.
+    pub(crate) async fn from_parquet_footer_of_size(
+        storage: &Arc<Storage>,
+        relative_path: &str,
+        recorded_size: u64,
+    ) -> Result<Self> {
+        let reader = ParquetBaseFileReader::new(storage.clone());
+        match reader
+            .fetch_metadata(relative_path, Some(recorded_size))
+            .await
+        {
+            Ok((parquet_meta, file_size)) => Ok(Self::from_metadata(&parquet_meta, file_size)),
+            Err(e) if is_not_found(&e) => Err(e.into()),
+            Err(e) => {
+                log::debug!(
+                    "Reading the footer of '{relative_path}' at its recorded size \
+                     {recorded_size} failed, asking the store for its size: {e}"
+                );
+                Self::from_parquet_footer(storage, relative_path).await
+            }
+        }
+    }
+
+    fn from_metadata(
+        parquet_meta: &parquet::file::metadata::ParquetMetaData,
+        file_size: u64,
+    ) -> Self {
         let on_disk: i64 = parquet_meta
             .row_groups()
             .iter()
@@ -78,11 +119,11 @@ impl FileStatsEstimator {
             0.0
         };
 
-        Ok(Self {
+        Self {
             avg_row_size_on_disk,
             compression_ratio,
             file_overhead_bytes: file_size.saturating_sub(on_disk.max(0) as u64),
-        })
+        }
     }
 
     /// Estimate metadata fields from on-disk size.
@@ -101,6 +142,18 @@ impl FileStatsEstimator {
     }
 }
 
+/// Whether a footer read failed because the file does not exist.
+fn is_not_found(e: &StorageError) -> bool {
+    matches!(
+        e,
+        StorageError::ParquetError(parquet::errors::ParquetError::External(inner))
+            if matches!(
+                inner.downcast_ref::<object_store::Error>(),
+                Some(object_store::Error::NotFound { .. })
+            )
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -111,6 +164,7 @@ mod tests {
     use super::*;
     use crate::config::HudiConfigs;
     use crate::config::table::HudiTableConfig::BasePath;
+    use crate::storage::counting::CountingObjectStore;
     use arrow_array::{Int64Array, RecordBatch};
     use arrow_schema::{DataType, Field, Schema};
     use parquet::arrow::ArrowWriter;
@@ -273,6 +327,82 @@ mod tests {
         };
         within_one_percent(from_small.estimate(large_size).1, large_rows);
         within_one_percent(from_large.estimate(small_size).1, small_rows);
+    }
+
+    /// A recorded size that matches the file reads its footer with no metadata
+    /// lookup, in one request on a file large enough for the footer hint, and
+    /// gives the estimator the lookup does.
+    #[tokio::test]
+    async fn test_from_parquet_footer_of_size_reads_the_footer_without_a_lookup() {
+        let temp_dir = tempdir().unwrap();
+        let (storage, counts) =
+            CountingObjectStore::local_storage(Url::from_directory_path(temp_dir.path()).unwrap());
+        write_parquet_file_with_footer(&temp_dir.path().join("small.parquet"), 10_000, 1_000);
+        write_parquet_file_with_footer(&temp_dir.path().join("large.parquet"), 1_000_000, 860_000);
+
+        for (name, footer_gets) in [("small.parquet", 2), ("large.parquet", 1)] {
+            let size = std::fs::metadata(temp_dir.path().join(name)).unwrap().len();
+            let looked_up = FileStatsEstimator::from_parquet_footer(&storage, name)
+                .await
+                .unwrap();
+
+            let (heads, gets) = (counts.heads(), counts.gets());
+            let recorded = FileStatsEstimator::from_parquet_footer_of_size(&storage, name, size)
+                .await
+                .unwrap();
+            assert_eq!(counts.heads() - heads, 0, "{name}");
+            assert_eq!(counts.gets() - gets, footer_gets, "{name}");
+            assert_eq!(recorded, looked_up, "{name}");
+        }
+    }
+
+    /// A recorded size that does not match the file, larger or smaller, falls
+    /// back to looking the size up and gives the estimator the lookup does. A
+    /// larger one on a file large enough for the footer hint reads a hinted
+    /// range past the file's end.
+    #[tokio::test]
+    async fn test_from_parquet_footer_of_size_falls_back_on_a_wrong_size() {
+        let temp_dir = tempdir().unwrap();
+        let (storage, counts) =
+            CountingObjectStore::local_storage(Url::from_directory_path(temp_dir.path()).unwrap());
+        write_parquet_file_with_footer(&temp_dir.path().join("small.parquet"), 10_000, 1_000);
+        write_parquet_file_with_footer(&temp_dir.path().join("large.parquet"), 1_000_000, 860_000);
+        let size_of = |name: &str| std::fs::metadata(temp_dir.path().join(name)).unwrap().len();
+        let (small, large) = (size_of("small.parquet"), size_of("large.parquet"));
+
+        for (name, wrong) in [
+            ("small.parquet", small + 4096),
+            ("small.parquet", small + 1),
+            ("small.parquet", small - 1),
+            ("small.parquet", small / 2),
+            ("small.parquet", 8),
+            ("large.parquet", large + 4096),
+        ] {
+            let looked_up = FileStatsEstimator::from_parquet_footer(&storage, name)
+                .await
+                .unwrap();
+            let heads = counts.heads();
+            let estimator = FileStatsEstimator::from_parquet_footer_of_size(&storage, name, wrong)
+                .await
+                .unwrap();
+            assert_eq!(counts.heads() - heads, 1, "{name} recorded at {wrong}");
+            assert_eq!(estimator, looked_up, "{name} recorded at {wrong}");
+        }
+    }
+
+    /// A sampled file that is gone fails without the size lookup, which would
+    /// fail the same way.
+    #[tokio::test]
+    async fn test_from_parquet_footer_of_size_fails_a_missing_file_without_a_lookup() {
+        let temp_dir = tempdir().unwrap();
+        let (storage, counts) =
+            CountingObjectStore::local_storage(Url::from_directory_path(temp_dir.path()).unwrap());
+
+        let err = FileStatsEstimator::from_parquet_footer_of_size(&storage, "gone.parquet", 4096)
+            .await
+            .unwrap_err();
+        assert_eq!((counts.heads(), counts.gets()), (0, 1), "{err:?}");
+        assert!(format!("{err:?}").contains("NotFound"), "{err:?}");
     }
 
     #[test]
