@@ -253,6 +253,10 @@ impl TableBuilder {
                 .iter()
                 .filter(|(key, _)| Self::keep_at_table_level(key)),
         ));
+        // `Table::table_name` and `Table::table_type` return no `Result`, so a table must not
+        // open without them, even when validation is skipped.
+        hudi_configs.validate(HudiTableConfig::TableName)?;
+        hudi_configs.validate(HudiTableConfig::TableType)?;
 
         let storage_options = Arc::from(option_resolver.storage_options.clone());
         let storage = storage.derive(storage_options.clone(), hudi_configs.clone())?;
@@ -1727,5 +1731,34 @@ mod tests {
 
         assert_eq!(resolver.hudi_options["hoodie.database.name"], "tmpdb");
         assert_eq!(resolver.hudi_options["hoodie.table.type"], "mor");
+    }
+
+    /// With validation skipped, a table whose properties lack or mangle the table name or type
+    /// fails to open rather than panicking later in `Table::table_name` / `table_type`.
+    #[tokio::test]
+    #[serial(env_vars)]
+    async fn test_skipped_validation_still_requires_table_name_and_type() {
+        let cases = [
+            ("hoodie.table.name=t\n", "hoodie.table.type"),
+            ("hoodie.table.name=t\nhoodie.table.type=bogus\n", "bogus"),
+            ("hoodie.table.type=COPY_ON_WRITE\n", "hoodie.table.name"),
+        ];
+        for (properties, expected) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let hoodie = dir.path().join(".hoodie");
+            std::fs::create_dir(&hoodie).unwrap();
+            std::fs::write(hoodie.join("hoodie.properties"), properties).unwrap();
+            let err = Table::new_with_options(
+                dir.path().to_str().unwrap(),
+                [("hoodie.internal.skip.config.validation", "true")],
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(err, crate::error::CoreError::Config(_))
+                    && err.to_string().contains(expected),
+                "{properties:?}: {err}"
+            );
+        }
     }
 }
