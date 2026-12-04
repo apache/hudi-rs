@@ -248,9 +248,8 @@ where
 /// A column to build [`Filter`]s on; see [`col`].
 ///
 /// The builders do not check the number of values, so an empty
-/// [`in_list`](Self::in_list) is not rejected here the way [`Filter::new`] rejects it. Such a
-/// filter panics when evaluated, for example by [`filters_to_row_mask`] during a read that has
-/// it in [`ReadOptions::filters`](crate::table::ReadOptions::filters).
+/// [`in_list`](Self::in_list) is not rejected here the way [`Filter::new`] rejects it. Instead
+/// it is defined: `IN ()` matches no row and `NOT IN ()` matches every row.
 pub struct FilterField {
     /// Column name.
     pub name: String,
@@ -417,9 +416,11 @@ impl SchemableFilter {
     /// Evaluates the filter against `value` (typically a column), returning `true` for rows
     /// that match.
     ///
+    /// An empty `IN` list matches no row and an empty `NOT IN` list matches every row.
+    ///
     /// # Panics
     ///
-    /// Panics if [`values`](Self::values) is empty.
+    /// Panics if [`values`](Self::values) is empty for any other operator.
     pub fn apply_comparison(&self, value: &dyn Datum) -> Result<BooleanArray> {
         match self.operator {
             ExprOperator::Eq => eq(value, &self.values[0]),
@@ -428,6 +429,17 @@ impl SchemableFilter {
             ExprOperator::Lte => lt_eq(value, &self.values[0]),
             ExprOperator::Gt => gt(value, &self.values[0]),
             ExprOperator::Gte => gt_eq(value, &self.values[0]),
+            ExprOperator::In | ExprOperator::NotIn if self.values.is_empty() => {
+                let len = if value.get().1 {
+                    1
+                } else {
+                    value.get().0.len()
+                };
+                Ok(BooleanArray::from(vec![
+                    self.operator == ExprOperator::NotIn;
+                    len
+                ]))
+            }
             ExprOperator::In => {
                 if let Some(mask) = self.string_membership(value, false) {
                     return Ok(mask);
@@ -670,6 +682,30 @@ mod tests {
                 .contains("at least one value")
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_empty_in_list_builders_do_not_panic() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("string_col", DataType::Utf8, true),
+            Field::new("int_col", DataType::Int64, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(vec![Some("a"), None])) as ArrayRef,
+                Arc::new(Int64Array::from(vec![Some(1), None])) as ArrayRef,
+            ],
+        )
+        .unwrap();
+        for column in ["int_col", "string_col"] {
+            let none = Vec::<String>::new();
+            let mask = filters_to_row_mask(&[col(column).in_list(none.clone())], &batch)?;
+            assert_eq!(mask, BooleanArray::from(vec![false, false]));
+            let mask = filters_to_row_mask(&[col(column).not_in_list(none)], &batch)?;
+            assert_eq!(mask, BooleanArray::from(vec![true, true]));
+        }
         Ok(())
     }
 
