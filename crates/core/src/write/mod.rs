@@ -533,6 +533,8 @@ pub(crate) struct MetadataTableUpdates {
     /// `files` partition entries as (partition path, file name, size, is_deleted).
     pub files: Vec<(String, String, i64, bool)>,
     pub record_index: Vec<crate::metadata::table::encode::RecordIndexEntry>,
+    /// Record index puts grouped by the file their keys were written to.
+    pub record_index_inserts: Vec<metadata::RecordIndexInserts>,
     pub column_stats: Vec<metadata::StatsFileUpdate>,
     /// Base files this write replaced or rewrote. The column stats update
     /// leaves them out of its partition_stats scan; they stay listed in the
@@ -686,11 +688,14 @@ pub(crate) async fn complete_write(
                     .await?,
                 );
             }
-            if crate::index::is_record_index_enabled(table) && !updates.record_index.is_empty() {
+            if crate::index::is_record_index_enabled(table)
+                && (!updates.record_index.is_empty() || !updates.record_index_inserts.is_empty())
+            {
                 let stats = metadata::update_record_index(
                     storage.as_ref(),
                     instant,
                     std::mem::take(&mut updates.record_index),
+                    std::mem::take(&mut updates.record_index_inserts),
                     write_task_parallelism(table),
                     codec,
                 )
