@@ -18,6 +18,7 @@
  */
 use datafusion::physical_plan::displayable;
 use datafusion::prelude::SessionContext;
+use hudi_core::table::{ReadOptions, Table};
 use hudi_datafusion::HudiDataSource;
 use hudi_test::variant::{variant_rows, variant_table_path};
 use serde_json::json;
@@ -50,4 +51,29 @@ async fn test_variant_table_scan_preserves_values_and_extensions() {
             "{name}"
         );
     }
+}
+
+/// Every base file of `variant_shredded_cow` shreds `v`, which DataFusion's parquet
+/// source cannot cast to the table type; the scan must return the values the core
+/// reader rebuilds.
+#[tokio::test]
+async fn test_shredded_variant_scan_matches_the_core_reader() {
+    let root = variant_table_path("variant_shredded_cow");
+    let path = root.to_str().unwrap();
+    let core = Table::new(path).await.unwrap();
+    let expected = variant_rows(&core.read(&ReadOptions::new()).await.unwrap());
+    assert_eq!(expected.len(), 11);
+
+    let context = SessionContext::new();
+    context
+        .register_table("t", Arc::new(HudiDataSource::new(path).await.unwrap()))
+        .unwrap();
+    let batches = context
+        .sql("SELECT id, v FROM t")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    assert_eq!(variant_rows(&batches), expected);
 }

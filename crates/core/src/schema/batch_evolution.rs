@@ -32,6 +32,7 @@ use crate::Result;
 use crate::error::CoreError;
 use arrow_array::{Array, ArrayRef, RecordBatch, StringArray, new_null_array};
 use arrow_schema::{DataType, FieldRef, SchemaRef, TimeUnit};
+use parquet::variant::{VariantArray, VariantType, unshred_variant};
 use std::sync::Arc;
 
 /// Microseconds per millisecond — the ÷1000 factor for the NTZ (local-timestamp)
@@ -353,14 +354,25 @@ pub(crate) fn is_promotion(from: &DataType, to: &DataType) -> bool {
 }
 
 pub(crate) fn evolve_array(src: &ArrayRef, target_field: &FieldRef) -> Result<ArrayRef> {
-    // Generic Struct projection would silently drop the shredded payload.
-    if target_field.has_valid_extension_type::<parquet::variant::VariantType>()
+    // A shredded Variant carries `typed_value` beside `metadata` and `value`, and
+    // `value` is null wherever the value was shredded. Generic struct projection
+    // would drop that payload, so rebuild the binary form the table declares first.
+    if target_field.has_valid_extension_type::<VariantType>()
         && matches!(src.data_type(), DataType::Struct(fields) if fields.iter().any(|f| f.name() == "typed_value"))
     {
-        return Err(CoreError::Unsupported(format!(
-            "Shredded Variant field '{}' requires reconstruction before projection",
-            target_field.name()
-        )));
+        let shredded = VariantArray::try_new(src.as_ref()).map_err(|e| {
+            CoreError::Schema(format!(
+                "evolution: shredded Variant '{}': {e}",
+                target_field.name()
+            ))
+        })?;
+        let unshredded = unshred_variant(&shredded).map_err(|e| {
+            CoreError::Schema(format!(
+                "evolution: unshred Variant '{}': {e}",
+                target_field.name()
+            ))
+        })?;
+        return evolve_array(&ArrayRef::from(unshredded), target_field);
     }
     let st = src.data_type();
     let tt = target_field.data_type();

@@ -40,6 +40,15 @@ and compare decoded logical values. The MOR fixtures exercise base/log merging;
 the historical read pins the pre-update values and the projection checks extension
 metadata preservation.
 
+`variant_multi_{cow,mor}.zip` and `variant_shredded_{cow,mor}.zip` come from
+`generate.py` (header comment has the commands). Each table has a top-level
+Variant `v`, a Variant inside a struct (`s.nv`) and an array of Variants (`arr`),
+partitioned, with an insert of 11 rows, an upsert of 3 rows plus 1 insert, and a
+delete. `variant_multi_*` are written by Hudi 1.2.1 on Spark 4.0 and unshredded.
+`variant_shredded_*` are written by Hudi 1.3.0-SNAPSHOT (apache/hudi fa803594) on
+Spark 4.2 at table version 9, with a forced shredding schema so every base file
+shreds `v` and `s.nv`. Expected values are the generator's inputs.
+
 `variant_shredded_mixed_cow.zip` is the upstream Spark 4.1 fixture: ids 1–2 have
 a shredded string `key`, id 3 has an integer residual, and id 4 is unshredded.
 Its table version is 10, which hudi-rs does not support. Tests consume the

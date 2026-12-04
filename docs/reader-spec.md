@@ -358,7 +358,10 @@ MOR reads, projections and the Arrow bindings. Consumers can use
 producers may order `value` and `metadata` differently. SQL null and an encoded
 Variant null remain distinct.
 
-Variant scans use the Hudi file-group reader in DataFusion. Shredded values are
-currently rejected before schema projection can discard `typed_value`. Variant
-comparisons are not advertised as pushdown predicates; queries on ordinary
+A base file may store a Variant shredded, with a `typed_value` child holding parts
+of the value in typed columns; a read that projects to the table schema (`Table`,
+`HudiTable` and DataFusion reads) rebuilds the binary `value` from it, so shredded
+and unshredded files read the same. Variant scans use the Hudi file-group
+reader in DataFusion, because DataFusion's Parquet scan cannot rebuild a shredded
+value, so those base files get no row-group or page pruning. Variant comparisons are not advertised as pushdown predicates; queries on ordinary
 columns of the same table continue to work.
