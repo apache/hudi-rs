@@ -740,14 +740,16 @@ mod tests {
     }
 
     /// A key lookup fences log blocks with the valid-instant set the plan built
-    /// for the snapshot, which admits exactly the instants the set read from
-    /// the timelines in storage admits, here with a rolled-back write, a
-    /// pending instant, and an instant pending at open that completes, with
-    /// its metadata commit, before the lookup. It saves the three timeline
-    /// listings that set takes.
+    /// for the snapshot, and saves the three timeline listings the set read
+    /// from the timelines in storage takes. With a rolled-back write, a pending
+    /// instant, and a commit pending at open that completes, with its metadata
+    /// commit, before the lookup, the two sets admit the same instants. They
+    /// differ on a clean pending at open that completes the same way: only the
+    /// set from storage admits it, since the lookup's own pending-at-open
+    /// filter covers commit actions only.
     /// A small base is opened at its listed size, without a size lookup.
     #[tokio::test]
-    async fn test_locate_file_groups_with_snapshot_valid_instants_matches_and_lists_less() {
+    async fn test_locate_file_groups_with_snapshot_valid_instants_lists_less() {
         use crate::storage::recording::{RequestKind, record_storage_requests};
         use arrow_array::{Int64Array, RecordBatch, StringArray};
         use arrow_schema::{DataType, Field, Schema};
@@ -791,38 +793,49 @@ mod tests {
         put_timeline_file(format!("{crashed}.commit.requested")).await;
         put_timeline_file(format!("{crashed}.inflight")).await;
         let completes_later = crate::write::append::generate_instant_time().await;
+        let clean_completes_later = crate::write::append::generate_instant_time().await;
         writer.append([batch(&["c"])]).await.unwrap();
-        // Writes in flight when the reader opens, one below the latest commit.
+        // Actions in flight when the reader opens, all but one below the latest
+        // commit.
         let pending = crate::write::append::generate_instant_time().await;
         for instant in [&pending, &completes_later] {
             put_timeline_file(format!("{instant}.commit.requested")).await;
             put_timeline_file(format!("{instant}.inflight")).await;
         }
+        put_timeline_file(format!("{clean_completes_later}.clean.requested")).await;
+        put_timeline_file(format!("{clean_completes_later}.clean.inflight")).await;
 
-        // `completes_later`'s metadata commit lands while it is pending; the
-        // instant itself completes after the snapshot set is built and before
-        // the lookup reads the timelines.
+        // The metadata commits of `completes_later` and `clean_completes_later`
+        // land while they are pending; the instants themselves complete after
+        // the snapshot set is built and before the lookup reads the timelines.
         let partition = writer
             .get_file_slices(&crate::config::read_options::ReadOptions::new())
             .await
             .unwrap()[0]
             .partition_path
             .clone();
-        let stats = crate::write::metadata::update_files_partition_entries(
-            storage.as_ref(),
-            &completes_later,
-            &[(partition, "unseen_0-0-0_0.parquet".to_string(), 1, false)],
-            crate::write::metadata::metadata_hfile_codec_for(&writer).unwrap(),
-        )
-        .await
-        .unwrap();
-        crate::write::metadata::write_metadata_commit(
-            storage.as_ref(),
-            &completes_later,
-            HashMap::from([("files".to_string(), stats)]),
-        )
-        .await
-        .unwrap();
+        for instant in [&completes_later, &clean_completes_later] {
+            let stats = crate::write::metadata::update_files_partition_entries(
+                storage.as_ref(),
+                instant,
+                &[(
+                    partition.clone(),
+                    format!("unseen-{instant}_0-0-0_0.parquet"),
+                    1,
+                    false,
+                )],
+                crate::write::metadata::metadata_hfile_codec_for(&writer).unwrap(),
+            )
+            .await
+            .unwrap();
+            crate::write::metadata::write_metadata_commit(
+                storage.as_ref(),
+                instant,
+                HashMap::from([("files".to_string(), stats)]),
+            )
+            .await
+            .unwrap();
+        }
         let handle = Table::new(path).await.unwrap();
         assert_eq!(handle.timeline.listed.rollbacks_and_restores.len(), 1);
         assert!(handle.timeline.listed.pending.contains(&pending));
@@ -831,31 +844,31 @@ mod tests {
             .get_latest_commit_timestamp_as_option()
             .unwrap()
             .to_string();
-        assert!(completes_later < as_of);
+        assert!(completes_later < as_of && clean_completes_later < as_of);
         let mdt = handle.metadata_table_now().await.unwrap();
         let snapshot = handle.valid_instant_timestamps(&mdt).await.unwrap();
         let completion = crate::write::append::generate_instant_time().await;
         put_timeline_file(format!("{completes_later}_{completion}.commit")).await;
+        put_timeline_file(format!("{clean_completes_later}_{completion}.clean")).await;
         let from_storage = log_block_instants(&handle, Some(&as_of), None)
             .await
             .unwrap();
-        assert_eq!(
-            log_block_instants(&handle, Some(&as_of), Some(&snapshot))
-                .await
-                .unwrap(),
-            from_storage
-        );
-        assert!(from_storage.contains(&crashed) && from_storage.contains(&as_of));
-        assert!(!from_storage.contains(&pending) && !from_storage.contains(&completes_later));
-        // The metadata commit is there for the timelines in storage to admit,
-        // so only the pending-at-open filter keeps it out.
-        assert!(
-            handle
-                .valid_metadata_instants()
-                .await
-                .unwrap()
-                .contains(&completes_later)
-        );
+        let from_snapshot = log_block_instants(&handle, Some(&as_of), Some(&snapshot))
+            .await
+            .unwrap();
+        // The metadata commits are there for the timelines in storage to admit,
+        // so only the pending-at-open filters keep them out.
+        let latest = handle.valid_metadata_instants().await.unwrap();
+        assert!(latest.contains(&completes_later) && latest.contains(&clean_completes_later));
+        // The one difference: the snapshot set leaves out the clean pending at
+        // open, and the lookup's filter, over commit actions, does not.
+        assert!(from_storage.contains(&clean_completes_later));
+        assert!(!from_snapshot.contains(&clean_completes_later));
+        let mut from_storage_but_clean = from_storage.clone();
+        from_storage_but_clean.remove(&clean_completes_later);
+        assert_eq!(from_snapshot, from_storage_but_clean);
+        assert!(from_snapshot.contains(&crashed) && from_snapshot.contains(&as_of));
+        assert!(!from_snapshot.contains(&pending) && !from_snapshot.contains(&completes_later));
 
         async fn with_requests<T>(
             recording: &crate::storage::recording::RecordingGuard,
@@ -887,8 +900,8 @@ mod tests {
                 .count()
         };
         assert_eq!(
-            lists(&from_storage_requests) - lists(&snapshot_requests),
-            3,
+            lists(&from_storage_requests),
+            lists(&snapshot_requests) + 3,
             "{from_storage_requests:?}\n{snapshot_requests:?}"
         );
         // Each touched shard's base is a small bootstrap file, read whole in
