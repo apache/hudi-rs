@@ -237,9 +237,12 @@ async fn lookup_as_of(
                     CoreError::HFile(format!("failed to read record_index schema: {e:?}"))
                 })?;
                 for window in windows {
-                    let records = reader.read_records_batched(&window).await.map_err(|e| {
-                        CoreError::HFile(format!("failed to read record_index base: {e:?}"))
-                    })?;
+                    let records = reader
+                        .read_admitted_records_batched(&window, |key| matcher.admits(key))
+                        .await
+                        .map_err(|e| {
+                            CoreError::HFile(format!("failed to read record_index base: {e:?}"))
+                        })?;
                     apply_hfile_records(&mut merged, &records, schema, &matcher)?;
                 }
             }
@@ -263,8 +266,7 @@ async fn lookup_as_of(
 /// tombstone removing the key.
 ///
 /// A record `matcher` does not admit is dropped before its value is decoded: a
-/// selected base block holds every key in its range, and a delete block names
-/// every key its commit removed.
+/// delete block names every key its commit removed.
 fn apply_hfile_records(
     merged: &mut HashMap<String, LoadedLocation>,
     records: &[HFileRecord],
@@ -272,12 +274,9 @@ fn apply_hfile_records(
     matcher: &KeyMatcher<'_>,
 ) -> Result<()> {
     for record in records {
-        let key = record
-            .key_as_str()
-            .ok_or_else(|| CoreError::MetadataTable("record_index key must be utf8".to_string()))?;
-        if !matcher.admits(key) {
+        let Some(key) = record.key_as_str().filter(|key| matcher.admits(key)) else {
             continue;
-        }
+        };
         match decode_record_index_entry(key, record.value(), schema)? {
             Some(entry) => {
                 merged.insert(
@@ -395,16 +394,20 @@ mod tests {
         assert!(err.contains("missing shards [5]"), "{err}");
     }
 
-    #[tokio::test]
-    async fn test_lookup_reads_selected_blocks_of_multi_block_spark_base() {
-        let dir = tempfile::tempdir().unwrap();
-        Table::create(dir.path().to_str().unwrap())
+    /// A table whose record index is one shard, file group 0, with `base` as
+    /// its compacted base file, opened with `options`.
+    async fn table_with_record_index_base(
+        dir: &std::path::Path,
+        base: &[u8],
+        options: &[(&str, &str)],
+    ) -> Table {
+        Table::create(dir.to_str().unwrap())
             .with_table_name("t")
             .with_record_key_fields(["id"])
             .create()
             .await
             .unwrap();
-        let mdt = dir.path().join(".hoodie/metadata");
+        let mdt = dir.join(".hoodie/metadata");
         let rli = mdt.join("record_index");
         for entry in std::fs::read_dir(&rli).unwrap() {
             let p = entry.unwrap().path();
@@ -413,16 +416,12 @@ mod tests {
                 std::fs::remove_file(&p).unwrap();
             }
         }
-        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
-            "../test/data/metadata_multi_block_hfile/record-index-0009-0_10-71-248_20260830075534042.hfile",
-        );
-        let bytes = std::fs::read(&fixture).unwrap();
         let compaction_instant = crate::write::append::generate_instant_time().await;
         std::fs::write(
             rli.join(format!(
                 "record-index-0000-0_0-0-0_{compaction_instant}.hfile"
             )),
-            &bytes,
+            base,
         )
         .unwrap();
         let timeline = mdt.join(".hoodie/timeline");
@@ -437,7 +436,69 @@ mod tests {
             timeline.join(format!("{compaction_instant}_{compaction_instant}.commit")),
         )
         .unwrap();
-        let table = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+        Table::new_with_options(dir.to_str().unwrap(), options.iter().copied())
+            .await
+            .unwrap()
+    }
+
+    /// A key that is not UTF-8 is skipped, as on the log-block path, and the
+    /// requested keys around it in the same base block are still found.
+    #[tokio::test]
+    async fn test_lookup_skips_a_non_utf8_key_in_a_base_block() {
+        use crate::hfile::HFileBuilder;
+        use crate::metadata::table::encode::{
+            RecordIndexEntry, encode_record_index_entry, record_index_metadata_avro_schema_json,
+        };
+        let entry = |key: &str| {
+            encode_record_index_entry(&RecordIndexEntry {
+                record_key: key.to_string(),
+                partition_path: "p".to_string(),
+                file_id: "00000000-0000-0000-0000-000000000001-0".to_string(),
+                instant_time_millis: 1_700_000_000_000,
+                is_deleted: false,
+            })
+            .unwrap()
+        };
+        let mut builder = HFileBuilder::new(1024 * 1024);
+        builder.append(b"key-a", &entry("key-a")).unwrap();
+        builder.append(b"key-b\xff", &entry("key-b")).unwrap();
+        builder.append(b"key-c", &entry("key-c")).unwrap();
+        let bytes = builder
+            .finish(std::collections::BTreeMap::from([(
+                "schema".to_string(),
+                record_index_metadata_avro_schema_json()
+                    .unwrap()
+                    .as_bytes()
+                    .to_vec(),
+            )]))
+            .unwrap();
+        assert_eq!(
+            HFileReader::new(bytes.clone())
+                .unwrap()
+                .data_block_entries()
+                .len(),
+            1
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let table = table_with_record_index_base(dir.path(), &bytes, &[]).await;
+        let storage = table.file_system_view.storage.clone();
+        let found = lookup_record_index(&table, storage, &["key-a", "key-b", "key-c"])
+            .await
+            .unwrap();
+        let mut keys: Vec<&str> = found.keys().map(String::as_str).collect();
+        keys.sort();
+        assert_eq!(keys, ["key-a", "key-c"]);
+    }
+
+    #[tokio::test]
+    async fn test_lookup_reads_selected_blocks_of_multi_block_spark_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
+            "../test/data/metadata_multi_block_hfile/record-index-0009-0_10-71-248_20260830075534042.hfile",
+        );
+        let bytes = std::fs::read(&fixture).unwrap();
+        let table = table_with_record_index_base(dir.path(), &bytes, &[]).await;
         let storage = table.file_system_view.storage.clone();
 
         let mut reader = HFileReader::new(bytes.clone()).unwrap();
@@ -500,5 +561,143 @@ mod tests {
             .await
             .unwrap();
         assert!(n.is_empty());
+    }
+
+    /// Lookups against a multi-block base answer exactly what decoding every
+    /// record of the base and folding the requested keys answers: for present
+    /// and absent keys, every block's first and last key, keys with several
+    /// entries (the last wins, a tombstone removes), including entries that
+    /// straddle block boundaries. Read in ranges and whole.
+    #[tokio::test]
+    async fn test_lookup_matches_full_decode_of_multi_block_base() {
+        use crate::hfile::{CompressionCodec, HFileBuilder};
+        use crate::metadata::table::encode::{
+            RecordIndexEntry, encode_record_index_entry, record_index_metadata_avro_schema_json,
+        };
+        use crate::storage::reader::CONFIG_HFILE_WHOLE_READ_MAX_SIZE_MB;
+
+        let entry = |key: &str, file: usize| {
+            encode_record_index_entry(&RecordIndexEntry {
+                record_key: key.to_string(),
+                partition_path: format!("p{}", file % 3),
+                file_id: format!("00000000-0000-0000-0000-{file:012}-0"),
+                instant_time_millis: 1_700_000_000_000 + file as i64,
+                is_deleted: false,
+            })
+            .unwrap()
+        };
+        let mut builder = HFileBuilder::new(2048)
+            .with_compression(CompressionCodec::Gzip)
+            .unwrap();
+        for i in 0..600 {
+            let key = format!("key-{i:04}");
+            builder.append(key.as_bytes(), &entry(&key, i)).unwrap();
+            // Every 50th key has a second entry: a moved location, or a
+            // tombstone for every 100th.
+            if i % 50 == 0 {
+                let later = if i % 100 == 0 {
+                    Vec::new()
+                } else {
+                    entry(&key, i + 1000)
+                };
+                builder.append(key.as_bytes(), &later).unwrap();
+            }
+            // Two keys with more entries than a block holds, so their entries
+            // straddle block boundaries: the last moves `key-0250`, and
+            // deletes `key-0350`.
+            if i == 250 || i == 350 {
+                for copy in 1..=40 {
+                    let later = if i == 350 && copy == 40 {
+                        Vec::new()
+                    } else {
+                        entry(&key, i + 1000 * copy)
+                    };
+                    builder.append(key.as_bytes(), &later).unwrap();
+                }
+            }
+        }
+        let bytes = builder
+            .finish(std::collections::BTreeMap::from([(
+                "schema".to_string(),
+                record_index_metadata_avro_schema_json()
+                    .unwrap()
+                    .as_bytes()
+                    .to_vec(),
+            )]))
+            .unwrap();
+
+        let mut reader = HFileReader::new(bytes.clone()).unwrap();
+        let blocks = reader.data_block_entries();
+        assert!(blocks.len() > 10);
+        let schema = reader.get_avro_schema().unwrap().cloned();
+        let all = reader.collect_records().unwrap();
+        let mut boundaries = Vec::new();
+        for block in &blocks {
+            let records = reader.records_in_block(block, |_| true).unwrap();
+            for record in [records.first(), records.last()].into_iter().flatten() {
+                boundaries.push(record.key_as_str().unwrap().to_string());
+            }
+        }
+        // The many-entry keys end one block and start the next.
+        for key in ["key-0250", "key-0350"] {
+            assert!(
+                boundaries.windows(2).any(|w| w[0] == key && w[1] == key),
+                "{key} must straddle a block boundary"
+            );
+        }
+        let absent = [
+            "".to_string(),
+            "key-0000\u{0}".to_string(),
+            "key-9999".to_string(),
+        ];
+        let mut probes: Vec<Vec<&str>> = boundaries.iter().map(|k| vec![k.as_str()]).collect();
+        probes.extend(absent.iter().map(|k| vec![k.as_str()]));
+        probes.push(vec![
+            "key-0100", "key-0150", "key-0151", "key-0250", "key-0350",
+        ]);
+        let every: Vec<String> = (0..600).map(|i| format!("key-{i:04}")).collect();
+        probes.push(every.iter().chain(&absent).map(String::as_str).collect());
+
+        let as_tuples = |found: HashMap<String, LoadedLocation>| {
+            found
+                .into_iter()
+                .map(|(k, l)| (k, (l.file_id, l.partition_path, l.instant_time_millis)))
+                .collect::<HashMap<_, _>>()
+        };
+        for whole_mb in ["0", "50"] {
+            let dir = tempfile::tempdir().unwrap();
+            let table = table_with_record_index_base(
+                dir.path(),
+                &bytes,
+                &[(CONFIG_HFILE_WHOLE_READ_MAX_SIZE_MB, whole_mb)],
+            )
+            .await;
+            let storage = table.file_system_view.storage.clone();
+            for keys in &probes {
+                let predicate = KeyPredicate::Keys(keys.iter().map(|k| k.to_string()).collect());
+                let mut expected = HashMap::new();
+                apply_hfile_records(&mut expected, &all, schema.as_ref(), &predicate.matcher())
+                    .unwrap();
+                let found = lookup_record_index(&table, storage.clone(), keys)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    as_tuples(found),
+                    as_tuples(expected),
+                    "whole_mb={whole_mb} {keys:?}"
+                );
+            }
+            let found = lookup_record_index(
+                &table,
+                storage.clone(),
+                &["key-0050", "key-0100", "key-0250", "key-0350"],
+            )
+            .await
+            .unwrap();
+            assert_eq!(found["key-0050"].instant_time_millis, 1_700_000_001_050);
+            assert_eq!(found["key-0250"].instant_time_millis, 1_700_000_040_250);
+            assert!(!found.contains_key("key-0100"));
+            assert!(!found.contains_key("key-0350"));
+        }
     }
 }
