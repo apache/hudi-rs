@@ -36,7 +36,7 @@ use crate::storage::Storage;
 use crate::storage::reader::{HFILE_WHOLE_READ_WITH_KEYS_MAX_SIZE, hfile_whole_read_max_size};
 use crate::table::Table;
 use crate::timeline::selector::InstantRange;
-use crate::util::concurrency::bounded_in_order;
+use crate::util::concurrency::{bounded_in_order, spawn_aborting};
 use crate::write::metadata::{
     DEFAULT_RLI_NUM_FILE_GROUPS, RECORD_INDEX_FILE_ID_PREFIX, epoch_millis_to_instant_in,
     map_record_key_to_file_group_index, mdt_partition_latest_slices_with_sizes,
@@ -186,12 +186,12 @@ async fn lookup_as_of(
             .or_default()
             .push((*key).to_string());
     }
-    let touched: Vec<(KeyPredicate, Option<String>, Vec<String>)> = slices
+    let touched: Vec<(Arc<KeyPredicate>, Option<String>, Vec<String>)> = slices
         .into_iter()
         .filter_map(|(file_id, base, logs)| {
             keys_by_shard
                 .remove(&file_id)
-                .map(|keys| (KeyPredicate::Keys(keys), base, logs))
+                .map(|keys| (Arc::new(KeyPredicate::Keys(keys)), base, logs))
         })
         .collect();
     // Shard numbers are contiguous, but a listed id spelled other than
@@ -222,24 +222,27 @@ async fn lookup_as_of(
         .hudi_configs
         .get_or_default(HudiReadConfig::FileSliceReadConcurrency)
         .into();
-    let range = range.as_ref();
-    let file_sizes = &file_sizes;
+    let range = range.map(Arc::new);
     let per_shard = bounded_in_order(&touched, concurrency, |(predicate, base, logs)| {
         let storage = storage.clone();
-        async move {
+        let hudi_configs = table.hudi_configs.clone();
+        let range = range.clone();
+        let base_size = base.as_ref().and_then(|base| file_sizes.get(base).copied());
+        let (predicate, base, logs) = (predicate.clone(), base.clone(), logs.clone());
+        // Spawned so shards decode in parallel: `bounded_in_order` joins in one
+        // task, which would run every shard's decoding, inflate included, on
+        // one thread.
+        spawn_aborting(async move {
+            let predicate: &KeyPredicate = &predicate;
             let matcher = predicate.matcher();
             let mut merged: HashMap<String, LoadedLocation> = HashMap::new();
-            if let Some(base) = base {
-                let reader = HFileReader::open_sized(
-                    storage.as_ref(),
-                    base,
-                    whole_below,
-                    file_sizes.get(base).copied(),
-                )
-                .await
-                .map_err(|e| {
-                    CoreError::HFile(format!("failed to open record_index base: {e:?}"))
-                })?;
+            if let Some(base) = &base {
+                let reader =
+                    HFileReader::open_sized(storage.as_ref(), base, whole_below, base_size)
+                        .await
+                        .map_err(|e| {
+                            CoreError::HFile(format!("failed to open record_index base: {e:?}"))
+                        })?;
                 let blocks = reader.blocks_for_predicate(predicate);
                 // A scattered batch can select most blocks of a large shard, so
                 // they are fetched a window at a time. A resident file is under
@@ -261,17 +264,17 @@ async fn lookup_as_of(
                     apply_hfile_records(&mut merged, &records, schema, &matcher)?;
                 }
             }
-            if let (false, Some(range)) = (logs.is_empty(), range) {
-                let scanner = LogFileScanner::new(table.hudi_configs.clone(), storage)
+            if let (false, Some(range)) = (logs.is_empty(), range.as_deref()) {
+                let scanner = LogFileScanner::new(hudi_configs, storage)
                     .with_key_predicate(Some(predicate.clone()));
                 for HFileRecordGroup { schema, records } in
-                    scanner.scan_hfile_records(logs.clone(), range).await?
+                    scanner.scan_hfile_records(logs, range).await?
                 {
                     apply_hfile_records(&mut merged, &records, schema.as_deref(), &matcher)?;
                 }
             }
             Ok::<_, CoreError>(merged)
-        }
+        })
     })
     .await?;
     Ok(Some(per_shard.into_iter().flatten().collect()))
@@ -435,6 +438,69 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(err.contains("missing shards [5]"), "{err}");
+    }
+
+    /// On a multi-threaded runtime each shard is looked up on its own task:
+    /// keys from every shard come back, over several fan-out rounds.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_lookup_finds_keys_of_every_shard_on_spawned_tasks() {
+        use arrow_array::{Int64Array, RecordBatch, StringArray};
+        use arrow_schema::{DataType, Field, Schema};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut table = Table::create(dir.path().to_str().unwrap())
+            .with_table_name("t")
+            .with_record_key_fields(["id"])
+            .create()
+            .await
+            .unwrap();
+        let keys: Vec<String> = (0..200).map(|i| format!("key-{i}")).collect();
+        let shards: HashSet<usize> = keys
+            .iter()
+            .map(|k| map_record_key_to_file_group_index(k, DEFAULT_RLI_NUM_FILE_GROUPS))
+            .collect();
+        assert_eq!(shards.len(), DEFAULT_RLI_NUM_FILE_GROUPS);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Utf8, false),
+            Field::new("value", DataType::Int64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(keys.clone())),
+                Arc::new(Int64Array::from_iter_values(0..keys.len() as i64)),
+            ],
+        )
+        .unwrap();
+        table.append([batch]).await.unwrap();
+
+        let table = Table::new_with_options(
+            dir.path().to_str().unwrap(),
+            [("hoodie.read.file.slice.read.concurrency", "3")],
+        )
+        .await
+        .unwrap();
+        let storage = table.file_system_view.storage.clone();
+        let requested: Vec<&str> = keys.iter().map(String::as_str).collect();
+        let found = lookup_record_index(&table, storage, &requested)
+            .await
+            .unwrap();
+        assert_eq!(found.len(), keys.len());
+        assert!(keys.iter().all(|k| found.contains_key(k)));
+    }
+
+    /// An error raised inside a shard's task fails the lookup.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_lookup_returns_a_shard_task_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let table = table_with_record_index_base(dir.path(), b"not an hfile", &[]).await;
+        let storage = table.file_system_view.storage.clone();
+        let err = lookup_record_index(&table, storage, &["key-a"])
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("failed to open record_index base"), "{err}");
     }
 
     /// A table whose record index is one shard, file group 0, with `base` as
