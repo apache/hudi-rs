@@ -303,8 +303,10 @@ async fn log_block_instants(
 /// Fold `records` into `merged`, later records overriding earlier ones and a
 /// tombstone removing the key.
 ///
-/// A record `matcher` does not admit is dropped before its value is decoded: a
-/// delete block names every key its commit removed.
+/// Data records reach here already narrowed to admitted, UTF-8 keys by both
+/// callers. Delete blocks arrive whole, since a delete block names every key its
+/// commit removed, so `matcher` still drops those tombstones; the UTF-8 check is
+/// only a guard.
 fn apply_hfile_records(
     merged: &mut HashMap<String, LoadedLocation>,
     records: &[HFileRecord],

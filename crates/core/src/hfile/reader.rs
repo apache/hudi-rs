@@ -3419,6 +3419,11 @@ mod key_pushdown_tests {
         let resident = HFileReader::new(builder.finish(BTreeMap::new())?)?;
         let entries = resident.data_block_entries();
         assert!(entries.len() > 20);
+        let dup_blocks = resident.blocks_for_keys(&["key-0200"]).len();
+        assert!(
+            dup_blocks > 1,
+            "the duplicated key must straddle blocks, selected {dup_blocks}"
+        );
         let (dup_walked, dup_filtered) = admitted_and_filtered(&resident, &["key-0200"]).await?;
         assert_eq!(dup_walked.len(), 10, "every copy of a duplicated key");
         assert_eq!(dup_walked, dup_filtered);
