@@ -42,14 +42,13 @@ use crate::merge::RecordMergeStrategyValue;
 use crate::metadata::HUDI_METADATA_DIR;
 use crate::metadata::commit::{HoodieCommitMetadata, HoodieWriteStat};
 use crate::metadata::meta_field::MetaField;
-use crate::metadata::table::encode::RecordIndexEntry;
 use crate::table::Table;
 use crate::timeline::instant::{Action, Instant};
 use crate::write::WriteResult;
 use crate::write::keygen::{
     hoodie_keys_for_batch, hoodie_keys_for_batch_with_offset, relative_data_path,
 };
-use crate::write::metadata::is_column_stats_enabled;
+use crate::write::metadata::{RecordIndexInserts, is_column_stats_enabled};
 
 static LAST_EPOCH_MILLIS: AtomicI64 = AtomicI64::new(0);
 
@@ -112,7 +111,7 @@ pub async fn append_batches(table: &mut Table, batches: &[RecordBatch]) -> Resul
 
     let mut write_stats: HashMap<String, Vec<HoodieWriteStat>> = HashMap::new();
     let mut files_mdt = Vec::new();
-    let mut rli_entries = Vec::new();
+    let mut rli_inserts = Vec::new();
     let rli_instant_millis = crate::index::is_record_index_enabled(table)
         .then(|| crate::write::metadata::instant_millis(&table.hudi_configs, &request_instant));
     let mut stats_updates = Vec::new();
@@ -256,7 +255,7 @@ pub async fn append_batches(table: &mut Table, batches: &[RecordBatch]) -> Resul
 
     // Phase 3 (sequential): assemble outputs in plan order; clean up on error.
     let mut first_error = None;
-    for (plan, result) in chunk_plans.iter().zip(results) {
+    for (plan, result) in chunk_plans.into_iter().zip(results) {
         match result {
             Ok(output) => {
                 written_paths.push(plan.base_file_path.clone());
@@ -289,15 +288,16 @@ pub async fn append_batches(table: &mut Table, batches: &[RecordBatch]) -> Resul
                     output.size,
                 ));
                 if let Some(instant_time_millis) = rli_instant_millis {
-                    for key in &plan.chunk_keys {
-                        rli_entries.push(RecordIndexEntry {
-                            record_key: key.record_key.clone(),
-                            partition_path: plan.partition_path.clone(),
-                            file_id: plan.file_id.clone(),
-                            instant_time_millis,
-                            is_deleted: false,
-                        });
-                    }
+                    rli_inserts.push(RecordIndexInserts {
+                        partition_path: plan.partition_path,
+                        file_id: plan.file_id,
+                        instant_time_millis,
+                        record_keys: plan
+                            .chunk_keys
+                            .into_iter()
+                            .map(|key| key.record_key)
+                            .collect(),
+                    });
                 }
             }
             Err(error) => {
@@ -328,7 +328,8 @@ pub async fn append_batches(table: &mut Table, batches: &[RecordBatch]) -> Resul
                 .into_iter()
                 .map(|(partition, file_name, size)| (partition, file_name, size, false))
                 .collect(),
-            record_index: rli_entries,
+            record_index: Vec::new(),
+            record_index_inserts: rli_inserts,
             column_stats: stats_updates,
             replaced_paths: Vec::new(),
         },

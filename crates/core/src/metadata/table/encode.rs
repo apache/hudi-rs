@@ -319,19 +319,32 @@ pub struct RecordIndexEntry {
 /// `recordIndexMetadata` NPEs Java's RLI reader.
 ///
 /// Written straight into Avro binary rather than through a generic `Value`
-/// tree, since the record's shape is fixed and a write encodes one entry per
-/// row. The tests hold this encoding to the generic `Value` encoding.
+/// tree, since the record's shape is fixed. The tests hold this encoding to
+/// the generic `Value` encoding.
 pub fn encode_record_index_entry(entry: &RecordIndexEntry) -> Result<Vec<u8>> {
     if entry.is_deleted {
         return Err(CoreError::MetadataTable(
             "RLI deletes must be written as delete log blocks, not null payloads".to_string(),
         ));
     }
-    let (high, low, file_index, file_id_str, encoding) =
-        encode_file_id_for_record_index(&entry.file_id);
+    Ok(encode_record_index_location(
+        &entry.partition_path,
+        &entry.file_id,
+        entry.instant_time_millis,
+    ))
+}
+
+/// The record-index payload for a key at this location. The record key
+/// lives on the HFile key only, so every key at one location shares it.
+pub(crate) fn encode_record_index_location(
+    partition_path: &str,
+    file_id: &str,
+    instant_time_millis: i64,
+) -> Vec<u8> {
+    let (high, low, file_index, file_id_str, encoding) = encode_file_id_for_record_index(file_id);
     // Field order and union branches follow HoodieMetadata.avsc: a union is
     // its branch index then the value, `null` encodes as nothing.
-    let mut out = Vec::with_capacity(56 + entry.partition_path.len() + file_id_str.len());
+    let mut out = Vec::with_capacity(56 + partition_path.len() + file_id_str.len());
     for _ in MetaField::field_names() {
         put_int(&mut out, 0); // _hoodie_* meta fields: null
     }
@@ -342,7 +355,7 @@ pub fn encode_record_index_entry(entry: &RecordIndexEntry) -> Result<Vec<u8>> {
     put_int(&mut out, 0); // ColumnStatsMetadata: null
     put_int(&mut out, 1); // recordIndexMetadata: HoodieRecordIndexInfo
     put_int(&mut out, 1);
-    put_string(&mut out, &entry.partition_path);
+    put_string(&mut out, partition_path);
     put_int(&mut out, 1);
     put_long(&mut out, high);
     put_int(&mut out, 1);
@@ -352,11 +365,11 @@ pub fn encode_record_index_entry(entry: &RecordIndexEntry) -> Result<Vec<u8>> {
     put_int(&mut out, 1);
     put_string(&mut out, &file_id_str);
     put_int(&mut out, 1);
-    put_long(&mut out, entry.instant_time_millis);
+    put_long(&mut out, instant_time_millis);
     put_int(&mut out, encoding);
     put_int(&mut out, 0); // position: null
     put_int(&mut out, 0); // SecondaryIndexMetadata: null
-    Ok(out)
+    out
 }
 
 /// Avro zig-zag varint for a `long`.
