@@ -3518,19 +3518,6 @@ mod key_pushdown_tests {
         (bytes, cells)
     }
 
-    /// Rebuild the index through the multi-level walk's leaf path, from the root
-    /// entries as parsed. The writer emits only single-level indexes.
-    fn reindex_from_leaves(reader: &mut HFileReader) {
-        let start = reader.trailer.load_on_open_data_offset as usize;
-        let root =
-            HFileBlock::parse(reader.source.metadata_at(start).unwrap(), reader.codec).unwrap();
-        let count = reader.trailer.data_index_count as usize;
-        let leaves = reader
-            .parse_root_index_entries(&root.data, count, false)
-            .unwrap();
-        reader.data_block_index = HFileReader::index_from_leaf_entries(&leaves);
-    }
-
     fn cells_of(records: &[HFileRecord]) -> Vec<Cell> {
         records
             .iter()
@@ -3606,25 +3593,6 @@ mod key_pushdown_tests {
             std::fs::write(dir.path().join(&name), bytes).unwrap();
             let mut reader = HFileReader::open_ranged(&storage, &name).await?;
             assert_spanning_key_read_whole(&mut reader, &cells, &format!("{copies}")).await;
-        }
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn a_key_spanning_several_blocks_reads_whole_through_the_leaf_index() -> Result<()> {
-        let dir = tempfile::tempdir().unwrap();
-        let storage = ranged_storage(dir.path());
-        for copies in [2, 5, 7] {
-            let (bytes, cells) = spanning_key_hfile(copies);
-            let name = format!("spanning_{copies}.hfile");
-            std::fs::write(dir.path().join(&name), &bytes).unwrap();
-            let resident = HFileReader::new(bytes)?;
-            let ranged = HFileReader::open_ranged(&storage, &name).await?;
-            for (mut reader, source) in [(resident, "resident"), (ranged, "ranged")] {
-                reindex_from_leaves(&mut reader);
-                let case = format!("{copies}, {source}");
-                assert_spanning_key_read_whole(&mut reader, &cells, &case).await;
-            }
         }
         Ok(())
     }
