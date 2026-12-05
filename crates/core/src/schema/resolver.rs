@@ -23,6 +23,7 @@ use crate::error::{CoreError, Result};
 use crate::file_group::base_file::lance::LanceBaseFileReader;
 use crate::file_group::base_file::parquet::ParquetBaseFileReader;
 use crate::metadata::commit::HoodieCommitMetadata;
+use crate::schema::avro_names::resolve_null_namespace_references;
 use crate::schema::{prepend_meta_fields, prepend_meta_fields_to_avro_schema_str};
 use crate::storage::Storage;
 use crate::storage::util::join_path_segments;
@@ -187,7 +188,7 @@ pub(crate) fn sanitize_avro_schema_str(avro_schema_str: &str) -> String {
 
 fn arrow_schema_from_avro_schema_str(avro_schema_str: &str) -> Result<Schema> {
     let s = sanitize_avro_schema_str(avro_schema_str);
-    let avro_schema = AvroSchema::parse_str(&s)
+    let avro_schema = AvroSchema::parse_str(&resolve_null_namespace_references(&s))
         .map_err(|e| CoreError::Schema(format!("Failed to parse Avro schema: {e}")))?;
 
     to_arrow_schema(&avro_schema)
@@ -195,7 +196,7 @@ fn arrow_schema_from_avro_schema_str(avro_schema_str: &str) -> Result<Schema> {
 
 /// Convert an Avro schema in JSON form to an Arrow schema.
 pub fn avro_json_to_arrow_schema(avro_schema_str: &str) -> Result<Schema> {
-    let avro = AvroSchema::parse_str(avro_schema_str)
+    let avro = AvroSchema::parse_str(&resolve_null_namespace_references(avro_schema_str))
         .map_err(|e| CoreError::Schema(format!("Failed to parse Avro schema: {e}")))?;
     to_arrow_schema(&avro)
 }
