@@ -291,6 +291,9 @@ async fn log_block_instants(
         })
     };
     Ok(match snapshot_valid_instants {
+        // The snapshot already leaves out what was pending at open, and past
+        // `as_of` it holds only non-commit actions, which write no record index
+        // entries, so `admitted` changes no result here; it stays as a guard.
         Some(valid) => valid.iter().filter(|i| admitted(i)).cloned().collect(),
         None => {
             let mut valid = table.valid_metadata_instants().await?;
