@@ -22,6 +22,7 @@ use crate::Result;
 use crate::config::HudiConfigs;
 use crate::config::table::HudiTableConfig;
 use crate::error::CoreError::{self, InvalidPartitionPath};
+use crate::expr::ExprOperator;
 use crate::expr::filter::{Filter, SchemableFilter};
 use crate::keygen::timestamp_based::TimestampBasedKeyGenerator;
 use crate::keygen::{DEFAULT_PARTITION_PATH, KeyGeneratorFilterTransformer};
@@ -228,8 +229,9 @@ impl PartitionPruner {
                         Err(_) => true, // Include the partition when comparison error occurs
                     }
                 }
-                // A null partition value satisfies no comparison.
-                Some(None) => false,
+                // A null partition value satisfies no comparison, except that an empty
+                // `NOT IN` list excludes nothing.
+                Some(None) => filter.operator == ExprOperator::NotIn && filter.values.is_empty(),
                 None => true, // Include the partition when filtering field does not match any field in the partition
             }
         })
@@ -694,6 +696,28 @@ mod tests {
         assert!(includes(("category", "=", "A"), default_count));
         // Filters on the other fields still prune.
         assert!(!includes(("date", ">", "2024-01-01"), default_category));
+    }
+
+    #[test]
+    fn test_partition_pruner_empty_in_list() {
+        use crate::expr::filter::col;
+        let schema = create_test_schema();
+        let configs = create_hudi_configs(true, false);
+        let includes = |filter: Filter, path: &str| {
+            PartitionPruner::new(&[filter], &schema, &configs)
+                .unwrap()
+                .should_include(path)
+        };
+        let none = Vec::<String>::new();
+        let path = "date=2023-02-01/category=A/count=10";
+        let null_count = "date=2023-02-01/category=A/count=__HIVE_DEFAULT_PARTITION__";
+        for field in ["category", "count"] {
+            assert!(!includes(col(field).in_list(none.clone()), path));
+            assert!(includes(col(field).not_in_list(none.clone()), path));
+        }
+        // A null partition behaves like a null row: IN () is false, NOT IN () is true.
+        assert!(!includes(col("count").in_list(none.clone()), null_count));
+        assert!(includes(col("count").not_in_list(none), null_count));
     }
 
     /// Each value is decoded exactly once, and only when url-encoding is on: a literal `%2F`
