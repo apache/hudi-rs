@@ -117,6 +117,10 @@ fn default_file_slice_read_concurrency() -> usize {
     }
 }
 
+fn slices_per_partition(num_slices: usize, input_partitions: usize) -> usize {
+    num_slices.div_ceil(input_partitions.max(1)).max(1)
+}
+
 pub(crate) fn inexact_usize_from_u64(value: u64) -> Precision<usize> {
     match usize::try_from(value) {
         Ok(value) => Precision::Inexact(value),
@@ -452,7 +456,7 @@ impl HudiDataSource {
     async fn get_file_slices_cached(
         &self,
         pushdown_filters: &[(String, String, String)],
-    ) -> Result<Vec<FileSlice>> {
+    ) -> Result<Arc<Vec<FileSlice>>> {
         if let Some(slices) = self
             .file_slice_cache
             .lock()
@@ -460,7 +464,7 @@ impl HudiDataSource {
             .entries
             .get(pushdown_filters)
         {
-            return Ok(slices.as_ref().clone());
+            return Ok(Arc::clone(slices));
         }
         let read_options =
             self.scan_read_options(pushdown_filters.to_vec(), self.effective_read_optimized())?;
@@ -474,7 +478,7 @@ impl HudiDataSource {
             .lock()
             .await
             .insert(pushdown_filters.to_vec(), Arc::clone(&shared));
-        Ok(shared.as_ref().clone())
+        Ok(shared)
     }
 
     #[cfg(test)]
@@ -839,11 +843,11 @@ impl HudiDataSource {
         state: &dyn Session,
         projection: Option<&Vec<usize>>,
         limit: Option<usize>,
-        flat_slices: Vec<FileSlice>,
+        flat_slices: &[FileSlice],
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let input_partitions = self.get_input_partitions_for_scan(state);
         let file_slices =
-            hudi_core::util::collection::split_into_chunks(flat_slices, input_partitions);
+            flat_slices.chunks(slices_per_partition(flat_slices.len(), input_partitions));
         let base_url = self.table.base_url();
         let mut parquet_file_groups: Vec<Vec<PartitionedFile>> = Vec::new();
         for file_slice_vec in file_slices {
@@ -920,7 +924,7 @@ impl HudiDataSource {
         projection: Option<&Vec<usize>>,
         limit: Option<usize>,
         input_partitions: usize,
-        flat_slices: Vec<FileSlice>,
+        flat_slices: Arc<Vec<FileSlice>>,
         read_options: ReadOptions,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         // Derive the fan-out from the scan's memory budget when one is set. The
@@ -935,9 +939,6 @@ impl HudiDataSource {
             &slice_log_bytes,
             self.file_slice_read_concurrency,
         );
-        let file_slices =
-            hudi_core::util::collection::split_into_chunks(flat_slices, input_partitions);
-
         // The reader is built with the caller's full options so table-level
         // setup sees the same query context. Dropped partition filters are only
         // stripped from the per-slice options passed into HudiScanExec below,
@@ -960,7 +961,7 @@ impl HudiDataSource {
         }
 
         Ok(Arc::new(HudiScanExec::new(
-            file_slices,
+            flat_slices,
             file_group_reader,
             hudi_read_options,
             input_partitions,
@@ -1086,7 +1087,7 @@ impl TableProvider for HudiDataSource {
                     &partition_read_options,
                     &partition_flat_slices,
                 )? {
-                    self.scan_parquet(state, projection, limit, partition_flat_slices)
+                    self.scan_parquet(state, projection, limit, &partition_flat_slices)
                         .await
                 } else {
                     let flat_slices = if all_filters_are_partition_filters {
@@ -1370,7 +1371,7 @@ mod tests {
         let ctx = SessionContext::new();
         let state = ctx.state();
         let err = hudi
-            .scan_parquet(&state, None, None, slices)
+            .scan_parquet(&state, None, None, &slices)
             .await
             .expect_err("a sizeless base file must not reach DataFusion as zero bytes");
         assert!(err.to_string().contains("has no known size"), "{err}");
@@ -1720,6 +1721,11 @@ mod tests {
         assert_eq!(hudi.file_slice_cache_len().await, 1);
 
         let second = hudi.scan(&state, None, &[], None).await.unwrap();
+        let cached = hudi.get_file_slices_cached(&[]).await.unwrap();
+        for plan in [&first, &second] {
+            let exec = plan.downcast_ref::<HudiScanExec>().unwrap();
+            assert!(Arc::ptr_eq(exec.file_slices(), &cached));
+        }
         assert_eq!(
             hudi.file_slice_cache_len().await,
             1,
@@ -1796,7 +1802,7 @@ mod tests {
         let flat_slices = hudi.table.get_file_slices(&read_options).await.unwrap();
 
         let plan = hudi
-            .scan_hudi(None, None, 1, flat_slices, read_options)
+            .scan_hudi(None, None, 1, Arc::new(flat_slices), read_options)
             .await
             .unwrap();
         let exec = plan
