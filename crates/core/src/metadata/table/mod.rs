@@ -546,8 +546,8 @@ const ROLLBACK_READ_CONCURRENCY: usize = 8;
 
 impl Table {
     /// The valid-instant set as of the data timeline in storage now rather than
-    /// as of this handle's snapshot, for a write and for the record index, which
-    /// fences its own reads to a snapshot.
+    /// as of this handle's snapshot, for a write, and for a record index lookup
+    /// without a plan snapshot, which narrows it to the snapshot itself.
     pub(crate) async fn valid_metadata_instants(&self) -> Result<HashSet<String>> {
         let mdt = self.get_or_init_metadata_table().await?;
         self.latest_valid_instant_timestamps(mdt).await

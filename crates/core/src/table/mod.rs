@@ -1230,7 +1230,14 @@ impl Table {
         if key_lookup == KeyLookup::UseIndex
             && !read_optimized
             && let Some(located) = self
-                .file_groups_for_record_keys(filters, timestamp, &table_schema)
+                .file_groups_for_record_keys(
+                    filters,
+                    timestamp,
+                    &table_schema,
+                    metadata
+                        .as_ref()
+                        .map(|(snapshot, _)| &snapshot.valid_instants),
+                )
                 .await
         {
             let planned: HashSet<(&str, &str)> = file_slices
@@ -1267,12 +1274,14 @@ impl Table {
     /// of the latest commit on table version 8 or later, whose metadata table
     /// this reader can list. Anything the lookup cannot handle, including an
     /// error, leaves the full scan in place; the row-level mask still applies
-    /// the filter to whatever is read.
+    /// the filter to whatever is read. `valid_instants` is the plan's
+    /// metadata snapshot's, when it read the metadata table.
     async fn file_groups_for_record_keys(
         &self,
         filters: &[Filter],
         timestamp: &str,
         table_schema: &Schema,
+        valid_instants: Option<&HashSet<String>>,
     ) -> Option<HashSet<(String, String)>> {
         use crate::expr::ExprOperator;
         use crate::index::is_record_index_enabled;
@@ -1354,7 +1363,7 @@ impl Table {
         }
         let keys = keys?;
         let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
-        match crate::index::locate_file_groups(self, &keys, timestamp).await {
+        match crate::index::locate_file_groups(self, &keys, timestamp, valid_instants).await {
             Ok(located) => located,
             Err(e) => {
                 log::warn!("record index lookup failed, reading every file slice: {e}");
@@ -5974,6 +5983,92 @@ mod tests {
         .now_or_never()
         .expect("the stats read must not be awaited");
         assert!(failed.is_err());
+        Ok(())
+    }
+
+    /// A read filtered on a record key fences its record index lookup with the
+    /// plan's snapshot valid-instant set: after the plan, the lookup lists the
+    /// `record_index` partition and the metadata timeline its bases are fenced
+    /// by, and no data timeline. The read returns the key's row.
+    #[tokio::test]
+    async fn a_key_read_looks_up_the_record_index_without_listing_the_data_timeline() -> Result<()>
+    {
+        use crate::storage::recording::{RequestKind, record_storage_requests};
+        use arrow_array::{Int64Array, RecordBatch, StringArray};
+        use arrow_schema::{DataType, Field, Schema};
+
+        let recording = record_storage_requests(std::time::Duration::from_millis(1), false);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        let mut table = Table::create(path)
+            .with_table_name("t")
+            .with_record_key_fields(["id"])
+            .with_option("hoodie.parquet.small.file.limit", "0")
+            .create()
+            .await?;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Utf8, false),
+            Field::new("value", DataType::Int64, false),
+        ]));
+        for group in 0..3 {
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(StringArray::from(
+                        (0..10)
+                            .map(|i| format!("k{:02}", group + 3 * i))
+                            .collect::<Vec<_>>(),
+                    )),
+                    Arc::new(Int64Array::from_iter_values(0..10)),
+                ],
+            )
+            .unwrap();
+            table.append([batch]).await?;
+        }
+
+        let handle = Table::new(path).await?;
+        let start = std::time::Instant::now();
+        let batches = handle
+            .read(&ReadOptions::new().with_filters([("id", "=", "k04")])?)
+            .await?;
+        let ids: Vec<String> = batches
+            .iter()
+            .flat_map(|b| {
+                b.column_by_name("id")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.unwrap().to_string())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(ids, ["k04"]);
+
+        let lists: Vec<_> = recording
+            .log
+            .requests()
+            .into_iter()
+            .filter(|r| r.kind == RequestKind::List && r.start >= start)
+            .collect();
+        let lookup_start = lists
+            .iter()
+            .filter(|r| r.path.ends_with(".hoodie/metadata/record_index"))
+            .map(|r| r.start)
+            .min()
+            .expect("the read looks up the record index");
+        let lookup_lists: Vec<&str> = lists
+            .iter()
+            .filter(|r| r.start >= lookup_start)
+            .map(|r| r.path.as_str())
+            .collect();
+        assert_eq!(lookup_lists.len(), 2, "{lookup_lists:?}");
+        assert!(
+            lookup_lists.iter().all(|p| !p.ends_with(".hoodie/timeline")
+                || p.ends_with(".hoodie/metadata/.hoodie/timeline")),
+            "{lookup_lists:?}"
+        );
         Ok(())
     }
 }

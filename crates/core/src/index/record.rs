@@ -39,8 +39,8 @@ use crate::timeline::selector::InstantRange;
 use crate::util::concurrency::bounded_in_order;
 use crate::write::metadata::{
     DEFAULT_RLI_NUM_FILE_GROUPS, RECORD_INDEX_FILE_ID_PREFIX, epoch_millis_to_instant_in,
-    map_record_key_to_file_group_index, mdt_partition_latest_slices, record_index_file_id,
-    shard_count_from_slices, timeline_timezone,
+    map_record_key_to_file_group_index, mdt_partition_latest_slices_with_sizes,
+    record_index_file_id, shard_count_from_slices, timeline_timezone,
 };
 
 /// Metadata-table record-level index (global: key = record key).
@@ -97,27 +97,37 @@ async fn lookup_record_index(
     storage: Arc<Storage>,
     record_keys: &[&str],
 ) -> Result<HashMap<String, LoadedLocation>> {
-    Ok(lookup_as_of(table, storage, record_keys, None)
+    Ok(lookup_as_of(table, storage, record_keys, None, None)
         .await?
         .unwrap_or_default())
 }
 
 /// The file groups holding `record_keys` in the snapshot whose latest commit
 /// is `as_of`, or `None` when the index cannot answer for that snapshot.
+///
+/// `snapshot_valid_instants` is the valid-instant set a plan of the snapshot
+/// already built; see [`lookup_as_of`].
 pub(crate) async fn locate_file_groups(
     table: &Table,
     record_keys: &[&str],
     as_of: &str,
+    snapshot_valid_instants: Option<&HashSet<String>>,
 ) -> Result<Option<HashSet<(String, String)>>> {
     let storage = table.file_system_view.storage.clone();
-    Ok(lookup_as_of(table, storage, record_keys, Some(as_of))
-        .await?
-        .map(|found| {
-            found
-                .into_values()
-                .map(|location| (location.partition_path, location.file_id))
-                .collect()
-        }))
+    Ok(lookup_as_of(
+        table,
+        storage,
+        record_keys,
+        Some(as_of),
+        snapshot_valid_instants,
+    )
+    .await?
+    .map(|found| {
+        found
+            .into_values()
+            .map(|location| (location.partition_path, location.file_id))
+            .collect()
+    }))
 }
 
 /// Locations of `record_keys`, read from only the index shards and HFile
@@ -128,17 +138,23 @@ pub(crate) async fn locate_file_groups(
 /// placed them, so a lookup opens the touched shards rather than the whole
 /// partition, and inside a shard the HFile block index narrows the read to the
 /// blocks the keys fall in. Values are Avro-decoded only for the requested keys.
+///
+/// `snapshot_valid_instants`, the set [`Table::valid_instant_timestamps`] built
+/// for this handle's snapshot, saves reading the timelines again to fence log
+/// blocks; without it the set comes from the timelines in storage now.
 async fn lookup_as_of(
     table: &Table,
     storage: Arc<Storage>,
     record_keys: &[&str],
     as_of: Option<&str>,
+    snapshot_valid_instants: Option<&HashSet<String>>,
 ) -> Result<Option<HashMap<String, LoadedLocation>>> {
     let partition = MetadataPartitionType::RecordIndex.partition_name();
     // Slice-resolved: only each file group's LIVE slice (multi-base aware
     // after a Spark MDT compaction), logs in version order. One listing serves
     // both the shard modulus and the routing, so the two cannot disagree.
-    let slices = mdt_partition_latest_slices(storage.as_ref(), partition).await?;
+    let (slices, file_sizes) =
+        mdt_partition_latest_slices_with_sizes(storage.as_ref(), partition).await?;
     if let Some(as_of) = as_of {
         // An empty partition answers every key with "absent", and a base file
         // compacted after the snapshot may hold later commits' changes, which
@@ -190,14 +206,7 @@ async fn lookup_as_of(
     // Only trust log blocks whose instant completed on the data timeline
     // (Java getValidInstantTimestamps): orphan MDT commits are skipped.
     let range = if touched.iter().any(|(_, _, logs)| !logs.is_empty()) {
-        let mut valid = table.valid_metadata_instants().await?;
-        if let Some(as_of) = as_of {
-            // The snapshot holds the commits that had completed by `as_of` when
-            // the table was opened; one pending then may have completed since.
-            valid.retain(|instant| {
-                instant.as_str() <= as_of && !table.timeline.pending_instants.contains(instant)
-            });
-        }
+        let valid = log_block_instants(table, as_of, snapshot_valid_instants).await?;
         Some(InstantRange::exact_match(valid, "UTC"))
     } else {
         None
@@ -214,17 +223,23 @@ async fn lookup_as_of(
         .get_or_default(HudiReadConfig::FileSliceReadConcurrency)
         .into();
     let range = range.as_ref();
+    let file_sizes = &file_sizes;
     let per_shard = bounded_in_order(&touched, concurrency, |(predicate, base, logs)| {
         let storage = storage.clone();
         async move {
             let matcher = predicate.matcher();
             let mut merged: HashMap<String, LoadedLocation> = HashMap::new();
             if let Some(base) = base {
-                let reader = HFileReader::open_sized(storage.as_ref(), base, whole_below, None)
-                    .await
-                    .map_err(|e| {
-                        CoreError::HFile(format!("failed to open record_index base: {e:?}"))
-                    })?;
+                let reader = HFileReader::open_sized(
+                    storage.as_ref(),
+                    base,
+                    whole_below,
+                    file_sizes.get(base).copied(),
+                )
+                .await
+                .map_err(|e| {
+                    CoreError::HFile(format!("failed to open record_index base: {e:?}"))
+                })?;
                 let blocks = reader.blocks_for_predicate(predicate);
                 // A scattered batch can select most blocks of a large shard, so
                 // they are fetched a window at a time. A resident file is under
@@ -260,6 +275,32 @@ async fn lookup_as_of(
     })
     .await?;
     Ok(Some(per_shard.into_iter().flatten().collect()))
+}
+
+/// The instants whose record index log blocks a lookup reads.
+async fn log_block_instants(
+    table: &Table,
+    as_of: Option<&str>,
+    snapshot_valid_instants: Option<&HashSet<String>>,
+) -> Result<HashSet<String>> {
+    // The snapshot holds the commits that had completed by `as_of` when the
+    // table was opened; one pending then may have completed since.
+    let admitted = |instant: &String| {
+        as_of.is_none_or(|as_of| {
+            instant.as_str() <= as_of && !table.timeline.pending_instants.contains(instant)
+        })
+    };
+    Ok(match snapshot_valid_instants {
+        // The snapshot already leaves out what was pending at open, and past
+        // `as_of` it holds only non-commit actions, which write no record index
+        // entries, so `admitted` changes no result here; it stays as a guard.
+        Some(valid) => valid.iter().filter(|i| admitted(i)).cloned().collect(),
+        None => {
+            let mut valid = table.valid_metadata_instants().await?;
+            valid.retain(admitted);
+            valid
+        }
+    })
 }
 
 /// Fold `records` into `merged`, later records overriding earlier ones and a
@@ -701,5 +742,193 @@ mod tests {
             assert!(!found.contains_key("key-0100"));
             assert!(!found.contains_key("key-0350"));
         }
+    }
+
+    /// A key lookup fences log blocks with the valid-instant set the plan built
+    /// for the snapshot, and saves the three timeline listings the set read
+    /// from the timelines in storage takes. With a rolled-back write, a pending
+    /// instant, and a commit pending at open that completes, with its metadata
+    /// commit, before the lookup, the two sets admit the same instants. They
+    /// differ on a clean pending at open that completes the same way: only the
+    /// set from storage admits it, since the lookup's own pending-at-open
+    /// filter covers commit actions only.
+    /// A small base is opened at its listed size, without a size lookup.
+    #[tokio::test]
+    async fn test_locate_file_groups_with_snapshot_valid_instants_lists_less() {
+        use crate::storage::recording::{RequestKind, record_storage_requests};
+        use arrow_array::{Int64Array, RecordBatch, StringArray};
+        use arrow_schema::{DataType, Field, Schema};
+
+        let recording = record_storage_requests(std::time::Duration::from_millis(1), false);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        let mut writer = Table::create(path)
+            .with_table_name("t")
+            .with_record_key_fields(["id"])
+            .create()
+            .await
+            .unwrap();
+        let batch = |ids: &[&str]| {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Utf8, false),
+                Field::new("value", DataType::Int64, false),
+            ]));
+            RecordBatch::try_new(
+                schema,
+                vec![
+                    Arc::new(StringArray::from(ids.to_vec())),
+                    Arc::new(Int64Array::from(vec![1; ids.len()])),
+                ],
+            )
+            .unwrap()
+        };
+        let storage = writer.file_system_view.storage.clone();
+        let put_timeline_file = |name: String| {
+            let storage = storage.clone();
+            async move {
+                storage
+                    .put_file(&format!(".hoodie/timeline/{name}"), Vec::<u8>::new())
+                    .await
+                    .unwrap();
+            }
+        };
+        writer.append([batch(&["a", "b"])]).await.unwrap();
+        // A crashed write, which the next write rolls back.
+        let crashed = crate::write::append::generate_instant_time().await;
+        put_timeline_file(format!("{crashed}.commit.requested")).await;
+        put_timeline_file(format!("{crashed}.inflight")).await;
+        let completes_later = crate::write::append::generate_instant_time().await;
+        let clean_completes_later = crate::write::append::generate_instant_time().await;
+        writer.append([batch(&["c"])]).await.unwrap();
+        // Actions in flight when the reader opens, all but one below the latest
+        // commit.
+        let pending = crate::write::append::generate_instant_time().await;
+        for instant in [&pending, &completes_later] {
+            put_timeline_file(format!("{instant}.commit.requested")).await;
+            put_timeline_file(format!("{instant}.inflight")).await;
+        }
+        put_timeline_file(format!("{clean_completes_later}.clean.requested")).await;
+        put_timeline_file(format!("{clean_completes_later}.clean.inflight")).await;
+
+        // The metadata commits of `completes_later` and `clean_completes_later`
+        // land while they are pending; the instants themselves complete after
+        // the snapshot set is built and before the lookup reads the timelines.
+        let partition = writer
+            .get_file_slices(&crate::config::read_options::ReadOptions::new())
+            .await
+            .unwrap()[0]
+            .partition_path
+            .clone();
+        for instant in [&completes_later, &clean_completes_later] {
+            let stats = crate::write::metadata::update_files_partition_entries(
+                storage.as_ref(),
+                instant,
+                &[(
+                    partition.clone(),
+                    format!("unseen-{instant}_0-0-0_0.parquet"),
+                    1,
+                    false,
+                )],
+                crate::write::metadata::metadata_hfile_codec_for(&writer).unwrap(),
+            )
+            .await
+            .unwrap();
+            crate::write::metadata::write_metadata_commit(
+                storage.as_ref(),
+                instant,
+                HashMap::from([("files".to_string(), stats)]),
+            )
+            .await
+            .unwrap();
+        }
+        let handle = Table::new(path).await.unwrap();
+        assert_eq!(handle.timeline.listed.rollbacks_and_restores.len(), 1);
+        assert!(handle.timeline.listed.pending.contains(&pending));
+        let as_of = handle
+            .timeline
+            .get_latest_commit_timestamp_as_option()
+            .unwrap()
+            .to_string();
+        assert!(completes_later < as_of && clean_completes_later < as_of);
+        let mdt = handle.metadata_table_now().await.unwrap();
+        let snapshot = handle.valid_instant_timestamps(&mdt).await.unwrap();
+        let completion = crate::write::append::generate_instant_time().await;
+        put_timeline_file(format!("{completes_later}_{completion}.commit")).await;
+        put_timeline_file(format!("{clean_completes_later}_{completion}.clean")).await;
+        let from_storage = log_block_instants(&handle, Some(&as_of), None)
+            .await
+            .unwrap();
+        let from_snapshot = log_block_instants(&handle, Some(&as_of), Some(&snapshot))
+            .await
+            .unwrap();
+        // The metadata commits are there for the timelines in storage to admit,
+        // so only the pending-at-open filters keep them out.
+        let latest = handle.valid_metadata_instants().await.unwrap();
+        assert!(latest.contains(&completes_later) && latest.contains(&clean_completes_later));
+        // The one difference: the snapshot set leaves out the clean pending at
+        // open, and the lookup's filter, over commit actions, does not.
+        assert!(from_storage.contains(&clean_completes_later));
+        assert!(!from_snapshot.contains(&clean_completes_later));
+        let mut from_storage_but_clean = from_storage.clone();
+        from_storage_but_clean.remove(&clean_completes_later);
+        assert_eq!(from_snapshot, from_storage_but_clean);
+        assert!(from_snapshot.contains(&crashed) && from_snapshot.contains(&as_of));
+        assert!(!from_snapshot.contains(&pending) && !from_snapshot.contains(&completes_later));
+
+        async fn with_requests<T>(
+            recording: &crate::storage::recording::RecordingGuard,
+            call: impl std::future::Future<Output = T>,
+        ) -> (T, Vec<crate::storage::recording::Request>) {
+            let start = std::time::Instant::now();
+            let out = call.await;
+            let requests = recording
+                .log
+                .requests()
+                .into_iter()
+                .filter(|r| r.start >= start)
+                .collect();
+            (out, requests)
+        }
+        let lookup = |valid| locate_file_groups(&handle, &["a", "c"], &as_of, valid);
+        let (from_storage_located, from_storage_requests) =
+            with_requests(&recording, lookup(None)).await;
+        let (snapshot_located, snapshot_requests) =
+            with_requests(&recording, lookup(Some(&snapshot))).await;
+        let (from_storage_located, snapshot_located) =
+            (from_storage_located.unwrap(), snapshot_located.unwrap());
+        assert_eq!(snapshot_located, from_storage_located);
+        assert!(snapshot_located.is_some_and(|groups| !groups.is_empty()));
+        let lists = |requests: &[crate::storage::recording::Request]| {
+            requests
+                .iter()
+                .filter(|r| r.kind == RequestKind::List)
+                .count()
+        };
+        assert_eq!(
+            lists(&from_storage_requests),
+            lists(&snapshot_requests) + 3,
+            "{from_storage_requests:?}\n{snapshot_requests:?}"
+        );
+        // Each touched shard's base is a small bootstrap file, read whole in
+        // one request.
+        let base_gets = snapshot_requests
+            .iter()
+            .filter(|r| r.kind == RequestKind::Get && r.path.ends_with(".hfile"))
+            .count();
+        let shards = snapshot_requests
+            .iter()
+            .filter(|r| r.path.ends_with(".hfile"))
+            .map(|r| {
+                r.path
+                    .rsplit('/')
+                    .next()
+                    .unwrap()
+                    .split('_')
+                    .next()
+                    .unwrap()
+            })
+            .collect::<HashSet<_>>()
+            .len();
+        assert_eq!(base_gets, shards, "{snapshot_requests:?}");
     }
 }
