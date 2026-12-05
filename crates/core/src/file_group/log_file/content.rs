@@ -1160,10 +1160,12 @@ mod tests {
             let batches = Decoder::new(Arc::new(HudiConfigs::empty()))
                 .with_projection(projection)
                 .decode_avro_record_content(buf.as_slice(), &header)?;
-            let batch = &batches.data_batches[0];
+            let batch = Arc::new(batches.data_batches[0].clone());
             assert_eq!(batch.num_columns(), if narrowed { 3 } else { 4 });
-            let deleted: Vec<bool> = (0..batch.num_rows())
-                .map(|row| record_context.is_delete_record(batch, row, Some(&delete_context)))
+            let deleted: Vec<bool> = record_context
+                .batch_to_buffered_records(&batch, Some(&delete_context))?
+                .into_iter()
+                .map(|(_, record)| record.is_delete())
                 .collect();
             assert_eq!(deleted, vec![true, false], "narrowed: {narrowed}");
         }

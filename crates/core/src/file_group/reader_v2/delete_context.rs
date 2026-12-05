@@ -113,7 +113,7 @@ impl DeleteContext {
     ///
     /// Used at buffer construction time when the reader schema is not yet
     /// available. Uses conservative defaults for schema-dependent fields
-    /// (`has_built_in_delete_field = true`) so that `is_delete_record` falls
+    /// (`has_built_in_delete_field = true`) so that delete detection falls
     /// through to runtime column lookups rather than skipping checks.
     ///
     /// Call `with_reader_schema()` later to provide actual schema info.
@@ -121,7 +121,7 @@ impl DeleteContext {
         let custom_delete_marker = Self::get_custom_delete_marker(props);
         Self {
             custom_delete_marker,
-            // Conservative: assume field might exist; is_delete_record will
+            // Conservative: assume the field might exist. Delete detection will
             // do a runtime column lookup and handle absence gracefully.
             has_built_in_delete_field: true,
             hoodie_operation_pos: None,

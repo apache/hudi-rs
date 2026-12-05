@@ -990,8 +990,7 @@ fn vectorized_merge_applies(inner: &KeyBasedFileGroupRecordBuffer, emit_delete: 
 
 /// Rows of a log data batch whose `_hoodie_is_deleted` is true, if it has
 /// that column as a boolean and the delete context reads it. The record map
-/// decides the same way in `RecordContext::is_delete_record`: a context whose
-/// reader schema has no such field ignores one a log block carries.
+/// also ignores this marker when it is absent from the reader schema.
 fn built_in_delete_mask(
     batch: &RecordBatch,
     delete_context: Option<&DeleteContext>,
