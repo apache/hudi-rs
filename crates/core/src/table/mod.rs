@@ -5834,8 +5834,6 @@ mod tests {
         Ok(())
     }
 
-    /// A plan that fails on its filters returns once the schema is read, rather
-    /// than after the metadata table opens alongside it.
     /// A table whose schema history the reader refuses stops planning once the
     /// refusal is known, rather than finishing the plan it would discard.
     #[tokio::test]
@@ -5866,6 +5864,8 @@ mod tests {
         Ok(())
     }
 
+    /// A plan that fails on its filters returns once the schema is read, rather
+    /// than after the metadata table opens alongside it.
     #[tokio::test]
     async fn a_plan_with_an_invalid_filter_fails_without_waiting_for_the_metadata_table()
     -> Result<()> {
