@@ -43,7 +43,8 @@ pub struct Filter {
     pub field: String,
     /// Comparison operator.
     pub operator: ExprOperator,
-    /// Values to compare against: exactly one, or at least one for `IN` / `NOT IN`.
+    /// Values to compare against: exactly one, or for `IN` / `NOT IN` a list that is
+    /// non-empty from [`Filter::new`] but may be empty from the [`col`] builders.
     pub values: Vec<String>,
 }
 
