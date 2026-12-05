@@ -38,7 +38,7 @@ pub(crate) mod validation;
 pub use crate::config::read_options::{QueryType, ReadOptions};
 pub use crate::index::{HoodieKey, SimpleIndex};
 pub use crate::write::TableCreateBuilder;
-pub use crate::write::{CompactionResult, UpsertOptions, WriteResult};
+pub use crate::write::{AppendOptions, CompactionResult, UpsertOptions, WriteResult};
 
 use crate::Result;
 use crate::config::ConfigParser;
@@ -2142,8 +2142,17 @@ impl Table {
         &mut self,
         batches: impl IntoIterator<Item = RecordBatch>,
     ) -> Result<WriteResult> {
+        self.append_with(batches, AppendOptions::default()).await
+    }
+
+    /// Appends an INSERT commit with per-column Variant shredding options.
+    pub async fn append_with(
+        &mut self,
+        batches: impl IntoIterator<Item = RecordBatch>,
+        options: AppendOptions,
+    ) -> Result<WriteResult> {
         let batches: Vec<RecordBatch> = batches.into_iter().collect();
-        crate::write::append_batches(self, &batches).await
+        crate::write::append_batches(self, &batches, options).await
     }
 
     /// Compute estimated table-level statistics for scan planning.

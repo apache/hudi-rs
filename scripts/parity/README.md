@@ -61,3 +61,5 @@ Requirements (all local, no downloads):
 
 Run: `make parity` (sets `HUDI_SPARK_PARITY=1`; without it the tests no-op so
 regular CI is unaffected).
+
+With Spark 4.1+ and a matching Hudi bundle, the suite also checks native unshredded and shredded Variant appends, SQL nulls and Java commit metadata.
