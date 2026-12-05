@@ -27,6 +27,7 @@ use crate::file_group::log_file::log_format::LogFormatVersion;
 use crate::file_group::record_batches::RecordBatches;
 use crate::hfile::record_key::fill_empty_entry_keys;
 use crate::hfile::{HFileReader, HFileRecord};
+use crate::schema::avro_names::resolve_null_namespace_references;
 use crate::schema::delete::delete_record_list_schema_json;
 use crate::schema::extended_promotion::record_needs_rewrite_for_extended_promotion;
 use crate::schema::parquet_list_norm::normalize_parquet_metadata;
@@ -477,6 +478,15 @@ impl Decoder {
         if let Some(found) = lock_setups().get(&key) {
             return Ok(found.clone());
         }
+        // Rewritten here rather than when the header is read so that it is
+        // worked out once per writer schema, not once per block. The reader
+        // schema is rewritten the same way so that the names still match.
+        let resolved_writer_schema = resolve_null_namespace_references(writer_schema_json);
+        let writer_schema_json = resolved_writer_schema.as_ref();
+        let resolved_reader_schema = self
+            .reader_schema_json
+            .as_deref()
+            .map(resolve_null_namespace_references);
         let narrowed = match &self.projection {
             Some(columns) if narrow => narrow_avro_record(writer_schema_json, columns),
             _ => None,
@@ -484,7 +494,7 @@ impl Decoder {
         let reader_schema_json = if is_partial {
             None
         } else {
-            self.reader_schema_json.as_deref()
+            resolved_reader_schema.as_deref()
         };
         // Avro resolves what it defines as a promotion; Hudi permits more than
         // that (a number, or anything with a logical type, to string) and Avro

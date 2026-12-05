@@ -483,6 +483,10 @@ class HudiTable:
         """
         Returns the schema of the Hudi table, without meta fields.
 
+        A Variant column is a struct of binary ``metadata`` and ``value``
+        fields whose field metadata names the ``arrow.parquet.variant``
+        extension type; reads return the encoded bytes undecoded.
+
         Returns:
             pyarrow.Schema: The schema of the table.
         """
