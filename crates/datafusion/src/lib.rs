@@ -575,7 +575,8 @@ impl HudiDataSource {
     /// [`HudiScanExec`].
     ///
     /// Routing matrix:
-    /// - Variant columns at any nesting depth → `HudiScanExec` (schema handling)
+    /// - Variant columns at any nesting depth → `HudiScanExec` (schema handling),
+    ///   decided by [`Self::use_parquet_source_without_file_slices`]
     /// - Parquet COW → `ParquetSource`
     /// - Parquet MOR read-optimized → `ParquetSource`
     /// - Parquet MOR snapshot → `HudiScanExec` (base + log merging)
@@ -585,14 +586,6 @@ impl HudiDataSource {
         read_options: &ReadOptions,
         file_slices: &[FileSlice],
     ) -> Result<bool> {
-        if self
-            .schema
-            .fields()
-            .iter()
-            .any(|f| hudi_core::schema::variant::contains_variant(f))
-        {
-            return Ok(false);
-        }
         let parquet_base_files = match &self.base_file_format {
             Some(format) => matches!(format, BaseFileFormatValue::Parquet),
             None => Self::file_slices_are_parquet(file_slices)?,

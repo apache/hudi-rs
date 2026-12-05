@@ -16,6 +16,7 @@
  * specific language governing permissions and limitations
  * under the License.
  */
+use datafusion::physical_plan::displayable;
 use datafusion::prelude::SessionContext;
 use hudi_datafusion::HudiDataSource;
 use hudi_test::variant::{variant_rows, variant_table_path};
@@ -31,13 +32,18 @@ async fn test_variant_table_scan_preserves_values_and_extensions() {
         context
             .register_table("variants", Arc::new(provider))
             .unwrap();
-        let batches = context
+        let frame = context
             .sql("SELECT id, v FROM variants WHERE id = 1")
             .await
-            .unwrap()
-            .collect()
-            .await
             .unwrap();
+        let plan = displayable(frame.clone().create_physical_plan().await.unwrap().as_ref())
+            .indent(true)
+            .to_string();
+        assert!(
+            plan.contains("HudiScanExec"),
+            "{name} should use HudiScanExec. Plan: {plan}"
+        );
+        let batches = frame.collect().await.unwrap();
         assert_eq!(
             variant_rows(&batches),
             vec![(1, json!({"new_field":123,"updated":true}))],
