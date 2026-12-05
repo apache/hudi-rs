@@ -439,15 +439,25 @@ impl HFileReader {
         entry: &BlockIndexEntry,
         admits: impl Fn(&str) -> bool,
     ) -> Result<Vec<HFileRecord>> {
-        let data_block = self.data_block(entry)?;
         let mut records = Vec::new();
+        Self::push_admitted(&self.data_block(entry)?, &admits, &mut records)?;
+        Ok(records)
+    }
+
+    /// Append the entries of `data_block` whose key `admits`, comparing keys in
+    /// place and copying out only the admitted entries.
+    fn push_admitted(
+        data_block: &DataBlock,
+        admits: &impl Fn(&str) -> bool,
+        records: &mut Vec<HFileRecord>,
+    ) -> Result<()> {
         for entry in data_block.entries() {
             let (key, value) = entry?;
-            if std::str::from_utf8(key).is_ok_and(&admits) {
+            if std::str::from_utf8(key).is_ok_and(admits) {
                 records.push(HFileRecord::new(key.to_vec(), value.to_vec()));
             }
         }
-        Ok(records)
+        Ok(())
     }
 
     /// The data block an index entry points at.
@@ -628,6 +638,33 @@ impl HFileReader {
             for kv in data_block.iter() {
                 records.push(Self::key_value_to_record(&kv));
             }
+        }
+        Ok(records)
+    }
+
+    /// As [`Self::read_records_batched`], keeping only the records whose key
+    /// `admits`. Keys are compared in place, as [`Self::records_in_block`] does,
+    /// so a lookup of a few keys in large blocks copies out what it keeps rather
+    /// than every entry of every selected block. A key that is not UTF-8 is not
+    /// admitted.
+    pub async fn read_admitted_records_batched(
+        &self,
+        entries: &[BlockIndexEntry],
+        admits: impl Fn(&str) -> bool,
+    ) -> Result<Vec<HFileRecord>> {
+        if entries.is_empty() {
+            return Ok(Vec::new());
+        }
+        let blocks = self.fetch_blocks(entries).await?;
+        let mut records = Vec::new();
+        for block in blocks {
+            if block.block_type() != HFileBlockType::Data {
+                return Err(HFileError::UnexpectedBlockType {
+                    expected: HFileBlockType::Data.to_string(),
+                    actual: block.block_type().to_string(),
+                });
+            }
+            Self::push_admitted(&DataBlock::from_block(block), &admits, &mut records)?;
         }
         Ok(records)
     }
@@ -3342,6 +3379,94 @@ mod key_pushdown_tests {
                 "{path}: seek read {seek_bytes} bytes, budget {byte_budget}, \
                  full scan {scan_bytes}"
             );
+        }
+        Ok(())
+    }
+
+    /// The records `read_admitted_records_batched` keeps for `keys` and the ones
+    /// a full decode of the same selected blocks keeps after filtering, in order.
+    async fn admitted_and_filtered(
+        reader: &HFileReader,
+        keys: &[&str],
+    ) -> Result<(Vec<HFileRecord>, Vec<HFileRecord>)> {
+        let wanted: std::collections::HashSet<&str> = keys.iter().copied().collect();
+        let admits = |key: &str| wanted.contains(key);
+        let blocks = reader.blocks_for_keys(keys);
+        let walked = reader
+            .read_admitted_records_batched(&blocks, admits)
+            .await?;
+        let mut filtered = reader.read_records_batched(&blocks).await?;
+        filtered.retain(|r| std::str::from_utf8(&r.key).is_ok_and(admits));
+        Ok((walked, filtered))
+    }
+
+    /// The in-place walk over selected blocks keeps exactly what decoding every
+    /// record of those blocks and filtering keeps: present keys, absent keys,
+    /// every block's first and last key, and a key whose copies straddle block
+    /// boundaries, over a resident multi-block file and ranged fixtures.
+    #[tokio::test]
+    async fn an_admitted_read_matches_a_full_decode_then_filter() -> Result<()> {
+        use crate::hfile::HFileBuilder;
+        let mut builder = HFileBuilder::new(256).with_compression(CompressionCodec::Gzip)?;
+        for i in 0..400 {
+            let key = format!("key-{i:04}");
+            // Ten copies of one key span several 256-byte blocks.
+            let copies = if i == 200 { 10 } else { 1 };
+            for copy in 0..copies {
+                builder.append(key.as_bytes(), format!("value-{i}-{copy}").as_bytes())?;
+            }
+        }
+        let resident = HFileReader::new(builder.finish(BTreeMap::new())?)?;
+        let entries = resident.data_block_entries();
+        assert!(entries.len() > 20);
+        let dup_blocks = resident.blocks_for_keys(&["key-0200"]).len();
+        assert!(
+            dup_blocks > 1,
+            "the duplicated key must straddle blocks, selected {dup_blocks}"
+        );
+        let (dup_walked, dup_filtered) = admitted_and_filtered(&resident, &["key-0200"]).await?;
+        assert_eq!(dup_walked.len(), 10, "every copy of a duplicated key");
+        assert_eq!(dup_walked, dup_filtered);
+
+        let mut readers = vec![("resident", resident)];
+        for (path, _) in MULTI_BLOCK_FIXTURES {
+            readers.push((
+                *path,
+                HFileReader::open_ranged(&tests::fixture_storage(), path).await?,
+            ));
+        }
+        for (name, reader) in &readers {
+            let entries = reader.data_block_entries();
+            let mut boundaries: Vec<String> = Vec::new();
+            for entry in &entries {
+                let records = reader
+                    .read_records_batched(std::slice::from_ref(entry))
+                    .await?;
+                for record in [records.first(), records.last()].into_iter().flatten() {
+                    boundaries.push(String::from_utf8_lossy(&record.key).to_string());
+                }
+            }
+            let absent = [
+                String::new(),
+                format!("{}\u{0}", boundaries[0]),
+                format!("{}\u{0}", boundaries[boundaries.len() / 2]),
+                "\u{10FFFF}".to_string(),
+            ];
+            let mut probes: Vec<Vec<&str>> = boundaries.iter().map(|k| vec![k.as_str()]).collect();
+            probes.extend(absent.iter().map(|k| vec![k.as_str()]));
+            probes.push(
+                boundaries
+                    .iter()
+                    .chain(&absent)
+                    .map(String::as_str)
+                    .collect(),
+            );
+            for keys in &probes {
+                let (walked, filtered) = admitted_and_filtered(reader, keys).await?;
+                let any_present = keys.iter().any(|k| !absent.iter().any(|a| a == k));
+                assert_eq!(!walked.is_empty(), any_present, "{name}: {keys:?}");
+                assert_eq!(walked, filtered, "{name}: {keys:?}");
+            }
         }
         Ok(())
     }

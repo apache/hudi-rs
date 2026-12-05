@@ -1195,6 +1195,43 @@ pub(crate) async fn mdt_partition_latest_slices(
     mdt_partition_latest_slices_fenced(storage, partition, None, None).await
 }
 
+/// [`mdt_partition_latest_slices`] with the listed size of every file in the
+/// partition, keyed by the relative path the slices name it by, so a caller
+/// opening a base file can skip asking storage for its size.
+pub(crate) async fn mdt_partition_latest_slices_with_sizes(
+    storage: &Storage,
+    partition: &str,
+) -> Result<(
+    Vec<(String, Option<String>, Vec<String>)>,
+    HashMap<String, u64>,
+)> {
+    let dir = format!("{METADATA_BASE}/{partition}");
+    let Some(listed) = list_mdt_partition(storage, &dir).await? else {
+        return Ok((Vec::new(), HashMap::new()));
+    };
+    let sizes = listed
+        .iter()
+        .map(|file| (format!("{dir}/{}", file.name), file.size))
+        .collect();
+    let slices = mdt_partition_latest_slices_fenced(storage, partition, None, Some(listed)).await?;
+    Ok((slices, sizes))
+}
+
+/// The files of the metadata partition at `dir`, or `None` when it does not
+/// exist.
+async fn list_mdt_partition(
+    storage: &Storage,
+    dir: &str,
+) -> Result<Option<Vec<crate::storage::file_metadata::FileMetadata>>> {
+    match storage.list_files(Some(dir)).await {
+        Ok(files) => Ok(Some(files)),
+        Err(crate::storage::error::StorageError::ObjectStoreError(
+            object_store::Error::NotFound { .. },
+        )) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// MDT instants a base HFile may be admitted on: completed on the active MDT
 /// timeline, or below its earliest instant, which archival only moves past
 /// completed ones.
@@ -1276,19 +1313,17 @@ async fn mdt_partition_latest_slices_fenced(
     let dir = format!("{METADATA_BASE}/{partition}");
     let listed = match listed {
         Some(files) => files,
-        None => match storage.list_files(Some(&dir)).await {
-            Ok(files) => files,
-            Err(crate::storage::error::StorageError::ObjectStoreError(
-                object_store::Error::NotFound { .. },
-            )) => return Ok(Vec::new()),
-            Err(error) => return Err(error.into()),
+        None => match list_mdt_partition(storage, &dir).await? {
+            Some(files) => files,
+            None => return Ok(Vec::new()),
         },
     };
     // Admit only bases whose instant is committed on the MDT timeline: a crash
     // between writing a compaction HFile and completing its .commit must not
     // let the orphan base shadow the committed slice (and silently drop the
     // still-live pre-compaction logs). Log blocks are fenced separately by the
-    // callers via valid_metadata_instants.
+    // callers: on the read path with the plan's snapshot valid-instant set, on
+    // the write path via valid_metadata_instants.
     let committed = match mdt_timeline {
         Some(mdt_timeline) => CommittedMdtInstants::from_timeline(mdt_timeline),
         None => CommittedMdtInstants::list(storage).await?,
