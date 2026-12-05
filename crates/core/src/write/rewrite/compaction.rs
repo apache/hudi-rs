@@ -546,6 +546,7 @@ async fn execute_compaction(
             // Compaction keeps every record in its file group, so the record
             // index has nothing to learn.
             record_index: Vec::new(),
+            record_index_inserts: Vec::new(),
             column_stats: stats_updates,
             replaced_paths,
         },

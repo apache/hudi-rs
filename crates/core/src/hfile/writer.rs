@@ -54,9 +54,24 @@ impl HFileWriter {
     ) -> Result<Vec<u8>> {
         let mut entries: Vec<&(String, Vec<u8>)> = entries.iter().collect();
         entries.sort_by(|left, right| left.0.cmp(&right.0));
+        Self::write_sorted(
+            entries
+                .into_iter()
+                .map(|(key, value)| (key.as_bytes(), value.as_slice())),
+            file_info,
+            codec,
+        )
+    }
+
+    /// Write cells already in ascending key order into a single data block.
+    pub(crate) fn write_sorted<'a>(
+        cells: impl IntoIterator<Item = (&'a [u8], &'a [u8])>,
+        file_info: BTreeMap<String, Vec<u8>>,
+        codec: CompressionCodec,
+    ) -> Result<Vec<u8>> {
         let mut builder = HFileBuilder::new(usize::MAX).with_compression(codec)?;
-        for (key, value) in entries {
-            builder.append(key.as_bytes(), value)?;
+        for (key, value) in cells {
+            builder.append(key, value)?;
         }
         builder.finish(file_info)
     }

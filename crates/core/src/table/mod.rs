@@ -828,12 +828,8 @@ impl Table {
             .expect(&err_msg)
     }
 
-    /// The table name (`hoodie.table.name`).
-    ///
-    /// # Panics
-    ///
-    /// Panics if the config is missing, which table opening rejects unless config validation is
-    /// skipped.
+    /// The table name (`hoodie.table.name`). Opening a table requires it, even with config
+    /// validation skipped.
     pub fn table_name(&self) -> String {
         let err_msg = format!("{:?} is missing or invalid.", HudiTableConfig::TableName);
         self.hudi_configs
@@ -842,12 +838,8 @@ impl Table {
             .into()
     }
 
-    /// The table type: `COPY_ON_WRITE` or `MERGE_ON_READ`.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the config is missing or not a valid table type, which table opening rejects
-    /// unless config validation is skipped.
+    /// The table type: `COPY_ON_WRITE` or `MERGE_ON_READ`. Opening a table requires a valid one,
+    /// even with config validation skipped.
     pub fn table_type(&self) -> String {
         let err_msg = format!("{:?} is missing or invalid.", HudiTableConfig::TableType);
         self.hudi_configs
@@ -2956,8 +2948,7 @@ mod tests {
     #[serial(env_vars)]
     async fn get_global_table_props() {
         // Without the environment variable HUDI_CONF_DIR
-        let table = get_test_table_without_validation("table_props_partial").await;
-        let configs = table.hudi_configs;
+        let configs = get_test_configs("table_props_partial").await;
         assert!(configs.get(DatabaseName).is_err());
         assert!(configs.get(TableType).is_err());
         let actual: String = configs.get(TableName).unwrap().into();
@@ -2969,8 +2960,7 @@ mod tests {
         unsafe {
             env::set_var(HUDI_CONF_DIR, hudi_conf_dir.as_os_str());
         }
-        let table = get_test_table_without_validation("table_props_partial").await;
-        let configs = table.hudi_configs;
+        let configs = get_test_configs("table_props_partial").await;
         assert!(configs.get(DatabaseName).is_err());
         assert!(configs.get(TableType).is_err());
         let actual: String = configs.get(TableName).unwrap().into();

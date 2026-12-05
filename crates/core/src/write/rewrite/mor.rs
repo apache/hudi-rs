@@ -621,6 +621,7 @@ pub(super) async fn mor_upsert_batches(
         crate::write::MetadataTableUpdates {
             files: files_mdt,
             record_index: rli_entries,
+            record_index_inserts: Vec::new(),
             column_stats: stats_updates,
             replaced_paths: Vec::new(),
         },
@@ -821,6 +822,7 @@ async fn mor_delete_copies(
         crate::write::MetadataTableUpdates {
             files: files_mdt,
             record_index,
+            record_index_inserts: Vec::new(),
             column_stats: Vec::new(),
             replaced_paths: Vec::new(),
         },
