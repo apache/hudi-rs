@@ -34,11 +34,14 @@ use crate::config::HudiConfigs;
 use crate::config::table::HudiTableConfig;
 use crate::error::CoreError;
 use crate::file_group::reader_v2::buffered_record::{BufferedRecord, OrderingValue};
-use crate::file_group::reader_v2::delete_context::DeleteContext;
+use crate::file_group::reader_v2::delete_context::{DeleteContext, built_in_delete_column};
 use crate::keygen::record_key::{construct_record_key, render_key_field};
 use crate::metadata::meta_field::MetaField;
 use crate::util::arrow::{borrowed_nested_column, nested_column};
-use arrow_array::{Array, ListArray, RecordBatch, StringArray, StructArray, UnionArray};
+use arrow_array::{
+    Array, BooleanArray, Int32Array, Int64Array, ListArray, RecordBatch, StringArray, StructArray,
+    UnionArray,
+};
 use arrow_schema::{DataType, SchemaRef};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -64,6 +67,98 @@ const HOODIE_OPERATION_DELETE: &str = "D";
 /// UPDATE_BEFORE row is the pre-image of an update and is treated as a delete on
 /// read, matching Java `HoodieOperation.isUpdateBefore`.
 const HOODIE_OPERATION_UPDATE_BEFORE: &str = "-U";
+
+/// Resolve delete columns once per decoded log batch. The reader schema
+/// controls which built-in markers apply, but the arrays come from the batch
+/// because a projected Avro log block keeps its writer's field order.
+struct DeleteMarkers<'a> {
+    built_in: Option<&'a BooleanArray>,
+    operation: Option<&'a StringArray>,
+    custom: Option<CustomDeleteMarker<'a>>,
+}
+
+enum CustomDeleteMarker<'a> {
+    String(&'a StringArray, &'a str),
+    Int32(&'a Int32Array, i32),
+    Int64(&'a Int64Array, i64),
+}
+
+impl<'a> CustomDeleteMarker<'a> {
+    fn new(array: &'a dyn Array, marker: &'a str) -> Option<Self> {
+        if let Some(array) = array.as_any().downcast_ref::<StringArray>() {
+            return Some(Self::String(array, marker));
+        }
+        // The marker was compared to the integer's decimal string. Reject
+        // spellings such as "01" and "+1" before using numeric equality.
+        let value = marker
+            .parse::<i64>()
+            .ok()
+            .filter(|n| n.to_string() == marker)?;
+        if let Some(array) = array.as_any().downcast_ref::<Int32Array>() {
+            return i32::try_from(value).ok().map(|n| Self::Int32(array, n));
+        }
+        array
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .map(|array| Self::Int64(array, value))
+    }
+
+    fn matches(&self, row: usize) -> bool {
+        match *self {
+            Self::String(array, marker) => array.is_valid(row) && array.value(row) == marker,
+            Self::Int32(array, marker) => array.is_valid(row) && array.value(row) == marker,
+            Self::Int64(array, marker) => array.is_valid(row) && array.value(row) == marker,
+        }
+    }
+}
+
+impl<'a> DeleteMarkers<'a> {
+    fn new(batch: &'a RecordBatch, context: Option<&'a DeleteContext>) -> Self {
+        let built_in = built_in_delete_column(batch, context);
+        let operation = match context {
+            Some(ctx) => ctx.hoodie_operation_pos.and_then(|pos| {
+                if batch
+                    .schema_ref()
+                    .fields()
+                    .get(pos)
+                    .is_some_and(|field| field.name() == "_hoodie_operation")
+                {
+                    Some(batch.column(pos))
+                } else {
+                    batch.column_by_name("_hoodie_operation")
+                }
+            }),
+            None => batch.column_by_name("_hoodie_operation"),
+        }
+        .and_then(|array| array.as_any().downcast_ref());
+        let custom = context
+            .and_then(|ctx| ctx.custom_delete_marker.as_ref())
+            .and_then(|(name, marker)| {
+                CustomDeleteMarker::new(batch.column_by_name(name)?.as_ref(), marker)
+            });
+        Self {
+            built_in,
+            operation,
+            custom,
+        }
+    }
+
+    fn is_delete(&self, row: usize) -> bool {
+        self.built_in
+            .is_some_and(|array| array.is_valid(row) && array.value(row))
+            || self.operation.is_some_and(|array| {
+                array.is_valid(row)
+                    && matches!(
+                        array.value(row),
+                        HOODIE_OPERATION_DELETE | HOODIE_OPERATION_UPDATE_BEFORE
+                    )
+            })
+            || self
+                .custom
+                .as_ref()
+                .is_some_and(|marker| marker.matches(row))
+    }
+}
 
 /// Lazy, single-row ordering-value accessor over one batch column.
 ///
@@ -262,9 +357,8 @@ impl<'b> OrderingAccessor<'b> {
 /// ## Instance methods (record-level operations needing config):
 /// - `get_record_keys` — mirrors `RecordContext.getRecordKey(T, Schema)`
 /// - `get_ordering_values` — mirrors `RecordContext.getOrderingValue(T, Schema, List<String>)`
-/// - `batch_to_buffered_records` — combines key + ordering extraction
+/// - `batch_to_buffered_records` — extracts keys and ordering values and detects deletes
 /// - `delete_batch_to_keys_with_ordering` — extracts record keys and ordering values from delete batches
-/// - `is_delete_record` — mirrors `RecordContext.isDeleteRecord(T, DeleteContext)`
 ///
 /// ## Associated functions (engine-level, no config needed):
 /// - `to_binary_row` — mirrors `RecordContext.toBinaryRow(Schema, T)`
@@ -914,8 +1008,7 @@ impl RecordContext {
     /// caller MUST intern the source batch into a single `Arc` (one `Arc` per
     /// decoded block batch) before calling, so that the resulting `BatchRef`s all
     /// share that `Arc` and `Arc::as_ptr` identity is a valid compaction grouping
-    /// key. Combines `get_record_keys` + `get_ordering_values` + `is_delete_record`
-    /// per row.
+    /// key. Resolves key, ordering and delete columns once for the batch.
     ///
     /// Mirrors the Java pattern in `KeyBasedFileGroupRecordBuffer.processDataBlock()`:
     /// ```text
@@ -936,6 +1029,7 @@ impl RecordContext {
 
         let keys = self.get_record_keys(batch)?;
         let ordering_values = self.get_ordering_values(batch)?;
+        let delete_markers = DeleteMarkers::new(batch, delete_context);
         let mut records = Vec::with_capacity(batch.num_rows());
 
         for (row_idx, key) in keys.into_iter().enumerate() {
@@ -943,9 +1037,7 @@ impl RecordContext {
                 .as_ref()
                 .and_then(|vals| vals.get(row_idx).cloned())
                 .flatten();
-            // Mirrors Java: boolean isDelete = recordContext.isDeleteRecord(nextRecord, deleteContext)
-            let is_delete = self.is_delete_record(batch, row_idx, delete_context);
-            let record = if is_delete {
+            let record = if delete_markers.is_delete(row_idx) {
                 BufferedRecord::new_delete(key.clone(), ordering_value)
             } else {
                 // Zero-copy reference into the shared source batch; no slice
@@ -1033,156 +1125,6 @@ impl RecordContext {
                 )
             })
             .collect())
-    }
-
-    /// Check if a record is a delete record.
-    ///
-    /// Mirrors Java's `RecordContext.isDeleteRecord(T record, DeleteContext deleteContext)`.
-    ///
-    /// Checks (in order, matching Java):
-    /// 1. Built-in: `_hoodie_is_deleted` field is true
-    /// 2. Operation: `_hoodie_operation` field is DELETE or UPDATE_BEFORE
-    /// 3. Custom: user-configured delete marker field matches configured value
-    ///
-    /// When `delete_context` is `Some`, uses pre-computed field positions and
-    /// custom delete marker config from the context. When `None`, falls back
-    /// to inline schema lookups (no custom marker support).
-    pub fn is_delete_record(
-        &self,
-        batch: &RecordBatch,
-        row_idx: usize,
-        delete_context: Option<&DeleteContext>,
-    ) -> bool {
-        self.is_built_in_delete_record(batch, row_idx, delete_context)
-            || self.is_delete_hoodie_operation(batch, row_idx, delete_context)
-            || self.is_custom_delete_record(batch, row_idx, delete_context)
-    }
-
-    /// Check 1: Built-in `_hoodie_is_deleted` field.
-    ///
-    /// Mirrors Java's `RecordContext.isBuiltInDeleteRecord(T, DeleteContext)`.
-    fn is_built_in_delete_record(
-        &self,
-        batch: &RecordBatch,
-        row_idx: usize,
-        delete_context: Option<&DeleteContext>,
-    ) -> bool {
-        // Fast path: if DeleteContext says the field doesn't exist, skip
-        if let Some(ctx) = delete_context
-            && !ctx.has_built_in_delete_field
-        {
-            return false;
-        }
-
-        let schema = batch.schema();
-        if let Some((idx, _)) = schema.column_with_name("_hoodie_is_deleted")
-            && let Some(arr) = batch
-                .column(idx)
-                .as_any()
-                .downcast_ref::<arrow_array::BooleanArray>()
-            && !arr.is_null(row_idx)
-            && arr.value(row_idx)
-        {
-            return true;
-        }
-        false
-    }
-
-    /// Check 2: `_hoodie_operation` field is DELETE or UPDATE_BEFORE.
-    ///
-    /// Mirrors Java's `RecordContext.isDeleteHoodieOperation(T, DeleteContext)`.
-    fn is_delete_hoodie_operation(
-        &self,
-        batch: &RecordBatch,
-        row_idx: usize,
-        delete_context: Option<&DeleteContext>,
-    ) -> bool {
-        // The position comes from the reader schema, but a log block is decoded at
-        // its writer schema, which a projected reader schema orders differently:
-        // the position is trusted only when this batch has the field there.
-        let schema = batch.schema();
-        let col_idx = match delete_context {
-            Some(ctx) => match ctx.hoodie_operation_pos {
-                Some(pos)
-                    if schema
-                        .fields()
-                        .get(pos)
-                        .is_some_and(|f| f.name() == "_hoodie_operation") =>
-                {
-                    pos
-                }
-                Some(_) => match schema.column_with_name("_hoodie_operation") {
-                    Some((idx, _)) => idx,
-                    None => return false,
-                },
-                None => return false, // field not in the reader schema
-            },
-            None => match schema.column_with_name("_hoodie_operation") {
-                Some((idx, _)) => idx,
-                None => return false,
-            },
-        };
-
-        if let Some(arr) = batch.column(col_idx).as_any().downcast_ref::<StringArray>()
-            && !arr.is_null(row_idx)
-        {
-            // The persisted value is the HoodieOperation NAME ("D" / "-U"),
-            // NOT the enum identifier ("DELETE" / "UPDATE_BEFORE"). Java maps
-            // it back with HoodieOperation.fromName; comparing against the
-            // long names silently misses every operation-field delete and
-            // resurrects the deleted rows.
-            let op = arr.value(row_idx);
-            if op == HOODIE_OPERATION_DELETE || op == HOODIE_OPERATION_UPDATE_BEFORE {
-                return true;
-            }
-        }
-        false
-    }
-
-    /// Check 3: Custom delete marker field matches configured value.
-    ///
-    /// Mirrors Java's `RecordContext.isCustomDeleteRecord(T, DeleteContext)`.
-    /// Only applies when DeleteContext has a custom_delete_marker configured.
-    fn is_custom_delete_record(
-        &self,
-        batch: &RecordBatch,
-        row_idx: usize,
-        delete_context: Option<&DeleteContext>,
-    ) -> bool {
-        let (key_field, marker_value) = match delete_context {
-            Some(ctx) => match &ctx.custom_delete_marker {
-                Some((k, v)) => (k.as_str(), v.as_str()),
-                None => return false,
-            },
-            None => return false, // No custom marker without DeleteContext
-        };
-
-        let schema = batch.schema();
-        if let Some((idx, _)) = schema.column_with_name(key_field) {
-            let col = batch.column(idx);
-            // String column
-            if let Some(arr) = col.as_any().downcast_ref::<StringArray>()
-                && !arr.is_null(row_idx)
-                && arr.value(row_idx) == marker_value
-            {
-                return true;
-            }
-            // Int32 column — compare stringified value against marker
-            if let Some(arr) = col.as_any().downcast_ref::<arrow_array::Int32Array>()
-                && !arr.is_null(row_idx)
-                && arr.value(row_idx).to_string() == marker_value
-            {
-                return true;
-            }
-            // Int64 column — compare stringified value against marker
-            if let Some(arr) = col.as_any().downcast_ref::<arrow_array::Int64Array>()
-                && !arr.is_null(row_idx)
-                && arr.value(row_idx).to_string() == marker_value
-            {
-                return true;
-            }
-        }
-        false
     }
 
     // =========================================================================
@@ -2119,7 +2061,6 @@ mod tests {
 
     #[test]
     fn test_is_delete_record_hoodie_is_deleted() {
-        let ctx = RecordContext::default();
         let schema = Arc::new(Schema::new(vec![
             Field::new("_hoodie_record_key", DataType::Utf8, false),
             Field::new("_hoodie_is_deleted", DataType::Boolean, true),
@@ -2133,8 +2074,9 @@ mod tests {
         )
         .unwrap();
 
-        assert!(ctx.is_delete_record(&batch, 0, None));
-        assert!(!ctx.is_delete_record(&batch, 1, None));
+        let markers = DeleteMarkers::new(&batch, None);
+        assert!(markers.is_delete(0));
+        assert!(!markers.is_delete(1));
     }
 
     /// The `_hoodie_operation` meta column stores the HoodieOperation NAME as the
@@ -2148,7 +2090,6 @@ mod tests {
     /// deleted rows resurface (TestDataSourceReadWithDeletes: 4 rows, not 2).
     #[test]
     fn test_is_delete_record_hoodie_operation() {
-        let ctx = RecordContext::default();
         let schema = Arc::new(Schema::new(vec![
             Field::new("_hoodie_record_key", DataType::Utf8, false),
             Field::new("_hoodie_operation", DataType::Utf8, true),
@@ -2167,22 +2108,11 @@ mod tests {
         )
         .unwrap();
 
-        assert!(
-            ctx.is_delete_record(&batch, 0, None),
-            "D (DELETE) is a delete"
-        );
-        assert!(
-            ctx.is_delete_record(&batch, 1, None),
-            "-U (UPDATE_BEFORE) is a delete"
-        );
-        assert!(
-            !ctx.is_delete_record(&batch, 2, None),
-            "U (UPDATE_AFTER) is a live row"
-        );
-        assert!(
-            !ctx.is_delete_record(&batch, 3, None),
-            "I (INSERT) is a live row"
-        );
+        let markers = DeleteMarkers::new(&batch, None);
+        assert!(markers.is_delete(0), "D (DELETE) is a delete");
+        assert!(markers.is_delete(1), "-U (UPDATE_BEFORE) is a delete");
+        assert!(!markers.is_delete(2), "U (UPDATE_AFTER) is a live row");
+        assert!(!markers.is_delete(3), "I (INSERT) is a live row");
     }
 
     #[test]
@@ -2434,7 +2364,6 @@ mod tests {
 
     #[test]
     fn test_is_delete_record_no_markers() {
-        let ctx = RecordContext::default();
         let schema = Arc::new(Schema::new(vec![
             Field::new("_hoodie_record_key", DataType::Utf8, false),
             Field::new("value", DataType::Int64, false),
@@ -2448,34 +2377,47 @@ mod tests {
         )
         .unwrap();
 
-        assert!(!ctx.is_delete_record(&batch, 0, None));
+        let markers = DeleteMarkers::new(&batch, None);
+        assert!(!markers.is_delete(0));
     }
 
     #[test]
-    fn test_is_custom_delete_record_int32_marker() {
+    fn test_batch_to_buffered_records_matches_exact_custom_delete_marker() {
         let ctx = RecordContext::default();
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("_hoodie_record_key", DataType::Utf8, false),
-            Field::new("counter", DataType::Int32, false),
-        ]));
-        let batch = RecordBatch::try_new(
-            schema.clone(),
-            vec![
-                Arc::new(StringArray::from(vec!["k1", "k2"])),
-                Arc::new(arrow_array::Int32Array::from(vec![3, 1])),
-            ],
-        )
-        .unwrap();
-        let delete_ctx = DeleteContext {
-            custom_delete_marker: Some(("counter".to_string(), "3".to_string())),
-            has_built_in_delete_field: false,
-            hoodie_operation_pos: None,
-            reader_schema: schema,
-        };
-        // counter=3 matches marker → delete
-        assert!(ctx.is_delete_record(&batch, 0, Some(&delete_ctx)));
-        // counter=1 does not match → not delete
-        assert!(!ctx.is_delete_record(&batch, 1, Some(&delete_ctx)));
+        let columns: [ArrayRef; 3] = [
+            Arc::new(Int32Array::from(vec![Some(3), Some(1), None])),
+            Arc::new(Int64Array::from(vec![Some(3), Some(1), None])),
+            Arc::new(StringArray::from(vec![Some("3"), Some("1"), None])),
+        ];
+        for column in columns {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("_hoodie_record_key", DataType::Utf8, false),
+                Field::new("marker", column.data_type().clone(), true),
+            ]));
+            let batch = Arc::new(
+                RecordBatch::try_new(
+                    schema.clone(),
+                    vec![Arc::new(StringArray::from(vec!["k1", "k2", "k3"])), column],
+                )
+                .unwrap(),
+            );
+            for (marker, first_is_deleted) in [("3", true), ("03", false), ("+3", false)] {
+                let delete_ctx = DeleteContext {
+                    custom_delete_marker: Some(("marker".to_string(), marker.to_string())),
+                    has_built_in_delete_field: false,
+                    hoodie_operation_pos: None,
+                    reader_schema: schema.clone(),
+                };
+                let records = ctx
+                    .batch_to_buffered_records(&batch, Some(&delete_ctx))
+                    .unwrap();
+                let deleted: Vec<_> = records
+                    .iter()
+                    .map(|(_, record)| record.is_delete())
+                    .collect();
+                assert_eq!(deleted, [first_is_deleted, false, false]);
+            }
+        }
     }
 
     /// A projected read's reader schema appends `_hoodie_operation` after the
@@ -2485,7 +2427,6 @@ mod tests {
     /// schema's position.
     #[test]
     fn test_operation_marker_is_read_by_name_when_the_reader_schema_is_narrower() {
-        let ctx = RecordContext::default();
         let reader_schema = Arc::new(Schema::new(vec![
             Field::new("_hoodie_record_key", DataType::Utf8, false),
             Field::new("_hoodie_operation", DataType::Utf8, true),
@@ -2509,8 +2450,11 @@ mod tests {
         )
         .unwrap();
 
-        assert!(ctx.is_delete_record(&batch, 0, Some(&delete_ctx)));
-        assert!(!ctx.is_delete_record(&batch, 1, Some(&delete_ctx)));
+        let records = RecordContext::default()
+            .batch_to_buffered_records(&Arc::new(batch), Some(&delete_ctx))
+            .unwrap();
+        assert!(records[0].1.is_delete());
+        assert!(!records[1].1.is_delete());
     }
 
     #[test]
