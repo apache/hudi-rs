@@ -24,6 +24,7 @@
 //! 1. `new(properties, table_schema)` — in the schema handler
 //! 2. `with_reader_schema(reader_schema)` — in the record buffer
 
+use arrow_array::{Array, BooleanArray, RecordBatch};
 use arrow_schema::SchemaRef;
 use std::collections::HashMap;
 
@@ -202,6 +203,22 @@ impl DeleteContext {
             None
         }
     }
+}
+
+/// The batch's `_hoodie_is_deleted` column, when it is a boolean and the
+/// context reads it. A context whose reader schema has no such field ignores
+/// one a log block carries. The record map and the vectorized position merge
+/// both decide built-in deletes here, so they cannot disagree.
+pub(crate) fn built_in_delete_column<'a>(
+    batch: &'a RecordBatch,
+    context: Option<&DeleteContext>,
+) -> Option<&'a BooleanArray> {
+    if context.is_some_and(|ctx| !ctx.has_built_in_delete_field) {
+        return None;
+    }
+    batch
+        .column_by_name("_hoodie_is_deleted")
+        .and_then(|array| array.as_any().downcast_ref())
 }
 
 #[cfg(test)]

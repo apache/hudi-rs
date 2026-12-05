@@ -34,7 +34,7 @@ use crate::config::HudiConfigs;
 use crate::config::table::HudiTableConfig;
 use crate::error::CoreError;
 use crate::file_group::reader_v2::buffered_record::{BufferedRecord, OrderingValue};
-use crate::file_group::reader_v2::delete_context::DeleteContext;
+use crate::file_group::reader_v2::delete_context::{DeleteContext, built_in_delete_column};
 use crate::keygen::record_key::{construct_record_key, render_key_field};
 use crate::metadata::meta_field::MetaField;
 use crate::util::arrow::{borrowed_nested_column, nested_column};
@@ -114,13 +114,7 @@ impl<'a> CustomDeleteMarker<'a> {
 
 impl<'a> DeleteMarkers<'a> {
     fn new(batch: &'a RecordBatch, context: Option<&'a DeleteContext>) -> Self {
-        let built_in = if context.is_none_or(|ctx| ctx.has_built_in_delete_field) {
-            batch
-                .column_by_name("_hoodie_is_deleted")
-                .and_then(|array| array.as_any().downcast_ref())
-        } else {
-            None
-        };
+        let built_in = built_in_delete_column(batch, context);
         let operation = match context {
             Some(ctx) => ctx.hoodie_operation_pos.and_then(|pos| {
                 if batch

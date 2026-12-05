@@ -87,7 +87,7 @@ use crate::file_group::reader_v2::buffer::row_extraction::{
 use crate::file_group::reader_v2::buffer::spillable_map::{SpillConfig, SpillableRecordMap};
 use crate::file_group::reader_v2::buffer::{BufferType, HoodieFileGroupRecordBuffer};
 use crate::file_group::reader_v2::buffered_record::{BufferedRecord, DeleteRecord, OrderingValue};
-use crate::file_group::reader_v2::delete_context::DeleteContext;
+use crate::file_group::reader_v2::delete_context::{DeleteContext, built_in_delete_column};
 use crate::file_group::reader_v2::merge_iterator::DEFAULT_BATCH_SIZE;
 use crate::file_group::reader_v2::reader_context::ReaderContext;
 use crate::file_group::reader_v2::update_processor::UpdateStats;
@@ -528,7 +528,7 @@ impl PositionBasedFileGroupRecordBuffer {
                 PositionMergeBlock::Data { positions, batches } => {
                     let mut pos_idx = 0usize;
                     for batch in batches {
-                        let deleted = built_in_delete_mask(batch, delete_context);
+                        let deleted = built_in_delete_column(batch, delete_context);
                         let orderings = if event_time {
                             Some(record_context.ordering_accessor(batch)?)
                         } else {
@@ -986,21 +986,6 @@ fn vectorized_merge_applies(inner: &KeyBasedFileGroupRecordBuffer, emit_delete: 
         )
         && !inner.has_partial_update_rules()
         && delete_markers_ok
-}
-
-/// Rows of a log data batch whose `_hoodie_is_deleted` is true, if it has
-/// that column as a boolean and the delete context reads it. The record map
-/// also ignores this marker when it is absent from the reader schema.
-fn built_in_delete_mask(
-    batch: &RecordBatch,
-    delete_context: Option<&DeleteContext>,
-) -> Option<BooleanArray> {
-    if delete_context.is_some_and(|ctx| !ctx.has_built_in_delete_field) {
-        return None;
-    }
-    batch
-        .column_by_name("_hoodie_is_deleted")
-        .and_then(|c| c.as_any().downcast_ref::<BooleanArray>().cloned())
 }
 
 /// The kind of log block a record came from. The record map folds a data
