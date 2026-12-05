@@ -59,6 +59,7 @@ use crate::metadata::METADATA_TABLE_PARTITION_FIELD;
 use crate::metadata::commit::HoodieCommitMetadata;
 use crate::metadata::meta_field::MetaField;
 use crate::metadata::table::records::FilesPartitionRecord;
+use crate::schema::prepend_meta_fields;
 use crate::schema::resolver::{
     resolve_avro_schema, resolve_avro_schema_with_meta_fields, resolve_data_schema, resolve_schema,
 };
@@ -948,16 +949,18 @@ impl Table {
     /// For regular tables, returns the partition fields with their actual data types
     /// derived from the table schema.
     pub async fn get_partition_schema(&self) -> Result<Schema> {
-        if let Some(field) = self.partition_path_field()? {
-            return Ok(Schema::new(vec![Field::new(
-                field,
-                arrow_schema::DataType::Utf8,
-                false,
-            )]));
+        if let Some(schema) = self.partition_path_schema()? {
+            return Ok(schema);
         }
 
         let schema = self.get_schema().await?;
         project_partition_schema(&schema, &self.partition_field_names()?)
+    }
+
+    fn partition_path_schema(&self) -> Result<Option<Schema>> {
+        Ok(self
+            .partition_path_field()?
+            .map(|field| Schema::new(vec![Field::new(field, DataType::Utf8, false)])))
     }
 
     /// The single string field a table partitions by when its partition path
@@ -1136,17 +1139,27 @@ impl Table {
                 )
             };
             let resolved = async {
-                let (timeline_view, partition_schema, table_schema) = futures::try_join!(
-                    timeline_view,
-                    self.get_partition_schema(),
+                let schemas = async {
+                    let path_schema = self.partition_path_schema()?;
+                    // Both planning schemas come from one read of the commit metadata.
+                    let data_schema = self.get_schema().await?;
+                    let partition_schema = match path_schema {
+                        Some(schema) => schema,
+                        None => {
+                            project_partition_schema(&data_schema, &self.partition_field_names()?)?
+                        }
+                    };
                     // Validate against the meta-inclusive schema so filters on Hudi
                     // meta fields (e.g. `_hoodie_record_key`) are accepted — those
                     // columns are present in returned batches and the row-level mask
                     // applies them. The pruners are tolerant of meta-field filters:
                     // PartitionPruner ignores non-partition columns, and FilePruner
                     // skips columns without stats.
-                    self.get_schema_with_meta_fields(),
-                )?;
+                    let table_schema = prepend_meta_fields(Arc::new(data_schema))?;
+                    Ok::<_, CoreError>((partition_schema, table_schema))
+                };
+                let (timeline_view, (partition_schema, table_schema)) =
+                    futures::try_join!(timeline_view, schemas)?;
                 validate_fields_against_schemas(filters, [&table_schema, &partition_schema])?;
                 Ok::<_, CoreError>((timeline_view, partition_schema, table_schema))
             };
@@ -5244,7 +5257,7 @@ mod tests {
     /// the schema.
     #[tokio::test]
     async fn a_partition_pruned_plan_reads_the_metadata_table_itself() -> Result<()> {
-        use crate::storage::recording::record_storage_requests;
+        use crate::storage::recording::{RequestKind, record_storage_requests};
 
         let base_uri = SampleTable::V9TxnsSimpleMeta.path_to_cow_fresh();
         let recording = record_storage_requests(std::time::Duration::from_millis(50), false);
@@ -5267,8 +5280,13 @@ mod tests {
         );
         let schema_reads: Vec<_> = requests
             .iter()
-            .filter(|r| !r.path.contains("/.hoodie/metadata/") && r.path.ends_with(".commit"))
+            .filter(|r| {
+                r.kind == RequestKind::Get
+                    && !r.path.contains("/.hoodie/metadata/")
+                    && r.path.ends_with(".commit")
+            })
             .collect();
+        assert_eq!(schema_reads.len(), 1, "{requests:#?}");
         assert!(
             requests
                 .iter()
