@@ -533,7 +533,8 @@ pub(crate) struct MetadataTableUpdates {
     /// `files` partition entries as (partition path, file name, size, is_deleted).
     pub files: Vec<(String, String, i64, bool)>,
     pub record_index: Vec<crate::metadata::table::encode::RecordIndexEntry>,
-    /// Record index puts grouped by the file their keys were written to.
+    /// Record index puts grouped by the file their keys were written to. A
+    /// write sends its puts through this or through `record_index`, not both.
     pub record_index_inserts: Vec<metadata::RecordIndexInserts>,
     pub column_stats: Vec<metadata::StatsFileUpdate>,
     /// Base files this write replaced or rewrote. The column stats update

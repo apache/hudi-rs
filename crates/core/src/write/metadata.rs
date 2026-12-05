@@ -475,6 +475,12 @@ pub async fn update_record_index(
     if entries.is_empty() && inserts.is_empty() {
         return Ok(Vec::new());
     }
+    // `inserts` are routed after the puts in `entries`, so a key in both would
+    // resolve to its `inserts` location; no caller sends puts through both.
+    debug_assert!(
+        inserts.is_empty() || entries.iter().all(|entry| entry.is_deleted),
+        "record index puts arrive through either `entries` or `inserts`, not both"
+    );
     let num_groups = detect_rli_num_file_groups(data_storage).await?;
     let schema_json = record_index_metadata_avro_schema_json()?.to_string();
     let mut deletes_by_shard: Vec<Vec<(String, String)>> = vec![Vec::new(); num_groups];
