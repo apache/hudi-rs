@@ -48,8 +48,8 @@ use crate::timeline::instant::Action;
 use crate::util::arrow::nested_column;
 use crate::write::WriteResult;
 use crate::write::append::{
-    ensure_copy_on_write, generate_instant_time, is_layout_two, prepare_batches_for_write,
-    timeline_dir,
+    ensure_copy_on_write, generate_instant_time, is_layout_two, prepare_batch_for_write_with_keys,
+    prepare_batches_for_write, timeline_dir,
 };
 use crate::write::keygen::{hoodie_keys_for_batch, relative_data_path};
 use crate::write::metadata::is_column_stats_enabled;
@@ -189,18 +189,30 @@ pub async fn upsert_batches(
     {
         columns.push("_hoodie_is_deleted".to_string());
     }
-    crate::write::keygen::validate_keygen_inputs(&table.hudi_configs, batches)?;
+    let input = concat(batches)?;
+    // Derived before the instant is fenced, so input the key generator
+    // refuses leaves no timeline trace.
+    let input_keys = hoodie_keys_for_batch(&table.hudi_configs, &input, None)?;
     let instant = request_rewrite_instant(table, "UPSERT", RewriteKind::Commit).await?;
-    let incoming = prepare_batches_for_write(&table.hudi_configs, batches, &instant, "pending")?;
-    let incoming = concat(&incoming)?;
-    let incoming_keys = batch_record_keys(table, &incoming)?;
+    let incoming = prepare_batch_for_write_with_keys(
+        &table.hudi_configs,
+        &input,
+        &input_keys.iter().collect::<Vec<_>>(),
+        &instant,
+        "pending",
+    )?;
     // Java dedupes the batch through the merge-mode merger
     // (BaseWriteHelper.reduceRecords), so commit-time ordering keeps the last
     // occurrence here too.
     let ordering_fields =
         upsert_ordering_fields(&table.hudi_configs, options.update_columns.as_deref())?;
-    let incoming = deduplicate_last_by_key(&incoming, &incoming_keys, &ordering_fields)?;
-    let incoming_hoodie_keys = hoodie_keys_for_batch(&table.hudi_configs, &incoming, None)?;
+    let deduplicated = deduplicate_input(&incoming, &input_keys, &ordering_fields)?;
+    let incoming_hoodie_keys = if deduplicated.num_rows() == incoming.num_rows() {
+        input_keys
+    } else {
+        hoodie_keys_for_batch(&table.hudi_configs, &deduplicated, None)?
+    };
+    let incoming = deduplicated;
     let delete_markers = delete_marker_rows(&incoming);
     let locations = crate::index::for_table_checked(table)
         .await

@@ -2018,6 +2018,67 @@ async fn test_input_meta_columns_are_replaced() {
     }
 }
 
+/// An upsert whose input carries `_hoodie_record_key` and repeats a key keeps
+/// the last occurrence, and the keys derived for the rows it keeps locate them
+/// on the next upsert.
+#[tokio::test]
+async fn test_upsert_dedupes_input_that_carries_record_keys() {
+    let keyed = |rows: Vec<(&str, i64)>| {
+        let mut fields = vec![Field::new("_hoodie_record_key", DataType::Utf8, false)];
+        fields.extend(
+            batch(vec![])
+                .schema()
+                .fields()
+                .iter()
+                .map(|f| f.as_ref().clone()),
+        );
+        let mut columns: Vec<arrow::array::ArrayRef> = vec![Arc::new(StringArray::from(
+            rows.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        ))];
+        columns.extend(batch(rows).columns().iter().cloned());
+        RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap()
+    };
+    for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
+        let dir = tempdir().unwrap();
+        let mut table = Table::create(dir.path().to_str().unwrap())
+            .with_table_name("trips")
+            .with_table_type(table_type.clone())
+            .with_record_key_fields(["id"])
+            .with_record_index_enabled(true)
+            .create()
+            .await
+            .unwrap();
+        table
+            .append([batch(vec![("a", 1), ("b", 2)])])
+            .await
+            .unwrap();
+
+        table
+            .upsert([keyed(vec![("a", 10), ("c", 3), ("a", 11)])])
+            .await
+            .unwrap();
+        let expected = |a| {
+            vec![
+                ("a".to_string(), a),
+                ("b".to_string(), 2),
+                ("c".to_string(), 3),
+            ]
+        };
+        assert_eq!(
+            rows_by_id(&table.read(&ReadOptions::new()).await.unwrap()),
+            expected(11),
+            "{table_type:?}"
+        );
+
+        table.upsert([batch(vec![("a", 12)])]).await.unwrap();
+        assert_eq!(
+            rows_by_id(&table.read(&ReadOptions::new()).await.unwrap()),
+            expected(12),
+            "{table_type:?}"
+        );
+    }
+}
+
 /// Batches are concatenated by position, so a later batch whose columns are
 /// renamed or reordered must be rejected rather than merged.
 #[tokio::test]

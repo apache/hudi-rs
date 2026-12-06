@@ -475,9 +475,9 @@ pub(crate) fn inflight_commit_metadata_bytes(operation: &str, layout_two: bool) 
 ///
 /// `ordering_val` of `0` matches Java's commit-time / unknown-ordering fallback so a later
 /// re-insert is not permanently shadowed under event-time merge.
-pub(crate) fn build_delete_log_block(
+pub(crate) fn build_delete_log_block<K: AsRef<str>, P: AsRef<str>>(
     instant: &str,
-    keys: &[(String, String)],
+    keys: &[(K, P)],
     ordering_val: i64,
 ) -> Result<Vec<u8>> {
     let payload = encode_delete_record_list(keys, ordering_val);
@@ -506,9 +506,15 @@ pub(crate) fn build_delete_log_block(
 /// an Integer serialized via IntWrapper (union position 2); readers only treat
 /// the Int32 zero as the default. A real bigint ordering value goes through
 /// LongWrapper (position 3).
-fn encode_delete_record_list(keys: &[(String, String)], ordering_val: i64) -> Vec<u8> {
+fn encode_delete_record_list<K: AsRef<str>, P: AsRef<str>>(
+    keys: &[(K, P)],
+    ordering_val: i64,
+) -> Vec<u8> {
     use crate::metadata::table::encode::{put_long, put_string};
-    let key_bytes: usize = keys.iter().map(|(key, path)| key.len() + path.len()).sum();
+    let key_bytes: usize = keys
+        .iter()
+        .map(|(key, path)| key.as_ref().len() + path.as_ref().len())
+        .sum();
     let mut out = Vec::with_capacity(key_bytes + keys.len() * 16 + 16);
     // An array is one block of its items, then an empty block.
     if !keys.is_empty() {
@@ -516,9 +522,9 @@ fn encode_delete_record_list(keys: &[(String, String)], ordering_val: i64) -> Ve
     }
     for (record_key, partition_path) in keys {
         put_long(&mut out, 1);
-        put_string(&mut out, record_key);
+        put_string(&mut out, record_key.as_ref());
         put_long(&mut out, 1);
-        put_string(&mut out, partition_path);
+        put_string(&mut out, partition_path.as_ref());
         if ordering_val == 0 {
             put_long(&mut out, 2);
             put_long(&mut out, 0);

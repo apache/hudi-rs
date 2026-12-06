@@ -38,6 +38,7 @@ use crate::config::table::HudiTableConfig::{
 };
 use crate::config::table::TableTypeValue;
 use crate::error::CoreError;
+use crate::index::HoodieKey;
 use crate::merge::RecordMergeStrategyValue;
 use crate::metadata::HUDI_METADATA_DIR;
 use crate::metadata::commit::{HoodieCommitMetadata, HoodieWriteStat};
@@ -1163,27 +1164,71 @@ pub(crate) fn prepare_batches_for_write_with_offset(
                 row_id_offset,
                 partition_id,
             )?;
-            let key_strs: Vec<Option<&str>> =
-                keys.iter().map(|k| Some(k.record_key.as_str())).collect();
-            let partition_strs: Vec<Option<&str>> = keys
-                .iter()
-                .map(|k| Some(k.partition_path.as_str()))
-                .collect();
-            let rows = batch.num_rows();
-            let mut fields = MetaField::schema().fields().to_vec();
-            fields.extend(batch.schema().fields().iter().cloned());
-            let mut columns: Vec<ArrayRef> = vec![
-                Arc::new(StringArray::from(vec![instant; rows])),
-                Arc::new(commit_seqnos(instant, partition_id, row_id_offset, rows)),
-                Arc::new(StringArray::from(key_strs)),
-                Arc::new(StringArray::from(partition_strs)),
-                Arc::new(StringArray::from(vec![file_name; rows])),
-            ];
-            columns.extend(batch.columns().iter().cloned());
-            RecordBatch::try_new(Arc::new(arrow_schema::Schema::new(fields)), columns)
-                .map_err(CoreError::ArrowError)
+            let keys: Vec<&HoodieKey> = keys.iter().collect();
+            with_meta_fields(
+                batch,
+                &keys,
+                instant,
+                file_name,
+                row_id_offset,
+                partition_id,
+            )
         })
         .collect()
+}
+
+/// [`prepare_batches_for_write`] for one batch whose rows' keys, `keys`, are
+/// already derived.
+pub(crate) fn prepare_batch_for_write_with_keys(
+    hudi_configs: &crate::config::HudiConfigs,
+    batch: &RecordBatch,
+    keys: &[&HoodieKey],
+    instant: &str,
+    file_name: &str,
+) -> Result<RecordBatch> {
+    let populates_meta_fields: bool = hudi_configs.get_or_default(PopulatesMetaFields).into();
+    if !populates_meta_fields
+        || batch
+            .column_by_name(MetaField::RecordKey.as_ref())
+            .is_some()
+    {
+        return Ok(batch.clone());
+    }
+    with_meta_fields(batch, keys, instant, file_name, 0, 0)
+}
+
+/// `batch` with the `_hoodie_*` meta columns ahead of its own.
+fn with_meta_fields(
+    batch: &RecordBatch,
+    keys: &[&HoodieKey],
+    instant: &str,
+    file_name: &str,
+    row_id_offset: usize,
+    partition_id: u32,
+) -> Result<RecordBatch> {
+    let rows = batch.num_rows();
+    if keys.len() != rows {
+        return Err(CoreError::Write(format!(
+            "{} keys were derived for a batch of {rows} rows",
+            keys.len()
+        )));
+    }
+    let mut fields = MetaField::schema().fields().to_vec();
+    fields.extend(batch.schema().fields().iter().cloned());
+    let mut columns: Vec<ArrayRef> = vec![
+        Arc::new(StringArray::from(vec![instant; rows])),
+        Arc::new(commit_seqnos(instant, partition_id, row_id_offset, rows)),
+        Arc::new(StringArray::from_iter_values(
+            keys.iter().map(|key| key.record_key.as_str()),
+        )),
+        Arc::new(StringArray::from_iter_values(
+            keys.iter().map(|key| key.partition_path.as_str()),
+        )),
+        Arc::new(StringArray::from(vec![file_name; rows])),
+    ];
+    columns.extend(batch.columns().iter().cloned());
+    RecordBatch::try_new(Arc::new(arrow_schema::Schema::new(fields)), columns)
+        .map_err(CoreError::ArrowError)
 }
 
 #[cfg(test)]

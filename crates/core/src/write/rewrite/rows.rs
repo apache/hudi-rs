@@ -136,6 +136,30 @@ pub(super) fn concat(batches: &[RecordBatch]) -> Result<RecordBatch> {
     concat_batches(&first.schema(), batches).map_err(Into::into)
 }
 
+/// `batch` without its duplicate keys, as [`deduplicate_last_by_key`] leaves
+/// it. A key is the batch's `_hoodie_record_key` when it carries one,
+/// otherwise the record key of `keys`, the keys derived for its rows.
+pub(super) fn deduplicate_input(
+    batch: &RecordBatch,
+    keys: &[HoodieKey],
+    ordering_fields: &[String],
+) -> Result<RecordBatch> {
+    match batch.column_by_name(MetaField::RecordKey.as_ref()) {
+        Some(_) => deduplicate_last_by_key(
+            batch,
+            string_column(batch, MetaField::RecordKey.as_ref())?
+                .iter()
+                .flatten(),
+            ordering_fields,
+        ),
+        None => deduplicate_last_by_key(
+            batch,
+            keys.iter().map(|key| key.record_key.as_str()),
+            ordering_fields,
+        ),
+    }
+}
+
 /// Record keys of `batch`: `_hoodie_record_key` when the batch carries it,
 /// otherwise derived from the configured record key fields.
 pub(super) fn batch_record_keys(table: &Table, batch: &RecordBatch) -> Result<Vec<String>> {
@@ -342,9 +366,9 @@ pub(super) fn keys(batch: &RecordBatch, field: &str) -> Result<Vec<String>> {
 /// The row with the highest value across `ordering_fields` wins (ties: later
 /// occurrence), matching Java precombine; with no ordering fields the last
 /// occurrence wins.
-pub(super) fn deduplicate_last_by_key(
+pub(super) fn deduplicate_last_by_key<'a>(
     batch: &RecordBatch,
-    keys: &[String],
+    keys: impl Iterator<Item = &'a str>,
     ordering_fields: &[String],
 ) -> Result<RecordBatch> {
     // One comparator per ordering field, hoisted out of the duplicate loop;
@@ -364,14 +388,15 @@ pub(super) fn deduplicate_last_by_key(
             )
         })
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    let mut winners: HashMap<String, u32> = HashMap::with_capacity(batch.num_rows());
-    for (index, key) in keys.iter().enumerate() {
+    let mut winners: HashMap<&str, u32> = HashMap::with_capacity(batch.num_rows());
+    for (index, key) in keys.enumerate() {
         let index = index as u32;
-        match winners.get(key) {
-            None => {
-                winners.insert(key.clone(), index);
+        match winners.entry(key) {
+            std::collections::hash_map::Entry::Vacant(winner) => {
+                winner.insert(index);
             }
-            Some(&existing) => {
+            std::collections::hash_map::Entry::Occupied(mut winner) => {
+                let existing = *winner.get();
                 let keep_new = comparators
                     .iter()
                     .map(|cmp| cmp(index as usize, existing as usize))
@@ -379,10 +404,13 @@ pub(super) fn deduplicate_last_by_key(
                     .unwrap_or(std::cmp::Ordering::Greater)
                     != std::cmp::Ordering::Less;
                 if keep_new {
-                    winners.insert(key.clone(), index);
+                    winner.insert(index);
                 }
             }
         }
+    }
+    if winners.len() == batch.num_rows() {
+        return Ok(batch.clone());
     }
     let mut indices = winners.into_values().collect::<Vec<_>>();
     indices.sort_unstable();
@@ -516,7 +544,9 @@ pub(super) async fn resolve_partial_moves(
     let stored = concat(&stored)?;
     let stored = deduplicate_last_by_key(
         &stored,
-        &keys(&stored, MetaField::RecordKey.as_ref())?,
+        string_column(&stored, MetaField::RecordKey.as_ref())?
+            .iter()
+            .flatten(),
         &event_time_ordering_fields(&table.hudi_configs)?,
     )?;
     let stored_keys = keys(&stored, MetaField::RecordKey.as_ref())?;

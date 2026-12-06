@@ -19,9 +19,11 @@
 //! Record key encoding shared by the writer, the index and the virtual-key
 //! reader, so a key derived at read time equals the one a Java writer stored.
 
+use std::fmt::Write;
+
 use arrow::array::{
     Array, BooleanArray, Int8Array, Int16Array, Int32Array, Int64Array, LargeStringArray,
-    StringArray, StringViewArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
+    StringArray, StringBuilder, StringViewArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
 };
 use arrow::datatypes::DataType;
 use arrow::record_batch::RecordBatch;
@@ -52,35 +54,47 @@ const RECORD_KEY_PARTS_SEPARATOR: char = ',';
 /// a JVM-zone `java.sql.Timestamp` or epoch millis; and float keys depend on
 /// the JDK's `Double.toString` digits.
 pub(crate) fn render_key_field(column: &dyn Array, field: &str) -> Result<StringArray> {
+    // Each value is written into the rendered array's own buffer.
     macro_rules! render {
-        ($array:ty, $render:expr) => {
-            downcast::<$array>(column, field)?
-                .iter()
-                .map(|value| value.map($render))
-                .collect::<Vec<Option<String>>>()
-        };
+        ($array:ty) => {{
+            let values = downcast::<$array>(column, field)?;
+            let mut rendered = StringBuilder::with_capacity(values.len(), values.len() * 8);
+            for value in values.iter() {
+                match value {
+                    Some(value) => {
+                        write!(rendered, "{value}").map_err(|e| {
+                            CoreError::Write(format!(
+                                "record key field '{field}' could not be rendered: {e}"
+                            ))
+                        })?;
+                        rendered.append_value("");
+                    }
+                    None => rendered.append_null(),
+                }
+            }
+            rendered.finish()
+        }};
     }
-    let rendered = match column.data_type() {
-        DataType::Utf8 => return Ok(downcast::<StringArray>(column, field)?.clone()),
-        DataType::LargeUtf8 => render!(LargeStringArray, str::to_string),
-        DataType::Utf8View => render!(StringViewArray, str::to_string),
-        DataType::Boolean => render!(BooleanArray, |v: bool| v.to_string()),
-        DataType::Int8 => render!(Int8Array, |v: i8| v.to_string()),
-        DataType::Int16 => render!(Int16Array, |v: i16| v.to_string()),
-        DataType::Int32 => render!(Int32Array, |v: i32| v.to_string()),
-        DataType::Int64 => render!(Int64Array, |v: i64| v.to_string()),
-        DataType::UInt8 => render!(UInt8Array, |v: u8| v.to_string()),
-        DataType::UInt16 => render!(UInt16Array, |v: u16| v.to_string()),
-        DataType::UInt32 => render!(UInt32Array, |v: u32| v.to_string()),
-        DataType::UInt64 => render!(UInt64Array, |v: u64| v.to_string()),
+    Ok(match column.data_type() {
+        DataType::Utf8 => downcast::<StringArray>(column, field)?.clone(),
+        DataType::LargeUtf8 => render!(LargeStringArray),
+        DataType::Utf8View => render!(StringViewArray),
+        DataType::Boolean => render!(BooleanArray),
+        DataType::Int8 => render!(Int8Array),
+        DataType::Int16 => render!(Int16Array),
+        DataType::Int32 => render!(Int32Array),
+        DataType::Int64 => render!(Int64Array),
+        DataType::UInt8 => render!(UInt8Array),
+        DataType::UInt16 => render!(UInt16Array),
+        DataType::UInt32 => render!(UInt32Array),
+        DataType::UInt64 => render!(UInt64Array),
         other => {
             return Err(CoreError::Unsupported(format!(
                 "record key field '{field}' has type {other}, whose Java key rendering is not \
                  reproduced; supported record key types are strings, booleans, and integers"
             )));
         }
-    };
-    Ok(StringArray::from(rendered))
+    })
 }
 
 /// Java `KeyGenerator.constructRecordKey`: `field:value` parts in field order,
@@ -94,9 +108,17 @@ pub(crate) fn construct_record_key(
     values: &[StringArray],
     row: usize,
 ) -> std::result::Result<String, String> {
-    let mut key = String::new();
+    let parts = fields.iter().zip(values);
+    let len: usize = parts
+        .clone()
+        .map(|(field, column)| {
+            let value = column.value_length(row) as usize;
+            field.len() + 2 + value.max(EMPTY_RECORDKEY_PLACEHOLDER.len())
+        })
+        .sum();
+    let mut key = String::with_capacity(len);
     let mut entirely_null_or_empty = true;
-    for (i, (field, column)) in fields.iter().zip(values).enumerate() {
+    for (i, (field, column)) in parts.enumerate() {
         if i > 0 {
             key.push(RECORD_KEY_PARTS_SEPARATOR);
         }
@@ -270,6 +292,51 @@ mod tests {
                 "{message}"
             );
         }
+    }
+
+    /// String, view and boolean parts render into their own buffers, past the
+    /// capacity first reserved for them, and join into composite keys.
+    #[test]
+    fn test_composite_key_from_rendered_string_view_and_boolean_parts() {
+        let long = "k".repeat(40);
+        let fields = ["large", "view", "flag"].map(str::to_string);
+        let columns: [ArrayRef; 3] = [
+            Arc::new(LargeStringArray::from(vec![
+                Some(long.as_str()),
+                None,
+                Some(""),
+                Some("x"),
+            ])),
+            Arc::new(StringViewArray::from(vec![
+                Some("a view value longer than twelve bytes"),
+                Some(""),
+                None,
+                Some("y"),
+            ])),
+            Arc::new(BooleanArray::from(vec![
+                Some(true),
+                Some(false),
+                Some(true),
+                None,
+            ])),
+        ];
+        let values: Vec<StringArray> = fields
+            .iter()
+            .zip(&columns)
+            .map(|(field, column)| render_key_field(column.as_ref(), field).unwrap())
+            .collect();
+        let keys: Vec<String> = (0..4)
+            .map(|row| construct_record_key(&fields, &values, row).unwrap())
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                format!("large:{long},view:a view value longer than twelve bytes,flag:true"),
+                "large:__null__,view:__empty__,flag:false".to_string(),
+                "large:__empty__,view:__null__,flag:true".to_string(),
+                "large:x,view:y,flag:__null__".to_string(),
+            ]
+        );
     }
 
     #[test]
