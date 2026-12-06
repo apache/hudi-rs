@@ -68,6 +68,61 @@ where
     })
 }
 
+/// Run CPU-bound `jobs` on the blocking pool, results in job order.
+///
+/// At most one job per core runs at a time across every caller in the process,
+/// so files encoded at once share the cores instead of each claiming all of
+/// them. Jobs may start in any order; only the results are ordered. The first
+/// error is returned and jobs not yet started are dropped. A job already
+/// running when the call is dropped runs to completion and holds its core
+/// until then.
+///
+/// Outside a runtime the jobs run in place, one after another.
+pub(crate) async fn run_cpu_jobs<T, F>(jobs: Vec<F>) -> Result<Vec<T>>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T> + Send + 'static,
+{
+    static PERMITS: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
+        std::sync::OnceLock::new();
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return jobs.into_iter().map(|job| job()).collect();
+    };
+    let permits = PERMITS.get_or_init(|| {
+        let cores = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
+        std::sync::Arc::new(tokio::sync::Semaphore::new(cores))
+    });
+    let running: Vec<_> = jobs
+        .into_iter()
+        .map(|job| {
+            let permits = permits.clone();
+            AbortOnDrop(handle.spawn(async move {
+                let permit = permits
+                    .acquire_owned()
+                    .await
+                    .map_err(|e| CoreError::Write(format!("cpu job could not start: {e}")))?;
+                // The permit moves into the blocking closure: aborting this
+                // task does not stop a started job, so the job, not the task,
+                // must release its core.
+                tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    job()
+                })
+                .await
+                .map_err(|e| CoreError::Write(format!("cpu job failed: {e}")))?
+            }))
+        })
+        .collect();
+    let mut results = Vec::with_capacity(running.len());
+    for job in running {
+        results.push(
+            job.await
+                .map_err(|e| CoreError::Write(format!("cpu job failed: {e}")))??,
+        );
+    }
+    Ok(results)
+}
+
 /// Apply `op` to every item, at most `concurrency` at a time, keeping input
 /// order in the output.
 ///
@@ -145,6 +200,74 @@ mod tests {
         let result: Result<()> = spawn_aborting(async { panic!("boom") }).await;
         let err = result.expect_err("a panicking task must fail the read");
         assert!(err.to_string().contains("read task failed"), "{err}");
+    }
+
+    /// Results come back in job order whatever order the jobs finish in.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cpu_jobs_return_results_in_job_order() -> Result<()> {
+        let jobs: Vec<_> = (0..64u64)
+            .map(|n| {
+                move || {
+                    std::thread::sleep(std::time::Duration::from_millis((64 - n) % 4));
+                    Ok(n * 2)
+                }
+            })
+            .collect();
+        let got = run_cpu_jobs(jobs).await?;
+        assert_eq!(got, (0..64).map(|n| n * 2).collect::<Vec<_>>());
+        Ok(())
+    }
+
+    /// No more jobs run at once than there are cores.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cpu_jobs_run_one_per_core_at_most() -> Result<()> {
+        let cores = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
+        let live = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let jobs: Vec<_> = (0..cores * 4)
+            .map(|_| {
+                let (live, peak) = (live.clone(), peak.clone());
+                move || {
+                    let now = live.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(now, Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    live.fetch_sub(1, Ordering::SeqCst);
+                    Ok(())
+                }
+            })
+            .collect();
+        run_cpu_jobs(jobs).await?;
+        let peak = peak.load(Ordering::SeqCst);
+        assert!(peak <= cores, "{peak} jobs ran at once on {cores} cores");
+        Ok(())
+    }
+
+    /// A failing job fails the call with its own error.
+    #[tokio::test]
+    async fn cpu_jobs_return_the_first_error() {
+        let jobs: Vec<Box<dyn FnOnce() -> Result<u32> + Send>> = vec![
+            Box::new(|| Ok(1)),
+            Box::new(|| Err(CoreError::Write("job two failed".to_string()))),
+            Box::new(|| Ok(3)),
+        ];
+        let err = run_cpu_jobs(jobs).await.expect_err("the call must fail");
+        assert!(err.to_string().contains("job two failed"), "{err}");
+    }
+
+    /// A panic in a job comes back as an error.
+    #[tokio::test]
+    async fn cpu_jobs_report_a_panic_as_an_error() {
+        let jobs = vec![|| -> Result<()> { panic!("boom") }];
+        let err = run_cpu_jobs(jobs).await.expect_err("the call must fail");
+        assert!(err.to_string().contains("cpu job failed"), "{err}");
+    }
+
+    /// Outside a runtime the jobs run in place.
+    #[test]
+    fn cpu_jobs_run_in_place_without_a_runtime() {
+        let jobs: Vec<_> = (0..3u32).map(|n| move || Ok(n + 1)).collect();
+        let got = futures::executor::block_on(run_cpu_jobs(jobs)).unwrap();
+        assert_eq!(got, [1, 2, 3]);
     }
 
     /// Output order follows input order, not completion order.
