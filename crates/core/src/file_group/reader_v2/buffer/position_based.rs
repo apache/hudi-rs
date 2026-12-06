@@ -1092,7 +1092,28 @@ fn is_default_ordering(ordering: &Option<OrderingValue>) -> bool {
 
 /// Gather rows `(batch, row)` of `data` into one batch, in that order.
 fn gather(data: &[RecordBatch], picks: &[(usize, usize)]) -> Result<RecordBatch> {
-    let refs: Vec<&RecordBatch> = data.iter().collect();
+    // Arrow visits every input batch for every output column. When picks can
+    // touch at most half the batches, remap them to only the sources they use.
+    // Keep the direct path for small or dense gathers to avoid remapping costs.
+    let compact_picks;
+    let (refs, picks) = if data.len() >= 8 && !picks.is_empty() && picks.len() <= data.len() / 2 {
+        let mut refs = Vec::with_capacity(picks.len());
+        let mut source_slots = vec![usize::MAX; data.len()];
+        compact_picks = picks
+            .iter()
+            .map(|&(source, row)| {
+                let slot = &mut source_slots[source];
+                if *slot == usize::MAX {
+                    *slot = refs.len();
+                    refs.push(&data[source]);
+                }
+                (*slot, row)
+            })
+            .collect::<Vec<_>>();
+        (refs, compact_picks.as_slice())
+    } else {
+        (data.iter().collect(), picks)
+    };
     arrow_select::interleave::interleave_record_batch(&refs, picks).map_err(|e| {
         CoreError::ReadFileSliceError(format!(
             "vectorized position-based merge: gather failed: {e}"
@@ -1419,6 +1440,35 @@ mod tests {
     use roaring::RoaringTreemap;
 
     const BASE_INSTANT: &str = "20240101000000000";
+
+    #[test]
+    fn test_gather_sparse_sources_preserves_order_and_nulls() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "value",
+            DataType::Int64,
+            true,
+        )]));
+        let data = (0..16)
+            .map(|source| {
+                let values = Int64Array::from(vec![Some(source * 10), None, Some(source * 10 + 2)]);
+                RecordBatch::try_new(schema.clone(), vec![Arc::new(values)])
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        let out = gather(&data, &[(12, 2), (4, 1), (12, 2), (12, 0), (4, 2)])?;
+        let expected = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(Int64Array::from(vec![
+                Some(122),
+                None,
+                Some(122),
+                Some(120),
+                Some(42),
+            ]))],
+        )?;
+        assert_eq!(out, expected);
+        Ok(())
+    }
 
     /// Table schema: `_hoodie_record_key` (Utf8), `counter` (Int32), `ts` (Int64).
     fn schema() -> Arc<Schema> {
