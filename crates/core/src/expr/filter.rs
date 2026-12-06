@@ -363,7 +363,8 @@ pub fn col(name: impl Into<String>) -> FilterField {
 /// A [`Filter`] resolved against a schema, with its values cast to the column's type.
 ///
 /// Created with `SchemableFilter::try_from((filter, &schema))`, which fails with
-/// [`CoreError::Schema`] when the column is missing or a value cannot be cast.
+/// [`CoreError::Schema`] when the column is missing or a value cannot be cast, and
+/// with [`CoreError::Unsupported`] when the column is a Variant.
 #[derive(Debug, Clone)]
 pub struct SchemableFilter {
     /// The schema field the filter applies to.
@@ -382,6 +383,14 @@ impl TryFrom<(Filter, &Schema)> for SchemableFilter {
         let arrow_field = schema.field_with_name(field_name).map_err(|e| {
             CoreError::Schema(format!("Field {field_name} not found in schema: {e:?}"))
         })?;
+        if arrow_field
+            .try_extension_type::<parquet::variant::VariantType>()
+            .is_ok()
+        {
+            return Err(CoreError::Unsupported(format!(
+                "Filtering on Variant column '{field_name}' is not supported"
+            )));
+        }
 
         let values: Result<Vec<_>> = filter
             .values
@@ -658,6 +667,30 @@ mod tests {
         )?;
         assert!(SchemableFilter::try_from((invalid, &schema)).is_err());
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_schemable_filter_rejects_variant_column() -> Result<()> {
+        let variant = Field::new(
+            "v",
+            DataType::Struct(
+                vec![
+                    Field::new("metadata", DataType::Binary, false),
+                    Field::new("value", DataType::Binary, false),
+                ]
+                .into(),
+            ),
+            true,
+        )
+        .with_extension_type(parquet::variant::VariantType);
+        let schema = Schema::new(vec![variant]);
+        let filter = Filter::new("v".to_string(), ExprOperator::Eq, vec!["x".to_string()])?;
+        let err = SchemableFilter::try_from((filter, &schema)).unwrap_err();
+        assert!(
+            matches!(&err, CoreError::Unsupported(msg) if msg.contains("Variant column 'v'")),
+            "{err}"
+        );
         Ok(())
     }
 
