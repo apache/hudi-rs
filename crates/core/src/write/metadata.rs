@@ -520,8 +520,7 @@ pub async fn update_record_index(
     runs.extend(inserts);
 
     use futures::StreamExt;
-    let parallelism = std::thread::available_parallelism()
-        .map_or(4, std::num::NonZeroUsize::get)
+    let parallelism = crate::util::concurrency::available_cores()
         .min(max_parallelism)
         .max(1);
 
