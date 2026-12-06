@@ -1105,51 +1105,34 @@ impl ParquetBaseFileReader {
             .await
     }
 
-    /// Open a file for a stream read, with the footer size hint, skipping the
-    /// size lookup when the caller already has it. The listing that produced
-    /// the file slice recorded the size, so asking the store again is a
-    /// metadata round trip for nothing.
-    ///
-    /// A known size that no longer matches the file fails the open (a read past
-    /// its end, or a footer that does not parse). That open is retried once
-    /// with the size looked up, so a stale size costs a request rather than
-    /// the read.
-    ///
-    /// `page_index` asks for the page index with the footer, for a read that
-    /// may select pages.
-    async fn open_for_stream(
+    /// Use the listed size when available and retry a failed open once with
+    /// the current object size.
+    async fn open_with_known_size(
         &self,
         relative_path: &str,
         row_index_column: Option<&str>,
         known_file_size: Option<u64>,
-        page_index: bool,
+        footer: FooterFetch,
         prefetched: Option<Arc<ParquetMetaData>>,
     ) -> Result<OpenedFile> {
-        let footer = FooterFetch {
-            hint: true,
-            page_index,
-        };
-        if let Some(size) = known_file_size {
-            let obj_url = join_url_segments(&self.storage.base_url, &[relative_path])?;
-            let obj_path = ObjPath::from_url_path(obj_url.path())?;
-            match self
-                .open_file(obj_path, size, row_index_column, footer, prefetched)
-                .await
-            {
-                Ok(opened) => return Ok(opened),
-                Err(e) => log::debug!(
-                    "opening '{relative_path}' at its known size {size} failed ({e}); \
-                     looking the size up and retrying"
-                ),
-            }
-            let (obj_path, file_size) = self.object_path_and_size(relative_path).await?;
-            return self
-                .open_file(obj_path, file_size, row_index_column, footer, None)
-                .await;
-        }
-        let (obj_path, file_size) = self.object_path_and_size(relative_path).await?;
-        self.open_file(obj_path, file_size, row_index_column, footer, prefetched)
+        let (obj_path, file_size) = self
+            .object_path_knowing(relative_path, known_file_size)
+            .await?;
+        match self
+            .open_file(obj_path, file_size, row_index_column, footer, prefetched)
             .await
+        {
+            Err(e) if known_file_size.is_some() => {
+                log::debug!(
+                    "opening '{relative_path}' at its known size {file_size} failed ({e}); \
+                     looking the size up and retrying"
+                );
+                let (obj_path, file_size) = self.object_path_and_size(relative_path).await?;
+                self.open_file(obj_path, file_size, row_index_column, footer, None)
+                    .await
+            }
+            result => result,
+        }
     }
 
     /// The schema the stream built from this footer will yield, less the
@@ -1438,6 +1421,49 @@ impl ParquetBaseFileReader {
         Ok((builder.metadata().as_ref().clone(), file_size))
     }
 
+    /// Read file metadata and column statistics for pruning, reusing the
+    /// listed size when available.
+    pub(crate) async fn get_metadata_and_stats_with_size(
+        &self,
+        relative_path: &str,
+        table_schema: &arrow_schema::Schema,
+        known_file_size: Option<u64>,
+    ) -> Result<(FileMetadata, StatisticsContainer)> {
+        let opened = self
+            .open_with_known_size(
+                relative_path,
+                None,
+                known_file_size.filter(|&size| size > 0),
+                FooterFetch {
+                    hint: false,
+                    page_index: false,
+                },
+                None,
+            )
+            .await?;
+        let parquet_meta = opened.metadata.metadata().as_ref();
+        let name = std::path::Path::new(relative_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(relative_path)
+            .to_string();
+        let num_records = parquet_meta.file_metadata().num_rows().max(0);
+        let byte_size = parquet_meta
+            .row_groups()
+            .iter()
+            .map(|rg| rg.total_byte_size())
+            .sum::<i64>()
+            .max(0);
+        let file_metadata = FileMetadata {
+            name,
+            size: opened.reader.file_size,
+            byte_size,
+            num_records,
+        };
+        let col_stats = StatisticsContainer::from_parquet_metadata(parquet_meta, table_schema);
+        Ok((file_metadata, col_stats))
+    }
+
     /// Get the Arrow schema from a Parquet file's footer.
     pub async fn get_schema(&self, relative_path: &str) -> Result<arrow_schema::Schema> {
         let (builder, _) = self.open_builder(relative_path, None).await?;
@@ -1474,11 +1500,14 @@ impl ParquetBaseFileReader {
         // after the open, so a read with a page selector asks for the page
         // index whenever it may want it.
         let file = self
-            .open_for_stream(
+            .open_with_known_size(
                 relative_path,
                 open_options.row_index_column.as_deref(),
                 open_options.known_file_size,
-                self.page_selector.is_some(),
+                FooterFetch {
+                    hint: true,
+                    page_index: self.page_selector.is_some(),
+                },
                 prefetched,
             )
             .await?;
@@ -1506,11 +1535,14 @@ impl BaseFileReader for ParquetBaseFileReader {
     ) -> BoxFuture<'a, Result<BaseFileStream>> {
         Box::pin(async move {
             let file = self
-                .open_for_stream(
+                .open_with_known_size(
                     relative_path,
                     options.row_index_column.as_deref(),
                     options.known_file_size,
-                    self.selects_pages(&options),
+                    FooterFetch {
+                        hint: true,
+                        page_index: self.selects_pages(&options),
+                    },
                     None,
                 )
                 .await?;
@@ -1543,38 +1575,7 @@ impl BaseFileReader for ParquetBaseFileReader {
         relative_path: &'a str,
         table_schema: &'a arrow_schema::Schema,
     ) -> BoxFuture<'a, Result<(FileMetadata, StatisticsContainer)>> {
-        Box::pin(async move {
-            let (obj_path, file_size) = self.object_path_and_size(relative_path).await?;
-            let (builder, _) = self
-                .open_builder_with_size(obj_path, file_size, None, false, None)
-                .await?;
-            let parquet_meta = builder.metadata().as_ref();
-
-            let name = std::path::Path::new(relative_path)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(relative_path)
-                .to_string();
-
-            let num_records = parquet_meta.file_metadata().num_rows().max(0);
-            let byte_size: i64 = parquet_meta
-                .row_groups()
-                .iter()
-                .map(|rg| rg.total_byte_size())
-                .sum::<i64>()
-                .max(0);
-
-            let file_metadata = FileMetadata {
-                name,
-                size: file_size,
-                byte_size,
-                num_records,
-            };
-
-            let col_stats = StatisticsContainer::from_parquet_metadata(parquet_meta, table_schema);
-
-            Ok((file_metadata, col_stats))
-        })
+        Box::pin(self.get_metadata_and_stats_with_size(relative_path, table_schema, None))
     }
 }
 
