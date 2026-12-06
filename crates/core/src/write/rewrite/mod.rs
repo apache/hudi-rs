@@ -210,12 +210,7 @@ pub async fn upsert_batches(
     // rows to existing small file groups first; chosen groups join the read
     // set so their rows are preserved through the rewrite.
     let sizing = crate::write::sizing::SizingConfig::from_table(table);
-    let avg_record_size = crate::write::sizing::average_record_size(
-        table,
-        table.file_system_view.storage.as_ref(),
-        &sizing,
-    )
-    .await;
+    let avg_record_size = crate::write::sizing::average_record_size(table, &sizing).await;
     let slices_by_partition = crate::write::sizing::latest_slices_by_partition(table).await?;
     let mut insert_rows_by_partition: HashMap<String, Vec<usize>> = HashMap::new();
     for (index, hoodie_key) in incoming_hoodie_keys.iter().enumerate() {

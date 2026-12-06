@@ -435,13 +435,24 @@ pub(crate) fn log_file_task(
 /// Completion-side bookkeeping, run inside the second critical section after
 /// the action completes: marker cleanup, then archival of the data and MDT
 /// timelines (user design; Java archives post-commit outside the lock).
+///
+/// `listed_at_start` says the handle listed its timeline as this write began
+/// and nothing but the write has added to it since, which holds for a write
+/// and not for a compaction that ran beside writes.
 pub(crate) async fn post_complete_bookkeeping(
     table: &crate::table::Table,
     storage: &Storage,
     instant: &str,
+    listed_at_start: bool,
 ) -> Result<()> {
     markers::delete_written_markers(storage, instant).await;
     let (min_keep, max_keep) = archival::validated_keep_range(&table.hudi_configs)?;
+    // Archival starts past `max_keep` completed commits. The write listed
+    // the timeline when it began and has added one commit, so with fewer
+    // than `max_keep` listed there is nothing to archive and no need to list.
+    if listed_at_start && table.timeline.completed_commits.len() < max_keep {
+        return Ok(());
+    }
     // Not held behind the latest MDT compaction as Java's archiver is: an
     // archived instant's MDT log blocks stay valid through its MDT
     // deltacommit, which the MDT keeps active until a compaction covers it.
@@ -790,16 +801,34 @@ pub(crate) async fn complete_write(
     };
     let completed = Instant::new_completed(instant.to_string(), action, completion.clone())?;
     let commit_relative_path = completed.relative_path_with_base(&append::timeline_dir(table))?;
+    let commit_bytes = bytes::Bytes::from(commit_bytes);
     storage
-        .put_file_if_absent(&commit_relative_path, commit_bytes)
+        .put_file_if_absent(&commit_relative_path, commit_bytes.clone())
         .await?;
-    // The commit is durable; bookkeeping retries on the next write.
-    if let Err(error) = post_complete_bookkeeping(table, storage.as_ref(), instant).await {
+    // The commit is durable, so nothing from here on fails the write. The
+    // next plan reads this commit for the table schema.
+    if let Err(error) = table
+        .timeline
+        .keep_written_instant_file(&completed, commit_bytes)
+    {
+        log::warn!("keeping the commit file of {instant} failed: {error}");
+    }
+    // A compaction completes as a `commit` on a merge-on-read table, and may
+    // have run beside this process's writes, so what its handle listed when
+    // it started does not tell whether archival or metadata compaction is due.
+    let listed_at_start = !(completed.action == Action::Commit && table.is_mor());
+    // Bookkeeping retries on the next write.
+    if let Err(error) =
+        post_complete_bookkeeping(table, storage.as_ref(), instant, listed_at_start).await
+    {
         log::warn!("post-commit bookkeeping for {instant} failed: {error}");
     }
     // Under the lock: a compaction instant minted here sorts above every
     // metadata log block written so far and below every one written later.
-    if let Err(error) = metadata_compaction::compact_metadata_table_if_needed(table, codec).await {
+    if !(listed_at_start && metadata_compaction::metadata_compaction_not_due(table))
+        && let Err(error) =
+            metadata_compaction::compact_metadata_table_if_needed(table, codec).await
+    {
         log::warn!("metadata table compaction after {instant} failed: {error}");
     }
     drop(critical_section);

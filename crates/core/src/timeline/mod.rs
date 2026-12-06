@@ -304,8 +304,27 @@ impl Timeline {
         self.active_loader.list_pending_instant_times().await
     }
 
+    /// A listing of the active timeline for
+    /// [`Self::reload_completed_commits_from`].
+    pub(crate) async fn list_active_timeline(&self) -> Result<PrelistedTimeline> {
+        Ok(PrelistedTimeline {
+            base_url: self.storage.base_url.clone(),
+            dir: self.active_loader.get_timeline_dir(),
+            files: self.active_loader.list_active_files().await?,
+        })
+    }
+
     /// Reload completed commits from storage after a write.
     pub(crate) async fn reload_completed_commits(&mut self) -> Result<()> {
+        self.reload_completed_commits_from(None).await
+    }
+
+    /// [`Self::reload_completed_commits`], from `listed` when it is a listing
+    /// of this timeline that nothing has changed since.
+    pub(crate) async fn reload_completed_commits_from(
+        &mut self,
+        listed: Option<PrelistedTimeline>,
+    ) -> Result<()> {
         // Same listing as `new_from_storage`: every state, so the archival
         // boundary and the pending instants are refreshed together with the
         // completed commits.
@@ -314,7 +333,7 @@ impl Timeline {
         // completed set nor below the boundary — read as uncommitted, silently
         // hiding their file groups from this handle's later reads and writes.
         let selector = active_instants_selector(self.hudi_configs.clone())?;
-        let all_active = self.load_active_listing(&selector, None).await?;
+        let all_active = self.load_active_listing(&selector, listed).await?;
         self.set_active_instants(all_active);
         Ok(())
     }
@@ -460,6 +479,16 @@ impl Timeline {
     ///
     pub(crate) async fn load_instant_bytes(&self, instant: &Instant) -> Result<Vec<u8>> {
         self.active_loader.load_instant_bytes(instant).await
+    }
+
+    /// Keep the contents a write stored as `instant`'s file; see
+    /// [`TimelineLoader::keep_written_instant_file`].
+    pub(crate) fn keep_written_instant_file(
+        &self,
+        instant: &Instant,
+        bytes: bytes::Bytes,
+    ) -> Result<()> {
+        self.active_loader.keep_written_instant_file(instant, bytes)
     }
 
     /// Get the instant metadata in JSON format.

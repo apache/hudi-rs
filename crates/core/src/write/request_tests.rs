@@ -269,20 +269,17 @@ async fn test_merge_on_read_upsert_requests() {
         profile(&requests),
         expected(&[
             ("DELETE markers", 2),
-            ("GET data file", 2),
             ("GET index definitions", 1),
             ("GET metadata .hoodie", 1),
             ("GET metadata files", 4),
             ("GET metadata record_index", 35),
-            ("GET timeline", 8),
-            ("HEAD data file", 1),
             ("HEAD index definitions", 1),
             ("LIST metadata column_stats", 1),
             ("LIST metadata files", 1),
             ("LIST metadata record_index", 4),
-            ("LIST metadata timeline", 8),
+            ("LIST metadata timeline", 7),
             ("LIST schema history", 1),
-            ("LIST timeline", 7),
+            ("LIST timeline", 4),
             ("PUT data file", 2),
             ("PUT markers", 2),
             ("PUT metadata column_stats", 2),
@@ -293,7 +290,7 @@ async fn test_merge_on_read_upsert_requests() {
         ]),
         "{report}"
     );
-    assert_eq!(serial_round_trips(&requests), 43, "{report}");
+    assert_eq!(serial_round_trips(&requests), 31, "{report}");
     // Each shard holds a base file and two or three logs.
     assert_eq!(record_index_shard_round_trips(&requests), 1, "{report}");
 }
@@ -306,19 +303,49 @@ async fn test_merge_on_read_delete_requests() {
         profile(&requests),
         expected(&[
             ("DELETE markers", 2),
-            ("GET data file", 2),
             ("GET metadata .hoodie", 1),
             ("GET metadata files", 4),
             ("GET metadata record_index", 35),
-            ("GET timeline", 3),
-            ("HEAD data file", 1),
             ("LIST metadata files", 1),
             ("LIST metadata record_index", 4),
-            ("LIST metadata timeline", 7),
+            ("LIST metadata timeline", 6),
             ("LIST schema history", 1),
-            ("LIST timeline", 6),
+            ("LIST timeline", 4),
             ("PUT data file", 1),
             ("PUT markers", 2),
+            ("PUT metadata files", 1),
+            ("PUT metadata record_index", 10),
+            ("PUT metadata timeline", 3),
+            ("PUT timeline", 3),
+        ]),
+        "{report}"
+    );
+    assert_eq!(serial_round_trips(&requests), 28, "{report}");
+}
+
+#[tokio::test]
+async fn test_copy_on_write_upsert_requests() {
+    let ((), requests) = requests_of(TableTypeValue::CopyOnWrite, upsert).await;
+    let report = report("copy-on-write upsert", &requests);
+    assert_eq!(
+        profile(&requests),
+        expected(&[
+            ("DELETE markers", 2),
+            ("GET data file", 3),
+            ("GET index definitions", 1),
+            ("GET metadata .hoodie", 1),
+            ("GET metadata files", 4),
+            ("GET metadata record_index", 35),
+            ("HEAD index definitions", 1),
+            ("LIST metadata column_stats", 1),
+            ("LIST metadata files", 1),
+            ("LIST metadata record_index", 4),
+            ("LIST metadata timeline", 8),
+            ("LIST schema history", 1),
+            ("LIST timeline", 4),
+            ("PUT data file", 1),
+            ("PUT markers", 2),
+            ("PUT metadata column_stats", 2),
             ("PUT metadata files", 1),
             ("PUT metadata record_index", 10),
             ("PUT metadata timeline", 3),
@@ -330,41 +357,6 @@ async fn test_merge_on_read_delete_requests() {
 }
 
 #[tokio::test]
-async fn test_copy_on_write_upsert_requests() {
-    let ((), requests) = requests_of(TableTypeValue::CopyOnWrite, upsert).await;
-    let report = report("copy-on-write upsert", &requests);
-    assert_eq!(
-        profile(&requests),
-        expected(&[
-            ("DELETE markers", 2),
-            ("GET data file", 5),
-            ("GET index definitions", 1),
-            ("GET metadata .hoodie", 1),
-            ("GET metadata files", 4),
-            ("GET metadata record_index", 35),
-            ("GET timeline", 7),
-            ("HEAD data file", 1),
-            ("HEAD index definitions", 1),
-            ("LIST metadata column_stats", 1),
-            ("LIST metadata files", 1),
-            ("LIST metadata record_index", 4),
-            ("LIST metadata timeline", 9),
-            ("LIST schema history", 1),
-            ("LIST timeline", 7),
-            ("PUT data file", 1),
-            ("PUT markers", 2),
-            ("PUT metadata column_stats", 2),
-            ("PUT metadata files", 1),
-            ("PUT metadata record_index", 10),
-            ("PUT metadata timeline", 3),
-            ("PUT timeline", 3),
-        ]),
-        "{report}"
-    );
-    assert_eq!(serial_round_trips(&requests), 45, "{report}");
-}
-
-#[tokio::test]
 async fn test_copy_on_write_delete_requests() {
     let ((), requests) = requests_of(TableTypeValue::CopyOnWrite, delete).await;
     let report = report("copy-on-write delete", &requests);
@@ -372,20 +364,18 @@ async fn test_copy_on_write_delete_requests() {
         profile(&requests),
         expected(&[
             ("DELETE markers", 2),
-            ("GET data file", 5),
+            ("GET data file", 3),
             ("GET index definitions", 1),
             ("GET metadata .hoodie", 1),
             ("GET metadata files", 4),
             ("GET metadata record_index", 35),
-            ("GET timeline", 4),
-            ("HEAD data file", 1),
             ("HEAD index definitions", 1),
             ("LIST metadata column_stats", 1),
             ("LIST metadata files", 1),
             ("LIST metadata record_index", 4),
-            ("LIST metadata timeline", 9),
+            ("LIST metadata timeline", 8),
             ("LIST schema history", 1),
-            ("LIST timeline", 6),
+            ("LIST timeline", 4),
             ("PUT data file", 1),
             ("PUT markers", 2),
             ("PUT metadata column_stats", 2),
@@ -396,7 +386,7 @@ async fn test_copy_on_write_delete_requests() {
         ]),
         "{report}"
     );
-    assert_eq!(serial_round_trips(&requests), 41, "{report}");
+    assert_eq!(serial_round_trips(&requests), 34, "{report}");
 }
 
 /// A delete that reaches two file groups puts their delete logs together.
@@ -420,4 +410,130 @@ async fn test_merge_on_read_delete_puts_file_group_logs_together() {
         .collect();
     assert_eq!(delete_logs.len(), 2, "{delete_logs:?}");
     assert_eq!(serial_round_trips(&delete_logs), 1, "{delete_logs:?}");
+}
+
+/// A write that finds a failed write rolls it back and then lists the
+/// timeline again, since the listing it searched no longer holds.
+#[tokio::test]
+async fn test_write_after_failed_write_lists_the_timeline_again() {
+    let timeline_lists = |requests: &[Request]| {
+        requests
+            .iter()
+            .filter(|r| r.kind == RequestKind::List && target(&r.path) == "timeline")
+            .count()
+    };
+    let ((), clean) = requests_of(TableTypeValue::MergeOnRead, upsert).await;
+
+    let (failed, after_failure) = requests_of(TableTypeValue::MergeOnRead, async |table| {
+        let failed = crate::write::append::generate_instant_time().await;
+        let storage = table.file_system_view.storage.clone();
+        for state in ["requested", "inflight"] {
+            storage
+                .put_file(
+                    &format!(".hoodie/timeline/{failed}.deltacommit.{state}"),
+                    Vec::<u8>::new(),
+                )
+                .await
+                .unwrap();
+        }
+        upsert(table).await;
+        assert!(!table.timeline.listed.pending.contains(&failed));
+        assert_eq!(table.timeline.listed.rollbacks_and_restores.len(), 1);
+        failed
+    })
+    .await;
+    assert!(
+        after_failure
+            .iter()
+            .any(|r| r.kind == RequestKind::Delete && r.path.contains(&failed)),
+        "{after_failure:?}"
+    );
+    assert_eq!(timeline_lists(&after_failure), timeline_lists(&clean) + 1);
+}
+
+/// After its commit a write lists the data timeline once, to reload its
+/// handle. It lists neither timeline to find that archival and metadata
+/// compaction are not due, and still compacts the metadata table on the
+/// write that reaches the threshold.
+#[tokio::test]
+async fn test_write_lists_for_metadata_compaction_only_when_due() {
+    const MAX_DELTA_COMMITS: &str = "hoodie.metadata.compact.max.delta.commits";
+    let recording = record_all_storage_requests(DELAY);
+    let dir = tempfile::tempdir().unwrap();
+    drop(written_table(dir.path(), TableTypeValue::MergeOnRead).await);
+    let metadata_timeline = dir.path().join(".hoodie/metadata/.hoodie/timeline");
+    let completed = |action: &str| {
+        std::fs::read_dir(&metadata_timeline)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+            .filter(|name| name.contains('_') && name.ends_with(action))
+            .count()
+    };
+    // Two more delta commits reach the threshold.
+    let threshold = (completed(".deltacommit") + 2).to_string();
+    let mut table = Table::new_with_options(
+        dir.path().to_str().unwrap(),
+        [(MAX_DELTA_COMMITS, threshold.as_str())],
+    )
+    .await
+    .unwrap();
+
+    let start = std::time::Instant::now();
+    upsert(&mut table).await;
+    assert_eq!(completed(".commit"), 0);
+    let requests: Vec<Request> = recording
+        .log
+        .all_requests()
+        .into_iter()
+        .filter(|request| request.start >= start)
+        .collect();
+    let commit = requests
+        .iter()
+        .find(|r| {
+            r.kind == RequestKind::Put
+                && target(&r.path) == "timeline"
+                && r.path.ends_with(".deltacommit")
+        })
+        .expect("the completed instant");
+    let lists_after_commit: Vec<&'static str> = requests
+        .iter()
+        .filter(|r| r.kind == RequestKind::List && r.start >= commit.end)
+        .map(|r| target(&r.path))
+        .collect();
+    assert_eq!(lists_after_commit, ["timeline"], "{requests:?}");
+
+    delete(&mut table).await;
+    assert_eq!(completed(".commit"), 1);
+}
+
+/// A compaction may run beside this process's writes, so after its commit it
+/// lists both timelines to see whether archival or metadata compaction is
+/// due, where a write goes by what it listed when it began.
+#[tokio::test]
+async fn test_compaction_lists_both_timelines_after_its_commit() {
+    let (compacted, requests) = requests_of(TableTypeValue::MergeOnRead, async |table| {
+        table.compact().await.unwrap()
+    })
+    .await;
+    assert!(compacted.requested_time.is_some());
+    let commit = requests
+        .iter()
+        .find(|r| {
+            r.kind == RequestKind::Put
+                && target(&r.path) == "timeline"
+                && r.path.ends_with(".commit")
+        })
+        .expect("the completed compaction");
+    let mut lists_after_commit: Vec<&'static str> = requests
+        .iter()
+        .filter(|r| r.kind == RequestKind::List && r.start >= commit.end)
+        .map(|r| target(&r.path))
+        .collect();
+    lists_after_commit.sort_unstable();
+    // Archival, the metadata compaction check, and the handle's reload.
+    assert_eq!(
+        lists_after_commit,
+        ["metadata timeline", "timeline", "timeline"],
+        "{requests:?}"
+    );
 }

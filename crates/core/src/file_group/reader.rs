@@ -641,6 +641,7 @@ impl FileGroupReader {
     async fn read_via_v2(
         &self,
         base_file_path: &str,
+        known_base_file_size: Option<u64>,
         log_file_paths: Vec<String>,
         options: &ReadOptions,
     ) -> Result<RecordBatch> {
@@ -668,7 +669,7 @@ impl FileGroupReader {
             self.v2_reader_configs(options)?,
             self.storage.clone(),
             base_file_path,
-            None,
+            known_base_file_size,
             log_file_paths,
             partition_path,
             pushdown,
@@ -709,12 +710,19 @@ impl FileGroupReader {
         } else {
             vec![]
         };
+        // The size a listing recorded spares the reader asking the store.
+        let known_base_file_size = file_slice
+            .base_file
+            .as_ref()
+            .and_then(|f| f.file_metadata.as_ref())
+            .map(|metadata| metadata.size);
         // A slice with no base file reads entirely from its logs; the engine
         // takes an empty base path for that.
-        self.read_file_slice_from_paths(
+        self.read_file_slice_from_paths_inner(
             base_file_path.as_deref().unwrap_or(""),
             log_file_paths,
             options,
+            known_base_file_size,
         )
         .await
     }
@@ -892,6 +900,21 @@ impl FileGroupReader {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
+        self.read_file_slice_from_paths_inner(base_file_path, log_file_paths, options, None)
+            .await
+    }
+
+    async fn read_file_slice_from_paths_inner<I, S>(
+        &self,
+        base_file_path: &str,
+        log_file_paths: I,
+        options: &ReadOptions,
+        known_base_file_size: Option<u64>,
+    ) -> Result<RecordBatch>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
         self.refuse_bootstrap_skeleton(base_file_path)?;
         let options = self.resolve_read_options(options)?;
         let log_file_paths: Vec<String> = log_file_paths
@@ -909,8 +932,13 @@ impl FileGroupReader {
             } else {
                 log_file_paths
             };
-            self.read_via_v2(base_file_path, log_file_paths, &options)
-                .await?
+            self.read_via_v2(
+                base_file_path,
+                known_base_file_size,
+                log_file_paths,
+                &options,
+            )
+            .await?
         } else if base_file_only {
             // Nothing to merge — a copy-on-write slice, or a read-optimized read
             // that ignores the log files. Served by the base file reader, not by

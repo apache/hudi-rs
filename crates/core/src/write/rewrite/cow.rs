@@ -86,7 +86,7 @@ pub(super) async fn rewrite(
         }
         // Untargeted rows: new file groups sized by the insert bucket size.
         let sizing = crate::write::sizing::SizingConfig::from_table(table);
-        let avg = crate::write::sizing::average_record_size(table, storage.as_ref(), &sizing).await;
+        let avg = crate::write::sizing::average_record_size(table, &sizing).await;
         let per_bucket = sizing.insert_records_per_bucket(avg);
         let mut sorted_new: Vec<_> = new_rows_by_partition.into_iter().collect();
         sorted_new.sort_by(|a, b| a.0.cmp(&b.0));
