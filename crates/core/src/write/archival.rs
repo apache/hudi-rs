@@ -40,6 +40,7 @@ use serde::{Deserialize, Serialize};
 use crate::Result;
 use crate::error::CoreError;
 use crate::storage::Storage;
+use crate::util::concurrency::bounded_in_order;
 use crate::write::rollback::action_from_fencing_name;
 
 /// Java `hoodie.keep.min.commits` default.
@@ -73,6 +74,8 @@ pub(crate) fn validated_keep_range(
 
 /// Java `hoodie.timeline.manifest.retained.versions` default.
 const RETAINED_MANIFEST_VERSIONS: i64 = 3;
+
+const ARCHIVAL_READ_CONCURRENCY: usize = 8;
 
 /// Java `HoodieLSMTimelineManifest`: `{"files":[{"fileName":..,"fileLen":..}]}`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -273,57 +276,27 @@ pub(crate) async fn archive_timeline_if_needed(
         .filter(|instant| !archived.contains(&instant.requested))
         .collect();
 
-    // Build HoodieLSMTimelineInstant rows: metadata = completed file bytes;
-    // plan = the plan of the action the instant was requested as, like Java's
-    // `createLSMTimelineInstant` (a replace takes its inflight metadata, else
-    // the requested one).
-    let mut instant_times = Vec::new();
-    let mut completion_times = Vec::new();
-    let mut actions = Vec::new();
-    let mut metadata_bytes: Vec<Option<Vec<u8>>> = Vec::new();
-    let mut plan_bytes: Vec<Option<Vec<u8>>> = Vec::new();
-    for instant in &to_publish {
-        let metadata = storage
-            .get_file_data(&format!("{timeline_dir}/{}", instant.file_name))
-            .await?;
+    // The reads run under the commit lock. Bound the in-flight requests while
+    // keeping archive rows in instant order.
+    let contents = bounded_in_order(&to_publish, ARCHIVAL_READ_CONCURRENCY, |&instant| {
         let fencing = fencing_by_instant
             .get(&instant.requested)
             .map(Vec::as_slice)
             .unwrap_or_default();
-        let requested = fencing.iter().find(|name| name.ends_with(".requested"));
-        let inflight = fencing.iter().find(|name| name.ends_with(".inflight"));
-        let pending_action = requested
-            .or(inflight)
-            .map(|name| action_from_fencing_name(name, &instant.requested))
-            .unwrap_or_default();
-        let plan_files = match pending_action.as_str() {
-            "replacecommit" | "clustering" => vec![inflight, requested],
-            "clean" | "compaction" | "logcompaction" => vec![requested],
-            _ => Vec::new(),
-        };
-        // The plan's file is deleted once archived, so only a missing file
-        // may archive without it; any other read error aborts for a retry.
-        let mut plan = None;
-        for name in plan_files.into_iter().flatten() {
-            match storage
-                .get_file_data(&format!("{timeline_dir}/{name}"))
-                .await
-            {
-                Ok(bytes) if !bytes.is_empty() => {
-                    plan = Some(bytes.to_vec());
-                    break;
-                }
-                Ok(_)
-                | Err(crate::storage::error::StorageError::ObjectStoreError(
-                    object_store::Error::NotFound { .. },
-                )) => {}
-                Err(error) => return Err(error.into()),
-            }
-        }
+        read_archival_instant(storage, timeline_dir, instant, fencing)
+    })
+    .await?;
+
+    let mut instant_times = Vec::new();
+    let mut completion_times = Vec::new();
+    let mut actions = Vec::new();
+    let mut metadata_bytes = Vec::new();
+    let mut plan_bytes = Vec::new();
+    for (instant, (metadata, plan)) in to_publish.iter().zip(contents) {
         instant_times.push(instant.requested.clone());
         completion_times.push(instant.completion.clone());
         actions.push(instant.action.clone());
-        metadata_bytes.push(Some(metadata.to_vec()));
+        metadata_bytes.push(Some(metadata));
         plan_bytes.push(plan);
     }
 
@@ -370,6 +343,50 @@ pub(crate) async fn archive_timeline_if_needed(
             .await?;
     }
     Ok(())
+}
+
+// The plan belongs to the action the instant was requested as. Replace and
+// clustering prefer the inflight plan, like Java's createLSMTimelineInstant.
+async fn read_archival_instant(
+    storage: &Storage,
+    timeline_dir: &str,
+    instant: &CompletedInstant,
+    fencing: &[String],
+) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
+    let metadata = storage
+        .get_file_data(&format!("{timeline_dir}/{}", instant.file_name))
+        .await?;
+    let requested = fencing.iter().find(|name| name.ends_with(".requested"));
+    let inflight = fencing.iter().find(|name| name.ends_with(".inflight"));
+    let pending_action = requested
+        .or(inflight)
+        .map(|name| action_from_fencing_name(name, &instant.requested))
+        .unwrap_or_default();
+    let plan_files = match pending_action.as_str() {
+        "replacecommit" | "clustering" => vec![inflight, requested],
+        "clean" | "compaction" | "logcompaction" => vec![requested],
+        _ => Vec::new(),
+    };
+    // The plan's file is deleted once archived, so only a missing file
+    // may archive without it; any other read error aborts for a retry.
+    let mut plan = None;
+    for name in plan_files.into_iter().flatten() {
+        match storage
+            .get_file_data(&format!("{timeline_dir}/{name}"))
+            .await
+        {
+            Ok(bytes) if !bytes.is_empty() => {
+                plan = Some(bytes.to_vec());
+                break;
+            }
+            Ok(_)
+            | Err(crate::storage::error::StorageError::ObjectStoreError(
+                object_store::Error::NotFound { .. },
+            )) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok((metadata.to_vec(), plan))
 }
 
 /// Instant times held by the published history files whose name range
@@ -739,6 +756,83 @@ mod delete_failure_tests {
         }
         instants.sort();
         instants
+    }
+
+    #[tokio::test]
+    async fn test_archival_reads_concurrently_in_instant_order() {
+        use crate::config::table::HudiTableConfig;
+        use crate::storage::recording::{RequestKind, record_storage_requests};
+        use arrow_array::{BinaryArray, StringArray};
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let timeline = dir.path().join(".hoodie/timeline");
+        std::fs::create_dir_all(&timeline).unwrap();
+        let instants = [
+            "20260101000000001",
+            "20260101000000002",
+            "20260101000000003",
+            "20260101000000004",
+        ];
+        for instant in instants {
+            std::fs::write(
+                timeline.join(format!("{instant}_{instant}.commit")),
+                instant.as_bytes(),
+            )
+            .unwrap();
+        }
+        let recording = record_storage_requests(Duration::from_millis(20), false);
+        let storage = Storage::new(
+            Arc::default(),
+            Arc::new(HudiConfigs::new([(
+                HudiTableConfig::BasePath,
+                dir.path().to_str().unwrap(),
+            )])),
+        )
+        .unwrap();
+
+        archive_timeline_if_needed(
+            storage.as_ref(),
+            ".hoodie/timeline",
+            ".hoodie/timeline/history",
+            1,
+            3,
+        )
+        .await
+        .unwrap();
+
+        let reads = recording.log.matching(RequestKind::Get, ".commit");
+        assert_eq!(reads.len(), 3);
+        assert!(
+            reads.iter().enumerate().any(|(index, read)| {
+                reads[index + 1..]
+                    .iter()
+                    .any(|other| read.start < other.end && other.start < read.end)
+            }),
+            "archival metadata GETs did not overlap: {reads:?}"
+        );
+
+        let batches = archived_batches(&timeline);
+        assert_eq!(batches.len(), 1);
+        let batch = &batches[0];
+        let times = batch
+            .column_by_name("instantTime")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let metadata = batch
+            .column_by_name("metadata")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<BinaryArray>()
+            .unwrap();
+        let archived = times.iter().zip(metadata.iter()).collect::<Vec<_>>();
+        let expected = instants[..3]
+            .iter()
+            .map(|&instant| (Some(instant), Some(instant.as_bytes())))
+            .collect::<Vec<_>>();
+        assert_eq!(archived, expected);
     }
 
     /// Archived compaction, log-compaction and clean instants keep their
