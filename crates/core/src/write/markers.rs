@@ -108,24 +108,37 @@ pub(crate) async fn write_markers(
         return Ok(());
     }
     let dir = marker_dir(instant);
-    storage
-        .put_file(
-            &format!("{dir}/{MARKER_TYPE_FILENAME}"),
-            b"TIMELINE_SERVER_BASED".to_vec(),
-        )
-        .await?;
     let mut body = String::new();
     for marker in markers {
         body.push_str(&marker.name());
         body.push('\n');
     }
-    storage
-        .put_file(
-            &format!("{dir}/{MARKERS_FILENAME_PREFIX}0"),
-            body.into_bytes(),
-        )
-        .await?;
+    // Either file alone marks nothing a rollback acts on, and no data file is
+    // put until both are stored, so the two need no order between them.
+    let type_file = format!("{dir}/{MARKER_TYPE_FILENAME}");
+    let markers_file = format!("{dir}/{MARKERS_FILENAME_PREFIX}0");
+    // Both are awaited before a failure is reported: a put dropped while in
+    // flight could land after a rollback has read the markers.
+    let (type_put, markers_put) = futures::join!(
+        storage.put_file(&type_file, b"TIMELINE_SERVER_BASED".to_vec()),
+        storage.put_file(&markers_file, body.into_bytes()),
+    );
+    type_put?;
+    markers_put?;
     Ok(())
+}
+
+/// Delete the files [`write_markers`] stored for an instant, after it commits.
+/// Best-effort like [`delete_marker_dir`], which lists the directory first
+/// and so also removes markers another writer laid out differently.
+pub(crate) async fn delete_written_markers(storage: &Storage, instant: &str) {
+    let dir = marker_dir(instant);
+    let type_file = format!("{dir}/{MARKER_TYPE_FILENAME}");
+    let markers_file = format!("{dir}/{MARKERS_FILENAME_PREFIX}0");
+    let _ = futures::join!(
+        storage.delete_file(&type_file),
+        storage.delete_file(&markers_file),
+    );
 }
 
 /// Read all marker names for an instant (relative to the marker dir).

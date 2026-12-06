@@ -656,6 +656,102 @@ async fn test_rollback_deletes_orphan_mdt_logs_of_incomplete_mdt_commit() {
     }
 }
 
+/// A metadata update that fails while another partition's put is in flight
+/// waits for that put before the write reports the failure. Dropped, the put
+/// can land after the next write's rollback has listed what to remove, and
+/// stay behind as a log of an instant with no metadata commit.
+#[tokio::test]
+async fn test_failed_metadata_update_leaves_no_put_in_flight() {
+    use crate::storage::fault::{FaultyPutStore, LateLandingPutStore, PutFault};
+    const LANDS_AFTER: std::time::Duration = std::time::Duration::from_millis(300);
+
+    // Each case delays one put and fails a sibling that runs beside it.
+    type Case = (&'static str, fn(&str) -> bool, fn(&str) -> bool);
+    let cases: [Case; 1] = [(
+        "files log beside a failed record index log",
+        |path| path.contains(".hoodie/metadata/files/") && path.contains(".log."),
+        |path| path.contains(".hoodie/metadata/record_index/") && path.contains(".log."),
+    )];
+    for (case, lands_late, fails) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let mut table = Table::create(uri)
+            .with_table_name("t")
+            .with_record_key_fields(["id"])
+            .with_partition_fields(["city"])
+            .with_ordering_fields(["ts"])
+            .create()
+            .await
+            .unwrap();
+        table
+            .append([batch(&[("a", "sf", 1, 10), ("b", "ny", 1, 20)])])
+            .await
+            .unwrap();
+
+        let storage = table.file_system_view.storage.clone();
+        let late = LateLandingPutStore::new(storage.object_store.clone(), LANDS_AFTER, move |p| {
+            lands_late(p.as_ref())
+        });
+        let store =
+            FaultyPutStore::new_for_any_put(late, PutFault::NotLanded, move |p| fails(p.as_ref()));
+        table.file_system_view.storage = crate::storage::Storage::new_with_object_store(
+            storage.base_url.as_ref().clone(),
+            store.clone(),
+            storage.hudi_configs.clone(),
+        );
+        let result = table
+            .upsert([batch(&[("a", "sf", 2, 11), ("c", "ny", 2, 30)])])
+            .await;
+        assert!(result.is_err(), "{case}: the faulted PUT must surface");
+        assert!(!store.is_armed(), "{case}: the faulted PUT was not hit");
+
+        // The retry rolls the failed write back at once.
+        let mut fresh = Table::new(uri).await.unwrap();
+        fresh.append([batch(&[("d", "ny", 3, 40)])]).await.unwrap();
+        // Long enough for a put the failed write dropped to land.
+        tokio::time::sleep(2 * LANDS_AFTER).await;
+
+        let metadata_timeline: Vec<String> =
+            std::fs::read_dir(dir.path().join(".hoodie/metadata/.hoodie/timeline"))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+                .collect();
+        let committed = |instant: &str| {
+            metadata_timeline
+                .iter()
+                .any(|name| name.starts_with(&format!("{instant}_")))
+        };
+        let pending: Vec<&String> = metadata_timeline
+            .iter()
+            .filter(|name| name.ends_with(".requested") || name.ends_with(".inflight"))
+            .filter(|name| !committed(name.split('.').next().unwrap()))
+            .collect();
+        assert!(
+            pending.is_empty(),
+            "{case}: pending metadata instants survived: {pending:?}"
+        );
+        // A metadata log is named `.{file id}_{instant}.log.{version}_{token}`.
+        let orphans: Vec<std::path::PathBuf> = mdt_log_files(dir.path())
+            .into_iter()
+            .filter(|path| {
+                let name = path.file_name().unwrap().to_string_lossy().to_string();
+                let instant = name
+                    .split(".log.")
+                    .next()
+                    .and_then(|stem| stem.rsplit('_').next())
+                    .unwrap()
+                    .to_string();
+                !committed(&instant)
+            })
+            .collect();
+        assert!(
+            orphans.is_empty(),
+            "{case}: metadata logs of an uncommitted instant survived: {orphans:?}"
+        );
+        assert_eq!(rows(&Table::new(uri).await.unwrap()).await, 3, "{case}");
+    }
+}
+
 /// A rollback that cannot delete the failed instant's fencing files fails the
 /// write that triggered it, as Java's rollback does, leaving the rollback
 /// pending; the next write resumes it rather than planning a second one.

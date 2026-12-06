@@ -744,6 +744,20 @@ async fn mor_delete_copies(
     let mut deleted = 0;
     let instant_time_millis = crate::write::metadata::instant_millis(&table.hudi_configs, &instant);
     let mut record_index = Vec::new();
+    // One delete log per file group: every block is built first, then the
+    // logs are put together on the write task pool.
+    struct DeleteLog<'a> {
+        partition_path: String,
+        file_id: String,
+        log_name: String,
+        log_file: String,
+        size: i64,
+        location: &'a MorFileLocation,
+        keys: Vec<HoodieKey>,
+    }
+    let mut logs = Vec::with_capacity(grouped.len());
+    let mut puts: Vec<futures::future::BoxFuture<'static, Result<()>>> =
+        Vec::with_capacity(grouped.len());
     for ((partition_path, file_id), (location, keys)) in grouped {
         let log_name = format!(".{file_id}_{instant}.log.1_0-0-0");
         let log_file = relative_data_path(&partition_path, &log_name);
@@ -758,13 +772,48 @@ async fn mor_delete_copies(
             crate::write::build_delete_log_block(&instant, &pairs, 0)?
         };
         let size = content.len() as i64;
-        if let Err(error) = storage.put_file(&log_file, content).await {
-            for path in written_paths {
-                let _ = storage.delete_file(&path).await;
+        let (put_storage, put_path) = (storage.clone(), log_file.clone());
+        puts.push(Box::pin(async move {
+            put_storage.put_file(&put_path, content).await?;
+            Ok(())
+        }));
+        logs.push(DeleteLog {
+            partition_path,
+            file_id,
+            log_name,
+            log_file,
+            size,
+            location,
+            keys,
+        });
+    }
+    let put_results =
+        crate::write::run_write_tasks(puts, crate::write::write_task_parallelism(table)).await;
+    let mut first_error = None;
+    for (log, result) in logs.iter().zip(put_results) {
+        match result {
+            Ok(()) => written_paths.push(log.log_file.clone()),
+            Err(error) => {
+                first_error.get_or_insert(error);
             }
-            return Err(error.into());
         }
-        written_paths.push(log_file.clone());
+    }
+    if let Some(error) = first_error {
+        for path in written_paths {
+            let _ = storage.delete_file(&path).await;
+        }
+        return Err(error);
+    }
+    for DeleteLog {
+        partition_path,
+        file_id,
+        log_name,
+        log_file,
+        size,
+        location,
+        keys,
+    } in logs
+    {
         deleted += keys.len();
         record_index.extend(keys.iter().map(|key| RecordIndexEntry {
             record_key: key.record_key.clone(),
@@ -790,7 +839,7 @@ async fn mor_delete_copies(
             .unwrap_or_default();
         stats.push(HoodieWriteStat {
             file_id: Some(file_id),
-            path: Some(log_file.clone()),
+            path: Some(log_file),
             base_file: Some(base_basename),
             log_files: Some(vec![log_name]),
             prev_commit: Some(location.base_instant.clone()),
@@ -801,7 +850,7 @@ async fn mor_delete_copies(
             total_log_records: Some(keys.len() as i64),
             total_log_files: Some(1),
             total_log_blocks: Some(1),
-            partition_path: Some(partition_path.clone()),
+            partition_path: Some(partition_path),
             ..Default::default()
         });
     }

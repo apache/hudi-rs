@@ -235,8 +235,23 @@ async fn lookup_as_of(
         spawn_aborting(async move {
             let predicate: &KeyPredicate = &predicate;
             let matcher = predicate.matcher();
-            let mut merged: HashMap<String, LoadedLocation> = HashMap::new();
-            if let Some(base) = &base {
+            // The shard's logs are fetched while its base is read, up to
+            // `concurrency` at once, and folded in after it, in order.
+            let scan_logs = async {
+                let (false, Some(range)) = (logs.is_empty(), range.as_deref()) else {
+                    return Ok(Vec::new());
+                };
+                LogFileScanner::new(hudi_configs, storage.clone())
+                    .with_key_predicate(Some(predicate.clone()))
+                    .with_read_concurrency(concurrency)
+                    .scan_hfile_records(logs, range)
+                    .await
+            };
+            let read_base = async {
+                let mut merged: HashMap<String, LoadedLocation> = HashMap::new();
+                let Some(base) = &base else {
+                    return Ok(merged);
+                };
                 let reader =
                     HFileReader::open_sized(storage.as_ref(), base, whole_below, base_size)
                         .await
@@ -263,15 +278,11 @@ async fn lookup_as_of(
                         })?;
                     apply_hfile_records(&mut merged, &records, schema, &matcher)?;
                 }
-            }
-            if let (false, Some(range)) = (logs.is_empty(), range.as_deref()) {
-                let scanner = LogFileScanner::new(hudi_configs, storage)
-                    .with_key_predicate(Some(predicate.clone()));
-                for HFileRecordGroup { schema, records } in
-                    scanner.scan_hfile_records(logs, range).await?
-                {
-                    apply_hfile_records(&mut merged, &records, schema.as_deref(), &matcher)?;
-                }
+                Ok::<_, CoreError>(merged)
+            };
+            let (mut merged, log_groups) = futures::try_join!(read_base, scan_logs)?;
+            for HFileRecordGroup { schema, records } in log_groups {
+                apply_hfile_records(&mut merged, &records, schema.as_deref(), &matcher)?;
             }
             Ok::<_, CoreError>(merged)
         })
