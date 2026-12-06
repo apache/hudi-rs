@@ -114,18 +114,24 @@ impl TableIndex {
     /// file slices, which read different metadata partitions, together. A
     /// simple index scans the file slices itself, so its lookup runs after
     /// the plan and reuses what the plan read.
-    pub(crate) async fn lookup_with_plan<L, P>(
-        &self,
-        lookup: impl Future<Output = Result<L>>,
-        plan: impl Future<Output = Result<P>>,
-    ) -> Result<(L, P)> {
-        match self {
-            Self::Record(_) => futures::try_join!(lookup, plan),
-            Self::Simple(_) => {
-                let planned = plan.await?;
-                Ok((lookup.await?, planned))
+    ///
+    /// Boxed: the two futures held together would otherwise sit inline in
+    /// every write future, which then outgrows a test thread's stack in a
+    /// debug build.
+    pub(crate) fn lookup_with_plan<'a, L: Send + 'a, P: Send + 'a>(
+        &'a self,
+        lookup: impl Future<Output = Result<L>> + Send + 'a,
+        plan: impl Future<Output = Result<P>> + Send + 'a,
+    ) -> futures::future::BoxFuture<'a, Result<(L, P)>> {
+        Box::pin(async move {
+            match self {
+                Self::Record(_) => futures::try_join!(lookup, plan),
+                Self::Simple(_) => {
+                    let planned = plan.await?;
+                    Ok((lookup.await?, planned))
+                }
             }
-        }
+        })
     }
 }
 
