@@ -22,6 +22,40 @@ use crate::Result;
 use crate::error::CoreError;
 use std::future::Future;
 
+/// The host's cores, which the default concurrency of a write follows.
+///
+/// A test fixes the count on its thread with [`fix_available_cores`], so that
+/// which of a write's requests run together does not depend on the host.
+pub(crate) fn available_cores() -> usize {
+    #[cfg(test)]
+    if let Some(cores) = FIXED_CORES.with(std::cell::Cell::get) {
+        return cores;
+    }
+    std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get)
+}
+
+#[cfg(test)]
+thread_local! {
+    static FIXED_CORES: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Makes [`available_cores`] return `cores` on the calling thread until the
+/// returned guard is dropped.
+#[cfg(test)]
+pub(crate) fn fix_available_cores(cores: usize) -> FixedCores {
+    FixedCores(FIXED_CORES.with(|fixed| fixed.replace(Some(cores))))
+}
+
+#[cfg(test)]
+pub(crate) struct FixedCores(Option<usize>);
+
+#[cfg(test)]
+impl Drop for FixedCores {
+    fn drop(&mut self) {
+        FIXED_CORES.with(|fixed| fixed.set(self.0));
+    }
+}
+
 /// Aborts the spawned task when dropped. The task stops at its next await;
 /// work it already handed to the blocking pool still runs to completion.
 pub(crate) struct AbortOnDrop<T>(pub(crate) tokio::task::JoinHandle<T>);
