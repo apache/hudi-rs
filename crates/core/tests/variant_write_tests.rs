@@ -21,6 +21,7 @@ mod fixture;
 use arrow_array::{Array, ArrayRef, BinaryArray, Int32Array, RecordBatch, StructArray};
 use arrow_schema::{DataType, Field};
 use hudi_core::config::table::TableTypeValue;
+use hudi_core::expr::variant::VariantScan;
 use hudi_core::table::{QueryType, ReadOptions, Table};
 use hudi_test::variant::variant_rows;
 use parquet::variant::{Variant, VariantArray, VariantType};
@@ -253,4 +254,69 @@ async fn append_to_spark_variant_table() {
         ]
     );
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn scalar_projection_reads_dense_and_residual_batches() {
+    use arrow_array::{cast::AsArray, types::Int64Type};
+    use futures::TryStreamExt;
+    use hudi_core::{expr::variant::TypedVariantPath, table::AppendOptions};
+    let dir = tempfile::tempdir().unwrap();
+    let mut table = Table::create(dir.path().to_str().unwrap())
+        .with_table_name("typed_paths")
+        .with_record_key_fields(["id"])
+        .create()
+        .await
+        .unwrap();
+    let options = AppendOptions {
+        variant_shredding: [(
+            "v".into(),
+            DataType::Struct(vec![Field::new("k", DataType::Int64, true)].into()),
+        )]
+        .into(),
+    };
+    for (ids, values) in [
+        (vec![1, 2], vec![Some(r#"{"k":3}"#), Some(r#"{"k":7}"#)]),
+        (vec![3, 4], vec![Some(r#"{"k":"other"}"#), None]),
+    ] {
+        table
+            .append_with([fixture::batch(ids, values)], options.clone())
+            .await
+            .unwrap();
+    }
+    let read = ReadOptions::new().with_filters([("id", ">", "1")]).unwrap();
+    let batches: Vec<_> = table
+        .read_stream_with_variant(
+            &read.clone().with_projection(["v"]),
+            VariantScan::default()
+                .with_projection("v", TypedVariantPath::new("k", DataType::Int64).unwrap()),
+        )
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    let mut got: Vec<_> = batches
+        .iter()
+        .flat_map(|b| b.column(0).as_primitive::<Int64Type>().iter())
+        .collect();
+    got.sort();
+    assert_eq!(got, [None, None, Some(7)]);
+    let batches: Vec<_> = table
+        .read_stream_with_variant(
+            &read.clone().with_projection(["v"]),
+            VariantScan::default()
+                .with_projection("v", TypedVariantPath::new("k", DataType::Utf8).unwrap()),
+        )
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    let mut got: Vec<_> = batches
+        .iter()
+        .flat_map(|b| b.column(0).as_string::<i32>().iter())
+        .collect();
+    got.sort();
+    assert_eq!(got, [None, None, Some("other")]);
 }
