@@ -20,37 +20,13 @@
 
 # Hudi Variant fixtures
 
-The ZIP files are unmodified Spark-generated Hudi tables from
-[apache/hudi at d1ec4d3b043d19487b6b8a2ab4bb44665863bc5a](https://github.com/apache/hudi/tree/d1ec4d3b043d19487b6b8a2ab4bb44665863bc5a/hudi-common/src/test/resources/variant_backward_compat).
-They are Apache-2.0 licensed. The upstream README documents generation with Spark 4.0
-and `TestVariantDataType.scala`.
+Four ZIPs come from [Apache Hudi’s Variant fixtures (Apache-2.0)](https://github.com/apache/hudi/tree/d1ec4d3b043d19487b6b8a2ab4bb44665863bc5a/hudi-common/src/test/resources/variant_backward_compat).
+`variant_cow`, `variant_mor_avro` and `variant_mor_spark` cover v9 table reads with different Variant child orders.
+For the v10 `variant_shredded_mixed_cow` fixture, tests read the Parquet files directly to check mixed shredded and unshredded values.
 
-- `variant_cow.zip`: COW; Variant children are ordered value, metadata.
-- `variant_mor_avro.zip`: MOR with Avro data blocks; children are metadata, value.
-- `variant_mor_spark.zip`: MOR produced using Spark records; children are value, metadata.
+[generate.py](generate.py) reproduces the four v9 COW/MOR tables below. Its inputs supply the expected values for top-level, struct and array Variant reads.
 
-These table-version-9 fixtures contain an insert, an update of id 1 and deletion
-of id 2. The first commit contains id 1 with `{"key":"value1","num":1}` and id 2
-with `{"key":"value2","list":[1,2,3]}`. The final snapshot contains only id 1 with
-`{"new_field":123,"updated":true}`. These expected values come from the producer's
-SQL assertions, not from the Rust reader.
-
-Tests read the complete Hudi table, including its persisted schema and timeline,
-and compare decoded logical values. The MOR fixtures exercise base/log merging;
-the historical read pins the pre-update values and the projection checks extension
-metadata preservation.
-
-`variant_multi_{cow,mor}.zip` and `variant_shredded_{cow,mor}.zip` come from
-`generate.py` (header comment has the commands). Each table has a top-level
-Variant `v`, a Variant inside a struct (`s.nv`) and an array of Variants (`arr`),
-partitioned, with an insert of 11 rows, an upsert of 3 rows plus 1 insert, and a
-delete. `variant_multi_*` are written by Hudi 1.2.1 on Spark 4.0 and unshredded.
-`variant_shredded_*` are written by Hudi 1.3.0-SNAPSHOT (apache/hudi fa803594) on
-Spark 4.2 at table version 9, with a forced shredding schema so every base file
-shreds `v` and `s.nv`. Expected values are the generator's inputs.
-
-`variant_shredded_mixed_cow.zip` is the upstream Spark 4.1 fixture: ids 1–2 have
-a shredded string `key`, id 3 has an integer residual, and id 4 is unshredded.
-Its table version is 10, which hudi-rs does not support. Tests consume the
-unchanged Parquet base files and exercise Hudi schema reconciliation directly;
-they do not relabel the table version or claim version-10 timeline/log support.
+| ZIPs | Producer | Layout |
+| --- | --- | --- |
+| `variant_multi_{cow,mor}.zip` | Hudi 1.2.1 / Spark 4.0 | Unshredded |
+| `variant_shredded_{cow,mor}.zip` | Hudi 1.3.0-SNAPSHOT (`fa803594`) / Spark 4.2 | Every base file shreds `v` and `s.nv` |

@@ -21,7 +21,7 @@
 
 The public reader APIs hudi-rs exposes for Apache Hudi tables: the methods callers can call, the options they accept, and what callers can expect back.
 
-For tutorials and end-to-end examples, see the [README](../README.md). Covers Rust core (`hudi`) and the Python bindings (`hudi`); writer APIs, DataFusion, and C++ bindings are out of scope here.
+For tutorials and end-to-end examples, see the [README](../README.md). Native Variant append is documented in the [writer spec](writer-spec.md). Covers Rust core (`hudi`) and the Python bindings (`hudi`); writer APIs, DataFusion, and C++ bindings are out of scope here.
 
 ## Contents
 
@@ -351,17 +351,9 @@ Out of scope for this version: writer APIs, internal architecture (timeline pars
 
 ## Variant columns
 
-Variant columns use Arrow Struct storage with the `arrow.parquet.variant`
-extension metadata. Unshredded Hudi Variant values are preserved through COW and
-MOR reads, projections and the Arrow bindings. Consumers can use
-`parquet::variant::VariantArray::try_new` to decode values by child name; Hudi
-producers may order `value` and `metadata` differently. SQL null and an encoded
-Variant null remain distinct.
+COW and MOR reads expose Variants as Arrow structs with the `arrow.parquet.variant` extension.
+Projection reconstructs shredded values from `typed_value` and the residual. SQL null and Variant null stay distinct.
+Use `parquet::variant::VariantArray::try_new` to decode by child name regardless of storage order.
 
-A base file may store a Variant shredded, with a `typed_value` child holding parts
-of the value in typed columns; a read that projects to the table schema (`Table`,
-`HudiTable` and DataFusion reads) rebuilds the binary `value` from it, so shredded
-and unshredded files read the same. Variant scans use the Hudi file-group
-reader in DataFusion, because DataFusion's Parquet scan cannot rebuild a shredded
-value, so those base files get no row-group or page pruning. Variant comparisons are not advertised as pushdown predicates; queries on ordinary
-columns of the same table continue to work.
+DataFusion routes Variant tables through the Hudi file-group reader. This path supports filters on ordinary columns
+and skips Parquet row-group and page pruning. The provider does not push down Variant comparisons.
