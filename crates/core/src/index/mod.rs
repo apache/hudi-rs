@@ -109,6 +109,26 @@ impl TableIndex {
     }
 }
 
+impl TableIndex {
+    /// Run a write's `lookup` in this index and its `plan` of the table's
+    /// file slices, which read different metadata partitions, together. A
+    /// simple index scans the file slices itself, so its lookup runs after
+    /// the plan and reuses what the plan read.
+    pub(crate) async fn lookup_with_plan<L, P>(
+        &self,
+        lookup: impl Future<Output = Result<L>>,
+        plan: impl Future<Output = Result<P>>,
+    ) -> Result<(L, P)> {
+        match self {
+            Self::Record(_) => futures::try_join!(lookup, plan),
+            Self::Simple(_) => {
+                let planned = plan.await?;
+                Ok((lookup.await?, planned))
+            }
+        }
+    }
+}
+
 /// Select the write-path index: RLI when enabled, otherwise SimpleIndex.
 pub fn for_table(table: &Table) -> TableIndex {
     if is_record_index_enabled(table) {

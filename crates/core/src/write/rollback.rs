@@ -596,11 +596,12 @@ async fn rollback_instant(
 }
 
 /// Delete what a failed data instant wrote to the MDT: its instant-named log
-/// files in every MDT partition, then its MDT timeline files. Log files are
-/// written before the MDT instant is fenced, so they are deleted whether or
-/// not any MDT timeline file exists. (Java rolls the MDT deltacommit back via
-/// the MDT write client; deletion is the single-writer equivalent, since the
-/// log files are per-instant and never shared.)
+/// files in every MDT partition, then its MDT timeline files. The log files
+/// are written while the MDT instant is fenced, and a write can fail with
+/// either done first, so each is deleted whether or not the other exists.
+/// (Java rolls the MDT deltacommit back via the MDT write client; deletion is
+/// the single-writer equivalent, since the log files are per-instant and never
+/// shared.)
 async fn rollback_orphan_mdt_writes(storage: &Storage, failed_ts: &str) -> Result<()> {
     let mdt_timeline = format!("{METADATA_BASE}/.hoodie/timeline");
     let timeline_files = match storage.list_files(Some(&mdt_timeline)).await {

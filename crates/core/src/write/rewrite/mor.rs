@@ -85,10 +85,9 @@ async fn mor_key_locations(
     table: &Table,
     keys: &[HoodieKey],
 ) -> Result<HashMap<HoodieKey, MorFileLocation>> {
-    let slices = latest_slice_files(table).await?;
-    let tagged = crate::index::for_table_checked(table)
-        .await
-        .tag_location(table, keys)
+    let index = crate::index::for_table_checked(table).await;
+    let (tagged, slices) = index
+        .lookup_with_plan(index.tag_location(table, keys), latest_slice_files(table))
         .await?;
     Ok(tagged
         .into_iter()
@@ -105,10 +104,9 @@ async fn mor_stored_copies(
     table: &Table,
     keys: &[HoodieKey],
 ) -> Result<HashMap<HoodieKey, Vec<MorFileLocation>>> {
-    let slices = latest_slice_files(table).await?;
-    let copies = crate::index::for_table_checked(table)
-        .await
-        .stored_copies(table, keys)
+    let index = crate::index::for_table_checked(table).await;
+    let (copies, slices) = index
+        .lookup_with_plan(index.stored_copies(table, keys), latest_slice_files(table))
         .await?;
     Ok(copies
         .into_iter()
@@ -150,11 +148,12 @@ pub(super) async fn mor_upsert_batches(
         &table.hudi_configs,
         std::slice::from_ref(&incoming),
     )?;
-    let instant = request_deltacommit(table, "UPSERT").await?;
+    let (instant, fencing) = begin_deltacommit(table, "UPSERT").await?;
     let instant_time_millis = crate::write::metadata::instant_millis(&table.hudi_configs, &instant);
     let tagged_keys = hoodie_keys_for_batch(&table.hudi_configs, &incoming, Some(&instant))?;
     let incoming_keys: Vec<String> = tagged_keys.iter().map(|k| k.record_key.clone()).collect();
-    let locations = mor_file_locations(table, &tagged_keys).await?;
+    // The instant is fenced while the write looks its keys up and plans.
+    let locations = planned_while_fencing(mor_file_locations(table, &tagged_keys), fencing).await?;
     let mut update_indices: HashMap<(String, String), Vec<u32>> = HashMap::new();
     let mut insert_indices_by_partition: HashMap<String, Vec<u32>> = HashMap::new();
     let mut updates = 0;
@@ -406,7 +405,7 @@ pub(super) async fn mor_upsert_batches(
     let collect_ranges = is_column_stats_enabled(table);
     let parallelism = crate::write::write_task_parallelism(table);
 
-    // New base file groups: prepare sequentially, encode + put in parallel.
+    // New base file groups: prepare sequentially.
     let mut insert_prepared: Vec<(usize, Vec<RecordBatch>, String)> = Vec::new();
     for (index, (partition_path, _, file_name, insert_indices)) in
         new_group_inserts.iter().enumerate()
@@ -418,7 +417,9 @@ pub(super) async fn mor_upsert_batches(
         let base_file_path = relative_data_path(partition_path, file_name);
         insert_prepared.push((index, prepared, base_file_path));
     }
-    let insert_tasks = insert_prepared
+    let insert_tasks: Vec<
+        futures::future::BoxFuture<'static, Result<crate::write::FileTaskOutput>>,
+    > = insert_prepared
         .iter()
         .map(|(_, prepared, path)| {
             crate::write::parquet_file_task(
@@ -431,65 +432,7 @@ pub(super) async fn mor_upsert_batches(
             )
         })
         .collect();
-    let insert_results = crate::write::run_write_tasks(insert_tasks, parallelism).await;
-    let mut first_error = None;
-    for ((index, _, path), result) in insert_prepared.iter().zip(insert_results) {
-        let (partition_path, file_id, file_name, insert_indices) = &new_group_inserts[*index];
-        match result {
-            Ok(output) => {
-                written_paths.push(path.clone());
-                if let Some(ranges) = output.ranges {
-                    stats_updates.push(crate::write::metadata::StatsFileUpdate {
-                        partition_path: partition_path.clone(),
-                        file_name: file_name.clone(),
-                        ranges,
-                    });
-                }
-                files_mdt.push((
-                    partition_path.clone(),
-                    file_name.clone(),
-                    output.size,
-                    false,
-                ));
-                rli_entries.extend(insert_indices.iter().map(|row| {
-                    let key = &tagged_keys[*row as usize];
-                    RecordIndexEntry {
-                        record_key: key.record_key.clone(),
-                        partition_path: partition_path.clone(),
-                        file_id: file_id.clone(),
-                        instant_time_millis,
-                        is_deleted: false,
-                    }
-                }));
-                stats.push(HoodieWriteStat {
-                    file_id: Some(file_id.clone()),
-                    path: Some(path.clone()),
-                    // Basename only — FileGroup builder joins partition_path + name.
-                    base_file: Some(file_name.clone()),
-                    prev_commit: Some("null".to_string()),
-                    num_writes: Some(insert_indices.len() as i64),
-                    num_inserts: Some(insert_indices.len() as i64),
-                    total_write_bytes: Some(output.size),
-                    file_size_in_bytes: Some(output.size),
-                    partition_path: Some(partition_path.clone()),
-                    ..Default::default()
-                });
-            }
-            Err(error) => {
-                if first_error.is_none() {
-                    first_error = Some(error);
-                }
-            }
-        }
-    }
-    if let Some(error) = first_error {
-        for path in &written_paths {
-            let _ = storage.delete_file(path).await;
-        }
-        return Err(error);
-    }
-
-    // Log-append tasks: prepare sequentially, encode + wrap + put in parallel.
+    // Log-append tasks: prepare sequentially.
     struct LogTaskPlan {
         partition_path: String,
         file_id: String,
@@ -551,8 +494,62 @@ pub(super) async fn mor_upsert_batches(
             ))
         })
         .collect::<Result<Vec<_>>>()?;
-    let log_results = crate::write::run_write_tasks(log_write_tasks, parallelism).await;
+    // The new base files and the logs are encoded and put on one pool.
+    let num_insert_tasks = insert_tasks.len();
+    let mut file_tasks = insert_tasks;
+    file_tasks.extend(log_write_tasks);
+    let mut insert_results = crate::write::run_write_tasks(file_tasks, parallelism).await;
+    let log_results = insert_results.split_off(num_insert_tasks);
     let mut first_error = None;
+    for ((index, _, path), result) in insert_prepared.iter().zip(insert_results) {
+        let (partition_path, file_id, file_name, insert_indices) = &new_group_inserts[*index];
+        match result {
+            Ok(output) => {
+                written_paths.push(path.clone());
+                if let Some(ranges) = output.ranges {
+                    stats_updates.push(crate::write::metadata::StatsFileUpdate {
+                        partition_path: partition_path.clone(),
+                        file_name: file_name.clone(),
+                        ranges,
+                    });
+                }
+                files_mdt.push((
+                    partition_path.clone(),
+                    file_name.clone(),
+                    output.size,
+                    false,
+                ));
+                rli_entries.extend(insert_indices.iter().map(|row| {
+                    let key = &tagged_keys[*row as usize];
+                    RecordIndexEntry {
+                        record_key: key.record_key.clone(),
+                        partition_path: partition_path.clone(),
+                        file_id: file_id.clone(),
+                        instant_time_millis,
+                        is_deleted: false,
+                    }
+                }));
+                stats.push(HoodieWriteStat {
+                    file_id: Some(file_id.clone()),
+                    path: Some(path.clone()),
+                    // Basename only — FileGroup builder joins partition_path + name.
+                    base_file: Some(file_name.clone()),
+                    prev_commit: Some("null".to_string()),
+                    num_writes: Some(insert_indices.len() as i64),
+                    num_inserts: Some(insert_indices.len() as i64),
+                    total_write_bytes: Some(output.size),
+                    file_size_in_bytes: Some(output.size),
+                    partition_path: Some(partition_path.clone()),
+                    ..Default::default()
+                });
+            }
+            Err(error) => {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
+    }
     for (plan, result) in log_plans.iter().zip(log_results) {
         match result {
             Ok(output) => {

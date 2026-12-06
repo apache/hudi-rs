@@ -433,8 +433,9 @@ pub(crate) fn log_file_task(
 }
 
 /// Completion-side bookkeeping, run inside the second critical section after
-/// the action completes: marker cleanup, then archival of the data and MDT
-/// timelines (user design; Java archives post-commit outside the lock).
+/// the action completes: archival of the data timeline (user design; Java
+/// archives post-commit outside the lock). The caller deletes the write's
+/// markers.
 ///
 /// `listed_at_start` says the handle listed its timeline as this write began
 /// and nothing but the write has added to it since, which holds for a write
@@ -442,10 +443,8 @@ pub(crate) fn log_file_task(
 pub(crate) async fn post_complete_bookkeeping(
     table: &crate::table::Table,
     storage: &Storage,
-    instant: &str,
     listed_at_start: bool,
 ) -> Result<()> {
-    markers::delete_written_markers(storage, instant).await;
     let (min_keep, max_keep) = archival::validated_keep_range(&table.hudi_configs)?;
     // Archival starts past `max_keep` completed commits. The write listed
     // the timeline when it began and has added one commit, so with fewer
@@ -711,6 +710,9 @@ pub(crate) async fn complete_write(
     // the write started.
     let codec = metadata::metadata_hfile_codec_for(table)?;
     let mut mdt_stats = HashMap::new();
+    // A write that added files to the table has a files partition update, so
+    // its metadata delta commit is fenced while the partitions are updated.
+    let fences_metadata_commit = table.is_metadata_table_enabled() && !updates.files.is_empty();
     if table.is_metadata_table_enabled() {
         // Each partition's update reads and writes only its own partition, so
         // the three run together.
@@ -760,11 +762,21 @@ pub(crate) async fn complete_write(
             )
             .await
         };
+        let fence_metadata_commit = async {
+            if fences_metadata_commit {
+                metadata::fence_metadata_commit(storage.as_ref(), instant).await?;
+            }
+            Ok::<_, CoreError>(())
+        };
         // Every update is awaited before a failure is reported: a put that
         // is dropped while in flight can still land, after the rollback of
         // this write has listed what to remove.
-        let (files, record_index, column_stats) = futures::join!(files, record_index, column_stats);
-        let updated = (|| Ok::<_, CoreError>((files?, record_index?, column_stats?)))();
+        let (files, record_index, column_stats, fenced) =
+            futures::join!(files, record_index, column_stats, fence_metadata_commit);
+        let updated = (|| {
+            fenced?;
+            Ok::<_, CoreError>((files?, record_index?, column_stats?))
+        })();
         match updated {
             Ok((files, record_index, column_stats)) => {
                 if let Some(files) = files {
@@ -786,10 +798,16 @@ pub(crate) async fn complete_write(
 
     let lock = lock::lock_provider_for(table);
     let critical_section = lock.lock().await?;
-    if table.is_metadata_table_enabled()
-        && let Err(error) =
+    let metadata_commit = async {
+        if fences_metadata_commit {
+            metadata::complete_metadata_commit(storage.as_ref(), instant, mdt_stats).await
+        } else if table.is_metadata_table_enabled() {
             metadata::write_metadata_commit(storage.as_ref(), instant, mdt_stats).await
-    {
+        } else {
+            Ok(())
+        }
+    };
+    if let Err(error) = metadata_commit.await {
         for path in written_paths {
             let _ = storage.delete_file(path).await;
         }
@@ -818,23 +836,30 @@ pub(crate) async fn complete_write(
     // have run beside this process's writes, so what its handle listed when
     // it started does not tell whether archival or metadata compaction is due.
     let listed_at_start = !(completed.action == Action::Commit && table.is_mor());
-    // Bookkeeping retries on the next write.
-    if let Err(error) =
-        post_complete_bookkeeping(table, storage.as_ref(), instant, listed_at_start).await
-    {
-        log::warn!("post-commit bookkeeping for {instant} failed: {error}");
-    }
-    // Under the lock: a compaction instant minted here sorts above every
-    // metadata log block written so far and below every one written later.
-    if !(listed_at_start && metadata_compaction::metadata_compaction_not_due(table))
-        && let Err(error) =
-            metadata_compaction::compact_metadata_table_if_needed(table, codec).await
-    {
-        log::warn!("metadata table compaction after {instant} failed: {error}");
-    }
-    drop(critical_section);
+    // Bookkeeping retries on the next write. The write's markers, which
+    // nothing below reads, are deleted meanwhile.
+    let bookkeeping = async {
+        if let Err(error) =
+            post_complete_bookkeeping(table, storage.as_ref(), listed_at_start).await
+        {
+            log::warn!("post-commit bookkeeping for {instant} failed: {error}");
+        }
+        // Under the lock: a compaction instant minted here sorts above every
+        // metadata log block written so far and below every one written later.
+        if !(listed_at_start && metadata_compaction::metadata_compaction_not_due(table))
+            && let Err(error) =
+                metadata_compaction::compact_metadata_table_if_needed(table, codec).await
+        {
+            log::warn!("metadata table compaction after {instant} failed: {error}");
+        }
+        drop(critical_section);
 
-    let _ = table.timeline.reload_completed_commits().await;
+        let _ = table.timeline.reload_completed_commits().await;
+    };
+    futures::join!(
+        markers::delete_written_markers(storage.as_ref(), instant),
+        bookkeeping
+    );
     table.clear_read_caches();
     Ok(CompletedWrite {
         completion_time: completion,

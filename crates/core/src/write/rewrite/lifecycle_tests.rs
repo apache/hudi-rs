@@ -652,6 +652,27 @@ async fn test_rollback_deletes_orphan_mdt_logs_of_incomplete_mdt_commit() {
             left.is_empty(),
             "{case}: orphan metadata logs survived: {left:?}"
         );
+        // Nor does the metadata delta commit the failed write fenced while it
+        // updated the partitions.
+        let metadata_timeline: Vec<String> =
+            std::fs::read_dir(dir.path().join(".hoodie/metadata/.hoodie/timeline"))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+                .collect();
+        let pending: Vec<&String> = metadata_timeline
+            .iter()
+            .filter(|name| name.ends_with(".requested") || name.ends_with(".inflight"))
+            .filter(|name| {
+                let instant = name.split('.').next().unwrap();
+                !metadata_timeline
+                    .iter()
+                    .any(|other| other.starts_with(&format!("{instant}_")))
+            })
+            .collect();
+        assert!(
+            pending.is_empty(),
+            "{case}: pending metadata instants survived: {pending:?}"
+        );
         assert_eq!(rows(&Table::new(uri).await.unwrap()).await, 3, "{case}");
     }
 }
@@ -723,11 +744,21 @@ async fn test_failed_metadata_update_leaves_no_put_in_flight() {
 
     // Each case delays one put and fails a sibling that runs beside it.
     type Case = (&'static str, fn(&str) -> bool, fn(&str) -> bool);
-    let cases: [Case; 1] = [(
-        "files log beside a failed record index log",
-        |path| path.contains(".hoodie/metadata/files/") && path.contains(".log."),
-        |path| path.contains(".hoodie/metadata/record_index/") && path.contains(".log."),
-    )];
+    let cases: [Case; 2] = [
+        (
+            "files log beside a failed record index log",
+            |path| path.contains(".hoodie/metadata/files/") && path.contains(".log."),
+            |path| path.contains(".hoodie/metadata/record_index/") && path.contains(".log."),
+        ),
+        (
+            "metadata fencing beside a failed files log",
+            |path| {
+                path.contains(".hoodie/metadata/.hoodie/timeline/")
+                    && path.ends_with(".deltacommit.requested")
+            },
+            |path| path.contains(".hoodie/metadata/files/") && path.contains(".log."),
+        ),
+    ];
     for (case, lands_late, fails) in cases {
         let dir = tempfile::tempdir().unwrap();
         let uri = dir.path().to_str().unwrap();

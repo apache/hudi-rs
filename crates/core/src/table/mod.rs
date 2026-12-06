@@ -542,11 +542,13 @@ impl Table {
         // What a read cached, or a failed write left, does not serve this
         // write; what the checks below open and list does.
         self.clear_read_caches_for_write();
-        self.validate_for_write().await?;
         // Eager rollback of crashed writes (Java rollbackFailedWrites) before
         // any new instant is minted. One listing of the timeline serves the
         // search for them and, when there is none, the reload.
-        let listed = self.timeline.list_active_timeline().await?;
+        let timeline = self.timeline.clone();
+        let listed = self
+            .validate_for_write(async move { timeline.list_active_timeline().await })
+            .await?;
         let rolled_back =
             crate::write::rollback::rollback_failed_writes(self, &listed.files).await?;
         if rolled_back {
@@ -566,19 +568,30 @@ impl Table {
     /// crashed; the write's own eager rollback skips compactions the same way.
     pub(crate) async fn reload_timeline_for_compaction(&mut self) -> Result<()> {
         self.clear_read_caches();
-        self.validate_for_write().await?;
+        self.validate_for_write(async { Ok(()) }).await?;
         crate::write::rollback::rollback_pending_compactions(self).await?;
         self.timeline.reload_completed_commits().await?;
         self.clear_read_caches_for_write();
         Ok(())
     }
 
-    async fn validate_for_write(&mut self) -> Result<()> {
+    /// Refuse a write this writer cannot make. `beside` runs while the
+    /// metadata table's layout is read, and its output is returned when the
+    /// table passes; a refusal is reported ahead of its error.
+    async fn validate_for_write<T>(
+        &mut self,
+        beside: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
         crate::write::ensure_writable_table_version(self)?;
         crate::write::ensure_complex_keygen_validated(&self.hudi_configs)?;
         crate::write::archival::validated_keep_range(&self.hudi_configs)?;
         crate::write::metadata::metadata_hfile_codec_for(self)?;
-        crate::write::metadata::ensure_supported_metadata_layout(self).await?;
+        let (layout, beside) = futures::join!(
+            crate::write::metadata::ensure_supported_metadata_layout(self),
+            beside
+        );
+        layout?;
+        let beside = beside?;
         // Instants must be minted in the table's declared timeline timezone
         // (Spark writers default to LOCAL); set before any instant is minted.
         crate::write::set_commit_timezone(&crate::write::metadata::timeline_timezone(
@@ -586,7 +599,8 @@ impl Table {
         ));
         // Boxed so the file slice listing's future does not deepen every write
         // future's layout past the compiler's query depth limit.
-        Box::pin(self.refuse_write_to_bootstrap_skeletons()).await
+        Box::pin(self.refuse_write_to_bootstrap_skeletons()).await?;
+        Ok(beside)
     }
 
     /// Refuse a write to a table that still holds a METADATA_ONLY bootstrap skeleton.

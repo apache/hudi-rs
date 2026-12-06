@@ -222,11 +222,16 @@ async fn lookup_as_of(
         hfile_whole_read_max_size(&table.hudi_configs)?.min(HFILE_WHOLE_READ_WITH_KEYS_MAX_SIZE);
 
     // Shards hold disjoint keys, so each is folded on its own and the maps
-    // are combined afterwards, with the same fan-out ceiling as a table read.
-    let concurrency: usize = table
-        .hudi_configs
-        .get_or_default(HudiReadConfig::FileSliceReadConcurrency)
-        .into();
+    // are combined afterwards. A read of a snapshot fans out under the
+    // ceiling of a table read; a lookup of the latest state, which a write
+    // makes, under that of a write's file tasks.
+    let concurrency: usize = match as_of {
+        Some(_) => table
+            .hudi_configs
+            .get_or_default(HudiReadConfig::FileSliceReadConcurrency)
+            .into(),
+        None => crate::write::write_task_parallelism(table),
+    };
     let range = range.map(Arc::new);
     let per_shard = bounded_in_order(&touched, concurrency, |(predicate, base, logs)| {
         let storage = storage.clone();
