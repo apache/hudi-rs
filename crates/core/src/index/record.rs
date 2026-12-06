@@ -217,11 +217,8 @@ async fn lookup_as_of(
         hfile_whole_read_max_size(&table.hudi_configs)?.min(HFILE_WHOLE_READ_WITH_KEYS_MAX_SIZE);
 
     // Shards hold disjoint keys, so each is folded on its own and the maps
-    // are combined afterwards, with the same fan-out ceiling as a table read.
-    let concurrency: usize = table
-        .hudi_configs
-        .get_or_default(HudiReadConfig::FileSliceReadConcurrency)
-        .into();
+    // are combined afterwards.
+    let concurrency = shard_lookup_concurrency(&table.hudi_configs, touched.len())?;
     let range = range.map(Arc::new);
     let per_shard = bounded_in_order(&touched, concurrency, |(predicate, base, logs)| {
         let storage = storage.clone();
@@ -278,6 +275,34 @@ async fn lookup_as_of(
     })
     .await?;
     Ok(Some(per_shard.into_iter().flatten().collect()))
+}
+
+/// The most shards a lookup reads at once when no concurrency is configured.
+/// Each shard in flight holds its own ranged read window and requests, so the
+/// core count alone is not a safe bound on a large host.
+const SHARD_LOOKUP_DEFAULT_MAX_CONCURRENCY: usize = 16;
+
+/// How many of `shards` a lookup reads at once: the configured file slice read
+/// concurrency, or, when it is unset, one shard per core up to
+/// [`SHARD_LOOKUP_DEFAULT_MAX_CONCURRENCY`]. Each shard decodes on its own
+/// task, so the config's default of a few slices per engine partition would
+/// leave the other cores idle. A configured value that does not parse is an
+/// error rather than a silent default.
+fn shard_lookup_concurrency(
+    hudi_configs: &crate::config::HudiConfigs,
+    shards: usize,
+) -> Result<usize> {
+    match hudi_configs.get(HudiReadConfig::FileSliceReadConcurrency) {
+        Ok(value) => Ok(usize::from(value)),
+        Err(crate::config::error::ConfigError::NotFound(_)) => {
+            let cores = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
+            Ok(cores
+                .min(SHARD_LOOKUP_DEFAULT_MAX_CONCURRENCY)
+                .min(shards)
+                .max(1))
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// The instants whose record index log blocks a lookup reads.
@@ -487,6 +512,36 @@ mod tests {
             .unwrap();
         assert_eq!(found.len(), keys.len());
         assert!(keys.iter().all(|k| found.contains_key(k)));
+    }
+
+    #[test]
+    fn test_shard_lookup_concurrency_defaults_to_the_capped_core_count() -> Result<()> {
+        let cores = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
+        let configs = |value: Option<&str>| {
+            crate::config::HudiConfigs::new(
+                value
+                    .map(|value| (HudiReadConfig::FileSliceReadConcurrency.as_ref(), value))
+                    .into_iter()
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let unset = configs(None);
+        assert_eq!(
+            shard_lookup_concurrency(&unset, 1000)?,
+            cores.min(SHARD_LOOKUP_DEFAULT_MAX_CONCURRENCY)
+        );
+        assert_eq!(shard_lookup_concurrency(&unset, 1)?, 1);
+        assert_eq!(shard_lookup_concurrency(&unset, 0)?, 1);
+        assert_eq!(shard_lookup_concurrency(&configs(Some("3")), 1000)?, 3);
+        for invalid in ["0", "many"] {
+            let err = shard_lookup_concurrency(&configs(Some(invalid)), 10).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains(HudiReadConfig::FileSliceReadConcurrency.as_ref()),
+                "{invalid}: {err}"
+            );
+        }
+        Ok(())
     }
 
     /// An error raised inside a shard's task fails the lookup.
