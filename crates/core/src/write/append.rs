@@ -721,13 +721,38 @@ pub(crate) fn parquet_writer_props(table: &Table) -> parquet::file::properties::
         _ => Compression::ZSTD(ZstdLevel::try_new(3).unwrap_or_default()),
     };
 
-    WriterProperties::builder()
+    let builder = WriterProperties::builder()
         .set_compression(compression)
         .set_dictionary_enabled(dictionary_enabled)
         .set_data_page_size_limit(page_size)
         .set_dictionary_page_size_limit(page_size)
-        .set_max_row_group_row_count(Some(max_row_group_rows))
-        .build()
+        .set_max_row_group_row_count(Some(max_row_group_rows));
+    // Reading the key field list only fails for an unparsable value, and a
+    // record key field list is split on commas, so it parses whatever it holds.
+    let record_key_fields =
+        crate::keygen::record_key::configured_record_key_fields(&table.hudi_configs)
+            .unwrap_or_default();
+    without_dictionary_for_record_keys(builder, &record_key_fields).build()
+}
+
+/// Turn dictionary encoding off for the columns that hold one value per
+/// record: `_hoodie_record_key`, `_hoodie_commit_seqno`, and the record key
+/// field when the key is a single field. A dictionary of such a column is
+/// probed and grown for every value until it outgrows its page, and is then
+/// abandoned for the plain encoding these columns start with instead.
+fn without_dictionary_for_record_keys(
+    mut builder: parquet::file::properties::WriterPropertiesBuilder,
+    record_key_fields: &[String],
+) -> parquet::file::properties::WriterPropertiesBuilder {
+    use parquet::schema::types::ColumnPath;
+    for column in [MetaField::RecordKey, MetaField::CommitSeqno] {
+        builder = builder.set_column_dictionary_enabled(ColumnPath::from(column.as_ref()), false);
+    }
+    if let [field] = record_key_fields {
+        let path = field.split('.').map(str::to_string).collect();
+        builder = builder.set_column_dictionary_enabled(ColumnPath::new(path), false);
+    }
+    builder
 }
 
 /// The record-key bloom filter a base file footer carries, sized as Java's
@@ -1215,6 +1240,38 @@ mod tests {
         assert_eq!(values(&take_rows(&batch, &[1, 3])?), [1, 3]);
         assert_eq!(take_rows(&batch, &[])?.num_rows(), 0);
         Ok(())
+    }
+
+    #[test]
+    fn test_record_key_columns_are_written_without_a_dictionary() {
+        use parquet::file::properties::WriterProperties;
+        use parquet::schema::types::ColumnPath;
+        let props = |record_key_fields: &[&str]| {
+            let fields: Vec<String> = record_key_fields.iter().map(|f| f.to_string()).collect();
+            without_dictionary_for_record_keys(WriterProperties::builder(), &fields).build()
+        };
+        let dictionary = |props: &WriterProperties, column: &str| {
+            let path = column.split('.').map(str::to_string).collect();
+            props.dictionary_enabled(&ColumnPath::new(path))
+        };
+
+        let single = props(&["id"]);
+        assert!(!dictionary(&single, "_hoodie_record_key"));
+        assert!(!dictionary(&single, "_hoodie_commit_seqno"));
+        assert!(!dictionary(&single, "id"));
+        assert!(dictionary(&single, "_hoodie_commit_time"));
+        assert!(dictionary(&single, "_hoodie_partition_path"));
+        assert!(dictionary(&single, "_hoodie_file_name"));
+        assert!(dictionary(&single, "city"));
+
+        // Each part of a composite key repeats across records.
+        let composite = props(&["order", "item"]);
+        assert!(!dictionary(&composite, "_hoodie_record_key"));
+        assert!(dictionary(&composite, "order"));
+        assert!(dictionary(&composite, "item"));
+
+        assert!(!dictionary(&props(&["key.id"]), "key.id"));
+        assert!(!dictionary(&props(&[]), "_hoodie_commit_seqno"));
     }
 
     #[test]
