@@ -35,7 +35,7 @@ use crate::metadata::table::column_stats::{
 use crate::metadata::table::encode::{
     ColumnStatValue, ColumnStatsMetadata, FilesMetadataEntry, RecordIndexEntry, StatsIndexVersion,
     decode_column_stats_entry, encode_all_partitions, encode_column_stats, encode_files_record,
-    encode_partition_stats, encode_record_index_entry, files_metadata_avro_schema_json,
+    encode_partition_stats, encode_record_index_location, files_metadata_avro_schema_json,
     hoodie_metadata_schema_json, record_index_metadata_avro_schema_json,
 };
 use crate::metadata::table::hash::{column_stats_index_key, partition_stats_index_key};
@@ -104,12 +104,22 @@ fn encode_metadata_hfile(
     schema_json: &str,
     codec: CompressionCodec,
 ) -> Result<Vec<u8>> {
-    HFileWriter::write_with_compression(
-        entries,
-        BTreeMap::from([("schema".to_string(), schema_json.as_bytes().to_vec())]),
-        codec,
-    )
-    .map_err(|error| crate::error::CoreError::HFile(error.to_string()))
+    HFileWriter::write_with_compression(entries, metadata_hfile_info(schema_json), codec)
+        .map_err(|error| crate::error::CoreError::HFile(error.to_string()))
+}
+
+/// [`encode_metadata_hfile`] for cells already in ascending key order.
+fn encode_sorted_metadata_hfile<'a>(
+    cells: impl IntoIterator<Item = (&'a [u8], &'a [u8])>,
+    schema_json: &str,
+    codec: CompressionCodec,
+) -> Result<Vec<u8>> {
+    HFileWriter::write_sorted(cells, metadata_hfile_info(schema_json), codec)
+        .map_err(|error| crate::error::CoreError::HFile(error.to_string()))
+}
+
+fn metadata_hfile_info(schema_json: &str) -> BTreeMap<String, Vec<u8>> {
+    BTreeMap::from([("schema".to_string(), schema_json.as_bytes().to_vec())])
 }
 
 async fn write_metadata_hfile(
@@ -436,86 +446,126 @@ pub async fn update_files_partition_entries(
     }])
 }
 
-/// Append record-index put/delete entries.
+/// Record keys one write placed in a single data file, so they share one
+/// record index location.
+pub(crate) struct RecordIndexInserts {
+    pub partition_path: String,
+    pub file_id: String,
+    /// Instant time as epoch millis (Hudi RLI wire format).
+    pub instant_time_millis: i64,
+    pub record_keys: Vec<String>,
+}
+
+/// Append record-index put/delete entries and per-file `inserts`.
 ///
 /// Puts are HFile data blocks. Deletes are v3 delete log blocks — never type-5
 /// records with null `recordIndexMetadata`, which NPEs Java's RLI reader.
 ///
 /// Returns the `record_index` partition write stats for the caller's single
 /// MDT deltacommit (see [`write_metadata_commit`]). At most `max_parallelism`
-/// shards are built at once.
+/// tasks route keys, and at most `max_parallelism` shards are built at once.
 pub async fn update_record_index(
     data_storage: &Storage,
     instant: &str,
     entries: Vec<RecordIndexEntry>,
+    inserts: Vec<RecordIndexInserts>,
     max_parallelism: usize,
     codec: CompressionCodec,
 ) -> Result<Vec<HoodieWriteStat>> {
-    if entries.is_empty() {
+    if entries.is_empty() && inserts.is_empty() {
         return Ok(Vec::new());
     }
+    // `inserts` are routed after the puts in `entries`, so a key in both would
+    // resolve to its `inserts` location; no caller sends puts through both.
+    debug_assert!(
+        inserts.is_empty() || entries.iter().all(|entry| entry.is_deleted),
+        "record index puts arrive through either `entries` or `inserts`, not both"
+    );
     let num_groups = detect_rli_num_file_groups(data_storage).await?;
     let schema_json = record_index_metadata_avro_schema_json()?.to_string();
-    // Only the routing happens here; each shard encodes its own entries on
-    // the blocking pool below.
-    let mut puts_by_shard: HashMap<usize, Vec<RecordIndexEntry>> = HashMap::new();
-    let mut deletes_by_shard: HashMap<usize, Vec<(String, String)>> = HashMap::new();
+    let mut deletes_by_shard: Vec<Vec<(String, String)>> = vec![Vec::new(); num_groups];
+    // Consecutive puts at one location form one run, so its payload is
+    // encoded once rather than per key.
+    let mut runs: Vec<RecordIndexInserts> = Vec::new();
     for entry in entries {
-        let shard = map_record_key_to_file_group_index(&entry.record_key, num_groups);
         if entry.is_deleted {
+            let shard = map_record_key_to_file_group_index(&entry.record_key, num_groups);
             // DeleteRecord.partitionPath is the MDT partition (Java HoodieKey for RLI deletes).
-            deletes_by_shard.entry(shard).or_default().push((
+            deletes_by_shard[shard].push((
                 entry.record_key,
                 MetadataPartitionType::RecordIndex
                     .partition_name()
                     .to_string(),
             ));
-        } else {
-            puts_by_shard.entry(shard).or_default().push(entry);
+            continue;
+        }
+        match runs.last_mut() {
+            Some(run)
+                if run.instant_time_millis == entry.instant_time_millis
+                    && run.file_id == entry.file_id
+                    && run.partition_path == entry.partition_path =>
+            {
+                run.record_keys.push(entry.record_key);
+            }
+            _ => runs.push(RecordIndexInserts {
+                partition_path: entry.partition_path,
+                file_id: entry.file_id,
+                instant_time_millis: entry.instant_time_millis,
+                record_keys: vec![entry.record_key],
+            }),
         }
     }
+    runs.extend(inserts);
 
-    let shards: std::collections::BTreeSet<usize> = puts_by_shard
-        .keys()
-        .chain(deletes_by_shard.keys())
-        .copied()
-        .collect();
-    // Building a shard's blocks (sorting its keys, encoding the HFile) is
-    // CPU-only, so up to one shard per core (and no more than `max_parallelism`)
-    // is built on the blocking pool while finished shards are written, in shard
-    // order, and released.
     use futures::StreamExt;
     let parallelism = std::thread::available_parallelism()
         .map_or(4, std::num::NonZeroUsize::get)
         .min(max_parallelism)
         .max(1);
+
+    let RoutedPuts {
+        payloads,
+        mut puts_by_shard,
+    } = route_record_index_puts(runs, num_groups, parallelism).await?;
+    let payloads = std::sync::Arc::new(payloads);
+
+    let shards: Vec<usize> = (0..num_groups)
+        .filter(|&shard| !puts_by_shard[shard].is_empty() || !deletes_by_shard[shard].is_empty())
+        .collect();
+    // Building a shard's blocks (sorting its keys, encoding the HFile) is
+    // CPU-only, so up to one shard per core (and no more than `max_parallelism`)
+    // is built on the blocking pool while finished shards are written, in shard
+    // order, and released.
     let mut builds = futures::stream::iter(shards)
         .map(|shard| {
-            let puts = puts_by_shard.remove(&shard).unwrap_or_default();
-            let deletes = deletes_by_shard.remove(&shard).unwrap_or_default();
+            let puts = std::mem::take(&mut puts_by_shard[shard]);
+            let deletes = std::mem::take(&mut deletes_by_shard[shard]);
+            let payloads = payloads.clone();
             let schema_json = schema_json.clone();
             let instant = instant.to_string();
             tokio::task::spawn_blocking(move || -> Result<(usize, Vec<u8>, i64)> {
-                let puts = puts
-                    .into_iter()
-                    .map(|entry| {
-                        let bytes = encode_record_index_entry(&entry)?;
-                        Ok((entry.record_key, bytes))
-                    })
-                    .collect::<Result<Vec<(String, Vec<u8>)>>>()?;
+                let mut cells: Vec<&(usize, String)> = puts.iter().flatten().collect();
+                // Stable: equal keys keep write order, and readers take the last.
+                cells.sort_by(|left, right| left.1.cmp(&right.1));
                 let mut log_bytes = Vec::new();
                 let mut num_writes = 0i64;
-                if !puts.is_empty() {
-                    num_writes += puts.len() as i64;
-                    let hfile = encode_metadata_hfile(&puts, &schema_json, codec)?;
-                    log_bytes.extend(LogFileWriter::write_log_block(
+                if !cells.is_empty() {
+                    num_writes += cells.len() as i64;
+                    let hfile = encode_sorted_metadata_hfile(
+                        cells
+                            .iter()
+                            .map(|(run, key)| (key.as_bytes(), payloads[*run].as_slice())),
+                        &schema_json,
+                        codec,
+                    )?;
+                    log_bytes = LogFileWriter::write_log_block(
                         BlockType::HfileData,
                         HashMap::from([
                             (BlockMetadataKey::InstantTime, instant.clone()),
                             (BlockMetadataKey::Schema, schema_json),
                         ]),
                         &hfile,
-                    ));
+                    );
                 }
                 if !deletes.is_empty() {
                     num_writes += deletes.len() as i64;
@@ -553,6 +603,93 @@ pub async fn update_record_index(
         });
     }
     Ok(stats)
+}
+
+/// Record keys routed to one record index shard, each tagged with the index
+/// of its run's payload.
+type ShardKeys = Vec<(usize, String)>;
+
+/// Record index puts routed to shards.
+struct RoutedPuts {
+    /// Each run's record index payload, by run index.
+    payloads: Vec<Vec<u8>>,
+    /// Per shard, its keys from each routing task in task order.
+    puts_by_shard: Vec<Vec<ShardKeys>>,
+}
+
+/// Route `runs` to shards on the blocking pool, a contiguous slice of runs
+/// per task and at most `tasks` tasks. Each shard sees its keys in input
+/// order, which keeps the order of equal keys (a key written to two files)
+/// through the stable sort of a shard's keys.
+async fn route_record_index_puts(
+    runs: Vec<RecordIndexInserts>,
+    num_groups: usize,
+    tasks: usize,
+) -> Result<RoutedPuts> {
+    let total_keys: usize = runs.iter().map(|run| run.record_keys.len()).sum();
+    let keys_per_task = total_keys.div_ceil(tasks.max(1)).max(1);
+    let mut routing = Vec::new();
+    let mut task_runs = Vec::new();
+    let mut task_keys = 0;
+    let mut first_run = 0;
+    for (index, run) in runs.into_iter().enumerate() {
+        task_keys += run.record_keys.len();
+        task_runs.push(run);
+        if task_keys >= keys_per_task {
+            let batch = std::mem::take(&mut task_runs);
+            routing.push(tokio::task::spawn_blocking(move || {
+                route_record_index_runs(first_run, batch, num_groups)
+            }));
+            first_run = index + 1;
+            task_keys = 0;
+        }
+    }
+    if !task_runs.is_empty() {
+        routing.push(tokio::task::spawn_blocking(move || {
+            route_record_index_runs(first_run, task_runs, num_groups)
+        }));
+    }
+    let mut payloads = Vec::new();
+    let mut puts_by_shard: Vec<Vec<ShardKeys>> = vec![Vec::new(); num_groups];
+    for task in routing {
+        let (task_payloads, buckets) = task.await.map_err(|e| {
+            crate::error::CoreError::Write(format!("record index routing failed: {e}"))
+        })?;
+        payloads.extend(task_payloads);
+        for (shard, bucket) in buckets.into_iter().enumerate() {
+            if !bucket.is_empty() {
+                puts_by_shard[shard].push(bucket);
+            }
+        }
+    }
+    Ok(RoutedPuts {
+        payloads,
+        puts_by_shard,
+    })
+}
+
+/// Encode each run's record index payload and move its keys into per-shard
+/// buckets, each key tagged with its run's index among all runs (`first_run`
+/// is the index of `runs[0]`).
+fn route_record_index_runs(
+    first_run: usize,
+    runs: Vec<RecordIndexInserts>,
+    num_groups: usize,
+) -> (Vec<Vec<u8>>, Vec<ShardKeys>) {
+    let mut payloads = Vec::with_capacity(runs.len());
+    let mut buckets: Vec<ShardKeys> = vec![Vec::new(); num_groups];
+    for (offset, run) in runs.into_iter().enumerate() {
+        payloads.push(encode_record_index_location(
+            &run.partition_path,
+            &run.file_id,
+            run.instant_time_millis,
+        ));
+        for record_key in run.record_keys {
+            let shard = map_record_key_to_file_group_index(&record_key, num_groups);
+            buckets[shard].push((first_run + offset, record_key));
+        }
+    }
+    (payloads, buckets)
 }
 
 async fn detect_rli_num_file_groups(storage: &Storage) -> Result<usize> {
@@ -1058,7 +1195,7 @@ async fn compute_partition_stats_records(
 
     // Files still live in the latest pre-commit file slices of touched partitions.
     let mut survivors: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for slice in table.get_file_slices(&ReadOptions::new()).await? {
+    for slice in table.plan_file_slices(&ReadOptions::new()).await? {
         let partition = slice.partition_path.clone();
         if !touched.contains(&partition) {
             continue;
@@ -1098,6 +1235,8 @@ async fn compute_partition_stats_records(
         table.hudi_configs.clone(),
         &wanted,
         &valid_instants,
+        None,
+        1,
     )
     .await?;
 
@@ -1190,58 +1329,141 @@ pub(crate) async fn mdt_partition_latest_slices(
     storage: &Storage,
     partition: &str,
 ) -> Result<Vec<(String, Option<String>, Vec<String>)>> {
-    use std::str::FromStr;
+    mdt_partition_latest_slices_fenced(storage, partition, None, None).await
+}
+
+/// [`mdt_partition_latest_slices`] with the listed size of every file in the
+/// partition, keyed by the relative path the slices name it by, so a caller
+/// opening a base file can skip asking storage for its size.
+pub(crate) async fn mdt_partition_latest_slices_with_sizes(
+    storage: &Storage,
+    partition: &str,
+) -> Result<(
+    Vec<(String, Option<String>, Vec<String>)>,
+    HashMap<String, u64>,
+)> {
     let dir = format!("{METADATA_BASE}/{partition}");
-    let listed = match storage.list_files(Some(&dir)).await {
-        Ok(files) => files,
+    let Some(listed) = list_mdt_partition(storage, &dir).await? else {
+        return Ok((Vec::new(), HashMap::new()));
+    };
+    let sizes = listed
+        .iter()
+        .map(|file| (format!("{dir}/{}", file.name), file.size))
+        .collect();
+    let slices = mdt_partition_latest_slices_fenced(storage, partition, None, Some(listed)).await?;
+    Ok((slices, sizes))
+}
+
+/// The files of the metadata partition at `dir`, or `None` when it does not
+/// exist.
+async fn list_mdt_partition(
+    storage: &Storage,
+    dir: &str,
+) -> Result<Option<Vec<crate::storage::file_metadata::FileMetadata>>> {
+    match storage.list_files(Some(dir)).await {
+        Ok(files) => Ok(Some(files)),
         Err(crate::storage::error::StorageError::ObjectStoreError(
             object_store::Error::NotFound { .. },
-        )) => return Ok(Vec::new()),
-        Err(error) => return Err(error.into()),
+        )) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// MDT instants a base HFile may be admitted on: completed on the active MDT
+/// timeline, or below its earliest instant, which archival only moves past
+/// completed ones.
+struct CommittedMdtInstants {
+    completed: std::collections::HashSet<String>,
+    earliest_active: Option<String>,
+}
+
+impl CommittedMdtInstants {
+    /// From the metadata table's loaded timeline, which holds both halves.
+    fn from_timeline(mdt_timeline: &crate::timeline::Timeline) -> Self {
+        Self {
+            completed: mdt_timeline
+                .completed_commits
+                .iter()
+                .map(|instant| instant.timestamp.clone())
+                .collect(),
+            earliest_active: mdt_timeline.earliest_active_instant.clone(),
+        }
+    }
+
+    /// By listing the MDT timeline, for a caller without a metadata table handle.
+    async fn list(storage: &Storage) -> Result<Self> {
+        use std::str::FromStr;
+        let mdt_timeline_dir = format!("{METADATA_BASE}/.hoodie/timeline");
+        let mut completed: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut earliest_active: Option<String> = None;
+        match storage.list_files(Some(&mdt_timeline_dir)).await {
+            Ok(files) => {
+                for file in files {
+                    let name = file.name;
+                    if let Ok(instant) = Instant::from_str(&name)
+                        && crate::timeline::DEFAULT_LOADING_ACTIONS.contains(&instant.action)
+                        && earliest_active
+                            .as_ref()
+                            .is_none_or(|earliest| instant.timestamp < *earliest)
+                    {
+                        earliest_active = Some(instant.timestamp);
+                    }
+                    if !name.chars().next().is_some_and(|c| c.is_ascii_digit())
+                        || name.ends_with(".requested")
+                        || name.ends_with(".inflight")
+                    {
+                        continue;
+                    }
+                    completed.insert(name.chars().take_while(char::is_ascii_digit).collect());
+                }
+            }
+            Err(crate::storage::error::StorageError::ObjectStoreError(
+                object_store::Error::NotFound { .. },
+            )) => {}
+            Err(error) => return Err(error.into()),
+        }
+        Ok(Self {
+            completed,
+            earliest_active,
+        })
+    }
+
+    fn is_committed(&self, timestamp: &str) -> bool {
+        self.completed.contains(timestamp)
+            || self
+                .earliest_active
+                .as_deref()
+                .is_some_and(|earliest| timestamp < earliest)
+    }
+}
+
+/// [`mdt_partition_latest_slices`], fencing bases with `mdt_timeline` when
+/// given and by listing the MDT timeline otherwise, from `listed` when given
+/// and by listing the partition otherwise.
+async fn mdt_partition_latest_slices_fenced(
+    storage: &Storage,
+    partition: &str,
+    mdt_timeline: Option<&crate::timeline::Timeline>,
+    listed: Option<Vec<crate::storage::file_metadata::FileMetadata>>,
+) -> Result<Vec<(String, Option<String>, Vec<String>)>> {
+    use std::str::FromStr;
+    let dir = format!("{METADATA_BASE}/{partition}");
+    let listed = match listed {
+        Some(files) => files,
+        None => match list_mdt_partition(storage, &dir).await? {
+            Some(files) => files,
+            None => return Ok(Vec::new()),
+        },
     };
     // Admit only bases whose instant is committed on the MDT timeline: a crash
     // between writing a compaction HFile and completing its .commit must not
     // let the orphan base shadow the committed slice (and silently drop the
-    // still-live pre-compaction logs). Committed means completed on the active
-    // timeline or below its earliest commit instant, which archival only moves
-    // past completed ones. Log blocks are fenced separately by the callers via
-    // valid_metadata_instants.
-    let mdt_timeline_dir = format!("{METADATA_BASE}/.hoodie/timeline");
-    let mut completed_mdt_instants: std::collections::HashSet<String> =
-        std::collections::HashSet::new();
-    let mut earliest_active: Option<String> = None;
-    match storage.list_files(Some(&mdt_timeline_dir)).await {
-        Ok(files) => {
-            for file in files {
-                let name = file.name;
-                if let Ok(instant) = Instant::from_str(&name)
-                    && crate::timeline::DEFAULT_LOADING_ACTIONS.contains(&instant.action)
-                    && earliest_active
-                        .as_ref()
-                        .is_none_or(|earliest| instant.timestamp < *earliest)
-                {
-                    earliest_active = Some(instant.timestamp);
-                }
-                if !name.chars().next().is_some_and(|c| c.is_ascii_digit())
-                    || name.ends_with(".requested")
-                    || name.ends_with(".inflight")
-                {
-                    continue;
-                }
-                completed_mdt_instants
-                    .insert(name.chars().take_while(char::is_ascii_digit).collect());
-            }
-        }
-        Err(crate::storage::error::StorageError::ObjectStoreError(
-            object_store::Error::NotFound { .. },
-        )) => {}
-        Err(error) => return Err(error.into()),
-    }
-    let is_committed = |timestamp: &String| {
-        completed_mdt_instants.contains(timestamp)
-            || earliest_active
-                .as_ref()
-                .is_some_and(|earliest| timestamp < earliest)
+    // still-live pre-compaction logs). Log blocks are fenced separately by the
+    // callers: on the read path with the plan's snapshot valid-instant set, on
+    // the write path via valid_metadata_instants.
+    let committed = match mdt_timeline {
+        Some(mdt_timeline) => CommittedMdtInstants::from_timeline(mdt_timeline),
+        None => CommittedMdtInstants::list(storage).await?,
     };
 
     // Two passes: log-to-slice association requires the base files to be in
@@ -1252,7 +1474,7 @@ pub(crate) async fn mdt_partition_latest_slices(
         let name = file.name;
         if name.ends_with(".hfile") && !name.starts_with('.') {
             let base = crate::file_group::base_file::BaseFile::from_str(&name)?;
-            if !is_committed(&base.commit_timestamp) {
+            if !committed.is_committed(&base.commit_timestamp) {
                 continue;
             }
             bases.push(base);
@@ -1314,57 +1536,218 @@ pub(crate) async fn mdt_partition_latest_slices(
     Ok(out)
 }
 
+/// `mdt_timeline` is the metadata table's loaded timeline when the caller holds
+/// the handle; without it, base files are fenced by listing the MDT timeline.
+/// Up to `log_read_concurrency` log files are fetched at once.
 pub(crate) async fn load_column_stats_records(
     storage: std::sync::Arc<Storage>,
     hudi_configs: std::sync::Arc<crate::config::HudiConfigs>,
     wanted: &HashMap<String, (String, String)>,
     valid_instants: &std::collections::HashSet<String>,
+    mdt_timeline: Option<&crate::timeline::Timeline>,
+    log_read_concurrency: usize,
 ) -> Result<HashMap<String, ColumnStatsMetadata>> {
     if wanted.is_empty() {
         return Ok(HashMap::new());
     }
+    let (base_paths, log_paths) = column_stats_slices(storage.as_ref(), mdt_timeline, None).await?;
+    let sorted_keys = sorted_keys(wanted);
+
+    // The keys are known, so each base is looked up as soon as it is read and
+    // dropped before the next: bases are read whole, and only one is held at a
+    // time. They overlap the log fetch, not each other. Every base merges
+    // before any log block, in slice order.
+    let read_bases = async {
+        let mut merged: HashMap<String, ColumnStatsMetadata> = HashMap::new();
+        for base in &base_paths {
+            let (reader, schema) = open_column_stats_base(storage.as_ref(), base).await?;
+            merge_column_stats_base(&mut merged, wanted, &sorted_keys, base, reader, schema)?;
+        }
+        Ok(merged)
+    };
+    let read_logs = read_column_stats_logs(
+        &storage,
+        &hudi_configs,
+        log_paths,
+        valid_instants,
+        log_read_concurrency,
+    );
+    let (mut merged, log_groups) = futures::future::try_join(read_bases, read_logs).await?;
+    merge_column_stats_logs(&mut merged, wanted, &log_groups)?;
+    Ok(merged)
+}
+
+/// The base and log files of the latest `column_stats` slices, fenced as in
+/// [`mdt_partition_latest_slices_fenced`], from `listed` when given and by
+/// listing the partition otherwise.
+async fn column_stats_slices(
+    storage: &Storage,
+    mdt_timeline: Option<&crate::timeline::Timeline>,
+    listed: Option<Vec<crate::storage::file_metadata::FileMetadata>>,
+) -> Result<(Vec<String>, Vec<String>)> {
     let partition = MetadataPartitionType::ColumnStats.partition_name();
     let mut base_paths = Vec::new();
     let mut log_paths = Vec::new();
-    for (_, base, logs) in mdt_partition_latest_slices(storage.as_ref(), partition).await? {
+    for (_, base, logs) in
+        mdt_partition_latest_slices_fenced(storage, partition, mdt_timeline, listed).await?
+    {
         base_paths.extend(base);
         log_paths.extend(logs);
     }
+    Ok((base_paths, log_paths))
+}
 
+fn sorted_keys(wanted: &HashMap<String, (String, String)>) -> Vec<&str> {
     let mut sorted_keys: Vec<&str> = wanted.keys().map(String::as_str).collect();
     sorted_keys.sort_unstable();
+    sorted_keys
+}
 
-    let mut merged: HashMap<String, ColumnStatsMetadata> = HashMap::new();
-    for base in base_paths {
-        let mut reader = HFileReader::open(storage.as_ref(), &base)
-            .await
-            .map_err(|e| crate::error::CoreError::HFile(format!("failed to open {base}: {e:?}")))?;
-        let schema = reader
-            .get_avro_schema()
-            .map_err(|e| crate::error::CoreError::HFile(format!("failed to read {base}: {e:?}")))?
-            .cloned();
-        let records = reader
-            .lookup_records(&sorted_keys)
-            .map_err(|e| crate::error::CoreError::HFile(format!("failed to read {base}: {e:?}")))?;
-        for (_, record) in records {
-            let Some(record) = record else { continue };
-            apply_column_stats_record(&mut merged, wanted, &record, schema.as_ref())?;
+async fn open_column_stats_base(
+    storage: &Storage,
+    base: &str,
+) -> Result<(HFileReader, Option<apache_avro::Schema>)> {
+    let reader = HFileReader::open(storage, base)
+        .await
+        .map_err(|e| crate::error::CoreError::HFile(format!("failed to open {base}: {e:?}")))?;
+    let schema = reader
+        .get_avro_schema()
+        .map_err(|e| crate::error::CoreError::HFile(format!("failed to read {base}: {e:?}")))?
+        .cloned();
+    Ok((reader, schema))
+}
+
+fn merge_column_stats_base(
+    merged: &mut HashMap<String, ColumnStatsMetadata>,
+    wanted: &HashMap<String, (String, String)>,
+    sorted_keys: &[&str],
+    base: &str,
+    mut reader: HFileReader,
+    schema: Option<apache_avro::Schema>,
+) -> Result<()> {
+    let records = reader
+        .lookup_records(sorted_keys)
+        .map_err(|e| crate::error::CoreError::HFile(format!("failed to read {base}: {e:?}")))?;
+    for (_, record) in records {
+        let Some(record) = record else { continue };
+        apply_column_stats_record(merged, wanted, &record, schema.as_ref())?;
+    }
+    Ok(())
+}
+
+async fn read_column_stats_logs(
+    storage: &std::sync::Arc<Storage>,
+    hudi_configs: &std::sync::Arc<crate::config::HudiConfigs>,
+    log_paths: Vec<String>,
+    valid_instants: &std::collections::HashSet<String>,
+    log_read_concurrency: usize,
+) -> Result<Vec<HFileRecordGroup>> {
+    if log_paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Only log blocks from instants in the caller's valid set are trusted
+    // (Java getValidInstantTimestamps); orphan MDT commits are skipped.
+    let scanner = LogFileScanner::new(hudi_configs.clone(), storage.clone())
+        .with_read_concurrency(log_read_concurrency);
+    let range = InstantRange::exact_match(valid_instants.iter().cloned(), "UTC");
+    scanner.scan_hfile_records(log_paths, &range).await
+}
+
+fn merge_column_stats_logs(
+    merged: &mut HashMap<String, ColumnStatsMetadata>,
+    wanted: &HashMap<String, (String, String)>,
+    log_groups: &[HFileRecordGroup],
+) -> Result<()> {
+    for HFileRecordGroup { schema, records } in log_groups {
+        for record in records {
+            apply_column_stats_record(merged, wanted, record, schema.as_deref())?;
         }
     }
-    if !log_paths.is_empty() {
-        // Only log blocks from instants in the caller's valid set are trusted
-        // (Java getValidInstantTimestamps); orphan MDT commits are skipped.
-        let scanner = LogFileScanner::new(hudi_configs, storage);
-        let range = InstantRange::exact_match(valid_instants.iter().cloned(), "UTC");
-        for HFileRecordGroup { schema, records } in
-            scanner.scan_hfile_records(log_paths, &range).await?
-        {
-            for record in &records {
-                apply_column_stats_record(&mut merged, wanted, record, schema.as_deref())?;
+    Ok(())
+}
+
+/// The latest slices of the metadata table's `column_stats` partition, read
+/// before the keys to look up are known: every base HFile opened and every log
+/// block of a valid instant scanned. Looking keys up reads nothing more.
+///
+/// It holds every base at once until the one lookup it serves, which releases
+/// each as it is done with it, so its peak memory is the sum of the partition's
+/// base files rather than the largest one. A caller that already knows its keys
+/// uses [`load_column_stats_records`] instead.
+pub(crate) struct ColumnStatsSource {
+    read: std::sync::Mutex<Option<ReadColumnStats>>,
+}
+
+struct ReadColumnStats {
+    /// Each base with its path and schema, in slice order.
+    bases: Vec<(String, HFileReader, Option<apache_avro::Schema>)>,
+    logs: Vec<HFileRecordGroup>,
+}
+
+impl ColumnStatsSource {
+    /// See [`load_column_stats_records`] for the arguments. `listed` is a
+    /// listing of the partition already taken, when given.
+    pub(crate) async fn read(
+        storage: std::sync::Arc<Storage>,
+        hudi_configs: std::sync::Arc<crate::config::HudiConfigs>,
+        valid_instants: &std::collections::HashSet<String>,
+        mdt_timeline: Option<&crate::timeline::Timeline>,
+        log_read_concurrency: usize,
+        listed: Option<Vec<crate::storage::file_metadata::FileMetadata>>,
+    ) -> Result<Self> {
+        let (base_paths, log_paths) =
+            column_stats_slices(storage.as_ref(), mdt_timeline, listed).await?;
+
+        // Bases are read whole, so one at a time: they overlap the log fetch,
+        // not each other.
+        let read_bases = async {
+            let mut bases = Vec::with_capacity(base_paths.len());
+            for base in base_paths {
+                let (reader, schema) = open_column_stats_base(storage.as_ref(), &base).await?;
+                bases.push((base, reader, schema));
             }
-        }
+            Ok(bases)
+        };
+        let read_logs = read_column_stats_logs(
+            &storage,
+            &hudi_configs,
+            log_paths,
+            valid_instants,
+            log_read_concurrency,
+        );
+        let (bases, logs) = futures::future::try_join(read_bases, read_logs).await?;
+        Ok(Self {
+            read: std::sync::Mutex::new(Some(ReadColumnStats { bases, logs })),
+        })
     }
-    Ok(merged)
+
+    /// The merged stats of the `wanted` keys: every base merges before any log
+    /// block, in slice order. A source serves one lookup; a second fails.
+    pub(crate) fn lookup(
+        &self,
+        wanted: &HashMap<String, (String, String)>,
+    ) -> Result<HashMap<String, ColumnStatsMetadata>> {
+        let read = self
+            .read
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .ok_or_else(|| {
+                crate::error::CoreError::MetadataTable(
+                    "the column_stats partition read was already looked up".to_string(),
+                )
+            })?;
+        let mut merged: HashMap<String, ColumnStatsMetadata> = HashMap::new();
+        if wanted.is_empty() {
+            return Ok(merged);
+        }
+        let sorted_keys = sorted_keys(wanted);
+        for (base, reader, schema) in read.bases {
+            merge_column_stats_base(&mut merged, wanted, &sorted_keys, &base, reader, schema)?;
+        }
+        merge_column_stats_logs(&mut merged, wanted, &read.logs)?;
+        Ok(merged)
+    }
 }
 
 fn apply_column_stats_record(
@@ -1564,6 +1947,7 @@ pub fn epoch_millis_to_instant_in(millis: i64, timezone: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::metadata::table::encode::encode_record_index_entry;
 
     #[test]
     fn test_metadata_hfile_codec_accepts_none_and_gz_only() {
@@ -1832,6 +2216,269 @@ mod tests {
         assert_eq!(logs.len(), 1);
     }
 
+    /// Fencing bases with the metadata table's loaded timeline admits the same
+    /// slices as listing the MDT timeline, and the column_stats records read
+    /// with it, files fetched concurrently, equal those read by listing and
+    /// fetching one file at a time. Both fixtures hold two column_stats file
+    /// groups, each a compacted base plus logs.
+    #[tokio::test]
+    async fn test_load_column_stats_records_same_across_fence_source_and_read_concurrency() {
+        use crate::config::read_options::ReadOptions;
+        use crate::table::Table;
+        use hudi_test::SampleTable;
+
+        for sample in [
+            SampleTable::V9TxnsSimpleMeta,
+            SampleTable::V9TxnsNonpartMeta,
+        ] {
+            let table = Table::new(&sample.path_to_cow()).await.unwrap();
+            let mdt = table.get_or_init_metadata_table().await.unwrap();
+            let storage = table.file_system_view.storage.clone();
+            let partition = MetadataPartitionType::ColumnStats.partition_name();
+
+            let listed = mdt_partition_latest_slices(storage.as_ref(), partition)
+                .await
+                .unwrap();
+            let fenced = mdt_partition_latest_slices_fenced(
+                storage.as_ref(),
+                partition,
+                Some(&mdt.timeline),
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(fenced, listed, "{sample:?}");
+            let from_listing = mdt_partition_latest_slices_fenced(
+                storage.as_ref(),
+                partition,
+                Some(&mdt.timeline),
+                Some(
+                    storage
+                        .list_files(Some(&format!("{METADATA_BASE}/{partition}")))
+                        .await
+                        .unwrap(),
+                ),
+            )
+            .await
+            .unwrap();
+            assert_eq!(from_listing, listed, "{sample:?}");
+            assert_eq!(listed.len(), 2, "{sample:?}: {listed:?}");
+            assert!(
+                listed
+                    .iter()
+                    .all(|(_, base, logs)| base.is_some() && !logs.is_empty()),
+                "{sample:?}: {listed:?}"
+            );
+
+            let schema = table.get_schema().await.unwrap();
+            let mut wanted: HashMap<String, (String, String)> = HashMap::new();
+            for file_slice in table.get_file_slices(&ReadOptions::new()).await.unwrap() {
+                let file_name = file_slice.base_file.as_ref().unwrap().file_name();
+                for field in schema.fields() {
+                    wanted.insert(
+                        column_stats_index_key(
+                            &file_slice.partition_path,
+                            &file_name,
+                            field.name(),
+                        ),
+                        (file_name.clone(), field.name().clone()),
+                    );
+                }
+            }
+            let valid_instants = table.valid_metadata_instants().await.unwrap();
+            let expected = load_column_stats_records(
+                storage.clone(),
+                table.hudi_configs.clone(),
+                &wanted,
+                &valid_instants,
+                None,
+                1,
+            )
+            .await
+            .unwrap();
+            let actual = load_column_stats_records(
+                storage.clone(),
+                table.hudi_configs.clone(),
+                &wanted,
+                &valid_instants,
+                Some(&mdt.timeline),
+                4,
+            )
+            .await
+            .unwrap();
+            assert!(!expected.is_empty(), "{sample:?}");
+            assert_eq!(actual, expected, "{sample:?}");
+        }
+    }
+
+    /// Keys with records in a base and in several logs merge in slice order,
+    /// whatever order the files are fetched in, through both the streaming
+    /// load and a [`ColumnStatsSource`]: every base before any log, a
+    /// tombstone wins over the records before it and yields to the ones after
+    /// it, a tight-bound log replaces a wider base, and non-tight ranges union.
+    #[tokio::test]
+    async fn test_column_stats_lookups_merge_in_slice_order() {
+        fn stats(range: Option<(i64, i64)>, tight: bool) -> ColumnStatsMetadata {
+            ColumnStatsMetadata {
+                file_name: "f.parquet".to_string(),
+                column_name: "c".to_string(),
+                min_value: range.map(|(min, _)| ColumnStatValue::Long(min)),
+                max_value: range.map(|(_, max)| ColumnStatValue::Long(max)),
+                value_count: 1,
+                null_count: 0,
+                total_size: 0,
+                total_uncompressed_size: 0,
+                is_deleted: range.is_none(),
+                is_tight_bound: tight,
+                decoded_value_type_ordinal: None,
+            }
+        }
+        fn hfile(records: &[(&str, ColumnStatsMetadata)]) -> Vec<u8> {
+            let entries: Vec<(String, Vec<u8>)> = records
+                .iter()
+                .map(|(key, payload)| {
+                    (
+                        key.to_string(),
+                        encode_column_stats(payload, StatsIndexVersion::V2).unwrap(),
+                    )
+                })
+                .collect();
+            let schema = hoodie_metadata_schema_json().unwrap().to_string();
+            HFileWriter::write(
+                &entries,
+                BTreeMap::from([("schema".to_string(), schema.into_bytes())]),
+            )
+            .unwrap()
+        }
+        fn log(instant: &str, records: &[(&str, ColumnStatsMetadata)]) -> Vec<u8> {
+            let schema = hoodie_metadata_schema_json().unwrap().to_string();
+            LogFileWriter::write_log_block(
+                BlockType::HfileData,
+                HashMap::from([
+                    (BlockMetadataKey::InstantTime, instant.to_string()),
+                    (BlockMetadataKey::Schema, schema),
+                ]),
+                &hfile(records),
+            )
+        }
+
+        let (t10, t20, t30) = (
+            "00000000000000010",
+            "00000000000000020",
+            "00000000000000030",
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let partition_dir = dir.path().join(".hoodie/metadata/column_stats");
+        std::fs::create_dir_all(&partition_dir).unwrap();
+        let files = [
+            // A base plus two logs.
+            (
+                format!("col-stats-0000-0_0-0-0_{t10}.hfile"),
+                hfile(&[
+                    ("key0", stats(Some((1, 5)), false)),
+                    ("key1", stats(Some((1, 5)), false)),
+                    ("key3", stats(Some((1, 9)), false)),
+                ]),
+            ),
+            (
+                format!(".col-stats-0000-0_{t20}.log.1_0-0-0"),
+                log(
+                    t20,
+                    &[
+                        ("key0", stats(Some((8, 9)), false)),
+                        ("key1", stats(None, false)),
+                        ("key3", stats(Some((3, 4)), true)),
+                    ],
+                ),
+            ),
+            (
+                format!(".col-stats-0000-0_{t30}.log.1_0-0-0"),
+                log(
+                    t30,
+                    &[
+                        ("key0", stats(Some((0, 2)), false)),
+                        ("key1", stats(Some((7, 8)), false)),
+                    ],
+                ),
+            ),
+            // Logs only.
+            (
+                format!(".col-stats-0001-0_{t20}.log.1_0-0-0"),
+                log(t20, &[("key2", stats(Some((1, 2)), true))]),
+            ),
+            (
+                format!(".col-stats-0001-0_{t30}.log.1_0-0-0"),
+                log(t30, &[("key2", stats(None, false))]),
+            ),
+        ];
+        for (name, bytes) in &files {
+            std::fs::write(partition_dir.join(name), bytes).unwrap();
+        }
+        let timeline_dir = dir.path().join(".hoodie/metadata/.hoodie/timeline");
+        std::fs::create_dir_all(&timeline_dir).unwrap();
+        for instant in [t10, t20, t30] {
+            std::fs::write(
+                timeline_dir.join(format!("{instant}_{instant}.deltacommit")),
+                b"{}",
+            )
+            .unwrap();
+        }
+        let storage =
+            Storage::new_with_base_url(url::Url::from_directory_path(dir.path()).unwrap()).unwrap();
+        let wanted: HashMap<String, (String, String)> = ["key0", "key1", "key2", "key3"]
+            .into_iter()
+            .map(|key| (key.to_string(), (String::new(), String::new())))
+            .collect();
+        let valid_instants: std::collections::HashSet<String> =
+            [t10, t20, t30].into_iter().map(str::to_string).collect();
+
+        let configs = std::sync::Arc::new(crate::config::HudiConfigs::empty());
+        for concurrency in [1, 4] {
+            let loaded = load_column_stats_records(
+                storage.clone(),
+                configs.clone(),
+                &wanted,
+                &valid_instants,
+                None,
+                concurrency,
+            )
+            .await
+            .unwrap();
+            let looked_up = ColumnStatsSource::read(
+                storage.clone(),
+                configs.clone(),
+                &valid_instants,
+                None,
+                concurrency,
+                None,
+            )
+            .await
+            .unwrap()
+            .lookup(&wanted)
+            .unwrap();
+            for (path, merged) in [("load", &loaded), ("source", &looked_up)] {
+                let range = |key: &str| {
+                    let stats = &merged[key];
+                    (
+                        stats.is_deleted,
+                        stats.min_value.clone(),
+                        stats.max_value.clone(),
+                    )
+                };
+                let long = |v: i64| Some(ColumnStatValue::Long(v));
+                let case = format!("{path}, concurrency {concurrency}");
+                assert_eq!(range("key0"), (false, long(0), long(9)), "{case}");
+                assert_eq!(range("key1"), (false, long(7), long(8)), "{case}");
+                assert!(range("key2").0, "{case}: the later tombstone wins");
+                assert_eq!(
+                    range("key3"),
+                    (false, long(3), long(4)),
+                    "{case}: the tight-bound log replaces the wider base"
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn test_mdt_latest_slice_log_only_group_and_missing_partition() {
         // Spark lays out column_stats as log-only file groups: every log of
@@ -1966,5 +2613,304 @@ mod tests {
             .unwrap();
         assert!(tagged[&key("a")].is_none(), "deleted key must stay deleted");
         assert!(tagged[&key("b")].is_some());
+    }
+
+    /// A log block as (block type, header, content, footer).
+    type LogBlock = (u32, BTreeMap<u32, String>, Vec<u8>, Vec<u8>);
+
+    /// The blocks of a log file, so two files compare equal whatever order
+    /// their headers were written in.
+    fn parse_log_blocks(mut bytes: &[u8]) -> Vec<LogBlock> {
+        use crate::file_group::log_file::log_format::MAGIC;
+        fn take<'a>(bytes: &mut &'a [u8], n: usize) -> &'a [u8] {
+            let (head, rest) = bytes.split_at(n);
+            *bytes = rest;
+            head
+        }
+        let u32_at = |bytes: &mut &[u8]| u32::from_be_bytes(take(bytes, 4).try_into().unwrap());
+        let u64_at = |bytes: &mut &[u8]| u64::from_be_bytes(take(bytes, 8).try_into().unwrap());
+        let mut blocks = Vec::new();
+        while !bytes.is_empty() {
+            assert_eq!(take(&mut bytes, MAGIC.len()), MAGIC);
+            let block_length = u64_at(&mut bytes) as usize;
+            let mut block = take(&mut bytes, block_length - 8);
+            assert_eq!(u32_at(&mut block), 1, "log format version");
+            let block_type = u32_at(&mut block);
+            let mut header = BTreeMap::new();
+            for _ in 0..u32_at(&mut block) {
+                let key = u32_at(&mut block);
+                let len = u32_at(&mut block) as usize;
+                let value = String::from_utf8(take(&mut block, len).to_vec()).unwrap();
+                header.insert(key, value);
+            }
+            let content_len = u64_at(&mut block) as usize;
+            let content = take(&mut block, content_len).to_vec();
+            let footer = block.to_vec();
+            assert_eq!(u64_at(&mut bytes) as usize, block_length + MAGIC.len());
+            blocks.push((block_type, header, content, footer));
+        }
+        blocks
+    }
+
+    /// Bulk-load inserts and generic entries write the same record index log
+    /// blocks, HFile bytes included, as encoding every entry on its own and
+    /// sorting each shard's entries, whatever the routing parallelism.
+    #[tokio::test]
+    async fn test_update_record_index_matches_per_entry_encoding() {
+        use crate::config::table::TableTypeValue;
+
+        let dir = tempfile::tempdir().unwrap();
+        let table = Table::create(dir.path().to_str().unwrap())
+            .with_table_name("t")
+            .with_table_type(TableTypeValue::MergeOnRead)
+            .with_record_key_fields(["id"])
+            .create()
+            .await
+            .unwrap();
+        let storage = table.file_system_view.storage.clone();
+        let codec = metadata_hfile_codec_for(&table).unwrap();
+
+        // Locations: UUID file ids with and without a file index, a non-UUID
+        // file id, partitioned and not, two instants.
+        let locations = [
+            (
+                "",
+                "6a2f3c1e-8b4d-4f6a-9c2e-1d3b5a7f9e0c-0",
+                1_700_000_000_000i64,
+            ),
+            (
+                "city=sf",
+                "0b9e8d7c-6a5f-4e3d-8c2b-1a0f9e8d7c6b",
+                1_700_000_000_000,
+            ),
+            ("city=sf", "not-a-uuid-file-id", 1_700_000_000_000),
+            (
+                "",
+                "6a2f3c1e-8b4d-4f6a-9c2e-1d3b5a7f9e0c-0",
+                1_700_000_123_456,
+            ),
+        ];
+        let mut entries = Vec::new();
+        for i in 0..3000usize {
+            // Runs of varying length, then alternating locations.
+            let location = if i < 2000 { i / 450 % 4 } else { i % 4 };
+            let (partition_path, file_id, instant_time_millis) = locations[location];
+            entries.push(RecordIndexEntry {
+                record_key: format!("key-{:05}", (i * 7919) % 3000),
+                partition_path: partition_path.to_string(),
+                file_id: file_id.to_string(),
+                instant_time_millis,
+                is_deleted: false,
+            });
+        }
+        // Every 10th key written again to another file in the same commit, so
+        // each shard holds equal keys whose order only a stable sort keeps.
+        for i in (0..3000).step_by(10) {
+            entries.push(RecordIndexEntry {
+                record_key: format!("key-{i:05}"),
+                partition_path: "city=la".to_string(),
+                file_id: "c4d5e6f7-0a1b-4c2d-8e3f-9a0b1c2d3e4f-1".to_string(),
+                instant_time_millis: 1_700_000_999_999,
+                is_deleted: false,
+            });
+        }
+        // Non-ASCII keys, and a key written to two files in one commit (its
+        // first location is 3).
+        for (record_key, location) in [("ключ", 0), ("鍵", 1), ("🔑", 2), ("key-00042", 0)] {
+            let (partition_path, file_id, instant_time_millis) = locations[location];
+            entries.push(RecordIndexEntry {
+                record_key: record_key.to_string(),
+                partition_path: partition_path.to_string(),
+                file_id: file_id.to_string(),
+                instant_time_millis,
+                is_deleted: false,
+            });
+        }
+        let deletes: Vec<RecordIndexEntry> = ["gone-1", "gone-2", "key-00007"]
+            .into_iter()
+            .map(|record_key| RecordIndexEntry {
+                record_key: record_key.to_string(),
+                partition_path: String::new(),
+                file_id: String::new(),
+                instant_time_millis: 0,
+                is_deleted: true,
+            })
+            .collect();
+
+        // Reference: every entry encoded on its own, each shard's puts sorted
+        // into one HFile, then its deletes.
+        let schema_json = record_index_metadata_avro_schema_json()
+            .unwrap()
+            .to_string();
+        let expected = |instant: &str| {
+            let mut by_shard: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
+            for shard in 0..DEFAULT_RLI_NUM_FILE_GROUPS {
+                let puts: Vec<(String, Vec<u8>)> = entries
+                    .iter()
+                    .filter(|e| {
+                        map_record_key_to_file_group_index(
+                            &e.record_key,
+                            DEFAULT_RLI_NUM_FILE_GROUPS,
+                        ) == shard
+                    })
+                    .map(|e| (e.record_key.clone(), encode_record_index_entry(e).unwrap()))
+                    .collect();
+                let shard_deletes: Vec<(String, String)> = deletes
+                    .iter()
+                    .filter(|e| {
+                        map_record_key_to_file_group_index(
+                            &e.record_key,
+                            DEFAULT_RLI_NUM_FILE_GROUPS,
+                        ) == shard
+                    })
+                    .map(|e| (e.record_key.clone(), "record_index".to_string()))
+                    .collect();
+                let mut log_bytes = Vec::new();
+                if !puts.is_empty() {
+                    log_bytes.extend(LogFileWriter::write_log_block(
+                        BlockType::HfileData,
+                        HashMap::from([
+                            (BlockMetadataKey::InstantTime, instant.to_string()),
+                            (BlockMetadataKey::Schema, schema_json.clone()),
+                        ]),
+                        &encode_metadata_hfile(&puts, &schema_json, codec).unwrap(),
+                    ));
+                }
+                if !shard_deletes.is_empty() {
+                    log_bytes.extend(
+                        crate::write::build_delete_log_block(instant, &shard_deletes, 0).unwrap(),
+                    );
+                }
+                if !log_bytes.is_empty() {
+                    by_shard.insert(shard, log_bytes);
+                }
+            }
+            by_shard
+        };
+        let written = |instant: &str, stats: &[HoodieWriteStat]| {
+            let mut by_shard = BTreeMap::new();
+            for shard in 0..DEFAULT_RLI_NUM_FILE_GROUPS {
+                let path = dir.path().join(format!(
+                    "{METADATA_BASE}/record_index/.{}_{instant}.log.1_0-0-0",
+                    record_index_file_id(shard)
+                ));
+                if let Ok(bytes) = std::fs::read(path) {
+                    by_shard.insert(shard, bytes);
+                }
+            }
+            assert_eq!(stats.len(), by_shard.len());
+            by_shard
+        };
+        let assert_same = |instant: &str, stats: &[HoodieWriteStat]| {
+            let expected = expected(instant);
+            let written = written(instant, stats);
+            assert_eq!(
+                written.keys().collect::<Vec<_>>(),
+                expected.keys().collect::<Vec<_>>()
+            );
+            for (shard, bytes) in &written {
+                assert_eq!(bytes.len(), expected[shard].len(), "shard {shard} size");
+                assert_eq!(
+                    parse_log_blocks(bytes),
+                    parse_log_blocks(&expected[shard]),
+                    "shard {shard} blocks"
+                );
+            }
+            let num_writes: i64 = stats.iter().filter_map(|stat| stat.num_writes).sum();
+            assert_eq!(num_writes as usize, entries.len() + deletes.len());
+        };
+
+        // Generic entries, puts and deletes mixed.
+        let mut mixed = entries.clone();
+        mixed.extend(deletes.iter().cloned());
+        let instant = "20240101000000001";
+        let stats = update_record_index(storage.as_ref(), instant, mixed, Vec::new(), 4, codec)
+            .await
+            .unwrap();
+        assert_same(instant, &stats);
+
+        // The same puts as per-file inserts, routed by one task and by several.
+        let mut inserts: Vec<RecordIndexInserts> = Vec::new();
+        for entry in &entries {
+            match inserts.last_mut() {
+                Some(run)
+                    if run.file_id == entry.file_id
+                        && run.partition_path == entry.partition_path
+                        && run.instant_time_millis == entry.instant_time_millis =>
+                {
+                    run.record_keys.push(entry.record_key.clone());
+                }
+                _ => inserts.push(RecordIndexInserts {
+                    partition_path: entry.partition_path.clone(),
+                    file_id: entry.file_id.clone(),
+                    instant_time_millis: entry.instant_time_millis,
+                    record_keys: vec![entry.record_key.clone()],
+                }),
+            }
+        }
+        for (instant, parallelism) in [("20240101000000002", 1), ("20240101000000003", 3)] {
+            let inserts = inserts
+                .iter()
+                .map(|run| RecordIndexInserts {
+                    partition_path: run.partition_path.clone(),
+                    file_id: run.file_id.clone(),
+                    instant_time_millis: run.instant_time_millis,
+                    record_keys: run.record_keys.clone(),
+                })
+                .collect();
+            let stats = update_record_index(
+                storage.as_ref(),
+                instant,
+                deletes.clone(),
+                inserts,
+                parallelism,
+                codec,
+            )
+            .await
+            .unwrap();
+            assert_same(instant, &stats);
+        }
+    }
+
+    /// Routing over several tasks tags each key with its own run's payload
+    /// and keeps each shard's keys in input order, whatever the host's
+    /// parallelism.
+    #[tokio::test]
+    async fn test_route_record_index_puts_across_tasks() {
+        let num_groups = 4;
+        let runs: Vec<RecordIndexInserts> = (0..7)
+            .map(|run| RecordIndexInserts {
+                partition_path: format!("p{run}"),
+                file_id: format!("file-{run}"),
+                instant_time_millis: 1_700_000_000_000 + run as i64,
+                record_keys: (0..(run + 1) * 5).map(|i| format!("k{run}-{i}")).collect(),
+            })
+            .collect();
+        let mut expected_payloads = Vec::new();
+        let mut expected: Vec<Vec<(usize, String)>> = vec![Vec::new(); num_groups];
+        for (index, run) in runs.iter().enumerate() {
+            expected_payloads.push(encode_record_index_location(
+                &run.partition_path,
+                &run.file_id,
+                run.instant_time_millis,
+            ));
+            for key in &run.record_keys {
+                expected[map_record_key_to_file_group_index(key, num_groups)]
+                    .push((index, key.clone()));
+            }
+        }
+
+        let routed = route_record_index_puts(runs, num_groups, 3).await.unwrap();
+        assert_eq!(routed.payloads, expected_payloads);
+        assert!(
+            routed.puts_by_shard.iter().any(|tasks| tasks.len() > 1),
+            "keys must come from more than one routing task"
+        );
+        let by_shard: Vec<Vec<(usize, String)>> = routed
+            .puts_by_shard
+            .into_iter()
+            .map(|tasks| tasks.into_iter().flatten().collect())
+            .collect();
+        assert_eq!(by_shard, expected);
     }
 }

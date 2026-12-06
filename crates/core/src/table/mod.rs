@@ -38,7 +38,7 @@ pub(crate) mod validation;
 pub use crate::config::read_options::{QueryType, ReadOptions};
 pub use crate::index::{HoodieKey, SimpleIndex};
 pub use crate::write::TableCreateBuilder;
-pub use crate::write::{CompactionResult, UpsertOptions, WriteResult};
+pub use crate::write::{AppendOptions, CompactionResult, UpsertOptions, WriteResult};
 
 use crate::Result;
 use crate::config::ConfigParser;
@@ -49,6 +49,7 @@ use crate::config::table::HudiTableConfig::PartitionFields;
 use crate::config::table::{BaseFileFormatValue, HudiTableConfig, TableTypeValue};
 use crate::error::CoreError;
 use crate::expr::filter::{Filter, validate_fields_against_schemas};
+use crate::file_group::base_file::BaseFile;
 use crate::file_group::file_slice::FileSlice;
 use crate::file_group::reader::FileGroupReader;
 use crate::file_group::reader_v2::reader_context::CompletionGateInputs;
@@ -57,18 +58,24 @@ use crate::keygen::record_key::configured_record_key_fields;
 use crate::metadata::METADATA_TABLE_PARTITION_FIELD;
 use crate::metadata::commit::HoodieCommitMetadata;
 use crate::metadata::meta_field::MetaField;
+use crate::metadata::table::records::FilesPartitionRecord;
+use crate::schema::prepend_meta_fields;
 use crate::schema::resolver::{
     resolve_avro_schema, resolve_avro_schema_with_meta_fields, resolve_data_schema, resolve_schema,
 };
 use crate::statistics::estimator::FileStatsEstimator;
+use crate::storage::Storage;
+use crate::storage::file_metadata::FileMetadata;
 use crate::table::builder::TableBuilder;
 use crate::table::file_pruner::FilePruner;
 use crate::table::fs_view::FileSystemView;
-use crate::table::partition::{PartitionPruner, project_partition_schema};
+use crate::table::partition::{PartitionPruner, is_table_partitioned, project_partition_schema};
 use crate::timeline::util::format_timestamp;
+use crate::timeline::view::TimelineView;
 use crate::timeline::{EARLIEST_START_TIMESTAMP, Timeline};
 use arrow::record_batch::RecordBatch;
 use arrow_schema::{DataType, Field, Schema};
+use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::OnceCell;
@@ -84,6 +91,9 @@ pub struct Table {
     pub hudi_configs: Arc<HudiConfigs>,
     /// Options for the storage backend, such as cloud credentials.
     pub storage_options: Arc<HashMap<String, String>>,
+    /// The storage every other `Storage` of this table derives from, so they
+    /// share one object store with its credentials and connection pool.
+    pub(crate) storage: Arc<Storage>,
     /// The table's timeline of commits.
     pub timeline: Timeline,
     /// Listing of the table's file groups and file slices.
@@ -98,6 +108,42 @@ pub struct Table {
     /// [`Table::get_or_init_estimator`]. Failed or inapplicable attempts do not
     /// populate the cache, allowing later calls with newer timestamps to retry.
     cached_estimator: Arc<OnceCell<FileStatsEstimator>>,
+    /// The first column change in the schema-on-read history that a read
+    /// refuses, checked once per handle; see [`Table::ensure_readable_schema_history`].
+    cached_schema_history_check: Arc<OnceCell<Option<String>>>,
+    /// What the last whole-table plan read from the metadata table, for the
+    /// next plan of the same snapshot. Shared across clones and dropped by
+    /// [`Table::clear_read_caches`], like the metadata-table handle.
+    cached_metadata_snapshot: Arc<std::sync::Mutex<Option<Arc<MetadataSnapshot>>>>,
+}
+
+/// The metadata table as a plan of the whole table read it: the handle, the
+/// instants whose log blocks it may read, and the `files` partition records.
+///
+/// Its reads are fenced by the data snapshot, so they hold for every plan of
+/// that snapshot.
+#[derive(Debug)]
+pub(crate) struct MetadataSnapshot {
+    /// The data timeline listing the reads were fenced by.
+    listed: Arc<crate::timeline::ListedInstants>,
+    table: Table,
+    valid_instants: HashSet<String>,
+    files: HashMap<String, FilesPartitionRecord>,
+}
+
+/// What a plan reads through the metadata table: the snapshot, and the
+/// `column_stats` read beside it when the plan prunes with them.
+type MetadataRead = (
+    Arc<MetadataSnapshot>,
+    Option<Result<crate::write::metadata::ColumnStatsSource>>,
+);
+
+/// Listings of the metadata table partitions a plan reads, taken while the
+/// metadata table opens.
+#[derive(Debug, Default)]
+struct MetadataPartitionListings {
+    files: Option<Vec<FileMetadata>>,
+    column_stats: Option<Vec<FileMetadata>>,
 }
 
 impl Clone for Table {
@@ -105,10 +151,13 @@ impl Clone for Table {
         Self {
             hudi_configs: self.hudi_configs.clone(),
             storage_options: self.storage_options.clone(),
+            storage: self.storage.clone(),
             timeline: self.timeline.clone(),
             file_system_view: self.file_system_view.clone(),
             cached_metadata_table: self.cached_metadata_table.clone(),
             cached_estimator: self.cached_estimator.clone(),
+            cached_schema_history_check: self.cached_schema_history_check.clone(),
+            cached_metadata_snapshot: self.cached_metadata_snapshot.clone(),
         }
     }
 }
@@ -154,6 +203,40 @@ fn instant_time_minus_one(instant_time: &str) -> String {
     }
 }
 
+/// Whether planning may narrow file groups with the record-level index.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeyLookup {
+    /// A snapshot of the latest commit, which the index reflects.
+    UseIndex,
+    /// An incremental window. The index reflects every completed commit,
+    /// including one that completed after the window's end, so it can drop a
+    /// file group the window must read. Key-equality incremental reads on
+    /// indexed tables therefore plan every touched file group; this is a
+    /// deliberate correctness-over-speed trade.
+    Skip,
+}
+
+/// The `files` partition records `files` reads, with what `stats` reads
+/// alongside them. A plan whose filters keep no file looks nothing up, so
+/// `stats` is then dropped rather than awaited.
+async fn files_with_stats<R, T>(
+    files: impl std::future::Future<Output = Result<HashMap<String, R>>>,
+    stats: impl std::future::Future<Output = Result<Option<T>>>,
+) -> Result<(HashMap<String, R>, Option<T>)> {
+    futures::pin_mut!(files, stats);
+    match futures::future::select(files, stats).await {
+        futures::future::Either::Left((files, stats)) => {
+            let files = files?;
+            let stats = if files.is_empty() { None } else { stats.await? };
+            Ok((files, stats))
+        }
+        futures::future::Either::Right((stats, files)) => {
+            let stats = stats?;
+            Ok((files.await?, stats))
+        }
+    }
+}
+
 impl Table {
     /// Get or initialize the cached metadata table instance.
     ///
@@ -168,15 +251,209 @@ impl Table {
             .await
     }
 
-    /// Drop the listing cache, the metadata-table handle and the file-stats
-    /// sample, after the timeline has been reloaded around a write.
-    pub(crate) fn clear_read_caches(&mut self) {
-        self.file_system_view.clear_cache();
-        self.cached_metadata_table = Arc::new(OnceCell::new());
-        self.cached_estimator = Arc::new(OnceCell::new());
+    /// The metadata table with its timeline as it is in storage now: the cached
+    /// instance, with its timeline reloaded unless this call opens it.
+    pub(crate) async fn metadata_table_now(&self) -> Result<Table> {
+        let reload = self.cached_metadata_table.initialized();
+        let mut mdt = self.get_or_init_metadata_table().await?.clone();
+        if reload {
+            mdt.timeline.reload_completed_commits().await?;
+        }
+        Ok(mdt)
     }
 
-    /// Reload the active timeline and drop listing caches before a write plans.
+    /// The metadata table a plan lists through, or `None` when the plan lists
+    /// storage.
+    async fn open_metadata_table_for_plan(&self) -> Option<Table> {
+        if !self.is_metadata_table_enabled() {
+            return None;
+        }
+        match self.metadata_table_now().await {
+            Ok(mdt) => Some(mdt),
+            Err(e) => {
+                log::warn!("Failed to create metadata table, falling back to storage listing: {e}");
+                None
+            }
+        }
+    }
+
+    /// The snapshot an earlier whole-table plan read, when this handle's
+    /// timeline is still the listing it was read for.
+    pub(crate) fn cached_metadata_snapshot(&self) -> Option<Arc<MetadataSnapshot>> {
+        let cached = self
+            .cached_metadata_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cached
+            .as_ref()
+            .filter(|s| Arc::ptr_eq(&s.listed, &self.timeline.listed))
+            .cloned()
+    }
+
+    /// Read what a plan lists through `mdt`, or `None` when the metadata table
+    /// cannot be read as of this snapshot. A read of the whole table is kept
+    /// for the plans after it.
+    ///
+    /// The `column_stats` a pruning plan looks its files up in are read with the
+    /// files and returned beside the snapshot, not in it: they serve one lookup.
+    async fn read_metadata_snapshot(
+        &self,
+        mdt: Table,
+        listings: MetadataPartitionListings,
+        partition_pruner: &PartitionPruner,
+        file_pruner: &FilePruner,
+        whole_table: bool,
+    ) -> Result<Option<MetadataRead>> {
+        // Checked here rather than inside the view: it needs the data table's
+        // timeline as well as the metadata table's, and only this scope holds
+        // both.
+        if let Some(reason) = self.metadata_table_past_snapshot(&mdt).await? {
+            log::warn!("{reason}; listing storage for this plan");
+            return Ok(None);
+        }
+        let valid_instants = self.valid_instant_timestamps(&mdt).await?;
+        let MetadataPartitionListings {
+            files: files_listing,
+            column_stats: column_stats_listing,
+        } = listings;
+        // The stats are read while the files are: the lookup keys need the
+        // files, the reads do not. A failed read is the pruning's to report.
+        let column_stats = async {
+            let format = self.file_system_view.configured_base_file_format()?;
+            if !self
+                .file_system_view
+                .prunes_with_mdt_column_stats(file_pruner.referenced_columns(), format.as_ref())
+            {
+                return Ok::<_, CoreError>(None);
+            }
+            Ok(Some(
+                crate::write::metadata::ColumnStatsSource::read(
+                    self.file_system_view.storage.clone(),
+                    self.hudi_configs.clone(),
+                    &valid_instants,
+                    Some(&mdt.timeline),
+                    self.hudi_configs
+                        .get_or_default(crate::config::plan::HudiPlanConfig::ListingParallelism)
+                        .into(),
+                    column_stats_listing,
+                )
+                .await,
+            ))
+        };
+        let (files, column_stats) = files_with_stats(
+            mdt.fetch_files_partition_records_listed(
+                partition_pruner,
+                &valid_instants,
+                files_listing,
+            ),
+            column_stats,
+        )
+        .await?;
+        let snapshot = Arc::new(MetadataSnapshot {
+            listed: self.timeline.listed.clone(),
+            table: mdt,
+            valid_instants,
+            files,
+        });
+        if whole_table {
+            let replaced = self
+                .cached_metadata_snapshot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .replace(snapshot.clone());
+            // Dropped once the lock is released: the last reference to a
+            // snapshot frees its whole `files` map.
+            drop(replaced);
+        }
+        Ok(Some((snapshot, column_stats)))
+    }
+
+    /// List the metadata table partitions a plan reads, which needs no read of
+    /// the metadata table, so it runs while the metadata table opens: `files`,
+    /// and `column_stats` for a plan that may prune with it. A failed listing
+    /// is left for the read to take again, as is a `files` listing that finds
+    /// the partition empty.
+    async fn list_metadata_partitions_for_plan(
+        &self,
+        filters: &[Filter],
+        base_file_only: bool,
+    ) -> MetadataPartitionListings {
+        use crate::metadata::table::records::{FilesPartitionRecord, MetadataPartitionType};
+
+        // Without declared partitions the metadata table does not open, so the
+        // plan lists storage and a listing taken here goes unused.
+        if !self.is_metadata_table_enabled() || self.get_metadata_table_partitions().is_empty() {
+            return MetadataPartitionListings::default();
+        }
+        let storage = &self.file_system_view.storage;
+        let list = |partition: &str| {
+            let dir = format!(".hoodie/metadata/{partition}");
+            async move { storage.list_files(Some(&dir)).await.ok() }
+        };
+        // The read's file pruner also drops filters the table schema cannot
+        // bind, which is not read yet, so this may list for a plan that then
+        // does not prune.
+        let may_prune = base_file_only
+            && self
+                .file_system_view
+                .configured_base_file_format()
+                .is_ok_and(|format| {
+                    let partition_fields = self.partition_field_names().unwrap_or_default();
+                    self.file_system_view.prunes_with_mdt_column_stats(
+                        filters
+                            .iter()
+                            .map(|f| f.field.as_str())
+                            .filter(|field| !partition_fields.iter().any(|p| p == field)),
+                        format.as_ref(),
+                    )
+                });
+        let (files, column_stats) =
+            futures::join!(list(FilesPartitionRecord::PARTITION_NAME), async {
+                if may_prune {
+                    list(MetadataPartitionType::ColumnStats.partition_name()).await
+                } else {
+                    None
+                }
+            });
+        MetadataPartitionListings {
+            files,
+            column_stats,
+        }
+    }
+
+    /// Drop the metadata-table handle and the file-stats sample, after the
+    /// timeline has been reloaded around a write.
+    pub(crate) fn clear_read_caches(&mut self) {
+        self.cached_metadata_table = Arc::new(OnceCell::new());
+        self.cached_estimator = Arc::new(OnceCell::new());
+        self.cached_schema_history_check = Arc::new(OnceCell::new());
+        self.cached_metadata_snapshot = Arc::default();
+    }
+
+    /// Refuse to plan file slices when the schema-on-read history renames a
+    /// column or reuses a dropped column's name: base files keep the old
+    /// names, and reading them by name returns NULLs or another column's values.
+    pub(crate) async fn ensure_readable_schema_history(&self) -> Result<()> {
+        let found = self
+            .cached_schema_history_check
+            .get_or_try_init(|| {
+                crate::schema::history::find_unsupported_schema_evolution(
+                    &self.timeline.storage,
+                    &self.timeline.completed_commits,
+                )
+            })
+            .await?;
+        match found {
+            Some(change) => Err(CoreError::Unsupported(format!(
+                "Table at '{}' is not supported: {change} with schema-on-read \
+                 evolution, which hudi-rs does not support yet.",
+                self.base_url()
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    /// Reload the active timeline and drop the read caches before a write plans.
     pub(crate) async fn reload_timeline_for_write(&mut self) -> Result<()> {
         self.validate_for_write().await?;
         // Eager rollback of crashed writes (Java rollbackFailedWrites) before
@@ -210,7 +487,32 @@ impl Table {
         crate::write::set_commit_timezone(&crate::write::metadata::timeline_timezone(
             &self.hudi_configs,
         ));
-        Ok(())
+        // Boxed so the file slice listing's future does not deepen every write
+        // future's layout past the compiler's query depth limit.
+        Box::pin(self.refuse_write_to_bootstrap_skeletons()).await
+    }
+
+    /// Refuse a write to a table that still holds a METADATA_ONLY bootstrap skeleton.
+    ///
+    /// Rewriting a skeleton's file group would carry its NULL data columns into a real
+    /// base file, and the write's own listings do not refuse, so this runs before any
+    /// instant is fenced. Only a table with `hoodie.bootstrap.base.path` set can hold
+    /// a skeleton, so no other table pays for the listing.
+    async fn refuse_write_to_bootstrap_skeletons(&mut self) -> Result<()> {
+        if self.hudi_configs.get_raw(BOOTSTRAP_BASE_PATH).is_none() {
+            return Ok(());
+        }
+        self.timeline.reload_completed_commits().await?;
+        self.clear_read_caches();
+        let Some(latest) = self
+            .timeline
+            .get_latest_commit_timestamp_as_option()
+            .map(str::to_string)
+        else {
+            return Ok(());
+        };
+        let file_slices = self.get_file_slices_inner(&latest, &[], false).await?;
+        refuse_bootstrap_skeletons(&self.hudi_configs, &file_slices)
     }
 
     /// Get or initialize the cached `FileStatsEstimator` for this **data table**.
@@ -245,7 +547,7 @@ impl Table {
             return None;
         }
 
-        let path = self
+        let (path, recorded_size) = self
             .sample_base_file_path_at_or_before(sample_at_timestamp)
             .await?;
         if !BaseFileFormatValue::Parquet.matches_extension(&path) {
@@ -254,7 +556,13 @@ impl Table {
 
         self.cached_estimator
             .get_or_try_init(|| async {
-                FileStatsEstimator::from_parquet_footer(&self.file_system_view.storage, &path).await
+                let storage = &self.file_system_view.storage;
+                match recorded_size {
+                    Some(size) => {
+                        FileStatsEstimator::from_parquet_footer_of_size(storage, &path, size).await
+                    }
+                    None => FileStatsEstimator::from_parquet_footer(storage, &path).await,
+                }
             })
             .await
             .map(Some)
@@ -267,7 +575,9 @@ impl Table {
             })
     }
 
-    /// Sample one base file path active at or before the given timestamp.
+    /// Sample one base file path active at or before the given timestamp, with
+    /// the size its commit recorded for it when that commit wrote the file
+    /// (see [`HoodieCommitMetadata::base_file_size`]).
     ///
     /// Walks completed commits ≤ `timestamp` in reverse (latest-first) and
     /// returns the first recorded base-file path. This handles MOR tables
@@ -280,7 +590,7 @@ impl Table {
     pub(crate) async fn sample_base_file_path_at_or_before(
         &self,
         timestamp: &str,
-    ) -> Option<String> {
+    ) -> Option<(String, Option<u64>)> {
         let commits = self
             .timeline
             .get_completed_instants_at_or_before(timestamp)
@@ -296,7 +606,8 @@ impl Table {
             // `partition_to_write_stats` is a HashMap, so raw iteration order is
             // non-deterministic across process runs.
             if let Some(path) = parsed.iter_base_file_paths().min() {
-                return Some(path);
+                let size = parsed.base_file_size(&path);
+                return Some((path, size));
             }
         }
         None
@@ -377,6 +688,9 @@ impl Table {
     /// # Errors
     ///
     /// Fails, among other cases, when `batches` is empty or does not match the table schema.
+    ///
+    /// Returns [`CoreError::Unsupported`] while the table still holds a METADATA_ONLY bootstrap
+    /// skeleton.
     pub async fn overwrite(
         &mut self,
         batches: impl IntoIterator<Item = RecordBatch>,
@@ -392,6 +706,9 @@ impl Table {
     ///
     /// Fails, among other cases, with [`CoreError::Unsupported`] on an unpartitioned table, and
     /// when `batches` is empty or does not match the table schema.
+    ///
+    /// Returns [`CoreError::Unsupported`] while the table still holds a METADATA_ONLY bootstrap
+    /// skeleton.
     pub async fn dynamic_partition_overwrite(
         &mut self,
         batches: impl IntoIterator<Item = RecordBatch>,
@@ -442,7 +759,7 @@ impl Table {
     /// # Errors
     ///
     /// Returns [`CoreError::Unsupported`] on a copy-on-write table, which has no log files to
-    /// compact.
+    /// compact, and while the table still holds a METADATA_ONLY bootstrap skeleton.
     pub async fn compact(&mut self) -> Result<CompactionResult> {
         crate::write::compact_table(self).await
     }
@@ -512,12 +829,8 @@ impl Table {
             .expect(&err_msg)
     }
 
-    /// The table name (`hoodie.table.name`).
-    ///
-    /// # Panics
-    ///
-    /// Panics if the config is missing, which table opening rejects unless config validation is
-    /// skipped.
+    /// The table name (`hoodie.table.name`). Opening a table requires it, even with config
+    /// validation skipped.
     pub fn table_name(&self) -> String {
         let err_msg = format!("{:?} is missing or invalid.", HudiTableConfig::TableName);
         self.hudi_configs
@@ -526,12 +839,8 @@ impl Table {
             .into()
     }
 
-    /// The table type: `COPY_ON_WRITE` or `MERGE_ON_READ`.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the config is missing or not a valid table type, which table opening rejects
-    /// unless config validation is skipped.
+    /// The table type: `COPY_ON_WRITE` or `MERGE_ON_READ`. Opening a table requires a valid one,
+    /// even with config validation skipped.
     pub fn table_type(&self) -> String {
         let err_msg = format!("{:?} is missing or invalid.", HudiTableConfig::TableType);
         self.hudi_configs
@@ -632,29 +941,43 @@ impl Table {
     /// For regular tables, returns the partition fields with their actual data types
     /// derived from the table schema.
     pub async fn get_partition_schema(&self) -> Result<Schema> {
+        if let Some(schema) = self.partition_path_schema()? {
+            return Ok(schema);
+        }
+
+        let schema = self.get_schema().await?;
+        project_partition_schema(&schema, &self.partition_field_names()?)
+    }
+
+    fn partition_path_schema(&self) -> Result<Option<Schema>> {
+        Ok(self
+            .partition_path_field()?
+            .map(|field| Schema::new(vec![Field::new(field, DataType::Utf8, false)])))
+    }
+
+    /// The single string field a table partitions by when its partition path
+    /// is not a projection of data columns.
+    fn partition_path_field(&self) -> Result<Option<&'static str>> {
         if self.is_metadata_table() {
-            return Ok(Schema::new(vec![Field::new(
-                METADATA_TABLE_PARTITION_FIELD,
-                arrow_schema::DataType::Utf8,
-                false,
-            )]));
+            return Ok(Some(METADATA_TABLE_PARTITION_FIELD));
         }
 
         // Timestamp-based keygen: the source field is transformed into partition path
         // strings, so use a single _hoodie_partition_path field.
         if is_timestamp_based_keygen(&self.hudi_configs)? {
-            return Ok(Schema::new(vec![Field::new(
-                MetaField::PartitionPath.as_ref(),
-                arrow_schema::DataType::Utf8,
-                false,
-            )]));
+            return Ok(Some(MetaField::PartitionPath.as_ref()));
         }
 
-        let partition_field_names: Vec<String> =
-            self.hudi_configs.get_or_default(PartitionFields).into();
+        Ok(None)
+    }
 
-        let schema = self.get_schema().await?;
-        project_partition_schema(&schema, &partition_field_names)
+    /// The names of the [`Self::get_partition_schema`] fields, which need no
+    /// read of the table schema.
+    fn partition_field_names(&self) -> Result<Vec<String>> {
+        Ok(match self.partition_path_field()? {
+            Some(field) => vec![field.to_string()],
+            None => self.hudi_configs.get_or_default(PartitionFields).into(),
+        })
     }
 
     /// Get the [Timeline] of the table.
@@ -677,7 +1000,20 @@ impl Table {
     /// To bucket the result for parallel reads, use
     /// [`crate::util::collection::split_into_chunks`] or your engine's preferred
     /// partitioning policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::Unsupported`] when the read reaches a file slice whose base file is
+    /// still a METADATA_ONLY bootstrap skeleton.
     pub async fn get_file_slices(&self, options: &ReadOptions) -> Result<Vec<FileSlice>> {
+        let file_slices = self.plan_file_slices(options).await?;
+        refuse_bootstrap_skeletons(&self.hudi_configs, &file_slices)?;
+        Ok(file_slices)
+    }
+
+    /// [`Self::get_file_slices`] without the bootstrap skeleton refusal, for write
+    /// planning: a write refuses a bootstrapped table before it fences an instant.
+    pub(crate) async fn plan_file_slices(&self, options: &ReadOptions) -> Result<Vec<FileSlice>> {
         let prepared = self.prepare_reader_options(options)?;
         let base_file_only = self.is_base_file_only(&prepared)?;
         match prepared.query_type()? {
@@ -685,7 +1021,7 @@ impl Table {
                 let Some(timestamp) = prepared.end_timestamp() else {
                     return Ok(Vec::new());
                 };
-                self.get_file_slices_inner(timestamp, &prepared.filters, base_file_only)
+                self.get_snapshot_file_slices(&prepared, timestamp, base_file_only)
                     .await
             }
             QueryType::Incremental => {
@@ -694,10 +1030,34 @@ impl Table {
                 else {
                     return Ok(Vec::new());
                 };
-                self.get_file_slices_between_inner(start, end, &prepared.filters, base_file_only)
-                    .await
+                self.get_file_slices_between_inner(
+                    start,
+                    end,
+                    Self::incremental_window_end(&prepared)?,
+                    &prepared.filters,
+                    base_file_only,
+                )
+                .await
             }
         }
+    }
+
+    /// The file slices a snapshot read at `timestamp` plans, after refusing an
+    /// explicit `as_of_timestamp` the cleaner has cleaned (see
+    /// [`Timeline::validate_timestamp_as_of`]). A read with no `as_of_timestamp`
+    /// targets the latest commit, which a clean always retains, so it skips
+    /// reading the clean metadata.
+    async fn get_snapshot_file_slices(
+        &self,
+        prepared: &ReadOptions,
+        timestamp: &str,
+        base_file_only: bool,
+    ) -> Result<Vec<FileSlice>> {
+        if prepared.as_of_timestamp().is_some() {
+            self.timeline.validate_timestamp_as_of(timestamp).await?;
+        }
+        self.get_file_slices_inner(timestamp, &prepared.filters, base_file_only)
+            .await
     }
 
     async fn get_file_slices_inner(
@@ -706,62 +1066,151 @@ impl Table {
         filters: &[Filter],
         base_file_only: bool,
     ) -> Result<Vec<FileSlice>> {
-        let timeline_view = self.timeline.create_view_as_of(timestamp).await?;
+        // The schema history check lists storage on its own, so it runs while
+        // the plan reads. Its refusal names the real reason a plan of such a
+        // table can fail, so it is reported ahead of the plan's own error, and
+        // as soon as it is known: it drops the plan still in flight.
+        let ((), file_slices) = futures::try_join!(self.ensure_readable_schema_history(), async {
+            Ok(Box::pin(self.get_file_slices_in_view(
+                timestamp,
+                self.timeline.create_view_as_of(timestamp),
+                filters,
+                base_file_only,
+                KeyLookup::UseIndex,
+            ))
+            .await)
+        })?;
+        file_slices
+    }
 
-        let partition_schema = self.get_partition_schema().await?;
-        // Validate against the meta-inclusive schema so filters on Hudi meta fields
-        // (e.g. `_hoodie_record_key`) are accepted — those columns are present in
-        // returned batches and the row-level mask applies them. The pruners are
-        // tolerant of meta-field filters: PartitionPruner ignores non-partition
-        // columns, and FilePruner skips columns without stats.
-        let table_schema = self.get_schema_with_meta_fields().await?;
-        validate_fields_against_schemas(filters, [&table_schema, &partition_schema])?;
-
-        let partition_pruner =
-            PartitionPruner::new(filters, &partition_schema, self.hudi_configs.as_ref())?;
-
-        // File-level stats pruning using base file Parquet footers is only safe
-        // when log files cannot introduce records that contradict the base file's
-        // min/max stats — i.e., COW tables or MOR read-optimized mode.
-        let file_pruner = if base_file_only {
-            FilePruner::new(filters, &table_schema, &partition_schema)?
-        } else {
-            FilePruner::empty()
-        };
-
-        // Use cached metadata table instance if enabled
-        let metadata_table = if self.is_metadata_table_enabled() {
-            match self.get_or_init_metadata_table().await {
-                Ok(mdt) => Some(mdt),
-                Err(e) => {
-                    log::warn!(
-                        "Failed to create metadata table, falling back to storage listing: {e}"
-                    );
-                    None
+    /// The file slices the timeline view as of `timestamp` sees, pruned by
+    /// `filters`, and narrowed by the record-level index when `key_lookup`
+    /// allows it.
+    ///
+    /// `timeline_view` resolves to that view. It is a future so that building
+    /// the view overlaps the metadata table open and the schema reads.
+    ///
+    /// Callers box this future: inlined, a read's future nests deep enough that
+    /// a caller awaiting it inside its own async code exceeds rustc's default
+    /// recursion limit when computing the future's layout.
+    async fn get_file_slices_in_view<V: Borrow<TimelineView>>(
+        &self,
+        timestamp: &str,
+        timeline_view: impl Future<Output = Result<V>>,
+        filters: &[Filter],
+        base_file_only: bool,
+        key_lookup: KeyLookup,
+    ) -> Result<Vec<FileSlice>> {
+        // A plan of the whole table that an earlier plan of this snapshot read
+        // the metadata table for reuses what it read.
+        let cached = self.cached_metadata_snapshot();
+        // Whether the plan reuses `cached`, as far as is known before the schemas
+        // resolve: no filter can prune partitions. The partition pruner binds
+        // only the declared partition fields, and `_hoodie_partition_path` under
+        // a timestamp-based key generator. It implies `whole_table` below, so a
+        // plan that skips opening the metadata table here never needs it.
+        let reuses_cached = cached.is_some()
+            && (!is_table_partitioned(&self.hudi_configs).unwrap_or(true) || {
+                let partition_fields: Vec<String> =
+                    self.hudi_configs.get_or_default(PartitionFields).into();
+                !filters.iter().any(|f| {
+                    f.field == MetaField::PartitionPath.as_ref()
+                        || partition_fields.contains(&f.field)
+                })
+            });
+        let plan = async {
+            // The metadata table opens on reads of its own, so it opens while the
+            // timeline view and the schemas are read.
+            let metadata_table = async {
+                if reuses_cached {
+                    return (None, MetadataPartitionListings::default());
                 }
-            }
-        } else {
-            None
+                futures::join!(
+                    self.open_metadata_table_for_plan(),
+                    self.list_metadata_partitions_for_plan(filters, base_file_only)
+                )
+            };
+            let resolved = async {
+                let schemas = async {
+                    let path_schema = self.partition_path_schema()?;
+                    // Both planning schemas come from one read of the commit metadata.
+                    let data_schema = self.get_schema().await?;
+                    let partition_schema = match path_schema {
+                        Some(schema) => schema,
+                        None => {
+                            project_partition_schema(&data_schema, &self.partition_field_names()?)?
+                        }
+                    };
+                    // Validate against the meta-inclusive schema so filters on Hudi
+                    // meta fields (e.g. `_hoodie_record_key`) are accepted — those
+                    // columns are present in returned batches and the row-level mask
+                    // applies them. The pruners are tolerant of meta-field filters:
+                    // PartitionPruner ignores non-partition columns, and FilePruner
+                    // skips columns without stats.
+                    let table_schema = prepend_meta_fields(Arc::new(data_schema))?;
+                    Ok::<_, CoreError>((partition_schema, table_schema))
+                };
+                let (timeline_view, (partition_schema, table_schema)) =
+                    futures::try_join!(timeline_view, schemas)?;
+                validate_fields_against_schemas(filters, [&table_schema, &partition_schema])?;
+                Ok::<_, CoreError>((timeline_view, partition_schema, table_schema))
+            };
+            // A failure here drops the metadata table open still in flight.
+            let ((timeline_view, partition_schema, table_schema), (metadata_table, listings)) =
+                futures::try_join!(resolved, async { Ok(metadata_table.await) })?;
+
+            let partition_pruner =
+                PartitionPruner::new(filters, &partition_schema, self.hudi_configs.as_ref())?;
+
+            // File-level stats pruning using base file Parquet footers is only safe
+            // when log files cannot introduce records that contradict the base file's
+            // min/max stats — i.e., COW tables or MOR read-optimized mode.
+            let file_pruner = if base_file_only {
+                FilePruner::new(filters, &table_schema, &partition_schema)?
+            } else {
+                FilePruner::empty()
+            };
+
+            let whole_table =
+                !partition_pruner.is_table_partitioned() || partition_pruner.is_empty();
+            let metadata = match (cached, metadata_table) {
+                (Some(snapshot), _) if whole_table => Some((snapshot, None)),
+                (_, Some(mdt)) => {
+                    self.read_metadata_snapshot(
+                        mdt,
+                        listings,
+                        &partition_pruner,
+                        &file_pruner,
+                        whole_table,
+                    )
+                    .await?
+                }
+                (_, None) => None,
+            };
+            Ok::<_, CoreError>((
+                timeline_view,
+                table_schema,
+                partition_pruner,
+                file_pruner,
+                metadata,
+            ))
         };
 
         // Estimator-backed metadata enrichment is used by both MDT-backed loading
-        // and fallback storage listing.
-        let estimator = self.get_or_init_estimator(timestamp).await;
-
-        // Built here rather than inside the view: it needs the data table's
-        // timeline as well as the metadata table's, and only this scope holds
-        // both.
-        let valid_instants = match metadata_table {
-            Some(mdt) => Some(self.valid_instant_timestamps(mdt).await?),
-            None => None,
-        };
-        let metadata_listing = match (metadata_table, valid_instants.as_ref()) {
-            (Some(table), Some(valid_instants)) => Some(crate::table::fs_view::MetadataListing {
-                table,
-                valid_instants,
-            }),
-            _ => None,
-        };
+        // and fallback storage listing. Its footer read depends on nothing the
+        // plan reads, so it runs alongside it.
+        let ((timeline_view, table_schema, partition_pruner, file_pruner, metadata), estimator) =
+            futures::try_join!(plan, async {
+                Ok(self.get_or_init_estimator(timestamp).await)
+            })?;
+        let metadata_listing = metadata.as_ref().map(|(snapshot, column_stats)| {
+            crate::table::fs_view::MetadataListing {
+                table: &snapshot.table,
+                valid_instants: &snapshot.valid_instants,
+                files: &snapshot.files,
+                column_stats: column_stats.as_ref(),
+            }
+        });
 
         let mut file_slices = self
             .file_system_view
@@ -769,7 +1218,7 @@ impl Table {
                 &partition_pruner,
                 &file_pruner,
                 &table_schema,
-                &timeline_view,
+                timeline_view.borrow(),
                 metadata_listing,
                 estimator,
             )
@@ -778,9 +1227,17 @@ impl Table {
         // The index describes merged rows, which a read-optimized read of a
         // merge-on-read table does not see.
         let read_optimized = base_file_only && self.is_mor();
-        if !read_optimized
+        if key_lookup == KeyLookup::UseIndex
+            && !read_optimized
             && let Some(located) = self
-                .file_groups_for_record_keys(filters, timestamp, &table_schema)
+                .file_groups_for_record_keys(
+                    filters,
+                    timestamp,
+                    &table_schema,
+                    metadata
+                        .as_ref()
+                        .map(|(snapshot, _)| &snapshot.valid_instants),
+                )
                 .await
         {
             let planned: HashSet<(&str, &str)> = file_slices
@@ -817,12 +1274,14 @@ impl Table {
     /// of the latest commit on table version 8 or later, whose metadata table
     /// this reader can list. Anything the lookup cannot handle, including an
     /// error, leaves the full scan in place; the row-level mask still applies
-    /// the filter to whatever is read.
+    /// the filter to whatever is read. `valid_instants` is the plan's
+    /// metadata snapshot's, when it read the metadata table.
     async fn file_groups_for_record_keys(
         &self,
         filters: &[Filter],
         timestamp: &str,
         table_schema: &Schema,
+        valid_instants: Option<&HashSet<String>>,
     ) -> Option<HashSet<(String, String)>> {
         use crate::expr::ExprOperator;
         use crate::index::is_record_index_enabled;
@@ -904,7 +1363,7 @@ impl Table {
         }
         let keys = keys?;
         let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
-        match crate::index::locate_file_groups(self, &keys, timestamp).await {
+        match crate::index::locate_file_groups(self, &keys, timestamp, valid_instants).await {
             Ok(located) => located,
             Err(e) => {
                 log::warn!("record index lookup failed, reading every file slice: {e}");
@@ -913,20 +1372,30 @@ impl Table {
         }
     }
 
+    /// `start_timestamp` and `end_timestamp` are the requested-time bounds
+    /// [`Self::resolve_incremental_window`] derives; `window_end` is the window's
+    /// end as the caller gave it.
     async fn get_file_slices_between_inner(
         &self,
         start_timestamp: &str,
         end_timestamp: &str,
+        window_end: &str,
         filters: &[Filter],
         base_file_only: bool,
     ) -> Result<Vec<FileSlice>> {
+        self.ensure_readable_schema_history().await?;
         // Seed the cached estimator from a sample base file at or before
         // end_timestamp so the file group builder can populate FileMetadata
         // (size, byte_size, num_records) on each base file.
         let estimator = self.get_or_init_estimator(end_timestamp).await;
 
-        let file_groups = self
-            .timeline
+        // The table as it stood when the window ended. A commit requested before
+        // `end_timestamp` may complete after the window; the mask drops its
+        // rows, so a slice built from its files loses the rows it rewrote, and
+        // the file groups it replaces are still live.
+        let timeline = self.timeline.as_of_completion_time(window_end)?;
+
+        let file_groups = timeline
             .get_file_groups_between(Some(start_timestamp), Some(end_timestamp), estimator)
             .await?;
 
@@ -937,8 +1406,8 @@ impl Table {
         // metadata alone is missing either its base file or its newest logs.
         //
         // Read the slice that is live at the end of the range instead, exactly
-        // as a snapshot read at `end_timestamp` would. The commit-time mask then
-        // narrows its rows back to the window.
+        // as a snapshot read of `timeline` at `end_timestamp` would. The
+        // commit-time mask then narrows its rows back to the window.
         let touched: HashSet<(&str, &str)> = file_groups
             .iter()
             .map(|file_group| {
@@ -949,12 +1418,18 @@ impl Table {
             })
             .collect();
 
-        let mut file_slices: Vec<FileSlice> = self
-            .get_file_slices_inner(end_timestamp, filters, base_file_only)
-            .await?
-            .into_iter()
-            .filter(|slice| touched.contains(&(slice.partition_path.as_str(), slice.file_id())))
-            .collect();
+        let timeline_view = timeline.create_view_as_of(end_timestamp).await?;
+        let mut file_slices: Vec<FileSlice> = Box::pin(self.get_file_slices_in_view(
+            end_timestamp,
+            async { Ok(&timeline_view) },
+            filters,
+            base_file_only,
+            KeyLookup::Skip,
+        ))
+        .await?
+        .into_iter()
+        .filter(|slice| touched.contains(&(slice.partition_path.as_str(), slice.file_id())))
+        .collect();
 
         if base_file_only {
             for fs in &mut file_slices {
@@ -968,7 +1443,9 @@ impl Table {
     ///
     /// `read_options.hudi_options` override table-level Hudi configs
     /// (last-writer-wins). `extra_storage_overrides` override table-level
-    /// storage options (cloud credentials, endpoints, etc).
+    /// storage options (cloud credentials, endpoints, etc). On a table opened
+    /// with [`TableBuilder::with_object_store`] they do not change where I/O
+    /// goes: the reader still uses the injected store.
     ///
     /// When `read_options` is `Some`, timestamps are resolved into the
     /// `StartTimestamp` / `EndTimestamp` that [`FileGroupReader`] needs for
@@ -981,7 +1458,8 @@ impl Table {
     /// file written before a column was widened or added would force newer
     /// records back into that older shape — wrong values, with no error. Only a
     /// caller with no timeline at all (the cxx bridge, which is handed paths) is
-    /// left with that fallback.
+    /// left with that fallback; one handed the schema with its paths uses
+    /// [`FileGroupReader::with_data_schema`].
     pub async fn create_file_group_reader_with_options<S, K, V>(
         &self,
         read_options: Option<&ReadOptions>,
@@ -1077,6 +1555,20 @@ impl Table {
                 }
             }
             QueryType::Incremental => {
+                // `_hoodie_commit_time` is the only record of which rows of a
+                // rewritten file a commit changed. Java's `IncrementalRelationV1/V2`
+                // and the MOR relations refuse it for the same reason.
+                let populates_meta_fields: bool = self
+                    .hudi_configs
+                    .get_or_default(HudiTableConfig::PopulatesMetaFields)
+                    .into();
+                if !populates_meta_fields {
+                    return Err(CoreError::Unsupported(
+                        "Incremental queries are not supported when meta fields are disabled \
+                         (hoodie.populate.meta.fields=false)"
+                            .to_string(),
+                    ));
+                }
                 let Some((start, end)) = self.resolve_incremental_range(&options)? else {
                     return Ok(options);
                 };
@@ -1092,7 +1584,7 @@ impl Table {
     /// scan on the same semantics — a caller assembling slices by hand used to get
     /// a different answer from `Table::read` for the same window.
     ///
-    /// Two things come out of it:
+    /// Three things come out of it:
     ///
     /// 1. The instant times the window admits, for the row-level mask. The window
     ///    may bound *completion* times while `_hoodie_commit_time` holds
@@ -1105,6 +1597,8 @@ impl Table {
     ///    and a block header carry. Left as completion-time bounds they discard the
     ///    very files the window admits. So the range becomes pruning only and the
     ///    mask stays the exact filter, which is how Hudi 1.x divides the same work.
+    /// 3. The window's end as given, for slice planning. See
+    ///    [`HudiInternalConfig::IncrementalWindowEnd`].
     fn resolve_incremental_window(
         &self,
         options: ReadOptions,
@@ -1129,6 +1623,12 @@ impl Table {
                 .collect::<Vec<_>>()
                 .join(","),
         );
+        prepared.hudi_options.insert(
+            HudiInternalConfig::IncrementalWindowEnd
+                .as_ref()
+                .to_string(),
+            end.to_string(),
+        );
         if let (Some(first), Some(last)) = (admitted.first(), admitted.last()) {
             // The start bound is exclusive, so step below the earliest admitted
             // instant to keep it in range. `instant_time_minus_one` steps in the
@@ -1144,6 +1644,26 @@ impl Table {
             );
         }
         Ok(prepared)
+    }
+
+    /// The window end [`Self::resolve_incremental_window`] carries for slice
+    /// planning.
+    ///
+    /// Errors on options that resolution did not produce. Their start and end
+    /// timestamps are no substitute: once resolved they are requested times, and
+    /// planning on them would translate the window twice.
+    fn incremental_window_end(prepared: &ReadOptions) -> Result<&str> {
+        let key = HudiInternalConfig::IncrementalWindowEnd.as_ref();
+        prepared
+            .hudi_options
+            .get(key)
+            .map(String::as_str)
+            .ok_or_else(|| {
+                CoreError::InvalidValue(format!(
+                    "incremental read options carry no '{key}', so they were not resolved \
+                     against the timeline"
+                ))
+            })
     }
 
     /// Build a [`FileGroupReader`] from already-resolved hudi options.
@@ -1165,7 +1685,12 @@ impl Table {
         for (k, v) in extra_storage_overrides {
             storage_opts.insert(k.as_ref().to_string(), v.into());
         }
-        FileGroupReader::new_with_overrides(self.hudi_configs.clone(), hudi_opts, storage_opts)
+        FileGroupReader::new_with_overrides(
+            Some(&self.storage),
+            self.hudi_configs.clone(),
+            hudi_opts,
+            storage_opts,
+        )
     }
 
     /// The scan's memory budget, when the table set one.
@@ -1336,6 +1861,11 @@ impl Table {
     /// only), and a row-level mask on every returned batch — see [`ReadOptions::filters`]
     /// for the full breakdown. `options.hudi_options` override table-level Hudi configs
     /// for this single read.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::Unsupported`] when the read reaches a file slice whose base file is
+    /// still a METADATA_ONLY bootstrap skeleton.
     pub async fn read(&self, options: &ReadOptions) -> Result<Vec<RecordBatch>> {
         let prepared = self.prepare_reader_options(options)?;
         match prepared.query_type()? {
@@ -1350,8 +1880,9 @@ impl Table {
         };
         let base_file_only = self.is_base_file_only(prepared)?;
         let file_slices = self
-            .get_file_slices_inner(timestamp, &prepared.filters, base_file_only)
+            .get_snapshot_file_slices(prepared, timestamp, base_file_only)
             .await?;
+        refuse_bootstrap_skeletons(&self.hudi_configs, &file_slices)?;
         // The table's current schema, not the base file's: a base file written
         // before a column was widened or added would otherwise force the newer
         // records back into its own narrower shape.
@@ -1369,8 +1900,15 @@ impl Table {
         self.warn_if_window_predates_active_timeline(start);
         let base_file_only = self.is_base_file_only(prepared)?;
         let file_slices = self
-            .get_file_slices_between_inner(start, end, &prepared.filters, base_file_only)
+            .get_file_slices_between_inner(
+                start,
+                end,
+                Self::incremental_window_end(prepared)?,
+                &prepared.filters,
+                base_file_only,
+            )
             .await?;
+        refuse_bootstrap_skeletons(&self.hudi_configs, &file_slices)?;
 
         // The table's current schema, not the base file's: a base file written
         // before a column was widened or added would otherwise force the newer
@@ -1462,6 +2000,11 @@ impl Table {
     /// For MOR file slices with log files, file group reader version 2 streams the
     /// merge; version 1 collects it and yields the slice as a single batch.
     ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::Unsupported`] when the read reaches a file slice whose base file is
+    /// still a METADATA_ONLY bootstrap skeleton.
+    ///
     /// # Example
     /// ```no_run
     /// # #[tokio::main]
@@ -1505,8 +2048,9 @@ impl Table {
 
         let base_file_only = self.is_base_file_only(prepared)?;
         let file_slices = self
-            .get_file_slices_inner(timestamp, &prepared.filters, base_file_only)
+            .get_snapshot_file_slices(prepared, timestamp, base_file_only)
             .await?;
+        refuse_bootstrap_skeletons(&self.hudi_configs, &file_slices)?;
 
         if file_slices.is_empty() {
             return Ok(Box::pin(stream::empty()));
@@ -1598,8 +2142,17 @@ impl Table {
         &mut self,
         batches: impl IntoIterator<Item = RecordBatch>,
     ) -> Result<WriteResult> {
+        self.append_with(batches, AppendOptions::default()).await
+    }
+
+    /// Appends an INSERT commit with per-column Variant shredding options.
+    pub async fn append_with(
+        &mut self,
+        batches: impl IntoIterator<Item = RecordBatch>,
+        options: AppendOptions,
+    ) -> Result<WriteResult> {
         let batches: Vec<RecordBatch> = batches.into_iter().collect();
-        crate::write::append_batches(self, &batches).await
+        crate::write::append_batches(self, &batches, options).await
     }
 
     /// Compute estimated table-level statistics for scan planning.
@@ -1625,8 +2178,7 @@ impl Table {
         let partition_schema = self.get_partition_schema().await.ok()?;
         let hudi_configs = self.hudi_configs.as_ref();
         let partition_pruner = PartitionPruner::new(&[], &partition_schema, hudi_configs).ok()?;
-        let mdt = self.get_or_init_metadata_table().await.ok()?;
-        let valid = self.valid_instant_timestamps(mdt).await.ok()?;
+        let (mdt, valid) = self.metadata_table_as_of_snapshot().await.ok()?;
         let records = mdt
             .fetch_files_partition_records(&partition_pruner, &valid)
             .await
@@ -1640,22 +2192,26 @@ impl Table {
         {
             return None;
         }
-        let total_on_disk_size = records
+        let base_file_sizes: Vec<u64> = records
             .values()
             .filter(|record| !record.is_all_partitions())
             .flat_map(|record| record.active_files_with_sizes())
             .filter(|(name, _)| BaseFileFormatValue::Parquet.matches_extension(name))
             .map(|(_, size)| size)
-            .sum::<u64>();
+            .collect();
 
-        if total_on_disk_size == 0 {
+        if base_file_sizes.iter().sum::<u64>() == 0 {
             return None;
         }
 
         let latest_ts = self.timeline.get_latest_commit_timestamp().ok()?;
         let estimator = self.get_or_init_estimator(&latest_ts).await?;
-        let (estimated_total_byte_size, estimated_total_rows) =
-            estimator.estimate(total_on_disk_size);
+        let (estimated_total_byte_size, estimated_total_rows) = base_file_sizes
+            .iter()
+            .map(|&size| estimator.estimate(size))
+            .fold((0_i64, 0_i64), |(bytes, rows), (b, r)| {
+                (bytes.saturating_add(b), rows.saturating_add(r))
+            });
         Some((
             estimated_total_rows.max(0) as u64,
             estimated_total_byte_size.max(0) as u64,
@@ -1711,6 +2267,36 @@ fn parse_write_filter(filter: &str) -> Result<Filter> {
     )))
 }
 
+/// Java `HoodieTableConfig.BOOTSTRAP_BASE_PATH`, set on a bootstrapped table.
+pub(crate) const BOOTSTRAP_BASE_PATH: &str = "hoodie.bootstrap.base.path";
+
+/// Whether `base_file` is a METADATA_ONLY bootstrap skeleton: its instant is the
+/// bootstrap sentinel and the table was bootstrapped. Every skeleton guard uses
+/// this one predicate.
+pub(crate) fn is_bootstrap_skeleton(hudi_configs: &HudiConfigs, base_file: &BaseFile) -> bool {
+    hudi_configs.get_raw(BOOTSTRAP_BASE_PATH).is_some()
+        && base_file.is_metadata_bootstrap_skeleton()
+}
+
+/// Refuse file slices that include a METADATA_ONLY bootstrap skeleton, whose data
+/// columns this crate does not merge in from the bootstrap source.
+fn refuse_bootstrap_skeletons(hudi_configs: &HudiConfigs, file_slices: &[FileSlice]) -> Result<()> {
+    let Some(skeleton) = file_slices.iter().find(|fs| {
+        fs.base_file
+            .as_ref()
+            .is_some_and(|base_file| is_bootstrap_skeleton(hudi_configs, base_file))
+    }) else {
+        return Ok(());
+    };
+    Err(CoreError::Unsupported(format!(
+        "METADATA_ONLY bootstrap skeleton file slices are not yet supported: file group '{}' in \
+         partition '{}' still has its bootstrap base file, whose data columns are under \
+         {BOOTSTRAP_BASE_PATH}",
+        skeleton.file_id(),
+        skeleton.partition_path
+    )))
+}
+
 /// [`parse_write_filter`] splits an `IN` list on every `,`, and every
 /// composite record key contains one, so the list would name key fragments.
 fn ensure_record_key_list_parsable(hudi_configs: &HudiConfigs, filter: &Filter) -> Result<()> {
@@ -1733,6 +2319,40 @@ fn ensure_record_key_list_parsable(hudi_configs: &HudiConfigs, filter: &Filter) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Opening a table, planning it through its metadata table and reading it
+    /// builds one object store. The store holds the resolved credentials and the
+    /// connection pool, so every `Storage` the table makes must reuse it.
+    ///
+    /// The counter is thread-local, which holds on the current-thread runtime
+    /// `#[tokio::test]` uses.
+    #[tokio::test]
+    async fn table_open_plan_and_read_build_one_object_store() -> Result<()> {
+        use hudi_test::QuickstartTripsTable;
+        let before = crate::storage::object_stores_built();
+
+        let table = Table::new(&QuickstartTripsTable::V8Trips8I3U1D.path_to_mor_avro()).await?;
+        assert!(table.is_metadata_table_enabled());
+        let rows: usize = table
+            .read(&ReadOptions::new())
+            .await?
+            .iter()
+            .map(|batch| batch.num_rows())
+            .sum();
+        assert!(rows > 0);
+        assert!(table.compute_table_stats(None).await.is_some());
+        assert!(
+            table.cached_metadata_table.initialized(),
+            "the plan must have opened the metadata table, not fallen back to listing"
+        );
+
+        assert_eq!(
+            crate::storage::object_stores_built() - before,
+            1,
+            "a table open, plan and read must share one object store"
+        );
+        Ok(())
+    }
 
     /// The only thing telling a caller their incremental range came back short.
     ///
@@ -1951,7 +2571,7 @@ mod tests {
             "a configured ceiling applies to the metadata read too"
         );
 
-        // Each slice estimates at 33 MiB + 4 x 8 MiB = 65 MiB, so 128 MiB admits one.
+        // Each slice estimates at 66 MiB + 4 x 8 MiB = 98 MiB, so 128 MiB admits one.
         let bounded = Table::new_with_options(
             base_url.path(),
             [("hoodie.read.scan.max.memory.size", "134217728")],
@@ -1961,7 +2581,7 @@ mod tests {
         assert_eq!(
             bounded.bounded_read_concurrency(&slices),
             1,
-            "a 128 MiB budget must admit one 65 MiB slice, not the ceiling"
+            "a 128 MiB budget must admit one 98 MiB slice, not the ceiling"
         );
     }
 
@@ -2350,8 +2970,7 @@ mod tests {
     #[serial(env_vars)]
     async fn get_global_table_props() {
         // Without the environment variable HUDI_CONF_DIR
-        let table = get_test_table_without_validation("table_props_partial").await;
-        let configs = table.hudi_configs;
+        let configs = get_test_configs("table_props_partial").await;
         assert!(configs.get(DatabaseName).is_err());
         assert!(configs.get(TableType).is_err());
         let actual: String = configs.get(TableName).unwrap().into();
@@ -2363,8 +2982,7 @@ mod tests {
         unsafe {
             env::set_var(HUDI_CONF_DIR, hudi_conf_dir.as_os_str());
         }
-        let table = get_test_table_without_validation("table_props_partial").await;
-        let configs = table.hudi_configs;
+        let configs = get_test_configs("table_props_partial").await;
         assert!(configs.get(DatabaseName).is_err());
         assert!(configs.get(TableType).is_err());
         let actual: String = configs.get(TableName).unwrap().into();
@@ -2888,7 +3506,7 @@ mod tests {
             .unwrap();
         assert_eq!(m0.size, 440878);
         assert_eq!(m0.byte_size, 326703);
-        assert_eq!(m0.num_records, 458);
+        assert_eq!(m0.num_records, 2);
 
         let m1 = file_slice_1
             .base_file
@@ -2899,7 +3517,7 @@ mod tests {
             .unwrap();
         assert_eq!(m1.size, 440616);
         assert_eq!(m1.byte_size, 326509);
-        assert_eq!(m1.num_records, 458);
+        assert_eq!(m1.num_records, 2);
 
         let m2 = file_slice_2
             .base_file
@@ -2910,7 +3528,7 @@ mod tests {
             .unwrap();
         assert_eq!(m2.size, 440638);
         assert_eq!(m2.byte_size, 326525);
-        assert_eq!(m2.num_records, 458);
+        assert_eq!(m2.num_records, 2);
     }
 
     #[tokio::test]
@@ -3042,6 +3660,29 @@ mod tests {
         assert!(std::ptr::eq(initialized, cached));
     }
 
+    /// On a single-file-group table the latest base file is also the
+    /// estimator's sample, so its estimated row count must be exact.
+    #[tokio::test]
+    async fn test_get_file_slices_single_file_estimates_exact_num_records() {
+        let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
+        let table = Table::new(base_url.path()).await.unwrap();
+
+        let file_slices = table.get_file_slices(&ReadOptions::new()).await.unwrap();
+        assert_eq!(file_slices.len(), 1);
+        let metadata = file_slices[0]
+            .base_file
+            .as_ref()
+            .unwrap()
+            .file_metadata
+            .as_ref()
+            .unwrap();
+
+        let batches = table.read(&ReadOptions::new()).await.unwrap();
+        let actual_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(actual_rows, 4);
+        assert_eq!(metadata.num_records, actual_rows as i64);
+    }
+
     /// A write on the handle drops the footer sample taken before it.
     #[tokio::test]
     async fn test_write_drops_cached_estimator() {
@@ -3074,6 +3715,21 @@ mod tests {
 
         table.append([batch("b")]).await.unwrap();
         assert!(table.cached_estimator.get().is_none());
+    }
+
+    /// The sample carries the size its commit recorded for it, which is the
+    /// file's size on disk.
+    #[tokio::test]
+    async fn test_sample_base_file_recorded_size() -> Result<()> {
+        let base = SampleTable::V9TxnsNonpartMeta.path_to_cow();
+        let table = Table::new(&base).await?;
+        let ts = table.timeline.get_latest_commit_timestamp()?;
+        let (path, size) = table.sample_base_file_path_at_or_before(&ts).await.unwrap();
+        let on_disk = std::fs::metadata(std::path::Path::new(&base).join(&path))
+            .unwrap()
+            .len();
+        assert_eq!(size, Some(on_disk), "{path}");
+        Ok(())
     }
 
     /// Regression test: the slice fan-out honours
@@ -3319,6 +3975,28 @@ mod tests {
         // ...and it is a real time, which the integer decrement was not.
         crate::timeline::instant::Instant::parse_datetime(start, "UTC")
             .expect("the start bound must parse as an instant");
+    }
+
+    /// Resolution carries the window's end as given, which its re-expressed end
+    /// timestamp is not; options it did not produce are refused.
+    #[tokio::test]
+    async fn test_incremental_window_end_comes_only_from_resolution() {
+        use hudi_test::QuickstartTripsTable;
+
+        let table_path = QuickstartTripsTable::V9MorCompactedIncremental.path_to_mor_avro();
+        let table = Table::new(&table_path).await.unwrap();
+        let window = ReadOptions::new()
+            .with_query_type(QueryType::Incremental)
+            .with_start_timestamp("20260807223520000")
+            .with_end_timestamp("20260807223532000");
+
+        let prepared = table.prepare_reader_options(&window).unwrap();
+        assert_eq!(
+            Table::incremental_window_end(&prepared).unwrap(),
+            "20260807223532000"
+        );
+        assert_ne!(prepared.end_timestamp(), Some("20260807223532000"));
+        assert!(Table::incremental_window_end(&window).is_err());
     }
 
     /// The decrement steps in the time domain, so it never produces an
@@ -3679,6 +4357,45 @@ mod tests {
         assert!(bytes > 0);
     }
 
+    /// The table total is estimated file by file, so the per-file footer overhead
+    /// is taken out once per file rather than once for the whole table.
+    #[tokio::test]
+    async fn test_compute_table_stats_estimates_rows_per_base_file() {
+        let base_url = SampleTable::V9TxnsSimpleMeta.url_to_cow();
+        let table = Table::new(base_url.path()).await.unwrap();
+        let (estimated_rows, _) = table.compute_table_stats(None).await.unwrap();
+
+        let partition_schema = table.get_partition_schema().await.unwrap();
+        let pruner = PartitionPruner::new(&[], &partition_schema, &table.hudi_configs).unwrap();
+        let mdt = table.get_or_init_metadata_table().await.unwrap();
+        let valid = table.valid_instant_timestamps(mdt).await.unwrap();
+        let records = mdt
+            .fetch_files_partition_records(&pruner, &valid)
+            .await
+            .unwrap();
+        let reader = crate::file_group::base_file::parquet::ParquetBaseFileReader::new(
+            table.file_system_view.storage.clone(),
+        );
+        let mut num_files = 0_u64;
+        let mut actual_rows = 0_u64;
+        for record in records.values().filter(|r| !r.is_all_partitions()) {
+            for (name, _) in record.active_files_with_sizes() {
+                let path = format!("{}/{name}", record.key);
+                let footer = reader.get_parquet_metadata(&path).await.unwrap();
+                num_files += 1;
+                actual_rows += footer.file_metadata().num_rows() as u64;
+            }
+        }
+        // Each of these small files estimates to between one row and one more than it
+        // holds; subtracting the footer once for the whole table would instead count
+        // every other file's footer (about 437 KB each) as rows.
+        assert!(num_files > 1);
+        assert!(
+            (num_files..=actual_rows + num_files).contains(&estimated_rows),
+            "estimated {estimated_rows} rows for {num_files} files holding {actual_rows}"
+        );
+    }
+
     #[tokio::test]
     async fn test_compute_table_stats_returns_none_when_base_file_extension_does_not_match() {
         let base_url = SampleTable::V9TxnsSimpleMeta.url_to_cow();
@@ -3802,5 +4519,1565 @@ mod tests {
 
         let file_slices = table.get_file_slices(&ReadOptions::new()).await.unwrap();
         assert!(!file_slices.is_empty());
+    }
+
+    /// The rows of `batches` restricted to `columns`, each rendered as one
+    /// string and sorted, so two reads compare regardless of batch boundaries
+    /// and row order.
+    fn sorted_rows(batches: &[RecordBatch], columns: &[String]) -> Vec<String> {
+        use arrow::array::{Array, make_array};
+        use arrow::util::display::array_value_to_string;
+        let mut rows = Vec::new();
+        for batch in batches {
+            let arrays: Vec<_> = columns
+                .iter()
+                .map(|c| {
+                    let column = batch
+                        .column_by_name(c)
+                        .unwrap_or_else(|| panic!("column '{c}' missing from the read"))
+                        .clone();
+                    // Formatting a timestamp in a named zone such as "UTC" needs
+                    // arrow's chrono-tz, which a build without default features
+                    // leaves out, so the zone is dropped and the instant kept.
+                    match column.data_type() {
+                        DataType::Timestamp(unit, Some(_)) => make_array(
+                            column
+                                .to_data()
+                                .into_builder()
+                                .data_type(DataType::Timestamp(*unit, None))
+                                .build()
+                                .unwrap(),
+                        ),
+                        _ => column,
+                    }
+                })
+                .collect();
+            for i in 0..batch.num_rows() {
+                let row: Vec<String> = arrays
+                    .iter()
+                    .map(|a| array_value_to_string(a, i).unwrap())
+                    .collect();
+                rows.push(row.join("|"));
+            }
+        }
+        rows.sort();
+        rows
+    }
+
+    /// The table's columns a merge does not need on its own: not a meta field,
+    /// a record key or an ordering field. Projecting to these is what makes the
+    /// merge-on-read reader add its own columns back.
+    async fn columns_the_merge_does_not_need(table: &Table) -> Vec<String> {
+        let keys: Vec<String> = table
+            .hudi_configs
+            .try_get(HudiTableConfig::RecordKeyFields)
+            .unwrap()
+            .map(Into::into)
+            .unwrap_or_default();
+        let ordering: Vec<String> = table
+            .hudi_configs
+            .try_get(HudiTableConfig::OrderingFields)
+            .unwrap()
+            .map(Into::into)
+            .unwrap_or_default();
+        table
+            .get_schema()
+            .await
+            .unwrap()
+            .fields()
+            .iter()
+            .map(|f| f.name().to_string())
+            .filter(|n| !n.starts_with("_hoodie_") && !keys.contains(n) && !ordering.contains(n))
+            .collect()
+    }
+
+    async fn collect_stream(table: &Table, options: &ReadOptions) -> Vec<RecordBatch> {
+        use futures::StreamExt;
+        let mut stream = table.read_stream(options).await.unwrap();
+        let mut batches = Vec::new();
+        while let Some(batch) = stream.next().await {
+            batches.push(batch.unwrap());
+        }
+        batches
+    }
+
+    /// A projected merge-on-read read returns exactly what the full read
+    /// returns for the same columns, eagerly and streamed, though the reader
+    /// now reads only the projection plus the columns the merge needs. Covers
+    /// event-time and commit-time ordering, a delete block, and a column added
+    /// after the base file was written.
+    #[tokio::test]
+    async fn test_v2_projected_read_matches_the_full_read() {
+        use crate::config::read::HudiReadConfig;
+        use hudi_test::QuickstartTripsTable;
+
+        for fixture in [
+            QuickstartTripsTable::V8Trips8I3U1D,
+            QuickstartTripsTable::V9Mor8I4UCommitTime,
+            QuickstartTripsTable::V9MorNonpart3Commits,
+            QuickstartTripsTable::MorEvoAddCol,
+        ] {
+            let table = Table::new(&fixture.path_to_mor_avro()).await.unwrap();
+            let full_options = ReadOptions::new()
+                .with_hudi_option(HudiReadConfig::FileGroupReaderVersion.as_ref(), "2");
+            let full = table.read(&full_options).await.unwrap();
+
+            let candidates = columns_the_merge_does_not_need(&table).await;
+            assert!(
+                !candidates.is_empty(),
+                "{fixture:?} has no column to project"
+            );
+            let mut reversed = candidates.clone();
+            reversed.reverse();
+            for projection in [vec![candidates[0].clone()], reversed] {
+                let expected = sorted_rows(&full, &projection);
+                let options = full_options.clone().with_projection(projection.clone());
+
+                let eager = table.read(&options).await.unwrap();
+                assert_eq!(
+                    sorted_rows(&eager, &projection),
+                    expected,
+                    "{fixture:?} eager {projection:?}"
+                );
+
+                let streamed = collect_stream(&table, &options).await;
+                assert_eq!(
+                    sorted_rows(&streamed, &projection),
+                    expected,
+                    "{fixture:?} streamed {projection:?}"
+                );
+                for batch in eager.iter().chain(streamed.iter()) {
+                    let names: Vec<String> = batch
+                        .schema()
+                        .fields()
+                        .iter()
+                        .map(|f| f.name().to_string())
+                        .collect();
+                    assert_eq!(
+                        names, projection,
+                        "{fixture:?} keeps the projection's order"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Reads `table` projected to `projection`, eagerly and streamed, and checks
+    /// both return what `full` (the unprojected read with `options`) holds for
+    /// those columns.
+    async fn assert_projection_matches_full_read(
+        table: &Table,
+        options: &ReadOptions,
+        full: &[RecordBatch],
+        projection: &[String],
+        label: &str,
+    ) {
+        let expected = sorted_rows(full, projection);
+        let options = options.clone().with_projection(projection.to_vec());
+        let eager = table.read(&options).await.unwrap();
+        assert_eq!(
+            sorted_rows(&eager, projection),
+            expected,
+            "{label} eager {projection:?}"
+        );
+        let streamed = collect_stream(table, &options).await;
+        assert_eq!(
+            sorted_rows(&streamed, projection),
+            expected,
+            "{label} streamed {projection:?}"
+        );
+    }
+
+    /// A record from a partial-update block stays partial when it happens to
+    /// carry every projected column. `k1`'s second update holds only `ts` and `b`
+    /// and loses on ordering to its first, which holds `ts` and `a`; the fold
+    /// must still take `b` from the loser, so a read projected to `b` sees
+    /// `b-low`, not the base file's `b-init`. `k2` folds the other way round.
+    /// With the spill tier, a 1 KiB merge budget spills every record, so the
+    /// partial mark has to survive the round trip.
+    #[tokio::test]
+    async fn test_v2_projected_read_folds_a_partial_update_covering_the_projection() {
+        use crate::config::read::HudiReadConfig;
+        use hudi_test::QuickstartTripsTable;
+
+        let mut budgets: Vec<Vec<(&str, &str)>> = vec![vec![]];
+        if cfg!(feature = "spill-rocksdb") {
+            budgets.push(vec![("hoodie.memory.merge.max.size", "1024")]);
+        }
+        for budget in budgets {
+            let table = Table::new_with_options(
+                &QuickstartTripsTable::MorPartialUpdateEventTime.path_to_mor_avro(),
+                budget.clone(),
+            )
+            .await
+            .unwrap();
+            let options = ReadOptions::new()
+                .with_hudi_option(HudiReadConfig::FileGroupReaderVersion.as_ref(), "2");
+            let full = table.read(&options).await.unwrap();
+            let key = MetaField::RecordKey.as_ref().to_string();
+            assert_eq!(
+                sorted_rows(&full, &[key.clone(), "a".to_string(), "b".to_string()]),
+                vec!["k1|a-high|b-low", "k2|a-low|b-high"],
+                "{budget:?}"
+            );
+            for projection in [
+                vec!["b".to_string()],
+                vec![key.clone(), "b".to_string()],
+                vec![key.clone(), "a".to_string()],
+                vec![key.clone(), "a".to_string(), "b".to_string()],
+            ] {
+                assert_projection_matches_full_read(
+                    &table,
+                    &options,
+                    &full,
+                    &projection,
+                    "partial update",
+                )
+                .await;
+            }
+        }
+    }
+
+    /// `log`, a log file of Avro data blocks, with each block rewritten as an
+    /// HFile data block that keeps the block's header and its records' bytes.
+    async fn avro_log_as_hfile_log(dir: &std::path::Path, log: &str) -> Vec<u8> {
+        use crate::file_group::log_file::reader::LogFileReader;
+        use crate::file_group::log_file::writer::write_log_block;
+        use crate::file_group::log_file::{BlockMetadataKey, BlockType};
+        use apache_avro::types::Value;
+
+        let storage = Storage::new_with_base_url(
+            crate::storage::util::parse_uri(dir.to_str().unwrap()).unwrap(),
+        )
+        .unwrap();
+        let mut reader = LogFileReader::new(Arc::new(HudiConfigs::empty()), storage, log)
+            .await
+            .unwrap();
+        let mut rewritten = Vec::new();
+        for block in reader
+            .read_all_blocks_metadata_only_unbounded()
+            .await
+            .unwrap()
+        {
+            assert_eq!(block.block_type, BlockType::AvroData);
+            let schema =
+                apache_avro::Schema::parse_str(&block.header[&BlockMetadataKey::Schema]).unwrap();
+            // Content length, block version, record count, then each record
+            // behind its length.
+            let content = block
+                .resident_content
+                .expect("a small log file is resident");
+            let count = u32::from_be_bytes(content[12..16].try_into().unwrap());
+            let mut at = 16;
+            let mut entries = Vec::new();
+            for _ in 0..count {
+                let len = u32::from_be_bytes(content[at..at + 4].try_into().unwrap()) as usize;
+                let datum = content[at + 4..at + 4 + len].to_vec();
+                at += 4 + len;
+                let Value::Record(fields) =
+                    apache_avro::from_avro_datum(&schema, &mut datum.as_slice(), None).unwrap()
+                else {
+                    panic!("a log record is an Avro record");
+                };
+                let key = fields
+                    .into_iter()
+                    .find(|(name, _)| name == MetaField::RecordKey.as_ref())
+                    .map(|(_, value)| match value {
+                        Value::Union(_, inner) => *inner,
+                        other => other,
+                    });
+                let Some(Value::String(key)) = key else {
+                    panic!("a log record carries its record key");
+                };
+                entries.push((key, datum));
+            }
+            let hfile =
+                crate::hfile::HFileWriter::write(&entries, std::collections::BTreeMap::new())
+                    .unwrap();
+            rewritten.extend(write_log_block(BlockType::HfileData, block.header, &hfile));
+        }
+        rewritten
+    }
+
+    /// The fold of a partial update does not depend on the block format that
+    /// carries it. The two updates of the test above, rewritten as HFile data
+    /// blocks with the same headers and records, give the same full read, and
+    /// every projected read returns what the full read holds.
+    #[tokio::test]
+    async fn test_v2_projected_read_folds_a_partial_update_in_an_hfile_block() {
+        use crate::config::read::HudiReadConfig;
+        use hudi_test::QuickstartTripsTable;
+
+        fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+            std::fs::create_dir_all(to).unwrap();
+            for entry in std::fs::read_dir(from).unwrap() {
+                let entry = entry.unwrap();
+                let target = to.join(entry.file_name());
+                if entry.file_type().unwrap().is_dir() {
+                    copy_dir(&entry.path(), &target);
+                } else {
+                    std::fs::copy(entry.path(), target).unwrap();
+                }
+            }
+        }
+
+        let fixture = QuickstartTripsTable::MorPartialUpdateEventTime.path_to_mor_avro();
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("table");
+        copy_dir(std::path::Path::new(&fixture), &dir);
+        let logs: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".log."))
+            .collect();
+        assert_eq!(logs.len(), 2, "one log file per partial update");
+        for log in &logs {
+            let rewritten = avro_log_as_hfile_log(&dir, log).await;
+            std::fs::write(dir.join(log), rewritten).unwrap();
+        }
+
+        let table = Table::new(dir.to_str().unwrap()).await.unwrap();
+        let options = ReadOptions::new()
+            .with_hudi_option(HudiReadConfig::FileGroupReaderVersion.as_ref(), "2");
+        let full = table.read(&options).await.unwrap();
+        let key = MetaField::RecordKey.as_ref().to_string();
+        assert_eq!(
+            sorted_rows(&full, &[key.clone(), "a".to_string(), "b".to_string()]),
+            vec!["k1|a-high|b-low", "k2|a-low|b-high"]
+        );
+        for projection in [
+            vec!["b".to_string()],
+            vec![key.clone(), "b".to_string()],
+            vec![key.clone(), "a".to_string()],
+            vec![key.clone(), "a".to_string(), "b".to_string()],
+        ] {
+            assert_projection_matches_full_read(
+                &table,
+                &options,
+                &full,
+                &projection,
+                "partial update in an HFile block",
+            )
+            .await;
+        }
+    }
+
+    /// A projection over a slice merged by record position, over a table whose
+    /// record key is a composite of data columns with no meta fields, and an
+    /// empty projection (a row count) all return what the full read returns.
+    #[tokio::test]
+    async fn test_v2_projected_read_matches_the_full_read_for_other_merge_shapes() {
+        use crate::config::read::HudiReadConfig;
+        use hudi_test::{QuickstartTripsTable, SampleTable};
+
+        let v2 = ReadOptions::new()
+            .with_hudi_option(HudiReadConfig::FileGroupReaderVersion.as_ref(), "2");
+
+        let positions =
+            Table::new(&QuickstartTripsTable::MorLayoutDuplicateKeys.path_to_mor_avro())
+                .await
+                .unwrap();
+        let by_position = v2
+            .clone()
+            .with_hudi_option(HudiReadConfig::MergeUseRecordPositions.as_ref(), "true");
+        let full = positions.read(&by_position).await.unwrap();
+        let projection = vec![columns_the_merge_does_not_need(&positions).await[0].clone()];
+        assert_projection_matches_full_read(
+            &positions,
+            &by_position,
+            &full,
+            &projection,
+            "record positions",
+        )
+        .await;
+
+        let virtual_key = Table::new(&SampleTable::V9TxnsComplexNometa.path_to_mor_avro())
+            .await
+            .unwrap();
+        let full = virtual_key.read(&v2).await.unwrap();
+        let candidates = columns_the_merge_does_not_need(&virtual_key).await;
+        assert!(!candidates.is_empty());
+        assert_projection_matches_full_read(
+            &virtual_key,
+            &v2,
+            &full,
+            &candidates[..1],
+            "composite key without meta fields",
+        )
+        .await;
+
+        let trips = Table::new(&QuickstartTripsTable::V8Trips8I3U1D.path_to_mor_avro())
+            .await
+            .unwrap();
+        let full_rows: usize = trips
+            .read(&v2)
+            .await
+            .unwrap()
+            .iter()
+            .map(|b| b.num_rows())
+            .sum();
+        let count_only = v2.clone().with_projection(Vec::<String>::new());
+        let eager_rows: usize = trips
+            .read(&count_only)
+            .await
+            .unwrap()
+            .iter()
+            .map(|b| b.num_rows())
+            .sum();
+        let streamed_rows: usize = collect_stream(&trips, &count_only)
+            .await
+            .iter()
+            .map(|b| b.num_rows())
+            .sum();
+        assert_eq!((eager_rows, streamed_rows), (full_rows, full_rows));
+    }
+
+    /// The projection reaches the base file: a projected merge-on-read read
+    /// fetches fewer bytes than the full read of the same slices.
+    #[tokio::test]
+    async fn test_v2_projected_read_fetches_fewer_bytes() {
+        use crate::config::read::HudiReadConfig;
+        use crate::storage::counting::CountingObjectStore;
+        use crate::table::builder::TableBuilder;
+        use hudi_test::QuickstartTripsTable;
+        use object_store::local::LocalFileSystem;
+
+        let (store, counts) = CountingObjectStore::new(Arc::new(LocalFileSystem::new()));
+        let table =
+            TableBuilder::from_base_uri(&QuickstartTripsTable::V8Trips8I3U1D.path_to_mor_avro())
+                .with_object_store(store)
+                .build()
+                .await
+                .unwrap();
+        let options = ReadOptions::new()
+            .with_hudi_option(HudiReadConfig::FileGroupReaderVersion.as_ref(), "2");
+        let projection = vec![columns_the_merge_does_not_need(&table).await[0].clone()];
+
+        // Warm up anything a first read caches (schema, metadata table), so the
+        // two measured reads differ only in the columns they decode.
+        collect_stream(&table, &options).await;
+
+        let before = counts.bytes_read();
+        let full = collect_stream(&table, &options).await;
+        let full_bytes = counts.bytes_read() - before;
+
+        let before = counts.bytes_read();
+        let projected =
+            collect_stream(&table, &options.clone().with_projection(projection.clone())).await;
+        let projected_bytes = counts.bytes_read() - before;
+
+        assert_eq!(
+            sorted_rows(&projected, &projection),
+            sorted_rows(&full, &projection)
+        );
+        assert!(
+            projected_bytes < full_bytes,
+            "a projected read must fetch fewer bytes: projected {projected_bytes}, full {full_bytes}"
+        );
+    }
+
+    /// Row groups in a local parquet file, read straight from its footer.
+    fn local_row_groups(table: &Table, relative_path: &str) -> usize {
+        use parquet::file::reader::{FileReader, SerializedFileReader};
+        let file = std::fs::File::open(local_path(table, relative_path)).unwrap();
+        SerializedFileReader::new(file)
+            .unwrap()
+            .metadata()
+            .num_row_groups()
+    }
+
+    fn local_path(table: &Table, relative_path: &str) -> std::path::PathBuf {
+        std::path::PathBuf::from(table.base_url().path()).join(relative_path)
+    }
+
+    async fn drain(
+        stream: futures::stream::BoxStream<'static, Result<RecordBatch>>,
+    ) -> Vec<RecordBatch> {
+        use futures::TryStreamExt;
+        stream.try_collect().await.unwrap()
+    }
+
+    /// What one slice read sent to its base file, read with and without the
+    /// base file's size.
+    struct BaseFileRequests {
+        /// `(heads, gets)` with the size given.
+        with_size: (usize, usize),
+        /// `(heads, gets)` with the size looked up.
+        without_size: (usize, usize),
+        row_groups: usize,
+        sized_rows: Vec<String>,
+        looked_up_rows: Vec<String>,
+    }
+
+    /// Reads one slice of the wanted shape twice, with and without its base
+    /// file's size, counting the requests each read sends to the base file.
+    async fn base_file_requests(
+        fixture_path: &str,
+        options: ReadOptions,
+        want_logs: bool,
+    ) -> BaseFileRequests {
+        use crate::storage::counting::CountingObjectStore;
+        use crate::table::builder::TableBuilder;
+        use object_store::local::LocalFileSystem;
+
+        let (store, counts) = CountingObjectStore::new(Arc::new(LocalFileSystem::new()));
+        let table = TableBuilder::from_base_uri(fixture_path)
+            .with_object_store(store)
+            .build()
+            .await
+            .unwrap();
+        let slice = table
+            .get_file_slices(&options)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|s| s.base_file.is_some() && s.has_log_file() == want_logs)
+            .expect("the fixture has a slice of the wanted shape");
+        let path = slice.base_file_relative_path().unwrap().unwrap();
+        let logs: Vec<String> = slice
+            .log_files
+            .iter()
+            .map(|l| slice.log_file_relative_path(l).unwrap())
+            .collect();
+        let size = std::fs::metadata(local_path(&table, &path)).unwrap().len();
+        let projection = columns_the_merge_does_not_need(&table).await[..1].to_vec();
+        let options = options.with_projection(projection.clone());
+        let reader = table
+            .create_file_group_reader_with_options(Some(&options), Vec::<(String, String)>::new())
+            .await
+            .unwrap();
+
+        let before = counts.requests_to(&path);
+        let sized = drain(
+            reader
+                .read_file_slice_from_paths_stream_with_base_file_size(
+                    &path,
+                    Some(size),
+                    logs.clone(),
+                    &options,
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        let after = counts.requests_to(&path);
+        let with_size = (after.0 - before.0, after.1 - before.1);
+
+        let before = counts.requests_to(&path);
+        let looked_up = drain(
+            reader
+                .read_file_slice_from_paths_stream(&path, logs, &options)
+                .await
+                .unwrap(),
+        )
+        .await;
+        let after = counts.requests_to(&path);
+        let without_size = (after.0 - before.0, after.1 - before.1);
+
+        BaseFileRequests {
+            with_size,
+            without_size,
+            row_groups: local_row_groups(&table, &path),
+            sized_rows: sorted_rows(&sized, &projection),
+            looked_up_rows: sorted_rows(&looked_up, &projection),
+        }
+    }
+
+    /// A copy-on-write slice read opens its base file once: no size lookup when
+    /// the size is given, and one footer fetch, so the only other reads are the
+    /// projected column's chunks.
+    #[tokio::test]
+    async fn test_base_file_stream_fetches_the_footer_once() {
+        let fixture = hudi_test::SampleTable::V8Nonpartitioned.path_to_cow();
+        let BaseFileRequests {
+            with_size,
+            without_size,
+            row_groups,
+            sized_rows,
+            looked_up_rows,
+        } = base_file_requests(&fixture, ReadOptions::new(), false).await;
+        assert_eq!(with_size.0, 0, "a known size needs no metadata lookup");
+        assert_eq!(
+            without_size.0, 1,
+            "an unknown size costs one metadata lookup"
+        );
+        assert!(
+            with_size.1 <= 2 + row_groups,
+            "one footer fetch (two requests) plus one per row group, got {} gets for {row_groups} row groups",
+            with_size.1
+        );
+        assert_eq!(with_size.1, without_size.1);
+        assert_eq!(sized_rows, looked_up_rows);
+    }
+
+    /// A merging slice read opens its base file once too, through the
+    /// merge-on-read reader.
+    #[tokio::test]
+    async fn test_merging_stream_fetches_the_base_file_footer_once() {
+        use crate::config::read::HudiReadConfig;
+        use hudi_test::QuickstartTripsTable;
+
+        let fixture = QuickstartTripsTable::V8Trips8I3U1D.path_to_mor_avro();
+        let options = ReadOptions::new()
+            .with_hudi_option(HudiReadConfig::FileGroupReaderVersion.as_ref(), "2");
+        let BaseFileRequests {
+            with_size,
+            without_size,
+            row_groups,
+            sized_rows,
+            looked_up_rows,
+        } = base_file_requests(&fixture, options, true).await;
+        assert_eq!(with_size.0, 0, "a known size needs no metadata lookup");
+        assert_eq!(
+            without_size.0, 1,
+            "an unknown size costs one metadata lookup"
+        );
+        assert!(
+            with_size.1 <= 2 + row_groups * 2,
+            "one footer fetch (two requests) plus the merge's column chunks, got {} gets for {row_groups} row groups",
+            with_size.1
+        );
+        assert_eq!(sized_rows, looked_up_rows);
+    }
+
+    /// An incremental read narrows rows by `_hoodie_commit_time` after the
+    /// merge, so a projection without that column still gets it from the
+    /// reader and returns what the full incremental read returns.
+    #[tokio::test]
+    async fn test_v2_projected_incremental_read_matches_the_full_read() {
+        use crate::config::read::HudiReadConfig;
+        use hudi_test::QuickstartTripsTable;
+
+        let table = Table::new(&QuickstartTripsTable::V9MorCompactedIncremental.path_to_mor_avro())
+            .await
+            .unwrap();
+        let options = ReadOptions::new()
+            .with_hudi_option(HudiReadConfig::FileGroupReaderVersion.as_ref(), "2")
+            .with_query_type(QueryType::Incremental)
+            .with_start_timestamp("20260807223527000")
+            .with_end_timestamp("20260807223532000");
+        let full = table.read(&options).await.unwrap();
+        let projection = vec![columns_the_merge_does_not_need(&table).await[0].clone()];
+        let projected = table
+            .read(&options.clone().with_projection(projection.clone()))
+            .await
+            .unwrap();
+        let expected = sorted_rows(&full, &projection);
+        assert!(!expected.is_empty(), "the window must admit some rows");
+        assert_eq!(sorted_rows(&projected, &projection), expected);
+    }
+
+    fn slice_files(slices: &[FileSlice]) -> Vec<String> {
+        let mut files: Vec<String> = slices
+            .iter()
+            .map(|fs| {
+                let base = fs.base_file.as_ref().map(|b| b.file_name());
+                let logs: Vec<String> = fs.log_files.iter().map(|l| l.file_name()).collect();
+                format!("{}/{base:?}/{logs:?}", fs.partition_path)
+            })
+            .collect();
+        files.sort();
+        files
+    }
+
+    /// The storage requests of `plan`, recorded from when it starts.
+    async fn requests_of<T>(
+        recording: &crate::storage::recording::RecordingGuard,
+        plan: impl std::future::Future<Output = Result<T>>,
+    ) -> Result<(T, Vec<crate::storage::recording::Request>)> {
+        let start = std::time::Instant::now();
+        let planned = plan.await?;
+        let requests = recording
+            .log
+            .requests()
+            .into_iter()
+            .filter(|r| r.start >= start)
+            .collect();
+        Ok((planned, requests))
+    }
+
+    /// A plan of the whole table after another of the same snapshot, on the
+    /// handle or a clone of it, reads nothing from the metadata table and plans
+    /// the same slices.
+    #[tokio::test]
+    async fn a_later_plan_of_the_snapshot_reuses_the_metadata_table_read() -> Result<()> {
+        use crate::storage::recording::record_storage_requests;
+
+        let base_uri = SampleTable::V9TxnsNonpartMeta.path_to_cow_fresh();
+        let recording = record_storage_requests(std::time::Duration::from_millis(1), false);
+        let table = Table::new(&base_uri).await?;
+        let (first, first_requests) =
+            requests_of(&recording, table.get_file_slices(&ReadOptions::new())).await?;
+        let (second, second_requests) =
+            requests_of(&recording, table.get_file_slices(&ReadOptions::new())).await?;
+        let clone = table.clone();
+        let (third, third_requests) =
+            requests_of(&recording, clone.get_file_slices(&ReadOptions::new())).await?;
+        drop(recording);
+
+        let metadata_reads = |requests: &[crate::storage::recording::Request]| {
+            requests
+                .iter()
+                .filter(|r| r.path.contains("/.hoodie/metadata/"))
+                .count()
+        };
+        assert!(!first.is_empty());
+        assert!(metadata_reads(&first_requests) > 0, "{first_requests:#?}");
+        assert_eq!(metadata_reads(&second_requests), 0, "{second_requests:#?}");
+        assert_eq!(metadata_reads(&third_requests), 0, "{third_requests:#?}");
+        assert_eq!(slice_files(&second), slice_files(&first));
+        assert_eq!(slice_files(&third), slice_files(&first));
+        Ok(())
+    }
+
+    /// A later pruning plan of the snapshot whose filters cannot prune
+    /// partitions does not open the metadata table or read the `files`
+    /// partition again.
+    #[tokio::test]
+    async fn a_later_pruning_plan_does_not_reread_the_files_partition() -> Result<()> {
+        use crate::storage::recording::record_storage_requests;
+
+        let base_uri = SampleTable::V9TxnsSimpleMeta.path_to_cow_fresh();
+        let recording = record_storage_requests(std::time::Duration::from_millis(1), false);
+        let table = Table::new(&base_uri).await?;
+        let options = ReadOptions::new().with_filters([("txn_ts", ">=", "1700800000000")])?;
+        table.get_file_slices(&options).await?;
+        let (second, requests) = requests_of(&recording, table.get_file_slices(&options)).await?;
+        drop(recording);
+
+        assert!(
+            !requests
+                .iter()
+                .any(|r| r.path.contains("/.hoodie/metadata/files/")
+                    || r.path.ends_with("/.hoodie/metadata/.hoodie/timeline")),
+            "{requests:#?}"
+        );
+        let fresh = Table::new(&base_uri)
+            .await?
+            .get_file_slices(&options)
+            .await?;
+        assert_eq!(slice_files(&second), slice_files(&fresh));
+        Ok(())
+    }
+
+    /// A plan restricted to some partitions neither reuses nor replaces what
+    /// a whole-table plan read, and opens the metadata table while it reads
+    /// the schema.
+    #[tokio::test]
+    async fn a_partition_pruned_plan_reads_the_metadata_table_itself() -> Result<()> {
+        use crate::storage::recording::{RequestKind, record_storage_requests};
+
+        let base_uri = SampleTable::V9TxnsSimpleMeta.path_to_cow_fresh();
+        let recording = record_storage_requests(std::time::Duration::from_millis(50), false);
+        let table = Table::new(&base_uri).await?;
+        let whole = table.get_file_slices(&ReadOptions::new()).await?;
+        let cached = table
+            .cached_metadata_snapshot()
+            .expect("a whole-table plan");
+        let partition = whole[0].partition_path.clone();
+        let region = partition.strip_prefix("region=").unwrap();
+        let options = ReadOptions::new().with_filters([("region", "=", region)])?;
+        let (pruned, requests) = requests_of(&recording, table.get_file_slices(&options)).await?;
+        drop(recording);
+
+        assert!(
+            requests
+                .iter()
+                .any(|r| r.path.contains("/.hoodie/metadata/files/")),
+            "{requests:#?}"
+        );
+        let schema_reads: Vec<_> = requests
+            .iter()
+            .filter(|r| {
+                r.kind == RequestKind::Get
+                    && !r.path.contains("/.hoodie/metadata/")
+                    && r.path.ends_with(".commit")
+            })
+            .collect();
+        assert_eq!(schema_reads.len(), 1, "{requests:#?}");
+        assert!(
+            requests
+                .iter()
+                .filter(|r| r.path.ends_with("/.hoodie/metadata/.hoodie/timeline"))
+                .any(|m| schema_reads
+                    .iter()
+                    .any(|s| m.start < s.end && s.start < m.end)),
+            "{requests:#?}"
+        );
+        assert!(!pruned.is_empty());
+        assert!(pruned.iter().all(|fs| fs.partition_path == partition));
+        let fresh = Table::new(&base_uri)
+            .await?
+            .get_file_slices(&options)
+            .await?;
+        assert_eq!(slice_files(&pruned), slice_files(&fresh));
+        assert!(Arc::ptr_eq(
+            &cached,
+            &table.cached_metadata_snapshot().unwrap()
+        ));
+        Ok(())
+    }
+
+    /// A reload that lists a completed overwrite the cached read never saw, in
+    /// the data or the metadata table, misses the cache, though the overwrite
+    /// completed below the latest instant and so leaves the latest time and the
+    /// pending instants unchanged.
+    #[tokio::test]
+    async fn a_reload_listing_an_unseen_overwrite_misses_the_cache() -> Result<()> {
+        const OVERWRITE: &str = "20260307162454799";
+        fn move_overwrite(from: &std::path::Path, to: &std::path::Path) {
+            for entry in std::fs::read_dir(from).unwrap() {
+                let entry = entry.unwrap();
+                if entry.file_name().to_string_lossy().starts_with(OVERWRITE) {
+                    std::fs::rename(entry.path(), to.join(entry.file_name())).unwrap();
+                }
+            }
+        }
+
+        let base_uri = SampleTable::V9TxnsSimpleMeta.path_to_cow_fresh();
+        let timelines = [".hoodie/timeline", ".hoodie/metadata/.hoodie/timeline"]
+            .map(|dir| std::path::Path::new(&base_uri).join(dir));
+        let hidden = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        for (timeline, hidden) in timelines.iter().zip(&hidden) {
+            move_overwrite(timeline, hidden.path());
+        }
+        let mut table = Table::new(&base_uri).await?;
+        let before = table.get_file_slices(&ReadOptions::new()).await?;
+        assert!(
+            table.cached_metadata_snapshot().is_some(),
+            "the plan must list through the metadata table"
+        );
+        let (latest, pending) = (
+            table.timeline.listed.latest.clone(),
+            table.timeline.listed.pending.clone(),
+        );
+
+        for (timeline, hidden) in timelines.iter().zip(&hidden) {
+            move_overwrite(hidden.path(), timeline);
+        }
+        table.timeline.reload_completed_commits().await?;
+        assert_eq!(table.timeline.listed.latest, latest);
+        assert_eq!(table.timeline.listed.pending, pending);
+        let after = table.get_file_slices(&ReadOptions::new()).await?;
+        let fresh = Table::new(&base_uri)
+            .await?
+            .get_file_slices(&ReadOptions::new())
+            .await?;
+        assert_ne!(
+            slice_files(&before),
+            slice_files(&fresh),
+            "the overwrite must change the plan"
+        );
+        assert_eq!(slice_files(&after), slice_files(&fresh));
+        Ok(())
+    }
+
+    /// A write on the handle drops what its plans read from the metadata
+    /// table, so the next plan sees the write.
+    #[tokio::test]
+    async fn a_write_drops_the_metadata_table_read_of_earlier_plans() -> Result<()> {
+        use arrow_array::{Int64Array, RecordBatch, StringArray};
+        use arrow_schema::{DataType, Field, Schema};
+
+        let batch = |id: &str| {
+            RecordBatch::try_new(
+                Arc::new(Schema::new(vec![
+                    Field::new("id", DataType::Utf8, false),
+                    Field::new("value", DataType::Int64, false),
+                ])),
+                vec![
+                    Arc::new(StringArray::from(vec![id])),
+                    Arc::new(Int64Array::from(vec![1])),
+                ],
+            )
+            .unwrap()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        let mut table = Table::create(path)
+            .with_table_name("t")
+            .with_record_key_fields(["id"])
+            .create()
+            .await?;
+        table.append([batch("a")]).await?;
+        table.get_file_slices(&ReadOptions::new()).await?;
+        let read = Arc::downgrade(
+            &table
+                .cached_metadata_snapshot()
+                .expect("the plan must list through the metadata table"),
+        );
+
+        table.append([batch("b")]).await?;
+        assert!(read.upgrade().is_none(), "the write must drop the read");
+        let after = table.get_file_slices(&ReadOptions::new()).await?;
+        let fresh = Table::new(path)
+            .await?
+            .get_file_slices(&ReadOptions::new())
+            .await?;
+        assert_eq!(slice_files(&after), slice_files(&fresh));
+        Ok(())
+    }
+
+    /// The longest run of requests in `requests` each starting after the one
+    /// before it ended: the round trips a plan waits for one after another.
+    fn sequential_rounds(requests: &[crate::storage::recording::Request]) -> usize {
+        let mut by_end: Vec<_> = requests.iter().collect();
+        by_end.sort_by_key(|r| r.end);
+        let mut rounds = 0;
+        let mut last_end = None;
+        for request in by_end {
+            if last_end.is_none_or(|end| request.start >= end) {
+                rounds += 1;
+                last_end = Some(request.end);
+            }
+        }
+        rounds
+    }
+
+    /// A cold plan through the metadata table reads what does not depend on
+    /// another read alongside it: the metadata table opens while the schema is
+    /// read, the row-count sample's footer is read while the metadata table is,
+    /// the `files` partition is listed without listing the others, and its
+    /// slice's base file is read with its log files, at the size its listing
+    /// gave.
+    #[tokio::test]
+    async fn cold_plan_reads_independent_files_concurrently() -> Result<()> {
+        use crate::storage::recording::{Request, RequestKind, record_storage_requests};
+
+        let base_uri = SampleTable::V9TxnsNonpartMeta.path_to_cow_fresh();
+        let recording = record_storage_requests(std::time::Duration::from_millis(50), false);
+        let table = Table::new(&base_uri).await?;
+        let plan_start = std::time::Instant::now();
+        let file_slices = table.get_file_slices(&ReadOptions::new()).await?;
+        let plan: Vec<Request> = recording
+            .log
+            .requests()
+            .into_iter()
+            .filter(|r| r.start >= plan_start)
+            .collect();
+        drop(recording);
+
+        assert!(!file_slices.is_empty());
+        assert!(
+            table.cached_metadata_table.initialized() && table.cached_estimator.initialized(),
+            "the plan must list through the metadata table and sample a footer"
+        );
+
+        let matching = |kind: RequestKind, wanted: &dyn Fn(&str) -> bool| -> Vec<&Request> {
+            plan.iter()
+                .filter(|r| r.kind == kind && wanted(&r.path))
+                .collect()
+        };
+        let overlap = |a: &[&Request], b: &[&Request]| {
+            a.iter()
+                .any(|x| b.iter().any(|y| x.start < y.end && y.start < x.end))
+        };
+        let commit = matching(RequestKind::Get, &|p| p.ends_with(".commit"));
+        let mdt_properties = matching(RequestKind::Get, &|p| {
+            p.ends_with(".hoodie/metadata/.hoodie/hoodie.properties")
+        });
+        let footer = matching(RequestKind::Get, &|p| {
+            !p.contains("/.hoodie/") && p.ends_with(".parquet")
+        });
+        let mdt_reads: Vec<&Request> = plan
+            .iter()
+            .filter(|r| r.path.contains("/.hoodie/metadata/"))
+            .collect();
+        let hfile = matching(RequestKind::Get, &|p| p.ends_with(".hfile"));
+        let mdt_logs = matching(RequestKind::Get, &|p| {
+            p.contains("/.hoodie/metadata/files/.files-")
+        });
+        let mdt_partition_listings = matching(RequestKind::List, &|p| {
+            p.contains(".hoodie/metadata") && !p.contains(".hoodie/metadata/.hoodie")
+        });
+
+        assert!(overlap(&commit, &mdt_properties), "{plan:#?}");
+        assert!(overlap(&footer, &mdt_reads), "{plan:#?}");
+        // The `files` partition is listed directly, not found by listing them all.
+        assert_eq!(mdt_partition_listings.len(), 1, "{plan:#?}");
+        assert!(
+            mdt_partition_listings[0]
+                .path
+                .ends_with(".hoodie/metadata/files")
+        );
+        // ... while the metadata table opens, which the listing does not need.
+        assert!(
+            overlap(&mdt_partition_listings, &mdt_properties),
+            "{plan:#?}"
+        );
+        // The sample's footer is read at the size its commit recorded, without
+        // first asking the store for it. The count catches a size lookup only
+        // because the recorder logs a HEAD as a `Get`: one would make it three.
+        let sampled: std::collections::HashSet<&str> =
+            footer.iter().map(|r| r.path.as_str()).collect();
+        assert_eq!(sampled.len(), 1, "{plan:#?}");
+        assert_eq!(footer.len(), 2, "{plan:#?}");
+        assert_eq!(hfile.len(), 1, "{plan:#?}");
+        assert!(overlap(&hfile, &mdt_logs), "{plan:#?}");
+        let rounds = sequential_rounds(&plan);
+        assert!(rounds <= 5, "{rounds} sequential rounds: {plan:#?}");
+        Ok(())
+    }
+
+    /// A plan that may prune with the metadata table's `column_stats` lists that
+    /// partition and `files` once each, while the metadata table opens, and its
+    /// reads take those listings: the plan matches one whose reads list the
+    /// partitions themselves.
+    #[tokio::test]
+    async fn a_pruning_plan_lists_metadata_partitions_while_the_metadata_table_opens() -> Result<()>
+    {
+        use crate::config::read::HudiReadConfig;
+        use crate::expr::filter::from_str_tuples;
+        use crate::storage::recording::{Request, RequestKind, record_storage_requests};
+        use crate::table::fs_view::MetadataListing;
+        use hudi_test::TableFormat;
+
+        /// The base files of `slices`: a plan that prunes with `column_stats`
+        /// reads base files only.
+        fn slice_files(slices: &[FileSlice]) -> Vec<String> {
+            let mut files: Vec<String> = slices
+                .iter()
+                .filter_map(|fs| {
+                    let base = fs.base_file.as_ref()?;
+                    Some(format!("{}/{}", fs.partition_path, base.file_name()))
+                })
+                .collect();
+            files.sort();
+            files
+        }
+
+        /// The plan with every metadata partition listed by the read that needs it.
+        async fn plan_without_listings(
+            table: &Table,
+            filters: &[Filter],
+        ) -> Result<Vec<FileSlice>> {
+            let timestamp = table.timeline.get_latest_commit_timestamp()?;
+            let timeline_view = table.timeline.create_view_as_of(&timestamp).await?;
+            let partition_schema = table.get_partition_schema().await?;
+            let table_schema = table.get_schema_with_meta_fields().await?;
+            let partition_pruner =
+                PartitionPruner::new(filters, &partition_schema, table.hudi_configs.as_ref())?;
+            let file_pruner = FilePruner::new(filters, &table_schema, &partition_schema)?;
+            let mdt = table.metadata_table_now().await?;
+            let valid_instants = table.valid_instant_timestamps(&mdt).await?;
+            let files = mdt
+                .fetch_files_partition_records(&partition_pruner, &valid_instants)
+                .await?;
+            table
+                .file_system_view
+                .get_file_slices(
+                    &partition_pruner,
+                    &file_pruner,
+                    &table_schema,
+                    &timeline_view,
+                    Some(MetadataListing {
+                        table: &mdt,
+                        valid_instants: &valid_instants,
+                        files: &files,
+                        column_stats: None,
+                    }),
+                    None,
+                )
+                .await
+        }
+
+        let txn_ts = ("txn_ts", ">=", "1700800000000");
+        let snapshot = ReadOptions::new();
+        let read_optimized = ReadOptions::new()
+            .with_hudi_option(HudiReadConfig::UseReadOptimizedMode.as_ref(), "true");
+        for (sample, format, read, filters) in [
+            (
+                SampleTable::V9TxnsSimpleMeta,
+                TableFormat::Cow,
+                &snapshot,
+                vec![txn_ts],
+            ),
+            (
+                SampleTable::V9TxnsSimpleMeta,
+                TableFormat::Cow,
+                &snapshot,
+                vec![txn_ts, ("region", "!=", "eu")],
+            ),
+            (
+                SampleTable::V9TxnsSimpleMeta,
+                TableFormat::MorAvro,
+                &read_optimized,
+                vec![txn_ts],
+            ),
+            (
+                SampleTable::V9TxnsNonpartMeta,
+                TableFormat::Cow,
+                &snapshot,
+                vec![("txn_ts", ">=", "1700650000000")],
+            ),
+        ] {
+            let filters_desc = format!("{sample:?} {format:?} {filters:?}");
+            let base_uri = sample.path_fresh(format);
+            let recording = record_storage_requests(std::time::Duration::from_millis(50), false);
+            let table = Table::new(&base_uri).await?;
+            let options = read.clone().with_filters(filters.clone())?;
+            let plan_start = std::time::Instant::now();
+            let file_slices = table.get_file_slices(&options).await?;
+            let plan: Vec<Request> = recording
+                .log
+                .requests()
+                .into_iter()
+                .filter(|r| r.start >= plan_start)
+                .collect();
+            drop(recording);
+
+            let listings_of = |partition: &str| -> Vec<&Request> {
+                let dir = format!(".hoodie/metadata/{partition}");
+                plan.iter()
+                    .filter(|r| r.kind == RequestKind::List && r.path.ends_with(&dir))
+                    .collect()
+            };
+            let files_listings = listings_of("files");
+            let column_stats_listings = listings_of("column_stats");
+            assert_eq!(files_listings.len(), 1, "{filters_desc}: {plan:#?}");
+            assert_eq!(column_stats_listings.len(), 1, "{filters_desc}: {plan:#?}");
+            assert!(
+                plan.iter().any(|r| r.kind == RequestKind::Get
+                    && r.path.contains("/.hoodie/metadata/column_stats/")),
+                "the plan must prune with column_stats: {filters_desc}: {plan:#?}"
+            );
+            let mdt_properties: Vec<&Request> = plan
+                .iter()
+                .filter(|r| {
+                    r.path
+                        .ends_with(".hoodie/metadata/.hoodie/hoodie.properties")
+                })
+                .collect();
+            assert!(
+                files_listings
+                    .iter()
+                    .chain(&column_stats_listings)
+                    .all(|l| mdt_properties
+                        .iter()
+                        .any(|p| l.start < p.end && p.start < l.end)),
+                "{filters_desc}: {plan:#?}"
+            );
+
+            let unfiltered = table.get_file_slices(read).await?;
+            assert!(
+                !file_slices.is_empty() && file_slices.len() < unfiltered.len(),
+                "the filters must prune some files but not all: {filters_desc}"
+            );
+            let expected =
+                plan_without_listings(&table, &from_str_tuples(filters.clone())?).await?;
+            assert_eq!(
+                slice_files(&file_slices),
+                slice_files(&expected),
+                "{filters_desc}"
+            );
+        }
+        Ok(())
+    }
+
+    /// The base and log file names of `slices`, sorted, to compare two plans.
+    fn plan_file_names(slices: &[FileSlice]) -> Vec<String> {
+        let mut names: Vec<String> = slices
+            .iter()
+            .flat_map(|fs| {
+                fs.base_file
+                    .iter()
+                    .map(|b| b.file_name())
+                    .chain(fs.log_files.iter().map(|l| l.file_name()))
+            })
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// A failed early `files` listing leaves the read to list the partition
+    /// itself, and the plan is the one an unfailed listing gives.
+    #[tokio::test]
+    async fn a_plan_lists_files_again_when_the_early_listing_fails() -> Result<()> {
+        use crate::storage::recording::{
+            RequestKind, record_storage_requests_failing_first_list_of,
+        };
+
+        let base_uri = SampleTable::V9TxnsNonpartMeta.path_to_cow();
+        let recording = record_storage_requests_failing_first_list_of(
+            std::time::Duration::ZERO,
+            ".hoodie/metadata/files",
+        );
+        let table = Table::new(&base_uri).await?;
+        let file_slices = table.get_file_slices(&ReadOptions::new()).await?;
+        let files_listings = recording
+            .log
+            .requests()
+            .into_iter()
+            .filter(|r| r.kind == RequestKind::List && r.path.ends_with(".hoodie/metadata/files"))
+            .count();
+        drop(recording);
+
+        assert!(table.cached_metadata_table.initialized());
+        assert_eq!(files_listings, 2, "the failed early listing and the read's");
+        let expected = Table::new(&base_uri)
+            .await?
+            .get_file_slices(&ReadOptions::new())
+            .await?;
+        assert!(!expected.is_empty());
+        assert_eq!(plan_file_names(&file_slices), plan_file_names(&expected));
+        Ok(())
+    }
+
+    /// An early `files` listing that finds the partition empty, as one taken
+    /// while the metadata table is rebuilt can, is listed again rather than read
+    /// as an empty table.
+    #[tokio::test]
+    async fn an_empty_early_files_listing_is_listed_again() -> Result<()> {
+        fn files_of(
+            records: &HashMap<String, crate::metadata::table::records::FilesPartitionRecord>,
+        ) -> Vec<String> {
+            let mut files: Vec<String> = records
+                .iter()
+                .flat_map(|(key, record)| record.files.keys().map(move |f| format!("{key}/{f}")))
+                .collect();
+            files.sort();
+            files
+        }
+
+        let table = Table::new(&SampleTable::V9TxnsNonpartMeta.path_to_cow()).await?;
+        let mdt = table.metadata_table_now().await?;
+        let valid_instants = table.valid_instant_timestamps(&mdt).await?;
+        let partition_pruner = PartitionPruner::empty();
+        let expected = mdt
+            .fetch_files_partition_records(&partition_pruner, &valid_instants)
+            .await?;
+        let from_empty_listing = mdt
+            .fetch_files_partition_records_listed(
+                &partition_pruner,
+                &valid_instants,
+                Some(Vec::new()),
+            )
+            .await?;
+        assert!(!files_of(&expected).is_empty());
+        assert_eq!(files_of(&from_empty_listing), files_of(&expected));
+        Ok(())
+    }
+
+    /// With the metadata table enabled but no partition declared, the metadata
+    /// table does not open and the plan lists storage, so it does not list
+    /// `files` ahead of a read that will not take the listing.
+    #[tokio::test]
+    async fn a_plan_without_declared_metadata_partitions_does_not_list_files() -> Result<()> {
+        use crate::storage::recording::{RequestKind, record_storage_requests};
+
+        let base_uri = SampleTable::V9TxnsNonpartMeta.path_to_cow_fresh();
+        let properties_path = std::path::Path::new(&base_uri).join(".hoodie/hoodie.properties");
+        let properties: String = std::fs::read_to_string(&properties_path)
+            .unwrap()
+            .lines()
+            .filter(|line| !line.starts_with("hoodie.table.metadata.partitions"))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        std::fs::write(&properties_path, properties).unwrap();
+
+        let recording = record_storage_requests(std::time::Duration::ZERO, false);
+        let table = Table::new_with_options(
+            &base_uri,
+            [(HudiTableConfig::MetadataTableEnabled.as_ref(), "true")],
+        )
+        .await?;
+        assert!(table.is_metadata_table_enabled());
+        assert!(table.get_metadata_table_partitions().is_empty());
+        let file_slices = table.get_file_slices(&ReadOptions::new()).await?;
+        let files_listings = recording
+            .log
+            .requests()
+            .into_iter()
+            .filter(|r| r.kind == RequestKind::List && r.path.ends_with(".hoodie/metadata/files"))
+            .count();
+        drop(recording);
+
+        assert!(!file_slices.is_empty());
+        assert_eq!(files_listings, 0);
+        Ok(())
+    }
+
+    /// A plan whose read cannot prune with `column_stats` does not list it: one
+    /// filtered only on partition columns, `_hoodie_partition_path` under a
+    /// timestamp-based key generator among them, or one over non-Parquet base
+    /// files.
+    #[tokio::test]
+    async fn a_plan_that_cannot_prune_with_column_stats_does_not_list_it() -> Result<()> {
+        use crate::storage::recording::{Request, RequestKind, record_storage_requests};
+
+        for (sample, filter) in [
+            (SampleTable::V9TxnsSimpleMeta, ("region", "!=", "eu")),
+            (
+                SampleTable::V9TimebasedkeygenNonhivestyle,
+                (MetaField::PartitionPath.as_ref(), "!=", "x"),
+            ),
+            (SampleTable::V9LanceTxnsSimple, ("txn_ts", ">=", "0")),
+        ] {
+            let recording = record_storage_requests(std::time::Duration::from_millis(50), false);
+            let table = Table::new(&sample.path_to_cow_fresh()).await?;
+            let options = ReadOptions::new().with_filters([filter])?;
+            let plan_start = std::time::Instant::now();
+            let file_slices = table.get_file_slices(&options).await?;
+            let plan: Vec<Request> = recording
+                .log
+                .requests()
+                .into_iter()
+                .filter(|r| r.start >= plan_start)
+                .collect();
+            drop(recording);
+
+            assert!(!file_slices.is_empty(), "{sample:?}");
+            assert!(
+                plan.iter()
+                    .any(|r| r.kind == RequestKind::List
+                        && r.path.ends_with(".hoodie/metadata/files")),
+                "the plan must list through the metadata table: {sample:?}: {plan:#?}"
+            );
+            assert!(
+                !plan
+                    .iter()
+                    .any(|r| r.path.contains(".hoodie/metadata/column_stats")),
+                "{sample:?}: {plan:#?}"
+            );
+        }
+        Ok(())
+    }
+
+    /// A table whose schema history the reader refuses stops planning once the
+    /// refusal is known, rather than finishing the plan it would discard.
+    #[tokio::test]
+    async fn a_refused_schema_history_drops_the_plan_in_flight() -> Result<()> {
+        use crate::storage::recording::{Request, record_storage_requests};
+
+        let base_uri = SampleTable::V6SchemaOnReadRename.path_to_cow_fresh();
+        let recording = record_storage_requests(std::time::Duration::from_millis(50), false);
+        let table = Table::new(&base_uri).await?;
+        let plan_start = std::time::Instant::now();
+        let err = table
+            .get_file_slices(&ReadOptions::new())
+            .await
+            .unwrap_err();
+        // Only reads that complete are recorded; the dropped ones are not.
+        let plan: Vec<Request> = recording
+            .log
+            .requests()
+            .into_iter()
+            .filter(|r| r.start >= plan_start)
+            .collect();
+        drop(recording);
+
+        assert!(matches!(err, CoreError::Unsupported(_)), "{err}");
+        // The history check's own two rounds: list `.hoodie/.schema`, then read
+        // the latest schema commit. Finishing the plan takes four more.
+        assert_eq!(sequential_rounds(&plan), 2, "{plan:#?}");
+        Ok(())
+    }
+
+    /// A plan that fails on its filters returns once the schema is read, rather
+    /// than after the metadata table opens alongside it.
+    #[tokio::test]
+    async fn a_plan_with_an_invalid_filter_fails_without_waiting_for_the_metadata_table()
+    -> Result<()> {
+        use crate::storage::recording::{Request, record_storage_requests};
+
+        let base_uri = SampleTable::V9TxnsNonpartMeta.path_to_cow_fresh();
+        let recording = record_storage_requests(std::time::Duration::from_millis(50), false);
+        let table = Table::new(&base_uri).await?;
+        let options = ReadOptions::new().with_filters([("no_such_field", "=", "1")])?;
+        let plan_start = std::time::Instant::now();
+        let err = table.get_file_slices(&options).await.unwrap_err();
+        // Only reads that complete are recorded; the dropped ones are not.
+        let plan: Vec<Request> = recording
+            .log
+            .requests()
+            .into_iter()
+            .filter(|r| r.start >= plan_start)
+            .collect();
+        drop(recording);
+
+        assert!(err.to_string().contains("no_such_field"), "{err}");
+        let rounds = sequential_rounds(&plan);
+        assert_eq!(rounds, 1, "{plan:#?}");
+        Ok(())
+    }
+
+    /// A plan that prunes with the metadata table's `column_stats` reads that
+    /// partition without waiting for the `files` partition, since only looking
+    /// the files up in it needs the files.
+    #[tokio::test]
+    async fn a_pruning_plan_reads_column_stats_with_the_files_partition() -> Result<()> {
+        use crate::storage::recording::{Request, RequestKind, record_storage_requests};
+
+        let base_uri = SampleTable::V9TxnsSimpleMeta.path_to_cow_fresh();
+        let recording = record_storage_requests(std::time::Duration::from_millis(50), false);
+        let table = Table::new(&base_uri).await?;
+        let options = ReadOptions::new().with_filters([("txn_ts", ">=", "1700800000000")])?;
+        let plan_start = std::time::Instant::now();
+        let file_slices = table.get_file_slices(&options).await?;
+        let plan: Vec<Request> = recording
+            .log
+            .requests()
+            .into_iter()
+            .filter(|r| r.start >= plan_start)
+            .collect();
+        drop(recording);
+
+        let unfiltered = table.get_file_slices(&ReadOptions::new()).await?;
+        assert!(
+            !file_slices.is_empty() && file_slices.len() < unfiltered.len(),
+            "the filter must prune some files but not all"
+        );
+        let reads = |dir: &str| -> Vec<&Request> {
+            plan.iter()
+                .filter(|r| r.kind == RequestKind::Get && r.path.contains(dir))
+                .collect()
+        };
+        let files = reads("/.hoodie/metadata/files/");
+        let column_stats = reads("/.hoodie/metadata/column_stats/");
+        assert!(!files.is_empty() && !column_stats.is_empty(), "{plan:#?}");
+        // The column_stats read does not wait for the files read: it starts
+        // before any files read finishes. Its bases are read one at a time, so
+        // a later base can start after a files read ends.
+        let first_start = |reads: &[&Request]| reads.iter().map(|r| r.start).min();
+        let first_end = |reads: &[&Request]| reads.iter().map(|r| r.end).min();
+        assert!(first_start(&column_stats) < first_end(&files), "{plan:#?}");
+        // The stats read pruned the plan: no data file footer was read for it.
+        // Only the row-estimate sample reads one file's footer.
+        let data_files_read: HashSet<&str> = plan
+            .iter()
+            .filter(|r| {
+                r.kind == RequestKind::Get
+                    && !r.path.contains("/.hoodie/")
+                    && r.path.ends_with(".parquet")
+            })
+            .map(|r| r.path.as_str())
+            .collect();
+        assert!(
+            unfiltered.len() > 2 && data_files_read.len() <= 1,
+            "{data_files_read:?}: {plan:#?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_stats_read_is_dropped_when_no_file_is_kept() -> Result<()> {
+        use futures::FutureExt;
+        use futures::future::{pending, ready};
+
+        let record = |name: &str| HashMap::from([(name.to_string(), 0u8)]);
+        // Nothing kept: the stats read is not awaited.
+        let (files, stats) = files_with_stats(
+            ready(Ok(HashMap::<String, u8>::new())),
+            pending::<Result<Option<u8>>>(),
+        )
+        .now_or_never()
+        .expect("the stats read must not be awaited")?;
+        assert!(files.is_empty() && stats.is_none());
+        // Files kept: the stats read is awaited, whichever finishes first.
+        let (files, stats) = files_with_stats(ready(Ok(record("p"))), ready(Ok(Some(1u8)))).await?;
+        assert_eq!((files.len(), stats), (1, Some(1)));
+        let slow_files = async {
+            tokio::task::yield_now().await;
+            Ok(record("p"))
+        };
+        let (_, stats) = files_with_stats(slow_files, ready(Ok(Some(2u8)))).await?;
+        assert_eq!(stats, Some(2));
+        // A failed files read fails without waiting on the stats read.
+        let failed = files_with_stats(
+            ready(Err::<HashMap<String, u8>, _>(CoreError::MetadataTable(
+                "boom".into(),
+            ))),
+            pending::<Result<Option<u8>>>(),
+        )
+        .now_or_never()
+        .expect("the stats read must not be awaited");
+        assert!(failed.is_err());
+        Ok(())
+    }
+
+    /// A read filtered on a record key fences its record index lookup with the
+    /// plan's snapshot valid-instant set: after the plan, the lookup lists the
+    /// `record_index` partition and the metadata timeline its bases are fenced
+    /// by, and no data timeline. The read returns the key's row.
+    #[tokio::test]
+    async fn a_key_read_looks_up_the_record_index_without_listing_the_data_timeline() -> Result<()>
+    {
+        use crate::storage::recording::{RequestKind, record_storage_requests};
+        use arrow_array::{Int64Array, RecordBatch, StringArray};
+        use arrow_schema::{DataType, Field, Schema};
+
+        let recording = record_storage_requests(std::time::Duration::from_millis(1), false);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        let mut table = Table::create(path)
+            .with_table_name("t")
+            .with_record_key_fields(["id"])
+            .with_option("hoodie.parquet.small.file.limit", "0")
+            .create()
+            .await?;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Utf8, false),
+            Field::new("value", DataType::Int64, false),
+        ]));
+        for group in 0..3 {
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(StringArray::from(
+                        (0..10)
+                            .map(|i| format!("k{:02}", group + 3 * i))
+                            .collect::<Vec<_>>(),
+                    )),
+                    Arc::new(Int64Array::from_iter_values(0..10)),
+                ],
+            )
+            .unwrap();
+            table.append([batch]).await?;
+        }
+
+        let handle = Table::new(path).await?;
+        let start = std::time::Instant::now();
+        let batches = handle
+            .read(&ReadOptions::new().with_filters([("id", "=", "k04")])?)
+            .await?;
+        let ids: Vec<String> = batches
+            .iter()
+            .flat_map(|b| {
+                b.column_by_name("id")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.unwrap().to_string())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(ids, ["k04"]);
+
+        let lists: Vec<_> = recording
+            .log
+            .requests()
+            .into_iter()
+            .filter(|r| r.kind == RequestKind::List && r.start >= start)
+            .collect();
+        let lookup_start = lists
+            .iter()
+            .filter(|r| r.path.ends_with(".hoodie/metadata/record_index"))
+            .map(|r| r.start)
+            .min()
+            .expect("the read looks up the record index");
+        let lookup_lists: Vec<&str> = lists
+            .iter()
+            .filter(|r| r.start >= lookup_start)
+            .map(|r| r.path.as_str())
+            .collect();
+        assert_eq!(lookup_lists.len(), 2, "{lookup_lists:?}");
+        assert!(
+            lookup_lists.iter().all(|p| !p.ends_with(".hoodie/timeline")
+                || p.ends_with(".hoodie/metadata/.hoodie/timeline")),
+            "{lookup_lists:?}"
+        );
+        Ok(())
     }
 }

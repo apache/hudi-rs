@@ -87,6 +87,10 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Rust unit tests with coverage report
         run: make coverage-xml
+      # Coverage is complete. Drop the linked test executables before the
+      # uninstrumented doctest build, keeping dependency libraries for the cache.
+      - name: Remove coverage test binaries
+        run: find target/debug/deps -maxdepth 1 -type f -perm -100 ! -name '*.*' -delete
       # Tarpaulin runs lib, bin and integration test targets only, not doctests.
       - name: Rust doctests
         run: make test-rust-doc

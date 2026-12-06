@@ -90,8 +90,7 @@ pub(crate) fn assemble_file_groups(
 /// * `completion_time_view` - View to look up completion timestamps.
 /// * `estimator` - Optional [FileStatsEstimator] used to populate `byte_size`
 ///   and `num_records` on each base file. When `None`, those fields stay at 0.
-///   `size` is populated from `HoodieWriteStat::file_size_in_bytes` only when
-///   the write stat path identifies the base file.
+///   `size` is populated from [`HoodieWriteStat::base_file_size`].
 pub(crate) fn file_groups_from_commit_metadata_with_estimator<V: CompletionTimeView>(
     commit_metadata: &Map<String, Value>,
     completion_time_view: &V,
@@ -152,21 +151,7 @@ pub(crate) fn file_groups_from_commit_metadata_with_estimator<V: CompletionTimeV
         let mut base_file = BaseFile::from_str(&base_file_name)?;
         base_file.set_completion_time(completion_time_view);
 
-        let path_file_name = write_stat
-            .path
-            .as_deref()
-            .and_then(|path| Path::new(path).file_name())
-            .and_then(|name| name.to_str());
-        let write_stat_size_is_for_base_file = path_file_name == Some(base_file_name.as_str());
-
-        // Populate FileMetadata only when the write-stat size belongs to the base
-        // file. MOR delta commits can have `baseFile` set while `path` and
-        // `fileSizeInBytes` describe a newly written log file.
-        if let Some(file_size) = write_stat
-            .file_size_in_bytes
-            .filter(|s| write_stat_size_is_for_base_file && *s > 0)
-        {
-            let size = file_size as u64;
+        if let Some(size) = write_stat.base_file_size(&base_file_name) {
             let (byte_size, num_records) = estimator.map(|e| e.estimate(size)).unwrap_or((0, 0));
             base_file.file_metadata = Some(FileMetadata {
                 name: base_file_name,
@@ -295,8 +280,7 @@ pub(crate) fn file_groups_from_files_partition_records<V: CompletionTimeView>(
                 })?;
 
                 log_file.set_completion_time(completion_time_view);
-                // Skip the file if the commit that wrote it never completed.
-                if !completion_time_view.is_committed(&log_file.timestamp) {
+                if !log_file.is_readable(completion_time_view) {
                     continue;
                 }
                 if file_size > 0 {
@@ -792,7 +776,7 @@ mod tests {
                 .unwrap();
             assert_eq!(m.size, 4096);
             assert_eq!(m.byte_size, 10240); // 4096 * 2.5
-            assert_eq!(m.num_records, 40); // 4096 / 100
+            assert_eq!(m.num_records, 41); // 4096 / 100, rounded
         }
 
         #[test]

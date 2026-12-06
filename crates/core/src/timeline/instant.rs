@@ -25,6 +25,17 @@ use chrono::{DateTime, Local, NaiveDateTime, TimeZone, Timelike, Utc};
 use std::cmp::Ordering;
 use std::str::FromStr;
 
+/// Java `HoodieTimeline.INIT_INSTANT_TS`.
+pub(crate) const INIT_INSTANT_TS: &str = "00000000000000";
+
+/// Java `HoodieTimeline.METADATA_BOOTSTRAP_INSTANT_TS`, the instant of a
+/// METADATA_ONLY bootstrap's skeleton base files.
+pub(crate) const METADATA_BOOTSTRAP_INSTANT_TS: &str = "00000000000001";
+
+/// Java `HoodieTimeline.FULL_BOOTSTRAP_INSTANT_TS`, the instant of a
+/// FULL_RECORD bootstrap's base files.
+pub(crate) const FULL_BOOTSTRAP_INSTANT_TS: &str = "00000000000002";
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Action {
     Commit,
@@ -50,6 +61,9 @@ pub enum Action {
     ///
     /// [`DEFAULT_LOADING_ACTIONS`]: crate::timeline::DEFAULT_LOADING_ACTIONS
     Compaction,
+    /// A clean, which deletes file slices older than its earliest commit to
+    /// retain. Not a commit, so it is loaded only by a caller that names it.
+    Clean,
 }
 
 impl FromStr for Action {
@@ -63,6 +77,7 @@ impl FromStr for Action {
             "rollback" => Ok(Action::Rollback),
             "restore" => Ok(Action::Restore),
             "compaction" => Ok(Action::Compaction),
+            "clean" => Ok(Action::Clean),
             _ => Err(CoreError::Timeline(format!("Invalid action: {s}"))),
         }
     }
@@ -77,6 +92,7 @@ impl AsRef<str> for Action {
             Action::Rollback => "rollback",
             Action::Restore => "restore",
             Action::Compaction => "compaction",
+            Action::Clean => "clean",
         }
     }
 }
@@ -246,8 +262,11 @@ impl Instant {
     /// has to map them somewhere; epoch 0/1/2 ms places them before every real
     /// instant and in the same order as the 17-character forms the metadata
     /// table writes for the same purpose.
-    const BOOTSTRAP_INSTANT_TIMES: [&'static str; 3] =
-        ["00000000000000", "00000000000001", "00000000000002"];
+    const BOOTSTRAP_INSTANT_TIMES: [&'static str; 3] = [
+        INIT_INSTANT_TS,
+        METADATA_BOOTSTRAP_INSTANT_TS,
+        FULL_BOOTSTRAP_INSTANT_TS,
+    ];
 
     fn validate_timestamp(timestamp: &str) -> Result<()> {
         if !matches!(timestamp.len(), 14 | 17) {
@@ -757,6 +776,7 @@ mod tests {
             Action::Rollback,
             Action::Restore,
             Action::Compaction,
+            Action::Clean,
         ] {
             let suffix = action.as_ref();
             assert_eq!(

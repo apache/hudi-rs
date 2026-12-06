@@ -43,13 +43,11 @@ pub(super) async fn mor_file_locations(
         .collect())
 }
 
-/// Locations by requested key: a key stored in several partitions resolves
-/// per requested partition.
-async fn mor_key_locations(
-    table: &Table,
-    keys: &[HoodieKey],
-) -> Result<HashMap<HoodieKey, MorFileLocation>> {
-    let slices = table.get_file_slices(&ReadOptions::new()).await?;
+/// Base file and creation instant of each latest slice, by partition and file id.
+type SliceFiles = HashMap<(String, String), (Option<String>, String)>;
+
+async fn latest_slice_files(table: &Table) -> Result<SliceFiles> {
+    let slices = table.plan_file_slices(&ReadOptions::new()).await?;
     let mut slices_by_file_id = HashMap::with_capacity(slices.len());
     for slice in slices {
         slices_by_file_id.insert(
@@ -60,33 +58,70 @@ async fn mor_key_locations(
             ),
         );
     }
+    Ok(slices_by_file_id)
+}
 
+/// `None` when the file group has no latest slice, as for a stale index entry
+/// (group replaced, row gone): callers treat the copy as absent, so an
+/// incoming record inserts instead of erroring.
+fn mor_location(
+    partition_path: &str,
+    file_id: &str,
+    slices: &SliceFiles,
+) -> Option<MorFileLocation> {
+    let (base_file_path, base_instant) =
+        slices.get(&(partition_path.to_string(), file_id.to_string()))?;
+    Some(MorFileLocation {
+        file_id: file_id.to_string(),
+        partition_path: partition_path.to_string(),
+        base_file_path: base_file_path.clone(),
+        base_instant: base_instant.clone(),
+    })
+}
+
+/// Locations by requested key: a key stored in several partitions resolves
+/// per requested partition.
+async fn mor_key_locations(
+    table: &Table,
+    keys: &[HoodieKey],
+) -> Result<HashMap<HoodieKey, MorFileLocation>> {
+    let slices = latest_slice_files(table).await?;
     let tagged = crate::index::for_table_checked(table)
         .await
         .tag_location(table, keys)
         .await?;
-    let mut locations = HashMap::with_capacity(tagged.len());
-    for (key, location) in tagged {
-        if let Some(location) = location {
-            // Stale index entry (group replaced, row gone): treat as absent
-            // so the incoming record inserts instead of erroring.
-            let Some((base_file_path, base_instant)) =
-                slices_by_file_id.get(&(location.partition_path.clone(), location.file_id.clone()))
-            else {
-                continue;
-            };
-            locations.insert(
-                key,
-                MorFileLocation {
-                    file_id: location.file_id,
-                    partition_path: location.partition_path,
-                    base_file_path: base_file_path.clone(),
-                    base_instant: base_instant.clone(),
-                },
-            );
-        }
-    }
-    Ok(locations)
+    Ok(tagged
+        .into_iter()
+        .filter_map(|(key, location)| {
+            let location = location?;
+            let location = mor_location(&location.partition_path, &location.file_id, &slices)?;
+            Some((key, location))
+        })
+        .collect())
+}
+
+/// Every stored copy each key names, as a delete must reach all of them.
+async fn mor_stored_copies(
+    table: &Table,
+    keys: &[HoodieKey],
+) -> Result<HashMap<HoodieKey, Vec<MorFileLocation>>> {
+    let slices = latest_slice_files(table).await?;
+    let copies = crate::index::for_table_checked(table)
+        .await
+        .stored_copies(table, keys)
+        .await?;
+    Ok(copies
+        .into_iter()
+        .map(|(key, locations)| {
+            let locations = locations
+                .into_iter()
+                .filter_map(|location| {
+                    mor_location(&location.partition_path, &location.file_id, &slices)
+                })
+                .collect();
+            (key, locations)
+        })
+        .collect())
 }
 
 pub(super) async fn mor_upsert_batches(
@@ -134,7 +169,7 @@ pub(super) async fn mor_upsert_batches(
     let mut moved_candidates: HashMap<String, Vec<String>> = HashMap::new();
     let mut mor_slice_by_file_id: HashMap<String, crate::file_group::file_slice::FileSlice> =
         HashMap::new();
-    for slice in table.get_file_slices(&ReadOptions::new()).await? {
+    for slice in table.plan_file_slices(&ReadOptions::new()).await? {
         mor_slice_by_file_id.insert(slice.file_id().to_string(), slice);
     }
     for (index, key) in incoming_keys.iter().enumerate() {
@@ -586,6 +621,7 @@ pub(super) async fn mor_upsert_batches(
         crate::write::MetadataTableUpdates {
             files: files_mdt,
             record_index: rli_entries,
+            record_index_inserts: Vec::new(),
             column_stats: stats_updates,
             replaced_paths: Vec::new(),
         },
@@ -640,26 +676,49 @@ pub(super) async fn mor_delete_keys(
             "delete requires at least one record key".to_string(),
         ));
     }
-    let locations = mor_key_locations(table, delete_keys).await?;
-    // Each stored copy a requested key resolves to is deleted once. A key
-    // requested in a partition it is not stored in matches nothing, as on COW.
+    let copies = mor_stored_copies(table, delete_keys).await?;
+    mor_delete_copies(table, delete_keys, &copies).await
+}
+
+/// Deletes each matched row's key only from the file group the row was read
+/// from: a filter on a non-key column selects rows, so other stored copies of
+/// the key stay.
+pub(super) async fn mor_delete_rows(
+    table: &mut Table,
+    rows: &[(HoodieKey, String)],
+) -> Result<WriteResult> {
+    let slices = latest_slice_files(table).await?;
+    let mut copies: HashMap<HoodieKey, Vec<MorFileLocation>> = HashMap::new();
+    for (key, file_id) in rows {
+        if let Some(location) = mor_location(&key.partition_path, file_id, &slices) {
+            copies.entry(key.clone()).or_default().push(location);
+        }
+    }
+    let keys = rows.iter().map(|(key, _)| key.clone()).collect::<Vec<_>>();
+    mor_delete_copies(table, &keys, &copies).await
+}
+
+/// Writes one delete log block per file group holding a copy in `copies`.
+async fn mor_delete_copies(
+    table: &mut Table,
+    delete_keys: &[HoodieKey],
+    copies: &HashMap<HoodieKey, Vec<MorFileLocation>>,
+) -> Result<WriteResult> {
+    // Each stored copy a requested key resolves to is deleted once.
     let mut grouped: HashMap<(String, String), (&MorFileLocation, Vec<HoodieKey>)> = HashMap::new();
     let mut seen = HashSet::new();
     for key in delete_keys {
-        let Some(location) = locations.get(key) else {
-            continue;
-        };
-        if (key.partition_path.is_empty() || key.partition_path == location.partition_path)
-            && seen.insert((&key.record_key, &location.partition_path, &location.file_id))
-        {
-            grouped
-                .entry((location.partition_path.clone(), location.file_id.clone()))
-                .or_insert_with(|| (location, Vec::new()))
-                .1
-                .push(HoodieKey {
-                    record_key: key.record_key.clone(),
-                    partition_path: location.partition_path.clone(),
-                });
+        for location in copies.get(key).into_iter().flatten() {
+            if seen.insert((&key.record_key, &location.partition_path, &location.file_id)) {
+                grouped
+                    .entry((location.partition_path.clone(), location.file_id.clone()))
+                    .or_insert_with(|| (location, Vec::new()))
+                    .1
+                    .push(HoodieKey {
+                        record_key: key.record_key.clone(),
+                        partition_path: location.partition_path.clone(),
+                    });
+            }
         }
     }
     if grouped.is_empty() {
@@ -763,6 +822,7 @@ pub(super) async fn mor_delete_keys(
         crate::write::MetadataTableUpdates {
             files: files_mdt,
             record_index,
+            record_index_inserts: Vec::new(),
             column_stats: Vec::new(),
             replaced_paths: Vec::new(),
         },
@@ -821,8 +881,8 @@ pub(super) async fn moved_keys_rejected_by_event_time(
         let old_keys = keys(&old, MetaField::RecordKey.as_ref())?;
         let wanted: HashSet<&String> = moved_keys.iter().collect();
         let (Some(old_ordering), Some(new_ordering)) = (
-            old.column_by_name(ordering_field),
-            incoming.column_by_name(ordering_field),
+            nested_column(&old, ordering_field)?,
+            nested_column(incoming, ordering_field)?,
         ) else {
             continue;
         };

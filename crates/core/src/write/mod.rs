@@ -36,6 +36,8 @@ pub(crate) mod markers;
 pub(crate) mod metadata;
 mod metadata_compaction;
 mod rewrite;
+mod variant;
+pub use variant::AppendOptions;
 pub(crate) mod rollback;
 pub(crate) mod sizing;
 
@@ -72,6 +74,7 @@ use crate::schema::delete::{
 use crate::storage::Storage;
 use crate::table::partition::PARTITION_METAFIELD_PREFIX;
 use crate::timeline::instant::{Action, Instant};
+use crate::util::concurrency::AbortOnDrop;
 
 /// Write `.hoodie_partition_metadata` if missing (required for Spark FS partition listing).
 pub(crate) async fn ensure_partition_metadata(
@@ -165,6 +168,13 @@ pub(crate) fn strip_meta_columns(
     batch.project(&keep).map_err(CoreError::ArrowError)
 }
 
+fn table_version(table: &crate::table::Table) -> isize {
+    table
+        .hudi_configs
+        .get(crate::config::table::HudiTableConfig::TableVersion)
+        .map_or(0, isize::from)
+}
+
 /// Normalizes caller batches at a public write entry point.
 ///
 /// Meta columns are dropped as in a non-prepped Java write, since the writer
@@ -175,17 +185,31 @@ pub(crate) fn strip_meta_columns(
 /// of the table agrees, which a reader taking each file's own schema needs in
 /// order to combine them.
 pub(crate) fn normalize_for_write(
+    table: &crate::table::Table,
     batches: &[arrow_array::RecordBatch],
 ) -> Result<Vec<arrow_array::RecordBatch>> {
-    batches.iter().map(normalize_write_batch).collect()
+    let version = table_version(table);
+    batches
+        .iter()
+        .map(|batch| normalize_write_batch(batch, version))
+        .collect()
 }
 
 pub(crate) fn normalize_write_batch(
     batch: &arrow_array::RecordBatch,
+    version: isize,
 ) -> Result<arrow_array::RecordBatch> {
     use arrow_schema::Field;
     let batch = strip_meta_columns(batch)?;
     let source = batch.schema();
+    for (field, column) in source.fields().iter().zip(batch.columns()) {
+        if version < 9 && crate::schema::variant::contains_variant(field) {
+            return Err(CoreError::Unsupported(
+                "Variant writes require table version 9".into(),
+            ));
+        }
+        variant::validate(field, column)?;
+    }
     let read_back = crate::schema::resolver::avro_json_to_arrow_schema(
         &append::arrow_schema_to_avro_json(&source)?,
     )?;
@@ -325,27 +349,6 @@ pub(crate) async fn run_write_tasks<T: Send + 'static>(
         .into_iter()
         .map(|r| r.unwrap_or_else(|| Err(CoreError::Write("write task vanished".to_string()))))
         .collect()
-}
-
-/// Aborts the spawned task when dropped. The task stops at its next await;
-/// work it already handed to the blocking pool still runs to completion.
-struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
-
-impl<T> Drop for AbortOnDrop<T> {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
-impl<T> std::future::Future for AbortOnDrop<T> {
-    type Output = std::result::Result<T, tokio::task::JoinError>;
-
-    fn poll(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Self::Output> {
-        std::pin::Pin::new(&mut self.0).poll(cx)
-    }
 }
 
 /// Output of one parquet base-file or log-file write task.
@@ -553,6 +556,9 @@ pub(crate) struct MetadataTableUpdates {
     /// `files` partition entries as (partition path, file name, size, is_deleted).
     pub files: Vec<(String, String, i64, bool)>,
     pub record_index: Vec<crate::metadata::table::encode::RecordIndexEntry>,
+    /// Record index puts grouped by the file their keys were written to. A
+    /// write sends its puts through this or through `record_index`, not both.
+    pub record_index_inserts: Vec<metadata::RecordIndexInserts>,
     pub column_stats: Vec<metadata::StatsFileUpdate>,
     /// Base files this write replaced or rewrote. The column stats update
     /// leaves them out of its partition_stats scan; they stay listed in the
@@ -706,11 +712,14 @@ pub(crate) async fn complete_write(
                     .await?,
                 );
             }
-            if crate::index::is_record_index_enabled(table) && !updates.record_index.is_empty() {
+            if crate::index::is_record_index_enabled(table)
+                && (!updates.record_index.is_empty() || !updates.record_index_inserts.is_empty())
+            {
                 let stats = metadata::update_record_index(
                     storage.as_ref(),
                     instant,
                     std::mem::take(&mut updates.record_index),
+                    std::mem::take(&mut updates.record_index_inserts),
                     write_task_parallelism(table),
                     codec,
                 )
@@ -935,7 +944,7 @@ mod tests {
                 .collect::<Vec<_>>(),
         );
         let batch = arrow_array::RecordBatch::new_empty(std::sync::Arc::new(schema));
-        let normalized = normalize_write_batch(&batch).unwrap().schema();
+        let normalized = normalize_write_batch(&batch, 9).unwrap().schema();
         for ((_, expected), field) in cases.iter().zip(normalized.fields()) {
             assert_eq!(field.data_type(), expected, "{}", field.name());
         }
@@ -967,7 +976,7 @@ mod tests {
         )
         .unwrap();
 
-        let normalized = normalize_write_batch(&batch).unwrap();
+        let normalized = normalize_write_batch(&batch, 9).unwrap();
         let field = normalized.schema().field(1).clone();
         assert_eq!(field.data_type(), &list_of("element", DataType::Float32));
         assert_eq!(field.metadata(), &field_metadata);
@@ -983,9 +992,9 @@ mod tests {
         assert_eq!(first.values(), &[1.0, 2.0]);
 
         // A batch without lists, or already normalized, comes back unchanged.
-        assert_eq!(normalize_write_batch(&normalized).unwrap(), normalized);
+        assert_eq!(normalize_write_batch(&normalized, 9).unwrap(), normalized);
         let ids = batch.project(&[0]).unwrap();
-        assert_eq!(normalize_write_batch(&ids).unwrap(), ids);
+        assert_eq!(normalize_write_batch(&ids, 9).unwrap(), ids);
     }
 
     /// CPU-bound tasks run on the runtime's workers, not the awaiting thread,

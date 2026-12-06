@@ -35,6 +35,7 @@ use crate::error::CoreError;
 use crate::file_group::FileGroup;
 use crate::file_group::builder::replaced_file_groups_from_replace_commit;
 use crate::file_group::reader_v2::reader_context::CompletionGateInputs;
+use crate::metadata::clean::CleanMetadata;
 use crate::schema::resolver::{
     resolve_avro_schema_from_commit_metadata, resolve_data_schema_from_commit_metadata,
 };
@@ -42,14 +43,14 @@ use crate::statistics::estimator::FileStatsEstimator;
 use crate::storage::Storage;
 use crate::timeline::builder::TimelineBuilder;
 use crate::timeline::instant::{Action, State};
-use crate::timeline::loader::TimelineLoader;
+use crate::timeline::loader::{PrelistedTimeline, TimelineLoader};
 use crate::timeline::selector::TimelineSelector;
 use crate::timeline::view::TimelineView;
 use arrow_schema::Schema;
 use instant::Instant;
 
 use serde_json::{Map, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fmt::Debug;
 use std::sync::Arc;
 
@@ -82,11 +83,46 @@ pub struct Timeline {
     /// instant can still carry blocks appended by a later instant that never
     /// completed, and only the instant's state can tell.
     pub(crate) pending_instants: HashSet<String>,
+    /// Request timestamps of compactions that are scheduled and have not
+    /// completed (requested or inflight).
+    ///
+    /// Kept apart from [`Self::pending_instants`] and the archival boundary
+    /// because those feed the log-block gate, which Java's
+    /// `BaseHoodieLogRecordReader` builds from `getCommitsTimeline()`, and a
+    /// pending compaction is not on that timeline.
+    pub(crate) pending_compactions: HashSet<String>,
+    /// The listing [`Self::completed_commits`] came from, as the metadata
+    /// table's valid-instant set needs it: pending instants of every action,
+    /// completed rollbacks and restores, and the latest instant time listed.
+    /// Each listing is a new allocation, so its identity tells listings apart.
+    pub(crate) listed: Arc<ListedInstants>,
+}
+
+/// What a read of the metadata table takes from the data timeline, read from
+/// the same listing as [`Timeline::completed_commits`] so that the read sees
+/// the metadata table as of the snapshot the handle opened on.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ListedInstants {
+    /// Request times of instants of any action with no completed file, unlike
+    /// [`Timeline::pending_instants`], which covers only
+    /// [`DEFAULT_LOADING_ACTIONS`].
+    pub pending: HashSet<String>,
+    /// Completed rollback and restore instants.
+    pub rollbacks_and_restores: Vec<Instant>,
+    /// The greatest requested or completion time listed, across every action.
+    /// An instant created after the listing sorts above it.
+    pub latest: Option<String>,
+    /// The latest completed clean, which bounds how far back time travel can
+    /// read.
+    pub latest_clean: Option<Instant>,
+    /// [`Self::latest_clean`]'s earliest commit to retain, decoded once: a
+    /// DataFusion scan plans more than once per query.
+    pub retained_by_latest_clean: Arc<tokio::sync::OnceCell<Option<String>>>,
 }
 
 pub const EARLIEST_START_TIMESTAMP: &str = "19700101000000000";
 
-/// The actions a read loads from the timeline.
+/// The actions a read takes its commits from.
 ///
 /// Narrowing this is no longer only a listing decision: `Timeline::completion_gate_inputs`
 /// derives the log scan's committed set from these, so an action that completes outside this
@@ -95,8 +131,29 @@ pub const EARLIEST_START_TIMESTAMP: &str = "19700101000000000";
 /// action that writes such blocks (compaction completes as `commit`, clustering as
 /// `replacecommit`, log compaction as `deltacommit`), which is also the set Java's gate is
 /// built from via `getCommitsTimeline()`.
+///
+/// The listing of the active timeline also loads [`Action::Compaction`] for
+/// the pending compactions, which `Timeline::set_active_instants` keeps out of
+/// the gate's inputs.
 pub const DEFAULT_LOADING_ACTIONS: &[Action] =
     &[Action::Commit, Action::DeltaCommit, Action::ReplaceCommit];
+
+/// Selects the active timeline in every state: the instants of
+/// [`DEFAULT_LOADING_ACTIONS`] plus the pending compactions.
+fn active_instants_selector(hudi_configs: Arc<HudiConfigs>) -> Result<TimelineSelector> {
+    let actions: Vec<Action> = DEFAULT_LOADING_ACTIONS
+        .iter()
+        .cloned()
+        .chain([Action::Compaction])
+        .collect();
+    TimelineSelector::actions_in_range(
+        &actions,
+        &[State::Requested, State::Inflight, State::Completed],
+        hudi_configs,
+        None,
+        None,
+    )
+}
 
 impl Timeline {
     pub(crate) fn new(
@@ -113,34 +170,74 @@ impl Timeline {
             completed_commits: Vec::new(),
             earliest_active_instant: None,
             pending_instants: HashSet::new(),
+            listed: Arc::default(),
+            pending_compactions: HashSet::new(),
         }
     }
 
+    /// Builds the timeline and loads its active instants, using `prelisted`
+    /// in place of listing the active timeline when it covers the same
+    /// directory (see [`TimelineLoader::list_active_files_with`]).
     pub(crate) async fn new_from_storage(
         hudi_configs: Arc<HudiConfigs>,
-        storage_options: Arc<HashMap<String, String>>,
+        storage: Arc<Storage>,
+        prelisted: Option<PrelistedTimeline>,
     ) -> Result<Self> {
-        let storage = Storage::new(storage_options.clone(), hudi_configs.clone())?;
         let mut timeline = TimelineBuilder::new(hudi_configs, storage).build().await?;
         // Every state, not just completed: one listing then yields both the
         // completed commits and the archival boundary. See
         // `Timeline::earliest_active_instant` for why the boundary needs the
         // pending ones.
-        let selector = TimelineSelector::actions_in_range(
-            DEFAULT_LOADING_ACTIONS,
-            &[State::Requested, State::Inflight, State::Completed],
-            timeline.hudi_configs.clone(),
+        let selector = active_instants_selector(timeline.hudi_configs.clone())?;
+        let all_active = timeline.load_active_listing(&selector, prelisted).await?;
+        timeline.set_active_instants(all_active);
+        Ok(timeline)
+    }
+
+    /// The active instants `selector` admits, from one listing that also sets
+    /// [`Self::listed`].
+    async fn load_active_listing(
+        &mut self,
+        selector: &TimelineSelector,
+        prelisted: Option<PrelistedTimeline>,
+    ) -> Result<Vec<Instant>> {
+        let files = self.active_loader.list_active_files_with(prelisted).await?;
+        let rollbacks_and_restores = TimelineSelector::actions_in_range(
+            &[Action::Rollback, Action::Restore],
+            &[State::Completed],
+            self.hudi_configs.clone(),
             None,
             None,
         )?;
-        let all_active = timeline.load_instants(&selector, false).await?;
-        timeline.set_active_instants(all_active);
-        Ok(timeline)
+        let cleans = TimelineSelector::actions_in_range(
+            &[Action::Clean],
+            &[State::Completed],
+            self.hudi_configs.clone(),
+            None,
+            None,
+        )?;
+        self.listed = Arc::new(ListedInstants {
+            pending: TimelineLoader::pending_instant_times(&files),
+            rollbacks_and_restores: TimelineLoader::instants_from_files(
+                &files,
+                &rollbacks_and_restores,
+                false,
+            ),
+            latest: TimelineLoader::latest_instant_time(&files),
+            latest_clean: TimelineLoader::instants_from_files(&files, &cleans, true)
+                .into_iter()
+                .next(),
+            retained_by_latest_clean: Arc::default(),
+        });
+        Ok(TimelineLoader::instants_from_files(&files, selector, false))
     }
 
     /// Set the completed commits, the pending instants and the archival
     /// boundary from one listing of the active timeline in every state.
     fn set_active_instants(&mut self, all_active: Vec<Instant>) {
+        let (compactions, all_active): (Vec<Instant>, Vec<Instant>) = all_active
+            .into_iter()
+            .partition(|instant| instant.action == Action::Compaction);
         self.earliest_active_instant = all_active
             .iter()
             .map(|instant| instant.timestamp.clone())
@@ -158,6 +255,13 @@ impl Timeline {
             .map(|instant| instant.timestamp.clone())
             .collect();
         self.pending_instants = pending
+            .into_iter()
+            .map(|instant| instant.timestamp)
+            .filter(|timestamp| !completed_times.contains(timestamp))
+            .collect();
+        // A completed compaction is listed as a `commit` and also keeps its
+        // `compaction` requested and inflight files.
+        self.pending_compactions = compactions
             .into_iter()
             .map(|instant| instant.timestamp)
             .filter(|timestamp| !completed_times.contains(timestamp))
@@ -192,8 +296,10 @@ impl Timeline {
     /// Separate from [`Self::pending_instants`], which this deliberately does
     /// not widen: that field also feeds [`Self::completion_gate_inputs`], where
     /// a wider inflight set would start rejecting log blocks the gate admits
-    /// today. The metadata table's valid-instant set is the one caller that
-    /// needs Java's whole-timeline view.
+    /// today. Listed afresh, for a write and for a read that has to tell
+    /// whether an instant pending when the handle opened has completed since;
+    /// a read otherwise takes the set from the listing the handle opened on,
+    /// [`ListedInstants::pending`].
     pub(crate) async fn all_pending_instant_times(&self) -> Result<HashSet<String>> {
         self.active_loader.list_pending_instant_times().await
     }
@@ -207,14 +313,8 @@ impl Timeline {
         // kept the old one would leave newly-archived instants neither in the
         // completed set nor below the boundary — read as uncommitted, silently
         // hiding their file groups from this handle's later reads and writes.
-        let selector = TimelineSelector::actions_in_range(
-            DEFAULT_LOADING_ACTIONS,
-            &[State::Requested, State::Inflight, State::Completed],
-            self.hudi_configs.clone(),
-            None,
-            None,
-        )?;
-        let all_active = self.load_instants(&selector, false).await?;
+        let selector = active_instants_selector(self.hudi_configs.clone())?;
+        let all_active = self.load_active_listing(&selector, None).await?;
         self.set_active_instants(all_active);
         Ok(())
     }
@@ -416,7 +516,62 @@ impl Timeline {
             excludes,
             &self.hudi_configs,
             self.earliest_active_instant.clone(),
-        ))
+        )
+        .with_pending_compactions(self.pending_compactions.clone()))
+    }
+
+    /// Refuse a time-travel timestamp the latest completed clean may have
+    /// deleted data for, as Java's `TimelineUtils.validateTimestampAsOf` does.
+    ///
+    /// The bound is the clean's earliest commit to retain. A clean that records
+    /// none (`KEEP_LATEST_FILE_VERSIONS`) bounds the timestamp by the active
+    /// timeline's first completed commit instead. Without the check a read at a
+    /// cleaned instant skips every file group the clean emptied and returns the
+    /// rest as if it were the whole table.
+    ///
+    /// The clean comes from the listing the handle opened on, so the check and
+    /// the plan it guards see the same timeline.
+    pub(crate) async fn validate_timestamp_as_of(&self, timestamp: &str) -> Result<()> {
+        let Some(clean) = &self.listed.latest_clean else {
+            return Ok(());
+        };
+        let retained = self
+            .listed
+            .retained_by_latest_clean
+            .get_or_try_init(|| async {
+                self.load_instant_bytes(clean)
+                    .await
+                    .and_then(|bytes| CleanMetadata::from_avro_bytes(&bytes))
+                    .map(|metadata| metadata.earliest_commit_to_retain().map(str::to_string))
+                    .map_err(|e| {
+                        CoreError::Timeline(format!(
+                            "Failed to read clean instant {}: {e}",
+                            clean.timestamp
+                        ))
+                    })
+            })
+            .await?;
+        match retained.as_deref() {
+            Some(retained) if timestamp < retained => Err(CoreError::InvalidValue(format!(
+                "Cleaner cleaned up the timestamp of interest: '{timestamp}' is earlier than \
+                 '{retained}', the earliest commit retained by clean {}. Please ensure \
+                 sufficient commits are retained with the cleaner for a time travel query \
+                 to work.",
+                clean.timestamp
+            ))),
+            Some(_) => Ok(()),
+            None => match self.completed_commits.first() {
+                Some(first) if timestamp < first.timestamp.as_str() => {
+                    Err(CoreError::InvalidValue(format!(
+                        "Please ensure sufficient commits are retained (uncleaned and \
+                         un-archived) for a time travel query to work: '{timestamp}' is \
+                         earlier than the first active commit '{}'.",
+                        first.timestamp
+                    )))
+                }
+                _ => Ok(()),
+            },
+        }
     }
 
     /// Get the latest [apache_avro::schema::Schema] as [String] from the [Timeline].
@@ -502,6 +657,31 @@ impl Timeline {
             end_timestamp,
         )?;
         selector.select(self)
+    }
+
+    /// This timeline as it stood at `completion_time`: a commit that completed
+    /// after it no longer counts as completed, even if it was requested before.
+    ///
+    /// On layout v1, which records no completion times, `completion_time`
+    /// bounds requested times instead, as in
+    /// [`Self::get_completed_commits_in_range`].
+    ///
+    /// Only the completed commits are truncated, which is what planning file
+    /// slices reads. The pending instants and the listing are the handle's, so
+    /// the log-block gate and the metadata table's valid instants must keep
+    /// reading the untruncated timeline.
+    pub(crate) fn as_of_completion_time(&self, completion_time: &str) -> Result<Self> {
+        Ok(Self {
+            hudi_configs: self.hudi_configs.clone(),
+            storage: self.storage.clone(),
+            active_loader: self.active_loader.clone(),
+            archived_loader: self.archived_loader.clone(),
+            completed_commits: self.get_completed_commits_in_range(None, Some(completion_time))?,
+            earliest_active_instant: self.earliest_active_instant.clone(),
+            pending_instants: self.pending_instants.clone(),
+            pending_compactions: self.pending_compactions.clone(),
+            listed: self.listed.clone(),
+        })
     }
 
     pub(crate) async fn get_file_groups_between(
@@ -1002,6 +1182,47 @@ mod tests {
         assert!(!timestamp.unwrap().is_empty());
     }
 
+    /// On layout v2 a commit requested before the bound but completed after it
+    /// is dropped; layout v1 records no completion times and keeps every commit
+    /// requested by the bound.
+    #[tokio::test]
+    async fn test_as_of_completion_time_drops_commits_completed_after_it() {
+        for (base_url, file_names, kept) in [
+            (
+                SampleTable::V8Nonpartitioned.url_to_cow(),
+                [
+                    "20240101000001000_20240101000002000.commit",
+                    "20240101000003000_20240101000009000.commit",
+                    "20240101000004000_20240101000005000.commit",
+                ],
+                vec!["20240101000001000", "20240101000004000"],
+            ),
+            (
+                SampleTable::V6Nonpartitioned.url_to_cow(),
+                [
+                    "20240101000001000.commit",
+                    "20240101000003000.commit",
+                    "20240101000006000.commit",
+                ],
+                vec!["20240101000001000", "20240101000003000"],
+            ),
+        ] {
+            let mut timeline = create_test_timeline(base_url).await;
+            timeline.completed_commits = file_names
+                .iter()
+                .map(|name| Instant::from_str(name).unwrap())
+                .collect();
+
+            let as_of = timeline.as_of_completion_time("20240101000005000").unwrap();
+            let requested: Vec<&str> = as_of
+                .completed_commits
+                .iter()
+                .map(|instant| instant.timestamp.as_str())
+                .collect();
+            assert_eq!(requested, kept);
+        }
+    }
+
     /// Regression test: a completed instant is not also reported as pending.
     ///
     /// The active timeline lists an instant once per state file it has, so a
@@ -1017,7 +1238,8 @@ mod tests {
             HudiTableConfig::BasePath,
             base_url.to_string(),
         )]));
-        let timeline = Timeline::new_from_storage(hudi_configs, Arc::new(HashMap::new()))
+        let storage = Storage::new(Arc::new(HashMap::new()), hudi_configs.clone()).unwrap();
+        let timeline = Timeline::new_from_storage(hudi_configs, storage, None)
             .await
             .unwrap();
 
@@ -1035,5 +1257,51 @@ mod tests {
             both.is_empty(),
             "an instant cannot be both completed and pending, got {both:?}"
         );
+    }
+
+    /// Pending compactions are tracked on their own, and stay out of the
+    /// pending instants and the archival boundary the log-block gate reads.
+    #[tokio::test]
+    async fn test_pending_compactions_are_kept_apart_from_the_gate_inputs() {
+        let base_url = SampleTable::V6Nonpartitioned.url_to_mor_parquet();
+        let mut timeline = create_test_timeline(base_url).await;
+        let instant = |timestamp: &str, action: Action, state: State| Instant {
+            timestamp: timestamp.to_string(),
+            completion_timestamp: None,
+            action,
+            state,
+            epoch_millis: 0,
+        };
+        timeline.set_active_instants(vec![
+            instant("20240101000000000", Action::Compaction, State::Requested),
+            instant("20240102000000000", Action::DeltaCommit, State::Requested),
+            instant("20240102000000000", Action::DeltaCommit, State::Completed),
+            // An executing compaction is still pending.
+            instant("20240104000000000", Action::Compaction, State::Requested),
+            instant("20240104000000000", Action::Compaction, State::Inflight),
+            // A completed compaction keeps its requested and inflight files.
+            instant("20240103000000000", Action::Compaction, State::Requested),
+            instant("20240103000000000", Action::Compaction, State::Inflight),
+            instant("20240103000000000", Action::Commit, State::Completed),
+        ]);
+
+        assert_eq!(
+            timeline.pending_compactions,
+            HashSet::from([
+                "20240101000000000".to_string(),
+                "20240104000000000".to_string()
+            ])
+        );
+        assert!(timeline.pending_instants.is_empty());
+        assert_eq!(
+            timeline.earliest_active_instant.as_deref(),
+            Some("20240102000000000")
+        );
+        let completed: Vec<&str> = timeline
+            .completed_commits
+            .iter()
+            .map(|i| i.timestamp.as_str())
+            .collect();
+        assert_eq!(completed, vec!["20240102000000000", "20240103000000000"]);
     }
 }

@@ -167,8 +167,10 @@ pub struct HFileReader {
     trailer: HFileTrailer,
     /// Compression codec from trailer
     codec: CompressionCodec,
-    /// Data block index (first key -> entry)
-    data_block_index: BTreeMap<Key, BlockIndexEntry>,
+    /// Data block index in (first key, offset) order. Several blocks share a
+    /// first key when one key's cells span them, so it cannot be keyed by
+    /// first key alone.
+    data_block_index: Vec<BlockIndexEntry>,
     /// Meta block index (name -> entry)
     meta_block_index: BTreeMap<String, BlockIndexEntry>,
     /// File info map
@@ -214,7 +216,7 @@ impl HFileReader {
             source,
             trailer,
             codec,
-            data_block_index: BTreeMap::new(),
+            data_block_index: Vec::new(),
             meta_block_index: BTreeMap::new(),
             file_info: BTreeMap::new(),
             last_key: None,
@@ -439,15 +441,25 @@ impl HFileReader {
         entry: &BlockIndexEntry,
         admits: impl Fn(&str) -> bool,
     ) -> Result<Vec<HFileRecord>> {
-        let data_block = self.data_block(entry)?;
         let mut records = Vec::new();
+        Self::push_admitted(&self.data_block(entry)?, &admits, &mut records)?;
+        Ok(records)
+    }
+
+    /// Append the entries of `data_block` whose key `admits`, comparing keys in
+    /// place and copying out only the admitted entries.
+    fn push_admitted(
+        data_block: &DataBlock,
+        admits: &impl Fn(&str) -> bool,
+        records: &mut Vec<HFileRecord>,
+    ) -> Result<()> {
         for entry in data_block.entries() {
             let (key, value) = entry?;
-            if std::str::from_utf8(key).is_ok_and(&admits) {
+            if std::str::from_utf8(key).is_ok_and(admits) {
                 records.push(HFileRecord::new(key.to_vec(), value.to_vec()));
             }
         }
-        Ok(records)
+        Ok(())
     }
 
     /// The data block an index entry points at.
@@ -503,14 +515,13 @@ impl HFileReader {
     /// costs one block read. `SeekResult::BeforeBlockFirstKey` is the sync path
     /// naming the same case.
     ///
-    /// One case needs the block *before* the selected one as well. Row keys are
-    /// not required to be unique, and when a key's copies straddle a block
-    /// boundary HBase's midpoint falls back to the right-hand cell, so the
-    /// separator equals the key itself. Selecting only the entry at or below the
-    /// key would then take the later block and drop the copies in the earlier
-    /// one. So when the probe lands exactly on a separator, the preceding block
-    /// is taken too — one extra block read on an exact hit, against silently
-    /// losing rows.
+    /// One case needs more than one block. Row keys are not required to be
+    /// unique, and when a key's copies straddle a block boundary HBase's midpoint
+    /// falls back to the right-hand cell, so the separator equals the key itself.
+    /// When the copies span several blocks, every block after the first starts
+    /// with that separator. So when the probe lands exactly on a separator, every
+    /// block starting with it is taken, plus the block before them: one extra
+    /// block read on an exact hit, against silently losing rows.
     pub fn blocks_for_keys(&self, keys: &[&str]) -> Vec<BlockIndexEntry> {
         let mut selected: BTreeMap<u64, BlockIndexEntry> = BTreeMap::new();
         for key in keys {
@@ -520,60 +531,55 @@ impl HFileReader {
             let Some(probe) = Key::from_content(key.as_bytes()) else {
                 return self.data_block_entries();
             };
-            // No entry at or below the key means every block starts above it, so
-            // no block can hold it. Selecting nothing is correct, not a miss.
-            let mut at_or_below = self.data_block_index.range(..=probe.clone()).rev();
-            if let Some((index_key, entry)) = at_or_below.next() {
+            for entry in self.blocks_holding(&probe) {
                 selected.insert(entry.offset, entry.clone());
-                // An exact hit on a separator means the key may also end the
-                // previous block; see the note above on non-unique row keys.
-                if index_key == &probe
-                    && let Some((_, previous)) = at_or_below.next()
-                {
-                    selected.insert(previous.offset, previous.clone());
-                }
             }
         }
         selected.into_values().collect()
     }
 
+    /// The consecutive blocks that can hold `key`: the last block starting below
+    /// it, which may end with it, plus every block starting exactly at it.
+    ///
+    /// Empty when every block starts above the key, since no block can hold it.
+    fn blocks_holding(&self, key: &Key) -> &[BlockIndexEntry] {
+        let index = &self.data_block_index;
+        let end = index.partition_point(|e| e.first_key <= *key);
+        if end == 0 {
+            return &[];
+        }
+        let start = index
+            .partition_point(|e| e.first_key < *key)
+            .saturating_sub(1);
+        &index[start..end]
+    }
+
     /// The data blocks that can contain keys beginning with `prefix`.
     ///
-    /// The block holding the prefix's lower bound, plus every block whose index
-    /// key sorts below the prefix's exclusive upper bound. Over-includes for the
-    /// same reason [`Self::blocks_for_keys`] does.
+    /// The last block starting below the prefix, which may hold its first keys,
+    /// plus every block whose index key sorts inside the prefix's span.
+    /// Over-includes for the same reason [`Self::blocks_for_keys`] does.
     pub fn blocks_for_prefix(&self, prefix: &str) -> Vec<BlockIndexEntry> {
         let Some(lower) = Key::from_content(prefix.as_bytes()) else {
             return self.data_block_entries();
         };
-        let mut selected: BTreeMap<u64, BlockIndexEntry> = BTreeMap::new();
-
-        // The block the prefix's first possible key falls in. Its index key sorts
-        // at or below the prefix, so `range(prefix..)` below would skip it.
-        if let Some((_, entry)) = self.data_block_index.range(..=lower.clone()).next_back() {
-            selected.insert(entry.offset, entry.clone());
-        }
-
-        match prefix_upper_bound(prefix.as_bytes()) {
-            // Every block that starts inside the prefix's span.
+        let index = &self.data_block_index;
+        let start = index
+            .partition_point(|e| e.first_key < lower)
+            .saturating_sub(1);
+        let end = match prefix_upper_bound(prefix.as_bytes()) {
             Some(upper) => {
                 // `upper` is never longer than the prefix, and an over-long
                 // prefix already returned above, so this cannot fail.
                 let upper = Key::from_content(&upper).unwrap_or_else(|| {
                     unreachable!("an upper bound is never longer than its prefix")
                 });
-                for (_, entry) in self.data_block_index.range(lower..upper) {
-                    selected.insert(entry.offset, entry.clone());
-                }
+                index.partition_point(|e| e.first_key < upper)
             }
             // The prefix is all 0xFF, so nothing sorts above it: take the tail.
-            None => {
-                for (_, entry) in self.data_block_index.range(lower..) {
-                    selected.insert(entry.offset, entry.clone());
-                }
-            }
-        }
-        selected.into_values().collect()
+            None => index.len(),
+        };
+        index.get(start..end).map(<[_]>::to_vec).unwrap_or_default()
     }
 
     /// What this reader has actually read from storage, or `None` for a resident
@@ -602,7 +608,7 @@ impl HFileReader {
     /// The data blocks in key order, each with the range it occupies, so a
     /// caller can decide how many to read at once.
     pub fn data_block_entries(&self) -> Vec<BlockIndexEntry> {
-        self.data_block_index.values().cloned().collect()
+        self.data_block_index.clone()
     }
 
     /// Decode the records of several data blocks, fetching their ranges in one
@@ -628,6 +634,33 @@ impl HFileReader {
             for kv in data_block.iter() {
                 records.push(Self::key_value_to_record(&kv));
             }
+        }
+        Ok(records)
+    }
+
+    /// As [`Self::read_records_batched`], keeping only the records whose key
+    /// `admits`. Keys are compared in place, as [`Self::records_in_block`] does,
+    /// so a lookup of a few keys in large blocks copies out what it keeps rather
+    /// than every entry of every selected block. A key that is not UTF-8 is not
+    /// admitted.
+    pub async fn read_admitted_records_batched(
+        &self,
+        entries: &[BlockIndexEntry],
+        admits: impl Fn(&str) -> bool,
+    ) -> Result<Vec<HFileRecord>> {
+        if entries.is_empty() {
+            return Ok(Vec::new());
+        }
+        let blocks = self.fetch_blocks(entries).await?;
+        let mut records = Vec::new();
+        for block in blocks {
+            if block.block_type() != HFileBlockType::Data {
+                return Err(HFileError::UnexpectedBlockType {
+                    expected: HFileBlockType::Data.to_string(),
+                    actual: block.block_type().to_string(),
+                });
+            }
+            Self::push_admitted(&DataBlock::from_block(block), &admits, &mut records)?;
         }
         Ok(records)
     }
@@ -707,10 +740,7 @@ impl HFileReader {
     }
 
     /// Read root index block and return the index entries.
-    fn read_root_index_block(
-        &self,
-        start: usize,
-    ) -> Result<(BTreeMap<Key, BlockIndexEntry>, usize)> {
+    fn read_root_index_block(&self, start: usize) -> Result<(Vec<BlockIndexEntry>, usize)> {
         let block = HFileBlock::parse(self.source.metadata_at(start)?, self.codec)?;
         if block.block_type() != HFileBlockType::RootIndex {
             return Err(HFileError::UnexpectedBlockType {
@@ -726,29 +756,13 @@ impl HFileReader {
         )?;
         let next_offset = start + block.header.on_disk_size_with_header();
 
-        // Convert entries to BTreeMap
-        let mut index_map = BTreeMap::new();
-        for i in 0..entries.len() {
-            let entry = &entries[i];
-            let next_key = if i + 1 < entries.len() {
-                Some(entries[i + 1].first_key.clone())
-            } else {
-                None
-            };
-            index_map.insert(
-                entry.first_key.clone(),
-                BlockIndexEntry::new(entry.first_key.clone(), next_key, entry.offset, entry.size),
-            );
-        }
-
-        Ok((index_map, next_offset))
+        Ok((Self::index_from_leaf_entries(&entries), next_offset))
     }
 
     /// Load multi-level data block index (BFS traversal).
     fn load_multi_level_index(&mut self) -> Result<()> {
         let mut levels_remaining = self.trailer.num_data_index_levels - 1;
-        let mut current_entries: Vec<BlockIndexEntry> =
-            self.data_block_index.values().cloned().collect();
+        let mut current_entries: Vec<BlockIndexEntry> = self.data_block_index.clone();
 
         while levels_remaining > 0 {
             let mut next_level_entries = Vec::new();
@@ -769,18 +783,19 @@ impl HFileReader {
         Ok(())
     }
 
-    /// Key-ordered index over leaf entries, each carrying the next entry's
-    /// first key so a seek knows where a block's range ends.
-    fn index_from_leaf_entries(entries: &[BlockIndexEntry]) -> BTreeMap<Key, BlockIndexEntry> {
-        let mut index_map = BTreeMap::new();
-        for (i, entry) in entries.iter().enumerate() {
-            let next_key = entries.get(i + 1).map(|next| next.first_key.clone());
-            index_map.insert(
-                entry.first_key.clone(),
-                BlockIndexEntry::new(entry.first_key.clone(), next_key, entry.offset, entry.size),
-            );
-        }
-        index_map
+    /// Index over leaf entries in (first key, offset) order, each carrying the
+    /// next entry's first key so a seek knows where a block's range ends.
+    fn index_from_leaf_entries(entries: &[BlockIndexEntry]) -> Vec<BlockIndexEntry> {
+        let mut sorted: Vec<&BlockIndexEntry> = entries.iter().collect();
+        sorted.sort_by(|a, b| (&a.first_key, a.offset).cmp(&(&b.first_key, b.offset)));
+        sorted
+            .iter()
+            .enumerate()
+            .map(|(i, entry)| {
+                let next_key = sorted.get(i + 1).map(|next| next.first_key.clone());
+                BlockIndexEntry::new(entry.first_key.clone(), next_key, entry.offset, entry.size)
+            })
+            .collect()
     }
 
     /// The multi-level walk for a ranged source: one batched request per level
@@ -788,8 +803,7 @@ impl HFileReader {
     /// that sit close together.
     async fn load_multi_level_index_batched(&mut self) -> Result<()> {
         let mut levels_remaining = self.trailer.num_data_index_levels - 1;
-        let mut current_entries: Vec<BlockIndexEntry> =
-            self.data_block_index.values().cloned().collect();
+        let mut current_entries: Vec<BlockIndexEntry> = self.data_block_index.clone();
 
         let budget = match &self.source {
             Source::Ranged { window_budget, .. } => *window_budget,
@@ -1123,8 +1137,8 @@ impl HFileReader {
         }
 
         // Get first data block
-        let first_entry = match self.data_block_index.first_key_value() {
-            Some((_, entry)) => entry.clone(),
+        let first_entry = match self.data_block_index.first() {
+            Some(entry) => entry.clone(),
             None => {
                 self.cursor.eof = true;
                 self.cursor.seeked = true;
@@ -1174,9 +1188,7 @@ impl HFileReader {
                 }
 
                 // Check if before file's first key
-                if self.data_block_index.first_key_value().is_some()
-                    && self.is_at_first_key_of_block()
-                {
+                if !self.data_block_index.is_empty() && self.is_at_first_key_of_block() {
                     return Ok(SeekResult::BeforeFileFirstKey);
                 }
 
@@ -1221,12 +1233,8 @@ impl HFileReader {
         let lookup_bytes = lookup_key.as_bytes();
         let fake_key = Key::from_bytes(lookup_bytes.to_vec());
 
-        // Find the entry with greatest key <= lookup_key
-        let entry = self
-            .data_block_index
-            .range(..=fake_key)
-            .next_back()
-            .map(|(_, e)| e.clone());
+        // The first block that can hold the lookup key.
+        let entry = self.blocks_holding(&fake_key).first().cloned();
 
         if let Some(entry) = entry {
             self.current_block_entry = Some(entry.clone());
@@ -1379,13 +1387,10 @@ impl HFileReader {
 
     /// Get the next block index entry.
     fn get_next_block_entry(&self, current: &BlockIndexEntry) -> Option<BlockIndexEntry> {
-        self.data_block_index
-            .range((
-                std::ops::Bound::Excluded(&current.first_key),
-                std::ops::Bound::Unbounded,
-            ))
-            .next()
-            .map(|(_, e)| e.clone())
+        let next = self
+            .data_block_index
+            .partition_point(|e| (&e.first_key, e.offset) <= (&current.first_key, current.offset));
+        self.data_block_index.get(next).cloned()
     }
 
     /// Get the current key-value pair.
@@ -3346,6 +3351,94 @@ mod key_pushdown_tests {
         Ok(())
     }
 
+    /// The records `read_admitted_records_batched` keeps for `keys` and the ones
+    /// a full decode of the same selected blocks keeps after filtering, in order.
+    async fn admitted_and_filtered(
+        reader: &HFileReader,
+        keys: &[&str],
+    ) -> Result<(Vec<HFileRecord>, Vec<HFileRecord>)> {
+        let wanted: std::collections::HashSet<&str> = keys.iter().copied().collect();
+        let admits = |key: &str| wanted.contains(key);
+        let blocks = reader.blocks_for_keys(keys);
+        let walked = reader
+            .read_admitted_records_batched(&blocks, admits)
+            .await?;
+        let mut filtered = reader.read_records_batched(&blocks).await?;
+        filtered.retain(|r| std::str::from_utf8(&r.key).is_ok_and(admits));
+        Ok((walked, filtered))
+    }
+
+    /// The in-place walk over selected blocks keeps exactly what decoding every
+    /// record of those blocks and filtering keeps: present keys, absent keys,
+    /// every block's first and last key, and a key whose copies straddle block
+    /// boundaries, over a resident multi-block file and ranged fixtures.
+    #[tokio::test]
+    async fn an_admitted_read_matches_a_full_decode_then_filter() -> Result<()> {
+        use crate::hfile::HFileBuilder;
+        let mut builder = HFileBuilder::new(256).with_compression(CompressionCodec::Gzip)?;
+        for i in 0..400 {
+            let key = format!("key-{i:04}");
+            // Ten copies of one key span several 256-byte blocks.
+            let copies = if i == 200 { 10 } else { 1 };
+            for copy in 0..copies {
+                builder.append(key.as_bytes(), format!("value-{i}-{copy}").as_bytes())?;
+            }
+        }
+        let resident = HFileReader::new(builder.finish(BTreeMap::new())?)?;
+        let entries = resident.data_block_entries();
+        assert!(entries.len() > 20);
+        let dup_blocks = resident.blocks_for_keys(&["key-0200"]).len();
+        assert!(
+            dup_blocks > 1,
+            "the duplicated key must straddle blocks, selected {dup_blocks}"
+        );
+        let (dup_walked, dup_filtered) = admitted_and_filtered(&resident, &["key-0200"]).await?;
+        assert_eq!(dup_walked.len(), 10, "every copy of a duplicated key");
+        assert_eq!(dup_walked, dup_filtered);
+
+        let mut readers = vec![("resident", resident)];
+        for (path, _) in MULTI_BLOCK_FIXTURES {
+            readers.push((
+                *path,
+                HFileReader::open_ranged(&tests::fixture_storage(), path).await?,
+            ));
+        }
+        for (name, reader) in &readers {
+            let entries = reader.data_block_entries();
+            let mut boundaries: Vec<String> = Vec::new();
+            for entry in &entries {
+                let records = reader
+                    .read_records_batched(std::slice::from_ref(entry))
+                    .await?;
+                for record in [records.first(), records.last()].into_iter().flatten() {
+                    boundaries.push(String::from_utf8_lossy(&record.key).to_string());
+                }
+            }
+            let absent = [
+                String::new(),
+                format!("{}\u{0}", boundaries[0]),
+                format!("{}\u{0}", boundaries[boundaries.len() / 2]),
+                "\u{10FFFF}".to_string(),
+            ];
+            let mut probes: Vec<Vec<&str>> = boundaries.iter().map(|k| vec![k.as_str()]).collect();
+            probes.extend(absent.iter().map(|k| vec![k.as_str()]));
+            probes.push(
+                boundaries
+                    .iter()
+                    .chain(&absent)
+                    .map(String::as_str)
+                    .collect(),
+            );
+            for keys in &probes {
+                let (walked, filtered) = admitted_and_filtered(reader, keys).await?;
+                let any_present = keys.iter().any(|k| !absent.iter().any(|a| a == k));
+                assert_eq!(!walked.is_empty(), any_present, "{name}: {keys:?}");
+                assert_eq!(walked, filtered, "{name}: {keys:?}");
+            }
+        }
+        Ok(())
+    }
+
     /// A prefix seek returns every record carrying the prefix, and no record that
     /// does not, after the caller filters what the over-included blocks bring.
     #[tokio::test]
@@ -3526,6 +3619,107 @@ mod key_pushdown_tests {
         assert_eq!(prefix_upper_bound(&[b'a', 0xFF]), Some(b"b".to_vec()));
         assert_eq!(prefix_upper_bound(&[0xFF, 0xFF]), None);
         assert_eq!(prefix_upper_bound(b""), None);
+    }
+
+    type Cell = (String, String);
+
+    /// An HFile of two cells per data block: `key-a`, `copies` cells of `key-k`,
+    /// then `key-m`, valued `v00`, `v01`, ... in file order. Two copies straddle
+    /// two blocks, five span three and seven span four, so one, two or three
+    /// blocks have `key-k` as their index key.
+    fn spanning_key_hfile(copies: usize) -> (Vec<u8>, Vec<Cell>) {
+        let mut cells = vec![("key-a".to_string(), "v00".to_string())];
+        cells.extend((1..=copies).map(|i| ("key-k".to_string(), format!("v{i:02}"))));
+        cells.push(("key-m".to_string(), format!("v{:02}", copies + 1)));
+        // A cell is its key and value plus 21 bytes of framing, so this cuts a
+        // block after every second cell.
+        let mut builder = crate::hfile::HFileBuilder::new(2 * ("key-a".len() + "v00".len() + 21));
+        for (key, value) in &cells {
+            builder.append(key.as_bytes(), value.as_bytes()).unwrap();
+        }
+        let bytes = builder.finish(BTreeMap::new()).unwrap();
+        let blocks = HFileTrailer::read(&bytes).unwrap().data_index_count as usize;
+        assert_eq!(blocks, cells.len().div_ceil(2), "two cells per block");
+        (bytes, cells)
+    }
+
+    fn cells_of(records: &[HFileRecord]) -> Vec<Cell> {
+        records
+            .iter()
+            .map(|r| {
+                let value = String::from_utf8(r.value().to_vec()).unwrap();
+                (r.key_as_str().unwrap().to_string(), value)
+            })
+            .collect()
+    }
+
+    async fn read_cells(
+        reader: &HFileReader,
+        blocks: &[BlockIndexEntry],
+        prefix: &str,
+    ) -> Result<Vec<Cell>> {
+        let records = reader.read_records_batched(blocks).await?;
+        let mut cells = cells_of(&records);
+        cells.retain(|(key, _)| key.starts_with(prefix));
+        Ok(cells)
+    }
+
+    /// A key lookup, a prefix lookup and a full scan each return every cell of a
+    /// key spanning several blocks, in file order, so a reader keeping the last
+    /// copy keeps the right one. Seeks too, for a resident source.
+    async fn assert_spanning_key_read_whole(reader: &mut HFileReader, cells: &[Cell], case: &str) {
+        let spanning: Vec<Cell> = cells.iter().filter(|c| c.0 == "key-k").cloned().collect();
+        let by_key = read_cells(reader, &reader.blocks_for_keys(&["key-k"]), "key-k").await;
+        assert_eq!(by_key.unwrap(), spanning, "{case}: key lookup");
+        let by_prefix = read_cells(reader, &reader.blocks_for_prefix("key-k"), "key-k").await;
+        assert_eq!(by_prefix.unwrap(), spanning, "{case}: prefix lookup");
+        let scan = read_cells(reader, &reader.data_block_entries(), "").await;
+        assert_eq!(scan.unwrap(), cells, "{case}: full scan");
+
+        if reader.window_budget().is_none() {
+            let walked = cells_of(&reader.collect_records().unwrap());
+            assert_eq!(walked, cells, "{case}: iterator");
+            let sought = cells_of(&reader.collect_records_by_prefix("key-k").unwrap());
+            assert_eq!(sought, spanning, "{case}: prefix seek");
+        }
+
+        // Each block's next key is its neighbour's, shared first keys included.
+        let entries = reader.data_block_entries();
+        assert_eq!(entries.len(), cells.len().div_ceil(2), "{case}");
+        for pair in entries.windows(2) {
+            let next = pair[0].next_block_first_key.as_ref();
+            assert_eq!(next, Some(&pair[1].first_key), "{case}");
+        }
+        assert_eq!(entries.last().unwrap().next_block_first_key, None, "{case}");
+    }
+
+    fn ranged_storage(dir: &std::path::Path) -> std::sync::Arc<Storage> {
+        let url = url::Url::from_directory_path(std::fs::canonicalize(dir).unwrap()).unwrap();
+        Storage::new_with_base_url(url).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_key_spanning_several_blocks_reads_whole_resident() -> Result<()> {
+        for copies in [2, 5, 7] {
+            let (bytes, cells) = spanning_key_hfile(copies);
+            let mut reader = HFileReader::new(bytes)?;
+            assert_spanning_key_read_whole(&mut reader, &cells, &format!("{copies}")).await;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_key_spanning_several_blocks_reads_whole_ranged() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = ranged_storage(dir.path());
+        for copies in [2, 5, 7] {
+            let (bytes, cells) = spanning_key_hfile(copies);
+            let name = format!("spanning_{copies}.hfile");
+            std::fs::write(dir.path().join(&name), bytes).unwrap();
+            let mut reader = HFileReader::open_ranged(&storage, &name).await?;
+            assert_spanning_key_read_whole(&mut reader, &cells, &format!("{copies}")).await;
+        }
+        Ok(())
     }
 }
 

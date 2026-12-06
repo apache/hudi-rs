@@ -28,7 +28,7 @@
 use super::record_context::RecordContext;
 use super::schema_handler::FileGroupReaderSchemaHandler;
 use crate::config::table::HudiTableConfig;
-use crate::storage::{RowFilterBuilder, RowGroupSelector};
+use crate::storage::{PageSelector, RowFilterBuilder, RowGroupSelector};
 use crate::timeline::selector::InstantRange;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -150,6 +150,14 @@ pub struct ReaderContext {
     /// a row the merge would have updated into a match. The row filter at least
     /// sees every row.
     pub row_group_selector: Option<RowGroupSelector>,
+    /// Optional page selector for pruning the pages of the row groups the
+    /// row-group selector keeps, from the page index; `None` when no caller
+    /// supplied one.
+    ///
+    /// The base reader honours it only beside [`Self::row_group_selector`], so
+    /// it needs no gate of its own: withdrawing the row-group selector
+    /// withdraws this with it.
+    pub page_selector: Option<PageSelector>,
     /// Record keys or key prefixes the read is interested in, pushed into the base
     /// file reader so a key-ordered format seeks instead of scanning.
     ///
@@ -254,6 +262,10 @@ impl std::fmt::Debug for ReaderContext {
                 "row_group_selector",
                 &self.row_group_selector.as_ref().map(|_| "<closure>"),
             )
+            .field(
+                "page_selector",
+                &self.page_selector.as_ref().map(|_| "<closure>"),
+            )
             .field("mor_pk_safe", &self.mor_pk_safe)
             .field("repair_risk_columns", &self.repair_risk_columns)
             .field("completion_gate_inputs", &self.completion_gate_inputs)
@@ -355,6 +367,7 @@ impl ReaderContext {
             hoodie_reader_config: HashMap::new(),
             row_filter_builder: None,
             row_group_selector: None,
+            page_selector: None,
             key_predicate: None,
             mor_pk_safe: false,
             repair_risk_columns: Vec::new(),

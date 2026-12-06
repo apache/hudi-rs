@@ -45,6 +45,7 @@ use crate::metadata::meta_field::MetaField;
 use crate::metadata::table::encode::RecordIndexEntry;
 use crate::table::{ReadOptions, Table};
 use crate::timeline::instant::Action;
+use crate::util::arrow::nested_column;
 use crate::write::WriteResult;
 use crate::write::append::{
     ensure_copy_on_write, generate_instant_time, is_layout_two, prepare_batches_for_write,
@@ -150,7 +151,7 @@ pub async fn upsert_batches(
 ) -> Result<WriteResult> {
     crate::write::ensure_supported_key_generator(&table.hudi_configs)?;
     table.reload_timeline_for_write().await?;
-    let batches = &crate::write::normalize_for_write(batches)?;
+    let batches = &crate::write::normalize_for_write(table, batches)?;
     ensure_configured_record_key(table)?;
     if table.is_mor() {
         return mor_upsert_batches(table, batches, options).await;
@@ -528,25 +529,28 @@ pub async fn delete_filter(table: &mut Table, filter: Filter) -> Result<WriteRes
 
     if table.is_mor() {
         ensure_mor_merge_supported(table)?;
-        let Some((old, _, _, _)) = data_for_filter_matches(table, &filter).await? else {
+        let Some((old, _, _, row_file_ids)) = data_for_filter_matches(table, &filter).await? else {
             return Ok(WriteResult::default());
         };
         let mask = filters_to_row_mask(&[filter], &old)?;
         let record_keys = batch_record_keys(table, &old)?;
         let partitions = partition_paths_for_batch(&old);
-        let delete_key_list = mask
+        let matched_rows = mask
             .iter()
             .enumerate()
             .filter(|(_, matches)| matches.unwrap_or(false))
-            .map(|(index, _)| HoodieKey {
-                record_key: record_keys[index].clone(),
-                partition_path: partitions[index].clone(),
+            .map(|(index, _)| {
+                let key = HoodieKey {
+                    record_key: record_keys[index].clone(),
+                    partition_path: partitions[index].clone(),
+                };
+                (key, row_file_ids[index].clone())
             })
             .collect::<Vec<_>>();
-        if delete_key_list.is_empty() {
+        if matched_rows.is_empty() {
             return Ok(WriteResult::default());
         }
-        return mor_delete_keys(table, &delete_key_list).await;
+        return mor_delete_rows(table, &matched_rows).await;
     }
 
     // COW scan path — any column; no configured record key required. Each
@@ -589,7 +593,8 @@ pub async fn update_filter(
     updates: RecordBatch,
 ) -> Result<WriteResult> {
     table.reload_timeline_for_write().await?;
-    let updates = crate::write::normalize_write_batch(&updates)?;
+    let updates =
+        crate::write::normalize_write_batch(&updates, crate::write::table_version(table))?;
     if updates.num_rows() != 1 {
         return Err(CoreError::Write(
             "update requires a single-row RecordBatch of SET values".to_string(),
@@ -670,13 +675,14 @@ pub async fn delete_keys(table: &mut Table, delete_keys: &[HoodieKey]) -> Result
         return mor_delete_keys(table, delete_keys).await;
     }
     ensure_rewrite_supported(table)?;
-    let locations = crate::index::for_table_checked(table)
+    let copies = crate::index::for_table_checked(table)
         .await
-        .tag_location(table, delete_keys)
+        .stored_copies(table, delete_keys)
         .await?;
-    let affected_file_ids = locations
+    let affected_file_ids = copies
         .values()
-        .filter_map(|loc| loc.as_ref().map(|l| l.file_id.clone()))
+        .flatten()
+        .map(|location| location.file_id.clone())
         .collect::<HashSet<_>>();
     if affected_file_ids.is_empty() {
         return Ok(WriteResult::default());
@@ -737,7 +743,7 @@ async fn replaced_groups_from_listing(
     Vec<crate::file_group::file_slice::FileSlice>,
     Vec<String>,
 )> {
-    let slices = table.get_file_slices(&ReadOptions::new()).await?;
+    let slices = table.plan_file_slices(&ReadOptions::new()).await?;
     let mut file_ids = Vec::new();
     let mut old_paths = Vec::new();
     // Log-only MOR slices have no base path but must still be excluded by
@@ -846,7 +852,7 @@ where
     F: Fn(&crate::file_group::file_slice::FileSlice) -> bool,
     O: FnMut(&crate::file_group::file_slice::FileSlice) -> GroupOp,
 {
-    let slices = table.get_file_slices(&ReadOptions::new()).await?;
+    let slices = table.plan_file_slices(&ReadOptions::new()).await?;
     let mut plans = Vec::new();
     for slice in slices {
         if !include(&slice) {
@@ -870,7 +876,7 @@ where
 pub async fn overwrite_batches(table: &mut Table, batches: &[RecordBatch]) -> Result<WriteResult> {
     crate::write::ensure_supported_key_generator(&table.hudi_configs)?;
     table.reload_timeline_for_write().await?;
-    let batches = &crate::write::normalize_for_write(batches)?;
+    let batches = &crate::write::normalize_for_write(table, batches)?;
     // Insert-overwrite writes new BASE file groups + a replacecommit on both
     // COW and MOR (Java uses the same executor for either table type).
     ensure_supported_merge_configs(table)?;
@@ -917,7 +923,7 @@ pub async fn dynamic_partition_overwrite_batches(
 ) -> Result<WriteResult> {
     crate::write::ensure_supported_key_generator(&table.hudi_configs)?;
     table.reload_timeline_for_write().await?;
-    let batches = &crate::write::normalize_for_write(batches)?;
+    let batches = &crate::write::normalize_for_write(table, batches)?;
     // Works on COW and MOR alike (see overwrite_batches).
     ensure_supported_merge_configs(table)?;
     if batches.is_empty() {

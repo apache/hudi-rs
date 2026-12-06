@@ -27,6 +27,7 @@ use crate::file_group::builder::assemble_file_groups;
 use crate::file_group::log_file::LogFile;
 use crate::metadata::LAKE_FORMAT_METADATA_DIRS;
 use crate::statistics::estimator::FileStatsEstimator;
+use crate::storage::file_metadata::FileMetadata;
 use crate::storage::{Storage, get_leaf_dirs};
 use crate::table::partition::{
     EMPTY_PARTITION_PATH, PARTITION_METAFIELD_PREFIX, PartitionPruner, is_table_partitioned,
@@ -69,15 +70,31 @@ impl FileLister {
     ///
     /// Files whose commit timestamps are not found in the completion time view
     /// (i.e., uncommitted files) will have `completion_timestamp = None`.
-    async fn list_file_groups_for_partition<V: CompletionTimeView>(
+    pub(crate) async fn list_file_groups_for_partition<V: CompletionTimeView>(
         &self,
         partition_path: &str,
         completion_time_view: &V,
         estimator: Option<&FileStatsEstimator>,
     ) -> Result<Vec<FileGroup>> {
-        let configured_base_file_format = BaseFileFormatValue::from_configs(&self.hudi_configs)?;
-
         let listed_file_metadata = self.storage.list_files(Some(partition_path)).await?;
+        self.file_groups_from_listing(
+            partition_path,
+            listed_file_metadata,
+            completion_time_view,
+            estimator,
+        )
+    }
+
+    /// [`Self::list_file_groups_for_partition`] from a listing of the partition
+    /// already taken.
+    pub(crate) fn file_groups_from_listing<V: CompletionTimeView>(
+        &self,
+        partition_path: &str,
+        listed_file_metadata: Vec<FileMetadata>,
+        completion_time_view: &V,
+        estimator: Option<&FileStatsEstimator>,
+    ) -> Result<Vec<FileGroup>> {
+        let configured_base_file_format = BaseFileFormatValue::from_configs(&self.hudi_configs)?;
 
         let mut file_id_to_base_files: HashMap<String, Vec<BaseFile>> = HashMap::new();
         let mut file_id_to_log_files: HashMap<String, Vec<LogFile>> = HashMap::new();
@@ -123,9 +140,9 @@ impl FileLister {
                 match LogFile::try_from(file_metadata) {
                     Ok(mut log_file) => {
                         // Look up completion timestamp, and skip the file outright
-                        // if the commit that wrote it never completed.
+                        // if its instant does not let it be read.
                         log_file.set_completion_time(completion_time_view);
-                        if !completion_time_view.is_committed(&log_file.timestamp) {
+                        if !log_file.is_readable(completion_time_view) {
                             continue;
                         }
 
@@ -163,10 +180,14 @@ impl FileLister {
             .filter(|dir| !LAKE_FORMAT_METADATA_DIRS.contains(&dir.as_str()))
             .collect();
 
-        let mut partition_paths = Vec::new();
-        for dir in top_level_dirs {
-            partition_paths.extend(get_leaf_dirs(&self.storage, Some(&dir)).await?);
-        }
+        let parallelism = self.hudi_configs.get_or_default(ListingParallelism).into();
+        let leaf_dirs = crate::util::concurrency::bounded_in_order(
+            &top_level_dirs,
+            parallelism,
+            |dir| async move { Ok(get_leaf_dirs(&self.storage, Some(dir)).await?) },
+        )
+        .await?;
+        let partition_paths: Vec<String> = leaf_dirs.into_iter().flatten().collect();
 
         if partition_paths.is_empty() || self.partition_pruner.is_empty() {
             return Ok(partition_paths);

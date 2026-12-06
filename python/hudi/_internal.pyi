@@ -125,6 +125,11 @@ class HudiReadOptions:
         milliseconds, microseconds or nanoseconds, and RFC 3339 (``2024-03-15T14:25:30Z``).
         Epoch and RFC 3339 values are converted to the table's timeline timezone
         (``hoodie.table.timeline.timezone``).
+
+        A read fails when the timestamp is older than the latest clean allows, since the
+        cleaner may have deleted files the snapshot needs. With ``KEEP_LATEST_FILE_VERSIONS``
+        only timestamps before the first active commit are refused; a later as-of may still
+        miss file versions the cleaner removed.
         """
         ...
     def with_start_timestamp(self, timestamp: str) -> "HudiReadOptions":
@@ -477,6 +482,10 @@ class HudiTable:
     def get_schema(self) -> "pyarrow.Schema":
         """
         Returns the schema of the Hudi table, without meta fields.
+
+        A Variant column is a struct of binary ``metadata`` and ``value``
+        fields whose field metadata names the ``arrow.parquet.variant``
+        extension type; reads return the encoded bytes undecoded.
 
         Returns:
             pyarrow.Schema: The schema of the table.
@@ -960,6 +969,9 @@ class HudiDataFusionDataSource:
     ):
         """
         Initializes the HudiDataFusionDataSource.
+
+        String and binary columns are read as ``Utf8``/``Binary`` unless ``options`` sets
+        ``datafusion.execution.parquet.schema_force_view_types`` to ``true``.
 
         Parameters:
             base_uri (str): The base URI of the Hudi table.

@@ -42,21 +42,30 @@ use crate::merge::RecordMergeStrategyValue;
 use crate::metadata::HUDI_METADATA_DIR;
 use crate::metadata::commit::{HoodieCommitMetadata, HoodieWriteStat};
 use crate::metadata::meta_field::MetaField;
-use crate::metadata::table::encode::RecordIndexEntry;
 use crate::table::Table;
 use crate::timeline::instant::{Action, Instant};
-use crate::write::WriteResult;
 use crate::write::keygen::{
     hoodie_keys_for_batch, hoodie_keys_for_batch_with_offset, relative_data_path,
 };
-use crate::write::metadata::is_column_stats_enabled;
+use crate::write::metadata::{RecordIndexInserts, is_column_stats_enabled};
+use crate::write::{WriteResult, table_version};
 
 static LAST_EPOCH_MILLIS: AtomicI64 = AtomicI64::new(0);
 
 /// Append one or more record batches as a single INSERT commit.
-pub async fn append_batches(table: &mut Table, batches: &[RecordBatch]) -> Result<WriteResult> {
-    let batches = &crate::write::normalize_for_write(batches)?;
-    if table_version(table) < 8 {
+pub async fn append_batches(
+    table: &mut Table,
+    batches: &[RecordBatch],
+    options: super::AppendOptions,
+) -> Result<WriteResult> {
+    let version = table_version(table);
+    let batches = &crate::write::normalize_for_write(table, batches)?;
+    if version < 9 && !options.variant_shredding.is_empty() {
+        return Err(CoreError::Unsupported(
+            "Variant writes require table version 9".into(),
+        ));
+    }
+    if version < 8 {
         return append_version_6(table, batches).await;
     }
     crate::write::ensure_supported_key_generator(&table.hudi_configs)?;
@@ -67,14 +76,16 @@ pub async fn append_batches(table: &mut Table, batches: &[RecordBatch]) -> Resul
     ensure_supported_table_type(table)?;
 
     ensure_batches_share_schema(batches)?;
-    let batches = &match_table_schema(table, batches).await?;
+    let batches = match_table_schema(table, batches).await?;
     let schema = batches[0].schema();
     // Must be expressible in commit metadata (Avro JSON) before fencing.
     arrow_schema_to_avro_json(&strip_meta_fields_from_schema(schema.as_ref()))?;
-    let num_rows = ensure_rows_present(batches)?;
+    let num_rows = ensure_rows_present(&batches)?;
 
-    crate::write::keygen::validate_keygen_inputs(&table.hudi_configs, batches)?;
+    crate::write::keygen::validate_keygen_inputs(&table.hudi_configs, &batches)?;
 
+    let batches = options.encode(batches)?;
+    let physical_schema = batches[0].schema();
     let layout_two = is_layout_two(table);
     let action = if table.is_mor() {
         Action::DeltaCommit
@@ -112,7 +123,7 @@ pub async fn append_batches(table: &mut Table, batches: &[RecordBatch]) -> Resul
 
     let mut write_stats: HashMap<String, Vec<HoodieWriteStat>> = HashMap::new();
     let mut files_mdt = Vec::new();
-    let mut rli_entries = Vec::new();
+    let mut rli_inserts = Vec::new();
     let rli_instant_millis = crate::index::is_record_index_enabled(table)
         .then(|| crate::write::metadata::instant_millis(&table.hudi_configs, &request_instant));
     let mut stats_updates = Vec::new();
@@ -177,7 +188,7 @@ pub async fn append_batches(table: &mut Table, batches: &[RecordBatch]) -> Resul
             Some(only) if partition_batches.is_empty() => only,
             Some(last) => {
                 partition_batches.push(last);
-                arrow::compute::concat_batches(&schema, &partition_batches)?
+                arrow::compute::concat_batches(&physical_schema, &partition_batches)?
             }
             None => continue,
         };
@@ -256,7 +267,7 @@ pub async fn append_batches(table: &mut Table, batches: &[RecordBatch]) -> Resul
 
     // Phase 3 (sequential): assemble outputs in plan order; clean up on error.
     let mut first_error = None;
-    for (plan, result) in chunk_plans.iter().zip(results) {
+    for (plan, result) in chunk_plans.into_iter().zip(results) {
         match result {
             Ok(output) => {
                 written_paths.push(plan.base_file_path.clone());
@@ -289,15 +300,16 @@ pub async fn append_batches(table: &mut Table, batches: &[RecordBatch]) -> Resul
                     output.size,
                 ));
                 if let Some(instant_time_millis) = rli_instant_millis {
-                    for key in &plan.chunk_keys {
-                        rli_entries.push(RecordIndexEntry {
-                            record_key: key.record_key.clone(),
-                            partition_path: plan.partition_path.clone(),
-                            file_id: plan.file_id.clone(),
-                            instant_time_millis,
-                            is_deleted: false,
-                        });
-                    }
+                    rli_inserts.push(RecordIndexInserts {
+                        partition_path: plan.partition_path,
+                        file_id: plan.file_id,
+                        instant_time_millis,
+                        record_keys: plan
+                            .chunk_keys
+                            .into_iter()
+                            .map(|key| key.record_key)
+                            .collect(),
+                    });
                 }
             }
             Err(error) => {
@@ -328,7 +340,8 @@ pub async fn append_batches(table: &mut Table, batches: &[RecordBatch]) -> Resul
                 .into_iter()
                 .map(|(partition, file_name, size)| (partition, file_name, size, false))
                 .collect(),
-            record_index: rli_entries,
+            record_index: Vec::new(),
+            record_index_inserts: rli_inserts,
             column_stats: stats_updates,
             replaced_paths: Vec::new(),
         },
@@ -395,10 +408,6 @@ fn ensure_supported_table_type(table: &Table) -> Result<()> {
     match TableTypeValue::from_str(&table_type)? {
         TableTypeValue::CopyOnWrite | TableTypeValue::MergeOnRead => Ok(()),
     }
-}
-
-fn table_version(table: &Table) -> isize {
-    table.hudi_configs.get(TableVersion).map_or(0, isize::from)
 }
 
 fn ensure_batches_share_schema(batches: &[RecordBatch]) -> Result<()> {
@@ -776,7 +785,11 @@ pub(crate) fn write_parquet_bytes_with_props(
     batches: &[RecordBatch],
 ) -> Result<Vec<u8>> {
     let cursor = Cursor::new(Vec::new());
-    let mut writer = ArrowWriter::try_new(cursor, batches[0].schema(), Some(props))?;
+    let mut writer = ArrowWriter::try_new_with_options(
+        cursor,
+        batches[0].schema(),
+        super::variant::writer_options(batches[0].schema().as_ref(), props)?,
+    )?;
     for batch in batches {
         writer.write(batch)?;
     }
@@ -821,10 +834,7 @@ pub(crate) fn arrow_schema_to_avro_json(schema: &arrow_schema::Schema) -> Result
             ensure_legal_avro_name(f.name())?;
             // Field INDEX, not name: a name-derived path is not injective
             // (`a.b` and `a_b` collide), and Avro refuses a redefined record.
-            let avro_type = arrow_type_to_avro_type_json_named(
-                f.data_type(),
-                &format!("hoodie_record_f{index}"),
-            )?;
+            let avro_type = arrow_field_to_avro_type_json(f, &format!("hoodie_record_f{index}"))?;
             let ty = if f.is_nullable() {
                 format!("[\"null\",{avro_type}]")
             } else {
@@ -865,9 +875,21 @@ fn ensure_legal_avro_name(name: &str) -> Result<()> {
 /// `path` makes every nested Avro record name unique: Avro forbids redefining
 /// a named type, so a fixed name breaks any schema with two structs — Java's
 /// `Schema.Parser` rejects the whole commit schema.
-fn arrow_type_to_avro_type_json_named(dt: &arrow_schema::DataType, path: &str) -> Result<String> {
+fn arrow_field_to_avro_type_json(field: &arrow_schema::Field, path: &str) -> Result<String> {
     use arrow_schema::DataType;
-    match dt {
+    if field.has_valid_extension_type::<parquet::variant::VariantType>() {
+        return Ok(serde_json::json!({
+            "type": "record",
+            "name": format!("{path}_variant"),
+            "logicalType": "variant",
+            "fields": [
+                {"name": "metadata", "type": "bytes"},
+                {"name": "value", "type": "bytes"}
+            ]
+        })
+        .to_string());
+    }
+    match field.data_type() {
         DataType::Boolean => Ok("\"boolean\"".to_string()),
         DataType::Int8 | DataType::Int16 | DataType::Int32 => Ok("\"int\"".to_string()),
         DataType::Int64 => Ok("\"long\"".to_string()),
@@ -909,8 +931,7 @@ fn arrow_type_to_avro_type_json_named(dt: &arrow_schema::DataType, path: &str) -
             ))
         }
         DataType::List(field) | DataType::LargeList(field) | DataType::FixedSizeList(field, _) => {
-            let item =
-                arrow_type_to_avro_type_json_named(field.data_type(), &format!("{path}_item"))?;
+            let item = arrow_field_to_avro_type_json(field, &format!("{path}_item"))?;
             let item = if field.is_nullable() {
                 format!("[\"null\",{item}]")
             } else {
@@ -924,10 +945,7 @@ fn arrow_type_to_avro_type_json_named(dt: &arrow_schema::DataType, path: &str) -
                 .enumerate()
                 .map(|(index, f)| {
                     ensure_legal_avro_name(f.name())?;
-                    let avro_type = arrow_type_to_avro_type_json_named(
-                        f.data_type(),
-                        &format!("{path}f{index}"),
-                    )?;
+                    let avro_type = arrow_field_to_avro_type_json(f, &format!("{path}f{index}"))?;
                     let ty = if f.is_nullable() {
                         format!("[\"null\",{avro_type}]")
                     } else {
@@ -1039,8 +1057,48 @@ fn schemas_equal_by_fields(a: &arrow_schema::Schema, b: &arrow_schema::Schema) -
     }
     a.fields()
         .iter()
-        .zip(b.fields().iter())
-        .all(|(fa, fb)| fa.name() == fb.name() && fa.data_type() == fb.data_type())
+        .zip(b.fields())
+        .all(|(x, y)| write_fields_match(x, y))
+}
+
+fn write_fields_match(a: &arrow_schema::Field, b: &arrow_schema::Field) -> bool {
+    use arrow_schema::DataType;
+    use parquet::variant::VariantType;
+    if a.name() != b.name() {
+        return false;
+    }
+    let variant = a.has_valid_extension_type::<VariantType>();
+    if variant != b.has_valid_extension_type::<VariantType>() {
+        return false;
+    }
+    if a.data_type() == b.data_type() {
+        return true;
+    }
+    let nested = |x: &arrow_schema::Field, y: &arrow_schema::Field| {
+        x.is_nullable() == y.is_nullable()
+            && x.metadata() == y.metadata()
+            && write_fields_match(x, y)
+    };
+    match (a.data_type(), b.data_type()) {
+        // Java orders value before metadata and adds Avro docs to both children.
+        // Compare the logical storage roles by name, also inside containers.
+        (DataType::Struct(x), DataType::Struct(y)) if variant => {
+            let logical_storage = |fields: &arrow_schema::Fields| {
+                fields.len() == 2
+                    && ["metadata", "value"].iter().all(|name| {
+                        fields
+                            .find(name)
+                            .is_some_and(|(_, child)| child.data_type() == &DataType::Binary)
+                    })
+            };
+            logical_storage(x) && logical_storage(y)
+        }
+        (DataType::Struct(x), DataType::Struct(y)) => {
+            x.len() == y.len() && x.iter().zip(y).all(|(l, r)| nested(l, r))
+        }
+        (DataType::List(x), DataType::List(y)) => nested(x, y),
+        _ => false,
+    }
 }
 
 /// `_hoodie_commit_seqno` for `rows` rows numbered from `row_id_offset`, in Java's

@@ -60,6 +60,11 @@ pub struct AvroBlockDecoder {
     prefix: [u8; 10],
     /// Reused across records so framing costs one copy, not one allocation.
     framed: Vec<u8>,
+    /// Whether `decoder` filled a batch and was flushed, so it must be rebuilt
+    /// before it decodes again. Rebuilt on the next record rather than at the
+    /// flush, so a block that ends exactly on a full batch builds no decoder it
+    /// never uses.
+    spent: bool,
     /// When set, each batch is projected to this schema after decoding. See
     /// [`AvroBlockDecoder::with_rewrite_to`].
     rewrite_to: Option<SchemaRef>,
@@ -168,15 +173,15 @@ impl AvroBlockDecoder {
             batch_size,
             prefix,
             framed: Vec::new(),
+            spent: false,
             rewrite_to: None,
         })
     }
 
     /// The Arrow schema decoded records will carry.
     ///
-    /// Taken from the decoder rather than converted from the Avro JSON, because
-    /// `avro_to_arrow` does not handle named-type references and the metadata
-    /// table's schema uses them. Dictionaries are unpacked to match what
+    /// Taken from the decoder rather than converted from the Avro JSON, to preserve the decoder's physical
+    /// types and metadata. Dictionaries are unpacked to match what
     /// [`flush`](Self::flush) emits.
     pub fn schema(&self) -> SchemaRef {
         let schema = self.decoder.schema();
@@ -207,6 +212,17 @@ impl AvroBlockDecoder {
 
     /// Decode one record body, returning a batch once enough rows have accrued.
     pub fn decode(&mut self, body: &[u8]) -> Result<Option<RecordBatch>> {
+        if self.spent {
+            // A flushed union decoder cannot be decoded into again, so the next
+            // batch gets a fresh one. Only reached when a block holds more
+            // records than one batch.
+            self.decoder = Self::build_inner(
+                &self.registered,
+                self.reader_schema_json.as_deref(),
+                self.batch_size,
+            )?;
+            self.spent = false;
+        }
         self.framed.clear();
         self.framed.reserve(self.prefix.len() + body.len());
         self.framed.extend_from_slice(&self.prefix);
@@ -225,15 +241,7 @@ impl AvroBlockDecoder {
 
         if self.decoder.batch_is_full() {
             let batch = self.flush()?;
-            // A flushed union decoder cannot be decoded into again, so the next
-            // batch gets a fresh one. Only reached when a single block holds more
-            // records than one batch, which is the case that fails outright
-            // without this; a block inside one batch never takes this path.
-            self.decoder = Self::build_inner(
-                &self.registered,
-                self.reader_schema_json.as_deref(),
-                self.batch_size,
-            )?;
+            self.spent = true;
             return Ok(batch);
         }
         Ok(None)
@@ -633,5 +641,179 @@ mod tests {
             batch.schema().field(0).data_type(),
             &arrow_schema::DataType::Int32
         );
+    }
+}
+
+#[cfg(test)]
+mod variant_tests {
+    use super::AvroBlockDecoder;
+    use apache_avro::{Schema as AvroSchema, types::Value};
+    use arrow::array::{AsArray, StructArray};
+    use parquet::variant::{Variant, VariantArray, VariantArrayBuilder, VariantBuilderExt};
+
+    fn variant_bytes() -> (Vec<u8>, Vec<u8>) {
+        let mut builder = VariantArrayBuilder::new(1);
+        builder.append_value("iceberg");
+        let array = builder.build();
+        let metadata = array.metadata_column().as_binary_view().value(0).to_vec();
+        let value = array.value_column().as_binary_view().value(0).to_vec();
+        (metadata, value)
+    }
+
+    fn variant_schema(child_fields: &str) -> AvroSchema {
+        AvroSchema::parse_str(&format!(
+            r#"{{
+                "type": "record",
+                "name": "root",
+                "fields": [
+                    {{
+                        "name": "var",
+                        "type": {{
+                            "type": "record",
+                            "name": "variant_record",
+                            "logicalType": "variant",
+                            "fields": [{child_fields}]
+                        }}
+                    }}
+                ]
+            }}"#
+        ))
+        .unwrap()
+    }
+
+    fn read_variant(schema: &AvroSchema, value: Value) -> arrow_array::RecordBatch {
+        let json = serde_json::to_string(schema).unwrap();
+        let mut decoder = AvroBlockDecoder::try_new_with_reader(&json, None, 10).unwrap();
+        let body = apache_avro::to_avro_datum(schema, value).unwrap();
+        decoder.decode(&body).unwrap();
+        let batch = decoder.flush().unwrap().unwrap();
+        let target = std::sync::Arc::new(crate::avro_to_arrow::to_arrow_schema(schema).unwrap());
+        crate::schema::batch_evolution::project_batch_to_schema(&batch, &target).unwrap()
+    }
+
+    fn variant_value(fields: Vec<(String, Value)>) -> Value {
+        Value::Record(vec![("var".to_string(), Value::Record(fields))])
+    }
+
+    #[test]
+    fn reads_hudi_variant_avro_record_as_variant_array() {
+        let schema = variant_schema(
+            r#"
+                {"name": "metadata", "type": "bytes"},
+                {"name": "value", "type": "bytes"}
+            "#,
+        );
+        let (metadata, value) = variant_bytes();
+        let value = variant_value(vec![
+            ("metadata".to_string(), Value::Bytes(metadata)),
+            ("value".to_string(), Value::Bytes(value)),
+        ]);
+
+        let batch = read_variant(&schema, value);
+        let schema = batch.schema();
+        let field = schema.field_with_name("var").unwrap();
+
+        field
+            .try_extension_type::<parquet::variant::VariantType>()
+            .unwrap();
+        let variant_array = VariantArray::try_new(batch.column_by_name("var").unwrap()).unwrap();
+        assert_eq!(variant_array.value(0), Variant::from("iceberg"));
+    }
+
+    #[test]
+    fn reads_hudi_variant_avro_record_by_child_name_not_position() {
+        let schema = variant_schema(
+            r#"
+                {"name": "value", "type": "bytes"},
+                {"name": "metadata", "type": "bytes"}
+            "#,
+        );
+        let (metadata, value) = variant_bytes();
+        let value = variant_value(vec![
+            ("value".to_string(), Value::Bytes(value)),
+            ("metadata".to_string(), Value::Bytes(metadata)),
+        ]);
+
+        let batch = read_variant(&schema, value);
+        let variant_column = batch
+            .column_by_name("var")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .unwrap();
+
+        assert!(variant_column.column_by_name("metadata").is_some());
+        assert_eq!(
+            VariantArray::try_new(batch.column_by_name("var").unwrap())
+                .unwrap()
+                .value(0),
+            Variant::from("iceberg")
+        );
+    }
+    #[test]
+    fn test_variant_nested_nulls_survive_avro_decode_and_projection() {
+        use arrow::array::Array;
+        use arrow::array::AsArray;
+        let schema = AvroSchema::parse_str(r#"{
+          "type":"record","name":"root","fields":[
+            {"name":"v","type":["null",{"type":"record","name":"variant","logicalType":"variant","fields":[
+              {"name":"value","type":"bytes"},{"name":"metadata","type":"bytes"}]}]},
+            {"name":"items","type":{"type":"array","items":["null","variant"]}},
+            {"name":"attributes","type":{"type":"map","values":"variant"}}
+          ]}"#).unwrap();
+        let mut builder = VariantArrayBuilder::new(2);
+        builder.append_value(Variant::Null);
+        builder.append_value(42_i64);
+        let encoded = builder.build();
+        let value = |i| {
+            Value::Record(vec![
+                (
+                    "value".into(),
+                    Value::Bytes(encoded.value_column().as_binary_view().value(i).to_vec()),
+                ),
+                (
+                    "metadata".into(),
+                    Value::Bytes(encoded.metadata_column().as_binary_view().value(i).to_vec()),
+                ),
+            ])
+        };
+        let datum = Value::Record(vec![
+            ("v".into(), Value::Union(0, Box::new(Value::Null))),
+            (
+                "items".into(),
+                Value::Array(vec![
+                    Value::Union(0, Box::new(Value::Null)),
+                    Value::Union(1, Box::new(value(0))),
+                    Value::Union(1, Box::new(value(1))),
+                ]),
+            ),
+            (
+                "attributes".into(),
+                Value::Map(std::collections::HashMap::from([(
+                    "answer".into(),
+                    value(1),
+                )])),
+            ),
+        ]);
+        let batch = read_variant(&schema, datum);
+        assert!(batch.column_by_name("v").unwrap().is_null(0));
+        let items = batch
+            .column_by_name("items")
+            .unwrap()
+            .as_list::<i32>()
+            .value(0);
+        let variants = VariantArray::try_new(&items).unwrap();
+        assert!(variants.is_null(0));
+        assert!(!variants.is_null(1));
+        assert_eq!(variants.try_value(1).unwrap(), Variant::Null);
+        assert_eq!(variants.try_value(2).unwrap().as_int64(), Some(42));
+        let map = batch.column_by_name("attributes").unwrap().as_map();
+        let values = VariantArray::try_new(map.values()).unwrap();
+        assert_eq!(values.try_value(0).unwrap().as_int64(), Some(42));
+        // The C Data Interface is also the schema/array transport used by the bindings.
+        let array = arrow_array::StructArray::from(batch);
+        let (data, schema) = arrow::ffi::to_ffi(&array.to_data()).unwrap();
+        let imported = unsafe { arrow::ffi::from_ffi(data, &schema) }.unwrap();
+        assert_eq!(array.to_data(), imported);
     }
 }

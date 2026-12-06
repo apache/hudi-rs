@@ -17,7 +17,7 @@
  * under the License.
  */
 
-use arrow_array::{BooleanArray, Float64Array, Int32Array, RecordBatch, StringArray};
+use arrow_array::{BooleanArray, Float64Array, Int32Array, RecordBatch};
 use std::collections::hash_map::DefaultHasher;
 use std::fs;
 use std::hash::{Hash, Hasher};
@@ -33,6 +33,7 @@ use zip::ZipArchive;
 pub mod gold;
 pub mod gold_options;
 pub mod util;
+pub mod variant;
 
 #[cfg(feature = "datafusion")]
 pub mod v9_verification;
@@ -395,6 +396,20 @@ pub enum QuickstartTripsTable {
     /// built, with no per-block gate involved.
     #[strum(serialize = "table_uncommitted_log_v9")]
     MorUncommittedLogV9,
+    /// Table version 6 MOR non-partitioned, metadata table on, with delta
+    /// commits written while a compaction is scheduled and not executed.
+    ///
+    /// Provenance: `table_pending_compaction_v6.sql` beside this zip
+    /// (Spark 3.5.5 / Hudi 1.1.1).
+    /// Schema: ts LONG, uuid STRING, rider STRING, fare DOUBLE (non-partitioned).
+    ///   `20261107230645098` deltacommit, INSERT a, b, c, d: base .parquet
+    ///   `20261107230652758` deltacommit, UPDATE a: log on the base instant
+    ///   `20261107230653491` compaction, requested only
+    ///   `20261107230654610` deltacommit, UPDATE b: log on the compaction instant
+    ///   `20261107230656022` deltacommit, UPDATE c: log on the compaction instant
+    /// gold_data = Spark `SELECT *` snapshot: every update applied, 4 rows.
+    #[strum(serialize = "table_pending_compaction_v6")]
+    MorPendingCompactionV6,
 
     // -------------------------------------------------------------------------
     // Delete-block orderingVal wrapper-type fixtures (Task 7).
@@ -464,18 +479,8 @@ pub enum QuickstartTripsTable {
 
 impl QuickstartTripsTable {
     pub fn uuid_rider_and_fare(record_batch: &RecordBatch) -> Vec<(String, String, f64)> {
-        let uuids = record_batch
-            .column_by_name("uuid")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
-        let riders = record_batch
-            .column_by_name("rider")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
+        let uuids = util::str_values(record_batch.column_by_name("uuid").unwrap().as_ref());
+        let riders = util::str_values(record_batch.column_by_name("rider").unwrap().as_ref());
         let fares = record_batch
             .column_by_name("fare")
             .unwrap()
@@ -484,16 +489,10 @@ impl QuickstartTripsTable {
             .unwrap();
 
         uuids
-            .iter()
-            .zip(riders.iter())
+            .into_iter()
+            .zip(riders)
             .zip(fares.iter())
-            .map(|((uuid, rider), fare)| {
-                (
-                    uuid.unwrap().to_string(),
-                    rider.unwrap().to_string(),
-                    fare.unwrap(),
-                )
-            })
+            .map(|((uuid, rider), fare)| (uuid.to_string(), rider.to_string(), fare.unwrap()))
             .collect()
     }
     fn zip_path(&self, table_type: &str, log_format: Option<&str>) -> Box<Path> {
@@ -592,10 +591,13 @@ impl QuickstartTripsTable {
 #[derive(Debug, EnumString, AsRefStr, EnumIter)]
 #[strum(serialize_all = "snake_case")]
 pub enum SampleTable {
+    V6CleanKeepLatestCommits,
     V6ComplexkeygenHivestyle,
     V6Empty,
     V6Nonpartitioned,
     V6NonpartitionedRollback,
+    V6SchemaOnReadAddColumn,
+    V6SchemaOnReadRename,
     V6SimplekeygenHivestyleNoMetafields,
     V6SimplekeygenNonhivestyle,
     V6SimplekeygenNonhivestyleOverwritetable,
@@ -607,6 +609,10 @@ pub enum SampleTable {
     V8Nonpartitioned,
     V8SimplekeygenHivestyleNoMetafields,
     V8SimplekeygenNonhivestyle,
+    V9MetadataOnlyBootstrap,
+    V9CleanKeepLatestCommits,
+    V9CleanKeepLatestFileVersions,
+    V9NestedOrderingField,
     V9NonpartitionedRollback,
     V9TimebasedkeygenEpochmillis,
     V9TimebasedkeygenNonhivestyle,
@@ -633,12 +639,7 @@ impl SampleTable {
             .as_any()
             .downcast_ref::<Int32Array>()
             .unwrap();
-        let names = record_batch
-            .column_by_name("name")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
+        let names = util::str_values(record_batch.column_by_name("name").unwrap().as_ref());
         let is_actives = record_batch
             .column_by_name("isActive")
             .unwrap()
@@ -648,9 +649,9 @@ impl SampleTable {
 
         let mut data: Vec<(i32, &str, bool)> = ids
             .iter()
-            .zip(names.iter())
+            .zip(names)
             .zip(is_actives.iter())
-            .map(|((id, name), is_active)| (id.unwrap(), name.unwrap(), is_active.unwrap()))
+            .map(|((id, name), is_active)| (id.unwrap(), name, is_active.unwrap()))
             .collect();
         data.sort_unstable_by_key(|(id, _, _)| *id);
         data
@@ -672,7 +673,9 @@ impl SampleTable {
 
     pub fn available_formats(&self) -> &'static [TableFormat] {
         match self {
-            Self::V6TimebasedkeygenNonhivestyle
+            Self::V6CleanKeepLatestCommits
+            | Self::V6SchemaOnReadAddColumn
+            | Self::V6TimebasedkeygenNonhivestyle
             | Self::V6TimebasedkeygenHivestyleDay
             | Self::V6TimebasedkeygenHivestyleHour
             | Self::V8ComplexkeygenHivestyle
@@ -680,6 +683,8 @@ impl SampleTable {
             | Self::V8Nonpartitioned
             | Self::V8SimplekeygenHivestyleNoMetafields
             | Self::V8SimplekeygenNonhivestyle
+            | Self::V9CleanKeepLatestCommits
+            | Self::V9CleanKeepLatestFileVersions
             | Self::V9TimebasedkeygenEpochmillis
             | Self::V9TimebasedkeygenUnixtimestamp
             | Self::V9LanceNonpartitioned
@@ -688,9 +693,13 @@ impl SampleTable {
 
             Self::V6NonpartitionedRollback => MOR_PARQUET,
 
-            Self::V9NonpartitionedRollback | Self::V9LanceNonhivestyle => MOR_AVRO,
+            Self::V9NestedOrderingField
+            | Self::V9NonpartitionedRollback
+            | Self::V9LanceNonhivestyle => MOR_AVRO,
 
-            Self::V9TimebasedkeygenNonhivestyle
+            Self::V9MetadataOnlyBootstrap
+            | Self::V6SchemaOnReadRename
+            | Self::V9TimebasedkeygenNonhivestyle
             | Self::V9TxnsComplexMeta
             | Self::V9TxnsComplexNometa
             | Self::V9TxnsNonpartMeta

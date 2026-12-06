@@ -49,7 +49,8 @@ use crate::config::{ConfigParser, HudiConfigValue};
 ///
 #[derive(Clone, Debug, PartialEq, Eq, Hash, EnumIter, IntoStaticStr)]
 pub enum HudiPlanConfig {
-    /// Parallelism for listing files on storage.
+    /// Parallelism for listing files on storage, and for the reads that prune files by column
+    /// statistics: parquet footers, and the metadata table's `column_stats` log files.
     ListingParallelism,
 }
 

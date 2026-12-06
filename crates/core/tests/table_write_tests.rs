@@ -20,9 +20,10 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow::array::{Array, BooleanArray, Int64Array, StringArray};
+use arrow::array::{Array, BooleanArray, Int64Array, StringArray, StructArray};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
+use hudi_core::config::read::HudiReadConfig;
 use hudi_core::config::table::{HudiTableConfig, TableTypeValue};
 use hudi_core::error::CoreError;
 use hudi_core::index::{HoodieIndex, HoodieKey, SimpleIndex};
@@ -4618,6 +4619,106 @@ async fn test_delete_keys_removes_each_requested_partition_copy() {
     }
 }
 
+/// A delete that names only the key removes every stored copy of it, across
+/// partitions and file groups, as a delete on a non-key column does.
+#[tokio::test]
+async fn test_delete_without_partition_removes_every_copy_of_the_key() {
+    for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
+        for by_filter in [true, false] {
+            let label = format!("{table_type:?}, by_filter={by_filter}");
+            let dir = tempdir().unwrap();
+            let mut table = Table::create(dir.path().to_str().unwrap())
+                .with_table_name("trips")
+                .with_table_type(table_type.clone())
+                .with_record_key_fields(["id"])
+                .with_partition_fields(["city"])
+                .with_metadata_table_enabled(false)
+                .create()
+                .await
+                .unwrap();
+            for (id, city) in [("a", "sf"), ("a", "nyc"), ("a", "nyc"), ("b", "sf")] {
+                table
+                    .append([city_batch(vec![(id, city, 1)])])
+                    .await
+                    .unwrap();
+            }
+            let result = if by_filter {
+                table.delete("id = 'a'").await.unwrap()
+            } else {
+                table
+                    .delete_keys([HoodieKey {
+                        record_key: "a".to_string(),
+                        partition_path: String::new(),
+                    }])
+                    .await
+                    .unwrap()
+            };
+            assert_eq!(result.num_deletes, 3, "{label}");
+            let rows = Table::new(dir.path().to_str().unwrap())
+                .await
+                .unwrap()
+                .read(&ReadOptions::new())
+                .await
+                .unwrap();
+            let ids: Vec<String> = rows
+                .iter()
+                .flat_map(|batch| {
+                    let column = batch.column_by_name("id").unwrap();
+                    let ids = column.as_any().downcast_ref::<StringArray>().unwrap();
+                    ids.iter().flatten().map(str::to_string).collect::<Vec<_>>()
+                })
+                .collect();
+            assert_eq!(ids, ["b"], "{label}");
+        }
+    }
+}
+
+/// A delete on a non-key column removes only the rows it matches, not other
+/// stored copies of their keys, whichever index locates the key.
+#[tokio::test]
+async fn test_delete_on_non_key_column_keeps_unmatched_copies_of_the_key() {
+    for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
+        for record_index in [false, true] {
+            let label = format!("{table_type:?}, record_index={record_index}");
+            let dir = tempdir().unwrap();
+            let builder = Table::create(dir.path().to_str().unwrap())
+                .with_table_name("trips")
+                .with_table_type(table_type.clone())
+                .with_record_key_fields(["id"])
+                .with_partition_fields(["city"]);
+            let builder = if record_index {
+                builder.with_record_index_enabled(true)
+            } else {
+                builder.with_metadata_table_enabled(false)
+            };
+            let mut table = builder.create().await.unwrap();
+            for value in [1, 2] {
+                table
+                    .append([city_batch(vec![("a", "nyc", value)])])
+                    .await
+                    .unwrap();
+            }
+            let result = table.delete("value = 1").await.unwrap();
+            assert_eq!(result.num_deletes, 1, "{label}");
+            let rows = Table::new(dir.path().to_str().unwrap())
+                .await
+                .unwrap()
+                .read(&ReadOptions::new())
+                .await
+                .unwrap();
+            let values: Vec<i64> = rows
+                .iter()
+                .flat_map(|batch| {
+                    let column = batch.column_by_name("value").unwrap();
+                    let values = column.as_any().downcast_ref::<Int64Array>().unwrap();
+                    values.iter().flatten().collect::<Vec<_>>()
+                })
+                .collect();
+            assert_eq!(values, [2], "{label}");
+        }
+    }
+}
+
 /// Archival must keep at least one commit and trigger at or above the count
 /// it trims to. Create refuses any other range before writing, and a write
 /// opened with one fails before it starts.
@@ -4749,4 +4850,439 @@ async fn test_commit_seqno_uses_java_form() {
             ("b".to_string(), "_0_1".to_string()),
         ]
     );
+}
+
+/// Merge-on-read reads that project away the columns the merge decides on.
+/// `FileGroupReaderVersion` 2 is the reader that narrows the base file read to
+/// the projection; it must still read the ordering field and delete markers
+/// to merge.
+fn projected_v2_options() -> ReadOptions {
+    ReadOptions::new()
+        .with_hudi_option("hoodie.read.file.group.reader.version", "2")
+        .with_projection(vec!["id".to_string(), "value".to_string()])
+}
+
+fn assert_projected_to_id_and_value(batches: &[RecordBatch]) {
+    for batch in batches {
+        let names: Vec<_> = batch
+            .schema()
+            .fields()
+            .iter()
+            .map(|f| f.name().clone())
+            .collect();
+        assert_eq!(names, vec!["id", "value"]);
+    }
+}
+
+/// A projection without the ordering field or `_hoodie_is_deleted` still
+/// merges by event time and still drops deleted rows: a stale update loses,
+/// a newer one wins, a newer delete removes the row and a stale delete does
+/// not.
+#[tokio::test]
+async fn test_merge_on_read_projection_without_ordering_or_delete_columns() {
+    let dir = tempdir().unwrap();
+    let mut table = Table::create(dir.path().to_str().unwrap())
+        .with_table_name("t")
+        .with_table_type(TableTypeValue::MergeOnRead)
+        .with_record_key_fields(["id"])
+        .with_ordering_fields(["event_time"])
+        .with_populates_meta_fields(true)
+        .create()
+        .await
+        .unwrap();
+    table
+        .append([ordered_flagged_batch(vec![
+            ("a", 1, 100, false),
+            ("b", 2, 100, false),
+            ("c", 3, 100, false),
+            ("d", 4, 100, false),
+            ("e", 5, 100, false),
+        ])])
+        .await
+        .unwrap();
+    table
+        .upsert([ordered_flagged_batch(vec![
+            ("a", 10, 50, false),
+            ("b", 20, 150, false),
+            ("c", 30, 150, true),
+            ("d", 40, 50, true),
+        ])])
+        .await
+        .unwrap();
+
+    let full = table
+        .read(&ReadOptions::new().with_hudi_option("hoodie.read.file.group.reader.version", "2"))
+        .await
+        .unwrap();
+    let expected = vec![
+        ("a".to_string(), 1),
+        ("b".to_string(), 20),
+        ("d".to_string(), 4),
+        ("e".to_string(), 5),
+    ];
+    assert_eq!(rows_by_id(&full), expected);
+
+    let projected = table.read(&projected_v2_options()).await.unwrap();
+    assert_projected_to_id_and_value(&projected);
+    assert_eq!(rows_by_id(&projected), expected);
+}
+
+/// Rows are `(id, value, event_time, op)`.
+fn ordered_op_batch(rows: Vec<(&str, i64, i64, &str)>) -> RecordBatch {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Utf8, false),
+        Field::new("value", DataType::Int64, false),
+        Field::new("event_time", DataType::Int64, false),
+        Field::new("op", DataType::Utf8, false),
+    ]));
+    RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.0))),
+            Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.1))),
+            Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.2))),
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.3))),
+        ],
+    )
+    .unwrap()
+}
+
+/// A custom delete marker (`hoodie.payload.delete.field` /
+/// `hoodie.payload.delete.marker`) still deletes when the projection leaves
+/// its field out.
+#[tokio::test]
+async fn test_merge_on_read_projection_without_custom_delete_marker_column() {
+    let dir = tempdir().unwrap();
+    let mut table = Table::create(dir.path().to_str().unwrap())
+        .with_table_name("t")
+        .with_table_type(TableTypeValue::MergeOnRead)
+        .with_record_key_fields(["id"])
+        .with_ordering_fields(["event_time"])
+        .with_populates_meta_fields(true)
+        .create()
+        .await
+        .unwrap();
+    table
+        .append([ordered_op_batch(vec![
+            ("a", 1, 100, "I"),
+            ("b", 2, 100, "I"),
+            ("c", 3, 100, "I"),
+        ])])
+        .await
+        .unwrap();
+    table
+        .upsert([ordered_op_batch(vec![
+            ("a", 10, 150, "D"),
+            ("b", 20, 150, "U"),
+        ])])
+        .await
+        .unwrap();
+
+    let with_marker = |options: ReadOptions| {
+        options
+            .with_hudi_option("hoodie.payload.delete.field", "op")
+            .with_hudi_option("hoodie.payload.delete.marker", "D")
+    };
+    let expected = vec![("b".to_string(), 20), ("c".to_string(), 3)];
+    let full = table
+        .read(&with_marker(ReadOptions::new().with_hudi_option(
+            "hoodie.read.file.group.reader.version",
+            "2",
+        )))
+        .await
+        .unwrap();
+    assert_eq!(rows_by_id(&full), expected);
+
+    let projected = table
+        .read(&with_marker(projected_v2_options()))
+        .await
+        .unwrap();
+    assert_projected_to_id_and_value(&projected);
+    assert_eq!(rows_by_id(&projected), expected);
+}
+
+/// `(id, city, v, meta{ts})` rows, for tables ordered by the nested `meta.ts`.
+fn nested_ordering_batch(rows: Vec<(&str, &str, &str, i64)>) -> RecordBatch {
+    let ts_field = Arc::new(Field::new("ts", DataType::Int64, true));
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Utf8, false),
+        Field::new("city", DataType::Utf8, false),
+        Field::new("v", DataType::Utf8, false),
+        Field::new(
+            "meta",
+            DataType::Struct(vec![ts_field.clone()].into()),
+            true,
+        ),
+    ]));
+    let meta = StructArray::from(vec![(
+        ts_field,
+        Arc::new(Int64Array::from(
+            rows.iter().map(|row| row.3).collect::<Vec<_>>(),
+        )) as Arc<dyn Array>,
+    )]);
+    RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(StringArray::from(
+                rows.iter().map(|row| row.0).collect::<Vec<_>>(),
+            )),
+            Arc::new(StringArray::from(
+                rows.iter().map(|row| row.1).collect::<Vec<_>>(),
+            )),
+            Arc::new(StringArray::from(
+                rows.iter().map(|row| row.2).collect::<Vec<_>>(),
+            )),
+            Arc::new(meta),
+        ],
+    )
+    .unwrap()
+}
+
+/// `(id, v)` for every row, sorted by id.
+fn ids_and_values(batches: &[RecordBatch]) -> Vec<(String, String)> {
+    let mut rows = Vec::new();
+    for batch in batches {
+        let column = |name| {
+            batch
+                .column_by_name(name)
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap()
+                .clone()
+        };
+        let (ids, values) = (column("id"), column("v"));
+        for row in 0..batch.num_rows() {
+            rows.push((ids.value(row).to_string(), values.value(row).to_string()));
+        }
+    }
+    rows.sort();
+    rows
+}
+
+async fn create_nested_ordering_table(base_uri: &str, table_type: TableTypeValue) -> Table {
+    Table::create(base_uri)
+        .with_table_name("t")
+        .with_table_type(table_type)
+        .with_record_key_fields(["id"])
+        .with_partition_fields(["city"])
+        .with_ordering_fields(["meta.ts"])
+        .create()
+        .await
+        .unwrap()
+}
+
+/// A merge-on-read snapshot orders a log record against the base row by a
+/// nested ordering field, on both readers. A delete block, which this writer
+/// gives the default ordering value, applies; version 1 finds that block's
+/// ordering column under the field's full dotted name.
+#[tokio::test]
+async fn test_merge_on_read_orders_by_nested_ordering_field() {
+    let dir = tempdir().unwrap();
+    let mut table =
+        create_nested_ordering_table(dir.path().to_str().unwrap(), TableTypeValue::MergeOnRead)
+            .await;
+    table
+        .append([nested_ordering_batch(vec![
+            ("a", "sf", "x", 5),
+            ("b", "sf", "x", 1),
+            ("d", "sf", "x", 5),
+        ])])
+        .await
+        .unwrap();
+    table
+        .upsert([nested_ordering_batch(vec![
+            ("a", "sf", "y", 1),
+            ("b", "sf", "y", 5),
+        ])])
+        .await
+        .unwrap();
+    table.delete("id = 'd'").await.unwrap();
+    let expected = vec![
+        ("a".to_string(), "x".to_string()),
+        ("b".to_string(), "y".to_string()),
+    ];
+    for reader_version in ["2", "1"] {
+        let options = ReadOptions::new().with_hudi_option(
+            HudiReadConfig::FileGroupReaderVersion.as_ref(),
+            reader_version,
+        );
+        let all = table.read(&options).await.unwrap();
+        assert_eq!(ids_and_values(&all), expected, "reader {reader_version}");
+        let projected = table
+            .read(&options.with_projection(["id", "v"]))
+            .await
+            .unwrap();
+        // The projection applies after the merge, so leaving out `meta` must not
+        // change which row wins.
+        assert_eq!(
+            ids_and_values(&projected),
+            expected,
+            "reader {reader_version}, projection without meta"
+        );
+        assert!(projected.iter().all(|b| b.column_by_name("meta").is_none()));
+    }
+}
+
+/// An upsert orders by a nested ordering field like a top-level one: among
+/// duplicate keys in the incoming batch, and, on copy-on-write, against the
+/// stored row.
+#[tokio::test]
+async fn test_upsert_orders_by_nested_ordering_field() {
+    for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
+        let dir = tempdir().unwrap();
+        let mut table =
+            create_nested_ordering_table(dir.path().to_str().unwrap(), table_type.clone()).await;
+        table
+            .append([nested_ordering_batch(vec![("a", "sf", "x", 5)])])
+            .await
+            .unwrap();
+        table
+            .upsert([nested_ordering_batch(vec![
+                ("a", "sf", "y", 1),
+                ("c", "sf", "p", 7),
+                ("c", "sf", "q", 3),
+            ])])
+            .await
+            .unwrap();
+        assert_eq!(
+            ids_and_values(&table.read(&ReadOptions::new()).await.unwrap()),
+            vec![
+                ("a".to_string(), "x".to_string()),
+                ("c".to_string(), "p".to_string()),
+            ],
+            "{table_type:?}"
+        );
+    }
+}
+
+/// A partial upsert that updates the struct holding the ordering field sets
+/// that field, so it merges by event time; one that leaves the struct out
+/// merges by commit time and keeps the stored ordering value.
+#[tokio::test]
+async fn test_partial_upsert_orders_by_nested_ordering_field_when_setting_its_struct() {
+    let dir = tempdir().unwrap();
+    let mut table =
+        create_nested_ordering_table(dir.path().to_str().unwrap(), TableTypeValue::CopyOnWrite)
+            .await;
+    table
+        .append([nested_ordering_batch(vec![("a", "sf", "x", 5)])])
+        .await
+        .unwrap();
+    let partial = |columns: &[&str]| UpsertOptions {
+        update_columns: Some(columns.iter().map(|c| c.to_string()).collect()),
+    };
+    for (columns, value, ts, expected) in [
+        (&["meta", "v"][..], "y", 1, "x"),
+        (&["meta", "v"][..], "z", 9, "z"),
+        (&["v"][..], "w", 1, "w"),
+    ] {
+        table
+            .upsert_with(
+                [nested_ordering_batch(vec![("a", "sf", value, ts)])],
+                partial(columns),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            ids_and_values(&table.read(&ReadOptions::new()).await.unwrap()),
+            vec![("a".to_string(), expected.to_string())],
+            "update_columns {columns:?}"
+        );
+    }
+}
+
+/// A cross-partition update loses to the stored row by the nested ordering
+/// field, as it does by a top-level one.
+#[tokio::test]
+async fn test_stale_partition_move_rejected_by_nested_ordering_field() {
+    for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
+        let dir = tempdir().unwrap();
+        let mut table =
+            create_nested_ordering_table(dir.path().to_str().unwrap(), table_type.clone()).await;
+        table
+            .append([nested_ordering_batch(vec![("a", "sf", "x", 5)])])
+            .await
+            .unwrap();
+        table
+            .upsert([nested_ordering_batch(vec![("a", "nyc", "y", 3)])])
+            .await
+            .unwrap();
+        let sf = table
+            .read(
+                &ReadOptions::new()
+                    .with_filters([("city", "=", "sf")])
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            ids_and_values(&sf),
+            vec![("a".to_string(), "x".to_string())],
+            "{table_type:?}: stale move stays in sf"
+        );
+        table
+            .upsert([nested_ordering_batch(vec![("a", "la", "z", 7)])])
+            .await
+            .unwrap();
+        assert_eq!(
+            ids_and_values(&table.read(&ReadOptions::new()).await.unwrap()),
+            vec![("a".to_string(), "z".to_string())],
+            "{table_type:?}: winning move"
+        );
+    }
+}
+
+/// A write to a table that still holds a METADATA_ONLY bootstrap skeleton is
+/// refused before it fences an instant, so it leaves nothing pending behind.
+#[tokio::test]
+async fn writes_to_a_metadata_only_bootstrap_skeleton_are_refused_before_fencing() {
+    use hudi_test::{SampleTable, TableFormat};
+
+    let assert_refused = |err: CoreError, write: &str, format: TableFormat| match err {
+        CoreError::Unsupported(msg) => assert!(
+            msg.contains("bootstrap skeleton"),
+            "{write} on {format:?}: the error must say why: {msg}"
+        ),
+        e => panic!("{write} on {format:?}: expected Unsupported, got {e:?}"),
+    };
+    let fixture = SampleTable::V9MetadataOnlyBootstrap;
+    for &format in fixture.available_formats() {
+        let path = fixture.path_fresh(format);
+        let timeline = std::path::Path::new(&path).join(".hoodie/timeline");
+        let instants = || {
+            let mut names: Vec<String> = std::fs::read_dir(&timeline)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+                .collect();
+            names.sort();
+            names
+        };
+        let before = instants();
+
+        let mut table = Table::new(&path).await.unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Utf8, true),
+            Field::new("v", DataType::Int64, true),
+            Field::new("region", DataType::Utf8, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(vec!["b"])),
+                Arc::new(Int64Array::from(vec![20])),
+                Arc::new(StringArray::from(vec!["eu"])),
+            ],
+        )
+        .unwrap();
+        assert_refused(table.upsert([batch]).await.unwrap_err(), "upsert", format);
+        if format == TableFormat::MorAvro {
+            assert_refused(table.compact().await.unwrap_err(), "compaction", format);
+        }
+        assert_eq!(
+            instants(),
+            before,
+            "a refused write on {format:?} must not leave an instant behind"
+        );
+    }
 }

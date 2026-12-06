@@ -21,7 +21,7 @@
 
 The public reader APIs hudi-rs exposes for Apache Hudi tables: the methods callers can call, the options they accept, and what callers can expect back.
 
-For tutorials and end-to-end examples, see the [README](../README.md). Covers Rust core (`hudi`) and the Python bindings (`hudi`); writer APIs, DataFusion, and C++ bindings are out of scope here.
+For tutorials and end-to-end examples, see the [README](../README.md). Native Variant append is documented in the [writer spec](writer-spec.md). Covers Rust core (`hudi`) and the Python bindings (`hudi`); writer APIs, DataFusion, and C++ bindings are out of scope here.
 
 ## Contents
 
@@ -62,7 +62,7 @@ Per-slice reads — reading a single `FileSlice` the caller already selected (ty
 | `with_end_timestamp(ts)`     | `hoodie.read.end.timestamp`                  | everything committed so far (Incremental only) |
 | `with_batch_size(n)`         | `hoodie.read.stream.batch_size`              | `1024` (streaming, base-file-only slices) |
 
-`with_batch_size` scope: it sizes the batches of a slice that has **no log files**, which is read straight from the base file. A slice **with** log files is merged, and the merge sizes its own chunks (`MERGE_CHUNK_ROWS`) so that one chunk of merging is a bounded amount of synchronous work; `hoodie.read.stream.batch_size` has no effect there. The two happen to agree at 1024 today.
+`with_batch_size` scope: it sizes the batches of a slice that has **no log files**, which is read straight from the base file. A slice **with** log files is merged. The merge by record key sizes its own chunks (`MERGE_CHUNK_ROWS`, 1024) so that one chunk of merging is a bounded amount of synchronous work; `hoodie.read.stream.batch_size` has no effect there. A merge that settles on the vectorized position-based merge reads the base in `hoodie.read.stream.batch_size` rows, never fewer than 1024, and puts the log rows that replace base rows at the end of each base batch, so the batch size also decides where those rows land. An eager read passes the batch size to the merge the same way, so it returns the rows in the order a streaming read with the same options emits them.
 
 Timestamp resolution: all four public entry points — `read`, `read_stream`, `get_file_slices`, and `create_file_group_reader_with_options` — go through a single `prepare_reader_options` step that (1) strips timestamps irrelevant to the query type (snapshot discards `start/end_timestamp`; incremental discards `as_of_timestamp`) and (2) resolves the remaining timestamps into the `EndTimestamp` / `StartTimestamp` that `FileGroupReader` needs for log-scan bounds and commit-time filtering. Callers may set all three for convenience; only the applicable ones take effect.
 
@@ -79,6 +79,7 @@ Which knobs each API consumes:
 Notes:
 
 - `read_stream` errors with `Unsupported` for `query_type = Incremental` — incremental streaming is not yet implemented.
+- An incremental query errors with `Unsupported` on a table with `hoodie.populate.meta.fields=false`, as in Spark, since `_hoodie_commit_time` is the only record of which rows a commit changed.
 - The `hudi_options` bag is a per-read override layer — set arbitrary `hoodie.read.*` configs (e.g. `hoodie.read.use.read_optimized.mode = true`) for this single read. Each read config declares a scope. A `ReadOnly` one — `hoodie.read.query.type` and the as-of/start/end timestamps — selects *which* read to perform, so it flows exclusively through `ReadOptions` and is dropped when set on the table. A `TableOrRead` one describes *how* to read, so it may be set on the table and overridden here. The full list is in the [README](../README.md#read-configs).
 - Per-slice reads are exposed only by `FileGroupReader`. The `Table` type owns logical reads (snapshot, incremental); per-slice reads are physical and belong at the file-group layer. To read one slice with table-level configs, build a `FileGroupReader` via `Table::create_file_group_reader_with_options` and call its per-slice methods. The method resolves timestamps automatically (e.g. `AsOfTimestamp` → `EndTimestamp`), so callers can pass the same `ReadOptions` used for `get_file_slices`.
 - For parallel reads, call `get_file_slices(...)` and bucket the result with `hudi::util::collection::split_into_chunks` or your engine's preferred partitioning policy.
@@ -310,7 +311,7 @@ Streaming yields true streaming batches when the slice is base-file-only or `hoo
 
 ### `batch_size` and `projection`
 
-`batch_size` controls rows per batch for streaming reads (default 1024); eager reads return one merged batch per file slice and ignore `batch_size`. Streaming pushes `projection` down to the parquet reader; eager reads project after merging. When `projection` is combined with `filters` on data columns not in `projection`, the read transparently widens to read those columns, then projects back down after the filter mask runs.
+`batch_size` controls rows per batch for streaming reads (default 1024); eager reads return one merged batch per file slice, which `batch_size` does not split, with the rows in the order a streaming read with the same `batch_size` emits them. Streaming pushes `projection` down to the parquet reader; eager reads project after merging. When `projection` is combined with `filters` on data columns not in `projection`, the read transparently widens to read those columns, then projects back down after the filter mask runs.
 
 ### Timestamps
 
@@ -347,3 +348,12 @@ For I/O cost estimation (on-disk base + log file sizes), use `FileSlice::total_s
 `Table` / `HudiTable` stores table configs (`HudiTableConfig`) and those read configs whose scope is `TableOrRead`; a per-read value overrides them. `ReadOnly` read configs — `hoodie.read.query.type` and the as-of/start/end timestamps — are filtered out during construction and flow exclusively through `ReadOptions` / `HudiReadOptions` per-call, so `hudi_options()` on the table never reflects them.
 
 Out of scope for this version: writer APIs, internal architecture (timeline parsing, log-record merging, metadata table layout), the full configuration key glossary (`HudiReadConfig` / `HudiTableConfig` members), and the DataFusion and C++ bindings — separate spec follow-ups.
+
+## Variant columns
+
+COW and MOR reads expose Variants as Arrow structs with the `arrow.parquet.variant` extension.
+Projection reconstructs shredded values from `typed_value` and the residual. SQL null and Variant null stay distinct.
+Use `parquet::variant::VariantArray::try_new` to decode by child name regardless of storage order.
+
+DataFusion routes Variant tables through the Hudi file-group reader. This path supports filters on ordinary columns
+and skips Parquet row-group and page pruning. The provider does not push down Variant comparisons.

@@ -29,7 +29,7 @@ resolver = "3"
 version = "0.7.0-dev"
 edition = "2024"
 license = "Apache-2.0"
-rust-version = "1.94.1"
+rust-version = "1.95.0"
 keywords = ["apachehudi", "hudi", "datalake", "arrow"]
 readme = "README.md"
 description = "The native Rust implementation for Apache Hudi"
@@ -50,7 +50,7 @@ arrow-row = { version = "59.2.0" }
 arrow-schema = { version = "59.2.0", features = ["serde"] }
 arrow-select = { version = "59.2.0" }
 object_store = { version = "0.13.2", features = ["aws", "azure", "gcp"] }
-parquet = { version = "59.2.0", features = ["async", "object_store"] }
+parquet = { version = "59.2.0", features = ["async", "object_store", "variant_experimental"] }
 
 # avro
 arrow-avro = { version = "59.2.0" }

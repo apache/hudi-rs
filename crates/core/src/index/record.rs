@@ -30,19 +30,17 @@ use crate::file_group::base_file::reader::{KeyMatcher, KeyPredicate};
 use crate::file_group::log_file::scanner::{HFileRecordGroup, LogFileScanner};
 use crate::hfile::{HFileReader, HFileRecord};
 use crate::index::{HoodieIndex, HoodieKey, RecordLocation};
-use crate::metadata::table::encode::{
-    decode_record_index_entry_with_layout, metadata_schema, record_index_writer_layout_matches,
-};
+use crate::metadata::table::encode::decode_record_index_entry;
 use crate::metadata::table::records::MetadataPartitionType;
 use crate::storage::Storage;
 use crate::storage::reader::{HFILE_WHOLE_READ_WITH_KEYS_MAX_SIZE, hfile_whole_read_max_size};
 use crate::table::Table;
 use crate::timeline::selector::InstantRange;
-use crate::util::concurrency::bounded_in_order;
+use crate::util::concurrency::{bounded_in_order, spawn_aborting};
 use crate::write::metadata::{
     DEFAULT_RLI_NUM_FILE_GROUPS, RECORD_INDEX_FILE_ID_PREFIX, epoch_millis_to_instant_in,
-    map_record_key_to_file_group_index, mdt_partition_latest_slices, record_index_file_id,
-    shard_count_from_slices, timeline_timezone,
+    map_record_key_to_file_group_index, mdt_partition_latest_slices_with_sizes,
+    record_index_file_id, shard_count_from_slices, timeline_timezone,
 };
 
 /// Metadata-table record-level index (global: key = record key).
@@ -99,27 +97,37 @@ async fn lookup_record_index(
     storage: Arc<Storage>,
     record_keys: &[&str],
 ) -> Result<HashMap<String, LoadedLocation>> {
-    Ok(lookup_as_of(table, storage, record_keys, None)
+    Ok(lookup_as_of(table, storage, record_keys, None, None)
         .await?
         .unwrap_or_default())
 }
 
 /// The file groups holding `record_keys` in the snapshot whose latest commit
 /// is `as_of`, or `None` when the index cannot answer for that snapshot.
+///
+/// `snapshot_valid_instants` is the valid-instant set a plan of the snapshot
+/// already built; see [`lookup_as_of`].
 pub(crate) async fn locate_file_groups(
     table: &Table,
     record_keys: &[&str],
     as_of: &str,
+    snapshot_valid_instants: Option<&HashSet<String>>,
 ) -> Result<Option<HashSet<(String, String)>>> {
     let storage = table.file_system_view.storage.clone();
-    Ok(lookup_as_of(table, storage, record_keys, Some(as_of))
-        .await?
-        .map(|found| {
-            found
-                .into_values()
-                .map(|location| (location.partition_path, location.file_id))
-                .collect()
-        }))
+    Ok(lookup_as_of(
+        table,
+        storage,
+        record_keys,
+        Some(as_of),
+        snapshot_valid_instants,
+    )
+    .await?
+    .map(|found| {
+        found
+            .into_values()
+            .map(|location| (location.partition_path, location.file_id))
+            .collect()
+    }))
 }
 
 /// Locations of `record_keys`, read from only the index shards and HFile
@@ -130,17 +138,23 @@ pub(crate) async fn locate_file_groups(
 /// placed them, so a lookup opens the touched shards rather than the whole
 /// partition, and inside a shard the HFile block index narrows the read to the
 /// blocks the keys fall in. Values are Avro-decoded only for the requested keys.
+///
+/// `snapshot_valid_instants`, the set [`Table::valid_instant_timestamps`] built
+/// for this handle's snapshot, saves reading the timelines again to fence log
+/// blocks; without it the set comes from the timelines in storage now.
 async fn lookup_as_of(
     table: &Table,
     storage: Arc<Storage>,
     record_keys: &[&str],
     as_of: Option<&str>,
+    snapshot_valid_instants: Option<&HashSet<String>>,
 ) -> Result<Option<HashMap<String, LoadedLocation>>> {
     let partition = MetadataPartitionType::RecordIndex.partition_name();
     // Slice-resolved: only each file group's LIVE slice (multi-base aware
     // after a Spark MDT compaction), logs in version order. One listing serves
     // both the shard modulus and the routing, so the two cannot disagree.
-    let slices = mdt_partition_latest_slices(storage.as_ref(), partition).await?;
+    let (slices, file_sizes) =
+        mdt_partition_latest_slices_with_sizes(storage.as_ref(), partition).await?;
     if let Some(as_of) = as_of {
         // An empty partition answers every key with "absent", and a base file
         // compacted after the snapshot may hold later commits' changes, which
@@ -172,12 +186,12 @@ async fn lookup_as_of(
             .or_default()
             .push((*key).to_string());
     }
-    let touched: Vec<(KeyPredicate, Option<String>, Vec<String>)> = slices
+    let touched: Vec<(Arc<KeyPredicate>, Option<String>, Vec<String>)> = slices
         .into_iter()
         .filter_map(|(file_id, base, logs)| {
             keys_by_shard
                 .remove(&file_id)
-                .map(|keys| (KeyPredicate::Keys(keys), base, logs))
+                .map(|keys| (Arc::new(KeyPredicate::Keys(keys)), base, logs))
         })
         .collect();
     // Shard numbers are contiguous, but a listed id spelled other than
@@ -192,14 +206,7 @@ async fn lookup_as_of(
     // Only trust log blocks whose instant completed on the data timeline
     // (Java getValidInstantTimestamps): orphan MDT commits are skipped.
     let range = if touched.iter().any(|(_, _, logs)| !logs.is_empty()) {
-        let mut valid = table.valid_metadata_instants().await?;
-        if let Some(as_of) = as_of {
-            // The snapshot holds the commits that had completed by `as_of` when
-            // the table was opened; one pending then may have completed since.
-            valid.retain(|instant| {
-                instant.as_str() <= as_of && !table.timeline.pending_instants.contains(instant)
-            });
-        }
+        let valid = log_block_instants(table, as_of, snapshot_valid_instants).await?;
         Some(InstantRange::exact_match(valid, "UTC"))
     } else {
         None
@@ -215,18 +222,27 @@ async fn lookup_as_of(
         .hudi_configs
         .get_or_default(HudiReadConfig::FileSliceReadConcurrency)
         .into();
-    let range = range.as_ref();
+    let range = range.map(Arc::new);
     let per_shard = bounded_in_order(&touched, concurrency, |(predicate, base, logs)| {
         let storage = storage.clone();
-        async move {
+        let hudi_configs = table.hudi_configs.clone();
+        let range = range.clone();
+        let base_size = base.as_ref().and_then(|base| file_sizes.get(base).copied());
+        let (predicate, base, logs) = (predicate.clone(), base.clone(), logs.clone());
+        // Spawned so shards decode in parallel: `bounded_in_order` joins in one
+        // task, which would run every shard's decoding, inflate included, on
+        // one thread.
+        spawn_aborting(async move {
+            let predicate: &KeyPredicate = &predicate;
             let matcher = predicate.matcher();
             let mut merged: HashMap<String, LoadedLocation> = HashMap::new();
-            if let Some(base) = base {
-                let reader = HFileReader::open_sized(storage.as_ref(), base, whole_below, None)
-                    .await
-                    .map_err(|e| {
-                        CoreError::HFile(format!("failed to open record_index base: {e:?}"))
-                    })?;
+            if let Some(base) = &base {
+                let reader =
+                    HFileReader::open_sized(storage.as_ref(), base, whole_below, base_size)
+                        .await
+                        .map_err(|e| {
+                            CoreError::HFile(format!("failed to open record_index base: {e:?}"))
+                        })?;
                 let blocks = reader.blocks_for_predicate(predicate);
                 // A scattered batch can select most blocks of a large shard, so
                 // they are fetched a window at a time. A resident file is under
@@ -239,56 +255,75 @@ async fn lookup_as_of(
                     CoreError::HFile(format!("failed to read record_index schema: {e:?}"))
                 })?;
                 for window in windows {
-                    let records = reader.read_records_batched(&window).await.map_err(|e| {
-                        CoreError::HFile(format!("failed to read record_index base: {e:?}"))
-                    })?;
+                    let records = reader
+                        .read_admitted_records_batched(&window, |key| matcher.admits(key))
+                        .await
+                        .map_err(|e| {
+                            CoreError::HFile(format!("failed to read record_index base: {e:?}"))
+                        })?;
                     apply_hfile_records(&mut merged, &records, schema, &matcher)?;
                 }
             }
-            if let (false, Some(range)) = (logs.is_empty(), range) {
-                let scanner = LogFileScanner::new(table.hudi_configs.clone(), storage)
+            if let (false, Some(range)) = (logs.is_empty(), range.as_deref()) {
+                let scanner = LogFileScanner::new(hudi_configs, storage)
                     .with_key_predicate(Some(predicate.clone()));
                 for HFileRecordGroup { schema, records } in
-                    scanner.scan_hfile_records(logs.clone(), range).await?
+                    scanner.scan_hfile_records(logs, range).await?
                 {
                     apply_hfile_records(&mut merged, &records, schema.as_deref(), &matcher)?;
                 }
             }
             Ok::<_, CoreError>(merged)
-        }
+        })
     })
     .await?;
     Ok(Some(per_shard.into_iter().flatten().collect()))
 }
 
+/// The instants whose record index log blocks a lookup reads.
+async fn log_block_instants(
+    table: &Table,
+    as_of: Option<&str>,
+    snapshot_valid_instants: Option<&HashSet<String>>,
+) -> Result<HashSet<String>> {
+    // The snapshot holds the commits that had completed by `as_of` when the
+    // table was opened; one pending then may have completed since.
+    let admitted = |instant: &String| {
+        as_of.is_none_or(|as_of| {
+            instant.as_str() <= as_of && !table.timeline.pending_instants.contains(instant)
+        })
+    };
+    Ok(match snapshot_valid_instants {
+        // The snapshot already leaves out what was pending at open, and past
+        // `as_of` it holds only non-commit actions, which write no record index
+        // entries, so `admitted` changes no result here; it stays as a guard.
+        Some(valid) => valid.iter().filter(|i| admitted(i)).cloned().collect(),
+        None => {
+            let mut valid = table.valid_metadata_instants().await?;
+            valid.retain(admitted);
+            valid
+        }
+    })
+}
+
 /// Fold `records` into `merged`, later records overriding earlier ones and a
 /// tombstone removing the key.
 ///
-/// A record `matcher` does not admit is dropped before its value is decoded: a
-/// selected base block holds every key in its range, and a delete block names
-/// every key its commit removed.
+/// Data records reach here already narrowed to admitted, UTF-8 keys by both
+/// callers. Delete blocks arrive whole, since a delete block names every key its
+/// commit removed, so `matcher` still drops those tombstones; the UTF-8 check is
+/// only a guard.
 fn apply_hfile_records(
     merged: &mut HashMap<String, LoadedLocation>,
     records: &[HFileRecord],
     schema: Option<&AvroSchema>,
     matcher: &KeyMatcher<'_>,
 ) -> Result<()> {
-    let vendored;
-    let (schema, layout_matches) = match schema {
-        Some(s) => (s, record_index_writer_layout_matches(s)),
-        None => {
-            vendored = metadata_schema()?;
-            (vendored, true)
-        }
-    };
     for record in records {
-        let key = record
-            .key_as_str()
-            .ok_or_else(|| CoreError::MetadataTable("record_index key must be utf8".to_string()))?;
-        if !matcher.admits(key) {
+        let Some(key) = record.key_as_str().filter(|key| matcher.admits(key)) else {
             continue;
-        }
-        match decode_record_index_entry_with_layout(key, record.value(), schema, layout_matches)? {
+        };
+        match decode_record_index_entry(key, record.value(), schema)? {
             Some(entry) => {
                 merged.insert(
                     key.to_string(),
@@ -351,10 +386,7 @@ pub(crate) async fn record_index_has_file_groups(table: &Table) -> bool {
 mod tests {
     use super::*;
     use crate::hfile::HFileReader;
-    use crate::metadata::table::encode::{
-        decode_record_index_entry, decode_record_index_entry_with_layout,
-        record_index_writer_layout_matches,
-    };
+    use crate::metadata::table::encode::decode_record_index_entry;
 
     /// A missing shard also shrinks the modulus, so the keys it misroutes are
     /// mostly ones that live in intact shards, not ones in the missing shard.
@@ -408,16 +440,83 @@ mod tests {
         assert!(err.contains("missing shards [5]"), "{err}");
     }
 
-    #[tokio::test]
-    async fn test_lookup_reads_selected_blocks_of_multi_block_spark_base() {
+    /// On a multi-threaded runtime each shard is looked up on its own task:
+    /// keys from every shard come back, over several fan-out rounds.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_lookup_finds_keys_of_every_shard_on_spawned_tasks() {
+        use arrow_array::{Int64Array, RecordBatch, StringArray};
+        use arrow_schema::{DataType, Field, Schema};
+
         let dir = tempfile::tempdir().unwrap();
-        Table::create(dir.path().to_str().unwrap())
+        let mut table = Table::create(dir.path().to_str().unwrap())
             .with_table_name("t")
             .with_record_key_fields(["id"])
             .create()
             .await
             .unwrap();
-        let mdt = dir.path().join(".hoodie/metadata");
+        let keys: Vec<String> = (0..200).map(|i| format!("key-{i}")).collect();
+        let shards: HashSet<usize> = keys
+            .iter()
+            .map(|k| map_record_key_to_file_group_index(k, DEFAULT_RLI_NUM_FILE_GROUPS))
+            .collect();
+        assert_eq!(shards.len(), DEFAULT_RLI_NUM_FILE_GROUPS);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Utf8, false),
+            Field::new("value", DataType::Int64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(keys.clone())),
+                Arc::new(Int64Array::from_iter_values(0..keys.len() as i64)),
+            ],
+        )
+        .unwrap();
+        table.append([batch]).await.unwrap();
+
+        let table = Table::new_with_options(
+            dir.path().to_str().unwrap(),
+            [("hoodie.read.file.slice.read.concurrency", "3")],
+        )
+        .await
+        .unwrap();
+        let storage = table.file_system_view.storage.clone();
+        let requested: Vec<&str> = keys.iter().map(String::as_str).collect();
+        let found = lookup_record_index(&table, storage, &requested)
+            .await
+            .unwrap();
+        assert_eq!(found.len(), keys.len());
+        assert!(keys.iter().all(|k| found.contains_key(k)));
+    }
+
+    /// An error raised inside a shard's task fails the lookup.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_lookup_returns_a_shard_task_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let table = table_with_record_index_base(dir.path(), b"not an hfile", &[]).await;
+        let storage = table.file_system_view.storage.clone();
+        let err = lookup_record_index(&table, storage, &["key-a"])
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("failed to open record_index base"), "{err}");
+    }
+
+    /// A table whose record index is one shard, file group 0, with `base` as
+    /// its compacted base file, opened with `options`.
+    async fn table_with_record_index_base(
+        dir: &std::path::Path,
+        base: &[u8],
+        options: &[(&str, &str)],
+    ) -> Table {
+        Table::create(dir.to_str().unwrap())
+            .with_table_name("t")
+            .with_record_key_fields(["id"])
+            .create()
+            .await
+            .unwrap();
+        let mdt = dir.join(".hoodie/metadata");
         let rli = mdt.join("record_index");
         for entry in std::fs::read_dir(&rli).unwrap() {
             let p = entry.unwrap().path();
@@ -426,16 +525,12 @@ mod tests {
                 std::fs::remove_file(&p).unwrap();
             }
         }
-        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
-            "../test/data/metadata_multi_block_hfile/record-index-0009-0_10-71-248_20260830075534042.hfile",
-        );
-        let bytes = std::fs::read(&fixture).unwrap();
         let compaction_instant = crate::write::append::generate_instant_time().await;
         std::fs::write(
             rli.join(format!(
                 "record-index-0000-0_0-0-0_{compaction_instant}.hfile"
             )),
-            &bytes,
+            base,
         )
         .unwrap();
         let timeline = mdt.join(".hoodie/timeline");
@@ -450,7 +545,69 @@ mod tests {
             timeline.join(format!("{compaction_instant}_{compaction_instant}.commit")),
         )
         .unwrap();
-        let table = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+        Table::new_with_options(dir.to_str().unwrap(), options.iter().copied())
+            .await
+            .unwrap()
+    }
+
+    /// A key that is not UTF-8 is skipped, as on the log-block path, and the
+    /// requested keys around it in the same base block are still found.
+    #[tokio::test]
+    async fn test_lookup_skips_a_non_utf8_key_in_a_base_block() {
+        use crate::hfile::HFileBuilder;
+        use crate::metadata::table::encode::{
+            RecordIndexEntry, encode_record_index_entry, record_index_metadata_avro_schema_json,
+        };
+        let entry = |key: &str| {
+            encode_record_index_entry(&RecordIndexEntry {
+                record_key: key.to_string(),
+                partition_path: "p".to_string(),
+                file_id: "00000000-0000-0000-0000-000000000001-0".to_string(),
+                instant_time_millis: 1_700_000_000_000,
+                is_deleted: false,
+            })
+            .unwrap()
+        };
+        let mut builder = HFileBuilder::new(1024 * 1024);
+        builder.append(b"key-a", &entry("key-a")).unwrap();
+        builder.append(b"key-b\xff", &entry("key-b")).unwrap();
+        builder.append(b"key-c", &entry("key-c")).unwrap();
+        let bytes = builder
+            .finish(std::collections::BTreeMap::from([(
+                "schema".to_string(),
+                record_index_metadata_avro_schema_json()
+                    .unwrap()
+                    .as_bytes()
+                    .to_vec(),
+            )]))
+            .unwrap();
+        assert_eq!(
+            HFileReader::new(bytes.clone())
+                .unwrap()
+                .data_block_entries()
+                .len(),
+            1
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let table = table_with_record_index_base(dir.path(), &bytes, &[]).await;
+        let storage = table.file_system_view.storage.clone();
+        let found = lookup_record_index(&table, storage, &["key-a", "key-b", "key-c"])
+            .await
+            .unwrap();
+        let mut keys: Vec<&str> = found.keys().map(String::as_str).collect();
+        keys.sort();
+        assert_eq!(keys, ["key-a", "key-c"]);
+    }
+
+    #[tokio::test]
+    async fn test_lookup_reads_selected_blocks_of_multi_block_spark_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
+            "../test/data/metadata_multi_block_hfile/record-index-0009-0_10-71-248_20260830075534042.hfile",
+        );
+        let bytes = std::fs::read(&fixture).unwrap();
+        let table = table_with_record_index_base(dir.path(), &bytes, &[]).await;
         let storage = table.file_system_view.storage.clone();
 
         let mut reader = HFileReader::new(bytes.clone()).unwrap();
@@ -515,80 +672,329 @@ mod tests {
         assert!(n.is_empty());
     }
 
-    /// Expected locations come from generic decode against the same schema.
-    #[test]
-    fn test_apply_hfile_records_matches_generic_when_layout_differs() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
-            "../test/data/metadata_multi_block_hfile/record-index-0009-0_10-71-248_20260830075534042.hfile",
-        );
-        let mut reader = HFileReader::new(std::fs::read(&path).unwrap()).unwrap();
-        let schema = reader.get_avro_schema().unwrap().unwrap().clone();
-        let records = reader.collect_records().unwrap();
-        let swapped = swap_rli_high_low(&schema);
-        assert!(record_index_writer_layout_matches(&schema));
-        assert!(!record_index_writer_layout_matches(&swapped));
+    /// Lookups against a multi-block base answer exactly what decoding every
+    /// record of the base and folding the requested keys answers: for present
+    /// and absent keys, every block's first and last key, keys with several
+    /// entries (the last wins, a tombstone removes), including entries that
+    /// straddle block boundaries. Read in ranges and whole.
+    #[tokio::test]
+    async fn test_lookup_matches_full_decode_of_multi_block_base() {
+        use crate::hfile::{CompressionCodec, HFileBuilder};
+        use crate::metadata::table::encode::{
+            RecordIndexEntry, encode_record_index_entry, record_index_metadata_avro_schema_json,
+        };
+        use crate::storage::reader::CONFIG_HFILE_WHOLE_READ_MAX_SIZE_MB;
 
-        let admit_all = [String::new()];
-        let matcher = KeyMatcher::Prefixes(&admit_all);
-        for writer in [&schema, &swapped] {
-            let mut merged = HashMap::new();
-            apply_hfile_records(&mut merged, &records, Some(writer), &matcher).unwrap();
-            let mut n = 0usize;
-            for record in &records {
-                let key = record.key_as_str().unwrap();
-                let expected =
-                    decode_record_index_entry_with_layout(key, record.value(), writer, false)
-                        .unwrap();
-                match (merged.get(key), expected) {
-                    (Some(got), Some(e)) => {
-                        n += 1;
-                        assert_eq!(
-                            (&got.file_id, &got.partition_path, got.instant_time_millis),
-                            (&e.file_id, &e.partition_path, e.instant_time_millis),
-                            "{key}"
-                        );
-                    }
-                    (None, None) => {}
-                    (None, Some(_)) => panic!("{key}: apply missed a record"),
-                    (Some(_), None) => panic!("{key}: apply kept a delete"),
+        let entry = |key: &str, file: usize| {
+            encode_record_index_entry(&RecordIndexEntry {
+                record_key: key.to_string(),
+                partition_path: format!("p{}", file % 3),
+                file_id: format!("00000000-0000-0000-0000-{file:012}-0"),
+                instant_time_millis: 1_700_000_000_000 + file as i64,
+                is_deleted: false,
+            })
+            .unwrap()
+        };
+        let mut builder = HFileBuilder::new(2048)
+            .with_compression(CompressionCodec::Gzip)
+            .unwrap();
+        for i in 0..600 {
+            let key = format!("key-{i:04}");
+            builder.append(key.as_bytes(), &entry(&key, i)).unwrap();
+            // Every 50th key has a second entry: a moved location, or a
+            // tombstone for every 100th.
+            if i % 50 == 0 {
+                let later = if i % 100 == 0 {
+                    Vec::new()
+                } else {
+                    entry(&key, i + 1000)
+                };
+                builder.append(key.as_bytes(), &later).unwrap();
+            }
+            // Two keys with more entries than a block holds, so their entries
+            // straddle block boundaries: the last moves `key-0250`, and
+            // deletes `key-0350`.
+            if i == 250 || i == 350 {
+                for copy in 1..=40 {
+                    let later = if i == 350 && copy == 40 {
+                        Vec::new()
+                    } else {
+                        entry(&key, i + 1000 * copy)
+                    };
+                    builder.append(key.as_bytes(), &later).unwrap();
                 }
             }
-            assert_eq!(merged.len(), n);
         }
-        assert!(records.iter().any(|r| {
-            let k = r.key_as_str().unwrap();
-            decode_record_index_entry_with_layout(k, r.value(), &swapped, false).unwrap()
-                != decode_record_index_entry(k, r.value(), Some(&schema)).unwrap()
-        }));
+        let bytes = builder
+            .finish(std::collections::BTreeMap::from([(
+                "schema".to_string(),
+                record_index_metadata_avro_schema_json()
+                    .unwrap()
+                    .as_bytes()
+                    .to_vec(),
+            )]))
+            .unwrap();
+
+        let mut reader = HFileReader::new(bytes.clone()).unwrap();
+        let blocks = reader.data_block_entries();
+        assert!(blocks.len() > 10);
+        let schema = reader.get_avro_schema().unwrap().cloned();
+        let all = reader.collect_records().unwrap();
+        let mut boundaries = Vec::new();
+        for block in &blocks {
+            let records = reader.records_in_block(block, |_| true).unwrap();
+            for record in [records.first(), records.last()].into_iter().flatten() {
+                boundaries.push(record.key_as_str().unwrap().to_string());
+            }
+        }
+        // The many-entry keys end one block and start the next.
+        for key in ["key-0250", "key-0350"] {
+            assert!(
+                boundaries.windows(2).any(|w| w[0] == key && w[1] == key),
+                "{key} must straddle a block boundary"
+            );
+        }
+        let absent = [
+            "".to_string(),
+            "key-0000\u{0}".to_string(),
+            "key-9999".to_string(),
+        ];
+        let mut probes: Vec<Vec<&str>> = boundaries.iter().map(|k| vec![k.as_str()]).collect();
+        probes.extend(absent.iter().map(|k| vec![k.as_str()]));
+        probes.push(vec![
+            "key-0100", "key-0150", "key-0151", "key-0250", "key-0350",
+        ]);
+        let every: Vec<String> = (0..600).map(|i| format!("key-{i:04}")).collect();
+        probes.push(every.iter().chain(&absent).map(String::as_str).collect());
+
+        let as_tuples = |found: HashMap<String, LoadedLocation>| {
+            found
+                .into_iter()
+                .map(|(k, l)| (k, (l.file_id, l.partition_path, l.instant_time_millis)))
+                .collect::<HashMap<_, _>>()
+        };
+        for whole_mb in ["0", "50"] {
+            let dir = tempfile::tempdir().unwrap();
+            let table = table_with_record_index_base(
+                dir.path(),
+                &bytes,
+                &[(CONFIG_HFILE_WHOLE_READ_MAX_SIZE_MB, whole_mb)],
+            )
+            .await;
+            let storage = table.file_system_view.storage.clone();
+            for keys in &probes {
+                let predicate = KeyPredicate::Keys(keys.iter().map(|k| k.to_string()).collect());
+                let mut expected = HashMap::new();
+                apply_hfile_records(&mut expected, &all, schema.as_ref(), &predicate.matcher())
+                    .unwrap();
+                let found = lookup_record_index(&table, storage.clone(), keys)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    as_tuples(found),
+                    as_tuples(expected),
+                    "whole_mb={whole_mb} {keys:?}"
+                );
+            }
+            let found = lookup_record_index(
+                &table,
+                storage.clone(),
+                &["key-0050", "key-0100", "key-0250", "key-0350"],
+            )
+            .await
+            .unwrap();
+            assert_eq!(found["key-0050"].instant_time_millis, 1_700_000_001_050);
+            assert_eq!(found["key-0250"].instant_time_millis, 1_700_000_040_250);
+            assert!(!found.contains_key("key-0100"));
+            assert!(!found.contains_key("key-0350"));
+        }
     }
 
-    fn swap_rli_high_low(schema: &AvroSchema) -> AvroSchema {
-        let mut json = serde_json::to_value(schema).unwrap();
-        let fields = json
-            .get_mut("fields")
-            .and_then(serde_json::Value::as_array_mut)
-            .unwrap()
-            .iter_mut()
-            .find(|f| f["name"] == "recordIndexMetadata")
-            .unwrap()
-            .get_mut("type")
-            .and_then(serde_json::Value::as_array_mut)
-            .unwrap()
-            .iter_mut()
-            .find(|t| t["name"] == "HoodieRecordIndexInfo")
-            .unwrap()
-            .get_mut("fields")
-            .and_then(serde_json::Value::as_array_mut)
+    /// A key lookup fences log blocks with the valid-instant set the plan built
+    /// for the snapshot, and saves the three timeline listings the set read
+    /// from the timelines in storage takes. With a rolled-back write, a pending
+    /// instant, and a commit pending at open that completes, with its metadata
+    /// commit, before the lookup, the two sets admit the same instants. They
+    /// differ on a clean pending at open that completes the same way: only the
+    /// set from storage admits it, since the lookup's own pending-at-open
+    /// filter covers commit actions only.
+    /// A small base is opened at its listed size, without a size lookup.
+    #[tokio::test]
+    async fn test_locate_file_groups_with_snapshot_valid_instants_lists_less() {
+        use crate::storage::recording::{RequestKind, record_storage_requests};
+        use arrow_array::{Int64Array, RecordBatch, StringArray};
+        use arrow_schema::{DataType, Field, Schema};
+
+        let recording = record_storage_requests(std::time::Duration::from_millis(1), false);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        let mut writer = Table::create(path)
+            .with_table_name("t")
+            .with_record_key_fields(["id"])
+            .create()
+            .await
             .unwrap();
-        let i = fields
+        let batch = |ids: &[&str]| {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Utf8, false),
+                Field::new("value", DataType::Int64, false),
+            ]));
+            RecordBatch::try_new(
+                schema,
+                vec![
+                    Arc::new(StringArray::from(ids.to_vec())),
+                    Arc::new(Int64Array::from(vec![1; ids.len()])),
+                ],
+            )
+            .unwrap()
+        };
+        let storage = writer.file_system_view.storage.clone();
+        let put_timeline_file = |name: String| {
+            let storage = storage.clone();
+            async move {
+                storage
+                    .put_file(&format!(".hoodie/timeline/{name}"), Vec::<u8>::new())
+                    .await
+                    .unwrap();
+            }
+        };
+        writer.append([batch(&["a", "b"])]).await.unwrap();
+        // A crashed write, which the next write rolls back.
+        let crashed = crate::write::append::generate_instant_time().await;
+        put_timeline_file(format!("{crashed}.commit.requested")).await;
+        put_timeline_file(format!("{crashed}.inflight")).await;
+        let completes_later = crate::write::append::generate_instant_time().await;
+        let clean_completes_later = crate::write::append::generate_instant_time().await;
+        writer.append([batch(&["c"])]).await.unwrap();
+        // Actions in flight when the reader opens, all but one below the latest
+        // commit.
+        let pending = crate::write::append::generate_instant_time().await;
+        for instant in [&pending, &completes_later] {
+            put_timeline_file(format!("{instant}.commit.requested")).await;
+            put_timeline_file(format!("{instant}.inflight")).await;
+        }
+        put_timeline_file(format!("{clean_completes_later}.clean.requested")).await;
+        put_timeline_file(format!("{clean_completes_later}.clean.inflight")).await;
+
+        // The metadata commits of `completes_later` and `clean_completes_later`
+        // land while they are pending; the instants themselves complete after
+        // the snapshot set is built and before the lookup reads the timelines.
+        let partition = writer
+            .get_file_slices(&crate::config::read_options::ReadOptions::new())
+            .await
+            .unwrap()[0]
+            .partition_path
+            .clone();
+        for instant in [&completes_later, &clean_completes_later] {
+            let stats = crate::write::metadata::update_files_partition_entries(
+                storage.as_ref(),
+                instant,
+                &[(
+                    partition.clone(),
+                    format!("unseen-{instant}_0-0-0_0.parquet"),
+                    1,
+                    false,
+                )],
+                crate::write::metadata::metadata_hfile_codec_for(&writer).unwrap(),
+            )
+            .await
+            .unwrap();
+            crate::write::metadata::write_metadata_commit(
+                storage.as_ref(),
+                instant,
+                HashMap::from([("files".to_string(), stats)]),
+            )
+            .await
+            .unwrap();
+        }
+        let handle = Table::new(path).await.unwrap();
+        assert_eq!(handle.timeline.listed.rollbacks_and_restores.len(), 1);
+        assert!(handle.timeline.listed.pending.contains(&pending));
+        let as_of = handle
+            .timeline
+            .get_latest_commit_timestamp_as_option()
+            .unwrap()
+            .to_string();
+        assert!(completes_later < as_of && clean_completes_later < as_of);
+        let mdt = handle.metadata_table_now().await.unwrap();
+        let snapshot = handle.valid_instant_timestamps(&mdt).await.unwrap();
+        let completion = crate::write::append::generate_instant_time().await;
+        put_timeline_file(format!("{completes_later}_{completion}.commit")).await;
+        put_timeline_file(format!("{clean_completes_later}_{completion}.clean")).await;
+        let from_storage = log_block_instants(&handle, Some(&as_of), None)
+            .await
+            .unwrap();
+        let from_snapshot = log_block_instants(&handle, Some(&as_of), Some(&snapshot))
+            .await
+            .unwrap();
+        // The metadata commits are there for the timelines in storage to admit,
+        // so only the pending-at-open filters keep them out.
+        let latest = handle.valid_metadata_instants().await.unwrap();
+        assert!(latest.contains(&completes_later) && latest.contains(&clean_completes_later));
+        // The one difference: the snapshot set leaves out the clean pending at
+        // open, and the lookup's filter, over commit actions, does not.
+        assert!(from_storage.contains(&clean_completes_later));
+        assert!(!from_snapshot.contains(&clean_completes_later));
+        let mut from_storage_but_clean = from_storage.clone();
+        from_storage_but_clean.remove(&clean_completes_later);
+        assert_eq!(from_snapshot, from_storage_but_clean);
+        assert!(from_snapshot.contains(&crashed) && from_snapshot.contains(&as_of));
+        assert!(!from_snapshot.contains(&pending) && !from_snapshot.contains(&completes_later));
+
+        async fn with_requests<T>(
+            recording: &crate::storage::recording::RecordingGuard,
+            call: impl std::future::Future<Output = T>,
+        ) -> (T, Vec<crate::storage::recording::Request>) {
+            let start = std::time::Instant::now();
+            let out = call.await;
+            let requests = recording
+                .log
+                .requests()
+                .into_iter()
+                .filter(|r| r.start >= start)
+                .collect();
+            (out, requests)
+        }
+        let lookup = |valid| locate_file_groups(&handle, &["a", "c"], &as_of, valid);
+        let (from_storage_located, from_storage_requests) =
+            with_requests(&recording, lookup(None)).await;
+        let (snapshot_located, snapshot_requests) =
+            with_requests(&recording, lookup(Some(&snapshot))).await;
+        let (from_storage_located, snapshot_located) =
+            (from_storage_located.unwrap(), snapshot_located.unwrap());
+        assert_eq!(snapshot_located, from_storage_located);
+        assert!(snapshot_located.is_some_and(|groups| !groups.is_empty()));
+        let lists = |requests: &[crate::storage::recording::Request]| {
+            requests
+                .iter()
+                .filter(|r| r.kind == RequestKind::List)
+                .count()
+        };
+        assert_eq!(
+            lists(&from_storage_requests),
+            lists(&snapshot_requests) + 3,
+            "{from_storage_requests:?}\n{snapshot_requests:?}"
+        );
+        // Each touched shard's base is a small bootstrap file, read whole in
+        // one request.
+        let base_gets = snapshot_requests
             .iter()
-            .position(|f| f["name"] == "fileIdHighBits")
-            .unwrap();
-        let j = fields
+            .filter(|r| r.kind == RequestKind::Get && r.path.ends_with(".hfile"))
+            .count();
+        let shards = snapshot_requests
             .iter()
-            .position(|f| f["name"] == "fileIdLowBits")
-            .unwrap();
-        fields.swap(i, j);
-        AvroSchema::parse_str(&json.to_string()).unwrap()
+            .filter(|r| r.path.ends_with(".hfile"))
+            .map(|r| {
+                r.path
+                    .rsplit('/')
+                    .next()
+                    .unwrap()
+                    .split('_')
+                    .next()
+                    .unwrap()
+            })
+            .collect::<HashSet<_>>()
+            .len();
+        assert_eq!(base_gets, shards, "{snapshot_requests:?}");
     }
 }

@@ -29,6 +29,7 @@ use crate::file_group::reader_v2::delete_context::DeleteContext;
 use crate::file_group::reader_v2::metadata_merger::{CustomMerger, resolve_custom_merger};
 use crate::file_group::reader_v2::output_converter::{OutputConverter, ProjectionConverter};
 use crate::schema::avro_schema_utils::are_schemas_projection_equivalent;
+use crate::util::arrow::nested_field;
 use arrow_schema::{Field, Schema, SchemaRef};
 use std::sync::Arc;
 
@@ -297,16 +298,18 @@ impl FileGroupReaderSchemaHandler {
             mandatory_field_names.extend_from_slice(custom_merger.required_field_names());
         }
 
-        // Append only fields not already in the base schema (Java line 219).
+        // Append only fields not already in the base schema (Java line 219). A
+        // nested field such as an ordering field `meta.ts` is read through its
+        // top-level struct, as Java's `appendFieldsToSchemaDedupNested` does.
         let mut extra_fields: Vec<Arc<Field>> = Vec::new();
         for &field_name in &mandatory_field_names {
-            if base_schema.column_with_name(field_name).is_none()
-                && let Some((_, field)) = field_source.column_with_name(field_name)
+            let Some(field) = top_level_field(field_source, field_name) else {
+                continue;
+            };
+            if base_schema.column_with_name(field.name()).is_none()
+                && !extra_fields.iter().any(|f| f.name() == field.name())
             {
-                // Deduplicate: only add if not already in extra_fields.
-                if !extra_fields.iter().any(|f| f.name() == field_name) {
-                    extra_fields.push(Arc::new(field.clone()));
-                }
+                extra_fields.push(Arc::new(field.clone()));
             }
         }
 
@@ -445,6 +448,17 @@ impl FileGroupReaderSchemaHandler {
 
         Some(Box::new(ProjectionConverter::new(requested)))
     }
+}
+
+/// The top-level field of `schema` that holds `name`: the field itself, or the
+/// struct a dotted path such as `meta.ts` starts from.
+fn top_level_field<'a>(schema: &'a Schema, name: &str) -> Option<&'a Field> {
+    if let Some((_, field)) = schema.column_with_name(name) {
+        return Some(field);
+    }
+    nested_field(schema.fields(), name)?;
+    let (_, field) = schema.column_with_name(name.split('.').next()?)?;
+    Some(field)
 }
 
 #[cfg(test)]

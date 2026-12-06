@@ -19,6 +19,8 @@
 
 //! [`TableBuilder`] opens a [`Table`] with options.
 
+use chrono::{DateTime, Utc};
+use object_store::ObjectStore;
 use paste::paste;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -36,6 +38,7 @@ use crate::table::Table;
 use crate::table::fs_view::FileSystemView;
 use crate::table::validation::validate_configs;
 use crate::timeline::Timeline;
+use crate::timeline::loader::{PrelistedTimeline, layout_two_active_timeline_dir};
 use crate::util::collection::extend_if_absent;
 
 /// Builder that opens an existing [`Table`] with options.
@@ -46,6 +49,12 @@ use crate::util::collection::extend_if_absent;
 #[derive(Debug, Clone)]
 pub struct TableBuilder {
     option_resolver: OptionResolver,
+    /// A `Storage` of the table this one belongs to, whose object store the new
+    /// table reuses when it resolves the same storage options, or whatever the
+    /// options are when that store was injected.
+    shared_storage: Option<Arc<Storage>>,
+    /// A caller-supplied store every read and write of the table goes through.
+    object_store: Option<Arc<dyn ObjectStore>>,
 }
 
 /// Controls whether user-provided options are checked against persisted table properties.
@@ -119,7 +128,45 @@ impl TableBuilder {
     /// Create Hudi table builder from base table uri
     pub fn from_base_uri(base_uri: &str) -> Self {
         let option_resolver = OptionResolver::new(base_uri);
-        TableBuilder { option_resolver }
+        TableBuilder {
+            option_resolver,
+            shared_storage: None,
+            object_store: None,
+        }
+    }
+
+    /// Do all of the table's I/O through `store` instead of a store built from
+    /// the storage options.
+    ///
+    /// This is for a caller that already has its own I/O layer, such as a file
+    /// cache or its own credentials. Reads (`hoodie.properties`, the timeline,
+    /// listings, the metadata table, base and log files) and writes (upserts,
+    /// deletes, rollbacks, archival, metadata table updates and compaction, a
+    /// background one included) all go through `store`. Storage options and
+    /// per-reader storage overrides then do not change where I/O goes.
+    ///
+    /// The base URI may use any scheme, including one `object_store` does not
+    /// recognise. For each object, `store` receives the object URL's path as
+    /// `ObjPath::from_url_path(url.path())` gives it, that is the full URL path
+    /// without its leading `/`: `a/b/.hoodie/hoodie.properties` for a table at
+    /// `s3://bucket/a/b`, and `container/t/...` for a path-style URL such as
+    /// `https://acct.blob.core.windows.net/container/t`. `hudi-defaults.conf`
+    /// (under `HUDI_CONF_DIR`, or `/etc/hudi/conf`) is a local file, so opening
+    /// the table reads it from the local filesystem, not through `store`.
+    ///
+    /// Only this Rust API exposes injection: the DataFusion provider, the
+    /// Python and C++ bindings and the C ABI do not.
+    pub fn with_object_store(mut self, store: Arc<dyn ObjectStore>) -> Self {
+        self.object_store = Some(store);
+        self
+    }
+
+    /// Build the table's storage from `storage`, so a table that belongs to
+    /// another (a metadata table to its data table, or the handle an async
+    /// compaction task opens on the same table) shares its object store.
+    pub(crate) fn with_shared_storage(mut self, storage: Arc<Storage>) -> Self {
+        self.shared_storage = Some(storage);
+        self
     }
 
     /// Resolves the options, validates the table configs, and loads the timeline.
@@ -136,8 +183,14 @@ impl TableBuilder {
     /// Options are resolved on a copy of this builder's state, so the builder itself is left
     /// unchanged and may be reused; each call re-reads `hoodie.properties`.
     pub async fn build(&mut self) -> Result<Table> {
+        let shared_storage = self.resolve_shared_storage()?;
         let mut option_resolver = self.option_resolver.clone();
-        Self::build_with_resolver(&mut option_resolver, ConflictCheck::Enforce).await
+        Self::build_with_resolver(
+            &mut option_resolver,
+            shared_storage.as_deref(),
+            ConflictCheck::Enforce,
+        )
+        .await
     }
 
     /// Reopens a table from resolved options for internal background work.
@@ -145,16 +198,41 @@ impl TableBuilder {
     /// Skips checking the supplied options against `hoodie.properties`: they were resolved
     /// when this table was opened, so a property changed since then must not fail the reopen.
     pub(crate) async fn build_with_resolved_options(&mut self) -> Result<Table> {
+        let shared_storage = self.resolve_shared_storage()?;
         let mut option_resolver = self.option_resolver.clone();
-        Self::build_with_resolver(&mut option_resolver, ConflictCheck::Skip).await
+        Self::build_with_resolver(
+            &mut option_resolver,
+            shared_storage.as_deref(),
+            ConflictCheck::Skip,
+        )
+        .await
+    }
+
+    fn resolve_shared_storage(&self) -> Result<Option<Arc<Storage>>> {
+        Ok(match &self.object_store {
+            Some(store) => {
+                let configs = HudiConfigs::new([(
+                    HudiTableConfig::BasePath,
+                    self.option_resolver.base_uri.as_str(),
+                )]);
+                let base_url = Storage::base_url_of(&configs)?;
+                Some(Storage::new_with_object_store(
+                    base_url,
+                    store.clone(),
+                    Arc::new(configs),
+                ))
+            }
+            None => self.shared_storage.clone(),
+        })
     }
 
     async fn build_with_resolver(
         option_resolver: &mut OptionResolver,
+        shared_storage: Option<&Storage>,
         conflict_check: ConflictCheck,
     ) -> Result<Table> {
-        option_resolver
-            .resolve_options_with_conflict_check(conflict_check)
+        let (storage, prelisted_timeline) = option_resolver
+            .resolve_options_with_timeline_listing(shared_storage, conflict_check)
             .await?;
 
         // A read config is dropped from the table's own configs only when it
@@ -175,22 +253,30 @@ impl TableBuilder {
                 .iter()
                 .filter(|(key, _)| Self::keep_at_table_level(key)),
         ));
+        // `Table::table_name` and `Table::table_type` return no `Result`, so a table must not
+        // open without them, even when validation is skipped.
+        hudi_configs.validate(HudiTableConfig::TableName)?;
+        hudi_configs.validate(HudiTableConfig::TableType)?;
 
         let storage_options = Arc::from(option_resolver.storage_options.clone());
+        let storage = storage.derive(storage_options.clone(), hudi_configs.clone())?;
 
         let timeline =
-            Timeline::new_from_storage(hudi_configs.clone(), storage_options.clone()).await?;
+            Timeline::new_from_storage(hudi_configs.clone(), storage.clone(), prelisted_timeline)
+                .await?;
 
-        let file_system_view =
-            FileSystemView::new(hudi_configs.clone(), storage_options.clone()).await?;
+        let file_system_view = FileSystemView::new(hudi_configs.clone(), storage.clone());
 
         Ok(Table {
             hudi_configs,
             storage_options,
+            storage,
             timeline,
             file_system_view,
             cached_metadata_table: std::sync::Arc::new(tokio::sync::OnceCell::new()),
             cached_estimator: std::sync::Arc::new(tokio::sync::OnceCell::new()),
+            cached_schema_history_check: std::sync::Arc::new(tokio::sync::OnceCell::new()),
+            cached_metadata_snapshot: Default::default(),
         })
     }
 
@@ -246,6 +332,13 @@ pub(crate) fn resolve_storage_env_vars(storage_options: &mut HashMap<String, Str
     }
 }
 
+/// Files a timeline listing may hold and still be taken as one LIST page. S3
+/// and GCS return at most 1,000 keys a page, subdirectories included, and fetch
+/// pages one after another, so a newer file on a later page says nothing about
+/// what an earlier page missed. Half a page leaves room for keys the count
+/// skips (`.crc` files, subdirectories).
+const LIST_SINGLE_PAGE_FILES: usize = 500;
+
 impl OptionResolver {
     /// Create a new [OptionResolver] with the given base URI.
     pub fn new(base_uri: &str) -> Self {
@@ -290,14 +383,76 @@ impl OptionResolver {
     ///
     /// Note: an error may occur when 1 and 2 have conflicts.
     pub async fn resolve_options(&mut self) -> Result<()> {
-        self.resolve_options_with_conflict_check(ConflictCheck::Enforce)
-            .await
+        self.resolve_options_with_storage(None).await.map(|_| ())
     }
 
-    async fn resolve_options_with_conflict_check(
+    /// [`Self::resolve_options`], returning the `Storage` the table properties
+    /// were read through, derived from `shared` when given, so the caller can
+    /// derive the table's storage from it instead of building another store.
+    pub(crate) async fn resolve_options_with_storage(
         &mut self,
+        shared: Option<&Storage>,
+    ) -> Result<Arc<Storage>> {
+        let storage = self.resolve_storage(shared)?;
+        self.resolve_hudi_options(storage.clone(), ConflictCheck::Enforce)
+            .await?;
+        Ok(storage)
+    }
+
+    /// [`Self::resolve_options_with_storage`], while listing the layout-2 active
+    /// timeline directory concurrently with the `hoodie.properties` read.
+    ///
+    /// Which directory holds the active timeline is only known once the
+    /// properties are read, so the listing is a guess: it is returned only when
+    /// it succeeded and is known to postdate the properties that were read, and
+    /// the timeline loader uses it only when the resolved configs point at the
+    /// same directory. On a layout-1 table it is one unused LIST.
+    async fn resolve_options_with_timeline_listing(
+        &mut self,
+        shared: Option<&Storage>,
         conflict_check: ConflictCheck,
-    ) -> Result<()> {
+    ) -> Result<(Arc<Storage>, Option<PrelistedTimeline>)> {
+        let storage = self.resolve_storage(shared)?;
+        let dir = layout_two_active_timeline_dir(&storage.hudi_configs);
+        let (resolved, listing) = futures::future::join(
+            self.resolve_hudi_options(storage.clone(), conflict_check),
+            storage.list_files_with_latest_modified(Some(&dir)),
+        )
+        .await;
+        let properties_last_modified = resolved?;
+        let Ok((files, latest_modified)) = listing else {
+            return Ok((storage, None));
+        };
+
+        // A writer changes the timeline before it rewrites `hoodie.properties`
+        // (a layout upgrade migrates the timeline first), so the listing is known
+        // to reflect the properties that were read only when it holds a file the
+        // store stamped after them. Both times are the store's, so the reader's
+        // clock does not enter. The GET's time comes from the `Last-Modified`
+        // header, in whole seconds, while a LIST can report milliseconds (GCS,
+        // MinIO, R2), so both are compared at whole seconds, where equal times
+        // are ambiguous and do not count. A store that keeps no last-modified
+        // time reports the Unix epoch, which orders nothing. A listing that may
+        // span pages is not one snapshot: see [`LIST_SINGLE_PAGE_FILES`].
+        if properties_last_modified <= DateTime::UNIX_EPOCH
+            || files.len() >= LIST_SINGLE_PAGE_FILES
+            || latest_modified
+                .is_none_or(|latest| latest.timestamp() <= properties_last_modified.timestamp())
+        {
+            return Ok((storage, None));
+        }
+        let prelisted = PrelistedTimeline {
+            base_url: storage.base_url.clone(),
+            dir,
+            files,
+        };
+        Ok((storage, Some(prelisted)))
+    }
+
+    /// Resolves the user-provided options and env vars, and creates the
+    /// [`Storage`] that the Hudi options are then read through, derived from
+    /// `shared` when given.
+    fn resolve_storage(&mut self, shared: Option<&Storage>) -> Result<Arc<Storage>> {
         self.resolve_user_provided_options();
 
         // If any user-provided options are intended for cloud storage and in uppercase,
@@ -305,12 +460,12 @@ impl OptionResolver {
         self.resolve_env_vars();
 
         // At this point, we have resolved the storage options needed for accessing the storage layer.
-        // We can now resolve the hudi options
-        self.resolve_hudi_options(conflict_check).await?;
-
-        // Validate the resolved Hudi options
-        let hudi_configs = HudiConfigs::new(self.hudi_options.iter());
-        validate_configs(&hudi_configs)
+        let storage_options = Arc::new(self.storage_options.clone());
+        let hudi_configs = Arc::new(HudiConfigs::new(self.hudi_options.iter()));
+        Ok(match shared {
+            Some(shared) => shared.derive(storage_options, hudi_configs)?,
+            None => Storage::new(storage_options, hudi_configs)?,
+        })
     }
 
     fn resolve_user_provided_options(&mut self) {
@@ -333,31 +488,39 @@ impl OptionResolver {
         resolve_storage_env_vars(&mut self.storage_options);
     }
 
-    async fn resolve_hudi_options(&mut self, conflict_check: ConflictCheck) -> Result<()> {
-        // create a [Storage] instance to load properties from storage layer.
-        let storage = Storage::new(
-            Arc::new(self.storage_options.clone()),
-            Arc::new(HudiConfigs::new(self.hudi_options.iter())),
-        )?;
-
+    /// Returns the last-modified time of `hoodie.properties`.
+    async fn resolve_hudi_options(
+        &mut self,
+        storage: Arc<Storage>,
+        conflict_check: ConflictCheck,
+    ) -> Result<DateTime<Utc>> {
         let hudi_options = &mut self.hudi_options;
-        Self::imbue_table_properties(hudi_options, storage.clone(), conflict_check).await?;
+        let properties_last_modified =
+            Self::imbue_table_properties(hudi_options, storage, conflict_check).await?;
 
         // TODO support imbuing Hudi options from env vars HOODIE_ENV.*
         // (see https://hudi.apache.org/docs/next/s3_hoodie)
         // before loading global configs
 
-        Self::imbue_global_hudi_configs_if_absent(hudi_options, storage.clone()).await
+        Self::imbue_global_hudi_configs_if_absent(hudi_options).await;
+
+        // Validate the resolved Hudi options
+        let hudi_configs = HudiConfigs::new(self.hudi_options.iter());
+        validate_configs(&hudi_configs)?;
+        Ok(properties_last_modified)
     }
 
     async fn imbue_table_properties(
         options: &mut HashMap<String, String>,
         storage: Arc<Storage>,
         conflict_check: ConflictCheck,
-    ) -> Result<()> {
-        let bytes = storage.get_file_data(".hoodie/hoodie.properties").await?;
+    ) -> Result<DateTime<Utc>> {
+        let (bytes, last_modified) = storage
+            .get_file_data_and_last_modified(".hoodie/hoodie.properties")
+            .await?;
         let table_properties = parse_properties(&bytes)?;
-        Self::merge_table_properties(options, table_properties, conflict_check)
+        Self::merge_table_properties(options, table_properties, conflict_check)?;
+        Ok(last_modified)
     }
 
     fn merge_table_properties(
@@ -487,19 +650,31 @@ impl OptionResolver {
         Ok(())
     }
 
-    async fn imbue_global_hudi_configs_if_absent(
-        options: &mut HashMap<String, String>,
-        storage: Arc<Storage>,
-    ) -> Result<()> {
+    /// `hudi-defaults.conf` is a local file, so it is read from the local
+    /// filesystem rather than through the table's object store, which would
+    /// look for it in the table's bucket.
+    async fn imbue_global_hudi_configs_if_absent(options: &mut HashMap<String, String>) {
         let global_config_path = std::env::var(HUDI_CONF_DIR)
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from("/etc/hudi/conf"))
             .join("hudi-defaults.conf");
 
-        if let Ok(bytes) = storage
-            .get_file_data_from_absolute_path(global_config_path.to_str().unwrap())
-            .await
-            && let Ok(global_configs) = parse_data_for_options(&bytes, " \t=")
+        // On a tokio runtime the read goes to the blocking pool, so a slow
+        // config mount cannot stall a worker; a caller with no runtime reads in
+        // place.
+        let read = match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                let path = global_config_path.clone();
+                runtime
+                    .spawn_blocking(move || std::fs::read(path))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+            }
+            Err(_) => std::fs::read(&global_config_path).ok(),
+        };
+        if let Some(bytes) = read
+            && let Ok(global_configs) = parse_data_for_options(&bytes.into(), " \t=")
         {
             for (key, value) in global_configs {
                 if key.starts_with("hoodie.") && !options.contains_key(&key) {
@@ -507,20 +682,148 @@ impl OptionResolver {
                 }
             }
         }
-
-        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::recording::{
+        RequestKind, record_storage_requests, record_storage_requests_around_first_list,
+    };
     use hudi_test::SampleTable;
     use serial_test::serial;
 
     fn create_table_builder() -> TableBuilder {
         let option_resolver = OptionResolver::new("test_uri");
-        TableBuilder { option_resolver }
+        TableBuilder {
+            option_resolver,
+            shared_storage: None,
+            object_store: None,
+        }
+    }
+
+    /// Slices are read concurrently, so rows are compared in key order.
+    fn sorted_by_record_key(
+        batches: Vec<arrow::array::RecordBatch>,
+    ) -> Result<arrow::array::RecordBatch> {
+        use arrow::compute::{concat_batches, sort_to_indices, take_record_batch};
+        let batch = concat_batches(&batches[0].schema(), &batches)?;
+        let keys = batch.column_by_name("_hoodie_record_key").unwrap();
+        Ok(take_record_batch(
+            &batch,
+            &sort_to_indices(keys, None, None)?,
+        )?)
+    }
+
+    /// The store serves the table under whatever scheme the caller gives it,
+    /// including one `object_store` cannot build a store for.
+    #[tokio::test]
+    async fn test_with_object_store_any_scheme_reads_through_the_store() -> Result<()> {
+        use crate::table::ReadOptions;
+        use hudi_test::QuickstartTripsTable;
+        use object_store::local::LocalFileSystem;
+
+        let fixture = QuickstartTripsTable::V8Trips8I3U1D.url_to_mor_avro();
+        let expected = sorted_by_record_key(
+            Table::new(fixture.as_str())
+                .await?
+                .read(&ReadOptions::new())
+                .await?,
+        )?;
+        for scheme in ["testfs", "s3"] {
+            let base_uri = format!("{scheme}://host{}", fixture.path());
+            let table = TableBuilder::from_base_uri(&base_uri)
+                .with_object_store(Arc::new(LocalFileSystem::new()))
+                .build()
+                .await?;
+            assert!(table.is_metadata_table_enabled());
+            let actual = sorted_by_record_key(table.read(&ReadOptions::new()).await?)?;
+            assert!(
+                table.cached_metadata_table.initialized(),
+                "{base_uri}: the plan must have opened the metadata table"
+            );
+            assert_eq!(actual, expected, "{base_uri}");
+        }
+        Ok(())
+    }
+
+    /// Every read of a table opened through `with_object_store`, the metadata
+    /// table's included, goes through the given store, and no other store is
+    /// built. The storage option makes the derived options differ from the
+    /// injected `Storage`'s empty ones, so reuse must come from the store being
+    /// injected, not from equal options.
+    ///
+    /// The store counter is thread-local, which holds on the current-thread
+    /// runtime `#[tokio::test]` uses.
+    #[tokio::test]
+    async fn with_object_store_serves_every_read_and_builds_no_other_store() -> Result<()> {
+        use crate::storage::counting::CountingObjectStore;
+        use crate::storage::object_stores_built;
+        use crate::table::ReadOptions;
+        use hudi_test::QuickstartTripsTable;
+        use object_store::local::LocalFileSystem;
+
+        let base_uri = QuickstartTripsTable::V8Trips8I3U1D.path_to_mor_avro();
+        let expected_table = Table::new(&base_uri).await?;
+        let expected = sorted_by_record_key(expected_table.read(&ReadOptions::new()).await?)?;
+
+        let (store, counts) = CountingObjectStore::new(Arc::new(LocalFileSystem::new()));
+        let before = object_stores_built();
+        let table = TableBuilder::from_base_uri(&base_uri)
+            .with_storage_option("aws_region", "us-west-2")
+            .with_object_store(store.clone())
+            .build()
+            .await?;
+        let after_open = (counts.gets(), counts.heads());
+        assert!(after_open.0 > 0, "hoodie.properties and the timeline");
+        assert!(counts.lists() > 0, "the timeline listing");
+
+        assert!(table.is_metadata_table_enabled());
+        let slices = table.get_file_slices(&ReadOptions::new()).await?;
+        assert!(!slices.is_empty());
+        assert!(
+            table.cached_metadata_table.initialized(),
+            "the plan must have opened the metadata table, not fallen back to listing"
+        );
+        let actual = sorted_by_record_key(table.read(&ReadOptions::new()).await?)?;
+        assert_eq!(actual, expected);
+
+        let gets_before_mdt = counts.gets();
+        let files = table.read_metadata_table_files_partition_arrow(&[]).await?;
+        assert!(files.num_rows() > 0);
+        assert!(counts.gets() > gets_before_mdt, "metadata table reads");
+        assert!(
+            counts.heads() > after_open.1,
+            "file opens that look a size up go through the injected store"
+        );
+
+        let injected = Arc::as_ptr(&store) as *const ();
+        let mdt = table
+            .cached_metadata_table
+            .get()
+            .expect("initialized above");
+        for storage in [
+            &table.storage,
+            &table.timeline.storage,
+            &table.file_system_view.storage,
+            &mdt.storage,
+            &mdt.timeline.storage,
+            &mdt.file_system_view.storage,
+        ] {
+            assert_eq!(
+                Arc::as_ptr(&storage.object_store) as *const (),
+                injected,
+                "{} must read through the injected store",
+                storage.base_url
+            );
+        }
+        assert_eq!(
+            object_stores_built(),
+            before,
+            "a table opened with an injected store builds no store of its own"
+        );
+        Ok(())
     }
 
     #[test]
@@ -1042,6 +1345,340 @@ mod tests {
         ));
     }
 
+    const REQUEST_DELAY: std::time::Duration = std::time::Duration::from_millis(100);
+
+    /// Asserts the opened timeline equals one loaded with no pre-listing.
+    async fn assert_timeline_as_listed_on_open(table: &Table) {
+        let storage =
+            Storage::new(table.storage_options.clone(), table.hudi_configs.clone()).unwrap();
+        let listed = Timeline::new_from_storage(table.hudi_configs.clone(), storage, None)
+            .await
+            .unwrap();
+        assert_eq!(table.timeline.completed_commits, listed.completed_commits);
+        assert_eq!(table.timeline.pending_instants, listed.pending_instants);
+        assert_eq!(
+            table.timeline.pending_compactions,
+            listed.pending_compactions
+        );
+        assert_eq!(
+            table.timeline.earliest_active_instant,
+            listed.earliest_active_instant
+        );
+    }
+
+    fn set_modified(path: &std::path::Path, time: std::time::SystemTime) {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+    }
+
+    /// The files directly under `dir`, sorted by name; none if it is missing.
+    fn files_in(dir: &std::path::Path) -> Vec<PathBuf> {
+        let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.is_file())
+            .collect();
+        files.sort();
+        files
+    }
+
+    /// A private copy of `table` whose `hoodie.properties` the store stamped a
+    /// day ago and whose timeline files it stamped since, as on a table that has
+    /// committed after its properties last changed.
+    fn table_with_settled_properties(table: hudi_test::SampleTable) -> String {
+        let base_uri = table.path_to_cow_fresh();
+        let hoodie = PathBuf::from(&base_uri).join(".hoodie");
+        let now = std::time::SystemTime::now();
+        set_modified(
+            &hoodie.join("hoodie.properties"),
+            now - std::time::Duration::from_secs(86_400),
+        );
+        for file in files_in(&hoodie.join("timeline")) {
+            set_modified(&file, now - std::time::Duration::from_secs(3_600));
+        }
+        base_uri
+    }
+
+    /// Regression test: the active timeline LIST of a layout-2 table overlaps
+    /// the `hoodie.properties` GET instead of waiting for it, and is not
+    /// repeated once the properties confirm the directory.
+    #[tokio::test]
+    async fn test_build_lists_layout_two_timeline_while_reading_properties() {
+        let base_uri = table_with_settled_properties(hudi_test::SampleTable::V8Nonpartitioned);
+        let recording = record_storage_requests(REQUEST_DELAY, false);
+        let table = TableBuilder::from_base_uri(&base_uri)
+            .build()
+            .await
+            .unwrap();
+        let properties = recording
+            .log
+            .matching(RequestKind::Get, ".hoodie/hoodie.properties");
+        let timeline_lists = recording
+            .log
+            .matching(RequestKind::List, ".hoodie/timeline");
+        drop(recording);
+
+        assert_eq!(properties.len(), 1);
+        assert_eq!(timeline_lists.len(), 1, "{timeline_lists:?}");
+        assert!(
+            timeline_lists[0].start < properties[0].end,
+            "the timeline LIST started only after the properties GET ended: \
+             {timeline_lists:?} {properties:?}"
+        );
+        assert!(!table.timeline.completed_commits.is_empty());
+        assert_timeline_as_listed_on_open(&table).await;
+    }
+
+    /// A layout-1 table ignores the `.hoodie/timeline` listing, whether it
+    /// succeeded or failed, and lists `.hoodie`; a layout-2 table
+    /// whose listing failed lists its timeline again. The properties are
+    /// settled, and the layout-1 table has a stray `.hoodie/timeline` file
+    /// newer than them, so a successful listing would be returned for reuse.
+    #[tokio::test]
+    async fn test_build_ignores_unusable_timeline_listing() {
+        for (table, fail_listing) in [
+            (hudi_test::SampleTable::V6Nonpartitioned, false),
+            (hudi_test::SampleTable::V6Nonpartitioned, true),
+            (hudi_test::SampleTable::V8Nonpartitioned, true),
+            (hudi_test::SampleTable::V9TxnsSimpleMeta, true),
+        ] {
+            let base_uri = table_with_settled_properties(table);
+            let timeline = PathBuf::from(&base_uri).join(".hoodie/timeline");
+            if !timeline.exists() {
+                std::fs::create_dir(&timeline).unwrap();
+                std::fs::write(timeline.join("not_an_instant"), b"").unwrap();
+            }
+            let recording = record_storage_requests(REQUEST_DELAY, fail_listing);
+            let table = TableBuilder::from_base_uri(&base_uri)
+                .build()
+                .await
+                .unwrap();
+            let requests = recording.log.requests();
+            drop(recording);
+
+            assert!(
+                !table.timeline.completed_commits.is_empty(),
+                "{base_uri}: {requests:?}"
+            );
+            assert_timeline_as_listed_on_open(&table).await;
+        }
+    }
+
+    /// On a reopen that skips the conflict check, a timeline path given as an
+    /// option is overridden by the one in `hoodie.properties`, so the listing
+    /// taken of it must not be used even though it holds a file newer than the
+    /// properties.
+    #[tokio::test]
+    async fn test_build_ignores_listing_of_overridden_timeline_path() {
+        let base_uri = table_with_settled_properties(hudi_test::SampleTable::V8Nonpartitioned);
+        let not_the_timeline = PathBuf::from(&base_uri).join(".hoodie/not_the_timeline");
+        std::fs::create_dir(&not_the_timeline).unwrap();
+        std::fs::write(not_the_timeline.join("not_an_instant"), b"").unwrap();
+
+        let recording = record_storage_requests(REQUEST_DELAY, false);
+        let table = TableBuilder::from_base_uri(&base_uri)
+            .with_hudi_option(HudiTableConfig::TimelinePath, "not_the_timeline")
+            .build_with_resolved_options()
+            .await
+            .unwrap();
+        let speculative = recording
+            .log
+            .matching(RequestKind::List, ".hoodie/not_the_timeline");
+        drop(recording);
+
+        assert_eq!(speculative.len(), 1);
+        assert!(!table.timeline.completed_commits.is_empty());
+        assert_timeline_as_listed_on_open(&table).await;
+    }
+
+    /// Regression test: a layout upgrade migrates the timeline and only then
+    /// rewrites `hoodie.properties`, so a timeline LIST served before the
+    /// migration finished must not be used with the upgraded properties that a
+    /// GET served after it returns.
+    ///
+    /// Run with the store's clock in step with this host and a day behind it:
+    /// the decision compares the store's timestamps only, so a reader clock far
+    /// ahead of the store must not let the partial listing through. Also run
+    /// with the migrated files 400 ms older than the properties in the same
+    /// second, and the GET reporting whole seconds while the LIST keeps
+    /// milliseconds, as on GCS, MinIO or R2.
+    #[tokio::test]
+    async fn test_build_discards_timeline_listing_older_than_properties() {
+        use std::time::Duration;
+        let day = Duration::from_secs(86_400);
+        for (store_clock_behind, migrated_before_properties, floor_get_last_modified) in [
+            (Duration::ZERO, Duration::from_secs(10), false),
+            (day, Duration::from_secs(10), false),
+            (Duration::ZERO, Duration::from_millis(400), true),
+        ] {
+            let base_uri = table_with_settled_properties(hudi_test::SampleTable::V8Nonpartitioned);
+            let hoodie = PathBuf::from(&base_uri).join(".hoodie");
+            let timeline = hoodie.join("timeline");
+            let migrated = PathBuf::from(&base_uri).join("migrated_timeline");
+            let upgraded_properties = std::fs::read(hoodie.join("hoodie.properties")).unwrap();
+            // 900 ms past a whole second, so the migrated files share its second.
+            let store_second = (std::time::SystemTime::now() - store_clock_behind)
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            let store_now = std::time::UNIX_EPOCH
+                + Duration::from_secs(store_second)
+                + Duration::from_millis(900);
+
+            // Mid-upgrade: only the first timeline file has been migrated.
+            std::fs::create_dir(&migrated).unwrap();
+            let files = files_in(&timeline);
+            for file in &files {
+                set_modified(file, store_now - migrated_before_properties);
+            }
+            for file in &files[1..] {
+                std::fs::rename(file, migrated.join(file.file_name().unwrap())).unwrap();
+            }
+
+            let recording = record_storage_requests_around_first_list(
+                REQUEST_DELAY,
+                floor_get_last_modified,
+                move || {
+                    for file in files_in(&migrated) {
+                        std::fs::rename(&file, timeline.join(file.file_name().unwrap())).unwrap();
+                    }
+                    let properties = hoodie.join("hoodie.properties");
+                    std::fs::write(&properties, upgraded_properties).unwrap();
+                    set_modified(&properties, store_now);
+                },
+            );
+            let table = TableBuilder::from_base_uri(&base_uri)
+                .build()
+                .await
+                .unwrap();
+            let timeline_lists = recording
+                .log
+                .matching(RequestKind::List, ".hoodie/timeline");
+            drop(recording);
+
+            assert!(
+                !table.timeline.completed_commits.is_empty(),
+                "store clock behind by {store_clock_behind:?}, migrated \
+                 {migrated_before_properties:?} before the properties: the timeline was read \
+                 from the listing taken mid-upgrade"
+            );
+            assert_timeline_as_listed_on_open(&table).await;
+            assert_eq!(
+                timeline_lists.len(),
+                2,
+                "migrated {migrated_before_properties:?} before the properties: the listing \
+                 taken before the properties rewrite must be listed again: {timeline_lists:?}"
+            );
+        }
+    }
+
+    /// A timeline long enough to span LIST pages is listed again: its pages are
+    /// fetched one after another, so a newer file on a later page says nothing
+    /// about a migrated file an earlier page missed.
+    #[tokio::test]
+    async fn test_build_lists_again_a_timeline_that_may_span_pages() {
+        let base_uri = table_with_settled_properties(hudi_test::SampleTable::V8Nonpartitioned);
+        let timeline = PathBuf::from(&base_uri).join(".hoodie/timeline");
+        for i in 0..LIST_SINGLE_PAGE_FILES {
+            std::fs::write(timeline.join(format!("not_an_instant_{i}")), b"").unwrap();
+        }
+        let recording = record_storage_requests(REQUEST_DELAY, false);
+        let table = TableBuilder::from_base_uri(&base_uri)
+            .build()
+            .await
+            .unwrap();
+        let timeline_lists = recording
+            .log
+            .matching(RequestKind::List, ".hoodie/timeline");
+        drop(recording);
+
+        assert_eq!(timeline_lists.len(), 2, "{timeline_lists:?}");
+        assert!(!table.timeline.completed_commits.is_empty());
+        assert_timeline_as_listed_on_open(&table).await;
+    }
+
+    /// A listing whose files are stamped no later than `hoodie.properties`, as
+    /// on a table copied in bulk, cannot be shown to postdate them, so the
+    /// timeline is listed again.
+    #[tokio::test]
+    async fn test_build_lists_again_when_timeline_is_not_newer_than_properties() {
+        let base_uri = table_with_settled_properties(hudi_test::SampleTable::V8Nonpartitioned);
+        let hoodie = PathBuf::from(&base_uri).join(".hoodie");
+        let copied_at = std::time::SystemTime::now() - std::time::Duration::from_secs(3_600);
+        set_modified(&hoodie.join("hoodie.properties"), copied_at);
+        for file in files_in(&hoodie.join("timeline")) {
+            set_modified(&file, copied_at);
+        }
+
+        let recording = record_storage_requests(REQUEST_DELAY, false);
+        let table = TableBuilder::from_base_uri(&base_uri)
+            .build()
+            .await
+            .unwrap();
+        let timeline_lists = recording
+            .log
+            .matching(RequestKind::List, ".hoodie/timeline");
+        drop(recording);
+
+        assert_eq!(timeline_lists.len(), 2, "{timeline_lists:?}");
+        assert!(!table.timeline.completed_commits.is_empty());
+        assert_timeline_as_listed_on_open(&table).await;
+    }
+
+    /// A `hoodie.properties` stamped at the Unix epoch, as a store reports when
+    /// it keeps no last-modified time, cannot be ordered against the listing,
+    /// so the timeline is listed again even though its files are newer.
+    #[tokio::test]
+    async fn test_build_lists_again_when_properties_have_no_last_modified_time() {
+        let base_uri = table_with_settled_properties(hudi_test::SampleTable::V8Nonpartitioned);
+        set_modified(
+            &PathBuf::from(&base_uri).join(".hoodie/hoodie.properties"),
+            std::time::SystemTime::UNIX_EPOCH,
+        );
+
+        let recording = record_storage_requests(REQUEST_DELAY, false);
+        let table = TableBuilder::from_base_uri(&base_uri)
+            .build()
+            .await
+            .unwrap();
+        let timeline_lists = recording
+            .log
+            .matching(RequestKind::List, ".hoodie/timeline");
+        drop(recording);
+
+        assert_eq!(timeline_lists.len(), 2, "{timeline_lists:?}");
+        assert!(!table.timeline.completed_commits.is_empty());
+        assert_timeline_as_listed_on_open(&table).await;
+    }
+
+    /// A table whose properties cannot be read fails with the same error as
+    /// resolving its options alone, not with the failed timeline listing.
+    #[tokio::test]
+    async fn test_build_without_properties_fails_with_properties_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let base_uri = dir.path().to_str().unwrap();
+        let expected = OptionResolver::new(base_uri)
+            .resolve_options()
+            .await
+            .unwrap_err()
+            .to_string();
+
+        let recording = record_storage_requests(REQUEST_DELAY, true);
+        let err = TableBuilder::from_base_uri(base_uri)
+            .build()
+            .await
+            .unwrap_err();
+        drop(recording);
+
+        assert_eq!(err.to_string(), expected);
+        assert!(expected.contains("hoodie.properties"), "{expected}");
+    }
+
     /// Every read config must state a scope, so a new one cannot silently
     /// inherit whatever a prefix rule would have done with its key.
     #[test]
@@ -1051,6 +1688,76 @@ mod tests {
             assert!(
                 HudiReadConfig::scope_of_key(config.as_ref()).is_some(),
                 "{config} must be reachable by key lookup for the table-level filter to see it"
+            );
+        }
+    }
+
+    /// A caller with no tokio runtime still gets `hudi-defaults.conf`.
+    #[test]
+    #[serial(env_vars)]
+    fn test_hudi_defaults_are_read_without_a_tokio_runtime() {
+        unsafe {
+            std::env::set_var(HUDI_CONF_DIR, "tests/data/hudi_conf_dir");
+        }
+        let mut options = HashMap::new();
+        futures::executor::block_on(OptionResolver::imbue_global_hudi_configs_if_absent(
+            &mut options,
+        ));
+        unsafe {
+            std::env::remove_var(HUDI_CONF_DIR);
+        }
+        assert_eq!(options["hoodie.database.name"], "tmpdb");
+    }
+
+    /// `hudi-defaults.conf` is read as a local file, so a relative
+    /// `HUDI_CONF_DIR` resolves against the working directory.
+    #[tokio::test]
+    #[serial(env_vars)]
+    async fn test_resolve_options_reads_hudi_defaults_from_relative_conf_dir() {
+        let base_path = std::fs::canonicalize("tests/data/table_props_partial").unwrap();
+        let base_url = url::Url::from_file_path(base_path).unwrap();
+        let mut resolver = OptionResolver::new_with_options(
+            base_url.as_str(),
+            [("hoodie.internal.skip.config.validation", "true")],
+        );
+        unsafe {
+            std::env::set_var(HUDI_CONF_DIR, "tests/data/hudi_conf_dir");
+        }
+        let resolved = resolver.resolve_options().await;
+        unsafe {
+            std::env::remove_var(HUDI_CONF_DIR);
+        }
+        resolved.unwrap();
+
+        assert_eq!(resolver.hudi_options["hoodie.database.name"], "tmpdb");
+        assert_eq!(resolver.hudi_options["hoodie.table.type"], "mor");
+    }
+
+    /// With validation skipped, a table whose properties lack or mangle the table name or type
+    /// fails to open rather than panicking later in `Table::table_name` / `table_type`.
+    #[tokio::test]
+    #[serial(env_vars)]
+    async fn test_skipped_validation_still_requires_table_name_and_type() {
+        let cases = [
+            ("hoodie.table.name=t\n", "hoodie.table.type"),
+            ("hoodie.table.name=t\nhoodie.table.type=bogus\n", "bogus"),
+            ("hoodie.table.type=COPY_ON_WRITE\n", "hoodie.table.name"),
+        ];
+        for (properties, expected) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let hoodie = dir.path().join(".hoodie");
+            std::fs::create_dir(&hoodie).unwrap();
+            std::fs::write(hoodie.join("hoodie.properties"), properties).unwrap();
+            let err = Table::new_with_options(
+                dir.path().to_str().unwrap(),
+                [("hoodie.internal.skip.config.validation", "true")],
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(err, crate::error::CoreError::Config(_))
+                    && err.to_string().contains(expected),
+                "{properties:?}: {err}"
             );
         }
     }

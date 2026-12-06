@@ -28,6 +28,7 @@ use futures::stream::BoxStream;
 use hudi_core::config::read::HudiReadConfig;
 use hudi_core::error::{CoreError, Result};
 use hudi_core::table::{QueryType, ReadOptions, Table};
+use hudi_core::timeline::EARLIEST_START_TIMESTAMP;
 use hudi_test::{QuickstartTripsTable, SampleTable, TableFormat};
 
 async fn collect_stream_batches(
@@ -38,6 +39,62 @@ async fn collect_stream_batches(
         batches.push(result?);
     }
     Ok(batches)
+}
+
+/// Without `_hoodie_commit_time` nothing tells which rows of a rewritten file a
+/// commit changed, so every incremental entry point refuses a table that does not
+/// populate meta fields, while a snapshot read of it stays supported.
+async fn assert_incremental_refused_without_meta_fields(table: SampleTable) -> Result<()> {
+    fn assert_refused(result: Result<()>, entry_point: &str, url: &url::Url) {
+        match result {
+            Err(CoreError::Unsupported(msg)) => assert!(
+                msg.contains("hoodie.populate.meta.fields"),
+                "{entry_point} on {url}: the error must name the config: {msg}"
+            ),
+            Err(e) => panic!("{entry_point} on {url}: expected Unsupported, got {e:?}"),
+            Ok(()) => panic!("{entry_point} on {url}: an incremental query must be refused"),
+        }
+    }
+    for base_url in table.urls() {
+        let hudi_table = Table::new(base_url.path()).await?;
+        let options = ReadOptions::new()
+            .with_query_type(QueryType::Incremental)
+            .with_start_timestamp(EARLIEST_START_TIMESTAMP);
+
+        assert_refused(
+            hudi_table.read(&options).await.map(|_| ()),
+            "read",
+            &base_url,
+        );
+        assert_refused(
+            hudi_table.read_stream(&options).await.map(|_| ()),
+            "read_stream",
+            &base_url,
+        );
+        assert_refused(
+            hudi_table.get_file_slices(&options).await.map(|_| ()),
+            "get_file_slices",
+            &base_url,
+        );
+        assert_refused(
+            hudi_table
+                .create_file_group_reader_with_options(
+                    Some(&options),
+                    std::iter::empty::<(&str, &str)>(),
+                )
+                .await
+                .map(|_| ()),
+            "create_file_group_reader_with_options",
+            &base_url,
+        );
+
+        let snapshot = hudi_table.read(&ReadOptions::new()).await?;
+        assert!(
+            snapshot.iter().map(|b| b.num_rows()).sum::<usize>() > 0,
+            "a snapshot read of {base_url} must still return rows"
+        );
+    }
+    Ok(())
 }
 
 fn sample_rows(records: &[RecordBatch]) -> Result<Vec<(i32, String, bool)>> {
@@ -449,8 +506,150 @@ mod v6_tables {
         }
     }
 
+    /// Delta commits written while a compaction is pending land in log files
+    /// named on the compaction's instant, which has not completed. Hudi reads
+    /// them as part of the file slice before the compaction.
+    mod pending_compaction_queries {
+        use super::*;
+        use std::path::PathBuf;
+
+        const UPDATE_A: &str = "20261107230652758";
+        const COMPACTION: &str = "20261107230653491";
+        const UPDATE_B: &str = "20261107230654610";
+
+        async fn fares(
+            table_path: &str,
+            reader_version: &str,
+            options: ReadOptions,
+        ) -> Result<Vec<(String, f64)>> {
+            let table = Table::new(table_path).await?;
+            let records = table
+                .read(&options.with_hudi_option(
+                    HudiReadConfig::FileGroupReaderVersion.as_ref(),
+                    reader_version,
+                ))
+                .await?;
+            let records = concat_batches(&records[0].schema(), &records)?;
+            let mut rows: Vec<(String, f64)> = QuickstartTripsTable::uuid_rider_and_fare(&records)
+                .into_iter()
+                .map(|(uuid, _, fare)| (uuid, fare))
+                .collect();
+            rows.sort_by(|l, r| l.0.cmp(&r.0));
+            Ok(rows)
+        }
+
+        fn rows(expected: &[(&str, f64)]) -> Vec<(String, f64)> {
+            expected.iter().map(|(k, v)| (k.to_string(), *v)).collect()
+        }
+
+        #[tokio::test]
+        async fn test_reads_delta_commits_written_against_a_pending_compaction() -> Result<()> {
+            let path = QuickstartTripsTable::MorPendingCompactionV6.path_to_mor_avro();
+            let cases = [
+                (
+                    ReadOptions::new(),
+                    rows(&[("a", 11.0), ("b", 22.0), ("c", 33.0), ("d", 40.0)]),
+                ),
+                (
+                    ReadOptions::new().with_as_of_timestamp(UPDATE_B),
+                    rows(&[("a", 11.0), ("b", 22.0), ("c", 30.0), ("d", 40.0)]),
+                ),
+                (
+                    ReadOptions::new().with_as_of_timestamp(UPDATE_A),
+                    rows(&[("a", 11.0), ("b", 20.0), ("c", 30.0), ("d", 40.0)]),
+                ),
+                (
+                    ReadOptions::new()
+                        .with_query_type(QueryType::Incremental)
+                        .with_start_timestamp(UPDATE_A),
+                    rows(&[("b", 22.0), ("c", 33.0)]),
+                ),
+            ];
+            for reader_version in ["1", "2"] {
+                for (options, expected) in &cases {
+                    assert_eq!(
+                        fares(&path, reader_version, options.clone()).await?,
+                        *expected,
+                        "reader version {reader_version} {options:?}"
+                    );
+                }
+            }
+            Ok(())
+        }
+
+        /// An inflight compaction has written a partial base file at its
+        /// instant. The partial file is excluded, and the logs named by the
+        /// compaction instant still merge into the prior slice.
+        #[tokio::test]
+        async fn test_excludes_the_partial_base_file_of_an_inflight_compaction() -> Result<()> {
+            let zip = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(
+                "../test/data/quickstart_trips_table/mor/avro/table_pending_compaction_v6.zip",
+            );
+            let table_dir = hudi_test::extract_test_table_fresh(&zip)
+                .join(QuickstartTripsTable::MorPendingCompactionV6.as_ref());
+            let hoodie = table_dir.join(".hoodie");
+            std::fs::copy(
+                hoodie.join(format!("{COMPACTION}.compaction.requested")),
+                hoodie.join(format!("{COMPACTION}.compaction.inflight")),
+            )
+            .unwrap();
+            let base_file = std::fs::read_dir(&table_dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| path.extension().is_some_and(|ext| ext == "parquet"))
+                .unwrap();
+            let base_name = base_file.file_name().unwrap().to_str().unwrap();
+            let (prefix, _) = base_name.rsplit_once('_').unwrap();
+            std::fs::copy(
+                &base_file,
+                table_dir.join(format!("{prefix}_{COMPACTION}.parquet")),
+            )
+            .unwrap();
+            for reader_version in ["1", "2"] {
+                assert_eq!(
+                    fares(
+                        table_dir.to_str().unwrap(),
+                        reader_version,
+                        ReadOptions::new()
+                    )
+                    .await?,
+                    rows(&[("a", 11.0), ("b", 22.0), ("c", 33.0), ("d", 40.0)]),
+                    "reader version {reader_version}"
+                );
+            }
+            Ok(())
+        }
+
+        /// A delta commit against the pending compaction that never completed
+        /// stays excluded: `b`'s update is dropped, `c`'s still applies. Only
+        /// reader version 2 checks each log block's instant.
+        #[tokio::test]
+        async fn test_excludes_a_failed_write_against_a_pending_compaction() -> Result<()> {
+            let zip = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(
+                "../test/data/quickstart_trips_table/mor/avro/table_pending_compaction_v6.zip",
+            );
+            let table_dir = hudi_test::extract_test_table_fresh(&zip)
+                .join(QuickstartTripsTable::MorPendingCompactionV6.as_ref());
+            std::fs::remove_file(table_dir.join(format!(".hoodie/{UPDATE_B}.deltacommit")))
+                .unwrap();
+            assert_eq!(
+                fares(table_dir.to_str().unwrap(), "2", ReadOptions::new()).await?,
+                rows(&[("a", 11.0), ("b", 20.0), ("c", 33.0), ("d", 40.0)])
+            );
+            Ok(())
+        }
+    }
+
     mod incremental_queries {
         use super::*;
+
+        #[tokio::test]
+        async fn test_refused_without_meta_fields() -> Result<()> {
+            assert_incremental_refused_without_meta_fields(
+                SampleTable::V6SimplekeygenHivestyleNoMetafields,
+            )
+            .await
+        }
 
         #[tokio::test]
         async fn test_empty_table() -> Result<()> {
@@ -808,6 +1007,18 @@ mod v8_tables {
                 .unwrap();
             assert_eq!(riders.value(0), target_rider);
             Ok(())
+        }
+    }
+
+    mod incremental_queries {
+        use super::*;
+
+        #[tokio::test]
+        async fn test_refused_without_meta_fields() -> Result<()> {
+            assert_incremental_refused_without_meta_fields(
+                SampleTable::V8SimplekeygenHivestyleNoMetafields,
+            )
+            .await
         }
     }
 
@@ -1216,6 +1427,50 @@ mod v9_tables {
                     ("TXN-003".to_string(), "debit".to_string(), 1700000000003),
                 ]
             );
+            Ok(())
+        }
+
+        /// Spark-written and ordered by the nested `meta.ts`: a stale update
+        /// and a stale delete both lose to the base row, as in Hudi's own read,
+        /// on both readers and merging by key or by record position.
+        #[tokio::test]
+        async fn test_nested_ordering_field_mor_snapshot() -> Result<()> {
+            let base_url = SampleTable::V9NestedOrderingField.url_to_mor_avro();
+            let hudi_table = open_table(base_url.path()).await?;
+            for (reader_version, by_position) in [("1", "false"), ("2", "false"), ("2", "true")] {
+                let options = ReadOptions::new()
+                    .with_hudi_option(
+                        HudiReadConfig::FileGroupReaderVersion.as_ref(),
+                        reader_version,
+                    )
+                    .with_hudi_option(
+                        HudiReadConfig::MergeUseRecordPositions.as_ref(),
+                        by_position,
+                    );
+                let batches = hudi_table.read(&options).await?;
+                let batch = concat_batches(&batches[0].schema(), &batches)?;
+                let ids = batch
+                    .column_by_name("id")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .unwrap();
+                let values = batch
+                    .column_by_name("v")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .unwrap();
+                let mut rows: Vec<(&str, &str)> = (0..batch.num_rows())
+                    .map(|i| (ids.value(i), values.value(i)))
+                    .collect();
+                rows.sort();
+                assert_eq!(
+                    rows,
+                    vec![("a", "x"), ("b", "y"), ("d", "x")],
+                    "reader {reader_version}, by position {by_position}"
+                );
+            }
             Ok(())
         }
     }
@@ -1698,6 +1953,137 @@ mod v9_tables {
                 "Expected record inserted after compaction to be present"
             );
             Ok(())
+        }
+    }
+
+    /// A METADATA_ONLY bootstrap leaves the data columns in the source dataset,
+    /// which this crate does not read, so every read reaching a slice whose base
+    /// file is still a bootstrap skeleton is refused. A file group rewritten into
+    /// a new base file since the bootstrap holds ordinary data and stays
+    /// readable; one with only a log file over its skeleton does not.
+    mod metadata_only_bootstrap {
+        use super::*;
+        use arrow_array::Array;
+        use arrow_array::cast::AsArray;
+        use arrow_array::types::Int64Type;
+        use futures::TryStreamExt;
+        use hudi_core::timeline::EARLIEST_START_TIMESTAMP;
+
+        type Row = (Option<String>, Option<i64>);
+
+        fn rows(batches: &[RecordBatch]) -> Vec<Row> {
+            let mut rows: Vec<Row> = batches
+                .iter()
+                .flat_map(|b| {
+                    let ids = b.column_by_name("id").unwrap().as_string::<i32>();
+                    let vs = b.column_by_name("v").unwrap().as_primitive::<Int64Type>();
+                    (0..b.num_rows())
+                        .map(|i| {
+                            (
+                                ids.is_valid(i).then(|| ids.value(i).to_string()),
+                                vs.is_valid(i).then(|| vs.value(i)),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            rows.sort();
+            rows
+        }
+
+        fn assert_refused(result: Result<Vec<RecordBatch>>, read: &str, format: TableFormat) {
+            match result {
+                Err(CoreError::Unsupported(msg)) => assert!(
+                    msg.contains("bootstrap skeleton"),
+                    "{read} on {format:?}: the error must say why: {msg}"
+                ),
+                Err(e) => panic!("{read} on {format:?}: expected Unsupported, got {e:?}"),
+                Ok(batches) => panic!(
+                    "{read} on {format:?} must be refused, but returned {:?}",
+                    rows(&batches)
+                ),
+            }
+        }
+
+        #[tokio::test]
+        async fn skeleton_slices_are_refused_and_rewritten_ones_read() {
+            let fixture = SampleTable::V9MetadataOnlyBootstrap;
+            for &format in fixture.available_formats() {
+                let table = Table::new(&fixture.path(format)).await.unwrap();
+                let commits = &table.get_timeline().completed_commits;
+                assert_eq!(commits[0].timestamp, "00000000000001");
+                let bootstrapped = commits[0].completion_timestamp.clone().unwrap();
+                let us = || {
+                    ReadOptions::new()
+                        .with_filters([("region", "=", "us")])
+                        .unwrap()
+                };
+                let incremental_after_bootstrap = || {
+                    ReadOptions::new()
+                        .with_query_type(QueryType::Incremental)
+                        .with_start_timestamp(&bootstrapped)
+                };
+
+                // The table-level guard names the file group, before any read.
+                match table.read(&ReadOptions::new()).await {
+                    Err(CoreError::Unsupported(msg)) => assert!(
+                        msg.contains("file group '"),
+                        "snapshot on {format:?}: expected the table-level refusal: {msg}"
+                    ),
+                    other => panic!("snapshot on {format:?}: expected Unsupported, got {other:?}"),
+                }
+                let stream = match table.read_stream(&ReadOptions::new()).await {
+                    Ok(stream) => stream.try_collect::<Vec<_>>().await,
+                    Err(e) => Err(e),
+                };
+                assert_refused(stream, "streaming snapshot", format);
+                assert_refused(
+                    table
+                        .get_file_slices(&ReadOptions::new())
+                        .await
+                        .map(|_| Vec::new()),
+                    "get_file_slices",
+                    format,
+                );
+                assert_refused(
+                    table
+                        .read(&ReadOptions::new().with_as_of_timestamp(&bootstrapped))
+                        .await,
+                    "time travel",
+                    format,
+                );
+                assert_refused(
+                    table
+                        .read(
+                            &ReadOptions::new()
+                                .with_query_type(QueryType::Incremental)
+                                .with_start_timestamp(EARLIEST_START_TIMESTAMP),
+                        )
+                        .await,
+                    "incremental over the bootstrap",
+                    format,
+                );
+
+                let rewritten = vec![(Some("a".to_string()), Some(10))];
+                match format {
+                    TableFormat::Cow => {
+                        assert_eq!(rows(&table.read(&us()).await.unwrap()), rewritten);
+                        assert_eq!(
+                            rows(&table.read(&incremental_after_bootstrap()).await.unwrap()),
+                            rewritten
+                        );
+                        assert_eq!(table.get_file_slices(&us()).await.unwrap().len(), 1);
+                    }
+                    _ => {
+                        assert_refused(table.read(&us()).await, "log over a skeleton", format);
+                        assert_refused(
+                            table.read(&incremental_after_bootstrap()).await,
+                            "incremental log over a skeleton",
+                            format,
+                        );
+                    }
+                }
+            }
         }
     }
 }
@@ -3230,6 +3616,39 @@ mod incremental_over_a_compacted_base_file {
         assert_eq!(read_window("2").await?, read_window("1").await?);
         Ok(())
     }
+
+    /// An incremental read still reads `_hoodie_commit_time` when the caller
+    /// projects it away: `d` is left out only by the row-level commit time
+    /// filter, which needs the column, and the column is not handed back.
+    #[tokio::test]
+    async fn a_projection_without_commit_time_still_drops_d() -> Result<()> {
+        let base_url = QuickstartTripsTable::V9MorCompactedIncremental.url_to_mor_avro();
+        let table = Table::new(base_url.path()).await?;
+        let records = table
+            .read(
+                &ReadOptions::new()
+                    .with_query_type(QueryType::Incremental)
+                    .with_start_timestamp(C1_INSERT_ALL_COMPLETED)
+                    .with_end_timestamp(AFTER_C_BEFORE_D)
+                    .with_projection(["uuid", "rider", "fare"])
+                    .with_hudi_option(HudiReadConfig::FileGroupReaderVersion.as_ref(), "2"),
+            )
+            .await?;
+        let schema = &records[0].schema();
+        let merged = concat_batches(schema, &records)?;
+        let columns: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
+        assert_eq!(columns, vec!["uuid", "rider", "fare"]);
+        let mut rows = QuickstartTripsTable::uuid_rider_and_fare(&merged);
+        rows.sort_by(|l, r| l.0.cmp(&r.0));
+        assert_eq!(
+            rows,
+            read_window("2").await?,
+            "the projected read keeps the same rows as the full one"
+        );
+        let ids: Vec<&str> = rows.iter().map(|(uuid, _, _)| uuid.as_str()).collect();
+        assert_eq!(ids, vec!["a", "b", "c"]);
+        Ok(())
+    }
 }
 
 /// Incremental reads over a merge-on-read table whose delta commits only append.
@@ -3702,6 +4121,243 @@ mod hive_style_keygen_partition_pruning {
         // Rows 1 and 2 fall on 2024-03-01; row 3 is on 2024-03-02, whose partition is
         // retained by the widened bound but whose rows the row-level filter removes.
         assert_eq!(got, vec![1, 2]);
+        Ok(())
+    }
+}
+
+mod schema_on_read_evolution {
+    use super::*;
+    use arrow_array::{Array, Float64Array, Int32Array};
+
+    fn assert_rename_refused(result: Result<impl std::fmt::Debug>, read: &str) {
+        match result {
+            Err(CoreError::Unsupported(msg)) => assert!(
+                msg.contains("'name'") && msg.contains("'full_name'"),
+                "{read}: the error should name both column names, got: {msg}"
+            ),
+            other => panic!("{read}: expected the renamed column to be refused, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_renamed_column_is_refused_when_planning_a_read() -> Result<()> {
+        for base_url in SampleTable::V6SchemaOnReadRename.urls() {
+            let hudi_table = Table::new(base_url.path()).await?;
+            let first_commit = hudi_table.timeline.completed_commits[0].timestamp.clone();
+
+            assert_rename_refused(
+                hudi_table.get_file_slices(&ReadOptions::new()).await,
+                "file slices",
+            );
+            // The refusal wins over an error the plan itself raises.
+            assert_rename_refused(
+                hudi_table
+                    .get_file_slices(&ReadOptions::new().with_filters([(
+                        "no_such_field",
+                        "=",
+                        "1",
+                    )])?)
+                    .await,
+                "file slices with an invalid filter",
+            );
+            assert_rename_refused(hudi_table.read(&ReadOptions::new()).await, "snapshot");
+            assert_rename_refused(
+                hudi_table
+                    .read(&ReadOptions::new().with_as_of_timestamp(&first_commit))
+                    .await,
+                "time travel",
+            );
+            assert_rename_refused(
+                hudi_table
+                    .read(
+                        &ReadOptions::new()
+                            .with_query_type(QueryType::Incremental)
+                            .with_start_timestamp("0"),
+                    )
+                    .await,
+                "incremental",
+            );
+            assert_rename_refused(
+                hudi_table
+                    .read_stream(&ReadOptions::new())
+                    .await
+                    .map(|_| ()),
+                "snapshot stream",
+            );
+            assert_rename_refused(
+                hudi_table
+                    .read_metadata_table_files_partition_arrow(&[])
+                    .await,
+                "metadata table files partition",
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_history_of_an_uncommitted_instant_is_ignored() -> Result<()> {
+        let path = SampleTable::V6SchemaOnReadAddColumn.path_to_cow_fresh();
+        let history_dir = std::path::Path::new(&path).join(".hoodie/.schema");
+        // A rename that a failed ALTER left behind; its instant never completed.
+        std::fs::write(
+            history_dir.join("29991231235959999.schemacommit"),
+            r#"{"schemas":[
+                {"max_column_id":7,"version_id":2,"type":"record","fields":[{"id":6,"name":"full_name","optional":true,"type":"string"}]},
+                {"max_column_id":7,"version_id":1,"type":"record","fields":[{"id":6,"name":"name","optional":true,"type":"string"}]}]}"#,
+        )?;
+        let hudi_table = Table::new(&path).await?;
+        let records = hudi_table.read(&ReadOptions::new()).await?;
+        assert_eq!(records.iter().map(|b| b.num_rows()).sum::<usize>(), 3);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_added_column_under_schema_on_read_reads() -> Result<()> {
+        let hudi_table = Table::new(&SampleTable::V6SchemaOnReadAddColumn.path_to_cow()).await?;
+        let records = hudi_table.read(&ReadOptions::new()).await?;
+        let batch = concat_batches(&records[0].schema(), &records)?;
+
+        let ids = batch
+            .column_by_name("id")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap();
+        let names = batch
+            .column_by_name("name")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let scores = batch
+            .column_by_name("score")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap();
+        let mut rows: Vec<(i32, Option<String>, Option<f64>)> = (0..batch.num_rows())
+            .map(|i| {
+                (
+                    ids.value(i),
+                    names.is_valid(i).then(|| names.value(i).to_string()),
+                    scores.is_valid(i).then(|| scores.value(i)),
+                )
+            })
+            .collect();
+        rows.sort_unstable_by_key(|(id, _, _)| *id);
+        assert_eq!(
+            rows,
+            vec![
+                (1, Some("a".to_string()), None),
+                (2, Some("b".to_string()), None),
+                (3, Some("c".to_string()), Some(0.5)),
+            ]
+        );
+        Ok(())
+    }
+}
+
+/// Time travel to an instant the cleaner has already cleaned.
+///
+/// The expected outcomes are what Hudi 1.1.1's Spark reader returns for the
+/// same reads of these fixtures.
+mod time_travel_over_cleaned_commits {
+    use super::*;
+
+    const CLEANED: &str = "Cleaner cleaned up the timestamp of interest";
+    const NOT_RETAINED: &str =
+        "Please ensure sufficient commits are retained (uncleaned and un-archived)";
+
+    async fn commit_timestamps(hudi_table: &Table) -> Result<Vec<String>> {
+        Ok(hudi_table
+            .get_timeline()
+            .get_completed_commits(false)
+            .await?
+            .into_iter()
+            .map(|i| i.timestamp)
+            .collect())
+    }
+
+    async fn rows_as_of(hudi_table: &Table, timestamp: &str) -> Result<Vec<(i32, String, bool)>> {
+        let batches = hudi_table
+            .read(&ReadOptions::new().with_as_of_timestamp(timestamp))
+            .await?;
+        let batch = concat_batches(&batches[0].schema(), &batches)?;
+        Ok(SampleTable::sample_data_order_by_id(&batch)
+            .into_iter()
+            .map(|(id, name, is_active)| (id, name.to_string(), is_active))
+            .collect())
+    }
+
+    fn assert_refused<T: std::fmt::Debug>(result: Result<T>, expected: &str, timestamp: &str) {
+        match result {
+            Err(CoreError::InvalidValue(message)) if message.contains(expected) => {}
+            other => panic!(
+                "as of {timestamp}: expected an error containing '{expected}', got {other:?}"
+            ),
+        }
+    }
+
+    /// The clean after the third commit retains from that commit on and deleted
+    /// id 1's base file from the first, so every earlier as-of read is refused,
+    /// on each planning entry point and on both timeline layouts.
+    #[tokio::test]
+    async fn test_time_travel_before_earliest_commit_to_retain_errors() -> Result<()> {
+        for table in [
+            SampleTable::V6CleanKeepLatestCommits,
+            SampleTable::V9CleanKeepLatestCommits,
+        ] {
+            let hudi_table = Table::new(&table.path_to_cow()).await?;
+            let commits = commit_timestamps(&hudi_table).await?;
+            assert_eq!(commits.len(), 3, "{table:?}");
+            for timestamp in &commits[..2] {
+                let options = ReadOptions::new().with_as_of_timestamp(timestamp);
+                assert_refused(hudi_table.read(&options).await, CLEANED, timestamp);
+                assert_refused(
+                    hudi_table.get_file_slices(&options).await.map(|s| s.len()),
+                    CLEANED,
+                    timestamp,
+                );
+                assert_refused(
+                    hudi_table.read_stream(&options).await.map(|_| ()),
+                    CLEANED,
+                    timestamp,
+                );
+            }
+            assert_eq!(
+                rows_as_of(&hudi_table, &commits[2]).await?,
+                vec![
+                    (1, "Alicia".to_string(), false),
+                    (2, "Bob".to_string(), false)
+                ],
+                "{table:?}"
+            );
+        }
+        Ok(())
+    }
+
+    /// File-version cleaning records no earliest commit to retain, so only an
+    /// instant before the active timeline's first commit is refused. Hudi admits
+    /// the first commit itself and returns only id 2, whose base file from it
+    /// survived the clean.
+    #[tokio::test]
+    async fn test_time_travel_under_file_version_cleaning_checks_first_active_commit() -> Result<()>
+    {
+        let hudi_table =
+            Table::new(&SampleTable::V9CleanKeepLatestFileVersions.path_to_cow()).await?;
+        let commits = commit_timestamps(&hudi_table).await?;
+        let before_first = (commits[0].parse::<u64>().unwrap() - 1).to_string();
+        assert_refused(
+            hudi_table
+                .read(&ReadOptions::new().with_as_of_timestamp(&before_first))
+                .await,
+            NOT_RETAINED,
+            &before_first,
+        );
+        assert_eq!(
+            rows_as_of(&hudi_table, &commits[0]).await?,
+            vec![(2, "Bob".to_string(), false)]
+        );
         Ok(())
     }
 }

@@ -166,6 +166,11 @@ impl MetadataTableV2Reader {
             .base_file
             .as_ref()
             .map(|base_file| base_file.commit_timestamp.clone());
+        let base_file_size = file_slice
+            .base_file
+            .as_ref()
+            .and_then(|base_file| base_file.file_metadata.as_ref())
+            .map(|metadata| metadata.size);
 
         let mut reader = HoodieFileGroupReader::new(
             Arc::new(reader_context),
@@ -175,7 +180,8 @@ impl MetadataTableV2Reader {
                 base_file_commit_time,
                 log_file_paths,
                 partition.to_string(),
-            ),
+            )
+            .with_base_file_size(base_file_size),
             ReaderParameters::default(),
             None,
             None,

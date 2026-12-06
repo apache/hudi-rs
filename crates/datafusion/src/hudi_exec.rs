@@ -20,12 +20,13 @@
 //! [`FileGroupReader`], supporting all base file formats and MOR log merging.
 
 use std::fmt;
+use std::ops::Range;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use arrow_array::RecordBatch;
-use arrow_schema::SchemaRef;
+use arrow_array::{ArrayRef, RecordBatch};
+use arrow_schema::{DataType, FieldRef, Schema, SchemaRef};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
@@ -42,7 +43,7 @@ use datafusion_physical_expr::PhysicalExpr;
 use futures::stream::{self, BoxStream, TryStreamExt};
 use futures::{Stream, StreamExt};
 
-use crate::{external_error, inexact_usize_from_u64};
+use crate::{external_error, inexact_usize_from_u64, slices_per_partition, view_type};
 use hudi_core::file_group::file_slice::FileSlice;
 use hudi_core::file_group::reader::FileGroupReader;
 use hudi_core::table::ReadOptions;
@@ -56,7 +57,10 @@ use hudi_core::table::ReadOptions;
 /// native `ParquetSource` path for row-group/page-level pruning.
 #[derive(Debug)]
 pub struct HudiScanExec {
-    file_slice_partitions: Vec<Arc<Vec<FileSlice>>>,
+    // The provider's cache owns the same listing. Partition ranges let several
+    // plans reuse it without copying file names and log metadata per slice.
+    file_slices: Arc<Vec<FileSlice>>,
+    file_slice_partitions: Vec<Range<usize>>,
     file_group_reader: Arc<FileGroupReader>,
     read_options: ReadOptions,
     input_partitions: usize,
@@ -109,7 +113,7 @@ impl HudiScanExec {
 
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        file_slice_partitions: Vec<Vec<FileSlice>>,
+        file_slices: Arc<Vec<FileSlice>>,
         file_group_reader: Arc<FileGroupReader>,
         read_options: ReadOptions,
         input_partitions: usize,
@@ -130,11 +134,11 @@ impl HudiScanExec {
         // (DataFusion's planners typically expect at least one partition; some
         // operators panic on zero). `execute(0)` then returns an empty stream
         // via the `if file_slices.is_empty()` short-circuit below.
-        let partitions: Vec<Arc<Vec<FileSlice>>> = if file_slice_partitions.is_empty() {
-            vec![Arc::new(vec![])]
-        } else {
-            file_slice_partitions.into_iter().map(Arc::new).collect()
-        };
+        let chunk_size = slices_per_partition(file_slices.len(), input_partitions);
+        let partitions: Vec<_> = (0..file_slices.len().max(1))
+            .step_by(chunk_size)
+            .map(|start| start..(start + chunk_size).min(file_slices.len()))
+            .collect();
         let n_partitions = partitions.len();
 
         let properties = PlanProperties::new(
@@ -145,6 +149,7 @@ impl HudiScanExec {
         );
 
         Self {
+            file_slices,
             file_slice_partitions: partitions,
             file_group_reader,
             read_options,
@@ -162,6 +167,93 @@ impl HudiScanExec {
     pub(crate) fn read_options(&self) -> &ReadOptions {
         &self.read_options
     }
+
+    #[cfg(test)]
+    pub(crate) fn file_slices(&self) -> &Arc<Vec<FileSlice>> {
+        &self.file_slices
+    }
+}
+
+/// Cast the string and binary columns of `batch` to the view types `schema`
+/// declares for them; every other column passes through as the reader made it.
+///
+/// Columns are matched by position, since the reader produced this batch for
+/// this projection. When a cast is needed, a batch whose width or cast column
+/// name differs from the declared schema is an error: casting across a
+/// misaligned position would hide the misalignment. Each field keeps the batch's
+/// nullability, because a meta field the table does not populate is declared
+/// non-nullable yet read back as nulls.
+fn cast_batch_to_schema(batch: RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
+    let to_view = |from: &DataType, to: &DataType| view_type(from).as_ref() == Some(to);
+    let needs_cast = batch
+        .columns()
+        .iter()
+        .zip(schema.fields())
+        .any(|(col, declared)| to_view(col.data_type(), declared.data_type()));
+    if !needs_cast {
+        return Ok(batch);
+    }
+    if batch.num_columns() != schema.fields().len() {
+        return Err(Execution(format!(
+            "Batch has {} columns but the declared schema has {}",
+            batch.num_columns(),
+            schema.fields().len()
+        )));
+    }
+    let batch_schema = batch.schema();
+    let mut fields: Vec<FieldRef> = Vec::with_capacity(batch.num_columns());
+    let mut columns: Vec<ArrayRef> = Vec::with_capacity(batch.num_columns());
+    for (i, (actual, col)) in batch_schema
+        .fields()
+        .iter()
+        .zip(batch.columns())
+        .enumerate()
+    {
+        let Some(declared) = schema
+            .fields()
+            .get(i)
+            .filter(|declared| to_view(col.data_type(), declared.data_type()))
+        else {
+            fields.push(actual.clone());
+            columns.push(col.clone());
+            continue;
+        };
+        if actual.name() != declared.name() {
+            return Err(Execution(format!(
+                "Batch column '{}' does not match the declared column '{}' at the same position",
+                actual.name(),
+                declared.name()
+            )));
+        }
+        let cast = arrow::compute::cast(col, declared.data_type()).map_err(|e| {
+            Execution(format!(
+                "Failed to cast column '{}' from {} to {}: {e}",
+                actual.name(),
+                col.data_type(),
+                declared.data_type()
+            ))
+        })?;
+        fields.push(Arc::new(
+            actual
+                .as_ref()
+                .clone()
+                .with_data_type(declared.data_type().clone()),
+        ));
+        columns.push(cast);
+    }
+    RecordBatch::try_new_with_options(
+        Arc::new(Schema::new_with_metadata(
+            fields,
+            batch_schema.metadata().clone(),
+        )),
+        columns,
+        &arrow_array::RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+    )
+    .map_err(|e| {
+        Execution(format!(
+            "Failed to rebuild batch in the declared schema: {e}"
+        ))
+    })
 }
 
 struct LimitBatchStream {
@@ -237,7 +329,6 @@ impl Stream for BaselineMetricStream {
 
 impl DisplayAs for HudiScanExec {
     fn fmt_as(&self, t: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let total_slices: usize = self.file_slice_partitions.iter().map(|p| p.len()).sum();
         match t {
             DisplayFormatType::Default | DisplayFormatType::Verbose => {
                 write!(
@@ -245,7 +336,7 @@ impl DisplayAs for HudiScanExec {
                     "HudiScanExec: input_partitions={}, partitions={}, file_slices={}, file_slice_read_concurrency={}, projection={:?}, limit={:?}",
                     self.input_partitions,
                     self.file_slice_partitions.len(),
-                    total_slices,
+                    self.file_slices.len(),
                     self.file_slice_read_concurrency,
                     self.projection,
                     self.limit,
@@ -312,7 +403,7 @@ impl ExecutionPlan for HudiScanExec {
         partition: usize,
         context: Arc<datafusion::execution::TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
-        let file_slices = self
+        let indices = self
             .file_slice_partitions
             .get(partition)
             .ok_or_else(|| {
@@ -322,6 +413,7 @@ impl ExecutionPlan for HudiScanExec {
                 ))
             })?
             .clone();
+        let file_slices = &self.file_slices[indices.clone()];
 
         let projected_schema = self.projected_schema.clone();
         let baseline_metrics = BaselineMetrics::new(&self.metrics, partition);
@@ -336,6 +428,9 @@ impl ExecutionPlan for HudiScanExec {
 
         let reader = self.file_group_reader.clone();
         let options = self.read_options.clone();
+        // The reader yields string and binary columns in their storage types
+        // while the plan may declare view types for them.
+        let declared = projected_schema.clone();
         // The plan-time budget cannot see what else is running. Registering with
         // the pool lets this scan account for what it is about to hold and, when
         // the pool is already under pressure, read fewer slices at once instead
@@ -343,7 +438,7 @@ impl ExecutionPlan for HudiScanExec {
         // the bytes.
         let mut reservation = MemoryConsumer::new(format!("HudiScanExec[{partition}]"))
             .register(context.memory_pool());
-        let planned = Self::planned_slices(self.file_slice_read_concurrency, &file_slices);
+        let planned = Self::planned_slices(self.file_slice_read_concurrency, file_slices);
         let per_slice = file_slices
             .iter()
             .map(|s| {
@@ -355,19 +450,24 @@ impl ExecutionPlan for HudiScanExec {
             .unwrap_or(0) as usize;
         let concurrency = Self::reserve_for_slices(&mut reservation, per_slice, planned);
 
-        let stream = stream::iter(0..file_slices.len())
+        let file_slices = Arc::clone(&self.file_slices);
+        let stream = stream::iter(indices)
             .map(move |idx| {
-                let file_slice = file_slices[idx].clone();
+                let file_slices = Arc::clone(&file_slices);
                 let reader = reader.clone();
                 let options = options.clone();
+                let declared = declared.clone();
                 async move {
-                    let inner_stream =
-                        reader
-                            .read_file_slice_stream(&file_slice, &options)
-                            .await
-                            .map_err(|e| external_error("Failed to read file slice", e))?;
+                    let inner_stream = reader
+                        .read_file_slice_stream(&file_slices[idx], &options)
+                        .await
+                        .map_err(|e| external_error("Failed to read file slice", e))?;
                     Ok::<_, DataFusionError>(
-                        inner_stream.map_err(|e| external_error("Failed to read batch", e)),
+                        inner_stream
+                            .map_err(|e| external_error("Failed to read batch", e))
+                            .and_then(move |batch| {
+                                futures::future::ready(cast_batch_to_schema(batch, &declared))
+                            }),
                     )
                 }
             })
@@ -402,26 +502,23 @@ impl ExecutionPlan for HudiScanExec {
         let column_statistics =
             vec![ColumnStatistics::new_unknown(); self.projected_schema.fields().len()];
 
-        let partitions: Box<dyn Iterator<Item = &[FileSlice]> + '_> = match partition {
-            None => Box::new(
-                self.file_slice_partitions
-                    .iter()
-                    .map(|slices| slices.as_slice()),
-            ),
+        let slices = match partition {
+            None => self.file_slices.as_slice(),
             Some(idx) => match self.file_slice_partitions.get(idx) {
-                Some(slices) => Box::new(std::iter::once(slices.as_slice())),
+                Some(indices) => &self.file_slices[indices.clone()],
                 None => return Ok(Arc::new(Statistics::new_unknown(&self.projected_schema))),
             },
         };
 
         Ok(Arc::new(Self::aggregate_partitions(
-            partitions,
+            std::iter::once(slices),
             column_statistics,
         )))
     }
 
     fn with_fetch(&self, limit: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {
         Some(Arc::new(Self {
+            file_slices: Arc::clone(&self.file_slices),
             file_slice_partitions: self.file_slice_partitions.clone(),
             file_group_reader: self.file_group_reader.clone(),
             read_options: self.read_options.clone(),
@@ -706,6 +803,111 @@ mod tests {
         assert_eq!(stats.total_byte_size, Precision::Inexact(500));
     }
 
+    /// Only a string or binary column declared as a view type is cast, and only
+    /// under its own name; any other difference passes through as the reader
+    /// made it.
+    #[test]
+    fn cast_batch_to_schema_casts_only_same_named_string_columns_to_views() {
+        use arrow_array::{Int32Array, StringArray};
+        use arrow_schema::{DataType, Field, Schema};
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int32, false),
+                Field::new("name", DataType::Utf8, true),
+            ])),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2])),
+                Arc::new(StringArray::from(vec!["a", "b"])),
+            ],
+        )
+        .unwrap();
+
+        let declared = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("name", DataType::Utf8View, true),
+        ]));
+        let cast = cast_batch_to_schema(batch.clone(), &declared).unwrap();
+        assert_eq!(cast.schema(), declared);
+        assert_eq!(
+            cast.column(1)
+                .as_any()
+                .downcast_ref::<arrow_array::StringViewArray>()
+                .unwrap()
+                .value(1),
+            "b"
+        );
+
+        let misaligned = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("title", DataType::Utf8View, true),
+        ]));
+        let err = cast_batch_to_schema(batch.clone(), &misaligned)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("does not match the declared column"), "{err}");
+
+        let widened = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("name", DataType::Utf8View, true),
+        ]));
+        let cast = cast_batch_to_schema(batch.clone(), &widened).unwrap();
+        assert_eq!(cast.schema().field(0).data_type(), &DataType::Int32);
+        assert_eq!(cast.schema().field(1).data_type(), &DataType::Utf8View);
+
+        let no_views = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("name", DataType::Utf8, true),
+        ]));
+        let untouched = cast_batch_to_schema(batch.clone(), &no_views).unwrap();
+        assert_eq!(untouched.schema(), batch.schema());
+
+        let id_as_view = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Utf8View, false),
+            Field::new("name", DataType::Utf8View, true),
+        ]));
+        let cast = cast_batch_to_schema(batch.clone(), &id_as_view).unwrap();
+        assert_eq!(cast.schema().field(0).data_type(), &DataType::Int32);
+        assert_eq!(cast.schema().field(1).data_type(), &DataType::Utf8View);
+
+        let wider = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("name", DataType::Utf8View, true),
+            Field::new("extra", DataType::Utf8View, true),
+        ]));
+        let err = cast_batch_to_schema(batch, &wider).unwrap_err().to_string();
+        assert!(
+            err.contains("Batch has 2 columns but the declared schema has 3"),
+            "{err}"
+        );
+    }
+
+    /// A meta field the table does not populate is declared non-nullable but
+    /// read back with nulls; only its type may change, not its nullability.
+    #[test]
+    fn cast_batch_to_schema_keeps_the_batch_nullability() {
+        use arrow_array::StringArray;
+        use arrow_schema::{DataType, Field, Schema};
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "_hoodie_commit_time",
+                DataType::Utf8,
+                true,
+            )])),
+            vec![Arc::new(StringArray::from(vec![None::<&str>, Some("1")]))],
+        )
+        .unwrap();
+        let declared = Arc::new(Schema::new(vec![Field::new(
+            "_hoodie_commit_time",
+            DataType::Utf8View,
+            false,
+        )]));
+
+        let cast = cast_batch_to_schema(batch, &declared).unwrap();
+        assert_eq!(cast.schema().field(0).data_type(), &DataType::Utf8View);
+        assert!(cast.schema().field(0).is_nullable());
+        assert_eq!(cast.column(0).null_count(), 1);
+    }
+
     #[tokio::test]
     async fn test_limit_batch_stream_truncates_and_stops() {
         let batches = vec![
@@ -735,7 +937,7 @@ mod tests {
                 .unwrap(),
         );
         let exec = HudiScanExec::new(
-            vec![],
+            Arc::new(vec![]),
             reader,
             ReadOptions::new(),
             1,
@@ -746,5 +948,48 @@ mod tests {
         );
 
         assert!(exec.metrics().is_some());
+        assert_eq!(exec.properties.output_partitioning().partition_count(), 1);
+        assert_eq!(exec.file_slice_partitions[0], 0..0);
+    }
+
+    #[tokio::test]
+    async fn test_partition_statistics_uses_only_its_range_of_shared_slices() {
+        use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
+
+        let base_path = canonicalize(Path::new("tests/data/table_props_valid")).unwrap();
+        let base_url = Url::from_file_path(base_path).unwrap();
+        let reader = Arc::new(
+            FileGroupReader::new_with_options(base_url.as_str(), empty_options())
+                .await
+                .unwrap(),
+        );
+        let file_slices = (1..=5)
+            .map(|rows| {
+                file_slice_with_meta(
+                    &format!("file-{rows}_0-1-1_20250101000000000.parquet"),
+                    100,
+                    rows,
+                    200,
+                )
+            })
+            .collect();
+        let exec = HudiScanExec::new(
+            Arc::new(file_slices),
+            reader,
+            ReadOptions::new(),
+            2,
+            1,
+            Arc::new(Schema::empty()),
+            None,
+            None,
+        );
+        assert_eq!(exec.properties.output_partitioning().partition_count(), 2);
+        let stats = StatisticsContext::new();
+        for (partition, expected) in [(Some(0), 6), (Some(1), 9), (None, 15)] {
+            let actual = stats
+                .compute(&exec, &StatisticsArgs::new().with_partition(partition))
+                .unwrap();
+            assert_eq!(actual.num_rows, Precision::Inexact(expected));
+        }
     }
 }

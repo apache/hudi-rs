@@ -22,13 +22,16 @@ use crate::schema::resolver::sanitize_avro_schema_str;
 use arrow_schema::{Schema, SchemaRef};
 use serde_json::Value;
 
+pub(crate) mod avro_names;
 pub mod avro_schema_utils;
 pub mod avsc;
 pub mod batch_evolution;
 pub mod delete;
 pub mod extended_promotion;
+pub(crate) mod history;
 pub mod parquet_list_norm;
 pub mod resolver;
+pub mod variant;
 
 pub fn prepend_meta_fields(schema: SchemaRef) -> Result<Schema> {
     let meta_field_schema = MetaField::schema();
