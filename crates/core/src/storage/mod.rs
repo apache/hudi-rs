@@ -257,6 +257,23 @@ impl ReadVolume {
     }
 }
 
+/// The size from which [`Storage::put_file`] uploads a file in parts. Below
+/// it the two extra requests of a multipart upload, to start and to complete
+/// it, cost more than the parts save.
+const MULTIPART_PUT_MIN_SIZE: usize = 32 * 1024 * 1024;
+
+/// The part size of a multipart [`Storage::put_file`], above the 5 MiB
+/// minimum object stores accept.
+const MULTIPART_PUT_PART_SIZE: usize = 8 * 1024 * 1024;
+
+/// How many parts of one file [`Storage::put_file`] uploads at once.
+const MULTIPART_PUT_CONCURRENCY: usize = 16;
+
+/// The parts every [`Storage::put_file`] of the process has in flight at
+/// once, however many files are uploading: four files' worth.
+static MULTIPART_PARTS_IN_FLIGHT: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(4 * MULTIPART_PUT_CONCURRENCY);
+
 #[cfg(test)]
 thread_local! {
     static OBJECT_STORES_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -616,11 +633,64 @@ impl Storage {
     }
 
     /// Write bytes to a path relative to the table base path.
+    ///
+    /// A file of [`MULTIPART_PUT_MIN_SIZE`] or more is uploaded in parts of
+    /// [`MULTIPART_PUT_PART_SIZE`], up to [`MULTIPART_PUT_CONCURRENCY`] at
+    /// once: an object store takes one request's body at the rate of one
+    /// connection, so a large file goes up several times faster in parts.
+    /// A store without multipart uploads takes it in one request. Either way
+    /// the object appears whole or not at all.
     pub async fn put_file(&self, relative_path: &str, bytes: impl Into<Bytes>) -> Result<()> {
+        use futures::StreamExt;
+
         let obj_path = self.relative_obj_path(relative_path)?;
-        self.object_store
-            .put(&obj_path, PutPayload::from(bytes.into()))
-            .await?;
+        let bytes: Bytes = bytes.into();
+        if bytes.len() < MULTIPART_PUT_MIN_SIZE {
+            self.object_store
+                .put(&obj_path, PutPayload::from(bytes))
+                .await?;
+            return Ok(());
+        }
+        let mut upload = match self.object_store.put_multipart(&obj_path).await {
+            Ok(upload) => upload,
+            // A store without multipart uploads takes the file in one request.
+            Err(object_store::Error::NotImplemented { .. }) => {
+                self.object_store
+                    .put(&obj_path, PutPayload::from(bytes))
+                    .await?;
+                return Ok(());
+            }
+            Err(error) => return Err(error.into()),
+        };
+        // Parts are numbered in the order they are handed over, and share the
+        // file's buffer.
+        let parts: Vec<_> = (0..bytes.len())
+            .step_by(MULTIPART_PUT_PART_SIZE)
+            .map(|start| {
+                let end = (start + MULTIPART_PUT_PART_SIZE).min(bytes.len());
+                let part = upload.put_part(PutPayload::from(bytes.slice(start..end)));
+                async move {
+                    let _in_flight = MULTIPART_PARTS_IN_FLIGHT.acquire().await;
+                    part.await
+                }
+            })
+            .collect();
+        // Every part is awaited before a failure is reported, so none is
+        // still in flight when the upload is aborted.
+        let uploaded: Vec<object_store::Result<()>> = futures::stream::iter(parts)
+            .buffer_unordered(MULTIPART_PUT_CONCURRENCY)
+            .collect()
+            .await;
+        let completed = match uploaded.into_iter().find_map(|part| part.err()) {
+            Some(error) => Err(error),
+            None => upload.complete().await.map(|_| ()),
+        };
+        if let Err(error) = completed {
+            // Best effort: a store keeps the parts of an upload that is
+            // neither completed nor aborted.
+            let _ = upload.abort().await;
+            return Err(error.into());
+        }
         Ok(())
     }
 
@@ -1009,6 +1079,45 @@ mod tests {
             root("https://acct.blob.core.windows.net/c2/t")
         );
         assert_eq!(root("unknown://host/a"), None);
+    }
+
+    /// A file at the multipart threshold is uploaded in parts and read back
+    /// whole; a smaller one takes a single put.
+    #[tokio::test]
+    async fn put_file_uploads_a_large_file_in_parts() {
+        use crate::storage::recording::{RequestKind, record_all_storage_requests};
+        let recording = record_all_storage_requests(std::time::Duration::ZERO);
+        let dir = tempfile::tempdir().unwrap();
+        let storage =
+            Storage::new_with_base_url(Url::from_directory_path(dir.path()).unwrap()).unwrap();
+        let puts = || {
+            recording
+                .log
+                .all_requests()
+                .iter()
+                .filter(|r| r.kind == RequestKind::Put)
+                .count()
+        };
+
+        let small: Vec<u8> = (0..MULTIPART_PUT_MIN_SIZE - 1).map(|i| i as u8).collect();
+        storage.put_file("small.bin", small.clone()).await.unwrap();
+        assert_eq!(puts(), 1);
+        assert_eq!(storage.get_file_data("small.bin").await.unwrap(), small);
+
+        // Two and a half parts over the threshold, so the last part is short.
+        let large: Vec<u8> = (0..MULTIPART_PUT_MIN_SIZE + MULTIPART_PUT_PART_SIZE / 2)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        storage.put_file("large.bin", large.clone()).await.unwrap();
+        assert_eq!(puts(), 1, "a multipart upload is not a single put");
+        assert_eq!(storage.get_file_data("large.bin").await.unwrap(), large);
+        // Nothing but the two files is left behind.
+        let mut names: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["large.bin", "small.bin"]);
     }
 
     #[tokio::test]

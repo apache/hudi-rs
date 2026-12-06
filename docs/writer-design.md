@@ -98,6 +98,7 @@ each one once and overlaps the ones that do not depend on each other:
   stores only the two completed instants.
 - Archival and metadata compaction list a timeline only on the commit that
   makes one of them due.
+- A file of 32 MiB or more is uploaded in parts.
 
 `write/request_tests.rs` pins the requests one commit makes, by kind and
 target, and how many of them wait for each other.
