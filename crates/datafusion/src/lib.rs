@@ -40,6 +40,7 @@
 
 #![warn(missing_docs)]
 
+mod footer_cache;
 pub(crate) mod hudi_exec;
 pub(crate) mod util;
 
@@ -69,6 +70,7 @@ use datafusion_expr::utils::split_conjunction;
 use datafusion_expr::{CreateExternalTable, Expr, TableProviderFilterPushDown, TableType};
 use log::warn;
 
+use crate::footer_cache::FooterCachingReaderFactory;
 use crate::hudi_exec::HudiScanExec;
 use crate::util::expr::exprs_to_filters;
 use hudi_core::config::read::HudiReadConfig::{
@@ -912,8 +914,27 @@ impl HudiDataSource {
         // Filters reach the source through DataFusion's filter-pushdown rule;
         // installing them here as well would AND a second copy of each
         // conjunct into the scan predicate.
-        let parquet_source =
-            ParquetSource::new(table_schema.clone()).with_table_parquet_options(parquet_opts);
+        //
+        // Footers are read through the session's file metadata cache, so a
+        // base file's footer is fetched once per session and not once per scan
+        // partition of every query. The cache is keyed by the file's path
+        // within its object store, without the scheme or bucket (as for
+        // DataFusion's own parquet tables), and an entry is reused only for a
+        // file of the same size. Base file names carry a file id and an
+        // instant time, and a base file is never rewritten in place, so only a
+        // copy of the table at the same path in another bucket can share
+        // entries, and a copy has the same footers.
+        let metadata_size_hint = parquet_opts.global.metadata_size_hint;
+        let reader_factory = FooterCachingReaderFactory::new(
+            state.runtime_env().object_store(&url)?,
+            state.runtime_env().cache_manager.get_file_metadata_cache(),
+        );
+        let mut parquet_source = ParquetSource::new(table_schema.clone())
+            .with_table_parquet_options(parquet_opts)
+            .with_parquet_file_reader_factory(Arc::new(reader_factory));
+        if let Some(metadata_size_hint) = metadata_size_hint {
+            parquet_source = parquet_source.with_metadata_size_hint(metadata_size_hint);
+        }
 
         let file_groups: Vec<FileGroup> = parquet_file_groups
             .into_iter()
@@ -1936,6 +1957,113 @@ mod tests {
             Some("id@5 > 1"),
             "the scan predicate must carry the conjunct once: {pushdown_plan}"
         );
+    }
+
+    #[tokio::test]
+    async fn test_scan_parquet_reads_footers_through_the_session_metadata_cache() {
+        let ctx = SessionContext::new();
+        let hudi = HudiDataSource::new(V6Nonpartitioned.url_to_cow().as_str())
+            .await
+            .unwrap();
+        let base_files = hudi.get_file_slices_cached(&[]).await.unwrap().len();
+        ctx.register_table("t", Arc::new(hudi)).unwrap();
+        let metadata_cache = ctx.runtime_env().cache_manager.get_file_metadata_cache();
+        assert!(metadata_cache.is_empty());
+
+        let mut rows = Vec::new();
+        for _ in 0..2 {
+            let batches = ctx
+                .sql("SELECT id FROM t WHERE id > 2")
+                .await
+                .unwrap()
+                .collect()
+                .await
+                .unwrap();
+            rows.push(batches.iter().map(|b| b.num_rows()).sum::<usize>());
+            assert_eq!(
+                metadata_cache.len(),
+                base_files,
+                "each base file's footer is cached once"
+            );
+        }
+        let hits: usize = metadata_cache
+            .list_entries()
+            .values()
+            .map(|entry| entry.hits)
+            .sum();
+        assert!(hits >= base_files, "the second scan reads cached footers");
+        assert!(rows[0] > 0);
+        assert_eq!(rows[0], rows[1], "a cached footer reads the same rows");
+    }
+
+    /// The cached footer leaves out the bloom filter and the page index, and
+    /// keeps everything else the base file's footer holds.
+    #[tokio::test]
+    async fn test_scan_parquet_caches_footers_without_bloom_filter_or_page_index() {
+        use crate::footer_cache::BLOOM_FILTER_FOOTER_KEY;
+        use datafusion::datasource::physical_plan::parquet::metadata::CachedParquetMetaData;
+        use datafusion::object_store::path::Path as ObjectPath;
+        use datafusion::parquet::file::metadata::KeyValue;
+        use datafusion::parquet::file::reader::{FileReader, SerializedFileReader};
+        use datafusion::prelude::SessionConfig;
+
+        let mut config = SessionConfig::new();
+        config.options_mut().execution.parquet.enable_page_index = true;
+        let ctx = SessionContext::new_with_config(config);
+        let hudi = HudiDataSource::new(V6Nonpartitioned.url_to_cow().as_str())
+            .await
+            .unwrap();
+        let base_url = hudi.table.base_url();
+        let slices = hudi.get_file_slices_cached(&[]).await.unwrap();
+        ctx.register_table("t", Arc::new(hudi)).unwrap();
+        ctx.sql("SELECT id FROM t WHERE id > 2")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+
+        let metadata_cache = ctx.runtime_env().cache_manager.get_file_metadata_cache();
+        assert!(!slices.is_empty());
+        for slice in slices.iter() {
+            let relative_path = slice.base_file_relative_path().unwrap().unwrap();
+            let url = join_url_segments(&base_url, &[relative_path.as_str()]).unwrap();
+            let entry = metadata_cache.get(&ObjectPath::from(url.path())).unwrap();
+            let cached = entry
+                .file_metadata
+                .as_any()
+                .downcast_ref::<CachedParquetMetaData>()
+                .unwrap()
+                .parquet_metadata();
+            let file = std::fs::File::open(url.to_file_path().unwrap()).unwrap();
+            let footer = SerializedFileReader::new(file).unwrap().metadata().clone();
+
+            let keys = |key_values: Option<&Vec<KeyValue>>| {
+                key_values
+                    .unwrap()
+                    .iter()
+                    .map(|key_value| key_value.key.clone())
+                    .collect::<Vec<_>>()
+            };
+            let mut expected_keys = keys(footer.file_metadata().key_value_metadata());
+            assert!(
+                expected_keys
+                    .iter()
+                    .any(|key| key == BLOOM_FILTER_FOOTER_KEY)
+            );
+            expected_keys.retain(|key| key != BLOOM_FILTER_FOOTER_KEY);
+            assert_eq!(
+                keys(cached.file_metadata().key_value_metadata()),
+                expected_keys
+            );
+            assert!(cached.column_index().is_none() && cached.offset_index().is_none());
+            assert_eq!(cached.row_groups(), footer.row_groups());
+            assert_eq!(
+                cached.file_metadata().schema_descr(),
+                footer.file_metadata().schema_descr()
+            );
+            assert!(cached.memory_size() < footer.memory_size() / 2);
+        }
     }
 
     #[tokio::test]
