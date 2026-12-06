@@ -36,6 +36,7 @@ use crate::config::table::TableTypeValue;
 use crate::index::HoodieKey;
 use crate::storage::recording::{Request, RequestKind, record_all_storage_requests};
 use crate::table::Table;
+use crate::util::concurrency::fix_available_cores;
 
 /// Long enough that two requests issued one after the other never overlap.
 const DELAY: Duration = Duration::from_millis(10);
@@ -173,10 +174,21 @@ async fn requests_of<T>(
     commit: impl AsyncFnOnce(&mut Table) -> T,
 ) -> (T, Vec<Request>) {
     let recording = record_all_storage_requests(DELAY);
+    // A write's concurrency follows the host's cores, and with it which of
+    // its requests run together, so every test runs as on sixteen.
+    let _cores = fix_available_cores(16);
     let dir = tempfile::tempdir().unwrap();
     let mut table = written_table(dir.path(), table_type).await;
-    let start = std::time::Instant::now();
+    // On the wall clock, two requests issued together stop overlapping when
+    // the host stalls the second one for longer than the delay, as a loaded
+    // CI runner does. Paused, the clock moves only while every task waits on a
+    // timer, so each request takes exactly the delay and the work between
+    // requests none: which requests overlap then follows from which wait for
+    // which, whatever the host's speed.
+    tokio::time::pause();
+    let start = tokio::time::Instant::now().into_std();
     let out = commit(&mut table).await;
+    tokio::time::resume();
     let requests = recording
         .log
         .all_requests()

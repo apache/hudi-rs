@@ -224,6 +224,12 @@ pub(super) fn wrap_if_recording(store: Arc<dyn ObjectStore>) -> Arc<dyn ObjectSt
     }
 }
 
+/// The runtime's clock, so that a test which pauses it sees each request take
+/// exactly its delay and the work between requests take no time.
+fn now() -> Instant {
+    tokio::time::Instant::now().into_std()
+}
+
 #[derive(Debug)]
 struct RecordingObjectStore {
     inner: Arc<dyn ObjectStore>,
@@ -237,7 +243,7 @@ impl RecordingObjectStore {
             head,
             path: path.to_string(),
             start,
-            end: Instant::now(),
+            end: now(),
         });
     }
 }
@@ -259,7 +265,7 @@ impl ObjectStore for RecordingObjectStore {
         if !self.recorder.writes {
             return self.inner.put_opts(location, payload, opts).await;
         }
-        let start = Instant::now();
+        let start = now();
         tokio::time::sleep(self.recorder.delay).await;
         let result = self.inner.put_opts(location, payload, opts).await;
         self.record(RequestKind::Put, false, location.as_ref(), start);
@@ -279,7 +285,7 @@ impl ObjectStore for RecordingObjectStore {
             // A permit is returned on drop, so once released every GET passes.
             let _permit = first_list_hook.gets_released.acquire().await;
         }
-        let start = Instant::now();
+        let start = now();
         tokio::time::sleep(self.recorder.delay).await;
         let head = options.head;
         let mut result = self.inner.get_opts(location, options).await;
@@ -309,7 +315,7 @@ impl ObjectStore for RecordingObjectStore {
                 let recorder = recorder.clone();
                 async move {
                     let location = location?;
-                    let start = Instant::now();
+                    let start = now();
                     tokio::time::sleep(recorder.delay).await;
                     let result = inner
                         .delete_stream(futures::stream::iter([Ok(location.clone())]).boxed())
@@ -321,7 +327,7 @@ impl ObjectStore for RecordingObjectStore {
                         head: false,
                         path: location.to_string(),
                         start,
-                        end: Instant::now(),
+                        end: now(),
                     });
                     result
                 }
@@ -334,7 +340,7 @@ impl ObjectStore for RecordingObjectStore {
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
-        let start = Instant::now();
+        let start = now();
         tokio::time::sleep(self.recorder.delay).await;
         let fails = self.recorder.fail_list_of.as_deref().is_none_or(|suffix| {
             prefix.is_some_and(|p| p.as_ref().trim_end_matches('/').ends_with(suffix))
