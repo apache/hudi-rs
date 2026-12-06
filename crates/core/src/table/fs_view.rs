@@ -30,7 +30,6 @@ use crate::config::table::BaseFileFormatValue;
 use crate::error::CoreError;
 use crate::file_group::FileGroup;
 use crate::file_group::base_file::parquet::ParquetBaseFileReader;
-use crate::file_group::base_file::reader::BaseFileReader;
 use crate::file_group::builder::file_groups_from_files_partition_records;
 use crate::file_group::file_slice::FileSlice;
 use crate::metadata::table::records::FilesPartitionRecord;
@@ -424,8 +423,17 @@ impl FileSystemView {
                         return Some(fg);
                     }
 
+                    let known_file_size = fsl
+                        .base_file
+                        .as_ref()
+                        .and_then(|base_file| base_file.file_metadata.as_ref())
+                        .map(|metadata| metadata.size);
                     let (file_metadata, col_stats) = match parquet_reader
-                        .get_metadata_and_stats(&relative_path, table_schema)
+                        .get_metadata_and_stats_with_size(
+                            &relative_path,
+                            table_schema,
+                            known_file_size,
+                        )
                         .await
                     {
                         Ok(result) => result,
@@ -912,8 +920,10 @@ mod tests {
 
     #[tokio::test]
     async fn fs_view_get_file_slices_with_non_empty_file_pruner() {
+        use crate::storage::counting::CountingObjectStore;
+
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
-        let hudi_table = Table::new(base_url.path()).await.unwrap();
+        let mut hudi_table = Table::new(base_url.path()).await.unwrap();
         let latest_timestamp = hudi_table.timeline.get_latest_commit_timestamp().unwrap();
         let timeline_view = hudi_table
             .timeline
@@ -932,6 +942,14 @@ mod tests {
         let file_pruner = FilePruner::new(&filters, &table_schema, &partition_schema).unwrap();
         assert!(!file_pruner.is_empty());
 
+        let storage = &mut hudi_table.file_system_view.storage;
+        let (store, counts) = CountingObjectStore::new(storage.object_store.clone());
+        *storage = Storage::new_with_object_store(
+            storage.base_url.as_ref().clone(),
+            store,
+            storage.hudi_configs.clone(),
+        );
+
         let file_slices = hudi_table
             .file_system_view
             .get_file_slices(
@@ -945,7 +963,13 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(!file_slices.is_empty());
+        assert_eq!(file_slices.len(), 1);
+        let slice = &file_slices[0];
+        assert_eq!(slice.file_id(), "a079bdb3-731c-4894-b855-abfcd6921007-0");
+        assert!(slice.base_file_column_stats.is_some());
+        let (heads, gets) = counts.requests_to(".parquet");
+        assert_eq!(heads, 0, "the listing already gave the file size");
+        assert!(gets > 0, "the footer must still be read");
     }
 
     #[tokio::test]
@@ -1078,27 +1102,45 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fs_view_apply_stats_pruning_drops_files_that_do_not_match_filters() {
-        let (hudi_table, table_schema, file_pruner, as_of) =
+    async fn fs_view_apply_stats_pruning_falls_back_to_head_for_missing_or_stale_size() {
+        use crate::storage::counting::CountingObjectStore;
+
+        const FILE_NAME: &str =
+            "a079bdb3-731c-4894-b855-abfcd6921007-0_0-203-274_20240418173551906.parquet";
+        let (mut hudi_table, table_schema, file_pruner, as_of) =
             build_file_pruning_context(("intField", ">", "1000000")).await;
+        let fs_view = &mut hudi_table.file_system_view;
+        let (store, counts) = CountingObjectStore::new(fs_view.storage.object_store.clone());
+        fs_view.storage = Storage::new_with_object_store(
+            fs_view.storage.base_url.as_ref().clone(),
+            store,
+            fs_view.hudi_configs.clone(),
+        );
 
-        let file_group = FileGroup::new_with_base_file_name(
-            "a079bdb3-731c-4894-b855-abfcd6921007-0_0-203-274_20240418173551906.parquet",
-            "",
-        )
-        .unwrap();
-        let retained = hudi_table
-            .file_system_view
-            .apply_stats_pruning_from_footers(
-                vec![file_group],
-                &file_pruner,
-                &table_schema,
-                &as_of,
-                Some(&BaseFileFormatValue::Parquet),
-            )
-            .await;
+        for known_size in [None, Some(0), Some(1)] {
+            let mut file_group = FileGroup::new_with_base_file_name(FILE_NAME, "").unwrap();
+            let base_file = file_group
+                .get_file_slice_mut_as_of(&as_of)
+                .unwrap()
+                .base_file
+                .as_mut()
+                .unwrap();
+            base_file.file_metadata = known_size.map(|size| FileMetadata::new(FILE_NAME, size));
 
-        assert!(retained.is_empty());
+            let heads_before = counts.requests_to(FILE_NAME).0;
+            let retained = fs_view
+                .apply_stats_pruning_from_footers(
+                    vec![file_group],
+                    &file_pruner,
+                    &table_schema,
+                    &as_of,
+                    Some(&BaseFileFormatValue::Parquet),
+                )
+                .await;
+
+            assert!(retained.is_empty(), "listed size: {known_size:?}");
+            assert_eq!(counts.requests_to(FILE_NAME).0 - heads_before, 1);
+        }
     }
 
     #[tokio::test]
