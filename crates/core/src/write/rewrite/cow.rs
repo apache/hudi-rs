@@ -360,9 +360,10 @@ pub(super) enum GroupOp {
         /// rather than by commit time.
         by_event_time: bool,
     },
-    /// Remove rows by record key ((key, partition) exact or key-only).
+    /// Remove rows by record key: `exact` names the partitions a key is
+    /// removed from, `keys_only` removes a key wherever it is stored.
     DeleteKeys {
-        exact: std::sync::Arc<HashSet<(String, String)>>,
+        exact: std::sync::Arc<HashMap<String, HashSet<String>>>,
         keys_only: std::sync::Arc<HashSet<String>>,
     },
     /// Remove rows matching the filter.
@@ -517,140 +518,175 @@ impl MergePlan {
                 let old = if evict_keys.is_empty() {
                     old
                 } else {
-                    let old_keys = keys(&old, key_field)?;
-                    let survivors: Vec<u32> = old_keys
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(index, key)| {
-                            (!evict_keys.contains(key)).then_some(index as u32)
-                        })
+                    // `string_column` refuses a null key, so every row is valid.
+                    let old_keys = string_column(&old, key_field)?;
+                    let keep: BooleanArray = (0..old.num_rows())
+                        .map(|row| Some(!evict_keys.contains(old_keys.value(row))))
                         .collect();
-                    take_batch(&old, &survivors)?
+                    filter_record_batch(&old, &keep)?
                 };
-                let old_keys = keys(&old, key_field)?;
-                let incoming_keys = keys(&incoming, key_field)?;
-                let incoming_key_set: HashSet<&str> =
-                    incoming_keys.iter().map(String::as_str).collect();
+                let old_keys = string_column(&old, key_field)?;
+                let incoming_keys = string_column(&incoming, key_field)?;
+                // Probed once per stored row, so hashed with the merge's fast hasher.
+                let incoming_key_set: HashSet<&str, foldhash::fast::RandomState> =
+                    incoming_keys.iter().flatten().collect();
                 // Like the Java merge handle, stored rows of keys this upsert
                 // does not touch are copied as they are, duplicates included.
-                let (matched_old, mut selected): (Vec<u32>, Vec<u32>) = (0..old.num_rows() as u32)
-                    .partition(|&index| {
-                        incoming_key_set.contains(old_keys[index as usize].as_str())
-                    });
-                let combined = if old.num_rows() == 0 {
-                    incoming.clone()
-                } else {
-                    concat_batches(&old.schema(), [&old, &incoming])?
-                };
-                let mut old_by_key: HashMap<String, u32> = matched_old
+                let matched_old: Vec<u32> = (0..old.num_rows() as u32)
+                    .filter(|&index| incoming_key_set.contains(old_keys.value(index as usize)))
+                    .collect();
+                let matched_keys: HashSet<&str> = matched_old
                     .iter()
-                    .map(|&index| (old_keys[index as usize].clone(), index))
+                    .map(|&index| old_keys.value(index as usize))
                     .collect();
-                // A partial update takes unselected columns from the touched
-                // key's stored row, which for a repeated key is its winner.
-                if ctx.event_time
-                    && partial_columns.is_some()
-                    && old_by_key.len() < matched_old.len()
-                {
-                    old_by_key = merge_with_event_time(
-                        ctx.hudi_configs.clone(),
-                        &combined,
-                        matched_old.clone(),
-                    )?
-                    .into_iter()
-                    .map(|index| (old_keys[index as usize].clone(), index))
-                    .collect();
-                }
                 let matched = incoming_keys
                     .iter()
-                    .filter(|key| old_by_key.contains_key(*key))
+                    .flatten()
+                    .filter(|key| matched_keys.contains(key))
                     .count();
-                let incoming_rows = old.num_rows() as u32..combined.num_rows() as u32;
-                if by_event_time && !matched_old.is_empty() {
-                    let candidates = matched_old.into_iter().chain(incoming_rows).collect();
-                    selected.extend(merge_with_event_time(
-                        ctx.hudi_configs.clone(),
-                        &combined,
-                        candidates,
-                    )?);
-                } else {
-                    selected.extend(incoming_rows);
+                let mut keep_old = vec![true; old.num_rows()];
+                for &index in &matched_old {
+                    keep_old[index as usize] = false;
                 }
-                selected.sort_unstable();
-                let merged = if let Some(columns) = partial_columns {
+                let kept_incoming: Vec<u32> = if by_event_time && !matched_old.is_empty() {
+                    // Only the touched stored rows and the incoming rows go
+                    // through the merger; a stored row that wins stays in place.
+                    let candidates = concat_batches(
+                        &old.schema(),
+                        [&take_batch(&old, &matched_old)?, &incoming],
+                    )?;
+                    let all = (0..candidates.num_rows() as u32).collect();
+                    let mut kept_incoming = Vec::with_capacity(incoming.num_rows());
+                    for winner in merge_with_event_time(ctx.hudi_configs.clone(), &candidates, all)?
+                    {
+                        match matched_old.get(winner as usize) {
+                            Some(&index) => keep_old[index as usize] = true,
+                            None => kept_incoming.push(winner - matched_old.len() as u32),
+                        }
+                    }
+                    kept_incoming
+                } else {
+                    (0..incoming.num_rows() as u32).collect()
+                };
+                // Stored rows the upsert keeps, then the rows it writes.
+                let (stored, written) = if let Some(columns) = partial_columns {
+                    let combined = if old.num_rows() == 0 {
+                        incoming.clone()
+                    } else {
+                        concat_batches(&old.schema(), [&old, &incoming])?
+                    };
+                    let mut old_by_key: HashMap<String, u32> = matched_old
+                        .iter()
+                        .map(|&index| (old_keys.value(index as usize).to_string(), index))
+                        .collect();
+                    // A partial update takes unselected columns from the touched
+                    // key's stored row, which for a repeated key is its winner.
+                    if ctx.event_time && old_by_key.len() < matched_old.len() {
+                        old_by_key = merge_with_event_time(
+                            ctx.hudi_configs.clone(),
+                            &combined,
+                            matched_old.clone(),
+                        )?
+                        .into_iter()
+                        .map(|index| (old_keys.value(index as usize).to_string(), index))
+                        .collect();
+                    }
+                    let kept_old = keep_old.iter().filter(|keep| **keep).count();
+                    let selected: Vec<u32> = (0..old.num_rows() as u32)
+                        .filter(|&index| keep_old[index as usize])
+                        .chain(
+                            kept_incoming
+                                .iter()
+                                .map(|index| index + old.num_rows() as u32),
+                        )
+                        .collect();
                     let merged = partial_merge(&combined, &old_by_key, &selected, &columns)?;
                     // Partially-updated rows must carry the updating commit's
                     // time/seqno, or incremental readers skip the change. Only
                     // rows the merge resolved to the INCOMING side are updates;
                     // a stale event-time row that lost keeps its old lineage.
-                    let mask: BooleanArray = selected
-                        .iter()
-                        .map(|index| Some(*index as usize >= old.num_rows()))
+                    let mask: BooleanArray = (0..selected.len())
+                        .map(|row| Some(row >= kept_old))
                         .collect();
-                    restamp_matched_rows(&merged, &mask, &ctx.instant)?
+                    let merged = restamp_matched_rows(&merged, &mask, &ctx.instant)?;
+                    (
+                        merged.slice(0, kept_old),
+                        merged.slice(kept_old, selected.len() - kept_old),
+                    )
                 } else {
-                    take_batch(&combined, &selected)?
+                    (
+                        filter_record_batch(&old, &BooleanArray::from(keep_old))?,
+                        take_batch(&incoming, &kept_incoming)?,
+                    )
                 };
                 // A winning incoming delete marker removes the row (Java
                 // merge handle: `combineRecord.isDelete`); stored rows are
                 // written as they are.
-                let delete_markers = delete_marker_rows(&merged);
-                let merged = if delete_markers.contains(&true) {
-                    let merged_keys = keys(&merged, key_field)?;
-                    let merged_partitions =
-                        string_values(&merged, MetaField::PartitionPath.as_ref())?;
-                    let mut survivors = Vec::with_capacity(merged.num_rows());
-                    for (row, source) in selected.iter().enumerate() {
-                        if delete_markers[row] && *source as usize >= old.num_rows() {
+                let delete_markers = delete_marker_rows(&written);
+                let written = if delete_markers.contains(&true) {
+                    let written_keys = string_column(&written, key_field)?;
+                    let written_partitions =
+                        string_column(&written, MetaField::PartitionPath.as_ref())?;
+                    let mut survivors = Vec::with_capacity(written.num_rows());
+                    for (row, deleted) in delete_markers.iter().enumerate() {
+                        if *deleted {
                             marker_deletes += 1;
-                            rli_deletes
-                                .push((merged_keys[row].clone(), merged_partitions[row].clone()));
+                            rli_deletes.push((
+                                written_keys.value(row).to_string(),
+                                written_partitions.value(row).to_string(),
+                            ));
                         } else {
                             survivors.push(row as u32);
                         }
                     }
-                    take_batch(&merged, &survivors)?
+                    take_batch(&written, &survivors)?
                 } else {
-                    merged
+                    written
                 };
                 inserted = incoming.num_rows() - matched;
+                let merged = if old.num_rows() == 0 {
+                    vec![written]
+                } else {
+                    vec![stored, written]
+                };
                 (merged, matched)
             }
             GroupOp::DeleteKeys { exact, keys_only } => {
-                let old_keys = keys(&old, key_field)?;
-                let old_partitions = string_values(&old, MetaField::PartitionPath.as_ref())?;
-                let mut selected = Vec::with_capacity(old.num_rows());
-                for (index, (key, partition)) in
-                    old_keys.iter().zip(old_partitions.iter()).enumerate()
-                {
+                let old_keys = string_column(&old, key_field)?;
+                let old_partitions = string_column(&old, MetaField::PartitionPath.as_ref())?;
+                let mut keep = Vec::with_capacity(old.num_rows());
+                for row in 0..old.num_rows() {
+                    let (key, partition) = (old_keys.value(row), old_partitions.value(row));
                     let doomed = keys_only.contains(key)
-                        || exact.contains(&(key.clone(), partition.clone()));
-                    if doomed {
-                        if ctx.collect_rli_deletes {
-                            rli_deletes.push((key.clone(), partition.clone()));
-                        }
-                    } else {
-                        selected.push(index as u32);
+                        || exact
+                            .get(key)
+                            .is_some_and(|partitions| partitions.contains(partition));
+                    if doomed && ctx.collect_rli_deletes {
+                        rli_deletes.push((key.to_string(), partition.to_string()));
                     }
+                    keep.push(!doomed);
                 }
-                let matched = old.num_rows() - selected.len();
+                let keep = BooleanArray::from(keep);
+                let matched = keep.false_count();
                 if matched == 0 {
                     return Ok((MergeOutput::unchanged(), None));
                 }
-                (take_batch(&old, &selected)?, matched)
+                (vec![filter_record_batch(&old, &keep)?], matched)
             }
             GroupOp::DeleteWhere { filter } => {
                 let mask = filters_to_row_mask(std::slice::from_ref(&filter), &old)?;
                 let mut selected = Vec::with_capacity(old.num_rows());
                 let mut matched = 0usize;
-                let old_keys = keys(&old, key_field)?;
-                let old_partitions = string_values(&old, MetaField::PartitionPath.as_ref())?;
+                let old_keys = string_column(&old, key_field)?;
+                let old_partitions = string_column(&old, MetaField::PartitionPath.as_ref())?;
                 for index in 0..old.num_rows() {
                     if mask.is_valid(index) && mask.value(index) {
                         matched += 1;
                         if ctx.collect_rli_deletes {
-                            rli_deletes
-                                .push((old_keys[index].clone(), old_partitions[index].clone()));
+                            rli_deletes.push((
+                                old_keys.value(index).to_string(),
+                                old_partitions.value(index).to_string(),
+                            ));
                         }
                     } else {
                         selected.push(index as u32);
@@ -659,7 +695,7 @@ impl MergePlan {
                 if matched == 0 {
                     return Ok((MergeOutput::unchanged(), None));
                 }
-                (take_batch(&old, &selected)?, matched)
+                (vec![take_batch(&old, &selected)?], matched)
             }
             GroupOp::UpdateWhere { filter, set } => {
                 let mask = filters_to_row_mask(std::slice::from_ref(&filter), &old)?;
@@ -689,14 +725,17 @@ impl MergePlan {
                 } else {
                     updated
                 };
-                (updated, matched)
+                (vec![updated], matched)
             }
-            GroupOp::Compact => (old, 0),
+            GroupOp::Compact => (vec![old], 0),
         };
-        let merged = restamp_file_name(&merged, &self.out_name)?;
-        let num_rows = merged.num_rows();
+        let merged = merged
+            .iter()
+            .map(|batch| restamp_file_name(batch, &self.out_name))
+            .collect::<Result<Vec<_>>>()?;
+        let num_rows = merged.iter().map(RecordBatch::num_rows).sum();
         let bytes =
-            crate::write::append::write_parquet_bytes_with_props(ctx.props, ctx.bloom, &[merged])?;
+            crate::write::append::write_parquet_bytes_with_props(ctx.props, ctx.bloom, &merged)?;
         let ranges = if ctx.collect_ranges {
             Some(crate::metadata::table::column_stats::column_ranges_from_parquet_bytes(&bytes)?)
         } else {

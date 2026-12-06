@@ -724,6 +724,75 @@ async fn test_cow_merge_keeps_untouched_duplicates_and_partial_baseline() {
     );
 }
 
+/// An event-time upsert rewrites a file of several row groups keeping the
+/// stored rows in place: a stored row that wins over its stored duplicate and
+/// the incoming row stays where it was, the losers drop out, and the incoming
+/// winners follow the stored rows in input order.
+#[tokio::test]
+async fn test_cow_event_time_upsert_keeps_a_winning_stored_row_in_place() {
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    let dir = tempdir().unwrap();
+    let mut table = Table::create(dir.path().to_str().unwrap())
+        .with_table_name("trips")
+        .with_record_key_fields(["id"])
+        .with_ordering_fields(["event_time"])
+        .with_option("hoodie.parquet.block.size", "2")
+        .with_option("hoodie.copyonwrite.record.size.estimate", "1")
+        .create()
+        .await
+        .unwrap();
+    table
+        .append([ordered_batch(vec![
+            ("a", 1, 1),
+            ("b", 100, 10),
+            ("c", 3, 3),
+            ("b", 50, 5),
+            ("d", 4, 4),
+            ("e", 5, 5),
+        ])])
+        .await
+        .unwrap();
+    table
+        .upsert([ordered_batch(vec![
+            ("f", 6, 6),
+            ("b", 70, 7),
+            ("c", 30, 30),
+        ])])
+        .await
+        .unwrap();
+
+    let file = std::fs::File::open(dir.path().join(only_base_file(&table).await)).unwrap();
+    let reader = ParquetRecordBatchReaderBuilder::try_new(file).unwrap();
+    assert!(reader.metadata().num_row_groups() > 1);
+    let mut rows = Vec::new();
+    for batch in reader.build().unwrap() {
+        let batch = batch.unwrap();
+        let column = |name| batch.column_by_name(name).unwrap().as_any();
+        let ids = column("id").downcast_ref::<StringArray>().unwrap();
+        let values = column("value").downcast_ref::<Int64Array>().unwrap();
+        let times = column("event_time").downcast_ref::<Int64Array>().unwrap();
+        for row in 0..batch.num_rows() {
+            rows.push((
+                ids.value(row).to_string(),
+                values.value(row),
+                times.value(row),
+            ));
+        }
+    }
+    let row = |id: &str, value, event_time| (id.to_string(), value, event_time);
+    assert_eq!(
+        rows,
+        vec![
+            row("a", 1, 1),
+            row("b", 100, 10),
+            row("d", 4, 4),
+            row("e", 5, 5),
+            row("f", 6, 6),
+            row("c", 30, 30),
+        ]
+    );
+}
+
 /// On an event-time ordered table a partial update that sets the ordering
 /// field merges by it; one that does not wins as under commit-time ordering
 /// and keeps the stored ordering value.
