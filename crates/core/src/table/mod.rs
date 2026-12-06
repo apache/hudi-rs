@@ -1541,6 +1541,21 @@ impl Table {
         self.finish_reader(reader).await
     }
 
+    async fn validate_variant_fields(&self, scan: &VariantScan) -> Result<()> {
+        if scan.scalar.is_some() || !scan.predicates.is_empty() {
+            let schema = self.get_schema().await?;
+            if let Some((column, _)) = scan.projection() {
+                schema
+                    .field_with_name(column)?
+                    .try_extension_type::<parquet::variant::VariantType>()?;
+            }
+            for predicate in &scan.predicates {
+                predicate.validate_root(&schema)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Convert caller-facing [`ReadOptions`] into the form that
     /// [`FileGroupReader`] expects: `AsOfTimestamp` resolved to
     /// `EndTimestamp` for snapshots; `StartTimestamp` / `EndTimestamp`
@@ -1878,7 +1893,7 @@ impl Table {
         options: &ReadOptions,
         scan: VariantScan,
     ) -> Result<Vec<RecordBatch>> {
-        self.validate_variant_projection(&scan).await?;
+        self.validate_variant_fields(&scan).await?;
         let prepared = self.prepare_reader_options(options)?;
         match prepared.query_type()? {
             QueryType::Snapshot => self.read_snapshot_inner(&prepared, scan).await,
@@ -2063,7 +2078,7 @@ impl Table {
         options: &ReadOptions,
         scan: VariantScan,
     ) -> Result<futures::stream::BoxStream<'static, Result<RecordBatch>>> {
-        self.validate_variant_projection(&scan).await?;
+        self.validate_variant_fields(&scan).await?;
         let prepared = self.prepare_reader_options(options)?;
         match prepared.query_type()? {
             QueryType::Snapshot => self.read_snapshot_stream_inner(&prepared, scan).await,
@@ -2071,16 +2086,6 @@ impl Table {
                 "Streaming for incremental queries is not yet supported".to_string(),
             )),
         }
-    }
-
-    async fn validate_variant_projection(&self, scan: &VariantScan) -> Result<()> {
-        if let Some((column, _)) = scan.projection() {
-            self.get_schema()
-                .await?
-                .field_with_name(column)?
-                .try_extension_type::<parquet::variant::VariantType>()?;
-        }
-        Ok(())
     }
 
     async fn read_snapshot_stream_inner(
