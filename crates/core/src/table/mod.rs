@@ -63,6 +63,7 @@ use crate::schema::prepend_meta_fields;
 use crate::schema::resolver::{
     resolve_avro_schema, resolve_avro_schema_with_meta_fields, resolve_data_schema, resolve_schema,
 };
+use crate::statistics::BaseFileColumnStats;
 use crate::statistics::estimator::FileStatsEstimator;
 use crate::storage::Storage;
 use crate::storage::file_metadata::FileMetadata;
@@ -2217,6 +2218,150 @@ impl Table {
             estimated_total_byte_size.max(0) as u64,
         ))
     }
+
+    /// Column statistics of each file slice's base file, read from the metadata table's
+    /// `column_stats` partition: one map per slice, in slice order, keyed by top-level
+    /// column name.
+    ///
+    /// `None` when the table does not maintain the partition, its base files are not
+    /// parquet, or the metadata table has moved past this snapshot (a compaction folded in
+    /// later commits), which no later call undoes. A slice without a base file has an
+    /// empty map, and so does a base file the partition holds no record for; a column the
+    /// partition does not index is missing from the map.
+    ///
+    /// The statistics are approximate, never exact. Bounds hold for every value in the base
+    /// file but may be loose, since a parquet writer can truncate string and binary bounds,
+    /// which widens the range. Null counts are approximate, since a writer may count a
+    /// column chunk that records no null count as having none. They cover base files only,
+    /// so for a snapshot read of a slice with log files they are an estimate.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the metadata table cannot be read.
+    pub async fn base_file_column_stats(
+        &self,
+        file_slices: &[FileSlice],
+    ) -> Result<Option<Vec<HashMap<String, BaseFileColumnStats>>>> {
+        use crate::metadata::table::records::MetadataPartitionType;
+
+        if !self.is_metadata_table_enabled() {
+            return Ok(None);
+        }
+        let metadata_partitions: Vec<String> = self
+            .hudi_configs
+            .get_or_default(HudiTableConfig::MetadataTablePartitions)
+            .into();
+        if !metadata_partitions
+            .iter()
+            .any(|p| p == MetadataPartitionType::ColumnStats.partition_name())
+        {
+            return Ok(None);
+        }
+        if self
+            .file_system_view
+            .configured_base_file_format()?
+            .is_some_and(|format| !matches!(format, BaseFileFormatValue::Parquet))
+        {
+            return Ok(None);
+        }
+
+        let schema = self.get_schema_with_meta_fields().await?;
+        // Narrowing the lookup to the indexed columns only saves work, so a
+        // definition that cannot be read falls back to looking up every column.
+        let lookup_columns =
+            match crate::write::metadata::column_stats_lookup_columns(self, &schema).await {
+                Ok(columns) => columns,
+                Err(e) => {
+                    log::warn!("Failed to read the column_stats index definition: {e}");
+                    None
+                }
+            };
+        let columns: Vec<(usize, &Arc<Field>)> = schema
+            .fields()
+            .iter()
+            .enumerate()
+            .filter(|(_, field)| {
+                lookup_columns
+                    .as_ref()
+                    .is_none_or(|columns| columns.contains(field.name()))
+            })
+            .collect();
+        // key -> (slice index, column index) for every base file x indexed column.
+        let mut wanted: HashMap<String, (String, String)> = HashMap::new();
+        let mut positions: HashMap<String, (usize, usize)> = HashMap::new();
+        for (slice_idx, slice) in file_slices.iter().enumerate() {
+            let Some(base_file) = slice.base_file.as_ref() else {
+                continue;
+            };
+            let file_name = base_file.file_name();
+            for &(column_idx, field) in &columns {
+                let key = crate::metadata::table::hash::column_stats_index_key(
+                    &slice.partition_path,
+                    &file_name,
+                    field.name(),
+                );
+                wanted.insert(key.clone(), (file_name.clone(), field.name().clone()));
+                positions.insert(key, (slice_idx, column_idx));
+            }
+        }
+
+        let mut stats = vec![HashMap::new(); file_slices.len()];
+        if wanted.is_empty() {
+            return Ok(Some(stats));
+        }
+        // A metadata table that moved past this snapshot never moves back, so
+        // that means no statistics for the snapshot rather than a failure.
+        let mdt = self.metadata_table_now().await?;
+        if let Some(reason) = self.metadata_table_past_snapshot(&mdt).await? {
+            log::warn!("{reason}; no column statistics for this snapshot");
+            return Ok(None);
+        }
+        let valid_instants = self.valid_instant_timestamps(&mdt).await?;
+        let records = crate::write::metadata::load_column_stats_records(
+            self.file_system_view.storage.clone(),
+            self.hudi_configs.clone(),
+            &wanted,
+            &valid_instants,
+            Some(&mdt.timeline),
+            self.hudi_configs
+                .get_or_default(crate::config::plan::HudiPlanConfig::ListingParallelism)
+                .into(),
+        )
+        .await?;
+
+        for (key, record) in &records {
+            let Some(&(slice_idx, column_idx)) = positions.get(key) else {
+                continue;
+            };
+            if record.is_deleted {
+                continue;
+            }
+            let (Ok(value_count), Ok(null_count), Ok(total_uncompressed_size)) = (
+                u64::try_from(record.value_count),
+                u64::try_from(record.null_count),
+                u64::try_from(record.total_uncompressed_size),
+            ) else {
+                continue;
+            };
+            let field = schema.field(column_idx);
+            let to_array = |value: &Option<_>| {
+                value.as_ref().and_then(|v| {
+                    crate::metadata::table::column_stats::stat_value_to_array(v, field.data_type())
+                })
+            };
+            stats[slice_idx].insert(
+                field.name().clone(),
+                BaseFileColumnStats {
+                    min_value: to_array(&record.min_value),
+                    max_value: to_array(&record.max_value),
+                    value_count,
+                    null_count,
+                    total_uncompressed_size,
+                },
+            );
+        }
+        Ok(Some(stats))
+    }
 }
 
 fn parse_write_filter(filter: &str) -> Result<Filter> {
@@ -4355,6 +4500,327 @@ mod tests {
         let (rows, bytes) = stats.unwrap();
         assert!(rows > 0);
         assert!(bytes > 0);
+    }
+
+    /// The metadata table's records of a base file agree with the rows in the file.
+    #[tokio::test]
+    async fn test_base_file_column_stats_match_the_base_file_rows() {
+        use arrow::array::Array;
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+        let base_url = SampleTable::V9TxnsSimpleMeta.url_to_cow();
+        let table = Table::new(base_url.path()).await.unwrap();
+        let schema = table.get_schema_with_meta_fields().await.unwrap();
+        let slices = table.get_file_slices(&ReadOptions::new()).await.unwrap();
+        assert!(slices.len() > 1);
+
+        let stats = table
+            .base_file_column_stats(&slices)
+            .await
+            .unwrap()
+            .expect("the table maintains the column_stats partition");
+        assert_eq!(stats.len(), slices.len());
+
+        let mut bounds_checked = 0;
+        for (slice, columns) in slices.iter().zip(&stats) {
+            let path = slice.base_file_relative_path().unwrap().unwrap();
+            let file = std::fs::File::open(PathBuf::from(base_url.path()).join(&path)).unwrap();
+            let reader = ParquetRecordBatchReaderBuilder::try_new(file)
+                .unwrap()
+                .build()
+                .unwrap();
+            let batches: Vec<RecordBatch> = reader.map(|batch| batch.unwrap()).collect();
+            let rows = arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap();
+            assert!(!columns.is_empty(), "no column stats for {path}");
+
+            for (name, column) in columns {
+                let field = schema.field_with_name(name).unwrap();
+                let values =
+                    arrow::compute::cast(rows.column_by_name(name).unwrap(), field.data_type())
+                        .unwrap();
+                assert_eq!(column.value_count, rows.num_rows() as u64, "{path} {name}");
+                assert_eq!(
+                    column.null_count,
+                    values.null_count() as u64,
+                    "{path} {name}"
+                );
+                assert!(column.total_uncompressed_size > 0, "{path} {name}");
+
+                // Nulls sort first, so the bounds are the first and last non-null values.
+                let sorted = arrow::compute::sort(&values, None).unwrap();
+                let non_null =
+                    sorted.slice(sorted.null_count(), sorted.len() - sorted.null_count());
+                if non_null.is_empty() {
+                    assert!(column.min_value.is_none() && column.max_value.is_none());
+                    continue;
+                }
+                let min = column.min_value.as_ref().expect("min of a non-null column");
+                let max = column.max_value.as_ref().expect("max of a non-null column");
+                assert_eq!(min.data_type(), field.data_type(), "{path} {name}");
+                assert_eq!(
+                    &min.to_data(),
+                    &non_null.slice(0, 1).to_data(),
+                    "{path} {name}"
+                );
+                assert_eq!(
+                    &max.to_data(),
+                    &non_null.slice(non_null.len() - 1, 1).to_data(),
+                    "{path} {name}"
+                );
+                bounds_checked += 1;
+            }
+        }
+        assert!(bounds_checked > 0);
+    }
+
+    #[tokio::test]
+    async fn test_base_file_column_stats_is_none_without_the_column_stats_partition() {
+        let table = Table::new(SampleTable::V6Nonpartitioned.url_to_cow().path())
+            .await
+            .unwrap();
+        let slices = table.get_file_slices(&ReadOptions::new()).await.unwrap();
+        assert!(
+            table
+                .base_file_column_stats(&slices)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_base_file_column_stats_of_no_slices_is_empty() {
+        let base_url = SampleTable::V9TxnsSimpleMeta.url_to_cow();
+        let table = Table::new(base_url.path()).await.unwrap();
+        let stats = table.base_file_column_stats(&[]).await.unwrap();
+        assert_eq!(stats.map(|stats| stats.len()), Some(0));
+    }
+
+    /// A table written by this crate with string values longer than parquet's statistics
+    /// truncation length: the bounds are truncated, so they no longer equal the values, and
+    /// still bound every value.
+    #[tokio::test]
+    async fn test_base_file_column_stats_bounds_of_long_strings_are_loose_but_valid() {
+        use arrow_array::{Array, ArrayRef, StringArray};
+
+        let dir = tempfile::tempdir().unwrap();
+        let base_uri = dir.path().to_str().unwrap();
+        let mut table = Table::create(base_uri)
+            .with_table_name("t")
+            .with_record_key_fields(["id"])
+            .create()
+            .await
+            .unwrap();
+        let notes = [
+            format!("{}1", "b".repeat(100)),
+            format!("{}z", "m".repeat(80)),
+            format!("{}9", "y".repeat(70)),
+        ];
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Utf8, false),
+            Field::new("note", DataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(vec!["a", "b", "c"])),
+                Arc::new(StringArray::from(notes.to_vec())),
+            ],
+        )
+        .unwrap();
+        table.append([batch]).await.unwrap();
+
+        let table = Table::new(base_uri).await.unwrap();
+        let slices = table.get_file_slices(&ReadOptions::new()).await.unwrap();
+        let stats = table
+            .base_file_column_stats(&slices)
+            .await
+            .unwrap()
+            .expect("tables written by this crate maintain column_stats");
+        assert_eq!(stats.len(), 1);
+        let note = &stats[0]["note"];
+        let bound = |value: &Option<ArrayRef>| {
+            let value = arrow::compute::cast(value.as_ref().unwrap(), &DataType::Utf8).unwrap();
+            let value = value.as_any().downcast_ref::<StringArray>().unwrap();
+            assert_eq!(value.len(), 1);
+            value.value(0).to_string()
+        };
+        let (min, max) = (bound(&note.min_value), bound(&note.max_value));
+        let (true_min, true_max) = (notes.iter().min().unwrap(), notes.iter().max().unwrap());
+        assert!(min.len() < true_min.len() && max.len() < true_max.len());
+        assert!(min.as_str() <= true_min.as_str(), "{min} > {true_min}");
+        assert!(max.as_str() >= true_max.as_str(), "{max} < {true_max}");
+        assert_eq!(note.value_count, 3);
+        assert_eq!(note.null_count, 0);
+    }
+
+    /// The lookup asks only for the columns the `column_stats` index definition lists.
+    #[tokio::test]
+    async fn test_base_file_column_stats_looks_up_the_indexed_columns_only() {
+        use arrow_array::{Int64Array, StringArray};
+
+        let dir = tempfile::tempdir().unwrap();
+        let base_uri = dir.path().to_str().unwrap();
+        let mut table = Table::create(base_uri)
+            .with_table_name("t")
+            .with_record_key_fields(["id"])
+            .with_option(
+                crate::metadata::table::column_stats::COLUMN_STATS_COLUMN_LIST_KEY,
+                "value",
+            )
+            .create()
+            .await
+            .unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Utf8, false),
+            Field::new("name", DataType::Utf8, false),
+            Field::new("value", DataType::Int64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(vec!["a", "b"])),
+                Arc::new(StringArray::from(vec!["x", "y"])),
+                Arc::new(Int64Array::from(vec![1, 2])),
+            ],
+        )
+        .unwrap();
+        table.append([batch]).await.unwrap();
+
+        let table = Table::new(base_uri).await.unwrap();
+        let indexed = [
+            "_hoodie_commit_time",
+            "_hoodie_partition_path",
+            "_hoodie_record_key",
+            "value",
+        ];
+        let schema = table.get_schema_with_meta_fields().await.unwrap();
+        let lookup = crate::write::metadata::column_stats_lookup_columns(&table, &schema)
+            .await
+            .unwrap();
+        assert_eq!(
+            lookup.as_deref(),
+            Some(indexed.map(String::from).as_slice())
+        );
+
+        let slices = table.get_file_slices(&ReadOptions::new()).await.unwrap();
+        let stats = table
+            .base_file_column_stats(&slices)
+            .await
+            .unwrap()
+            .unwrap();
+        for columns in &stats {
+            let mut names: Vec<&str> = columns.keys().map(String::as_str).collect();
+            names.sort_unstable();
+            assert_eq!(names, indexed);
+        }
+    }
+
+    /// A table written by this crate with one appended batch per city.
+    async fn create_column_stats_table(base_uri: &str) -> Table {
+        use arrow_array::{Int64Array, StringArray};
+
+        let mut table = Table::create(base_uri)
+            .with_table_name("t")
+            .with_record_key_fields(["id"])
+            .with_partition_fields(["city"])
+            .create()
+            .await
+            .unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Utf8, false),
+            Field::new("city", DataType::Utf8, false),
+            Field::new("value", DataType::Int64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(vec!["a", "b"])),
+                Arc::new(StringArray::from(vec!["sf", "ny"])),
+                Arc::new(Int64Array::from(vec![1, 2])),
+            ],
+        )
+        .unwrap();
+        table.append([batch]).await.unwrap();
+        table
+    }
+
+    /// An index definition that cannot be read only loses the narrowing of the lookup.
+    #[tokio::test]
+    async fn test_base_file_column_stats_without_a_readable_index_definition() {
+        let dir = tempfile::tempdir().unwrap();
+        let base_uri = dir.path().to_str().unwrap();
+        create_column_stats_table(base_uri).await;
+        std::fs::write(dir.path().join(".hoodie/.index_defs/index.json"), b"{").unwrap();
+
+        let table = Table::new(base_uri).await.unwrap();
+        let slices = table.get_file_slices(&ReadOptions::new()).await.unwrap();
+        let stats = table
+            .base_file_column_stats(&slices)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stats.len(), 2);
+        assert!(stats.iter().all(|columns| columns.contains_key("value")));
+    }
+
+    /// A metadata table compacted past the snapshot cannot be read as of it, which is
+    /// no statistics rather than a failure.
+    #[tokio::test]
+    async fn test_base_file_column_stats_is_none_once_the_metadata_table_moved_past_the_snapshot() {
+        use arrow_array::{Int64Array, StringArray};
+
+        let dir = tempfile::tempdir().unwrap();
+        let base_uri = dir.path().to_str().unwrap();
+        create_column_stats_table(base_uri).await;
+        let table = Table::new(base_uri).await.unwrap();
+        let slices = table.get_file_slices(&ReadOptions::new()).await.unwrap();
+
+        let mut writer = Table::new_with_options(
+            base_uri,
+            [("hoodie.metadata.compact.max.delta.commits", "1")],
+        )
+        .await
+        .unwrap();
+        for (id, city) in [("c", "la"), ("d", "sf")] {
+            let batch = RecordBatch::try_new(
+                Arc::new(Schema::new(vec![
+                    Field::new("id", DataType::Utf8, false),
+                    Field::new("city", DataType::Utf8, false),
+                    Field::new("value", DataType::Int64, false),
+                ])),
+                vec![
+                    Arc::new(StringArray::from(vec![id])),
+                    Arc::new(StringArray::from(vec![city])),
+                    Arc::new(Int64Array::from(vec![3])),
+                ],
+            )
+            .unwrap();
+            writer.append([batch]).await.unwrap();
+        }
+        assert!(
+            table
+                .base_file_column_stats(&slices)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// A table without a `column_stats` index definition may index any column, so every
+    /// column is looked up.
+    #[tokio::test]
+    async fn test_column_stats_lookup_columns_without_an_index_definition_is_none() {
+        let table = Table::new(SampleTable::V6Nonpartitioned.url_to_cow().path())
+            .await
+            .unwrap();
+        let schema = table.get_schema_with_meta_fields().await.unwrap();
+        assert_eq!(
+            crate::write::metadata::column_stats_lookup_columns(&table, &schema)
+                .await
+                .unwrap(),
+            None
+        );
     }
 
     /// The table total is estimated file by file, so the per-file footer overhead
