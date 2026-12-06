@@ -40,7 +40,7 @@ use serde::{Deserialize, Serialize};
 use crate::Result;
 use crate::error::CoreError;
 use crate::storage::Storage;
-use crate::util::concurrency::bounded_in_order;
+use crate::util::concurrency::{TIMELINE_READ_CONCURRENCY, bounded_in_order};
 use crate::write::rollback::action_from_fencing_name;
 
 /// Java `hoodie.keep.min.commits` default.
@@ -74,8 +74,6 @@ pub(crate) fn validated_keep_range(
 
 /// Java `hoodie.timeline.manifest.retained.versions` default.
 const RETAINED_MANIFEST_VERSIONS: i64 = 3;
-
-const ARCHIVAL_READ_CONCURRENCY: usize = 8;
 
 /// Java `HoodieLSMTimelineManifest`: `{"files":[{"fileName":..,"fileLen":..}]}`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -278,7 +276,7 @@ pub(crate) async fn archive_timeline_if_needed(
 
     // The reads run under the commit lock. Bound the in-flight requests while
     // keeping archive rows in instant order.
-    let contents = bounded_in_order(&to_publish, ARCHIVAL_READ_CONCURRENCY, |&instant| {
+    let contents = bounded_in_order(&to_publish, TIMELINE_READ_CONCURRENCY, |&instant| {
         let fencing = fencing_by_instant
             .get(&instant.requested)
             .map(Vec::as_slice)
