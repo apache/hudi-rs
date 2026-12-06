@@ -35,6 +35,8 @@ pub mod lock;
 pub(crate) mod markers;
 pub(crate) mod metadata;
 mod metadata_compaction;
+#[cfg(test)]
+mod request_tests;
 mod rewrite;
 mod variant;
 pub use variant::AppendOptions;
