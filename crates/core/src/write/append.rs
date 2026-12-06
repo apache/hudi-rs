@@ -18,7 +18,6 @@
  */
 
 use std::collections::HashMap;
-use std::io::Cursor;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -42,6 +41,7 @@ use crate::merge::RecordMergeStrategyValue;
 use crate::metadata::HUDI_METADATA_DIR;
 use crate::metadata::commit::{HoodieCommitMetadata, HoodieWriteStat};
 use crate::metadata::meta_field::MetaField;
+use crate::metadata::table::column_stats::{ColumnRangeStats, column_ranges_from_parquet_metadata};
 use crate::table::Table;
 use crate::timeline::instant::{Action, Instant};
 use crate::write::keygen::{
@@ -467,10 +467,11 @@ async fn append_version_6(table: &mut Table, batches: &[RecordBatch]) -> Result<
     let file_id = format!("bulk-insert-{instant}");
     let base_file_path = format!("{file_id}_0-0-0_{instant}.parquet");
     let storage = table.file_system_view.storage.clone();
-    let bytes = write_parquet_bytes_with_props(
+    let (bytes, _) = write_parquet_bytes_with_props(
         parquet_writer_props(table),
         base_file_bloom_filter_config(table),
         batches,
+        false,
     )?;
     let file_size = bytes.len() as i64;
     storage.put_file(&base_file_path, bytes).await?;
@@ -779,16 +780,18 @@ pub(crate) fn base_file_bloom_filter_config(table: &Table) -> Option<BloomFilter
 /// Encode batches to parquet bytes with pre-resolved properties (safe to run
 /// on a blocking thread with owned inputs). With `bloom`, the footer also
 /// carries the bloom filter and range of the batches' `_hoodie_record_key`s.
+/// With `collect_ranges`, the file's column ranges come back with the bytes.
 pub(crate) fn write_parquet_bytes_with_props(
     props: parquet::file::properties::WriterProperties,
     bloom: Option<BloomFilterConfig>,
     batches: &[RecordBatch],
-) -> Result<Vec<u8>> {
-    let cursor = Cursor::new(Vec::new());
+    collect_ranges: bool,
+) -> Result<(Vec<u8>, Option<Vec<ColumnRangeStats>>)> {
+    let schema = batches[0].schema();
     let mut writer = ArrowWriter::try_new_with_options(
-        cursor,
-        batches[0].schema(),
-        super::variant::writer_options(batches[0].schema().as_ref(), props)?,
+        Vec::new(),
+        schema.clone(),
+        super::variant::writer_options(schema.as_ref(), props)?,
     )?;
     for batch in batches {
         writer.write(batch)?;
@@ -798,8 +801,11 @@ pub(crate) fn write_parquet_bytes_with_props(
             writer.append_key_value_metadata(KeyValue::new(key.to_string(), value));
         }
     }
-    let cursor = writer.into_inner()?;
-    Ok(cursor.into_inner())
+    let metadata = writer.finish()?;
+    let ranges =
+        collect_ranges.then(|| column_ranges_from_parquet_metadata(&metadata, schema.as_ref()));
+    // The footer is written; taking the buffer leaves nothing to flush.
+    Ok((std::mem::take(writer.inner_mut()), ranges))
 }
 
 fn record_key_footer(
@@ -1214,6 +1220,77 @@ mod tests {
         assert_eq!(values(&take_rows(&batch, &[9, 2, 2])?), [9, 2, 2]);
         assert_eq!(values(&take_rows(&batch, &[1, 3])?), [1, 3]);
         assert_eq!(take_rows(&batch, &[])?.num_rows(), 0);
+        Ok(())
+    }
+
+    /// The ranges that come back with the bytes are the ones a reader of the
+    /// file's footer works out.
+    #[test]
+    fn test_write_parquet_bytes_returns_the_ranges_its_footer_holds() -> Result<()> {
+        use arrow::array::{
+            BooleanArray, Date32Array, Decimal128Array, Float64Array, Int32Array, Int64Array,
+            TimestampMicrosecondArray,
+        };
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("long", DataType::Int64, true),
+            Field::new("text", DataType::Utf8, false),
+            Field::new("double", DataType::Float64, true),
+            Field::new("all_null", DataType::Int32, true),
+            Field::new(
+                "at",
+                DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                false,
+            ),
+            Field::new("amount", DataType::Decimal128(10, 2), false),
+            Field::new("flag", DataType::Boolean, false),
+            Field::new("day", DataType::Date32, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(vec![
+                    Some(5),
+                    None,
+                    Some(-3),
+                    Some(9),
+                    None,
+                ])),
+                Arc::new(StringArray::from(vec!["m", "a", "z", "k", "b"])),
+                Arc::new(Float64Array::from(vec![
+                    Some(1.5),
+                    Some(-2.5),
+                    None,
+                    Some(0.0),
+                    Some(7.25),
+                ])),
+                Arc::new(Int32Array::from(vec![None::<i32>; 5])),
+                Arc::new(
+                    TimestampMicrosecondArray::from(vec![3_000_000, 1_000_000, 2, 9, 4])
+                        .with_timezone("UTC"),
+                ),
+                Arc::new(
+                    Decimal128Array::from(vec![10_100_i128, -250, 10_300, 0, 1])
+                        .with_precision_and_scale(10, 2)?,
+                ),
+                Arc::new(BooleanArray::from(vec![true, false, true, true, false])),
+                Arc::new(Date32Array::from(vec![20_000, 19_000, 21_000, 20_500, 1])),
+            ],
+        )?;
+        let props = parquet::file::properties::WriterProperties::builder()
+            .set_max_row_group_row_count(Some(2))
+            .build();
+        let (bytes, ranges) = write_parquet_bytes_with_props(props, None, &[batch], true)?;
+        let ranges = ranges.expect("ranges were asked for");
+        assert_eq!(ranges.len(), 8);
+        let from_bytes =
+            crate::metadata::table::column_stats::column_ranges_from_parquet_bytes(&bytes)?;
+        assert_eq!(format!("{ranges:?}"), format!("{from_bytes:?}"));
+
+        let reader = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
+            bytes::Bytes::from(bytes),
+        )?;
+        assert_eq!(reader.metadata().num_row_groups(), 3);
+        assert_eq!(reader.metadata().file_metadata().num_rows(), 5);
         Ok(())
     }
 

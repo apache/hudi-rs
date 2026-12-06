@@ -734,13 +734,12 @@ impl MergePlan {
             .map(|batch| restamp_file_name(batch, &self.out_name))
             .collect::<Result<Vec<_>>>()?;
         let num_rows = merged.iter().map(RecordBatch::num_rows).sum();
-        let bytes =
-            crate::write::append::write_parquet_bytes_with_props(ctx.props, ctx.bloom, &merged)?;
-        let ranges = if ctx.collect_ranges {
-            Some(crate::metadata::table::column_stats::column_ranges_from_parquet_bytes(&bytes)?)
-        } else {
-            None
-        };
+        let (bytes, ranges) = crate::write::append::write_parquet_bytes_with_props(
+            ctx.props,
+            ctx.bloom,
+            &merged,
+            ctx.collect_ranges,
+        )?;
         Ok((
             MergeOutput {
                 wrote: true,
