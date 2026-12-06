@@ -277,6 +277,7 @@ impl TableBuilder {
             cached_estimator: std::sync::Arc::new(tokio::sync::OnceCell::new()),
             cached_schema_history_check: std::sync::Arc::new(tokio::sync::OnceCell::new()),
             cached_metadata_snapshot: Default::default(),
+            cached_metadata_partition_files: Default::default(),
         })
     }
 

@@ -87,8 +87,9 @@ On an object store a commit's time is mostly its requests, so a write makes
 each one once and overlaps the ones that do not depend on each other:
 
 - It lists the data timeline once to find failed writes and to reload its
-  handle. A completed instant file is read once per table handle, and the
-  commit a write stores is not read back.
+  handle, and lists each metadata partition and the metadata timeline once.
+  A completed instant file is read once per table handle, and the commit a
+  write stores is not read back.
 - The metadata partitions are updated together.
 - Archival and metadata compaction list a timeline only on the commit that
   makes one of them due.

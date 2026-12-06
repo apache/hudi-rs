@@ -115,7 +115,16 @@ pub struct Table {
     /// next plan of the same snapshot. Shared across clones and dropped by
     /// [`Table::clear_read_caches`], like the metadata-table handle.
     cached_metadata_snapshot: Arc<std::sync::Mutex<Option<Arc<MetadataSnapshot>>>>,
+    /// The listings of metadata table partitions a write in progress has
+    /// taken, by partition, and `None` while no write is in progress; see
+    /// [`Table::metadata_partition_files_for_write`].
+    cached_metadata_partition_files:
+        Arc<std::sync::Mutex<Option<HashMap<String, PartitionFilesCell>>>>,
 }
+
+/// One listing of a metadata table partition, taken at most once: its files,
+/// or `None` when the partition does not exist.
+type PartitionFilesCell = Arc<OnceCell<Option<Arc<Vec<FileMetadata>>>>>;
 
 /// The metadata table as a plan of the whole table read it: the handle, the
 /// instants whose log blocks it may read, and the `files` partition records.
@@ -158,6 +167,7 @@ impl Clone for Table {
             cached_estimator: self.cached_estimator.clone(),
             cached_schema_history_check: self.cached_schema_history_check.clone(),
             cached_metadata_snapshot: self.cached_metadata_snapshot.clone(),
+            cached_metadata_partition_files: self.cached_metadata_partition_files.clone(),
         }
     }
 }
@@ -443,6 +453,65 @@ impl Table {
         self.cached_estimator = Arc::new(OnceCell::new());
         self.cached_schema_history_check = Arc::new(OnceCell::new());
         self.cached_metadata_snapshot = Arc::default();
+        self.cached_metadata_partition_files = Arc::default();
+    }
+
+    /// [`Self::clear_read_caches`] for a write that is starting: from here to
+    /// the clearing that ends the write, a metadata partition is listed once.
+    fn clear_read_caches_for_write(&mut self) {
+        self.clear_read_caches();
+        self.cached_metadata_partition_files =
+            Arc::new(std::sync::Mutex::new(Some(HashMap::new())));
+    }
+
+    /// Whether a write on this handle has started and not ended, and so
+    /// keeps what it lists.
+    pub(crate) fn write_in_progress(&self) -> bool {
+        self.cached_metadata_partition_files
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    }
+
+    /// End the write [`Self::reload_timeline_for_write`] started, however it
+    /// went: one that failed, or found nothing to do, completed no instant
+    /// and so never dropped what it listed.
+    fn end_write<T>(&mut self, result: Result<T>) -> Result<T> {
+        self.cached_metadata_partition_files = Arc::default();
+        result
+    }
+
+    /// The files of the metadata table partition `partition`, or `None` when
+    /// it does not exist, from one listing per write.
+    ///
+    /// A write checks, reads and routes into the same partition several
+    /// times, and between those only the write itself adds files to it, none
+    /// of which it reads back. [`Self::reload_timeline_for_write`] starts
+    /// keeping the listings before the write takes any, and the write drops
+    /// them when it completes. With no write in progress every call lists.
+    pub(crate) async fn metadata_partition_files_for_write(
+        &self,
+        partition: &str,
+    ) -> Result<Option<Arc<Vec<FileMetadata>>>> {
+        let list = || async {
+            let dir = format!(".hoodie/metadata/{partition}");
+            let listed = crate::write::metadata::list_mdt_partition(
+                self.file_system_view.storage.as_ref(),
+                &dir,
+            )
+            .await?;
+            Ok::<_, CoreError>(listed.map(Arc::new))
+        };
+        let cell = self
+            .cached_metadata_partition_files
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_mut()
+            .map(|listings| listings.entry(partition.to_string()).or_default().clone());
+        match cell {
+            Some(cell) => Ok(cell.get_or_try_init(list).await?.clone()),
+            None => list().await,
+        }
     }
 
     /// Refuse to plan file slices when the schema-on-read history renames a
@@ -470,6 +539,9 @@ impl Table {
 
     /// Reload the active timeline and drop the read caches before a write plans.
     pub(crate) async fn reload_timeline_for_write(&mut self) -> Result<()> {
+        // What a read cached, or a failed write left, does not serve this
+        // write; what the checks below open and list does.
+        self.clear_read_caches_for_write();
         self.validate_for_write().await?;
         // Eager rollback of crashed writes (Java rollbackFailedWrites) before
         // any new instant is minted. One listing of the timeline serves the
@@ -477,10 +549,14 @@ impl Table {
         let listed = self.timeline.list_active_timeline().await?;
         let rolled_back =
             crate::write::rollback::rollback_failed_writes(self, &listed.files).await?;
+        if rolled_back {
+            // The rollback removed what the failed write left in the metadata
+            // table.
+            self.clear_read_caches_for_write();
+        }
         self.timeline
             .reload_completed_commits_from((!rolled_back).then_some(listed))
             .await?;
-        self.clear_read_caches();
         Ok(())
     }
 
@@ -489,10 +565,11 @@ impl Table {
     /// a write of this process, whose pending instant is live rather than
     /// crashed; the write's own eager rollback skips compactions the same way.
     pub(crate) async fn reload_timeline_for_compaction(&mut self) -> Result<()> {
+        self.clear_read_caches();
         self.validate_for_write().await?;
         crate::write::rollback::rollback_pending_compactions(self).await?;
         self.timeline.reload_completed_commits().await?;
-        self.clear_read_caches();
+        self.clear_read_caches_for_write();
         Ok(())
     }
 
@@ -523,7 +600,10 @@ impl Table {
             return Ok(());
         }
         self.timeline.reload_completed_commits().await?;
+        // What a starting write has listed of the metadata table stays.
+        let listed = self.cached_metadata_partition_files.clone();
         self.clear_read_caches();
+        self.cached_metadata_partition_files = listed;
         let Some(latest) = self
             .timeline
             .get_latest_commit_timestamp_as_option()
@@ -701,7 +781,8 @@ impl Table {
         options: UpsertOptions,
     ) -> Result<WriteResult> {
         let batches: Vec<RecordBatch> = batches.into_iter().collect();
-        crate::write::upsert_batches(self, &batches, options).await
+        let result = crate::write::upsert_batches(self, &batches, options).await;
+        self.end_write(result)
     }
 
     /// Replaces all data in the table with `batches` (`INSERT_OVERWRITE_TABLE`), as one
@@ -718,7 +799,8 @@ impl Table {
         batches: impl IntoIterator<Item = RecordBatch>,
     ) -> Result<WriteResult> {
         let batches: Vec<RecordBatch> = batches.into_iter().collect();
-        crate::write::overwrite_batches(self, &batches).await
+        let result = crate::write::overwrite_batches(self, &batches).await;
+        self.end_write(result)
     }
 
     /// Replaces only the partitions present in `batches` (`INSERT_OVERWRITE`), leaving the others
@@ -736,7 +818,8 @@ impl Table {
         batches: impl IntoIterator<Item = RecordBatch>,
     ) -> Result<WriteResult> {
         let batches: Vec<RecordBatch> = batches.into_iter().collect();
-        crate::write::dynamic_partition_overwrite_batches(self, &batches).await
+        let result = crate::write::dynamic_partition_overwrite_batches(self, &batches).await;
+        self.end_write(result)
     }
 
     /// Delete rows matching a single binary filter such as `id = 'a'` or `value = 2`.
@@ -748,7 +831,8 @@ impl Table {
     pub async fn delete(&mut self, filter: &str) -> Result<WriteResult> {
         let filter = parse_write_filter(filter)?;
         ensure_record_key_list_parsable(&self.hudi_configs, &filter)?;
-        crate::write::delete_filter(self, filter).await
+        let result = crate::write::delete_filter(self, filter).await;
+        self.end_write(result)
     }
 
     /// Delete records identified by record key.
@@ -761,7 +845,8 @@ impl Table {
         keys: impl IntoIterator<Item = crate::index::HoodieKey>,
     ) -> Result<WriteResult> {
         let keys: Vec<crate::index::HoodieKey> = keys.into_iter().collect();
-        crate::write::delete_keys(self, &keys).await
+        let result = crate::write::delete_keys(self, &keys).await;
+        self.end_write(result)
     }
 
     /// Compact a merge-on-read table (experimental): every file group whose
@@ -783,7 +868,8 @@ impl Table {
     /// Returns [`CoreError::Unsupported`] on a copy-on-write table, which has no log files to
     /// compact, and while the table still holds a METADATA_ONLY bootstrap skeleton.
     pub async fn compact(&mut self) -> Result<CompactionResult> {
-        crate::write::compact_table(self).await
+        let result = crate::write::compact_table(self).await;
+        self.end_write(result)
     }
 
     /// Wait for a background compaction started by a write of this process
@@ -808,7 +894,8 @@ impl Table {
     pub async fn update(&mut self, filter: &str, updates: RecordBatch) -> Result<WriteResult> {
         let filter = parse_write_filter(filter)?;
         ensure_record_key_list_parsable(&self.hudi_configs, &filter)?;
-        crate::write::update_filter(self, filter, updates).await
+        let result = crate::write::update_filter(self, filter, updates).await;
+        self.end_write(result)
     }
 
     /// A copy of the resolved Hudi configs as key-value pairs.
@@ -2194,7 +2281,8 @@ impl Table {
         options: AppendOptions,
     ) -> Result<WriteResult> {
         let batches: Vec<RecordBatch> = batches.into_iter().collect();
-        crate::write::append_batches(self, &batches, options).await
+        let result = crate::write::append_batches(self, &batches, options).await;
+        self.end_write(result)
     }
 
     /// Compute estimated table-level statistics for scan planning.

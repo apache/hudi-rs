@@ -656,6 +656,62 @@ async fn test_rollback_deletes_orphan_mdt_logs_of_incomplete_mdt_commit() {
     }
 }
 
+/// A handle that is not writing looks keys up in the record index as it is in
+/// storage, not as of what the handle listed and opened earlier: here across
+/// another handle's commits, each followed by a metadata compaction.
+#[tokio::test]
+async fn test_tag_location_on_a_handle_that_is_not_writing_reads_the_index_in_storage() {
+    use crate::index::{HoodieIndex, HoodieKey};
+    const MAX_DELTA_COMMITS: &str = "hoodie.metadata.compact.max.delta.commits";
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    Table::create(uri)
+        .with_table_name("t")
+        .with_record_key_fields(["id"])
+        .with_partition_fields(["city"])
+        .with_ordering_fields(["ts"])
+        .create()
+        .await
+        .unwrap()
+        .append([batch(&[("a", "sf", 1, 10), ("b", "sf", 1, 20)])])
+        .await
+        .unwrap();
+    let keys: Vec<HoodieKey> = ["a", "b", "e"]
+        .iter()
+        .map(|id| HoodieKey {
+            record_key: id.to_string(),
+            partition_path: "city=sf".to_string(),
+        })
+        .collect();
+    async fn located(table: &Table, keys: &[HoodieKey]) -> Vec<String> {
+        let found = crate::index::for_table(table)
+            .tag_location(table, keys)
+            .await
+            .unwrap();
+        let mut ids: Vec<String> = found
+            .into_iter()
+            .filter(|(_, location)| location.is_some())
+            .map(|(key, _)| key.record_key)
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    // The handle opens its metadata table for the first lookup.
+    let idle = Table::new(uri).await.unwrap();
+    assert_eq!(located(&idle, &keys).await, ["a", "b"]);
+
+    let mut writer = Table::new_with_options(uri, [(MAX_DELTA_COMMITS, "1")])
+        .await
+        .unwrap();
+    writer.upsert([batch(&[("e", "sf", 2, 30)])]).await.unwrap();
+    writer.delete_keys([keys[0].clone()]).await.unwrap();
+
+    assert_eq!(located(&idle, &keys).await, ["b", "e"]);
+    let fresh = Table::new(uri).await.unwrap();
+    assert_eq!(located(&fresh, &keys).await, ["b", "e"]);
+}
+
 /// A metadata update that fails while another partition's put is in flight
 /// waits for that put before the write reports the failure. Dropped, the put
 /// can land after the next write's rollback has listed what to remove, and

@@ -273,13 +273,12 @@ async fn test_merge_on_read_upsert_requests() {
             ("GET metadata .hoodie", 1),
             ("GET metadata files", 4),
             ("GET metadata record_index", 35),
-            ("HEAD index definitions", 1),
             ("LIST metadata column_stats", 1),
             ("LIST metadata files", 1),
-            ("LIST metadata record_index", 4),
-            ("LIST metadata timeline", 7),
+            ("LIST metadata record_index", 1),
+            ("LIST metadata timeline", 2),
             ("LIST schema history", 1),
-            ("LIST timeline", 4),
+            ("LIST timeline", 2),
             ("PUT data file", 2),
             ("PUT markers", 2),
             ("PUT metadata column_stats", 2),
@@ -290,7 +289,7 @@ async fn test_merge_on_read_upsert_requests() {
         ]),
         "{report}"
     );
-    assert_eq!(serial_round_trips(&requests), 31, "{report}");
+    assert_eq!(serial_round_trips(&requests), 20, "{report}");
     // Each shard holds a base file and two or three logs.
     assert_eq!(record_index_shard_round_trips(&requests), 1, "{report}");
 }
@@ -307,10 +306,10 @@ async fn test_merge_on_read_delete_requests() {
             ("GET metadata files", 4),
             ("GET metadata record_index", 35),
             ("LIST metadata files", 1),
-            ("LIST metadata record_index", 4),
-            ("LIST metadata timeline", 6),
+            ("LIST metadata record_index", 1),
+            ("LIST metadata timeline", 2),
             ("LIST schema history", 1),
-            ("LIST timeline", 4),
+            ("LIST timeline", 2),
             ("PUT data file", 1),
             ("PUT markers", 2),
             ("PUT metadata files", 1),
@@ -320,7 +319,7 @@ async fn test_merge_on_read_delete_requests() {
         ]),
         "{report}"
     );
-    assert_eq!(serial_round_trips(&requests), 28, "{report}");
+    assert_eq!(serial_round_trips(&requests), 18, "{report}");
 }
 
 #[tokio::test]
@@ -336,13 +335,12 @@ async fn test_copy_on_write_upsert_requests() {
             ("GET metadata .hoodie", 1),
             ("GET metadata files", 4),
             ("GET metadata record_index", 35),
-            ("HEAD index definitions", 1),
             ("LIST metadata column_stats", 1),
             ("LIST metadata files", 1),
-            ("LIST metadata record_index", 4),
-            ("LIST metadata timeline", 8),
+            ("LIST metadata record_index", 1),
+            ("LIST metadata timeline", 2),
             ("LIST schema history", 1),
-            ("LIST timeline", 4),
+            ("LIST timeline", 2),
             ("PUT data file", 1),
             ("PUT markers", 2),
             ("PUT metadata column_stats", 2),
@@ -353,7 +351,7 @@ async fn test_copy_on_write_upsert_requests() {
         ]),
         "{report}"
     );
-    assert_eq!(serial_round_trips(&requests), 34, "{report}");
+    assert_eq!(serial_round_trips(&requests), 22, "{report}");
 }
 
 #[tokio::test]
@@ -369,13 +367,12 @@ async fn test_copy_on_write_delete_requests() {
             ("GET metadata .hoodie", 1),
             ("GET metadata files", 4),
             ("GET metadata record_index", 35),
-            ("HEAD index definitions", 1),
             ("LIST metadata column_stats", 1),
             ("LIST metadata files", 1),
-            ("LIST metadata record_index", 4),
-            ("LIST metadata timeline", 8),
+            ("LIST metadata record_index", 1),
+            ("LIST metadata timeline", 2),
             ("LIST schema history", 1),
-            ("LIST timeline", 4),
+            ("LIST timeline", 2),
             ("PUT data file", 1),
             ("PUT markers", 2),
             ("PUT metadata column_stats", 2),
@@ -386,7 +383,7 @@ async fn test_copy_on_write_delete_requests() {
         ]),
         "{report}"
     );
-    assert_eq!(serial_round_trips(&requests), 34, "{report}");
+    assert_eq!(serial_round_trips(&requests), 22, "{report}");
 }
 
 /// A delete that reaches two file groups puts their delete logs together.
@@ -504,6 +501,26 @@ async fn test_write_lists_for_metadata_compaction_only_when_due() {
 
     delete(&mut table).await;
     assert_eq!(completed(".commit"), 1);
+}
+
+/// With no write in progress nothing keeps a metadata partition's listing: a
+/// handle that is not writing may be looking at a table others write.
+#[tokio::test]
+async fn test_metadata_partition_is_listed_each_time_outside_a_write() {
+    let ((), requests) = requests_of(TableTypeValue::MergeOnRead, async |table| {
+        for _ in 0..2 {
+            let files = table
+                .metadata_partition_files_for_write("record_index")
+                .await
+                .unwrap();
+            assert!(files.is_some_and(|files| !files.is_empty()));
+        }
+    })
+    .await;
+    assert_eq!(
+        profile(&requests),
+        expected(&[("LIST metadata record_index", 2)])
+    );
 }
 
 /// A compaction may run beside this process's writes, so after its commit it

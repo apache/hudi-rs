@@ -546,11 +546,31 @@ const ROLLBACK_READ_CONCURRENCY: usize = 8;
 
 impl Table {
     /// The valid-instant set as of the data timeline in storage now rather than
-    /// as of this handle's snapshot, for a write, and for a record index lookup
-    /// without a plan snapshot, which narrows it to the snapshot itself.
+    /// as of this handle's snapshot, for a record index lookup without a plan
+    /// snapshot, which narrows it to the snapshot itself.
     pub(crate) async fn valid_metadata_instants(&self) -> Result<HashSet<String>> {
         let mdt = self.get_or_init_metadata_table().await?;
         self.latest_valid_instant_timestamps(mdt).await
+    }
+
+    /// The valid-instant set for the metadata reads of a write in progress,
+    /// from the listings its handle took when the write began.
+    ///
+    /// [`Self::reload_timeline_for_write`] lists the data timeline and opens
+    /// the metadata table as the write starts, and again after it rolls back
+    /// a failed write, so the two listings are the timelines as the write
+    /// found them. What the write adds before it commits is its own pending
+    /// instant, which no valid-instant set admits, so listing the timelines
+    /// again for each read yields this set.
+    ///
+    /// On a handle with no write in progress the listings may be old, and
+    /// this is [`Self::valid_metadata_instants`].
+    pub(crate) async fn valid_metadata_instants_for_write(&self) -> Result<HashSet<String>> {
+        if !self.write_in_progress() {
+            return self.valid_metadata_instants().await;
+        }
+        let mdt = self.get_or_init_metadata_table().await?;
+        self.valid_instant_timestamps(mdt).await
     }
 
     /// The metadata table as it is in storage now, with the instants whose log

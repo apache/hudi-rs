@@ -740,6 +740,7 @@ pub(crate) async fn complete_write(
                 instant,
                 record_index_entries,
                 record_index_inserts,
+                metadata::record_index_num_file_groups_for_write(table).await?,
                 write_task_parallelism(table),
                 codec,
             )
