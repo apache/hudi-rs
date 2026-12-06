@@ -448,3 +448,190 @@ async fn typed_path_filter_returns_expected_rows_across_layouts() {
         );
     }
 }
+
+#[tokio::test]
+async fn upsert_shredded_variant_into_spark_cow_and_mor() {
+    use arrow_array::{Int64Array, StringArray};
+    use hudi_core::file_group::log_file::reader::LogFileReader;
+    use hudi_core::storage::Storage;
+    use hudi_core::table::UpsertOptions;
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+    for name in ["variant_cow", "variant_mor_avro"] {
+        let zip = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("../test/data/variant/{name}.zip"));
+        let root = hudi_test::extract_test_table_fresh(&zip);
+        let path = root.join(name);
+        let uri = path.to_str().unwrap();
+        let mut table = Table::new(uri).await.unwrap();
+        let values = fixture::batch(
+            vec![1, 42],
+            vec![Some(r#"{"qty":100}"#), Some(r#"{"qty":"fallback"}"#)],
+        );
+        let batch = RecordBatch::try_new(
+            Arc::new(arrow_schema::Schema::new(vec![
+                Field::new("id", DataType::Int32, false),
+                Field::new("name", DataType::Utf8, false),
+                values.schema().field_with_name("v").unwrap().clone(),
+                Field::new("ts", DataType::Int64, false),
+            ])),
+            vec![
+                values.column(0).clone(),
+                Arc::new(StringArray::from(vec!["updated", "inserted"])),
+                values.column(1).clone(),
+                Arc::new(Int64Array::from(vec![i64::MAX; 2])),
+            ],
+        )
+        .unwrap();
+        let options = UpsertOptions {
+            variant_shredding: [(
+                "v".into(),
+                DataType::Struct(vec![Field::new("qty", DataType::Int64, true)].into()),
+            )]
+            .into(),
+            ..Default::default()
+        };
+        let result = table.upsert_with([batch], options).await.unwrap();
+        assert_eq!((result.num_updates, result.num_inserts), (1, 1));
+        let instant = result.requested_time.unwrap();
+        let reopened = Table::new(uri).await.unwrap();
+        let rows = reopened
+            .read(&ReadOptions::new().with_projection(["id", "v"]))
+            .await
+            .unwrap();
+        assert_eq!(
+            variant_rows(&rows),
+            vec![(1, json!({"qty":100})), (42, json!({"qty":"fallback"}))],
+            "{name}"
+        );
+
+        let storage = Storage::new(
+            reopened.storage_options.clone(),
+            reopened.hudi_configs.clone(),
+        )
+        .unwrap();
+        let mut saw_base = false;
+        let mut saw_log = false;
+        for entry in std::fs::read_dir(&path).unwrap() {
+            let entry = entry.unwrap();
+            let file = entry.file_name().into_string().unwrap();
+            if !file.contains(&instant) {
+                continue;
+            }
+            let bytes = if file.ends_with(".parquet") {
+                saw_base = true;
+                bytes::Bytes::from(std::fs::read(entry.path()).unwrap())
+            } else if file.contains(".log.") {
+                saw_log = true;
+                let mut reader =
+                    LogFileReader::new(reopened.hudi_configs.clone(), storage.clone(), &file)
+                        .await
+                        .unwrap();
+                let blocks = reader
+                    .read_all_blocks_metadata_only_unbounded()
+                    .await
+                    .unwrap();
+                let block = blocks
+                    .into_iter()
+                    .find_map(|block| block.deferred_content)
+                    .unwrap();
+                storage.get_file_data(&file).await.unwrap().slice(
+                    block.location.content_position as usize
+                        ..(block.location.content_position + block.location.content_length)
+                            as usize,
+                )
+            } else {
+                continue;
+            };
+            let reader = ParquetRecordBatchReaderBuilder::try_new(bytes).unwrap();
+            let schema = reader.schema();
+            let DataType::Struct(fields) = schema.field_with_name("v").unwrap().data_type() else {
+                panic!("Variant must use Struct storage");
+            };
+            assert!(fields.find("typed_value").is_some(), "{file}");
+        }
+        assert!(saw_base, "{name} must write a base file for new rows");
+        assert_eq!(saw_log, reopened.is_mor(), "{name}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn mor_ignore_defaults_retains_base_variant_for_shredded_null_update() {
+    use hudi_core::table::UpsertOptions;
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let mut table = Table::create(uri)
+        .with_table_name("variants")
+        .with_table_type(TableTypeValue::MergeOnRead)
+        .with_record_key_fields(["id"])
+        .with_option("hoodie.table.partial.update.mode", "IGNORE_DEFAULTS")
+        .create()
+        .await
+        .unwrap();
+    table
+        .append([fixture::batch(
+            vec![1, 2, 3],
+            vec![Some(r#"{"qty":5}"#), Some(r#"{"qty":5}"#), None],
+        )])
+        .await
+        .unwrap();
+    let opts = UpsertOptions {
+        variant_shredding: [(
+            "v".into(),
+            DataType::Struct(vec![Field::new("qty", DataType::Int64, true)].into()),
+        )]
+        .into(),
+        ..Default::default()
+    };
+    let updates = fixture::batch(vec![1, 2], vec![None, Some(r#"{"qty":7}"#)]);
+    assert!(updates.column(1).is_null(0));
+    table.upsert_with([updates], opts).await.unwrap();
+    table
+        .upsert([fixture::batch(vec![2], vec![None])])
+        .await
+        .unwrap();
+
+    let read = ReadOptions::new()
+        .with_filters([("id", "<", "3")])
+        .unwrap()
+        .with_projection(["id", "v"]);
+    let expected = [(1, json!({"qty":5})), (2, json!({"qty":7}))];
+    assert_eq!(
+        variant_rows(&Table::new(uri).await.unwrap().read(&read).await.unwrap()),
+        expected
+    );
+    assert!(table.compact().await.unwrap().num_file_groups > 0);
+    assert_eq!(
+        variant_rows(&Table::new(uri).await.unwrap().read(&read).await.unwrap()),
+        expected
+    );
+}
+
+#[tokio::test]
+async fn invalid_shredding_targets_return_schema_errors() {
+    use hudi_core::table::AppendOptions;
+    let dir = tempfile::tempdir().unwrap();
+    let mut table = Table::create(dir.path().to_str().unwrap())
+        .with_table_name("variants")
+        .with_record_key_fields(["id"])
+        .create()
+        .await
+        .unwrap();
+    for (target, reason) in [
+        (DataType::Struct(Default::default()), "empty struct"),
+        (
+            DataType::Struct(vec![Field::new("uuid", DataType::FixedSizeBinary(16), false)].into()),
+            "FixedSizeBinary(16)",
+        ),
+    ] {
+        let opts = AppendOptions {
+            variant_shredding: [("v".into(), target)].into(),
+        };
+        let err = table
+            .append_with([fixture::batch(vec![1], vec![Some("{}")])], opts)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains(reason), "{err}");
+    }
+}
