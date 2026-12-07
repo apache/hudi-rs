@@ -18,7 +18,6 @@
  */
 
 use std::collections::HashMap;
-use std::io::Cursor;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -28,7 +27,9 @@ use arrow::record_batch::RecordBatch;
 use arrow_select::take::take;
 use chrono::Utc;
 use parquet::arrow::ArrowWriter;
+use parquet::arrow::arrow_writer::{ArrowColumnChunk, ArrowColumnWriter, compute_leaves};
 use parquet::file::metadata::KeyValue;
+use parquet::file::writer::SerializedFileWriter;
 
 use crate::Result;
 use crate::bloom::{BloomFilterConfig, BloomFilterType, RecordKeyFooter};
@@ -42,8 +43,10 @@ use crate::merge::RecordMergeStrategyValue;
 use crate::metadata::HUDI_METADATA_DIR;
 use crate::metadata::commit::{HoodieCommitMetadata, HoodieWriteStat};
 use crate::metadata::meta_field::MetaField;
+use crate::metadata::table::column_stats::{ColumnRangeStats, column_ranges_from_parquet_metadata};
 use crate::table::Table;
 use crate::timeline::instant::{Action, Instant};
+use crate::util::concurrency::{cpu_job_slots, run_cpu_job_groups, run_cpu_jobs};
 use crate::write::keygen::{
     hoodie_keys_for_batch, hoodie_keys_for_batch_with_offset, relative_data_path,
 };
@@ -468,11 +471,13 @@ async fn append_version_6(table: &mut Table, batches: &[RecordBatch]) -> Result<
     let file_id = format!("bulk-insert-{instant}");
     let base_file_path = format!("{file_id}_0-0-0_{instant}.parquet");
     let storage = table.file_system_view.storage.clone();
-    let bytes = write_parquet_bytes_with_props(
+    let (bytes, _) = write_parquet_bytes_with_props(
         parquet_writer_props(table),
         base_file_bloom_filter_config(table),
-        batches,
-    )?;
+        batches.to_vec(),
+        false,
+    )
+    .await?;
     let file_size = bytes.len() as i64;
     storage.put_file(&base_file_path, bytes).await?;
 
@@ -811,30 +816,212 @@ pub(crate) fn base_file_bloom_filter_config(table: &Table) -> Option<BloomFilter
     })
 }
 
-/// Encode batches to parquet bytes with pre-resolved properties (safe to run
-/// on a blocking thread with owned inputs). With `bloom`, the footer also
-/// carries the bloom filter and range of the batches' `_hoodie_record_key`s.
-pub(crate) fn write_parquet_bytes_with_props(
+/// A parquet file with fewer cells than this is encoded as one job: its
+/// columns are too small to be worth handing out one by one.
+const PARALLEL_ENCODE_MIN_CELLS: usize = 1 << 16;
+
+/// A file whose full row groups hold fewer rows than this is also encoded as
+/// one job: each column of a row group would be a job too small to pay for
+/// handing it out.
+const PARALLEL_ENCODE_MIN_ROWS_PER_ROW_GROUP: usize = 8192;
+
+/// At most this many leaf column writers are live at once in a file encoded
+/// column by column. Each holds its column's encoded pages until its row
+/// group is appended, so a schema with many leaves gets fewer row groups in
+/// flight; a schema of up to 1,024 leaves still gets two.
+const PARALLEL_ENCODE_MAX_LIVE_LEAF_WRITERS: usize = 2048;
+
+/// Whether the file is written by `ArrowWriter` in one job. Besides small
+/// files and small row groups, that covers a byte limit on row groups and
+/// content-defined chunking, which cut row groups and pages by what was
+/// encoded and so cannot be cut up front.
+fn encodes_in_one_job(
+    props: &parquet::file::properties::WriterProperties,
+    rows: usize,
+    fields: usize,
+) -> bool {
+    let max_rows = props.max_row_group_row_count().unwrap_or(usize::MAX).max(1);
+    props.max_row_group_bytes().is_some()
+        || props.content_defined_chunking().is_some()
+        || rows * fields < PARALLEL_ENCODE_MIN_CELLS
+        || rows.min(max_rows) < PARALLEL_ENCODE_MIN_ROWS_PER_ROW_GROUP
+}
+
+/// How many row groups may be encoding or waiting to be appended at once:
+/// enough that, with the front one done and waiting to be appended, the rest
+/// still have a job for every core, within the leaf writer budget, and never
+/// fewer than two so that encoding goes on while a row group is appended.
+fn encode_window(slots: usize, fields: usize, leaves: usize) -> usize {
+    (slots.div_ceil(fields.max(1)) + 1)
+        .min(PARALLEL_ENCODE_MAX_LIVE_LEAF_WRITERS / leaves.max(1))
+        .max(2)
+}
+
+/// Encode batches to parquet bytes with pre-resolved properties. With `bloom`,
+/// the footer also carries the bloom filter and range of the batches'
+/// `_hoodie_record_key`s. With `collect_ranges`, the file's column ranges come
+/// back with the bytes.
+///
+/// Row groups are cut where `ArrowWriter` cuts them and hold the same pages;
+/// each column of a row group is encoded as a job of its own, so a file's
+/// columns encode side by side on the cores other files leave idle. Only a
+/// few row groups are encoding or waiting to be appended at a time, so the
+/// writers and encoded chunks held at once do not grow with the file.
+pub(crate) async fn write_parquet_bytes_with_props(
     props: parquet::file::properties::WriterProperties,
     bloom: Option<BloomFilterConfig>,
-    batches: &[RecordBatch],
-) -> Result<Vec<u8>> {
-    let cursor = Cursor::new(Vec::new());
+    batches: Vec<RecordBatch>,
+    collect_ranges: bool,
+) -> Result<(Vec<u8>, Option<Vec<ColumnRangeStats>>)> {
+    let schema = batches
+        .first()
+        .ok_or_else(|| CoreError::Write("no batches to encode".to_string()))?
+        .schema();
+    let max_rows = props.max_row_group_row_count().unwrap_or(usize::MAX).max(1);
+    let num_fields = schema.fields().len();
+    let rows = batches.iter().map(RecordBatch::num_rows).sum::<usize>();
+    let one_job = encodes_in_one_job(&props, rows, num_fields);
     let mut writer = ArrowWriter::try_new_with_options(
-        cursor,
-        batches[0].schema(),
-        super::variant::writer_options(batches[0].schema().as_ref(), props)?,
+        Vec::new(),
+        schema.clone(),
+        super::variant::writer_options(schema.as_ref(), props)?,
     )?;
-    for batch in batches {
-        writer.write(batch)?;
+    if one_job {
+        let encode = move || {
+            for batch in &batches {
+                writer.write(batch)?;
+            }
+            let (file, _) = writer.into_serialized_writer()?;
+            finish_parquet_file(file, bloom, &batches, &schema, collect_ranges)
+        };
+        return run_cpu_jobs(vec![encode])
+            .await?
+            .pop()
+            .ok_or_else(|| CoreError::Write("parquet file was not encoded".to_string()));
     }
+    let (file, column_writers) = writer.into_serialized_writer()?;
+    let mut leaves_per_field = vec![0usize; num_fields];
+    for leaf in 0..file.schema_descr().num_columns() {
+        leaves_per_field[file.schema_descr().get_column_root_idx(leaf)] += 1;
+    }
+    let fields = schema.fields().clone();
+    let row_groups = split_into_row_groups(&batches, max_rows)
+        .into_iter()
+        .enumerate()
+        .map(move |(index, row_group)| -> Result<Vec<_>> {
+            let mut writers = column_writers.create_column_writers(index)?.into_iter();
+            Ok(fields
+                .iter()
+                .enumerate()
+                .map(|(column, field)| {
+                    let encode = ColumnEncode {
+                        writers: writers.by_ref().take(leaves_per_field[column]).collect(),
+                        field: field.clone(),
+                        arrays: row_group
+                            .iter()
+                            .map(|batch| batch.column(column).clone())
+                            .collect(),
+                    };
+                    move || encode.run()
+                })
+                .collect())
+        });
+    let window = encode_window(
+        cpu_job_slots(),
+        num_fields,
+        file.schema_descr().num_columns(),
+    );
+    let file = run_cpu_job_groups(row_groups, window, file, append_row_group).await?;
+    let finish = move || finish_parquet_file(file, bloom, &batches, &schema, collect_ranges);
+    run_cpu_jobs(vec![finish])
+        .await?
+        .pop()
+        .ok_or_else(|| CoreError::Write("parquet file was not assembled".to_string()))
+}
+
+fn append_row_group(
+    file: &mut SerializedFileWriter<Vec<u8>>,
+    columns: Vec<Vec<ArrowColumnChunk>>,
+) -> Result<()> {
+    let mut row_group = file.next_row_group()?;
+    for chunk in columns.into_iter().flatten() {
+        chunk.append_to_row_group(&mut row_group)?;
+    }
+    row_group.close()?;
+    Ok(())
+}
+
+fn finish_parquet_file(
+    mut file: SerializedFileWriter<Vec<u8>>,
+    bloom: Option<BloomFilterConfig>,
+    batches: &[RecordBatch],
+    schema: &arrow_schema::Schema,
+    collect_ranges: bool,
+) -> Result<(Vec<u8>, Option<Vec<ColumnRangeStats>>)> {
     if let Some(config) = bloom {
         for (key, value) in record_key_footer(&config, batches)? {
-            writer.append_key_value_metadata(KeyValue::new(key.to_string(), value));
+            file.append_key_value_metadata(KeyValue::new(key.to_string(), value));
         }
     }
-    let cursor = writer.into_inner()?;
-    Ok(cursor.into_inner())
+    let metadata = file.finish()?;
+    let ranges = collect_ranges.then(|| column_ranges_from_parquet_metadata(&metadata, schema));
+    // The footer is written; taking the buffer leaves nothing to flush.
+    Ok((std::mem::take(file.inner_mut()), ranges))
+}
+
+/// The slices of `batches` that make up each row group of at most `max_rows`
+/// rows, cut as `ArrowWriter` cuts them.
+fn split_into_row_groups(batches: &[RecordBatch], max_rows: usize) -> Vec<Vec<RecordBatch>> {
+    let mut row_groups = Vec::new();
+    let mut current = Vec::new();
+    let mut rows = 0;
+    for batch in batches {
+        let mut offset = 0;
+        while offset < batch.num_rows() {
+            let len = (batch.num_rows() - offset).min(max_rows - rows);
+            current.push(batch.slice(offset, len));
+            offset += len;
+            rows += len;
+            if rows == max_rows {
+                row_groups.push(std::mem::take(&mut current));
+                rows = 0;
+            }
+        }
+    }
+    if !current.is_empty() {
+        row_groups.push(current);
+    }
+    row_groups
+}
+
+/// One top-level column of one row group, with the writers of its leaves.
+struct ColumnEncode {
+    writers: Vec<ArrowColumnWriter>,
+    field: arrow_schema::FieldRef,
+    arrays: Vec<ArrayRef>,
+}
+
+impl ColumnEncode {
+    fn run(mut self) -> Result<Vec<ArrowColumnChunk>> {
+        for array in &self.arrays {
+            let leaves = compute_leaves(self.field.as_ref(), array)?;
+            if leaves.len() != self.writers.len() {
+                return Err(CoreError::Write(format!(
+                    "column '{}' has {} leaf columns for {} writers",
+                    self.field.name(),
+                    leaves.len(),
+                    self.writers.len()
+                )));
+            }
+            for (writer, leaf) in self.writers.iter_mut().zip(&leaves) {
+                writer.write(leaf)?;
+            }
+        }
+        self.writers
+            .into_iter()
+            .map(|writer| writer.close().map_err(CoreError::from))
+            .collect()
+    }
 }
 
 fn record_key_footer(
@@ -1249,6 +1436,319 @@ mod tests {
         assert_eq!(values(&take_rows(&batch, &[9, 2, 2])?), [9, 2, 2]);
         assert_eq!(values(&take_rows(&batch, &[1, 3])?), [1, 3]);
         assert_eq!(take_rows(&batch, &[])?.num_rows(), 0);
+        Ok(())
+    }
+
+    /// The ranges that come back with the bytes are the ones a reader of the
+    /// file's footer works out.
+    #[tokio::test]
+    async fn test_write_parquet_bytes_returns_the_ranges_its_footer_holds() -> Result<()> {
+        use arrow::array::{
+            BooleanArray, Date32Array, Decimal128Array, Float64Array, Int32Array, Int64Array,
+            TimestampMicrosecondArray,
+        };
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("long", DataType::Int64, true),
+            Field::new("text", DataType::Utf8, false),
+            Field::new("double", DataType::Float64, true),
+            Field::new("all_null", DataType::Int32, true),
+            Field::new(
+                "at",
+                DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                false,
+            ),
+            Field::new("amount", DataType::Decimal128(10, 2), false),
+            Field::new("flag", DataType::Boolean, false),
+            Field::new("day", DataType::Date32, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(vec![
+                    Some(5),
+                    None,
+                    Some(-3),
+                    Some(9),
+                    None,
+                ])),
+                Arc::new(StringArray::from(vec!["m", "a", "z", "k", "b"])),
+                Arc::new(Float64Array::from(vec![
+                    Some(1.5),
+                    Some(-2.5),
+                    None,
+                    Some(0.0),
+                    Some(7.25),
+                ])),
+                Arc::new(Int32Array::from(vec![None::<i32>; 5])),
+                Arc::new(
+                    TimestampMicrosecondArray::from(vec![3_000_000, 1_000_000, 2, 9, 4])
+                        .with_timezone("UTC"),
+                ),
+                Arc::new(
+                    Decimal128Array::from(vec![10_100_i128, -250, 10_300, 0, 1])
+                        .with_precision_and_scale(10, 2)?,
+                ),
+                Arc::new(BooleanArray::from(vec![true, false, true, true, false])),
+                Arc::new(Date32Array::from(vec![20_000, 19_000, 21_000, 20_500, 1])),
+            ],
+        )?;
+        let props = parquet::file::properties::WriterProperties::builder()
+            .set_max_row_group_row_count(Some(2))
+            .build();
+        let (bytes, ranges) =
+            write_parquet_bytes_with_props(props, None, vec![batch], true).await?;
+        let ranges = ranges.expect("ranges were asked for");
+        assert_eq!(ranges.len(), 8);
+        let from_bytes =
+            crate::metadata::table::column_stats::column_ranges_from_parquet_bytes(&bytes)?;
+        assert_eq!(format!("{ranges:?}"), format!("{from_bytes:?}"));
+
+        let reader = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
+            bytes::Bytes::from(bytes),
+        )?;
+        assert_eq!(reader.metadata().num_row_groups(), 3);
+        assert_eq!(reader.metadata().file_metadata().num_rows(), 5);
+        Ok(())
+    }
+
+    /// Encoding column by column writes, byte for byte, the file `ArrowWriter`
+    /// writes from the same batches.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_write_parquet_bytes_matches_arrow_writer_bytes() -> Result<()> {
+        use arrow::array::{Int32Array, Int64Array, ListArray, StructArray};
+        use arrow::datatypes::Float32Type;
+        let item = Arc::new(Field::new("item", DataType::Float32, true));
+        let inner = vec![
+            Arc::new(Field::new("a", DataType::Int32, true)),
+            Arc::new(Field::new("b", DataType::Utf8, false)),
+        ];
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("text", DataType::Utf8, true),
+            Field::new("vector", DataType::List(item), true),
+            Field::new("pair", DataType::Struct(inner.clone().into()), false),
+        ]));
+        let batch = |start: usize, rows: usize| -> Result<RecordBatch> {
+            let range = start..start + rows;
+            let pair = StructArray::from(vec![
+                (
+                    inner[0].clone(),
+                    Arc::new(Int32Array::from_iter(
+                        range.clone().map(|i| (i % 7 != 0).then_some(i as i32)),
+                    )) as ArrayRef,
+                ),
+                (
+                    inner[1].clone(),
+                    Arc::new(StringArray::from_iter_values(
+                        range.clone().map(|i| format!("b{}", i % 13)),
+                    )) as ArrayRef,
+                ),
+            ]);
+            Ok(RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int64Array::from_iter_values(
+                        range.clone().map(|i| i as i64),
+                    )),
+                    Arc::new(StringArray::from_iter(
+                        range
+                            .clone()
+                            .map(|i| (i % 5 != 0).then(|| format!("text-{i}"))),
+                    )),
+                    Arc::new(ListArray::from_iter_primitive::<Float32Type, _, _>(
+                        range.clone().map(|i| {
+                            (i % 11 != 0).then(|| {
+                                (0..i % 4).map(|j| Some((i + j) as f32)).collect::<Vec<_>>()
+                            })
+                        }),
+                    )),
+                    Arc::new(pair),
+                ],
+            )?)
+        };
+        let props = parquet::file::properties::WriterProperties::builder()
+            .set_max_row_group_row_count(Some(12_000))
+            .set_data_page_size_limit(4096)
+            .set_compression(parquet::basic::Compression::SNAPPY)
+            .build();
+        // One file large enough to encode its columns as separate jobs, with
+        // row groups that end inside a batch, and one small enough not to.
+        let large = vec![batch(0, 25_000)?, batch(25_000, 1)?, batch(25_001, 14_999)?];
+        let small = vec![batch(0, 10)?, batch(10, 90)?];
+        assert!(40_000 * schema.fields().len() >= PARALLEL_ENCODE_MIN_CELLS);
+        for (batches, row_groups) in [(large, 4), (small, 1)] {
+            let written = assert_encodes_like_arrow_writer(&props, batches, None).await?;
+            assert_eq!(written, row_groups);
+        }
+        Ok(())
+    }
+
+    /// `columns` Int64 columns after a `_hoodie_record_key` column.
+    fn record_key_batch(columns: usize, rows: usize) -> Result<RecordBatch> {
+        use arrow::array::Int64Array;
+        let mut fields = vec![Field::new(
+            MetaField::RecordKey.as_ref(),
+            DataType::Utf8,
+            false,
+        )];
+        fields.extend((0..columns).map(|c| Field::new(format!("c{c}"), DataType::Int64, false)));
+        let mut arrays: Vec<ArrayRef> = vec![Arc::new(StringArray::from_iter_values(
+            (0..rows).map(|r| format!("key{r}")),
+        ))];
+        arrays.extend((0..columns as i64).map(|c| {
+            Arc::new(Int64Array::from_iter_values(
+                (0..rows as i64).map(|r| r * c % 977),
+            )) as ArrayRef
+        }));
+        Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays)?)
+    }
+
+    /// A file with many more row groups than are encoded at a time comes out
+    /// byte for byte as `ArrowWriter` writes it, with the same record key
+    /// footer and column ranges, whether its row groups are large enough to
+    /// encode column by column or so small (1,024 row groups of 64 rows) that
+    /// the file is encoded as one job.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_write_parquet_bytes_with_many_row_groups_matches_arrow_writer_bytes() -> Result<()>
+    {
+        for (columns, row_groups, rows_per_group, one_job) in
+            [(8, 64, 8192, false), (32, 1024, 64, true)]
+        {
+            let rows = row_groups * rows_per_group;
+            let batch = record_key_batch(columns, rows)?;
+            let props = parquet::file::properties::WriterProperties::builder()
+                .set_max_row_group_row_count(Some(rows_per_group))
+                .build();
+            assert_eq!(encodes_in_one_job(&props, rows, columns + 1), one_job);
+            let bloom = Some(BloomFilterConfig::default());
+            let written = assert_encodes_like_arrow_writer(&props, vec![batch], bloom).await?;
+            assert_eq!(written, row_groups);
+        }
+        Ok(())
+    }
+
+    /// A byte limit on row groups or content-defined chunking sends a file
+    /// that would otherwise be encoded column by column to `ArrowWriter`,
+    /// which honours them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_write_parquet_bytes_honours_a_row_group_byte_limit_and_chunking() -> Result<()> {
+        use parquet::file::properties::{CdcOptions, WriterProperties};
+        let rows = 64 * 8192;
+        let by_rows = WriterProperties::builder().set_max_row_group_row_count(Some(8192));
+        assert!(!encodes_in_one_job(&by_rows.clone().build(), rows, 9));
+        let by_bytes = by_rows
+            .clone()
+            .set_max_row_group_bytes(Some(256 * 1024))
+            .build();
+        let chunked = by_rows
+            .set_content_defined_chunking(Some(CdcOptions::default()))
+            .build();
+        for props in [by_bytes, chunked] {
+            assert!(encodes_in_one_job(&props, rows, 9));
+            let batch = record_key_batch(8, rows)?;
+            assert_encodes_like_arrow_writer(&props, vec![batch], None).await?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_encodes_in_one_job_when_the_file_or_its_row_groups_are_small() {
+        let min_rows = PARALLEL_ENCODE_MIN_ROWS_PER_ROW_GROUP;
+        let one_job = |rows: usize, fields: usize, max_rows: Option<usize>| {
+            let props = parquet::file::properties::WriterProperties::builder()
+                .set_max_row_group_row_count(max_rows)
+                .build();
+            encodes_in_one_job(&props, rows, fields)
+        };
+        // Few cells in the whole file.
+        assert!(one_job(1000, 4, None));
+        // Many cells, row groups at and above the minimum.
+        assert!(!one_job(min_rows * 64, 8, Some(min_rows)));
+        assert!(!one_job(1 << 22, 32, Some(1 << 20)));
+        assert!(!one_job(min_rows * 8, 32, None));
+        // Many cells, row groups below the minimum.
+        assert!(one_job(1 << 18, 32, Some(256)));
+        assert!(one_job((min_rows - 1) * 64, 32, Some(min_rows - 1)));
+        assert!(one_job(min_rows - 1, 32, None));
+        // A short last row group does not count against full ones.
+        assert!(!one_job(min_rows * 100 + 1, 32, Some(min_rows)));
+        assert!(!one_job(min_rows * 2 + 1, 32, Some(min_rows * 2)));
+    }
+
+    #[test]
+    fn test_encode_window_keeps_cores_busy_within_the_leaf_writer_budget() {
+        // One job per core with the front row group set aside.
+        assert_eq!(encode_window(16, 4, 4), 5);
+        assert_eq!(encode_window(64, 1, 1), 65);
+        // Wide schemas get the floor of two.
+        assert_eq!(encode_window(16, 32, 32), 2);
+        // One struct of 400 leaves on 64 cores: the budget, not the core
+        // count, sets the window.
+        assert_eq!(encode_window(64, 1, 400), 5);
+        assert!(encode_window(64, 1, 400) * 400 <= PARALLEL_ENCODE_MAX_LIVE_LEAF_WRITERS);
+        // More leaves than the budget still gets two.
+        assert_eq!(encode_window(64, 1, 5000), 2);
+    }
+
+    /// Asserts the file and its column ranges match `ArrowWriter`'s, and
+    /// returns how many row groups it has.
+    async fn assert_encodes_like_arrow_writer(
+        props: &parquet::file::properties::WriterProperties,
+        batches: Vec<RecordBatch>,
+        bloom: Option<BloomFilterConfig>,
+    ) -> Result<usize> {
+        let schema = batches[0].schema();
+        let mut reference = ArrowWriter::try_new_with_options(
+            Vec::new(),
+            schema.clone(),
+            crate::write::variant::writer_options(schema.as_ref(), props.clone())?,
+        )?;
+        for batch in &batches {
+            reference.write(batch)?;
+        }
+        if let Some(config) = &bloom {
+            for (key, value) in record_key_footer(config, &batches)? {
+                reference.append_key_value_metadata(KeyValue::new(key.to_string(), value));
+            }
+        }
+        let metadata = reference.finish()?;
+        let row_groups = metadata.num_row_groups();
+        let (bytes, ranges) =
+            write_parquet_bytes_with_props(props.clone(), bloom, batches, true).await?;
+        assert!(
+            bytes == *reference.inner(),
+            "the file with {row_groups} row groups differs from the reference"
+        );
+        assert_eq!(
+            format!("{:?}", ranges.expect("ranges were asked for")),
+            format!(
+                "{:?}",
+                column_ranges_from_parquet_metadata(&metadata, schema.as_ref())
+            )
+        );
+        Ok(row_groups)
+    }
+
+    #[test]
+    fn test_split_into_row_groups_cuts_every_max_rows() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
+        let batch = |rows: std::ops::Range<i64>| {
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(arrow::array::Int64Array::from_iter_values(rows))],
+            )
+        };
+        let batches = [batch(0..5)?, batch(5..5)?, batch(5..6)?, batch(6..12)?];
+        let sizes = |max_rows| -> Vec<Vec<usize>> {
+            split_into_row_groups(&batches, max_rows)
+                .iter()
+                .map(|group| group.iter().map(RecordBatch::num_rows).collect())
+                .collect()
+        };
+        assert_eq!(sizes(4), [vec![4], vec![1, 1, 2], vec![4]]);
+        assert_eq!(sizes(6), [vec![5, 1], vec![6]]);
+        assert_eq!(sizes(usize::MAX), [vec![5, 1, 6]]);
+        assert!(split_into_row_groups(&[batch(0..0)?], 4).is_empty());
         Ok(())
     }
 

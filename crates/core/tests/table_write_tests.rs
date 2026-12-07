@@ -230,10 +230,39 @@ async fn test_mdt_failure_before_commit_leaves_no_completed_data_instant() {
     );
 }
 
-fn timeline_file_count(base: &std::path::Path) -> usize {
-    std::fs::read_dir(base.join(".hoodie/timeline"))
-        .unwrap()
-        .count()
+/// Every file under `base/relative`, by path relative to it, sorted; empty
+/// when the directory does not exist.
+fn files_under(base: &std::path::Path, relative: &str) -> Vec<String> {
+    fn walk(root: &std::path::Path, dir: &std::path::Path, out: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(root, &path, out);
+            } else {
+                out.push(
+                    path.strip_prefix(root)
+                        .unwrap()
+                        .to_string_lossy()
+                        .to_string(),
+                );
+            }
+        }
+    }
+    let root = base.join(relative);
+    let mut out = Vec::new();
+    walk(&root, &root, &mut out);
+    out.sort();
+    out
+}
+
+/// The data timeline, the metadata timeline and the marker directory, which
+/// a write that commits nothing leaves as they were.
+fn timelines_and_markers(base: &std::path::Path) -> [Vec<String>; 3] {
+    [
+        files_under(base, ".hoodie/timeline"),
+        files_under(base, ".hoodie/metadata/.hoodie/timeline"),
+        files_under(base, ".hoodie/.temp"),
+    ]
 }
 
 fn nullable_value_batch(nullable: bool, ids: Vec<&str>, values: Vec<Option<i64>>) -> RecordBatch {
@@ -722,6 +751,75 @@ async fn test_cow_merge_keeps_untouched_duplicates_and_partial_baseline() {
             row("a", 2, 2),
             row("b", 999, 10),
             row("c", 3, 3)
+        ]
+    );
+}
+
+/// An event-time upsert rewrites a file of several row groups keeping the
+/// stored rows in place: a stored row that wins over its stored duplicate and
+/// the incoming row stays where it was, the losers drop out, and the incoming
+/// winners follow the stored rows in input order.
+#[tokio::test]
+async fn test_cow_event_time_upsert_keeps_a_winning_stored_row_in_place() {
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    let dir = tempdir().unwrap();
+    let mut table = Table::create(dir.path().to_str().unwrap())
+        .with_table_name("trips")
+        .with_record_key_fields(["id"])
+        .with_ordering_fields(["event_time"])
+        .with_option("hoodie.parquet.block.size", "2")
+        .with_option("hoodie.copyonwrite.record.size.estimate", "1")
+        .create()
+        .await
+        .unwrap();
+    table
+        .append([ordered_batch(vec![
+            ("a", 1, 1),
+            ("b", 100, 10),
+            ("c", 3, 3),
+            ("b", 50, 5),
+            ("d", 4, 4),
+            ("e", 5, 5),
+        ])])
+        .await
+        .unwrap();
+    table
+        .upsert([ordered_batch(vec![
+            ("f", 6, 6),
+            ("b", 70, 7),
+            ("c", 30, 30),
+        ])])
+        .await
+        .unwrap();
+
+    let file = std::fs::File::open(dir.path().join(only_base_file(&table).await)).unwrap();
+    let reader = ParquetRecordBatchReaderBuilder::try_new(file).unwrap();
+    assert!(reader.metadata().num_row_groups() > 1);
+    let mut rows = Vec::new();
+    for batch in reader.build().unwrap() {
+        let batch = batch.unwrap();
+        let column = |name| batch.column_by_name(name).unwrap().as_any();
+        let ids = column("id").downcast_ref::<StringArray>().unwrap();
+        let values = column("value").downcast_ref::<Int64Array>().unwrap();
+        let times = column("event_time").downcast_ref::<Int64Array>().unwrap();
+        for row in 0..batch.num_rows() {
+            rows.push((
+                ids.value(row).to_string(),
+                values.value(row),
+                times.value(row),
+            ));
+        }
+    }
+    let row = |id: &str, value, event_time| (id.to_string(), value, event_time);
+    assert_eq!(
+        rows,
+        vec![
+            row("a", 1, 1),
+            row("b", 100, 10),
+            row("d", 4, 4),
+            row("e", 5, 5),
+            row("f", 6, 6),
+            row("c", 30, 30),
         ]
     );
 }
@@ -1618,6 +1716,7 @@ async fn test_upsert_deduplicates_keys_and_delete_missing_key_is_noop() {
         vec![("a".to_string(), 3), ("b".to_string(), 5)]
     );
 
+    let before = timelines_and_markers(dir.path());
     let result = table
         .delete_keys([HoodieKey {
             record_key: "missing".to_string(),
@@ -1627,6 +1726,7 @@ async fn test_upsert_deduplicates_keys_and_delete_missing_key_is_noop() {
         .unwrap();
     assert_eq!(result.num_deletes, 0);
     assert!(result.requested_time.is_none());
+    assert_eq!(timelines_and_markers(dir.path()), before);
 }
 
 #[tokio::test]
@@ -2631,6 +2731,101 @@ async fn test_auto_keys_unique_across_size_split_chunks() {
         }
     }
     assert_eq!(seen.len(), 4);
+}
+
+/// An append of several batches whose rows interleave partitions, split into
+/// files that straddle batch boundaries, stamps each row with its own key,
+/// partition, file and a sequence number unique in the commit, and the record
+/// index locates every key in the file group holding it. With auto keys, each
+/// row's key is its sequence number, as in Java.
+#[tokio::test]
+async fn test_append_of_interleaved_batches_stamps_each_row_with_its_own_keys() {
+    for auto_keys in [false, true] {
+        let dir = tempdir().unwrap();
+        // Three rows per file at the default 1024-byte record size estimate.
+        let mut builder = Table::create(dir.path().to_str().unwrap())
+            .with_table_name("t")
+            .with_partition_fields(["city"])
+            .with_option("hoodie.parquet.max.file.size", "3072");
+        if !auto_keys {
+            builder = builder.with_record_key_fields(["id"]);
+        }
+        let mut table = builder.create().await.unwrap();
+        let cities = ["sf", "la", "ny"];
+        let batches: Vec<RecordBatch> = (0..4)
+            .map(|b| {
+                let rows: Vec<(String, &str, i64)> = (0..5)
+                    .map(|r| (format!("k{b}{r}"), cities[(b + r) % 3], (b * 10 + r) as i64))
+                    .collect();
+                partitioned_batch(
+                    rows.iter()
+                        .map(|(id, c, v)| (id.as_str(), *c, *v))
+                        .collect(),
+                )
+            })
+            .collect();
+        table.append(batches).await.unwrap();
+
+        let column = |batch: &RecordBatch, name: &str| {
+            batch
+                .column_by_name(name)
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap()
+                .clone()
+        };
+        let mut rows = Vec::new();
+        for batch in table.read(&ReadOptions::new()).await.unwrap() {
+            let (time, seqno, key, partition, file, id, city) = (
+                column(&batch, "_hoodie_commit_time"),
+                column(&batch, "_hoodie_commit_seqno"),
+                column(&batch, "_hoodie_record_key"),
+                column(&batch, "_hoodie_partition_path"),
+                column(&batch, "_hoodie_file_name"),
+                column(&batch, "id"),
+                column(&batch, "city"),
+            );
+            for row in 0..batch.num_rows() {
+                assert_eq!(partition.value(row), format!("city={}", city.value(row)));
+                if auto_keys {
+                    assert_eq!(key.value(row), seqno.value(row));
+                } else {
+                    assert_eq!(key.value(row), id.value(row));
+                }
+                let suffix = seqno.value(row).strip_prefix(time.value(row)).unwrap();
+                rows.push((
+                    key.value(row).to_string(),
+                    partition.value(row).to_string(),
+                    file.value(row).to_string(),
+                    suffix.to_string(),
+                ));
+            }
+        }
+        assert_eq!(rows.len(), 20, "auto_keys={auto_keys}");
+        // sf and la hold 7 rows each, ny 6.
+        let files: std::collections::HashSet<&str> = rows.iter().map(|r| r.2.as_str()).collect();
+        assert_eq!(files.len(), 8, "auto_keys={auto_keys}: {files:?}");
+        let seqnos: std::collections::HashSet<&str> = rows.iter().map(|r| r.3.as_str()).collect();
+        assert_eq!(seqnos.len(), 20, "auto_keys={auto_keys}");
+
+        let keys: Vec<HoodieKey> = rows
+            .iter()
+            .map(|(key, partition, _, _)| HoodieKey {
+                record_key: key.clone(),
+                partition_path: partition.clone(),
+            })
+            .collect();
+        let located = hudi_core::index::for_table(&table)
+            .tag_location(&table, &keys)
+            .await
+            .unwrap();
+        for (key, (_, partition, file, _)) in keys.iter().zip(&rows) {
+            let location = located[key].as_ref().unwrap();
+            assert_eq!(&location.partition_path, partition, "{key:?}");
+            assert!(file.starts_with(&location.file_id), "{key:?} in {file}");
+        }
+    }
 }
 
 /// Auto-generated keys are unique across the batches of one overwrite, and
@@ -4573,7 +4768,7 @@ async fn test_delete_keys_in_wrong_partition_is_noop() {
             .append([partitioned_batch(vec![("a", "sf", 1)])])
             .await
             .unwrap();
-        let before = timeline_file_count(dir.path());
+        let before = timelines_and_markers(dir.path());
 
         let result = table
             .delete_keys([HoodieKey {
@@ -4584,7 +4779,7 @@ async fn test_delete_keys_in_wrong_partition_is_noop() {
             .unwrap();
         assert_eq!(result.num_deletes, 0, "{table_type:?}");
         assert!(result.requested_time.is_none(), "{table_type:?}");
-        assert_eq!(timeline_file_count(dir.path()), before, "{table_type:?}");
+        assert_eq!(timelines_and_markers(dir.path()), before, "{table_type:?}");
     }
 }
 

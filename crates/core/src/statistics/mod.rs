@@ -183,6 +183,28 @@ fn is_greater_than(a: &ArrayRef, b: &ArrayRef) -> bool {
     cmp::gt(a, b).map(|result| result.value(0)).unwrap_or(false)
 }
 
+/// One column of one base file, as the metadata table's `column_stats` partition records it.
+///
+/// The values are approximate. The bounds hold for every value in the file but may be
+/// loose, and the null count may undercount. They describe the base file alone: a file
+/// slice's log files can add, change and delete records these statistics do not account for.
+#[derive(Clone, Debug)]
+pub struct BaseFileColumnStats {
+    /// A lower bound of the non-null values, as a single-element array of the column's type.
+    /// The smallest value itself unless the writer truncated it, as parquet writers do with
+    /// long string and binary values.
+    pub min_value: Option<ArrayRef>,
+    /// An upper bound of the non-null values, as a single-element array of the column's
+    /// type. The largest value itself unless the writer truncated it.
+    pub max_value: Option<ArrayRef>,
+    /// Number of values, nulls included.
+    pub value_count: u64,
+    /// Number of nulls, counting none for a column chunk that recorded no null count.
+    pub null_count: u64,
+    /// Uncompressed size of the column's pages in bytes.
+    pub total_uncompressed_size: u64,
+}
+
 /// Container for statistics at a specific granularity level.
 #[derive(Clone, Debug)]
 pub struct StatisticsContainer {

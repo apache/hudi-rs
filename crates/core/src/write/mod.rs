@@ -52,7 +52,7 @@ pub use lock::{InProcessLockProvider, LockLease, LockProvider};
 pub(crate) use rewrite::ensure_writable_table_version;
 pub use rewrite::{CompactionResult, UpsertOptions};
 pub(crate) use rewrite::{
-    await_async_compaction, compact_table, delete_filter, delete_keys,
+    await_async_compaction, compact_table, delete_filter, delete_keys, delete_records,
     dynamic_partition_overwrite_batches, maybe_compact_inline, overwrite_batches, update_filter,
     upsert_batches,
 };
@@ -370,7 +370,7 @@ pub(crate) struct FileTaskOutput {
     pub ranges: Option<Vec<crate::metadata::table::column_stats::ColumnRangeStats>>,
 }
 
-/// A base-file write task: encode on a blocking thread, then put.
+/// A base-file write task: encode, then put.
 pub(crate) fn parquet_file_task(
     storage: std::sync::Arc<Storage>,
     props: parquet::file::properties::WriterProperties,
@@ -380,29 +380,24 @@ pub(crate) fn parquet_file_task(
     collect_ranges: bool,
 ) -> futures::future::BoxFuture<'static, Result<FileTaskOutput>> {
     Box::pin(async move {
-        let (bytes, ranges) = tokio::task::spawn_blocking(move || -> Result<_> {
-            let prepared = prepare()?;
-            let bytes =
-                crate::write::append::write_parquet_bytes_with_props(props, bloom, &prepared)?;
-            let ranges = if collect_ranges {
-                Some(
-                    crate::metadata::table::column_stats::column_ranges_from_parquet_bytes(&bytes)?,
-                )
-            } else {
-                None
-            };
-            Ok((bytes, ranges))
-        })
-        .await
-        .map_err(|e| CoreError::Write(format!("write task panicked: {e}")))??;
+        let prepared = tokio::task::spawn_blocking(prepare)
+            .await
+            .map_err(|e| CoreError::Write(format!("write task panicked: {e}")))??;
+        let (bytes, ranges) = crate::write::append::write_parquet_bytes_with_props(
+            props,
+            bloom,
+            prepared,
+            collect_ranges,
+        )
+        .await?;
         let size = bytes.len() as i64;
         storage.put_file(&relative_path, bytes).await?;
         Ok(FileTaskOutput { size, ranges })
     })
 }
 
-/// A MOR log-file write task: encode the parquet payload on a blocking
-/// thread, wrap it into a `ParquetData` log block, then put.
+/// A MOR log-file write task: encode the parquet payload, wrap it into a
+/// `ParquetData` log block, then put.
 pub(crate) fn log_file_task(
     storage: std::sync::Arc<Storage>,
     props: parquet::file::properties::WriterProperties,
@@ -413,31 +408,28 @@ pub(crate) fn log_file_task(
     collect_ranges: bool,
 ) -> futures::future::BoxFuture<'static, Result<FileTaskOutput>> {
     Box::pin(async move {
-        let (block, ranges) = tokio::task::spawn_blocking(move || -> Result<_> {
-            let prepared = prepare()?;
-            let parquet =
-                crate::write::append::write_parquet_bytes_with_props(props, None, &prepared)?;
-            let ranges = if collect_ranges {
-                Some(
-                    crate::metadata::table::column_stats::column_ranges_from_parquet_bytes(
-                        &parquet,
-                    )?,
-                )
-            } else {
-                None
-            };
-            let block = LogFileWriter::write_log_block(
+        let prepared = tokio::task::spawn_blocking(prepare)
+            .await
+            .map_err(|e| CoreError::Write(format!("write task panicked: {e}")))??;
+        let (parquet, ranges) = crate::write::append::write_parquet_bytes_with_props(
+            props,
+            None,
+            prepared,
+            collect_ranges,
+        )
+        .await?;
+        let block = tokio::task::spawn_blocking(move || {
+            LogFileWriter::write_log_block(
                 BlockType::ParquetData,
                 HashMap::from([
                     (BlockMetadataKey::InstantTime, instant),
                     (BlockMetadataKey::Schema, schema_json),
                 ]),
                 &parquet,
-            );
-            Ok((block, ranges))
+            )
         })
         .await
-        .map_err(|e| CoreError::Write(format!("write task panicked: {e}")))??;
+        .map_err(|e| CoreError::Write(format!("write task panicked: {e}")))?;
         let size = block.len() as i64;
         storage.put_file(&relative_path, block).await?;
         Ok(FileTaskOutput { size, ranges })
