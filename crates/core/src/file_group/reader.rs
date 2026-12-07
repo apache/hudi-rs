@@ -28,6 +28,7 @@ use crate::error::CoreError::ReadFileSliceError;
 use crate::expr::filter::{
     Filter, SchemableFilter, filters_to_row_mask, validate_fields_against_schemas,
 };
+use crate::expr::variant::VariantScan;
 use crate::file_group::base_file::reader::{
     BaseFileReadOptions, BaseFileReader, create_base_file_reader,
 };
@@ -60,6 +61,7 @@ use std::sync::Arc;
 /// The reader that handles all read operations against a file group.
 #[derive(Clone)]
 pub struct FileGroupReader {
+    variant_scan: VariantScan,
     hudi_configs: Arc<HudiConfigs>,
     storage: Arc<Storage>,
     base_file_format: BaseFileFormatValue,
@@ -95,6 +97,12 @@ impl std::fmt::Debug for FileGroupReader {
 }
 
 impl FileGroupReader {
+    /// Configure typed Variant expressions for slices read by this reader.
+    pub fn with_variant_scan(mut self, scan: VariantScan) -> Self {
+        self.variant_scan = scan;
+        self
+    }
+
     /// Creates a new reader from base Hudi configs plus pre-split per-call
     /// overrides — Hudi configs and storage options live in separate maps so
     /// callers can't accidentally cross the streams.
@@ -126,6 +134,7 @@ impl FileGroupReader {
         let base_file_reader = Self::create_optional_base_file_reader(&storage, &format)?;
 
         Ok(Self {
+            variant_scan: VariantScan::default(),
             hudi_configs,
             storage,
             base_file_format: format,
@@ -195,6 +204,7 @@ impl FileGroupReader {
         let base_file_reader = Self::create_optional_base_file_reader(&storage, &format)?;
 
         Ok(Self {
+            variant_scan: VariantScan::default(),
             hudi_configs,
             storage,
             base_file_format: format,
@@ -459,26 +469,36 @@ impl FileGroupReader {
         &self,
         base_file_schema: Option<&arrow_schema::SchemaRef>,
         read_projection: &Option<Vec<String>>,
+        physical_variant: Option<&str>,
     ) -> Option<arrow_schema::Schema> {
         let table_schema = self.data_schema_override.as_ref()?;
         let base_file_schema = base_file_schema?;
 
-        let target = match read_projection {
-            None => arrow_schema::Schema::new(table_schema.fields().clone()),
-            Some(cols) => {
-                let fields: Vec<arrow_schema::FieldRef> = cols
-                    .iter()
-                    .filter_map(|name| {
-                        table_schema
-                            .field_with_name(name)
-                            .ok()
-                            .or_else(|| base_file_schema.field_with_name(name).ok())
-                            .map(|field| Arc::new(field.clone()))
-                    })
-                    .collect();
-                arrow_schema::Schema::new(fields)
-            }
+        let mut fields = match read_projection {
+            None => table_schema.fields().to_vec(),
+            Some(cols) => cols
+                .iter()
+                .filter_map(|name| {
+                    table_schema
+                        .column_with_name(name)
+                        .map(|(i, _)| table_schema.fields()[i].clone())
+                        .or_else(|| {
+                            base_file_schema
+                                .column_with_name(name)
+                                .map(|(i, _)| base_file_schema.fields()[i].clone())
+                        })
+                })
+                .collect(),
         };
+        // Keep the physical Variant for scalar extraction in both all-column and subset scans.
+        if let Some(name) = physical_variant
+            && let Some((index, field)) = base_file_schema.column_with_name(name)
+            && field.has_valid_extension_type::<parquet::variant::VariantType>()
+            && let Some(target) = fields.iter_mut().find(|f| f.name() == name)
+        {
+            *target = base_file_schema.fields()[index].clone();
+        }
+        let target = arrow_schema::Schema::new(fields);
 
         // Nothing to do when the base file already presents these columns
         // exactly as the table declares them — skip the per-batch pass entirely.
@@ -498,6 +518,8 @@ impl FileGroupReader {
                 .is_ok_and(|base| {
                     base.data_type() == field.data_type()
                         && base.is_nullable() == field.is_nullable()
+                        && (!field.has_valid_extension_type::<parquet::variant::VariantType>()
+                            || base.extension_type_name() == field.extension_type_name())
                 })
         });
         if unchanged { None } else { Some(target) }
@@ -900,7 +922,8 @@ impl FileGroupReader {
             .collect();
         let base_file_only = log_file_paths.is_empty() || options.is_read_optimized()?;
 
-        let merged = if self.serve_with_version_two(base_file_path, base_file_only)? {
+        let use_v2 = self.serve_with_version_two(base_file_path, base_file_only)?;
+        let merged = if use_v2 {
             // Read-optimized means the log files are not read at all, so hand the
             // engine none rather than letting it merge them. A slice with no log
             // files reduces to a base file read either way.
@@ -955,7 +978,24 @@ impl FileGroupReader {
             apply_commit_time_filter(&self.hudi_configs, merged)?
         };
 
-        apply_eager_options(&options, merged)
+        // The v1 merger rebuilds its output fields from their storage types, dropping
+        // the Variant extension. Restore the table's declared layout before extraction.
+        let merged = if !use_v2
+            && self.variant_scan.scalar.is_some()
+            && let Some(target) = self.stream_target_schema(
+                Some(&merged.schema()),
+                &self.read_projection(&options)?,
+                None,
+            ) {
+            crate::schema::batch_evolution::project_batch_to_schema(&merged, &Arc::new(target))?
+        } else {
+            merged
+        };
+        let batch = apply_eager_options(&options, merged)?;
+        match &self.variant_scan.scalar {
+            Some(scalar) => scalar.finish_batch(batch),
+            None => Ok(batch),
+        }
     }
 
     // =========================================================================
@@ -1117,42 +1157,40 @@ impl FileGroupReader {
     {
         self.refuse_bootstrap_skeleton(base_file_path)?;
         let options = self.resolve_read_options(options)?;
-        if options.is_read_optimized()? {
-            return self
-                .read_base_file_stream(base_file_path, &options, known_base_file_size)
-                .await;
-        }
-
         let log_file_paths: Vec<String> = log_file_paths
             .into_iter()
-            .map(|s| s.as_ref().to_string())
+            .map(|s| s.as_ref().to_owned())
             .collect();
-
-        if log_file_paths.is_empty() {
-            return self
-                .read_base_file_stream(base_file_path, &options, known_base_file_size)
-                .await;
-        }
-
-        // Both early returns above are base-file-only reads served by neither
-        // file group reader, so anything reaching here has log files to merge.
-        if self.serve_with_version_two(base_file_path, false)? {
-            return self
-                .stream_via_v2(
+        let (stream, already_projected) =
+            if log_file_paths.is_empty() || options.is_read_optimized()? {
+                (
+                    self.read_base_file_stream(base_file_path, &options, known_base_file_size)
+                        .await?,
+                    false,
+                )
+            } else if self.serve_with_version_two(base_file_path, false)? {
+                self.stream_via_v2(
                     base_file_path,
                     known_base_file_size,
                     log_file_paths,
                     &options,
                 )
-                .await;
+                .await?
+            } else {
+                let batch = self
+                    .read_file_slice_from_paths(base_file_path, log_file_paths, &options)
+                    .await?;
+                return Ok(Box::pin(futures::stream::once(async { Ok(batch) })));
+            };
+        if already_projected {
+            return Ok(stream);
         }
-
-        // Version 1's merge sorts and dedups whole batches at once, so it has
-        // no incremental form to stream: collect it and yield the one batch.
-        let batch = self
-            .read_file_slice_from_paths(base_file_path, log_file_paths, &options)
-            .await?;
-        Ok(Box::pin(futures::stream::once(async { Ok(batch) })))
+        Ok(match self.variant_scan.scalar.clone() {
+            Some(scalar) => crate::util::concurrency::map_batches_ordered(stream, move |batch| {
+                scalar.finish_batch(batch)
+            }),
+            None => stream,
+        })
     }
 
     /// Stream one merged slice through the merge-on-read reader.
@@ -1168,7 +1206,7 @@ impl FileGroupReader {
         known_base_file_size: Option<u64>,
         log_file_paths: Vec<String>,
         options: &ReadOptions,
-    ) -> Result<BoxStream<'static, Result<RecordBatch>>> {
+    ) -> Result<(BoxStream<'static, Result<RecordBatch>>, bool)> {
         let data_schema = self.resolved_data_schema(base_file_path).await?;
         if let Some(reason) = crate::file_group::reader_v2::adapter::refuse_reason(
             self.is_metadata_table(),
@@ -1186,7 +1224,7 @@ impl FileGroupReader {
         log::debug!("streaming '{base_file_path}' with file group reader version 2");
         let pushdown = self.filter_pushdown(options, &data_schema, !log_file_paths.is_empty());
         let requested_schema = self.v2_requested_schema(options, &data_schema)?;
-        let merged = crate::file_group::reader_v2::adapter::read_file_slice_stream(
+        let (merged, projected) = crate::file_group::reader_v2::adapter::read_file_slice_stream(
             self.v2_reader_configs(options)?,
             self.storage.clone(),
             base_file_path,
@@ -1197,6 +1235,16 @@ impl FileGroupReader {
             Some(data_schema),
             requested_schema,
             self.completion_gate_inputs.clone(),
+            self.variant_scan.scalar.clone().filter(|s| {
+                options
+                    .projection
+                    .as_ref()
+                    .is_none_or(|names| names.contains(&s.column))
+                    && !options
+                        .filters
+                        .iter()
+                        .any(|f| f.field.eq_ignore_ascii_case(&s.column))
+            }),
         )
         .await?;
 
@@ -1210,7 +1258,7 @@ impl FileGroupReader {
             let batch = apply_commit_time_filter(&hudi_configs, batch?)?;
             apply_eager_options(&options, batch)
         });
-        Ok(Box::pin(stream))
+        Ok((Box::pin(stream), projected))
     }
 
     /// Reads a base file as a stream of record batches.
@@ -1226,6 +1274,7 @@ impl FileGroupReader {
         options: &ReadOptions,
         known_file_size: Option<u64>,
     ) -> Result<BoxStream<'static, Result<RecordBatch>>> {
+        let physical_variant = self.variant_scan.projection().map(|(column, _)| column);
         let default_batch_size: usize = self
             .hudi_configs
             .get_or_default(HudiReadConfig::StreamBatchSize)
@@ -1282,7 +1331,11 @@ impl FileGroupReader {
                             read_options = read_options.with_projection(selectable);
                         }
                         *slot.lock().unwrap_or_else(|p| p.into_inner()) = self
-                            .stream_target_schema(Some(base_file_schema), &read_projection)
+                            .stream_target_schema(
+                                Some(base_file_schema),
+                                &read_projection,
+                                physical_variant,
+                            )
                             .map(Arc::new);
                         Ok(read_options)
                     }),
@@ -1294,7 +1347,7 @@ impl FileGroupReader {
                 read_options = read_options.with_projection(cols.clone());
             }
             *target_slot.lock().unwrap_or_else(|p| p.into_inner()) = self
-                .stream_target_schema(None, &read_projection)
+                .stream_target_schema(None, &read_projection, physical_variant)
                 .map(Arc::new);
             reader
                 .read_stream(&path, read_options)
@@ -1531,6 +1584,36 @@ mod tests {
 
     /// A filtered slice read reaches the parquet reader: with two rows per
     /// row group, a key filter fetches one row group of the file.
+    #[tokio::test]
+    async fn all_columns_keep_the_physical_variant_for_scalar_extraction() -> Result<()> {
+        use crate::expr::variant::TypedVariantPath;
+        use crate::table::Table;
+        let path = hudi_test::variant::variant_table_path("variant_shredded_cow");
+        let table = Table::new(path.to_str().unwrap()).await?;
+        let options = ReadOptions::new();
+        let file = table
+            .get_file_slices(&options)
+            .await?
+            .remove(0)
+            .base_file_relative_path()?
+            .unwrap();
+        let reader = table
+            .create_file_group_reader_with_options(None, std::iter::empty::<(&str, &str)>())
+            .await?
+            .with_variant_scan(VariantScan::default().with_projection(
+                "v",
+                TypedVariantPath::new("a", arrow_schema::DataType::Int32)?,
+            ));
+        let mut stream = reader.read_base_file_stream(&file, &options, None).await?;
+        let batch = stream.next().await.unwrap()?;
+        let schema = batch.schema();
+        assert!(schema.field_with_name("id").is_ok());
+        assert!(
+            matches!(schema.field_with_name("v")?.data_type(), arrow_schema::DataType::Struct(fields) if fields.find("typed_value").is_some())
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_filters_prune_row_groups_of_a_slice_read() {
         use crate::table::Table;

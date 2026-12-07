@@ -49,6 +49,7 @@ use crate::config::table::HudiTableConfig::PartitionFields;
 use crate::config::table::{BaseFileFormatValue, HudiTableConfig, TableTypeValue};
 use crate::error::CoreError;
 use crate::expr::filter::{Filter, validate_fields_against_schemas};
+use crate::expr::variant::VariantScan;
 use crate::file_group::base_file::BaseFile;
 use crate::file_group::file_slice::FileSlice;
 use crate::file_group::reader::FileGroupReader;
@@ -1867,14 +1868,29 @@ impl Table {
     /// Returns [`CoreError::Unsupported`] when the read reaches a file slice whose base file is
     /// still a METADATA_ONLY bootstrap skeleton.
     pub async fn read(&self, options: &ReadOptions) -> Result<Vec<RecordBatch>> {
+        self.read_with_variant(options, VariantScan::default())
+            .await
+    }
+
+    /// Read rows with typed Variant expressions and ordinary read options.
+    pub async fn read_with_variant(
+        &self,
+        options: &ReadOptions,
+        scan: VariantScan,
+    ) -> Result<Vec<RecordBatch>> {
+        self.validate_variant_projection(&scan).await?;
         let prepared = self.prepare_reader_options(options)?;
         match prepared.query_type()? {
-            QueryType::Snapshot => self.read_snapshot_inner(&prepared).await,
-            QueryType::Incremental => self.read_incremental_inner(&prepared).await,
+            QueryType::Snapshot => self.read_snapshot_inner(&prepared, scan).await,
+            QueryType::Incremental => self.read_incremental_inner(&prepared, scan).await,
         }
     }
 
-    async fn read_snapshot_inner(&self, prepared: &ReadOptions) -> Result<Vec<RecordBatch>> {
+    async fn read_snapshot_inner(
+        &self,
+        prepared: &ReadOptions,
+        scan: VariantScan,
+    ) -> Result<Vec<RecordBatch>> {
         let Some(timestamp) = prepared.end_timestamp() else {
             return Ok(Vec::new());
         };
@@ -1886,13 +1902,20 @@ impl Table {
         // The table's current schema, not the base file's: a base file written
         // before a column was widened or added would otherwise force the newer
         // records back into its own narrower shape.
-        let fg_reader = self.reader_for_read_path(prepared).await?;
+        let fg_reader = self
+            .reader_for_read_path(prepared)
+            .await?
+            .with_variant_scan(scan);
         let fg_options = self.options_for_file_group(prepared);
         self.read_file_slices_bounded(&fg_reader, &file_slices, &fg_options)
             .await
     }
 
-    async fn read_incremental_inner(&self, prepared: &ReadOptions) -> Result<Vec<RecordBatch>> {
+    async fn read_incremental_inner(
+        &self,
+        prepared: &ReadOptions,
+        scan: VariantScan,
+    ) -> Result<Vec<RecordBatch>> {
         let (Some(start), Some(end)) = (prepared.start_timestamp(), prepared.end_timestamp())
         else {
             return Ok(Vec::new());
@@ -1913,7 +1936,10 @@ impl Table {
         // The table's current schema, not the base file's: a base file written
         // before a column was widened or added would otherwise force the newer
         // records back into its own narrower shape.
-        let fg_reader = self.reader_for_read_path(prepared).await?;
+        let fg_reader = self
+            .reader_for_read_path(prepared)
+            .await?
+            .with_variant_scan(scan);
         let fg_options = self.options_for_file_group(prepared);
 
         self.read_file_slices_bounded(&fg_reader, &file_slices, &fg_options)
@@ -2027,18 +2053,40 @@ impl Table {
         &self,
         options: &ReadOptions,
     ) -> Result<futures::stream::BoxStream<'static, Result<RecordBatch>>> {
+        self.read_stream_with_variant(options, VariantScan::default())
+            .await
+    }
+
+    /// Stream rows with typed Variant expressions and ordinary read options.
+    pub async fn read_stream_with_variant(
+        &self,
+        options: &ReadOptions,
+        scan: VariantScan,
+    ) -> Result<futures::stream::BoxStream<'static, Result<RecordBatch>>> {
+        self.validate_variant_projection(&scan).await?;
         let prepared = self.prepare_reader_options(options)?;
         match prepared.query_type()? {
-            QueryType::Snapshot => self.read_snapshot_stream_inner(&prepared).await,
+            QueryType::Snapshot => self.read_snapshot_stream_inner(&prepared, scan).await,
             QueryType::Incremental => Err(CoreError::Unsupported(
                 "Streaming for incremental queries is not yet supported".to_string(),
             )),
         }
     }
 
+    async fn validate_variant_projection(&self, scan: &VariantScan) -> Result<()> {
+        if let Some((column, _)) = scan.projection() {
+            self.get_schema()
+                .await?
+                .field_with_name(column)?
+                .try_extension_type::<parquet::variant::VariantType>()?;
+        }
+        Ok(())
+    }
+
     async fn read_snapshot_stream_inner(
         &self,
         prepared: &ReadOptions,
+        scan: VariantScan,
     ) -> Result<futures::stream::BoxStream<'static, Result<RecordBatch>>> {
         use futures::stream::{self, StreamExt};
 
@@ -2059,34 +2107,25 @@ impl Table {
         // The table's current schema, not the base file's: a base file written
         // before a column was widened or added would otherwise force the newer
         // records back into its own narrower shape.
-        let fg_reader = self.reader_for_read_path(prepared).await?;
+        let fg_reader = self
+            .reader_for_read_path(prepared)
+            .await?
+            .with_variant_scan(scan);
 
         // Extract per-batch options. Keep `filters` so they apply at row-level too —
         // the upstream pruning already used them at file/partition level; applying at
         // row-level closes the gap for non-partition column filters. Strip filters
         // on dropped partition columns so they don't trigger FGR validation errors.
-        let fg_options_template = self.options_for_file_group(prepared);
-        let projection = fg_options_template.projection.clone();
-        let row_filters = fg_options_template.filters.clone();
-        // Carry batch_size in hudi_options if set; everything else (timestamps,
-        // query_type) is irrelevant to the per-slice FG-reader read.
-        let mut per_slice_hudi_options: HashMap<String, String> = HashMap::new();
-        if let Some(bs) = fg_options_template.batch_size()? {
-            per_slice_hudi_options.insert(
-                HudiReadConfig::StreamBatchSize.as_ref().to_string(),
-                bs.to_string(),
-            );
+        let mut fg_options = self.options_for_file_group(prepared);
+        let batch_size = fg_options.batch_size()?;
+        fg_options.hudi_options.clear();
+        if let Some(rows) = batch_size {
+            fg_options = fg_options.with_batch_size(rows)?;
         }
 
         let streams_iter = file_slices.into_iter().map(move |file_slice| {
             let fg_reader = fg_reader.clone();
-            let projection = projection.clone();
-            let row_filters = row_filters.clone();
-            let options = ReadOptions {
-                filters: row_filters,
-                projection,
-                hudi_options: per_slice_hudi_options.clone(),
-            };
+            let options = fg_options.clone();
             async move {
                 // Every await in a small slice's open can resolve without the
                 // task ever suspending — a cached base file's reads complete on
