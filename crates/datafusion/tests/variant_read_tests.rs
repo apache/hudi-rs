@@ -77,3 +77,117 @@ async fn test_shredded_variant_scan_matches_the_core_reader() {
         .unwrap();
     assert_eq!(variant_rows(&batches), expected);
 }
+
+#[tokio::test]
+async fn sql_extracts_and_filters_the_merged_variant() {
+    use arrow_array::cast::AsArray;
+    use hudi_datafusion::variant::register_variant_functions;
+    for name in ["variant_cow", "variant_mor_avro", "variant_mor_spark"] {
+        let root = variant_table_path(name);
+        let ctx = SessionContext::new();
+        register_variant_functions(&ctx);
+        ctx.register_table(
+            "vtable",
+            Arc::new(HudiDataSource::new(root.to_str().unwrap()).await.unwrap()),
+        )
+        .unwrap();
+        let frame = ctx.sql("SELECT variant_get_boolean(v, 'updated') AS updated FROM vtable WHERE variant_get_int64(v, 'new_field') = 123").await.unwrap();
+        let plan = displayable(frame.clone().create_physical_plan().await.unwrap().as_ref())
+            .indent(true)
+            .to_string();
+        assert!(plan.contains("variant_predicates=1"), "{plan}");
+        let result = frame.collect().await.unwrap();
+        let values: Vec<_> = result
+            .iter()
+            .flat_map(|b| b.column(0).as_boolean().iter())
+            .collect();
+        assert_eq!(values, vec![Some(true)], "{name}");
+    }
+}
+
+#[tokio::test]
+async fn sql_pushes_scalar_projection_into_shredded_cow_scan() {
+    use arrow_array::{cast::AsArray, types::Int32Type};
+    use hudi_datafusion::variant::register_variant_functions;
+    let context = SessionContext::new();
+    register_variant_functions(&context);
+    let root = variant_table_path("variant_shredded_cow");
+    context
+        .register_table(
+            "variants",
+            Arc::new(HudiDataSource::new(root.to_str().unwrap()).await.unwrap()),
+        )
+        .unwrap();
+
+    let frame = context
+        .sql(
+            "SELECT id, variant_get_int32(v, 'a') AS a FROM variants
+         WHERE variant_get_int32(v, 'a') = CAST(2 AS INT)",
+        )
+        .await
+        .unwrap();
+    let plan = displayable(frame.clone().create_physical_plan().await.unwrap().as_ref())
+        .indent(true)
+        .to_string();
+    assert!(
+        plan.contains("variant_projection=v") && plan.contains("variant_predicates=1"),
+        "{plan}"
+    );
+    let rows = frame.collect().await.unwrap();
+    let values: Vec<_> = rows
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_primitive::<Int32Type>()
+                .iter()
+                .zip(batch.column(1).as_primitive::<Int32Type>().iter())
+        })
+        .collect();
+    assert_eq!(values, [(Some(1), Some(2))]);
+
+    let frame = context
+        .sql("SELECT v, variant_get_int32(v, 'a') FROM variants")
+        .await
+        .unwrap();
+    let plan = displayable(frame.create_physical_plan().await.unwrap().as_ref())
+        .indent(true)
+        .to_string();
+    assert!(!plan.contains("variant_projection=v"), "{plan}");
+}
+
+#[tokio::test]
+async fn sql_keeps_negative_nan_comparison_in_datafusion() {
+    use hudi_datafusion::variant::register_variant_functions;
+    let ctx = SessionContext::new();
+    register_variant_functions(&ctx);
+    let root = variant_table_path("variant_shredded_cow");
+    ctx.register_table(
+        "t",
+        Arc::new(HudiDataSource::new(root.to_str().unwrap()).await.unwrap()),
+    )
+    .unwrap();
+    let query = ctx
+        .sql(
+            "SELECT id FROM t WHERE variant_get_double(v, '') > CAST('-NaN' AS DOUBLE) ORDER BY id",
+        )
+        .await
+        .unwrap();
+    let plan = displayable(query.clone().create_physical_plan().await.unwrap().as_ref())
+        .indent(true)
+        .to_string();
+    assert!(!plan.contains("variant_predicates="), "{plan}");
+    let result = query.collect().await.unwrap();
+    let ids: Vec<_> = result
+        .iter()
+        .flat_map(|b| {
+            use arrow_array::{cast::AsArray, types::Int32Type};
+            b.column(0)
+                .as_primitive::<Int32Type>()
+                .values()
+                .iter()
+                .copied()
+        })
+        .collect();
+    assert_eq!(ids, [4, 5]);
+}
