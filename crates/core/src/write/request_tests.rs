@@ -773,5 +773,5 @@ async fn test_partitioned_append_requests() {
         ]),
         "{report}"
     );
-    assert_eq!(serial_round_trips(&requests), 20, "{report}");
+    assert_eq!(serial_round_trips(&requests), 16, "{report}");
 }
