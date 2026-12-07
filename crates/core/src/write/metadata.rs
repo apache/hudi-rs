@@ -708,31 +708,6 @@ fn route_record_index_runs(
     (payloads, buckets)
 }
 
-#[cfg(test)]
-async fn detect_rli_num_file_groups(storage: &Storage) -> Result<usize> {
-    detect_num_file_groups(
-        storage,
-        MetadataPartitionType::RecordIndex.partition_name(),
-        RECORD_INDEX_FILE_ID_PREFIX,
-        DEFAULT_RLI_NUM_FILE_GROUPS,
-    )
-    .await
-}
-
-#[cfg(test)]
-async fn detect_num_file_groups(
-    storage: &Storage,
-    partition_name: &str,
-    file_id_prefix: &str,
-    default: usize,
-) -> Result<usize> {
-    // Committed slices only: an orphan HFile from a crashed writer must not
-    // change the shard modulus (it would diverge from what Java computes),
-    // and listing errors must propagate rather than silently changing it.
-    let slices = mdt_partition_latest_slices(storage, partition_name).await?;
-    shard_count_from_slices(&slices, file_id_prefix, default)
-}
-
 /// The shard modulus implied by a partition's committed slices: the number of
 /// distinct shard ids, or `default` when there are none.
 ///
@@ -2147,11 +2122,36 @@ mod tests {
         }
     }
 
+    /// The latest slices of `partition`, fencing bases by listing the MDT
+    /// timeline or, with `loaded`, with the timeline a metadata table handle
+    /// loads, as a write does.
+    async fn latest_slices_fenced_by(
+        storage: &Storage,
+        partition: &str,
+        loaded: bool,
+    ) -> Result<Vec<(String, Option<String>, Vec<String>)>> {
+        use crate::config::HudiConfigs;
+        use crate::config::table::HudiTableConfig;
+        if !loaded {
+            return mdt_partition_latest_slices(storage, partition).await;
+        }
+        let mdt_url = crate::storage::util::join_url_segments(&storage.base_url, &[METADATA_BASE])?;
+        let configs = std::sync::Arc::new(HudiConfigs::new([
+            (HudiTableConfig::BasePath, mdt_url.to_string()),
+            (HudiTableConfig::TableVersion, "8".to_string()),
+        ]));
+        let mdt_storage = Storage::new(std::sync::Arc::new(HashMap::new()), configs.clone())?;
+        let timeline =
+            crate::timeline::Timeline::new_from_storage(configs, mdt_storage, None).await?;
+        mdt_partition_latest_slices_fenced(storage, partition, Some(&timeline), None).await
+    }
+
     /// Fabricate an MDT partition dir plus a timeline whose completed
     /// instants are `committed`; base admission depends on the latter.
     async fn slices_for_with_timeline(
         files: &[&str],
         committed: &[&str],
+        loaded: bool,
     ) -> Result<Vec<(String, Option<String>, Vec<String>)>> {
         let dir = tempfile::tempdir().unwrap();
         let partition_dir = dir.path().join(".hoodie/metadata/column_stats");
@@ -2170,7 +2170,7 @@ mod tests {
         }
         let base_url = url::Url::from_directory_path(dir.path()).unwrap();
         let storage = Storage::new_with_base_url(base_url)?;
-        mdt_partition_latest_slices(storage.as_ref(), "column_stats").await
+        latest_slices_fenced_by(storage.as_ref(), "column_stats", loaded).await
     }
 
     async fn slices_for(files: &[&str]) -> Result<Vec<(String, Option<String>, Vec<String>)>> {
@@ -2183,6 +2183,7 @@ mod tests {
                 "00000000000000030",
                 "00000000000000040",
             ],
+            false,
         )
         .await
     }
@@ -2252,17 +2253,20 @@ mod tests {
         let base_url = url::Url::from_directory_path(dir.path()).unwrap();
         let storage = Storage::new_with_base_url(base_url).unwrap();
 
-        let slices = mdt_partition_latest_slices(storage.as_ref(), "column_stats")
-            .await
-            .unwrap();
-        assert_eq!(slices.len(), 1);
-        let (_, base, logs) = &slices[0];
-        assert!(
-            base.as_ref()
-                .unwrap()
-                .ends_with("col-stats-0000-0_0-0-0_00000000000000010.hfile")
-        );
-        assert_eq!(logs.len(), 1);
+        for loaded in [false, true] {
+            let slices = latest_slices_fenced_by(storage.as_ref(), "column_stats", loaded)
+                .await
+                .unwrap();
+            assert_eq!(slices.len(), 1, "loaded {loaded}");
+            let (_, base, logs) = &slices[0];
+            assert!(
+                base.as_ref().is_some_and(
+                    |base| base.ends_with("col-stats-0000-0_0-0-0_00000000000000010.hfile")
+                ),
+                "loaded {loaded}: {base:?}"
+            );
+            assert_eq!(logs.len(), 1, "loaded {loaded}");
+        }
     }
 
     #[test]
@@ -2302,53 +2306,77 @@ mod tests {
         }
     }
 
+    /// An HFile of a shard whose instant never completed on the metadata
+    /// timeline, as a crashed writer leaves, does not change the record
+    /// index's shard count, whether the count fences bases by listing the
+    /// metadata timeline or, in a write, with the metadata table it opened. A
+    /// table without the partition takes the default.
     #[tokio::test]
-    async fn test_detect_num_file_groups_ignores_uncommitted_shards() {
-        // An orphan HFile from a crashed writer must not change the shard
-        // modulus; only committed shards count, and an empty partition falls
-        // back to the caller's default.
+    async fn test_record_index_num_file_groups_ignores_uncommitted_shards() {
         let dir = tempfile::tempdir().unwrap();
+        let mut table = Table::create(dir.path().to_str().unwrap())
+            .with_table_name("t")
+            .with_record_key_fields(["id"])
+            .create()
+            .await
+            .unwrap();
         let partition_dir = dir.path().join(".hoodie/metadata/record_index");
-        std::fs::create_dir_all(&partition_dir).unwrap();
-        for name in [
-            "record-index-0000-0_0-0-0_00000000000000010.hfile",
-            "record-index-0001-0_0-0-0_00000000000000010.hfile",
-            "record-index-0002-0_0-0-0_00000000000000099.hfile", // orphan
-        ] {
-            std::fs::write(partition_dir.join(name), b"").unwrap();
-        }
-        let timeline_dir = dir.path().join(".hoodie/metadata/.hoodie/timeline");
-        std::fs::create_dir_all(&timeline_dir).unwrap();
+        let committed: std::collections::BTreeSet<String> = std::fs::read_dir(&partition_dir)
+            .unwrap()
+            .filter_map(|entry| {
+                let name = entry.unwrap().file_name().into_string().unwrap();
+                let shard = name
+                    .trim_start_matches('.')
+                    .strip_prefix(RECORD_INDEX_FILE_ID_PREFIX)?
+                    .get(..4)?;
+                Some(shard.to_string())
+            })
+            .collect();
+        assert!(!committed.is_empty());
         std::fs::write(
-            timeline_dir.join("00000000000000010_00000000000000010.deltacommit"),
-            b"{}",
+            partition_dir.join(format!(
+                "{}_0-0-0_29991231000000000.hfile",
+                record_index_file_id(committed.len())
+            )),
+            b"",
         )
         .unwrap();
-        let base_url = url::Url::from_directory_path(dir.path()).unwrap();
-        let storage = Storage::new_with_base_url(base_url).unwrap();
-        let shards = detect_num_file_groups(
-            storage.as_ref(),
-            MetadataPartitionType::RecordIndex.partition_name(),
-            "record-index-",
-            10,
-        )
-        .await
-        .unwrap();
-        assert_eq!(shards, 2, "orphan shard must not count");
+        assert_eq!(
+            record_index_num_file_groups_for_write(&table)
+                .await
+                .unwrap(),
+            committed.len()
+        );
+        table.reload_timeline_for_write().await.unwrap();
+        assert!(table.write_in_progress());
+        assert_eq!(
+            record_index_num_file_groups_for_write(&table)
+                .await
+                .unwrap(),
+            committed.len()
+        );
 
-        let empty = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(empty.path().join(".hoodie")).unwrap();
-        let base_url = url::Url::from_directory_path(empty.path()).unwrap();
-        let storage = Storage::new_with_base_url(base_url).unwrap();
-        let shards = detect_num_file_groups(
-            storage.as_ref(),
-            MetadataPartitionType::RecordIndex.partition_name(),
-            "record-index-",
-            10,
-        )
-        .await
-        .unwrap();
-        assert_eq!(shards, 10, "missing partition falls back to default");
+        let dir = tempfile::tempdir().unwrap();
+        let mut table = Table::create(dir.path().to_str().unwrap())
+            .with_table_name("t")
+            .with_record_key_fields(["id"])
+            .with_record_index_enabled(false)
+            .create()
+            .await
+            .unwrap();
+        assert_eq!(
+            record_index_num_file_groups_for_write(&table)
+                .await
+                .unwrap(),
+            DEFAULT_RLI_NUM_FILE_GROUPS
+        );
+        table.reload_timeline_for_write().await.unwrap();
+        assert_eq!(
+            record_index_num_file_groups_for_write(&table)
+                .await
+                .unwrap(),
+            DEFAULT_RLI_NUM_FILE_GROUPS
+        );
     }
 
     #[tokio::test]
@@ -2356,25 +2384,28 @@ mod tests {
         // A compaction HFile whose MDT .commit never completed (crash between
         // file write and commit) must not shadow the committed slice: the
         // older committed base stays active WITH its logs.
-        let slices = slices_for_with_timeline(
-            &[
-                "col-stats-0000-0_0-0-0_00000000000000010.hfile",
-                ".col-stats-0000-0_00000000000000020.log.1_0-0-0",
-                "col-stats-0000-0_0-1-0_00000000000000030.hfile",
-            ],
-            &["00000000000000010", "00000000000000020"],
-        )
-        .await
-        .unwrap();
-        assert_eq!(slices.len(), 1);
-        let (_, base, logs) = &slices[0];
-        assert!(
-            base.as_ref()
-                .unwrap()
-                .ends_with("col-stats-0000-0_0-0-0_00000000000000010.hfile"),
-            "committed base must stay active, got {base:?}"
-        );
-        assert_eq!(logs.len(), 1);
+        for loaded in [false, true] {
+            let slices = slices_for_with_timeline(
+                &[
+                    "col-stats-0000-0_0-0-0_00000000000000010.hfile",
+                    ".col-stats-0000-0_00000000000000020.log.1_0-0-0",
+                    "col-stats-0000-0_0-1-0_00000000000000030.hfile",
+                ],
+                &["00000000000000010", "00000000000000020"],
+                loaded,
+            )
+            .await
+            .unwrap();
+            assert_eq!(slices.len(), 1, "loaded {loaded}");
+            let (_, base, logs) = &slices[0];
+            assert!(
+                base.as_ref().is_some_and(
+                    |base| base.ends_with("col-stats-0000-0_0-0-0_00000000000000010.hfile")
+                ),
+                "loaded {loaded}: committed base must stay active, got {base:?}"
+            );
+            assert_eq!(logs.len(), 1, "loaded {loaded}");
+        }
     }
 
     /// Fencing bases with the metadata table's loaded timeline admits the same
@@ -2985,7 +3016,9 @@ mod tests {
         let mut mixed = entries.clone();
         mixed.extend(deletes.iter().cloned());
         let instant = "20240101000000001";
-        let num_groups = detect_rli_num_file_groups(storage.as_ref()).await.unwrap();
+        let num_groups = record_index_num_file_groups_for_write(&table)
+            .await
+            .unwrap();
         let stats = update_record_index(
             storage.as_ref(),
             instant,

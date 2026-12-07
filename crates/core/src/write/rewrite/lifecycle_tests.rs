@@ -1002,7 +1002,7 @@ async fn test_mor_delete_holds_at_most_parallelism_encoded_logs() {
 /// due.
 #[tokio::test]
 async fn test_compaction_beside_a_write_leaves_its_bookkeeping_due() {
-    use crate::storage::fault::BeforePutStore;
+    use crate::storage::fault::BeforeRequestStore;
     const KEEP: [(&str, &str); 2] = [
         ("hoodie.keep.min.commits", "2"),
         ("hoodie.keep.max.commits", "3"),
@@ -1056,7 +1056,7 @@ async fn test_compaction_beside_a_write_leaves_its_bookkeeping_due() {
         assert!(compactor.compact().await.unwrap().requested_time.is_some());
     });
     let storage = writer.file_system_view.storage.clone();
-    let store = BeforePutStore::new(
+    let store = BeforeRequestStore::before_put(
         storage.object_store.clone(),
         |path| !path.as_ref().contains("/.hoodie/"),
         compaction,
@@ -1091,7 +1091,7 @@ async fn test_compaction_beside_a_write_leaves_its_bookkeeping_due() {
 /// complete.
 #[tokio::test]
 async fn test_completed_write_count_moves_past_a_commit_put() {
-    use crate::storage::fault::BeforePutStore;
+    use crate::storage::fault::BeforeRequestStore;
     use std::sync::atomic::{AtomicU64, Ordering};
     let dir = tempfile::tempdir().unwrap();
     let mut table = Table::create(dir.path().to_str().unwrap())
@@ -1108,7 +1108,7 @@ async fn test_completed_write_count_moves_past_a_commit_put() {
     let during_put = Arc::new(AtomicU64::new(u64::MAX));
     let (count_in_put, seen) = (count.clone(), during_put.clone());
     let storage = table.file_system_view.storage.clone();
-    let store = BeforePutStore::new(
+    let store = BeforeRequestStore::before_put(
         storage.object_store.clone(),
         |path| path.as_ref().contains("/.hoodie/timeline/") && path.as_ref().ends_with(".commit"),
         Box::pin(async move { seen.store(count_in_put.load(Ordering::SeqCst), Ordering::SeqCst) }),
