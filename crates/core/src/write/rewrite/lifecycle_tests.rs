@@ -577,13 +577,13 @@ async fn test_failed_completion_put_keeps_written_files() {
     }
 }
 
-fn mdt_log_files(base: &std::path::Path) -> Vec<std::path::PathBuf> {
+fn mdt_files(base: &std::path::Path) -> Vec<std::path::PathBuf> {
     fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
         for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
             let path = entry.path();
             if path.is_dir() {
                 walk(&path, out);
-            } else if path.to_string_lossy().contains(".log.") {
+            } else {
                 out.push(path);
             }
         }
@@ -591,6 +591,13 @@ fn mdt_log_files(base: &std::path::Path) -> Vec<std::path::PathBuf> {
     let mut out = Vec::new();
     walk(&base.join(".hoodie/metadata"), &mut out);
     out
+}
+
+fn mdt_log_files(base: &std::path::Path) -> Vec<std::path::PathBuf> {
+    mdt_files(base)
+        .into_iter()
+        .filter(|path| path.to_string_lossy().contains(".log."))
+        .collect()
 }
 
 /// A write that fails while updating the metadata table leaves log files
@@ -653,6 +660,27 @@ async fn test_rollback_deletes_orphan_mdt_logs_of_incomplete_mdt_commit() {
             left.is_empty(),
             "{case}: orphan metadata logs survived: {left:?}"
         );
+        // Nor does the metadata delta commit the failed write fenced while it
+        // updated the partitions.
+        let metadata_timeline: Vec<String> =
+            std::fs::read_dir(dir.path().join(".hoodie/metadata/.hoodie/timeline"))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+                .collect();
+        let pending: Vec<&String> = metadata_timeline
+            .iter()
+            .filter(|name| name.ends_with(".requested") || name.ends_with(".inflight"))
+            .filter(|name| {
+                let instant = name.split('.').next().unwrap();
+                !metadata_timeline
+                    .iter()
+                    .any(|other| other.starts_with(&format!("{instant}_")))
+            })
+            .collect();
+        assert!(
+            pending.is_empty(),
+            "{case}: pending metadata instants survived: {pending:?}"
+        );
         assert_eq!(rows(&Table::new(uri).await.unwrap()).await, 3, "{case}");
     }
 }
@@ -713,7 +741,7 @@ async fn test_tag_location_on_a_handle_that_is_not_writing_reads_the_index_in_st
     assert_eq!(located(&fresh, &keys).await, ["b", "e"]);
 }
 
-/// A metadata update that fails while another metadata log put is in flight
+/// A metadata update that fails while another metadata table put is in flight
 /// waits for that put before the write reports the failure. Dropped, the put
 /// can land after the next write's rollback has listed what to remove, and
 /// stay behind as a log of an instant with no metadata commit.
@@ -730,7 +758,7 @@ async fn test_failed_metadata_update_leaves_no_put_in_flight() {
         fn(&str) -> bool,
         std::time::Duration,
     );
-    let cases: [Case; 3] = [
+    let cases: [Case; 4] = [
         (
             "files log beside a failed record index log",
             |path| path.contains(".hoodie/metadata/files/") && path.contains(".log."),
@@ -741,6 +769,15 @@ async fn test_failed_metadata_update_leaves_no_put_in_flight() {
             "column_stats log beside a failed partition_stats log",
             |path| path.contains(".hoodie/metadata/column_stats/") && path.contains(".log."),
             |path| path.contains(".hoodie/metadata/partition_stats/") && path.contains(".log."),
+            std::time::Duration::ZERO,
+        ),
+        (
+            "metadata fencing beside a failed files log",
+            |path| {
+                path.contains(".hoodie/metadata/.hoodie/timeline/")
+                    && path.ends_with(".deltacommit.requested")
+            },
+            |path| path.contains(".hoodie/metadata/files/") && path.contains(".log."),
             std::time::Duration::ZERO,
         ),
         // Keys `a` and `c` route to record index shards 7 and 9.
@@ -783,14 +820,14 @@ async fn test_failed_metadata_update_leaves_no_put_in_flight() {
             outer,
             storage.hudi_configs.clone(),
         );
-        let before = mdt_log_files(dir.path());
+        let before = mdt_files(dir.path());
         let result = table
             .upsert([batch(&[("a", "sf", 2, 11), ("c", "ny", 2, 30)])])
             .await;
         assert!(result.is_err(), "{case}: the faulted PUT must surface");
         assert!(!store.is_armed(), "{case}: the faulted PUT was not hit");
         assert!(
-            mdt_log_files(dir.path())
+            mdt_files(dir.path())
                 .iter()
                 .any(|path| !before.contains(path) && lands_late(&path.to_string_lossy())),
             "{case}: the write failed before the late put landed"

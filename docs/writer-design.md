@@ -91,7 +91,12 @@ each one once and overlaps the ones that do not depend on each other:
   (again only when another commit completed while the write began). A
   completed instant file is read once per table handle, kept once it reads
   as a whole Avro file, and the commit a write stores is not read back.
-- The metadata partitions are updated together.
+- An upsert looks its keys up in the record index and plans its file slices
+  together, while its instant is fenced. The fencing files are still stored
+  before any marker or data file.
+- The metadata partitions are updated together, while the metadata delta
+  commit's requested and inflight files are stored, so the completion section
+  stores only the two completed instants.
 - Archival and metadata compaction list a timeline only on the commit that
   makes one of them due, or when another instant, such as a compaction's
   beside the write, completed after the write listed its timelines.

@@ -223,15 +223,22 @@ async fn lookup_as_of(
 
     // Shards hold disjoint keys, so each is folded on its own and the maps
     // are combined afterwards, with the same fan-out ceiling as a table read.
-    let concurrency: usize = table
-        .hudi_configs
-        .get_or_default(HudiReadConfig::FileSliceReadConcurrency)
-        .into();
+    // A configured value above what a semaphore can hold is clamped to it.
+    let concurrency = usize::from(
+        table
+            .hudi_configs
+            .get_or_default(HudiReadConfig::FileSliceReadConcurrency),
+    )
+    .min(tokio::sync::Semaphore::MAX_PERMITS);
+    // The same ceiling holds for the log files of all shards together, which
+    // are read whole.
+    let log_reads = Arc::new(tokio::sync::Semaphore::new(concurrency.max(1)));
     let range = range.map(Arc::new);
     let per_shard = bounded_in_order(&touched, concurrency, |(predicate, base, logs)| {
         let storage = storage.clone();
         let hudi_configs = table.hudi_configs.clone();
         let range = range.clone();
+        let log_reads = log_reads.clone();
         let base_size = base.as_ref().and_then(|base| file_sizes.get(base).copied());
         let (predicate, base, logs) = (predicate.clone(), base.clone(), logs.clone());
         // Spawned so shards decode in parallel: `bounded_in_order` joins in one
@@ -240,8 +247,8 @@ async fn lookup_as_of(
         spawn_aborting(async move {
             let predicate: &KeyPredicate = &predicate;
             let matcher = predicate.matcher();
-            // The shard's logs are fetched while its base is read, up to
-            // `concurrency` at once, and folded in after it, in order.
+            // The shard's logs are fetched while its base is read, and folded
+            // in after it, in order.
             let scan_logs = async {
                 let (false, Some(range)) = (logs.is_empty(), range.as_deref()) else {
                     return Ok(Vec::new());
@@ -249,6 +256,7 @@ async fn lookup_as_of(
                 LogFileScanner::new(hudi_configs, storage.clone())
                     .with_key_predicate(Some(predicate.clone()))
                     .with_read_concurrency(concurrency)
+                    .with_read_permits(log_reads)
                     .scan_hfile_records(logs, range)
                     .await
             };
@@ -508,6 +516,45 @@ mod tests {
             .unwrap();
         assert_eq!(found.len(), keys.len());
         assert!(keys.iter().all(|k| found.contains_key(k)));
+    }
+
+    /// The largest accepted read concurrency still looks keys up.
+    #[tokio::test]
+    async fn test_lookup_with_maximum_read_concurrency() {
+        use arrow_array::{Int64Array, RecordBatch, StringArray};
+        use arrow_schema::{DataType, Field, Schema};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut table = Table::create(dir.path().to_str().unwrap())
+            .with_table_name("t")
+            .with_record_key_fields(["id"])
+            .create()
+            .await
+            .unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Utf8, false),
+            Field::new("value", DataType::Int64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(vec!["d"])),
+                Arc::new(Int64Array::from(vec![1])),
+            ],
+        )
+        .unwrap();
+        table.append([batch]).await.unwrap();
+
+        let max = usize::MAX.to_string();
+        let table = Table::new_with_options(
+            dir.path().to_str().unwrap(),
+            [("hoodie.read.file.slice.read.concurrency", max.as_str())],
+        )
+        .await
+        .unwrap();
+        let storage = table.file_system_view.storage.clone();
+        let found = lookup_record_index(&table, storage, &["d"]).await.unwrap();
+        assert!(found.contains_key("d"));
     }
 
     /// An error raised inside a shard's task fails the lookup.

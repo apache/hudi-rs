@@ -2057,16 +2057,32 @@ pub(crate) async fn write_metadata_commit(
     if partition_to_write_stats.values().all(|s| s.is_empty()) {
         return Ok(());
     }
-    let timeline = format!("{METADATA_BASE}/.hoodie/timeline");
+    fence_metadata_commit(storage, instant).await?;
+    complete_metadata_commit(storage, instant, partition_to_write_stats).await
+}
+
+/// The first half of [`write_metadata_commit`]: the requested and inflight
+/// files of the MDT deltacommit for one data instant.
+pub(crate) async fn fence_metadata_commit(storage: &Storage, instant: &str) -> Result<()> {
     crate::write::fence_timeline_instant(
         storage,
-        &timeline,
+        &format!("{METADATA_BASE}/.hoodie/timeline"),
         instant,
         Action::DeltaCommit,
         Vec::new(),
         crate::write::inflight_commit_metadata_bytes("UPSERT", true)?,
     )
-    .await?;
+    .await
+}
+
+/// The second half of [`write_metadata_commit`]: the completed MDT
+/// deltacommit of an instant [`fence_metadata_commit`] fenced.
+pub(crate) async fn complete_metadata_commit(
+    storage: &Storage,
+    instant: &str,
+    partition_to_write_stats: HashMap<String, Vec<HoodieWriteStat>>,
+) -> Result<()> {
+    let timeline = format!("{METADATA_BASE}/.hoodie/timeline");
     let metadata = HoodieCommitMetadata {
         version: Some(1),
         operation_type: Some("UPSERT".to_string()),
