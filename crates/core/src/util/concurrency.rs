@@ -146,7 +146,9 @@ where
 /// A group is taken from `groups` only when fewer than `window` groups are
 /// running or waiting to be appended, so whatever a group holds (its inputs,
 /// its jobs, its results) is alive for at most `window` groups at a time.
-/// `append` runs as a CPU job of its own. The first error is returned.
+/// `append` runs as a CPU job of its own. The first error is returned and
+/// jobs not yet started are dropped. A job already running when the call
+/// fails or is dropped runs to completion and holds its core until then.
 ///
 /// Outside a runtime the groups run in place, one after another.
 pub(crate) async fn run_cpu_job_groups<T, F, G, A>(
