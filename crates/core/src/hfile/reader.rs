@@ -1569,7 +1569,8 @@ impl HFileReader {
     /// Lookup records by keys and return as HFileRecords.
     ///
     /// Keys must be sorted in ascending order. This method efficiently
-    /// scans forward through the file to find matching keys.
+    /// scans forward through the file to find matching keys. When a key
+    /// appears more than once in the file, returns its last copy.
     ///
     /// Returns a vector of `(key, Option<HFileRecord>)` tuples where
     /// the Option is Some if the key was found.
@@ -1593,7 +1594,7 @@ impl HFileReader {
             let lookup = Utf8Key::new(*key);
             match self.seek_to(&lookup)? {
                 SeekResult::Found => {
-                    let record = self.get_record()?;
+                    let record = self.advance_to_last_copy(&lookup)?;
                     results.push((key.to_string(), record));
                 }
                 _ => {
@@ -1603,6 +1604,58 @@ impl HFileReader {
         }
 
         Ok(results)
+    }
+
+    /// Advance the cursor across any consecutive copies of `lookup_key` and
+    /// return the last one, leaving the cursor on that entry so a following
+    /// seek never has to move backward.
+    fn advance_to_last_copy(&mut self, lookup_key: &Utf8Key) -> Result<Option<HFileRecord>> {
+        let Some(mut last_kv) = self.get_key_value()? else {
+            return Ok(None);
+        };
+
+        while let (Some(block), Some(entry)) = (&self.current_block, &self.current_block_entry) {
+            let block_start = entry.offset as usize;
+            let current_offset = self.cursor.offset - block_start - BLOCK_HEADER_SIZE;
+            let next_offset = current_offset + last_kv.record_size();
+
+            if block.is_valid_offset(next_offset) {
+                let next_kv = block.read_key_value(next_offset);
+                if compare_keys(next_kv.key(), lookup_key) != std::cmp::Ordering::Equal {
+                    break;
+                }
+                self.cursor.offset = block_start + BLOCK_HEADER_SIZE + next_offset;
+                self.cursor.cached_kv = None;
+                last_kv = next_kv;
+                continue;
+            }
+
+            let Some(next_entry) = self.get_next_block_entry(entry) else {
+                break;
+            };
+            if compare_keys(&next_entry.first_key, lookup_key) == std::cmp::Ordering::Greater {
+                break;
+            }
+
+            let next_block = self.data_block(&next_entry)?;
+            if !next_block.is_valid_offset(0) {
+                break;
+            }
+            let first_kv = next_block.read_key_value(0);
+            if compare_keys(first_kv.key(), lookup_key) != std::cmp::Ordering::Equal {
+                break;
+            }
+
+            self.current_block = Some(next_block);
+            self.cursor.offset = next_entry.offset as usize + BLOCK_HEADER_SIZE;
+            self.current_block_entry = Some(next_entry);
+            self.cursor.cached_kv = None;
+            last_kv = first_kv;
+        }
+
+        let record = Self::key_value_to_record(&last_kv);
+        self.cursor.cached_kv = Some(last_kv);
+        Ok(Some(record))
     }
 
     /// Collect records matching a key prefix.
@@ -2377,6 +2430,44 @@ mod tests {
         assert_eq!(
             std::str::from_utf8(kv.value()).unwrap(),
             "hudi-value-000000005"
+        );
+    }
+
+    /// `lookup_records` returns the last copy of each duplicated key (matching
+    /// the record index lookup and log merge semantics, issue 1120). In the
+    /// HBase non-unique fixture each key has 21 entries (`hudi-value-N` then
+    /// `hudi-value-N_0`..`hudi-value-N_19`), so `_19` is the expected winner.
+    #[test]
+    fn test_non_unique_keys_lookup_records() {
+        let bytes = read_test_hfile("hudi_1_0_hbase_2_4_9_16KB_GZ_200_20_non_unique.hfile");
+        let mut reader = HFileReader::new(bytes).expect("Failed to create reader");
+
+        let keys = [
+            "hudi-key-000000000",
+            "hudi-key-000000005",
+            "hudi-key-000000005a",
+            "hudi-key-000000199",
+        ];
+        let results = reader.lookup_records(&keys).expect("Failed to lookup");
+
+        let values: Vec<(&str, Option<&str>)> = results
+            .iter()
+            .map(|(k, r)| {
+                (
+                    k.as_str(),
+                    r.as_ref()
+                        .map(|rec| std::str::from_utf8(rec.value()).unwrap()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            values,
+            vec![
+                ("hudi-key-000000000", Some("hudi-value-000000000_19")),
+                ("hudi-key-000000005", Some("hudi-value-000000005_19")),
+                ("hudi-key-000000005a", None),
+                ("hudi-key-000000199", Some("hudi-value-000000199_19")),
+            ]
         );
     }
 
@@ -3978,6 +4069,129 @@ mod key_pushdown_tests {
             assert_spanning_key_read_whole(&mut reader, &cells, &format!("{copies}")).await;
         }
         Ok(())
+    }
+
+    fn lookup_values(reader: &mut HFileReader, keys: &[&str]) -> Vec<(String, Option<String>)> {
+        reader
+            .lookup_records(keys)
+            .unwrap()
+            .into_iter()
+            .map(|(k, r)| {
+                let value = r.map(|rec| String::from_utf8(rec.value().to_vec()).unwrap());
+                (k, value)
+            })
+            .collect()
+    }
+
+    /// `lookup_records` returns the last copy of a duplicated key even when its
+    /// copies span several data blocks, aligning with the record index lookup
+    /// and log merge semantics (issue 1120). Also checks that repeated query
+    /// keys and absent keys after a duplicated key keep forward-seeking cleanly
+    /// whether the following key sits mid-block (even `copies`) or starts a new
+    /// block (odd `copies`).
+    #[test]
+    fn lookup_records_returns_last_copy_for_duplicated_key_spanning_blocks() {
+        for (copies, codec) in [2, 3, 5, 6, 7].into_iter().flat_map(|copies| {
+            [
+                (copies, CompressionCodec::None),
+                (copies, CompressionCodec::Gzip),
+            ]
+        }) {
+            let (bytes, _) = spanning_key_hfile_with(copies, codec);
+            let mut reader = HFileReader::new(bytes).unwrap();
+            let got = lookup_values(
+                &mut reader,
+                &[
+                    "key-0", "key-a", "key-b", "key-k", "key-k", "key-l", "key-m", "key-z",
+                ],
+            );
+            assert_eq!(
+                got,
+                vec![
+                    ("key-0".to_string(), None),
+                    ("key-a".to_string(), Some("v00".to_string())),
+                    ("key-b".to_string(), None),
+                    ("key-k".to_string(), Some(format!("v{copies:02}"))),
+                    ("key-k".to_string(), Some(format!("v{copies:02}"))),
+                    ("key-l".to_string(), None),
+                    ("key-m".to_string(), Some(format!("v{:02}", copies + 1))),
+                    ("key-z".to_string(), None),
+                ],
+                "copies={copies}, codec={codec:?}"
+            );
+        }
+    }
+
+    /// `lookup_records` returns the last copy when a multi-block duplicated key
+    /// sits at the very start or very end of the file, and within a single block
+    /// (issue 1120: last copy wins across all reader paths).
+    #[test]
+    fn lookup_records_returns_last_copy_at_file_boundaries_and_within_block() {
+        let cell_block_size = 2 * ("key-a".len() + "v00".len() + 21);
+
+        // Duplicated key at the start of the file, spanning 3 blocks.
+        let mut start_builder = crate::hfile::HFileBuilder::new(cell_block_size).splitting_keys();
+        for i in 1..=5 {
+            start_builder
+                .append(b"key-k", format!("v{i:02}").as_bytes())
+                .unwrap();
+        }
+        start_builder.append(b"key-m", b"v06").unwrap();
+        let bytes = start_builder.finish(BTreeMap::new()).unwrap();
+        assert_eq!(HFileTrailer::read(&bytes).unwrap().data_index_count, 3);
+        let mut reader = HFileReader::new(bytes).unwrap();
+        assert_eq!(
+            lookup_values(&mut reader, &["key-0", "key-k", "key-l", "key-m"]),
+            vec![
+                ("key-0".to_string(), None),
+                ("key-k".to_string(), Some("v05".to_string())),
+                ("key-l".to_string(), None),
+                ("key-m".to_string(), Some("v06".to_string())),
+            ]
+        );
+
+        // Duplicated key at the end of the file, spanning 3 blocks (no following block).
+        let mut end_builder = crate::hfile::HFileBuilder::new(cell_block_size).splitting_keys();
+        end_builder.append(b"key-a", b"v00").unwrap();
+        for i in 1..=5 {
+            end_builder
+                .append(b"key-k", format!("v{i:02}").as_bytes())
+                .unwrap();
+        }
+        let bytes = end_builder.finish(BTreeMap::new()).unwrap();
+        assert_eq!(HFileTrailer::read(&bytes).unwrap().data_index_count, 3);
+        let mut reader = HFileReader::new(bytes).unwrap();
+        assert_eq!(
+            lookup_values(&mut reader, &["key-a", "key-k", "key-k", "key-z"]),
+            vec![
+                ("key-a".to_string(), Some("v00".to_string())),
+                ("key-k".to_string(), Some("v05".to_string())),
+                ("key-k".to_string(), Some("v05".to_string())),
+                ("key-z".to_string(), None),
+            ]
+        );
+
+        // Duplicated key kept inside a single data block.
+        let mut single_builder = crate::hfile::HFileBuilder::new(1024);
+        single_builder.append(b"key-a", b"v00").unwrap();
+        for i in 1..=3 {
+            single_builder
+                .append(b"key-k", format!("v{i:02}").as_bytes())
+                .unwrap();
+        }
+        single_builder.append(b"key-m", b"v04").unwrap();
+        let bytes = single_builder.finish(BTreeMap::new()).unwrap();
+        assert_eq!(HFileTrailer::read(&bytes).unwrap().data_index_count, 1);
+        let mut reader = HFileReader::new(bytes).unwrap();
+        assert_eq!(
+            lookup_values(&mut reader, &["key-a", "key-k", "key-l", "key-m"]),
+            vec![
+                ("key-a".to_string(), Some("v00".to_string())),
+                ("key-k".to_string(), Some("v03".to_string())),
+                ("key-l".to_string(), None),
+                ("key-m".to_string(), Some("v04".to_string())),
+            ]
+        );
     }
 }
 
