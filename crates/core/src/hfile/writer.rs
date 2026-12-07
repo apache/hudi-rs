@@ -18,6 +18,7 @@
  */
 //! HFile v3 writer used by metadata table writes.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use prost::Message;
@@ -99,6 +100,11 @@ pub struct HFileBuilder {
     /// Lets a full block be cut between cells of one key, to build files with
     /// a key spanning blocks for reader tests.
     split_keys: bool,
+    /// Threads that compress the data blocks when the file is finished; with
+    /// one, each block is compressed as it fills.
+    compression_threads: usize,
+    /// Filled data blocks and their first keys, waiting to be compressed.
+    pending: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
 impl HFileBuilder {
@@ -117,6 +123,8 @@ impl HFileBuilder {
             total_uncompressed_bytes: 0,
             entry_count: 0,
             split_keys: false,
+            compression_threads: 1,
+            pending: Vec::new(),
         }
     }
 
@@ -124,6 +132,14 @@ impl HFileBuilder {
     #[cfg(test)]
     pub(crate) fn splitting_keys(mut self) -> Self {
         self.split_keys = true;
+        self
+    }
+
+    /// Compress the data blocks on up to `threads` threads when the file is
+    /// finished rather than one by one as they fill. The bytes written are
+    /// the same either way.
+    pub fn with_compression_threads(mut self, threads: usize) -> Self {
+        self.compression_threads = threads.max(1);
         self
     }
 
@@ -188,6 +204,12 @@ impl HFileBuilder {
         let Some(first_key) = self.first_key_of_block.take() else {
             return Ok(());
         };
+        if self.compression_threads > 1 && self.codec != CompressionCodec::None {
+            self.total_uncompressed_bytes += self.data.len() as u64;
+            self.pending
+                .push((std::mem::take(&mut self.data), first_key));
+            return Ok(());
+        }
         let offset = self.output.len() as u64;
         let block = write_block(
             HFileBlockType::Data,
@@ -208,6 +230,7 @@ impl HFileBuilder {
     /// Write the index, file info and trailer, returning the file's bytes.
     pub fn finish(mut self, mut file_info: BTreeMap<String, Vec<u8>>) -> Result<Vec<u8>> {
         self.flush_data_block()?;
+        self.write_pending_blocks()?;
         let mut output = std::mem::take(&mut self.output);
         // An empty file still carries a single empty data block, as readers
         // expect a data block before the load-on-open section.
@@ -339,6 +362,54 @@ fn push_structured_key(out: &mut Vec<u8>, content: &[u8]) -> crate::hfile::error
     Ok(())
 }
 
+impl HFileBuilder {
+    /// Compress the pending data blocks side by side, then write them in
+    /// order, each pointing back at the one before.
+    fn write_pending_blocks(&mut self) -> Result<()> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let pending = std::mem::take(&mut self.pending);
+        let codec = self.codec;
+        let per_thread = pending.len().div_ceil(self.compression_threads).max(1);
+        let compressed = std::thread::scope(|scope| {
+            let workers: Vec<_> = pending
+                .chunks(per_thread)
+                .map(|blocks| {
+                    scope.spawn(move || {
+                        blocks
+                            .iter()
+                            .map(|(data, _)| codec.compress(data).map(Cow::into_owned))
+                            .collect::<Result<Vec<_>>>()
+                    })
+                })
+                .collect();
+            let mut compressed = Vec::with_capacity(pending.len());
+            for worker in workers {
+                compressed.extend(worker.join().map_err(|_| {
+                    HFileError::InvalidFormat("HFile block compression panicked".to_string())
+                })??);
+            }
+            Ok::<_, HFileError>(compressed)
+        })?;
+        for ((data, first_key), compressed) in pending.into_iter().zip(compressed) {
+            let offset = self.output.len() as u64;
+            let block = frame_block(
+                HFileBlockType::Data,
+                data.len(),
+                &compressed,
+                self.last_data_block_offset,
+            )?;
+            let on_disk_size = u32::try_from(block.len())
+                .map_err(|_| HFileError::InvalidFormat("HFile block is too large".to_string()))?;
+            self.output.extend_from_slice(&block);
+            self.index.push((offset, on_disk_size, first_key));
+            self.last_data_block_offset = offset as i64;
+        }
+        Ok(())
+    }
+}
+
 fn write_block(
     block_type: HFileBlockType,
     data: &[u8],
@@ -346,6 +417,17 @@ fn write_block(
     codec: CompressionCodec,
 ) -> Result<Vec<u8>> {
     let compressed = codec.compress(data)?;
+    frame_block(block_type, data.len(), &compressed, previous_offset)
+}
+
+/// A block's header, `compressed` payload and checksum space, for a payload
+/// of `uncompressed_len` bytes before compression.
+fn frame_block(
+    block_type: HFileBlockType,
+    uncompressed_len: usize,
+    compressed: &[u8],
+    previous_offset: i64,
+) -> Result<Vec<u8>> {
     let checksum_bytes = (BLOCK_HEADER_SIZE + compressed.len()).div_ceil(BYTES_PER_CHECKSUM) * 4;
     let on_disk_size = compressed
         .len()
@@ -359,7 +441,7 @@ fn write_block(
             .to_be_bytes(),
     );
     block.extend_from_slice(
-        &i32::try_from(data.len())
+        &i32::try_from(uncompressed_len)
             .map_err(|_| HFileError::InvalidFormat("HFile block is too large".to_string()))?
             .to_be_bytes(),
     );
@@ -371,7 +453,7 @@ fn write_block(
             .map_err(|_| HFileError::InvalidFormat("HFile block is too large".to_string()))?
             .to_be_bytes(),
     );
-    block.extend_from_slice(&compressed);
+    block.extend_from_slice(compressed);
     block.resize(BLOCK_HEADER_SIZE + on_disk_size, 0);
     Ok(block)
 }
@@ -457,6 +539,71 @@ mod tests {
         let last = reader.records_in_block(&blocks[1], |_| true).unwrap();
         assert_eq!(last.len(), 1);
         assert_eq!(last[0].key_as_str(), Some("key-m"));
+    }
+
+    /// Compressing the blocks on several threads at the end writes the bytes
+    /// compressing each block as it fills writes, for any thread count, with
+    /// or without compression, including where runs of one key carry a block
+    /// past its size to the next key; the file reads back and seeks by block.
+    #[test]
+    fn test_compression_threads_write_the_bytes_of_one_block_at_a_time() {
+        // Every fiftieth key repeats forty times, about three blocks' worth.
+        let mut cells: Vec<(String, Vec<u8>)> = Vec::new();
+        for i in 0..400 {
+            let key = format!("key{i:04}");
+            let copies = if i % 50 == 7 { 40 } else { 1 };
+            for copy in 0..copies {
+                cells.push((key.clone(), format!("value-{key}-{copy}").into_bytes()));
+            }
+        }
+        let info = || BTreeMap::from([("schema".to_string(), b"s".to_vec())]);
+        let write = |codec: CompressionCodec, threads: usize| {
+            let mut builder = HFileBuilder::new(512)
+                .with_compression(codec)
+                .unwrap()
+                .with_compression_threads(threads);
+            for (key, value) in &cells {
+                builder.append(key.as_bytes(), value).unwrap();
+            }
+            builder.finish(info()).unwrap()
+        };
+        for codec in [CompressionCodec::Gzip, CompressionCodec::None] {
+            let expected = write(codec, 1);
+            for threads in [2, 3, 64] {
+                assert_eq!(
+                    write(codec, threads),
+                    expected,
+                    "{codec:?} on {threads} threads"
+                );
+            }
+            let trailer = crate::hfile::trailer::HFileTrailer::read(&expected).unwrap();
+            assert!(
+                trailer.data_index_count > 10,
+                "{}",
+                trailer.data_index_count
+            );
+            let mut reader = HFileReader::new(expected).unwrap();
+            for repeated in ["key0007", "key0207"] {
+                let blocks = reader.blocks_for_keys(&[repeated]);
+                assert_eq!(blocks.len(), 1, "{repeated}: {blocks:?}");
+                let copies = reader
+                    .records_in_block(&blocks[0], |key| key == repeated)
+                    .unwrap();
+                assert_eq!(copies.len(), 40, "{repeated}");
+            }
+            assert_eq!(reader.collect_records().unwrap().len(), cells.len());
+            let found = reader.lookup_records(&["key0123", "key0399"]).unwrap();
+            assert_eq!(found[0].1.as_ref().unwrap().value(), b"value-key0123-0");
+            assert_eq!(found[1].1.as_ref().unwrap().value(), b"value-key0399-0");
+        }
+        let empty = HFileBuilder::new(512)
+            .with_compression(CompressionCodec::Gzip)
+            .unwrap()
+            .with_compression_threads(4)
+            .finish(info())
+            .unwrap();
+        let mut reader = HFileReader::new(empty).unwrap();
+        assert!(reader.collect_records().unwrap().is_empty());
     }
 
     #[test]

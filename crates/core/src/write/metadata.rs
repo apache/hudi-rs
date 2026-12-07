@@ -118,20 +118,24 @@ fn encode_metadata_hfile(
             .map(|(key, value)| (key.as_bytes(), value.as_slice())),
         schema_json,
         codec,
+        1,
     )
 }
 
-/// [`encode_metadata_hfile`] for cells already in ascending key order.
+/// [`encode_metadata_hfile`] for cells already in ascending key order, its
+/// data blocks compressed on up to `compression_threads` threads.
 fn encode_sorted_metadata_hfile<'a>(
     cells: impl IntoIterator<Item = (&'a [u8], &'a [u8])>,
     schema_json: &str,
     codec: CompressionCodec,
+    compression_threads: usize,
 ) -> Result<Vec<u8>> {
     let hfile_error =
         |error: crate::hfile::HFileError| crate::error::CoreError::HFile(error.to_string());
     let mut builder = HFileBuilder::new(METADATA_HFILE_BLOCK_SIZE)
         .with_compression(codec)
-        .map_err(hfile_error)?;
+        .map_err(hfile_error)?
+        .with_compression_threads(compression_threads);
     for (key, value) in cells {
         builder.append(key, value).map_err(hfile_error)?;
     }
@@ -190,8 +194,15 @@ pub(crate) fn map_record_key_to_file_group_index(
     let mut h: i32 = 0;
     // Java's String.hashCode iterates UTF-16 code units (charAt), not Unicode
     // scalars; supplementary-plane keys must hash to the same shard as Java.
-    for unit in record_key.encode_utf16() {
-        h = h.wrapping_mul(31).wrapping_add(unit as i32);
+    // An ASCII byte is its own UTF-16 code unit, so ASCII keys skip decoding.
+    if record_key.is_ascii() {
+        for &byte in record_key.as_bytes() {
+            h = h.wrapping_mul(31).wrapping_add(i32::from(byte));
+        }
+    } else {
+        for unit in record_key.encode_utf16() {
+            h = h.wrapping_mul(31).wrapping_add(unit as i32);
+        }
     }
     (h.unsigned_abs() as usize) % num_file_groups
 }
@@ -557,7 +568,11 @@ pub async fn update_record_index(
     // Building a shard's blocks (sorting its keys, encoding the HFile) is
     // CPU-only, so up to one shard per core (and no more than `max_parallelism`)
     // is built on the blocking pool while finished shards are written, in shard
-    // order, and released.
+    // order, and released. With fewer shards than cores, each compresses its
+    // data blocks on its share of the cores.
+    let compression_threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .div_ceil(shards.len().clamp(1, parallelism));
     let mut builds = futures::stream::iter(shards)
         .map(|shard| {
             let puts = std::mem::take(&mut puts_by_shard[shard]);
@@ -566,9 +581,8 @@ pub async fn update_record_index(
             let schema_json = schema_json.clone();
             let instant = instant.to_string();
             tokio::task::spawn_blocking(move || -> Result<(usize, Vec<u8>, i64)> {
-                let mut cells: Vec<&(usize, String)> = puts.iter().flatten().collect();
-                // Stable: equal keys keep write order, and readers take the last.
-                cells.sort_by(|left, right| left.1.cmp(&right.1));
+                let cells: Vec<&(usize, String)> = puts.iter().flatten().collect();
+                let cells = sorted_by_key(&cells);
                 let mut log_bytes = Vec::new();
                 let mut num_writes = 0i64;
                 if !cells.is_empty() {
@@ -579,6 +593,7 @@ pub async fn update_record_index(
                             .map(|(run, key)| (key.as_bytes(), payloads[*run].as_slice())),
                         &schema_json,
                         codec,
+                        compression_threads,
                     )?;
                     log_bytes = LogFileWriter::write_log_block(
                         BlockType::HfileData,
@@ -625,6 +640,33 @@ pub async fn update_record_index(
         });
     }
     Ok(stats)
+}
+
+/// `cells` in ascending key order. Equal keys keep their order in `cells`,
+/// since readers take the last entry of a key.
+///
+/// Keys are compared by their first eight bytes held inline first, and only
+/// on a tie by the bytes behind the pointer, so most comparisons of a large
+/// shard stay in one array instead of loading two keys from the heap.
+fn sorted_by_key<'a>(cells: &[&'a (usize, String)]) -> Vec<&'a (usize, String)> {
+    fn prefix(key: &str) -> u64 {
+        let mut bytes = [0u8; 8];
+        let len = key.len().min(8);
+        bytes[..len].copy_from_slice(&key.as_bytes()[..len]);
+        u64::from_be_bytes(bytes)
+    }
+    let mut order: Vec<(u64, usize)> = cells
+        .iter()
+        .enumerate()
+        .map(|(index, (_, key))| (prefix(key), index))
+        .collect();
+    order.sort_unstable_by(|left, right| {
+        left.0
+            .cmp(&right.0)
+            .then_with(|| cells[left.1].1.as_bytes().cmp(cells[right.1].1.as_bytes()))
+            .then(left.1.cmp(&right.1))
+    });
+    order.into_iter().map(|(_, index)| cells[index]).collect()
 }
 
 /// Record keys routed to one record index shard, each tagged with the index
@@ -2001,6 +2043,72 @@ mod tests {
         }
         let got: Vec<&str> = got.iter().map(|r| r.key_as_str().unwrap()).collect();
         assert_eq!(got, keys);
+    }
+
+    /// The prefix-first sort orders keys as a stable sort by the whole key
+    /// does: keys shorter than the prefix, keys that end in or hold NUL bytes,
+    /// keys sharing their first eight bytes, non-ASCII keys, and repeated keys
+    /// (which keep their input order).
+    #[test]
+    fn test_sorted_by_key_matches_a_stable_sort_by_the_whole_key() {
+        let keys = [
+            "b",
+            "",
+            "a\0",
+            "a",
+            "abcdefgh2",
+            "abcdefgh1",
+            "abcdefgh",
+            "abcdefg\0x",
+            "abcdefg",
+            "\u{e9}t\u{e9}",
+            "zz",
+            "a",
+            "abcdefgh1",
+            "\u{1F600}",
+            "b\0\0",
+        ];
+        let cells: Vec<(usize, String)> = keys
+            .iter()
+            .enumerate()
+            .map(|(index, key)| (index, key.to_string()))
+            .collect();
+        let refs: Vec<&(usize, String)> = cells.iter().collect();
+        let mut expected = refs.clone();
+        expected.sort_by(|left, right| left.1.cmp(&right.1));
+        let sorted = sorted_by_key(&refs);
+        assert_eq!(sorted, expected);
+        assert!(sorted_by_key(&[]).is_empty());
+    }
+
+    /// Shards follow Java's `Math.abs(key.hashCode()) % n` for ASCII keys and
+    /// for keys with BMP and supplementary-plane characters alike; expected
+    /// shards are those of the Java hash codes in the comments.
+    #[test]
+    fn test_map_record_key_to_file_group_index_matches_java_hash_code() {
+        let cases = [
+            // "hello".hashCode() == 99162322
+            ("hello", 2, 0),
+            // -449777821
+            ("6f1c1b3e-8d0a-4b5e-9c1d-2a3b4c5d6e7f", 1, 3),
+            // 226791152
+            ("wr_order_number:7,wr_item_sk:9", 2, 0),
+            // 61901279: U+00E9, then U+1F600 as a surrogate pair, then 'k'
+            ("\u{e9}\u{1F600}k", 9, 6),
+        ];
+        for (key, shard_of_10, shard_of_7) in cases {
+            assert_eq!(
+                map_record_key_to_file_group_index(key, 10),
+                shard_of_10,
+                "{key}"
+            );
+            assert_eq!(
+                map_record_key_to_file_group_index(key, 7),
+                shard_of_7,
+                "{key}"
+            );
+        }
+        assert_eq!(map_record_key_to_file_group_index("hello", 1), 0);
     }
 
     #[test]
