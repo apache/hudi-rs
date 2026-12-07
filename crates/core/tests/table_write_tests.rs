@@ -2191,7 +2191,7 @@ async fn test_upsert_rejects_zero_lookup_concurrency_before_requesting_an_instan
             .append([batch(vec![("a", 1), ("b", 2)])])
             .await
             .unwrap();
-        let timeline_files = timeline_file_count(dir.path());
+        let before = timelines_and_markers(dir.path());
 
         let mut table = Table::new_with_options(
             dir.path().to_str().unwrap(),
@@ -2210,11 +2210,7 @@ async fn test_upsert_rejects_zero_lookup_concurrency_before_requesting_an_instan
                     .contains(HudiReadConfig::FileSliceReadConcurrency.as_ref()),
             "{table_type:?}: {err}"
         );
-        assert_eq!(
-            timeline_file_count(dir.path()),
-            timeline_files,
-            "{table_type:?}"
-        );
+        assert_eq!(timelines_and_markers(dir.path()), before, "{table_type:?}");
     }
 }
 

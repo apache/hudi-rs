@@ -322,6 +322,7 @@ pub async fn append_batches(
                 move || Ok(batches),
                 plan.base_file_path.clone(),
                 collect_ranges,
+                None,
             )
         })
         .collect();
@@ -437,6 +438,7 @@ pub async fn append_batches(
             record_index_inserts: Vec::new(),
             record_index_stats,
             column_stats: stats_updates,
+            metadata_commit_fenced: false,
             replaced_paths: Vec::new(),
         },
         &written_paths,

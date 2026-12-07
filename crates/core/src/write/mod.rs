@@ -35,6 +35,8 @@ pub mod lock;
 pub(crate) mod markers;
 pub(crate) mod metadata;
 mod metadata_compaction;
+#[cfg(test)]
+mod request_tests;
 mod rewrite;
 mod variant;
 pub use variant::AppendOptions;
@@ -284,6 +286,29 @@ pub(crate) async fn fence_timeline_instant(
     requested_bytes: Vec<u8>,
     inflight_bytes: Vec<u8>,
 ) -> Result<()> {
+    fence_timeline_instant_and(
+        storage,
+        timeline_dir,
+        timestamp,
+        action,
+        requested_bytes,
+        inflight_bytes,
+        async { Ok(()) },
+    )
+    .await
+}
+
+/// [`fence_timeline_instant`], running `beside` once the requested file is
+/// stored, while the inflight file is.
+pub(crate) async fn fence_timeline_instant_and(
+    storage: &Storage,
+    timeline_dir: &str,
+    timestamp: &str,
+    action: Action,
+    requested_bytes: Vec<u8>,
+    inflight_bytes: Vec<u8>,
+    beside: impl Future<Output = Result<()>>,
+) -> Result<()> {
     let requested = Instant::from_str(&format!("{}.{}.requested", timestamp, action.as_ref()))
         .map_err(|e| CoreError::Write(format!("invalid fencing instant: {e}")))?;
     let inflight = if action == Action::Commit {
@@ -301,13 +326,15 @@ pub(crate) async fn fence_timeline_instant(
             requested_bytes,
         )
         .await?;
-    storage
-        .put_file_if_absent(
-            &inflight.relative_path_with_base(timeline_dir)?,
-            inflight_bytes,
-        )
-        .await?;
-    Ok(())
+    let inflight_path = inflight.relative_path_with_base(timeline_dir)?;
+    // Both are awaited before a failure is reported, so neither put is
+    // dropped in flight to land behind a later rollback.
+    let (inflight, beside) = futures::join!(
+        storage.put_file_if_absent(&inflight_path, inflight_bytes),
+        beside
+    );
+    inflight?;
+    beside
 }
 
 /// Concurrent file-write tasks per write (optional
@@ -320,11 +347,7 @@ pub(crate) fn write_task_parallelism(table: &crate::table::Table) -> usize {
         .get("hoodie.write.task.parallelism")
         .and_then(|v| v.parse().ok())
         .filter(|n: &usize| *n >= 1)
-        .unwrap_or_else(|| {
-            2 * std::thread::available_parallelism()
-                .map(std::num::NonZeroUsize::get)
-                .unwrap_or(4)
-        })
+        .unwrap_or_else(|| 2 * crate::util::concurrency::available_cores())
 }
 
 /// Run write tasks with bounded concurrency on the runtime's worker threads;
@@ -359,13 +382,32 @@ pub(crate) async fn run_write_tasks<T: Send + 'static>(
 }
 
 /// Output of one parquet base-file or log-file write task.
+#[derive(Clone)]
 pub(crate) struct FileTaskOutput {
     pub size: i64,
     /// Footer column ranges when column_stats collection was requested.
     pub ranges: Option<Vec<crate::metadata::table::column_stats::ColumnRangeStats>>,
 }
 
-/// A base-file write task: encode, then put.
+/// What a file write task waits for and reports between encoding its file
+/// and putting it.
+pub(crate) struct BeforePut {
+    /// The write's markers, stored before the put starts.
+    pub markers: markers::MarkersGate,
+    /// Sent the file's size and column ranges once it is encoded.
+    pub encoded: Option<futures::channel::oneshot::Sender<FileTaskOutput>>,
+}
+
+impl BeforePut {
+    async fn ready(self, output: &FileTaskOutput) -> Result<()> {
+        if let Some(encoded) = self.encoded {
+            let _ = encoded.send(output.clone());
+        }
+        self.markers.stored().await
+    }
+}
+
+/// A base-file write task: encode, then put after `before_put`, when given.
 pub(crate) fn parquet_file_task(
     storage: std::sync::Arc<Storage>,
     props: parquet::file::properties::WriterProperties,
@@ -373,6 +415,7 @@ pub(crate) fn parquet_file_task(
     prepare: impl FnOnce() -> Result<Vec<arrow_array::RecordBatch>> + Send + 'static,
     relative_path: String,
     collect_ranges: bool,
+    before_put: Option<BeforePut>,
 ) -> futures::future::BoxFuture<'static, Result<FileTaskOutput>> {
     Box::pin(async move {
         let prepared = tokio::task::spawn_blocking(prepare)
@@ -385,14 +428,21 @@ pub(crate) fn parquet_file_task(
             collect_ranges,
         )
         .await?;
-        let size = bytes.len() as i64;
+        let output = FileTaskOutput {
+            size: bytes.len() as i64,
+            ranges,
+        };
+        if let Some(before_put) = before_put {
+            before_put.ready(&output).await?;
+        }
         storage.put_file(&relative_path, bytes).await?;
-        Ok(FileTaskOutput { size, ranges })
+        Ok(output)
     })
 }
 
 /// A MOR log-file write task: encode the parquet payload, wrap it into a
-/// `ParquetData` log block, then put.
+/// `ParquetData` log block, then put after `before_put`, when given.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn log_file_task(
     storage: std::sync::Arc<Storage>,
     props: parquet::file::properties::WriterProperties,
@@ -401,6 +451,7 @@ pub(crate) fn log_file_task(
     instant: String,
     schema_json: String,
     collect_ranges: bool,
+    before_put: Option<BeforePut>,
 ) -> futures::future::BoxFuture<'static, Result<FileTaskOutput>> {
     Box::pin(async move {
         let prepared = tokio::task::spawn_blocking(prepare)
@@ -425,22 +476,38 @@ pub(crate) fn log_file_task(
         })
         .await
         .map_err(|e| CoreError::Write(format!("write task panicked: {e}")))?;
-        let size = block.len() as i64;
+        let output = FileTaskOutput {
+            size: block.len() as i64,
+            ranges,
+        };
+        if let Some(before_put) = before_put {
+            before_put.ready(&output).await?;
+        }
         storage.put_file(&relative_path, block).await?;
-        Ok(FileTaskOutput { size, ranges })
+        Ok(output)
     })
 }
 
 /// Completion-side bookkeeping, run inside the second critical section after
-/// the action completes: marker cleanup, then archival of the data and MDT
-/// timelines (user design; Java archives post-commit outside the lock).
+/// the action completes: archival of the data timeline (user design; Java
+/// archives post-commit outside the lock). The caller deletes the write's
+/// markers.
+///
+/// `listed_at_start` says the handle listed its timeline as this write began
+/// and nothing but the write has added to it since, which holds for a write
+/// and not for a compaction that ran beside writes.
 pub(crate) async fn post_complete_bookkeeping(
     table: &crate::table::Table,
     storage: &Storage,
-    instant: &str,
+    listed_at_start: bool,
 ) -> Result<()> {
-    markers::delete_marker_dir(storage, instant).await;
     let (min_keep, max_keep) = archival::validated_keep_range(&table.hudi_configs)?;
+    // Archival starts past `max_keep` completed commits. The write listed
+    // the timeline when it began and has added one commit, so with fewer
+    // than `max_keep` listed there is nothing to archive and no need to list.
+    if listed_at_start && table.timeline.completed_commits.len() < max_keep {
+        return Ok(());
+    }
     // Not held behind the latest MDT compaction as Java's archiver is: an
     // archived instant's MDT log blocks stay valid through its MDT
     // deltacommit, which the MDT keeps active until a compaction covers it.
@@ -608,6 +675,10 @@ pub(crate) struct MetadataTableUpdates {
     /// `record_index` and `record_index_inserts`.
     pub record_index_stats: Option<Vec<crate::metadata::commit::HoodieWriteStat>>,
     pub column_stats: Vec<metadata::StatsFileUpdate>,
+    /// Whether the metadata delta commit was fenced with the data instant
+    /// (see [`metadata::fences_metadata_commit_with_instant`]), so completing
+    /// the write stores only its completed file.
+    pub metadata_commit_fenced: bool,
     /// Base files this write replaced or rewrote. The column stats update
     /// leaves them out of its partition_stats scan; they stay listed in the
     /// `files` partition until clean, like Java, because readers exclude
@@ -737,79 +808,181 @@ pub(crate) async fn complete_write(
     action: Action,
     commit_bytes: Vec<u8>,
     schema: &arrow_schema::Schema,
-    mut updates: MetadataTableUpdates,
+    updates: MetadataTableUpdates,
     written_paths: &[String],
 ) -> Result<CompletedWrite> {
+    let updated = match update_metadata_table(table, instant, schema, updates).await {
+        Ok(updated) => updated,
+        Err(error) => {
+            for path in written_paths {
+                let _ = table.file_system_view.storage.delete_file(path).await;
+            }
+            return Err(error);
+        }
+    };
+    complete_updated_write(table, instant, action, commit_bytes, updated, written_paths).await
+}
+
+/// The metadata table partitions a write has updated, for its delta commit.
+pub(crate) struct UpdatedMetadataTable {
+    stats: HashMap<String, Vec<crate::metadata::commit::HoodieWriteStat>>,
+    index_definitions: Option<metadata::IndexDefinitionsUpdate>,
+    codec: crate::hfile::CompressionCodec,
+    fences_metadata_commit: bool,
+    fenced_with_instant: bool,
+}
+
+/// The first half of [`complete_write`]: the metadata table partition
+/// updates. A write may run them beside its data file puts once it knows what
+/// it writes, since the metadata delta commit, completed only after both,
+/// keeps them from every reader until then.
+pub(crate) async fn update_metadata_table(
+    table: &crate::table::Table,
+    instant: &str,
+    schema: &arrow_schema::Schema,
+    mut updates: MetadataTableUpdates,
+) -> Result<UpdatedMetadataTable> {
     let storage = table.file_system_view.storage.clone();
     // Resolved once so every metadata HFile of this write, compaction
     // included, uses one codec; validate_for_write rejected a bad value before
     // the write started.
     let codec = metadata::metadata_hfile_codec_for(table)?;
     let mut mdt_stats = HashMap::new();
+    let mut index_definitions = None;
+    // A write that added files to the table has a files partition update, so
+    // its metadata delta commit is fenced while the partitions are updated,
+    // unless it was fenced with the data instant.
+    let fenced_with_instant = updates.metadata_commit_fenced && table.is_metadata_table_enabled();
+    let fences_metadata_commit =
+        table.is_metadata_table_enabled() && !fenced_with_instant && !updates.files.is_empty();
     if table.is_metadata_table_enabled() {
-        let mdt_result = async {
-            if !updates.files.is_empty() {
-                mdt_stats.insert(
-                    "files".to_string(),
-                    metadata::update_files_partition_entries(
-                        storage.as_ref(),
-                        instant,
-                        &updates.files,
-                        codec,
-                    )
-                    .await?,
-                );
+        // Each partition's update reads and writes only its own partition, so
+        // the three run together.
+        let record_index_entries = std::mem::take(&mut updates.record_index);
+        let record_index_inserts = std::mem::take(&mut updates.record_index_inserts);
+        let record_index_stats = updates.record_index_stats.take();
+        let files = async {
+            if updates.files.is_empty() {
+                return Ok(None);
             }
-            if let Some(stats) = updates.record_index_stats.take() {
-                if !stats.is_empty() {
-                    mdt_stats.insert("record_index".to_string(), stats);
-                }
-            } else if crate::index::is_record_index_enabled(table)
-                && (!updates.record_index.is_empty() || !updates.record_index_inserts.is_empty())
+            metadata::update_files_partition_entries(
+                storage.as_ref(),
+                instant,
+                &updates.files,
+                codec,
+            )
+            .await
+            .map(Some)
+        };
+        let record_index = async {
+            // An append built its record index while its data files were put.
+            if let Some(stats) = record_index_stats {
+                return Ok(stats);
+            }
+            if !crate::index::is_record_index_enabled(table)
+                || (record_index_entries.is_empty() && record_index_inserts.is_empty())
             {
-                let stats = metadata::update_record_index(
-                    storage.as_ref(),
-                    instant,
-                    std::mem::take(&mut updates.record_index),
-                    std::mem::take(&mut updates.record_index_inserts),
-                    metadata::record_index_num_file_groups_for_write(table).await?,
-                    write_task_parallelism(table),
-                    codec,
-                )
-                .await?;
-                if !stats.is_empty() {
-                    mdt_stats.insert("record_index".to_string(), stats);
-                }
+                return Ok(Vec::new());
             }
-            if metadata::is_column_stats_enabled(table) && !updates.column_stats.is_empty() {
-                let stats = metadata::update_column_stats_partitions(
-                    table,
-                    instant,
-                    &updates.column_stats,
-                    schema,
-                    &updates.replaced_paths,
-                    codec,
-                )
-                .await?;
-                mdt_stats.extend(stats);
+            metadata::update_record_index(
+                storage.as_ref(),
+                instant,
+                record_index_entries,
+                record_index_inserts,
+                metadata::record_index_num_file_groups_for_write(table).await?,
+                write_task_parallelism(table),
+                codec,
+            )
+            .await
+        };
+        let column_stats = async {
+            if !metadata::is_column_stats_enabled(table) || updates.column_stats.is_empty() {
+                return Ok((HashMap::new(), None));
             }
-            Ok::<(), CoreError>(())
+            metadata::update_column_stats_partitions(
+                table,
+                instant,
+                &updates.column_stats,
+                schema,
+                &updates.replaced_paths,
+                codec,
+            )
+            .await
+        };
+        let fence_metadata_commit = async {
+            if fences_metadata_commit {
+                metadata::fence_metadata_commit(storage.as_ref(), instant).await?;
+            }
+            Ok::<_, CoreError>(())
+        };
+        // Every update is awaited before a failure is reported: a put that
+        // is dropped while in flight can still land, after the rollback of
+        // this write has listed what to remove.
+        let (files, record_index, column_stats, fenced) =
+            futures::join!(files, record_index, column_stats, fence_metadata_commit);
+        let updated = (|| {
+            fenced?;
+            Ok::<_, CoreError>((files?, record_index?, column_stats?))
+        })();
+        let (files, record_index, (column_stats, column_stats_definitions)) = updated?;
+        index_definitions = column_stats_definitions;
+        if let Some(files) = files {
+            mdt_stats.insert("files".to_string(), files);
         }
-        .await;
-        if let Err(error) = mdt_result {
-            for path in written_paths {
-                let _ = storage.delete_file(path).await;
-            }
-            return Err(error);
+        if !record_index.is_empty() {
+            mdt_stats.insert("record_index".to_string(), record_index);
         }
+        mdt_stats.extend(column_stats);
     }
+    Ok(UpdatedMetadataTable {
+        stats: mdt_stats,
+        index_definitions,
+        codec,
+        fences_metadata_commit,
+        fenced_with_instant,
+    })
+}
 
+/// The second half of [`complete_write`], after [`update_metadata_table`]:
+/// the index definitions, then under the lock the metadata delta commit, the
+/// completed data instant and post-commit bookkeeping, then a reload of this
+/// handle's timeline.
+pub(crate) async fn complete_updated_write(
+    table: &mut crate::table::Table,
+    instant: &str,
+    action: Action,
+    commit_bytes: Vec<u8>,
+    updated: UpdatedMetadataTable,
+    written_paths: &[String],
+) -> Result<CompletedWrite> {
+    let storage = table.file_system_view.storage.clone();
+    let UpdatedMetadataTable {
+        stats: mdt_stats,
+        index_definitions,
+        codec,
+        fences_metadata_commit,
+        fenced_with_instant,
+    } = updated;
+    if let Some(index_definitions) = index_definitions
+        && let Err(error) = index_definitions.put(storage.as_ref()).await
+    {
+        for path in written_paths {
+            let _ = storage.delete_file(path).await;
+        }
+        return Err(error);
+    }
     let lock = lock::lock_provider_for(table);
     let critical_section = lock.lock().await?;
-    if table.is_metadata_table_enabled()
-        && let Err(error) =
+    let metadata_commit = async {
+        if fences_metadata_commit || fenced_with_instant {
+            metadata::complete_metadata_commit(storage.as_ref(), instant, mdt_stats).await
+        } else if table.is_metadata_table_enabled() {
             metadata::write_metadata_commit(storage.as_ref(), instant, mdt_stats).await
-    {
+        } else {
+            Ok(())
+        }
+    };
+    if let Err(error) = metadata_commit.await {
         for path in written_paths {
             let _ = storage.delete_file(path).await;
         }
@@ -822,21 +995,56 @@ pub(crate) async fn complete_write(
     };
     let completed = Instant::new_completed(instant.to_string(), action, completion.clone())?;
     let commit_relative_path = completed.relative_path_with_base(&append::timeline_dir(table))?;
-    storage
-        .put_file_if_absent(&commit_relative_path, commit_bytes)
-        .await?;
-    // The commit is durable; bookkeeping retries on the next write.
-    if let Err(error) = post_complete_bookkeeping(table, storage.as_ref(), instant).await {
-        log::warn!("post-commit bookkeeping for {instant} failed: {error}");
+    let commit_bytes = bytes::Bytes::from(commit_bytes);
+    // Counted before the put, which can land and still report a failure, and
+    // again after it, so a write that read the count while the put was under
+    // way, and may have listed without this commit, finds it moved on.
+    let completed_writes = lock::completed_write_count(table);
+    let completed_before = completed_writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let put = storage
+        .put_file_if_absent(&commit_relative_path, commit_bytes.clone())
+        .await;
+    completed_writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    put?;
+    // The commit is durable, so nothing from here on fails the write. The
+    // next plan reads this commit for the table schema.
+    if let Err(error) = table
+        .timeline
+        .keep_written_instant_file(&completed, commit_bytes)
+    {
+        log::warn!("keeping the commit file of {instant} failed: {error}");
     }
-    // Under the lock: a compaction instant minted here sorts above every
-    // metadata log block written so far and below every one written later.
-    if let Err(error) = metadata_compaction::compact_metadata_table_if_needed(table, codec).await {
-        log::warn!("metadata table compaction after {instant} failed: {error}");
-    }
-    drop(critical_section);
+    // A compaction completes as a `commit` on a merge-on-read table, and may
+    // have run beside this process's writes, so what its handle listed when
+    // it started does not tell whether archival or metadata compaction is due.
+    // Nor does a write's listing once another handle, such as a compaction
+    // running beside the write, has completed an instant after it.
+    let listed_at_start = !(completed.action == Action::Commit && table.is_mor())
+        && table.completed_writes_before_listing == Some(completed_before);
+    // Bookkeeping retries on the next write. The write's markers, which
+    // nothing below reads, are deleted meanwhile.
+    let bookkeeping = async {
+        if let Err(error) =
+            post_complete_bookkeeping(table, storage.as_ref(), listed_at_start).await
+        {
+            log::warn!("post-commit bookkeeping for {instant} failed: {error}");
+        }
+        // Under the lock: a compaction instant minted here sorts above every
+        // metadata log block written so far and below every one written later.
+        if !(listed_at_start && metadata_compaction::metadata_compaction_not_due(table))
+            && let Err(error) =
+                metadata_compaction::compact_metadata_table_if_needed(table, codec).await
+        {
+            log::warn!("metadata table compaction after {instant} failed: {error}");
+        }
+        drop(critical_section);
 
-    let _ = table.timeline.reload_completed_commits().await;
+        let _ = table.timeline.reload_completed_commits().await;
+    };
+    futures::join!(
+        markers::delete_written_markers(storage.as_ref(), instant),
+        bookkeeping
+    );
     table.clear_read_caches();
     Ok(CompletedWrite {
         completion_time: completion,
