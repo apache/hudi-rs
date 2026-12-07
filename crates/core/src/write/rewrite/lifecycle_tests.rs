@@ -1197,3 +1197,120 @@ async fn test_completed_write_count_moves_past_a_commit_put() {
         count.load(Ordering::SeqCst)
     );
 }
+
+/// A write fences its metadata delta commit once its data instant is
+/// requested, the requested file before the inflight one, so a crash between
+/// the two leaves a lone metadata requested file beside the pending data
+/// instant. The next write rolls both back.
+#[tokio::test]
+async fn test_rollback_removes_a_lone_metadata_requested_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let mut table = Table::create(uri)
+        .with_table_name("t")
+        .with_record_key_fields(["id"])
+        .with_ordering_fields(["ts"])
+        .create()
+        .await
+        .unwrap();
+    table
+        .append([batch(&[("a", "sf", 1, 10), ("b", "ny", 1, 20)])])
+        .await
+        .unwrap();
+
+    let failed = crate::write::append::generate_instant_time().await;
+    let storage = table.file_system_view.storage.clone();
+    for name in [
+        format!(".hoodie/timeline/{failed}.commit.requested"),
+        format!(".hoodie/timeline/{failed}.inflight"),
+        format!(".hoodie/metadata/.hoodie/timeline/{failed}.deltacommit.requested"),
+    ] {
+        storage.put_file(&name, Vec::<u8>::new()).await.unwrap();
+    }
+
+    let mut fresh = Table::new(uri).await.unwrap();
+    fresh.append([batch(&[("d", "ny", 3, 40)])]).await.unwrap();
+    for timeline in [".hoodie/timeline", ".hoodie/metadata/.hoodie/timeline"] {
+        let left: Vec<String> = std::fs::read_dir(dir.path().join(timeline))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+            .filter(|name| name.starts_with(&failed) && !name.contains(".rollback"))
+            .collect();
+        assert!(left.is_empty(), "{timeline}: {left:?}");
+    }
+    assert_eq!(rows(&Table::new(uri).await.unwrap()).await, 3);
+}
+
+/// A compaction that requests and completes while a merge-on-read delete
+/// looks its keys up is not requested above the delete's instant, so once
+/// archival takes the delete's completion time out of the active timeline the
+/// delete log still attaches to the compacted slice and the row stays deleted.
+#[tokio::test]
+async fn test_compaction_during_a_delete_lookup_keeps_the_row_deleted() {
+    use crate::storage::fault::BeforeRequestStore;
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap().to_string();
+    let keep = [
+        ("hoodie.keep.min.commits", "1"),
+        ("hoodie.keep.max.commits", "1"),
+    ];
+    // File listing comes from storage, so the delete lists the partition it
+    // looks its keys up in.
+    let mut table = Table::create(&uri)
+        .with_table_name("t")
+        .with_table_type(TableTypeValue::MergeOnRead)
+        .with_record_key_fields(["id"])
+        .with_partition_fields(["city"])
+        .with_ordering_fields(["ts"])
+        .with_metadata_table_enabled(false)
+        .create()
+        .await
+        .unwrap();
+    table
+        .append([batch(&[("a", "sf", 1, 10), ("b", "sf", 1, 20)])])
+        .await
+        .unwrap();
+    table.upsert([batch(&[("b", "sf", 2, 21)])]).await.unwrap();
+
+    let mut writer = Table::new_with_options(&uri, keep).await.unwrap();
+    let compaction_uri = uri.clone();
+    let compaction = Box::pin(async move {
+        let mut compactor = Table::new(&compaction_uri).await.unwrap();
+        assert!(compactor.compact().await.unwrap().requested_time.is_some());
+    });
+    let storage = writer.file_system_view.storage.clone();
+    let store = BeforeRequestStore::before_list(
+        storage.object_store.clone(),
+        |prefix| prefix.as_ref().contains("city=sf"),
+        compaction,
+    );
+    writer.file_system_view.storage = crate::storage::Storage::new_with_object_store(
+        storage.base_url.as_ref().clone(),
+        store.clone(),
+        storage.hudi_configs.clone(),
+    );
+    writer
+        .delete_keys([crate::index::HoodieKey {
+            record_key: "a".to_string(),
+            partition_path: "city=sf".to_string(),
+        }])
+        .await
+        .unwrap();
+    assert!(!store.is_armed(), "the compaction did not run");
+    writer.append([batch(&[("c", "ny", 3, 30)])]).await.unwrap();
+
+    let mut ids = Vec::new();
+    for batch in Table::new(&uri)
+        .await
+        .unwrap()
+        .read(&ReadOptions::new())
+        .await
+        .unwrap()
+    {
+        let column = batch.column_by_name("id").unwrap();
+        let column = column.as_any().downcast_ref::<StringArray>().unwrap();
+        ids.extend(column.iter().flatten().map(str::to_string));
+    }
+    ids.sort();
+    assert_eq!(ids, ["b", "c"]);
+}

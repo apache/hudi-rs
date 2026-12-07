@@ -230,10 +230,39 @@ async fn test_mdt_failure_before_commit_leaves_no_completed_data_instant() {
     );
 }
 
-fn timeline_file_count(base: &std::path::Path) -> usize {
-    std::fs::read_dir(base.join(".hoodie/timeline"))
-        .unwrap()
-        .count()
+/// Every file under `base/relative`, by path relative to it, sorted; empty
+/// when the directory does not exist.
+fn files_under(base: &std::path::Path, relative: &str) -> Vec<String> {
+    fn walk(root: &std::path::Path, dir: &std::path::Path, out: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(root, &path, out);
+            } else {
+                out.push(
+                    path.strip_prefix(root)
+                        .unwrap()
+                        .to_string_lossy()
+                        .to_string(),
+                );
+            }
+        }
+    }
+    let root = base.join(relative);
+    let mut out = Vec::new();
+    walk(&root, &root, &mut out);
+    out.sort();
+    out
+}
+
+/// The data timeline, the metadata timeline and the marker directory, which
+/// a write that commits nothing leaves as they were.
+fn timelines_and_markers(base: &std::path::Path) -> [Vec<String>; 3] {
+    [
+        files_under(base, ".hoodie/timeline"),
+        files_under(base, ".hoodie/metadata/.hoodie/timeline"),
+        files_under(base, ".hoodie/.temp"),
+    ]
 }
 
 fn nullable_value_batch(nullable: bool, ids: Vec<&str>, values: Vec<Option<i64>>) -> RecordBatch {
@@ -1618,6 +1647,7 @@ async fn test_upsert_deduplicates_keys_and_delete_missing_key_is_noop() {
         vec![("a".to_string(), 3), ("b".to_string(), 5)]
     );
 
+    let before = timelines_and_markers(dir.path());
     let result = table
         .delete_keys([HoodieKey {
             record_key: "missing".to_string(),
@@ -1627,6 +1657,7 @@ async fn test_upsert_deduplicates_keys_and_delete_missing_key_is_noop() {
         .unwrap();
     assert_eq!(result.num_deletes, 0);
     assert!(result.requested_time.is_none());
+    assert_eq!(timelines_and_markers(dir.path()), before);
 }
 
 #[tokio::test]
@@ -4668,7 +4699,7 @@ async fn test_delete_keys_in_wrong_partition_is_noop() {
             .append([partitioned_batch(vec![("a", "sf", 1)])])
             .await
             .unwrap();
-        let before = timeline_file_count(dir.path());
+        let before = timelines_and_markers(dir.path());
 
         let result = table
             .delete_keys([HoodieKey {
@@ -4679,7 +4710,7 @@ async fn test_delete_keys_in_wrong_partition_is_noop() {
             .unwrap();
         assert_eq!(result.num_deletes, 0, "{table_type:?}");
         assert!(result.requested_time.is_none(), "{table_type:?}");
-        assert_eq!(timeline_file_count(dir.path()), before, "{table_type:?}");
+        assert_eq!(timelines_and_markers(dir.path()), before, "{table_type:?}");
     }
 }
 

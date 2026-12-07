@@ -625,6 +625,9 @@ pub(super) async fn mor_upsert_batches(
             record_index_inserts: Vec::new(),
             column_stats: stats_updates,
             replaced_paths: Vec::new(),
+            metadata_commit_fenced: crate::write::metadata::fences_metadata_commit_with_instant(
+                table,
+            ),
         },
         &written_paths,
     )
@@ -677,6 +680,9 @@ pub(super) async fn mor_delete_keys(
             "delete requires at least one record key".to_string(),
         ));
     }
+    // The keys are looked up before the instant is minted, so a compaction
+    // requested meanwhile sorts below the delete: once archival drops the
+    // delete's completion time, its log attaches to a slice by requested time.
     let copies = mor_stored_copies(table, delete_keys).await?;
     mor_delete_copies(table, delete_keys, &copies).await
 }
@@ -889,6 +895,9 @@ async fn mor_delete_copies(
             record_index_inserts: Vec::new(),
             column_stats: Vec::new(),
             replaced_paths: Vec::new(),
+            metadata_commit_fenced: crate::write::metadata::fences_metadata_commit_with_instant(
+                table,
+            ),
         },
         &written_paths,
     )

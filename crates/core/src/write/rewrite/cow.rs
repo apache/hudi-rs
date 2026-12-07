@@ -314,6 +314,9 @@ pub(super) async fn finalize_rewrite_commit(
             record_index_inserts: Vec::new(),
             column_stats: stats_updates,
             replaced_paths: old_paths.to_vec(),
+            metadata_commit_fenced: crate::write::metadata::fences_metadata_commit_with_instant(
+                table,
+            ),
         },
         &written_paths,
     )
@@ -979,7 +982,7 @@ pub(super) async fn commit_merge_plans(
         // markers and fencing files are the trail a rollback follows, so
         // removing them while a data file survives orphans that file forever.
         if all_deleted {
-            let _ = abort_requested_instant(table, instant, Action::Commit).await;
+            let _ = abort_begun_instant(table, instant, Action::Commit).await;
         }
         return Err(error);
     }
@@ -992,7 +995,7 @@ pub(super) async fn commit_merge_plans(
 
     // Zero effect anywhere: abort the fenced instant, leave no commit.
     if abort_on_noop && written_paths.is_empty() {
-        abort_requested_instant(table, instant, Action::Commit).await?;
+        abort_begun_instant(table, instant, Action::Commit).await?;
         return Ok(WriteResult::default());
     }
 

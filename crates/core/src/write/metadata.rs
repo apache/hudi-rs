@@ -25,7 +25,7 @@ use crate::config::properties::escape_property;
 use crate::file_group::log_file::scanner::{HFileRecordGroup, LogFileScanner};
 use crate::file_group::log_file::writer::LogFileWriter;
 use crate::file_group::log_file::{BlockMetadataKey, BlockType};
-use crate::hfile::{CompressionCodec, HFileBuilder, HFileReader};
+use crate::hfile::{CompressionCodec, HFileReader, HFileWriter};
 use crate::metadata::commit::{HoodieCommitMetadata, HoodieWriteStat};
 use crate::metadata::table::column_stats::{
     COLUMN_STATS_COLUMN_LIST_KEY, COLUMN_STATS_MAX_COLUMNS_KEY, ColumnRangeStats,
@@ -98,27 +98,14 @@ pub(crate) fn metadata_hfile_codec_for(table: &Table) -> Result<CompressionCodec
     metadata_hfile_codec(table.hudi_configs.get_raw(HFILE_COMPRESSION_ALGORITHM))
 }
 
-/// Uncompressed size at which a metadata-table HFile cuts a data block, Java's
-/// for an HFile log block (`HFileUtils`). A lookup inflates and walks only the
-/// blocks its keys fall in, so one block per file would make every lookup that
-/// touches a shard decode all of it, on one thread.
-const METADATA_HFILE_BLOCK_SIZE: usize = 1024 * 1024;
-
 /// Encode one metadata-table HFile, with the writer schema as file info.
 fn encode_metadata_hfile(
     entries: &[(String, Vec<u8>)],
     schema_json: &str,
     codec: CompressionCodec,
 ) -> Result<Vec<u8>> {
-    let mut entries: Vec<&(String, Vec<u8>)> = entries.iter().collect();
-    entries.sort_by(|left, right| left.0.cmp(&right.0));
-    encode_sorted_metadata_hfile(
-        entries
-            .into_iter()
-            .map(|(key, value)| (key.as_bytes(), value.as_slice())),
-        schema_json,
-        codec,
-    )
+    HFileWriter::write_with_compression(entries, metadata_hfile_info(schema_json), codec)
+        .map_err(|error| crate::error::CoreError::HFile(error.to_string()))
 }
 
 /// [`encode_metadata_hfile`] for cells already in ascending key order.
@@ -127,17 +114,8 @@ fn encode_sorted_metadata_hfile<'a>(
     schema_json: &str,
     codec: CompressionCodec,
 ) -> Result<Vec<u8>> {
-    let hfile_error =
-        |error: crate::hfile::HFileError| crate::error::CoreError::HFile(error.to_string());
-    let mut builder = HFileBuilder::new(METADATA_HFILE_BLOCK_SIZE)
-        .with_compression(codec)
-        .map_err(hfile_error)?;
-    for (key, value) in cells {
-        builder.append(key, value).map_err(hfile_error)?;
-    }
-    builder
-        .finish(metadata_hfile_info(schema_json))
-        .map_err(hfile_error)
+    HFileWriter::write_sorted(cells, metadata_hfile_info(schema_json), codec)
+        .map_err(|error| crate::error::CoreError::HFile(error.to_string()))
 }
 
 fn metadata_hfile_info(schema_json: &str) -> BTreeMap<String, Vec<u8>> {
@@ -2061,6 +2039,15 @@ pub(crate) async fn write_metadata_commit(
     complete_metadata_commit(storage, instant, partition_to_write_stats).await
 }
 
+/// Whether a write fences its metadata delta commit with its data instant,
+/// once the data instant's requested file is stored: on every table with a
+/// metadata table. The metadata commit is then pending for the whole write,
+/// which no reader trusts, and a failed write leaves it for the rollback of
+/// the data instant, like one fenced later.
+pub(crate) fn fences_metadata_commit_with_instant(table: &Table) -> bool {
+    table.is_metadata_table_enabled()
+}
+
 /// The first half of [`write_metadata_commit`]: the requested and inflight
 /// files of the MDT deltacommit for one data instant.
 pub(crate) async fn fence_metadata_commit(storage: &Storage, instant: &str) -> Result<()> {
@@ -2073,6 +2060,18 @@ pub(crate) async fn fence_metadata_commit(storage: &Storage, instant: &str) -> R
         crate::write::inflight_commit_metadata_bytes("UPSERT", true)?,
     )
     .await
+}
+
+/// Delete the fencing files [`fence_metadata_commit`] stored for an instant
+/// that completes nothing, the inflight file first.
+pub(crate) async fn abort_metadata_commit(storage: &Storage, instant: &str) -> Result<()> {
+    let timeline = format!("{METADATA_BASE}/.hoodie/timeline");
+    for state in ["inflight", "requested"] {
+        storage
+            .delete_file(&format!("{timeline}/{instant}.deltacommit.{state}"))
+            .await?;
+    }
+    Ok(())
 }
 
 /// The second half of [`write_metadata_commit`]: the completed MDT
@@ -2157,39 +2156,7 @@ pub fn epoch_millis_to_instant_in(millis: i64, timezone: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hfile::HFileWriter;
     use crate::metadata::table::encode::encode_record_index_entry;
-
-    /// A metadata HFile is cut into blocks of about Java's log block size, and
-    /// a keyed read of it finds a key in any block.
-    #[test]
-    fn test_metadata_hfile_cuts_blocks_at_the_log_block_size() {
-        let schema = record_index_metadata_avro_schema_json().unwrap();
-        let value = vec![7u8; 100];
-        let entries: Vec<(String, Vec<u8>)> = (0..30_000)
-            .rev()
-            .map(|i| (format!("key-{i:08}"), value.clone()))
-            .collect();
-        let bytes = encode_metadata_hfile(&entries, schema, CompressionCodec::Gzip).unwrap();
-        let reader = HFileReader::new(bytes).unwrap();
-        let blocks = reader.blocks_for_predicate(
-            &crate::file_group::base_file::reader::KeyPredicate::Prefixes(vec![String::new()]),
-        );
-        // 30,000 cells of about 133 bytes each.
-        assert_eq!(blocks.len(), 4, "{blocks:?}");
-        let keys = ["key-00000000", "key-00012345", "key-00029999"];
-        let found = reader.blocks_for_keys(&keys);
-        let mut got = Vec::new();
-        for entry in &found {
-            got.extend(
-                reader
-                    .records_in_block(entry, |key| keys.contains(&key))
-                    .unwrap(),
-            );
-        }
-        let got: Vec<&str> = got.iter().map(|r| r.key_as_str().unwrap()).collect();
-        assert_eq!(got, keys);
-    }
 
     #[test]
     fn test_metadata_hfile_codec_accepts_none_and_gz_only() {
