@@ -55,7 +55,7 @@ use hudi_core::table::ReadOptions;
 /// queries where base + log file merging is required. Parquet-only
 /// COW and MOR read-optimized queries continue to use DataFusion's
 /// native `ParquetSource` path for row-group/page-level pruning.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct HudiScanExec {
     // The provider's cache owns the same listing. Partition ranges let several
     // plans reuse it without copying file names and log metadata per slice.
@@ -340,7 +340,15 @@ impl DisplayAs for HudiScanExec {
                     self.file_slice_read_concurrency,
                     self.projection,
                     self.limit,
-                )
+                )?;
+                let variant = self.file_group_reader.variant_scan();
+                if !variant.predicates().is_empty() {
+                    write!(f, ", variant_predicates={}", variant.predicates().len())?;
+                }
+                if let Some((name, _)) = variant.projection() {
+                    write!(f, ", variant_projection={name}")?;
+                }
+                Ok(())
             }
             _ => {
                 write!(f, "HudiScanExec")
@@ -513,6 +521,86 @@ impl ExecutionPlan for HudiScanExec {
         Ok(Arc::new(Self::aggregate_partitions(
             std::iter::once(slices),
             column_statistics,
+        )))
+    }
+
+    fn try_swapping_with_projection(
+        &self,
+        projection: &datafusion::physical_plan::projection::ProjectionExec,
+    ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        use arrow_schema::Field;
+        use datafusion::physical_plan::projection::ProjectionExec;
+        use datafusion_physical_expr::expressions::Column;
+
+        if self.file_group_reader.variant_scan().projection().is_some() {
+            return Ok(None);
+        }
+        let mut selected = None;
+        let mut expressions = projection.expr().to_vec();
+        for output in &mut expressions {
+            if output.expr.downcast_ref::<Column>().is_some() {
+                continue;
+            }
+            let Some((column, path)) = crate::variant::projected_path(output.expr.as_ref()) else {
+                return Ok(None);
+            };
+            let index = column.index();
+            if selected
+                .as_ref()
+                .is_some_and(|(old, selected_path)| *old != index || selected_path != &path)
+            {
+                return Ok(None);
+            }
+            selected = Some((index, path));
+            output.expr = Arc::new(column.clone());
+        }
+        let Some((index, path)) = selected else {
+            return Ok(None);
+        };
+        // A second projection of the original Variant still needs the complete value.
+        if projection.expr().iter().any(|p| {
+            p.expr
+                .downcast_ref::<Column>()
+                .is_some_and(|column| column.index() == index)
+        }) {
+            return Ok(None);
+        }
+        let field = self.projected_schema.field(index);
+        if field.extension_type_name() != Some("arrow.parquet.variant") {
+            return Ok(None);
+        }
+        let mut fields = self.projected_schema.fields().to_vec();
+        fields[index] = Arc::new(Field::new(field.name(), path.target_type().clone(), true));
+        let schema = Arc::new(Schema::new_with_metadata(
+            fields,
+            self.projected_schema.metadata().clone(),
+        ));
+        let properties = self.properties.as_ref().clone().with_eq_properties(
+            datafusion::physical_expr::EquivalenceProperties::new(schema.clone()),
+        );
+        let variant = self
+            .file_group_reader
+            .variant_scan()
+            .clone()
+            .with_projection(field.name(), path);
+        let scan = Self {
+            file_group_reader: Arc::new(
+                self.file_group_reader
+                    .as_ref()
+                    .clone()
+                    .with_variant_scan(variant),
+            ),
+            projected_schema: schema,
+            properties: Arc::new(properties),
+            metrics: ExecutionPlanMetricsSet::new(),
+            ..self.clone()
+        };
+        Ok(Some(Arc::new(
+            ProjectionExec::try_new_with_schema_metadata(
+                expressions,
+                Arc::new(scan),
+                &projection.schema(),
+            )?,
         )))
     }
 

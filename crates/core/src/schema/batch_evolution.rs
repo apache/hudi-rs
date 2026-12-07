@@ -354,6 +354,11 @@ pub(crate) fn is_promotion(from: &DataType, to: &DataType) -> bool {
 }
 
 pub(crate) fn evolve_array(src: &ArrayRef, target_field: &FieldRef) -> Result<ArrayRef> {
+    let st = src.data_type();
+    let tt = target_field.data_type();
+    if st == tt {
+        return Ok(src.clone());
+    }
     // A shredded Variant carries `typed_value` beside `metadata` and `value`, and
     // `value` is null wherever the value was shredded. Generic struct projection
     // would drop that payload, so rebuild the binary form the table declares first.
@@ -373,11 +378,6 @@ pub(crate) fn evolve_array(src: &ArrayRef, target_field: &FieldRef) -> Result<Ar
             ))
         })?;
         return evolve_array(&ArrayRef::from(unshredded), target_field);
-    }
-    let st = src.data_type();
-    let tt = target_field.data_type();
-    if st == tt {
-        return Ok(src.clone());
     }
     match (st, tt) {
         // Matches Java: float→double via string round-trip (both Java paths).
