@@ -576,13 +576,13 @@ async fn test_failed_completion_put_keeps_written_files() {
     }
 }
 
-fn mdt_log_files(base: &std::path::Path) -> Vec<std::path::PathBuf> {
+fn mdt_files(base: &std::path::Path) -> Vec<std::path::PathBuf> {
     fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
         for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
             let path = entry.path();
             if path.is_dir() {
                 walk(&path, out);
-            } else if path.to_string_lossy().contains(".log.") {
+            } else {
                 out.push(path);
             }
         }
@@ -590,6 +590,13 @@ fn mdt_log_files(base: &std::path::Path) -> Vec<std::path::PathBuf> {
     let mut out = Vec::new();
     walk(&base.join(".hoodie/metadata"), &mut out);
     out
+}
+
+fn mdt_log_files(base: &std::path::Path) -> Vec<std::path::PathBuf> {
+    mdt_files(base)
+        .into_iter()
+        .filter(|path| path.to_string_lossy().contains(".log."))
+        .collect()
 }
 
 /// A write that fails while updating the metadata table leaves log files
@@ -733,7 +740,7 @@ async fn test_tag_location_on_a_handle_that_is_not_writing_reads_the_index_in_st
     assert_eq!(located(&fresh, &keys).await, ["b", "e"]);
 }
 
-/// A metadata update that fails while another partition's put is in flight
+/// A metadata update that fails while another metadata table put is in flight
 /// waits for that put before the write reports the failure. Dropped, the put
 /// can land after the next write's rollback has listed what to remove, and
 /// stay behind as a log of an instant with no metadata commit.
@@ -742,13 +749,26 @@ async fn test_failed_metadata_update_leaves_no_put_in_flight() {
     use crate::storage::fault::{FaultyPutStore, LateLandingPutStore, PutFault};
     const LANDS_AFTER: std::time::Duration = std::time::Duration::from_millis(300);
 
-    // Each case delays one put and fails a sibling that runs beside it.
-    type Case = (&'static str, fn(&str) -> bool, fn(&str) -> bool);
-    let cases: [Case; 2] = [
+    // Each case delays one put and fails a sibling that runs beside it, after
+    // `fails_after` when the late put would otherwise not have started yet.
+    type Case = (
+        &'static str,
+        fn(&str) -> bool,
+        fn(&str) -> bool,
+        std::time::Duration,
+    );
+    let cases: [Case; 4] = [
         (
             "files log beside a failed record index log",
             |path| path.contains(".hoodie/metadata/files/") && path.contains(".log."),
             |path| path.contains(".hoodie/metadata/record_index/") && path.contains(".log."),
+            std::time::Duration::ZERO,
+        ),
+        (
+            "column_stats log beside a failed partition_stats log",
+            |path| path.contains(".hoodie/metadata/column_stats/") && path.contains(".log."),
+            |path| path.contains(".hoodie/metadata/partition_stats/") && path.contains(".log."),
+            std::time::Duration::ZERO,
         ),
         (
             "metadata fencing beside a failed files log",
@@ -757,9 +777,17 @@ async fn test_failed_metadata_update_leaves_no_put_in_flight() {
                     && path.ends_with(".deltacommit.requested")
             },
             |path| path.contains(".hoodie/metadata/files/") && path.contains(".log."),
+            std::time::Duration::ZERO,
+        ),
+        // Keys `a` and `c` route to record index shards 7 and 9.
+        (
+            "record index shard log beside a failed shard log",
+            |path| path.contains("/.record-index-0009-0_") && path.contains(".log."),
+            |path| path.contains("/.record-index-0007-0_") && path.contains(".log."),
+            std::time::Duration::from_millis(50),
         ),
     ];
-    for (case, lands_late, fails) in cases {
+    for (case, lands_late, fails, fails_after) in cases {
         let dir = tempfile::tempdir().unwrap();
         let uri = dir.path().to_str().unwrap();
         let mut table = Table::create(uri)
@@ -781,16 +809,28 @@ async fn test_failed_metadata_update_leaves_no_put_in_flight() {
         });
         let store =
             FaultyPutStore::new_for_any_put(late, PutFault::NotLanded, move |p| fails(p.as_ref()));
+        let outer: std::sync::Arc<dyn object_store::ObjectStore> = if fails_after.is_zero() {
+            store.clone()
+        } else {
+            LateLandingPutStore::new(store.clone(), fails_after, move |p| fails(p.as_ref()))
+        };
         table.file_system_view.storage = crate::storage::Storage::new_with_object_store(
             storage.base_url.as_ref().clone(),
-            store.clone(),
+            outer,
             storage.hudi_configs.clone(),
         );
+        let before = mdt_files(dir.path());
         let result = table
             .upsert([batch(&[("a", "sf", 2, 11), ("c", "ny", 2, 30)])])
             .await;
         assert!(result.is_err(), "{case}: the faulted PUT must surface");
         assert!(!store.is_armed(), "{case}: the faulted PUT was not hit");
+        assert!(
+            mdt_files(dir.path())
+                .iter()
+                .any(|path| !before.contains(path) && lands_late(&path.to_string_lossy())),
+            "{case}: the write failed before the late put landed"
+        );
 
         // The retry rolls the failed write back at once.
         let mut fresh = Table::new(uri).await.unwrap();
@@ -1033,7 +1073,7 @@ async fn test_mor_delete_holds_at_most_parallelism_encoded_logs() {
 /// due.
 #[tokio::test]
 async fn test_compaction_beside_a_write_leaves_its_bookkeeping_due() {
-    use crate::storage::fault::BeforePutStore;
+    use crate::storage::fault::BeforeRequestStore;
     const KEEP: [(&str, &str); 2] = [
         ("hoodie.keep.min.commits", "2"),
         ("hoodie.keep.max.commits", "3"),
@@ -1087,7 +1127,7 @@ async fn test_compaction_beside_a_write_leaves_its_bookkeeping_due() {
         assert!(compactor.compact().await.unwrap().requested_time.is_some());
     });
     let storage = writer.file_system_view.storage.clone();
-    let store = BeforePutStore::new(
+    let store = BeforeRequestStore::before_put(
         storage.object_store.clone(),
         |path| !path.as_ref().contains("/.hoodie/"),
         compaction,
@@ -1122,7 +1162,7 @@ async fn test_compaction_beside_a_write_leaves_its_bookkeeping_due() {
 /// complete.
 #[tokio::test]
 async fn test_completed_write_count_moves_past_a_commit_put() {
-    use crate::storage::fault::BeforePutStore;
+    use crate::storage::fault::BeforeRequestStore;
     use std::sync::atomic::{AtomicU64, Ordering};
     let dir = tempfile::tempdir().unwrap();
     let mut table = Table::create(dir.path().to_str().unwrap())
@@ -1139,7 +1179,7 @@ async fn test_completed_write_count_moves_past_a_commit_put() {
     let during_put = Arc::new(AtomicU64::new(u64::MAX));
     let (count_in_put, seen) = (count.clone(), during_put.clone());
     let storage = table.file_system_view.storage.clone();
-    let store = BeforePutStore::new(
+    let store = BeforeRequestStore::before_put(
         storage.object_store.clone(),
         |path| path.as_ref().contains("/.hoodie/timeline/") && path.as_ref().ends_with(".commit"),
         Box::pin(async move { seen.store(count_in_put.load(Ordering::SeqCst), Ordering::SeqCst) }),
