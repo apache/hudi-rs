@@ -99,11 +99,11 @@ impl LockProvider for InProcessLockProvider {
     }
 }
 
-/// How many write instants this process has completed on the table, counted
-/// under the table lock as each one completes. A write reads it before it
-/// lists the timeline, and finds it moved on at its own completion when
-/// another handle, such as a compaction running beside it, completed an
-/// instant its listing lacks.
+/// A count of the write instants this process has completed on the table,
+/// moved under the table lock before and after each commit file is put. A
+/// write reads it before it lists the timeline, and finds it moved on at its
+/// own completion when another handle, such as a compaction running beside
+/// it, completed an instant its listing may lack.
 pub(crate) fn completed_write_count(table: &Table) -> Arc<AtomicU64> {
     static COUNTS: OnceLock<Mutex<HashMap<String, Arc<AtomicU64>>>> = OnceLock::new();
     let base_path: String = table
