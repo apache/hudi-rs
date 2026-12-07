@@ -22,6 +22,10 @@ use crate::Result;
 use crate::error::CoreError;
 use std::future::Future;
 
+/// Caps concurrent instant reads during timeline archival and rollback lookups.
+/// Each instant issues at most one object-store GET at a time.
+pub(crate) const TIMELINE_READ_CONCURRENCY: usize = 8;
+
 /// Aborts the spawned task when dropped. The task stops at its next await;
 /// work it already handed to the blocking pool still runs to completion.
 pub(crate) struct AbortOnDrop<T>(pub(crate) tokio::task::JoinHandle<T>);
@@ -197,6 +201,35 @@ where
     }
 }
 
+/// Overlap two CPU-bound batch transforms while preserving scan order.
+pub(crate) fn map_batches_ordered(
+    batches: futures::stream::BoxStream<'static, Result<arrow_array::RecordBatch>>,
+    transform: impl Fn(arrow_array::RecordBatch) -> Result<arrow_array::RecordBatch>
+    + Send
+    + Sync
+    + 'static,
+) -> futures::stream::BoxStream<'static, Result<arrow_array::RecordBatch>> {
+    use futures::StreamExt;
+    let transform = std::sync::Arc::new(transform);
+    batches
+        .map(move |batch| {
+            let transform = transform.clone();
+            async move {
+                let batch = batch?;
+                let Ok(handle) = tokio::runtime::Handle::try_current() else {
+                    return transform(batch);
+                };
+                AbortOnDrop(handle.spawn_blocking(move || transform(batch)))
+                    .await
+                    .map_err(|err| {
+                        CoreError::ReadFileSliceError(format!("batch transform: {err}"))
+                    })?
+            }
+        })
+        .buffered(2)
+        .boxed()
+}
+
 /// Apply `op` to every item, at most `concurrency` at a time, keeping input
 /// order in the output.
 ///
@@ -240,6 +273,17 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[test]
+    fn batch_transform_can_be_polled_outside_tokio() {
+        use futures::{StreamExt, TryStreamExt};
+        let batch =
+            arrow_array::RecordBatch::new_empty(std::sync::Arc::new(arrow_schema::Schema::empty()));
+        let stream = futures::stream::iter([Ok(batch.clone())]).boxed();
+        let result: Vec<_> =
+            futures::executor::block_on(map_batches_ordered(stream, Ok).try_collect()).unwrap();
+        assert_eq!(result, [batch]);
+    }
 
     /// Dropping the wrapper stops the task instead of leaving it running.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

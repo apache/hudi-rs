@@ -20,13 +20,13 @@
 
 use crate::error::{CoreError, Result};
 use crate::schema::variant::contains_variant;
-use arrow_array::{Array, ArrayRef, RecordBatch, cast::AsArray};
+use arrow_array::{ArrayRef, RecordBatch, cast::AsArray};
 use arrow_schema::{DataType, Field, Schema};
 use parquet::arrow::{ArrowSchemaConverter, arrow_writer::ArrowWriterOptions};
 use parquet::basic::LogicalType;
 use parquet::file::properties::WriterProperties;
 use parquet::schema::types::{SchemaDescriptor, Type, TypePtr};
-use parquet::variant::{Variant, VariantArray, VariantType, shred_variant};
+use parquet::variant::{VariantArray, VariantType, shred_variant};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -86,30 +86,7 @@ pub(super) fn validate(field: &Field, column: &ArrayRef) -> Result<()> {
                 field.name()
             )));
         }
-        let metadata = arrow_cast::cast(array.metadata_column(), &DataType::BinaryView)?;
-        let values = arrow_cast::cast(array.value_column(), &DataType::BinaryView)?;
-        for row in 0..array.len() {
-            if array.is_null(row) {
-                continue;
-            }
-            if metadata.is_null(row) || values.is_null(row) {
-                return Err(CoreError::Write(format!(
-                    "missing Variant bytes in '{}' at row {row}",
-                    field.name()
-                )));
-            }
-            Variant::try_new(
-                metadata.as_binary_view().value(row),
-                values.as_binary_view().value(row),
-            )
-            .map_err(|e| {
-                CoreError::Write(format!(
-                    "invalid Variant '{}' at row {row}: {e}",
-                    field.name()
-                ))
-            })?;
-        }
-        return Ok(());
+        return crate::schema::variant::visit_logical_values(&array, field.name(), |_| {});
     }
     match field.data_type() {
         DataType::Struct(fields) => {
