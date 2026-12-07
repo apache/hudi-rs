@@ -148,7 +148,6 @@ pub async fn append_batches(
 
     let mut write_stats: HashMap<String, Vec<HoodieWriteStat>> = HashMap::new();
     let mut files_mdt = Vec::new();
-    let mut rli_inserts = Vec::new();
     let rli_instant_millis = crate::index::is_record_index_enabled(table)
         .then(|| crate::write::metadata::instant_millis(&table.hudi_configs, &request_instant));
     let mut stats_updates = Vec::new();
@@ -322,8 +321,46 @@ pub async fn append_batches(
             )
         })
         .collect();
-    let results =
-        crate::write::run_write_tasks(tasks, crate::write::write_task_parallelism(table)).await;
+    // A file's record index entries need only its keys and file group, so
+    // the record index is built while the data files are stored; its logs are
+    // put after them, as every metadata file is.
+    let rli_inserts: Vec<RecordIndexInserts> = match rli_instant_millis {
+        Some(instant_time_millis) if table.is_metadata_table_enabled() => chunk_plans
+            .iter_mut()
+            .map(|plan| RecordIndexInserts {
+                partition_path: plan.partition_path.clone(),
+                file_id: plan.file_id.clone(),
+                instant_time_millis,
+                record_keys: std::mem::take(&mut plan.record_keys),
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    let parallelism = crate::write::write_task_parallelism(table);
+    let codec = crate::write::metadata::metadata_hfile_codec_for(table)?;
+    let (data_files_stored, gate) = futures::channel::oneshot::channel::<bool>();
+    let data_files = async {
+        let results = crate::write::run_write_tasks(tasks, parallelism).await;
+        let _ = data_files_stored.send(results.iter().all(Result::is_ok));
+        results
+    };
+    let record_index = async {
+        if rli_inserts.is_empty() {
+            return Ok(None);
+        }
+        crate::write::metadata::update_record_index_behind(
+            storage.as_ref(),
+            &request_instant,
+            Vec::new(),
+            rli_inserts,
+            parallelism,
+            codec,
+            Some(futures::FutureExt::shared(gate)),
+        )
+        .await
+        .map(Some)
+    };
+    let (results, record_index_stats) = futures::join!(data_files, record_index);
 
     // Phase 3 (sequential): assemble outputs in plan order; clean up on error.
     let mut first_error = None;
@@ -359,14 +396,6 @@ pub async fn append_batches(
                     plan.file_name.clone(),
                     output.size,
                 ));
-                if let Some(instant_time_millis) = rli_instant_millis {
-                    rli_inserts.push(RecordIndexInserts {
-                        partition_path: plan.partition_path,
-                        file_id: plan.file_id,
-                        instant_time_millis,
-                        record_keys: plan.record_keys,
-                    });
-                }
             }
             Err(error) => {
                 if first_error.is_none() {
@@ -375,12 +404,15 @@ pub async fn append_batches(
             }
         }
     }
-    if let Some(error) = first_error {
-        for path in &written_paths {
-            let _ = storage.delete_file(path).await;
+    let record_index_stats = match (first_error, record_index_stats) {
+        (None, Ok(stats)) => stats,
+        (Some(error), _) | (None, Err(error)) => {
+            for path in &written_paths {
+                let _ = storage.delete_file(path).await;
+            }
+            return Err(error);
         }
-        return Err(error);
-    }
+    };
 
     let commit_bytes =
         crate::write::commit_metadata_bytes(table, "INSERT", write_stats, None, schema.as_ref())?;
@@ -397,7 +429,8 @@ pub async fn append_batches(
                 .map(|(partition, file_name, size)| (partition, file_name, size, false))
                 .collect(),
             record_index: Vec::new(),
-            record_index_inserts: rli_inserts,
+            record_index_inserts: Vec::new(),
+            record_index_stats,
             column_stats: stats_updates,
             replaced_paths: Vec::new(),
         },

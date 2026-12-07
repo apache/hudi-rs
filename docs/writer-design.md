@@ -212,7 +212,10 @@ SIMPLE and BLOOM indexes do not read log files.
 Data files are written on a task pool: encode work runs on blocking threads
 and uploads run concurrently, bounded by `hoodie.write.task.parallelism`
 (default `2 × cores`). Plans are computed sequentially, executed in parallel,
-and assembled in plan order, so results are deterministic.
+and assembled in plan order, so results are deterministic. An `append` builds
+its record index entries while its data files are encoded and stored, and
+puts the index logs only once every data file is in, keeping the order of
+§3.3.
 
 ### 4.5 Schema handling
 

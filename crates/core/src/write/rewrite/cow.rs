@@ -311,6 +311,7 @@ pub(super) async fn finalize_rewrite_commit(
             files: additions,
             record_index: rli_entries,
             record_index_inserts: Vec::new(),
+            record_index_stats: None,
             column_stats: stats_updates,
             replaced_paths: old_paths.to_vec(),
         },
