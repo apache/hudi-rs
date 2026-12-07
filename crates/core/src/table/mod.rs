@@ -4039,7 +4039,7 @@ mod tests {
     /// write opens the metadata table again.
     #[tokio::test]
     async fn test_write_reopens_a_metadata_table_listed_before_an_older_commit() {
-        use crate::storage::fault::BeforePutStore;
+        use crate::storage::fault::BeforeRequestStore;
         use std::sync::atomic::Ordering;
         let dir = tempfile::tempdir().unwrap();
         let uri = dir.path().to_str().unwrap().to_string();
@@ -4073,7 +4073,7 @@ mod tests {
         });
         let mut compactor = Table::new(&uri).await.unwrap();
         let storage = compactor.file_system_view.storage.clone();
-        let store = BeforePutStore::new(
+        let store = BeforeRequestStore::before_put(
             storage.object_store.clone(),
             |path| !path.as_ref().contains("/.hoodie/"),
             between,
@@ -4101,6 +4101,63 @@ mod tests {
             files.iter().any(|file| file.name.contains(&compaction)),
             "{files:?}"
         );
+    }
+
+    /// An upsert whose data timeline listing shows a commit its metadata table
+    /// predates updates the key that commit wrote rather than inserting it
+    /// again.
+    #[tokio::test]
+    async fn test_upsert_updates_a_key_committed_before_its_timeline_listing() {
+        use crate::storage::fault::BeforeRequestStore;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap().to_string();
+        let mut table = Table::create(&uri)
+            .with_table_name("t")
+            .with_table_type(crate::config::table::TableTypeValue::MergeOnRead)
+            .with_record_key_fields(["id"])
+            .create()
+            .await
+            .unwrap();
+        table.append([id_value_batch("a")]).await.unwrap();
+
+        // By the data timeline listing, the upsert has opened the metadata
+        // table; another handle then commits the key the upsert writes.
+        let other_uri = uri.clone();
+        let other = Box::pin(async move {
+            let mut other = Table::new(&other_uri).await.unwrap();
+            other.append([id_value_batch("b")]).await.unwrap();
+        });
+        let armed = Arc::new(AtomicBool::new(false));
+        let storage = table.timeline.storage.clone();
+        let store = BeforeRequestStore::before_list(
+            storage.object_store.clone(),
+            {
+                let armed = armed.clone();
+                move |prefix| {
+                    armed.load(Ordering::SeqCst)
+                        && prefix.as_ref().ends_with(".hoodie/timeline")
+                        && !prefix.as_ref().contains(".hoodie/metadata")
+                }
+            },
+            other,
+        );
+        table.timeline = crate::timeline::Timeline::new_from_storage(
+            table.hudi_configs.clone(),
+            Storage::new_with_object_store(
+                storage.base_url.as_ref().clone(),
+                store.clone(),
+                storage.hudi_configs.clone(),
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+        armed.store(true, Ordering::SeqCst);
+
+        let result = table.upsert([id_value_batch("b")]).await.unwrap();
+        assert!(!store.is_armed(), "the data timeline was not listed");
+        assert_eq!((result.num_updates, result.num_inserts), (1, 0));
     }
 
     /// The sample carries the size its commit recorded for it, which is the
