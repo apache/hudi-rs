@@ -1355,6 +1355,47 @@ mod tests {
         assert_eq!(got, expected);
     }
 
+    /// An append to an unpartitioned table without partition stats never
+    /// opens the metadata table, so its write lists the metadata timeline to
+    /// find the compaction due rather than going by what it opened.
+    #[tokio::test]
+    async fn test_appends_compact_the_metadata_table_they_never_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        Table::create(uri)
+            .with_table_name("t")
+            .with_record_key_fields(["id"])
+            .with_ordering_fields(["ts"])
+            .create()
+            .await
+            .unwrap();
+        let completed = |suffix: &str| {
+            metadata_timeline_files(dir.path())
+                .iter()
+                .filter(|n| n.contains('_') && n.ends_with(suffix))
+                .count()
+        };
+        // Three more delta commits reach the threshold.
+        let threshold = (completed(".deltacommit") + 3).to_string();
+        let mut table = Table::new_with_options(uri, [(MAX_DELTA_COMMITS, threshold.as_str())])
+            .await
+            .unwrap();
+        for round in 0..3i64 {
+            assert_eq!(completed(".commit"), 0);
+            let id = format!("k{round}");
+            table
+                .append([batch(&[(id.as_str(), "sf", round, round)])])
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            completed(".commit"),
+            1,
+            "{:?}",
+            metadata_timeline_files(dir.path())
+        );
+    }
+
     /// A pending data instant holds compaction back; a compaction a crash
     /// left pending is rolled back before the next one runs.
     #[tokio::test]

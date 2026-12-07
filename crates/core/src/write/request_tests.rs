@@ -25,7 +25,7 @@
 //! commit makes, by kind and by what it addresses, and how many of them form
 //! the longest chain in which each starts after the one before it ended.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -42,6 +42,11 @@ use crate::util::concurrency::fix_available_cores;
 const DELAY: Duration = Duration::from_millis(10);
 
 fn batch(ids: &[String], ts: i64) -> RecordBatch {
+    batch_in(ids, ts, &vec!["sf"; ids.len()])
+}
+
+/// Rows of `ids` at `ts`, each in the city at its position in `cities`.
+fn batch_in(ids: &[String], ts: i64, cities: &[&str]) -> RecordBatch {
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Utf8, false),
         Field::new("ts", DataType::Int64, false),
@@ -52,7 +57,7 @@ fn batch(ids: &[String], ts: i64) -> RecordBatch {
         vec![
             Arc::new(StringArray::from(ids.to_vec())),
             Arc::new(Int64Array::from(vec![ts; ids.len()])),
-            Arc::new(StringArray::from(vec!["sf"; ids.len()])),
+            Arc::new(StringArray::from(cities.to_vec())),
         ],
     )
     .unwrap()
@@ -60,6 +65,17 @@ fn batch(ids: &[String], ts: i64) -> RecordBatch {
 
 fn ids(range: std::ops::Range<usize>) -> Vec<String> {
     range.map(|i| format!("key-{i:04}")).collect()
+}
+
+/// The city of key `i` in a partitioned table: even keys in `sf`, odd in `nyc`.
+fn city(i: usize) -> &'static str {
+    if i.is_multiple_of(2) { "sf" } else { "nyc" }
+}
+
+/// Like [`batch`], with each key in its [`city`].
+fn two_city_batch(range: std::ops::Range<usize>, ts: i64) -> RecordBatch {
+    let cities: Vec<&str> = range.clone().map(city).collect();
+    batch_in(&ids(range), ts, &cities)
 }
 
 /// What a request addresses, from its path.
@@ -178,9 +194,10 @@ fn expected(counts: &[(&str, usize)]) -> BTreeMap<String, usize> {
         .collect()
 }
 
-/// A table with the default metadata table (files, column_stats,
-/// partition_stats, record_index) that has taken a load and two commits, so
-/// the commit under test finds logs in every metadata partition.
+/// An unpartitioned table with the default metadata table (files,
+/// column_stats, record_index; partition_stats only comes with partitions)
+/// that has taken a load and two commits, so the commit under test finds logs
+/// in every metadata partition.
 async fn written_table(dir: &std::path::Path, table_type: TableTypeValue) -> Table {
     let mut table = Table::create(dir.to_str().unwrap())
         .with_table_name("t")
@@ -201,6 +218,33 @@ async fn written_table(dir: &std::path::Path, table_type: TableTypeValue) -> Tab
         .delete_keys(ids(0..5).into_iter().map(|record_key| HoodieKey {
             record_key,
             partition_path: String::new(),
+        }))
+        .await
+        .unwrap();
+    table
+}
+
+/// [`written_table`] partitioned by `city`, with its keys in both cities: the
+/// metadata table then holds partition_stats too, and a write that updates
+/// keys in both cities touches a file group in each partition.
+async fn partitioned_written_table(dir: &std::path::Path, table_type: TableTypeValue) -> Table {
+    let mut table = Table::create(dir.to_str().unwrap())
+        .with_table_name("t")
+        .with_table_type(table_type)
+        .with_record_key_fields(["id"])
+        .with_partition_fields(["city"])
+        .with_ordering_fields(["ts"])
+        .create()
+        .await
+        .unwrap();
+    // See written_table.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    table.append([two_city_batch(0..100, 1)]).await.unwrap();
+    table.upsert([two_city_batch(90..110, 2)]).await.unwrap();
+    table
+        .delete_keys((0..5).zip(ids(0..5)).map(|(i, record_key)| HoodieKey {
+            record_key,
+            partition_path: format!("city={}", city(i)),
         }))
         .await
         .unwrap();
@@ -774,4 +818,116 @@ async fn test_partitioned_append_requests() {
         "{report}"
     );
     assert_eq!(serial_round_trips(&requests), 16, "{report}");
+}
+
+async fn partitioned_upsert(table: &mut Table) {
+    // Ten updates, five in each city, and five inserts.
+    let result = table.upsert([two_city_batch(100..115, 3)]).await.unwrap();
+    assert_eq!((result.num_updates, result.num_inserts), (10, 5));
+}
+
+/// The partitions of the data files `requests` put.
+fn partitions_put(requests: &[Request]) -> BTreeSet<&str> {
+    requests
+        .iter()
+        .filter(|request| request.kind == RequestKind::Put && target(&request.path) == "data file")
+        .filter_map(|request| {
+            request
+                .path
+                .split('/')
+                .find(|part| part.starts_with("city="))
+        })
+        .collect()
+}
+
+/// An upsert to a partitioned table updates a file group in each of two
+/// partitions and also writes partition_stats.
+#[tokio::test]
+async fn test_partitioned_merge_on_read_upsert_requests() {
+    let ((), requests) = requests_on(
+        async |dir| partitioned_written_table(dir, TableTypeValue::MergeOnRead).await,
+        partitioned_upsert,
+    )
+    .await;
+    let report = report("partitioned merge-on-read upsert", &requests);
+    assert_eq!(
+        partitions_put(&requests),
+        BTreeSet::from(["city=nyc", "city=sf"]),
+        "{report}"
+    );
+    assert_eq!(
+        profile(&requests),
+        expected(&[
+            ("DELETE markers", 2),
+            ("GET index definitions", 1),
+            ("GET metadata .hoodie", 1),
+            ("GET metadata column_stats", 6),
+            ("GET metadata files", 4),
+            ("GET metadata record_index", 35),
+            ("HEAD data file", 4),
+            ("LIST metadata column_stats", 1),
+            ("LIST metadata files", 1),
+            ("LIST metadata partition_stats", 1),
+            ("LIST metadata record_index", 1),
+            ("LIST metadata timeline", 2),
+            ("LIST schema history", 1),
+            ("LIST timeline", 2),
+            ("PUT data file", 4),
+            ("PUT markers", 2),
+            ("PUT metadata column_stats", 2),
+            ("PUT metadata files", 1),
+            ("PUT metadata partition_stats", 1),
+            ("PUT metadata record_index", 5),
+            ("PUT metadata timeline", 3),
+            ("PUT timeline", 3),
+        ]),
+        "{report}"
+    );
+    assert_eq!(serial_round_trips(&requests), 22, "{report}");
+}
+
+/// The copy-on-write counterpart of
+/// [`test_partitioned_merge_on_read_upsert_requests`].
+#[tokio::test]
+async fn test_partitioned_copy_on_write_upsert_requests() {
+    let ((), requests) = requests_on(
+        async |dir| partitioned_written_table(dir, TableTypeValue::CopyOnWrite).await,
+        partitioned_upsert,
+    )
+    .await;
+    let report = report("partitioned copy-on-write upsert", &requests);
+    assert_eq!(
+        partitions_put(&requests),
+        BTreeSet::from(["city=nyc", "city=sf"]),
+        "{report}"
+    );
+    assert_eq!(
+        profile(&requests),
+        expected(&[
+            ("DELETE markers", 2),
+            ("GET data file", 6),
+            ("GET index definitions", 1),
+            ("GET metadata .hoodie", 1),
+            ("GET metadata files", 4),
+            ("GET metadata record_index", 35),
+            ("HEAD data file", 2),
+            ("LIST metadata column_stats", 1),
+            ("LIST metadata files", 1),
+            ("LIST metadata partition_stats", 1),
+            ("LIST metadata record_index", 1),
+            ("LIST metadata timeline", 2),
+            ("LIST schema history", 1),
+            ("LIST timeline", 2),
+            ("PUT data file", 2),
+            ("PUT markers", 2),
+            ("PUT metadata column_stats", 2),
+            ("PUT metadata files", 1),
+            ("PUT metadata partition_stats", 1),
+            ("PUT metadata record_index", 10),
+            ("PUT metadata timeline", 3),
+            ("PUT timeline", 3),
+        ]),
+        "{report}"
+    );
+    assert_eq!(serial_round_trips(&requests), 20, "{report}");
 }
