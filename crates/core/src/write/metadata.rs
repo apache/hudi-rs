@@ -475,6 +475,39 @@ pub async fn update_record_index(
     max_parallelism: usize,
     codec: CompressionCodec,
 ) -> Result<Vec<HoodieWriteStat>> {
+    update_record_index_behind(
+        data_storage,
+        instant,
+        entries,
+        inserts,
+        num_groups,
+        max_parallelism,
+        codec,
+        None,
+    )
+    .await
+}
+
+/// Opens once the files a record index update describes are stored: `true`
+/// when all of them were, `false` when the write failed.
+pub(crate) type RecordIndexGate =
+    futures::future::Shared<futures::channel::oneshot::Receiver<bool>>;
+
+/// [`update_record_index`], building the shards right away but putting none
+/// of their logs before `gate`, if given, opens with `true`, so a write can
+/// build its record index while it stores its data files and still store
+/// metadata after data. A gate that opens with `false`, or is dropped, puts
+/// nothing.
+pub(crate) async fn update_record_index_behind(
+    data_storage: &Storage,
+    instant: &str,
+    entries: Vec<RecordIndexEntry>,
+    inserts: Vec<RecordIndexInserts>,
+    num_groups: usize,
+    max_parallelism: usize,
+    codec: CompressionCodec,
+    gate: Option<RecordIndexGate>,
+) -> Result<Vec<HoodieWriteStat>> {
     if entries.is_empty() && inserts.is_empty() {
         return Ok(Vec::new());
     }
@@ -544,6 +577,7 @@ pub async fn update_record_index(
             let payloads = payloads.clone();
             let schema_json = schema_json.clone();
             let block_instant = instant.to_string();
+            let gate = gate.clone();
             let build = tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, i64)> {
                 let instant = block_instant;
                 let mut cells: Vec<&(usize, String)> = puts.iter().flatten().collect();
@@ -581,6 +615,11 @@ pub async fn update_record_index(
                 })??;
                 if log_bytes.is_empty() {
                     return Ok::<_, crate::error::CoreError>(None);
+                }
+                if let Some(gate) = gate
+                    && gate.await != Ok(true)
+                {
+                    return Ok(None);
                 }
                 let file_id = record_index_file_id(shard);
                 let log_name = format!(".{file_id}_{instant}.log.1_0-0-0");
@@ -3165,6 +3204,94 @@ mod tests {
             .await
             .unwrap();
             assert_same(instant, &stats);
+        }
+    }
+
+    /// A gated record index update puts no shard log before its gate opens,
+    /// puts them all once it opens with `true`, and puts none when it opens
+    /// with `false` or is dropped.
+    #[tokio::test]
+    async fn test_update_record_index_behind_puts_logs_only_through_an_open_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let table = Table::create(dir.path().to_str().unwrap())
+            .with_table_name("t")
+            .with_record_key_fields(["id"])
+            .create()
+            .await
+            .unwrap();
+        let storage = table.file_system_view.storage.clone();
+        let codec = metadata_hfile_codec_for(&table).unwrap();
+        let inserts = || {
+            vec![RecordIndexInserts {
+                partition_path: String::new(),
+                file_id: "6a2f3c1e-8b4d-4f6a-9c2e-1d3b5a7f9e0c-0".to_string(),
+                instant_time_millis: 1_700_000_000_000,
+                record_keys: (0..100).map(|i| format!("key-{i}")).collect(),
+            }]
+        };
+        let logs = |instant: &str| {
+            std::fs::read_dir(dir.path().join(".hoodie/metadata/record_index"))
+                .map(|entries| {
+                    entries
+                        .filter(|entry| {
+                            let name = entry.as_ref().unwrap().file_name();
+                            name.to_string_lossy().contains(&format!("_{instant}.log."))
+                        })
+                        .count()
+                })
+                .unwrap_or(0)
+        };
+
+        let instant = "20240101000000001";
+        let (open, gate) = futures::channel::oneshot::channel::<bool>();
+        let update = update_record_index_behind(
+            storage.as_ref(),
+            instant,
+            Vec::new(),
+            inserts(),
+            4,
+            4,
+            codec,
+            Some(futures::FutureExt::shared(gate)),
+        );
+        let check_then_open = async {
+            for _ in 0..20 {
+                tokio::task::yield_now().await;
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            let before = logs(instant);
+            open.send(true).unwrap();
+            before
+        };
+        let (stats, before) = futures::join!(update, check_then_open);
+        let stats = stats.unwrap();
+        assert_eq!(before, 0);
+        assert!(!stats.is_empty());
+        assert_eq!(logs(instant), stats.len());
+
+        for (instant, verdict) in [
+            ("20240101000000002", Some(false)),
+            ("20240101000000003", None),
+        ] {
+            let (open, gate) = futures::channel::oneshot::channel::<bool>();
+            match verdict {
+                Some(verdict) => open.send(verdict).unwrap(),
+                None => drop(open),
+            }
+            let stats = update_record_index_behind(
+                storage.as_ref(),
+                instant,
+                Vec::new(),
+                inserts(),
+                4,
+                4,
+                codec,
+                Some(futures::FutureExt::shared(gate)),
+            )
+            .await
+            .unwrap();
+            assert!(stats.is_empty(), "{verdict:?}");
+            assert_eq!(logs(instant), 0, "{verdict:?}");
         }
     }
 

@@ -39,6 +39,8 @@ use crate::config::table::HudiTableConfig::{
 };
 use crate::config::table::TableTypeValue;
 use crate::error::CoreError;
+use crate::index::HoodieKey;
+use crate::keygen::record_key::configured_record_key_fields;
 use crate::merge::RecordMergeStrategyValue;
 use crate::metadata::HUDI_METADATA_DIR;
 use crate::metadata::commit::{HoodieCommitMetadata, HoodieWriteStat};
@@ -48,7 +50,8 @@ use crate::table::Table;
 use crate::timeline::instant::{Action, Instant};
 use crate::util::concurrency::{cpu_job_slots, run_cpu_job_groups, run_cpu_jobs};
 use crate::write::keygen::{
-    hoodie_keys_for_batch, hoodie_keys_for_batch_with_offset, relative_data_path,
+    VALIDATION_INSTANT, hoodie_keys_for_batch, hoodie_keys_for_batch_with_offset,
+    relative_data_path,
 };
 use crate::write::metadata::{RecordIndexInserts, is_column_stats_enabled};
 use crate::write::{WriteResult, table_version};
@@ -85,10 +88,12 @@ pub async fn append_batches(
     arrow_schema_to_avro_json(&strip_meta_fields_from_schema(schema.as_ref()))?;
     let num_rows = ensure_rows_present(&batches)?;
 
-    crate::write::keygen::validate_keygen_inputs(&table.hudi_configs, &batches)?;
+    // Deriving the keys is the validation; with configured key fields they do
+    // not depend on the instant, so they are kept for the meta columns and the
+    // record index instead of being derived again per file.
+    let mut batch_keys = derive_batch_keys(&table.hudi_configs, &batches).await?;
 
     let batches = super::variant::encode_batches(batches, &options.variant_shredding)?;
-    let physical_schema = batches[0].schema();
     let layout_two = is_layout_two(table);
     let action = if table.is_mor() {
         Action::DeltaCommit
@@ -112,21 +117,40 @@ pub async fn append_batches(
     .await?;
     drop(cs1);
 
-    // Group rows across batches by partition path and write one base file per partition.
-    let mut partition_rows: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
-    for (batch_idx, batch) in batches.iter().enumerate() {
-        let keys = hoodie_keys_for_batch(&table.hudi_configs, batch, Some(&request_instant))?;
-        for (row_idx, key) in keys.iter().enumerate() {
+    // Group rows across batches by partition path: per partition, each batch's
+    // rows in batch order.
+    let mut partition_rows: HashMap<String, Vec<(usize, Vec<u32>)>> = HashMap::new();
+    for (batch_idx, keys) in batch_keys.iter().enumerate() {
+        let Some(first) = keys.first() else {
+            continue;
+        };
+        if keys
+            .iter()
+            .all(|key| key.partition_path == first.partition_path)
+        {
             partition_rows
-                .entry(key.partition_path.clone())
+                .entry(first.partition_path.clone())
                 .or_default()
-                .push((batch_idx, row_idx));
+                .push((batch_idx, (0..keys.len() as u32).collect()));
+            continue;
+        }
+        let mut by_partition: HashMap<&str, Vec<u32>> = HashMap::new();
+        for (row_idx, key) in keys.iter().enumerate() {
+            by_partition
+                .entry(key.partition_path.as_str())
+                .or_default()
+                .push(row_idx as u32);
+        }
+        for (partition_path, rows) in by_partition {
+            partition_rows
+                .entry(partition_path.to_string())
+                .or_default()
+                .push((batch_idx, rows));
         }
     }
 
     let mut write_stats: HashMap<String, Vec<HoodieWriteStat>> = HashMap::new();
     let mut files_mdt = Vec::new();
-    let mut rli_inserts = Vec::new();
     let rli_instant_millis = crate::index::is_record_index_enabled(table)
         .then(|| crate::write::metadata::instant_millis(&table.hudi_configs, &request_instant));
     let mut stats_updates = Vec::new();
@@ -145,8 +169,9 @@ pub async fn append_batches(
     let mut file_plan: HashMap<String, std::collections::VecDeque<(String, String)>> =
         HashMap::new();
     let mut planned_markers = Vec::new();
-    for (partition_path, row_refs) in &partition_rows_sorted {
-        let chunks = row_refs.len().div_ceil(max_records).max(1);
+    for (partition_path, batch_rows) in &partition_rows_sorted {
+        let rows: usize = batch_rows.iter().map(|(_, rows)| rows.len()).sum();
+        let chunks = rows.div_ceil(max_records).max(1);
         let entries = file_plan.entry(partition_path.clone()).or_default();
         for _ in 0..chunks {
             let file_id = crate::write::new_file_id();
@@ -161,62 +186,71 @@ pub async fn append_batches(
     crate::write::markers::write_markers(storage.as_ref(), &request_instant, &planned_markers)
         .await?;
 
-    // Phase 1 (sequential): slice + prepare every chunk, keeping table borrows
-    // out of the parallel phase.
+    // Phase 1 (sequential): slice every chunk and take its record keys,
+    // keeping table borrows out of the parallel phases.
     struct ChunkPlan {
         partition_path: String,
         file_id: String,
         file_name: String,
         base_file_path: String,
         row_count: i64,
-        chunk_keys: Vec<crate::index::HoodieKey>,
+        /// The chunk's record keys, for its meta columns and the record index.
+        record_keys: Vec<String>,
         prepared: Vec<RecordBatch>,
     }
+    let auto_keys = configured_record_key_fields(&table.hudi_configs)?.is_empty();
     let mut chunk_plans: Vec<ChunkPlan> = Vec::new();
-    for (partition_path, row_refs) in partition_rows_sorted {
-        // BTreeMap: deterministic row order in the written file.
-        let batch_indices: std::collections::BTreeMap<usize, Vec<u32>> = {
-            let mut map: std::collections::BTreeMap<usize, Vec<u32>> =
-                std::collections::BTreeMap::new();
-            for (batch_idx, row_idx) in &row_refs {
-                map.entry(*batch_idx).or_default().push(*row_idx as u32);
-            }
-            map
-        };
-        let mut partition_batches = Vec::new();
-        for (batch_idx, rows) in batch_indices {
-            partition_batches.push(take_rows(&batches[batch_idx], &rows)?);
-        }
-        let partition_batch = match partition_batches.pop() {
-            Some(only) if partition_batches.is_empty() => only,
-            Some(last) => {
-                partition_batches.push(last);
-                arrow::compute::concat_batches(&physical_schema, &partition_batches)?
-            }
-            None => continue,
-        };
+    let mut chunk_offsets: Vec<(usize, u32)> = Vec::new();
+    for (partition_path, batch_rows) in partition_rows_sorted {
+        let pieces = batch_rows
+            .iter()
+            .map(|(batch_idx, rows)| take_rows(&batches[*batch_idx], rows))
+            .collect::<Result<Vec<_>>>()?;
         crate::write::ensure_partition_metadata(
             storage.as_ref(),
             &partition_path,
             &request_instant,
         )
         .await?;
+        // The partition's record keys, in the order its pieces hold the rows,
+        // moved out of the derived keys file by file. Made after the await: a
+        // borrowing iterator held across it defeats the future's Send check.
+        let mut key_rows = batch_rows
+            .iter()
+            .flat_map(|(batch_idx, rows)| rows.iter().map(move |&row| (*batch_idx, row as usize)));
 
         // Split oversized partitions into multiple base files (Java max.file.size).
-        let total_rows = partition_batch.num_rows();
-        let mut offset = 0usize;
-        while offset < total_rows {
-            let end = (offset + max_records).min(total_rows);
-            let chunk = partition_batch.slice(offset, end - offset);
+        for chunk in split_into_files(&pieces, max_records) {
+            let row_count: usize = chunk.iter().map(RecordBatch::num_rows).sum();
             let chunk_row_offset = auto_key_row_offset;
-            let chunk_keys = hoodie_keys_for_batch_with_offset(
-                &table.hudi_configs,
-                &chunk,
-                Some(&request_instant),
-                chunk_row_offset,
-                auto_key_partition_id,
-            )?;
-            auto_key_row_offset += chunk.num_rows();
+            let record_keys = if auto_keys {
+                let mut keys = Vec::with_capacity(row_count);
+                let mut offset = chunk_row_offset;
+                for batch in &chunk {
+                    keys.extend(
+                        hoodie_keys_for_batch_with_offset(
+                            &table.hudi_configs,
+                            batch,
+                            Some(&request_instant),
+                            offset,
+                            auto_key_partition_id,
+                        )?
+                        .into_iter()
+                        .map(|key| key.record_key),
+                    );
+                    offset += batch.num_rows();
+                }
+                keys
+            } else {
+                key_rows
+                    .by_ref()
+                    .take(row_count)
+                    .map(|(batch_idx, row)| {
+                        std::mem::take(&mut batch_keys[batch_idx][row].record_key)
+                    })
+                    .collect()
+            };
+            auto_key_row_offset += row_count;
             let (file_id, file_name) = file_plan
                 .get_mut(&partition_path)
                 .and_then(std::collections::VecDeque::pop_front)
@@ -226,26 +260,51 @@ pub async fn append_batches(
                     ))
                 })?;
             let base_file_path = relative_data_path(&partition_path, &file_name);
-            let prepared = prepare_batches_for_write_with_offset(
-                &table.hudi_configs,
-                &[chunk],
-                &request_instant,
-                &file_name,
-                chunk_row_offset,
-                auto_key_partition_id,
-            )?;
+            chunk_offsets.push((chunk_row_offset, auto_key_partition_id));
             chunk_plans.push(ChunkPlan {
                 partition_path: partition_path.clone(),
                 file_id,
                 file_name,
                 base_file_path,
-                row_count: (end - offset) as i64,
-                chunk_keys,
-                prepared,
+                row_count: row_count as i64,
+                record_keys,
+                prepared: chunk,
             });
-            offset = end;
         }
         auto_key_partition_id = auto_key_partition_id.saturating_add(1);
+    }
+
+    // Phase 1b (parallel): add the meta columns to every chunk.
+    let jobs = chunk_plans
+        .iter_mut()
+        .zip(chunk_offsets)
+        .map(|(plan, (row_offset, partition_id))| {
+            let configs = table.hudi_configs.clone();
+            let batches = std::mem::take(&mut plan.prepared);
+            let record_keys = std::mem::take(&mut plan.record_keys);
+            let instant = request_instant.clone();
+            let file_name = plan.file_name.clone();
+            let partition_path = plan.partition_path.clone();
+            move || {
+                let prepared = prepare_batches_with_keys(
+                    &configs,
+                    &batches,
+                    &record_keys,
+                    &partition_path,
+                    &instant,
+                    &file_name,
+                    row_offset,
+                    partition_id,
+                )?;
+                Ok((prepared, record_keys))
+            }
+        })
+        .collect();
+    for (plan, (prepared, record_keys)) in
+        chunk_plans.iter_mut().zip(run_blocking_jobs(jobs).await?)
+    {
+        plan.prepared = prepared;
+        plan.record_keys = record_keys;
     }
 
     // Phase 2 (parallel): encode + put each file on the write task pool.
@@ -266,8 +325,47 @@ pub async fn append_batches(
             )
         })
         .collect();
-    let results =
-        crate::write::run_write_tasks(tasks, crate::write::write_task_parallelism(table)).await;
+    // A file's record index entries need only its keys and file group, so
+    // the record index is built while the data files are stored; its logs are
+    // put after them, as every metadata file is.
+    let rli_inserts: Vec<RecordIndexInserts> = match rli_instant_millis {
+        Some(instant_time_millis) if table.is_metadata_table_enabled() => chunk_plans
+            .iter_mut()
+            .map(|plan| RecordIndexInserts {
+                partition_path: plan.partition_path.clone(),
+                file_id: plan.file_id.clone(),
+                instant_time_millis,
+                record_keys: std::mem::take(&mut plan.record_keys),
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    let parallelism = crate::write::write_task_parallelism(table);
+    let codec = crate::write::metadata::metadata_hfile_codec_for(table)?;
+    let (data_files_stored, gate) = futures::channel::oneshot::channel::<bool>();
+    let data_files = async {
+        let results = crate::write::run_write_tasks(tasks, parallelism).await;
+        let _ = data_files_stored.send(results.iter().all(Result::is_ok));
+        results
+    };
+    let record_index = async {
+        if rli_inserts.is_empty() {
+            return Ok(None);
+        }
+        crate::write::metadata::update_record_index_behind(
+            storage.as_ref(),
+            &request_instant,
+            Vec::new(),
+            rli_inserts,
+            crate::write::metadata::record_index_num_file_groups_for_write(table).await?,
+            parallelism,
+            codec,
+            Some(futures::FutureExt::shared(gate)),
+        )
+        .await
+        .map(Some)
+    };
+    let (results, record_index_stats) = futures::join!(data_files, record_index);
 
     // Phase 3 (sequential): assemble outputs in plan order; clean up on error.
     let mut first_error = None;
@@ -303,18 +401,6 @@ pub async fn append_batches(
                     plan.file_name.clone(),
                     output.size,
                 ));
-                if let Some(instant_time_millis) = rli_instant_millis {
-                    rli_inserts.push(RecordIndexInserts {
-                        partition_path: plan.partition_path,
-                        file_id: plan.file_id,
-                        instant_time_millis,
-                        record_keys: plan
-                            .chunk_keys
-                            .into_iter()
-                            .map(|key| key.record_key)
-                            .collect(),
-                    });
-                }
             }
             Err(error) => {
                 if first_error.is_none() {
@@ -323,12 +409,15 @@ pub async fn append_batches(
             }
         }
     }
-    if let Some(error) = first_error {
-        for path in &written_paths {
-            let _ = storage.delete_file(path).await;
+    let record_index_stats = match (first_error, record_index_stats) {
+        (None, Ok(stats)) => stats,
+        (Some(error), _) | (None, Err(error)) => {
+            for path in &written_paths {
+                let _ = storage.delete_file(path).await;
+            }
+            return Err(error);
         }
-        return Err(error);
-    }
+    };
 
     let commit_bytes =
         crate::write::commit_metadata_bytes(table, "INSERT", write_stats, None, schema.as_ref())?;
@@ -345,7 +434,8 @@ pub async fn append_batches(
                 .map(|(partition, file_name, size)| (partition, file_name, size, false))
                 .collect(),
             record_index: Vec::new(),
-            record_index_inserts: rli_inserts,
+            record_index_inserts: Vec::new(),
+            record_index_stats,
             column_stats: stats_updates,
             replaced_paths: Vec::new(),
         },
@@ -363,6 +453,31 @@ pub async fn append_batches(
         num_inserts: num_rows,
         ..Default::default()
     })
+}
+
+/// `batches` cut into runs of at most `max_rows` rows, where a partition's
+/// rows are cut into base files. Runs are slices of `batches`, not copies.
+fn split_into_files(batches: &[RecordBatch], max_rows: usize) -> Vec<Vec<RecordBatch>> {
+    let mut files = Vec::new();
+    let mut current = Vec::new();
+    let mut rows = 0;
+    for batch in batches {
+        let mut offset = 0;
+        while offset < batch.num_rows() {
+            let len = (batch.num_rows() - offset).min(max_rows - rows);
+            current.push(batch.slice(offset, len));
+            offset += len;
+            rows += len;
+            if rows == max_rows {
+                files.push(std::mem::take(&mut current));
+                rows = 0;
+            }
+        }
+    }
+    if !current.is_empty() {
+        files.push(current);
+    }
+    files
 }
 
 fn take_rows(batch: &RecordBatch, indices: &[u32]) -> Result<RecordBatch> {
@@ -1385,27 +1500,153 @@ pub(crate) fn prepare_batches_for_write_with_offset(
                 row_id_offset,
                 partition_id,
             )?;
-            let key_strs: Vec<Option<&str>> =
-                keys.iter().map(|k| Some(k.record_key.as_str())).collect();
-            let partition_strs: Vec<Option<&str>> = keys
-                .iter()
-                .map(|k| Some(k.partition_path.as_str()))
-                .collect();
-            let rows = batch.num_rows();
-            let mut fields = MetaField::schema().fields().to_vec();
-            fields.extend(batch.schema().fields().iter().cloned());
-            let mut columns: Vec<ArrayRef> = vec![
-                Arc::new(StringArray::from(vec![instant; rows])),
-                Arc::new(commit_seqnos(instant, partition_id, row_id_offset, rows)),
-                Arc::new(StringArray::from(key_strs)),
-                Arc::new(StringArray::from(partition_strs)),
-                Arc::new(StringArray::from(vec![file_name; rows])),
-            ];
-            columns.extend(batch.columns().iter().cloned());
-            RecordBatch::try_new(Arc::new(arrow_schema::Schema::new(fields)), columns)
-                .map_err(CoreError::ArrowError)
+            with_meta_columns(
+                batch,
+                Arc::new(StringArray::from_iter_values(
+                    keys.iter().map(|key| key.record_key.as_str()),
+                )),
+                Arc::new(StringArray::from_iter_values(
+                    keys.iter().map(|key| key.partition_path.as_str()),
+                )),
+                instant,
+                file_name,
+                row_id_offset,
+                partition_id,
+            )
         })
         .collect()
+}
+
+/// Rows whose keys one job derives, so a few large batches still spread
+/// over every core.
+const KEY_JOB_ROWS: usize = 32 * 1024;
+
+/// Each batch's keys, derived on every core. Auto-generated record keys
+/// depend on the instant and on each row's place in the commit, so for them
+/// only the partition paths are meaningful.
+async fn derive_batch_keys(
+    hudi_configs: &Arc<crate::config::HudiConfigs>,
+    batches: &[RecordBatch],
+) -> Result<Vec<Vec<HoodieKey>>> {
+    let mut owners = Vec::new();
+    let mut jobs = Vec::new();
+    for (index, batch) in batches.iter().enumerate() {
+        let mut offset = 0;
+        loop {
+            let len = (batch.num_rows() - offset).min(KEY_JOB_ROWS);
+            let configs = hudi_configs.clone();
+            let slice = batch.slice(offset, len);
+            owners.push(index);
+            jobs.push(move || hoodie_keys_for_batch(&configs, &slice, Some(VALIDATION_INSTANT)));
+            offset += len;
+            if offset >= batch.num_rows() {
+                break;
+            }
+        }
+    }
+    let mut keys: Vec<Vec<HoodieKey>> = vec![Vec::new(); batches.len()];
+    for (owner, part) in owners.into_iter().zip(run_blocking_jobs(jobs).await?) {
+        keys[owner].extend(part);
+    }
+    Ok(keys)
+}
+
+/// Run CPU-bound `jobs` on the blocking pool, at most one per core at a
+/// time, and return their results in job order. The first error is returned.
+async fn run_blocking_jobs<T, F>(jobs: Vec<F>) -> Result<Vec<T>>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T> + Send + 'static,
+{
+    use futures::{StreamExt, TryStreamExt};
+    let cores = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
+    futures::stream::iter(jobs.into_iter().map(|job| async move {
+        tokio::task::spawn_blocking(job)
+            .await
+            .map_err(|e| CoreError::Write(format!("append job failed: {e}")))?
+    }))
+    .buffered(cores)
+    .try_collect()
+    .await
+}
+
+/// [`prepare_batches_for_write_with_offset`] for batches of one partition,
+/// `partition_path`, whose rows' record keys, `record_keys` across all of
+/// them in order, are already derived.
+#[allow(clippy::too_many_arguments)]
+fn prepare_batches_with_keys(
+    hudi_configs: &crate::config::HudiConfigs,
+    batches: &[RecordBatch],
+    record_keys: &[String],
+    partition_path: &str,
+    instant: &str,
+    file_name: &str,
+    row_id_offset: usize,
+    partition_id: u32,
+) -> Result<Vec<RecordBatch>> {
+    let populates_meta_fields: bool = hudi_configs.get_or_default(PopulatesMetaFields).into();
+    if !populates_meta_fields {
+        return Ok(batches.to_vec());
+    }
+    let mut row_offset = 0usize;
+    batches
+        .iter()
+        .map(|batch| {
+            let rows = row_offset..row_offset + batch.num_rows();
+            row_offset = rows.end;
+            if batch
+                .column_by_name(MetaField::RecordKey.as_ref())
+                .is_some()
+            {
+                return Ok(batch.clone());
+            }
+            let keys = record_keys.get(rows.clone()).ok_or_else(|| {
+                CoreError::Write(format!(
+                    "{} keys were derived for at least {} rows",
+                    record_keys.len(),
+                    rows.end
+                ))
+            })?;
+            with_meta_columns(
+                batch,
+                Arc::new(StringArray::from_iter_values(keys)),
+                Arc::new(StringArray::from_iter_values(std::iter::repeat_n(
+                    partition_path,
+                    keys.len(),
+                ))),
+                instant,
+                file_name,
+                row_id_offset + rows.start,
+                partition_id,
+            )
+        })
+        .collect()
+}
+
+/// `batch` with the `_hoodie_*` meta columns ahead of its own, given its
+/// record key and partition path columns.
+fn with_meta_columns(
+    batch: &RecordBatch,
+    record_keys: ArrayRef,
+    partition_paths: ArrayRef,
+    instant: &str,
+    file_name: &str,
+    row_id_offset: usize,
+    partition_id: u32,
+) -> Result<RecordBatch> {
+    let rows = batch.num_rows();
+    let mut fields = MetaField::schema().fields().to_vec();
+    fields.extend(batch.schema().fields().iter().cloned());
+    let mut columns: Vec<ArrayRef> = vec![
+        Arc::new(StringArray::from(vec![instant; rows])),
+        Arc::new(commit_seqnos(instant, partition_id, row_id_offset, rows)),
+        record_keys,
+        partition_paths,
+        Arc::new(StringArray::from(vec![file_name; rows])),
+    ];
+    columns.extend(batch.columns().iter().cloned());
+    RecordBatch::try_new(Arc::new(arrow_schema::Schema::new(fields)), columns)
+        .map_err(CoreError::ArrowError)
 }
 
 #[cfg(test)]
