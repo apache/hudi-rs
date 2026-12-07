@@ -729,6 +729,63 @@ mod tests {
         Ok(())
     }
 
+    /// A write whose record index entries outgrow one data block per shard
+    /// leaves log HFiles of several data blocks, and every key is still found
+    /// through them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_lookup_finds_keys_in_multi_block_log_hfiles() {
+        use arrow_array::{Int64Array, RecordBatch, StringArray};
+        use arrow_schema::{DataType, Field, Schema};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut table = Table::create(dir.path().to_str().unwrap())
+            .with_table_name("t")
+            .with_record_key_fields(["id"])
+            .create()
+            .await
+            .unwrap();
+        // About 2 MiB of cells per shard before compression.
+        let keys: Vec<String> = (0..100_000).map(|i| format!("{i:0>120}")).collect();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Utf8, false),
+            Field::new("value", DataType::Int64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(keys.clone())),
+                Arc::new(Int64Array::from_iter_values(0..keys.len() as i64)),
+            ],
+        )
+        .unwrap();
+        table.append([batch]).await.unwrap();
+
+        // Block headers stay uncompressed, so each data block shows its magic.
+        let rli = dir.path().join(".hoodie/metadata/record_index");
+        let mut data_blocks_per_log = Vec::new();
+        for entry in std::fs::read_dir(&rli).unwrap() {
+            let path = entry.unwrap().path();
+            if path.to_string_lossy().contains(".log.") {
+                let bytes = std::fs::read(&path).unwrap();
+                data_blocks_per_log.push(bytes.windows(8).filter(|w| w == b"DATABLK*").count());
+            }
+        }
+        assert_eq!(data_blocks_per_log.len(), DEFAULT_RLI_NUM_FILE_GROUPS);
+        assert!(
+            data_blocks_per_log.iter().all(|&blocks| blocks > 1),
+            "{data_blocks_per_log:?}"
+        );
+
+        let table = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+        let storage = table.file_system_view.storage.clone();
+        let requested: Vec<&str> = keys.iter().step_by(997).map(String::as_str).collect();
+        let found = lookup_record_index(&table, storage, &requested)
+            .await
+            .unwrap();
+        assert_eq!(found.len(), requested.len());
+        assert!(requested.iter().all(|k| found.contains_key(*k)));
+    }
+
     /// An error raised inside a shard's task fails the lookup.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_lookup_returns_a_shard_task_error() {

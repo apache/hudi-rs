@@ -25,7 +25,7 @@ use crate::config::properties::escape_property;
 use crate::file_group::log_file::scanner::{HFileRecordGroup, LogFileScanner};
 use crate::file_group::log_file::writer::LogFileWriter;
 use crate::file_group::log_file::{BlockMetadataKey, BlockType};
-use crate::hfile::{CompressionCodec, HFileReader, HFileWriter};
+use crate::hfile::{CompressionCodec, HFileBuilder, HFileReader};
 use crate::metadata::commit::{HoodieCommitMetadata, HoodieWriteStat};
 use crate::metadata::table::column_stats::{
     COLUMN_STATS_COLUMN_LIST_KEY, COLUMN_STATS_MAX_COLUMNS_KEY, ColumnRangeStats,
@@ -98,24 +98,51 @@ pub(crate) fn metadata_hfile_codec_for(table: &Table) -> Result<CompressionCodec
     metadata_hfile_codec(table.hudi_configs.get_raw(HFILE_COMPRESSION_ALGORITHM))
 }
 
+/// Uncompressed size at which a metadata-table HFile cuts a data block, Java's
+/// for an HFile log block (`HFileUtils`). A lookup inflates and walks only the
+/// blocks its keys fall in, so one block per file would make every lookup that
+/// touches a shard decode all of it, on one thread.
+const METADATA_HFILE_BLOCK_SIZE: usize = 1024 * 1024;
+
 /// Encode one metadata-table HFile, with the writer schema as file info.
 fn encode_metadata_hfile(
     entries: &[(String, Vec<u8>)],
     schema_json: &str,
     codec: CompressionCodec,
 ) -> Result<Vec<u8>> {
-    HFileWriter::write_with_compression(entries, metadata_hfile_info(schema_json), codec)
-        .map_err(|error| crate::error::CoreError::HFile(error.to_string()))
+    let mut entries: Vec<&(String, Vec<u8>)> = entries.iter().collect();
+    entries.sort_by(|left, right| left.0.cmp(&right.0));
+    encode_sorted_metadata_hfile(
+        entries
+            .into_iter()
+            .map(|(key, value)| (key.as_bytes(), value.as_slice())),
+        schema_json,
+        codec,
+        1,
+    )
 }
 
-/// [`encode_metadata_hfile`] for cells already in ascending key order.
+/// [`encode_metadata_hfile`] for cells already in ascending key order, its
+/// data blocks compressed on up to `compression_threads` threads.
 fn encode_sorted_metadata_hfile<'a>(
     cells: impl IntoIterator<Item = (&'a [u8], &'a [u8])>,
     schema_json: &str,
     codec: CompressionCodec,
+    compression_threads: usize,
 ) -> Result<Vec<u8>> {
-    HFileWriter::write_sorted(cells, metadata_hfile_info(schema_json), codec)
-        .map_err(|error| crate::error::CoreError::HFile(error.to_string()))
+    let hfile_error =
+        |error: crate::hfile::HFileError| crate::error::CoreError::HFile(error.to_string());
+    let mut builder = HFileBuilder::new(METADATA_HFILE_BLOCK_SIZE)
+        .with_compression(codec)
+        .map_err(hfile_error)?
+        .with_compression_threads(compression_threads)
+        .map_err(hfile_error)?;
+    for (key, value) in cells {
+        builder.append(key, value).map_err(hfile_error)?;
+    }
+    builder
+        .finish(metadata_hfile_info(schema_json))
+        .map_err(hfile_error)
 }
 
 fn metadata_hfile_info(schema_json: &str) -> BTreeMap<String, Vec<u8>> {
@@ -168,8 +195,15 @@ pub(crate) fn map_record_key_to_file_group_index(
     let mut h: i32 = 0;
     // Java's String.hashCode iterates UTF-16 code units (charAt), not Unicode
     // scalars; supplementary-plane keys must hash to the same shard as Java.
-    for unit in record_key.encode_utf16() {
-        h = h.wrapping_mul(31).wrapping_add(unit as i32);
+    // An ASCII byte is its own UTF-16 code unit, so ASCII keys skip decoding.
+    if record_key.is_ascii() {
+        for &byte in record_key.as_bytes() {
+            h = h.wrapping_mul(31).wrapping_add(i32::from(byte));
+        }
+    } else {
+        for unit in record_key.encode_utf16() {
+            h = h.wrapping_mul(31).wrapping_add(unit as i32);
+        }
     }
     (h.unsigned_abs() as usize) % num_file_groups
 }
@@ -569,7 +603,12 @@ pub(crate) async fn update_record_index_behind(
     // Building a shard's blocks (sorting its keys, encoding the HFile) is
     // CPU-only and runs on the blocking pool, and each shard's log is put as
     // soon as it is built, so the puts overlap: up to one shard per core (and
-    // no more than `max_parallelism`) is being built or written at once.
+    // no more than `max_parallelism`) is being built or written at once. With
+    // fewer shards than cores, each compresses its data blocks on its share of
+    // the cores.
+    let compression_threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .div_ceil(shards.len().clamp(1, parallelism));
     let mut writes = futures::stream::iter(shards)
         .map(|shard| {
             let puts = std::mem::take(&mut puts_by_shard[shard]);
@@ -580,9 +619,8 @@ pub(crate) async fn update_record_index_behind(
             let gate = gate.clone();
             let build = tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, i64)> {
                 let instant = block_instant;
-                let mut cells: Vec<&(usize, String)> = puts.iter().flatten().collect();
-                // Stable: equal keys keep write order, and readers take the last.
-                cells.sort_by(|left, right| left.1.cmp(&right.1));
+                let cells: Vec<&(usize, String)> = puts.iter().flatten().collect();
+                let cells = sorted_by_key(&cells);
                 let mut log_bytes = Vec::new();
                 let mut num_writes = 0i64;
                 if !cells.is_empty() {
@@ -593,6 +631,7 @@ pub(crate) async fn update_record_index_behind(
                             .map(|(run, key)| (key.as_bytes(), payloads[*run].as_slice())),
                         &schema_json,
                         codec,
+                        compression_threads,
                     )?;
                     log_bytes = LogFileWriter::write_log_block(
                         BlockType::HfileData,
@@ -658,6 +697,33 @@ pub(crate) async fn update_record_index_behind(
         Some(error) => Err(error),
         None => Ok(stats),
     }
+}
+
+/// `cells` in ascending key order. Equal keys keep their order in `cells`,
+/// since readers take the last entry of a key.
+///
+/// Keys are compared by their first eight bytes held inline first, and only
+/// on a tie by the bytes behind the pointer, so most comparisons of a large
+/// shard stay in one array instead of loading two keys from the heap.
+fn sorted_by_key<'a>(cells: &[&'a (usize, String)]) -> Vec<&'a (usize, String)> {
+    fn prefix(key: &str) -> u64 {
+        let mut bytes = [0u8; 8];
+        let len = key.len().min(8);
+        bytes[..len].copy_from_slice(&key.as_bytes()[..len]);
+        u64::from_be_bytes(bytes)
+    }
+    let mut order: Vec<(u64, usize)> = cells
+        .iter()
+        .enumerate()
+        .map(|(index, (_, key))| (prefix(key), index))
+        .collect();
+    order.sort_unstable_by(|left, right| {
+        left.0
+            .cmp(&right.0)
+            .then_with(|| cells[left.1].1.as_bytes().cmp(cells[right.1].1.as_bytes()))
+            .then(left.1.cmp(&right.1))
+    });
+    order.into_iter().map(|(_, index)| cells[index]).collect()
 }
 
 /// Record keys routed to one record index shard, each tagged with the index
@@ -2214,7 +2280,105 @@ pub fn epoch_millis_to_instant_in(millis: i64, timezone: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hfile::HFileWriter;
     use crate::metadata::table::encode::encode_record_index_entry;
+
+    /// A metadata HFile is cut into blocks of about Java's log block size, and
+    /// a keyed read of it finds a key in any block.
+    #[test]
+    fn test_metadata_hfile_cuts_blocks_at_the_log_block_size() {
+        let schema = record_index_metadata_avro_schema_json().unwrap();
+        let value = vec![7u8; 100];
+        let entries: Vec<(String, Vec<u8>)> = (0..30_000)
+            .rev()
+            .map(|i| (format!("key-{i:08}"), value.clone()))
+            .collect();
+        let bytes = encode_metadata_hfile(&entries, schema, CompressionCodec::Gzip).unwrap();
+        let reader = HFileReader::new(bytes).unwrap();
+        let blocks = reader.blocks_for_predicate(
+            &crate::file_group::base_file::reader::KeyPredicate::Prefixes(vec![String::new()]),
+        );
+        // 30,000 cells of about 133 bytes each.
+        assert_eq!(blocks.len(), 4, "{blocks:?}");
+        let keys = ["key-00000000", "key-00012345", "key-00029999"];
+        let found = reader.blocks_for_keys(&keys);
+        let mut got = Vec::new();
+        for entry in &found {
+            got.extend(
+                reader
+                    .records_in_block(entry, |key| keys.contains(&key))
+                    .unwrap(),
+            );
+        }
+        let got: Vec<&str> = got.iter().map(|r| r.key_as_str().unwrap()).collect();
+        assert_eq!(got, keys);
+    }
+
+    /// The prefix-first sort orders keys as a stable sort by the whole key
+    /// does: keys shorter than the prefix, keys that end in or hold NUL bytes,
+    /// keys sharing their first eight bytes, non-ASCII keys, and repeated keys
+    /// (which keep their input order).
+    #[test]
+    fn test_sorted_by_key_matches_a_stable_sort_by_the_whole_key() {
+        let keys = [
+            "b",
+            "",
+            "a\0",
+            "a",
+            "abcdefgh2",
+            "abcdefgh1",
+            "abcdefgh",
+            "abcdefg\0x",
+            "abcdefg",
+            "\u{e9}t\u{e9}",
+            "zz",
+            "a",
+            "abcdefgh1",
+            "\u{1F600}",
+            "b\0\0",
+        ];
+        let cells: Vec<(usize, String)> = keys
+            .iter()
+            .enumerate()
+            .map(|(index, key)| (index, key.to_string()))
+            .collect();
+        let refs: Vec<&(usize, String)> = cells.iter().collect();
+        let mut expected = refs.clone();
+        expected.sort_by(|left, right| left.1.cmp(&right.1));
+        let sorted = sorted_by_key(&refs);
+        assert_eq!(sorted, expected);
+        assert!(sorted_by_key(&[]).is_empty());
+    }
+
+    /// Shards follow Java's `Math.abs(key.hashCode()) % n` for ASCII keys and
+    /// for keys with BMP and supplementary-plane characters alike; expected
+    /// shards are those of the Java hash codes in the comments.
+    #[test]
+    fn test_map_record_key_to_file_group_index_matches_java_hash_code() {
+        let cases = [
+            // "hello".hashCode() == 99162322
+            ("hello", 2, 0),
+            // -449777821
+            ("6f1c1b3e-8d0a-4b5e-9c1d-2a3b4c5d6e7f", 1, 3),
+            // 226791152
+            ("wr_order_number:7,wr_item_sk:9", 2, 0),
+            // 61901279: U+00E9, then U+1F600 as a surrogate pair, then 'k'
+            ("\u{e9}\u{1F600}k", 9, 6),
+        ];
+        for (key, shard_of_10, shard_of_7) in cases {
+            assert_eq!(
+                map_record_key_to_file_group_index(key, 10),
+                shard_of_10,
+                "{key}"
+            );
+            assert_eq!(
+                map_record_key_to_file_group_index(key, 7),
+                shard_of_7,
+                "{key}"
+            );
+        }
+        assert_eq!(map_record_key_to_file_group_index("hello", 1), 0);
+    }
 
     #[test]
     fn test_metadata_hfile_codec_accepts_none_and_gz_only() {
