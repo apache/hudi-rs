@@ -752,7 +752,9 @@ mod tests {
             })
             .unwrap()
         };
+        // Splits a key's entries across blocks, as other writers may.
         let mut builder = HFileBuilder::new(2048)
+            .splitting_keys()
             .with_compression(CompressionCodec::Gzip)
             .unwrap();
         for i in 0..600 {
