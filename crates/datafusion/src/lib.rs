@@ -917,15 +917,13 @@ impl HudiDataSource {
         //
         // Footers are read through the session's file metadata cache, so a
         // base file's footer is fetched once per session and not once per scan
-        // partition of every query. The cache is keyed by the file's path
-        // within its object store, without the scheme or bucket (as for
-        // DataFusion's own parquet tables), and an entry is reused only for a
-        // file of the same size. Base file names carry a file id and an
-        // instant time, and a base file is never rewritten in place, so only a
-        // copy of the table at the same path in another bucket can share
-        // entries, and a copy has the same footers.
+        // partition of every query. The cache is keyed by the object store's
+        // URL and the file's path within the store, and an entry is reused only
+        // for a file of the same size. Base file names carry a file id and an
+        // instant time, and a base file is never rewritten in place.
         let metadata_size_hint = parquet_opts.global.metadata_size_hint;
         let reader_factory = FooterCachingReaderFactory::new(
+            url.clone(),
             state.runtime_env().object_store(&url)?,
             state.runtime_env().cache_manager.get_file_metadata_cache(),
         );
@@ -2000,7 +1998,7 @@ mod tests {
     /// keeps everything else the base file's footer holds.
     #[tokio::test]
     async fn test_scan_parquet_caches_footers_without_bloom_filter_or_page_index() {
-        use crate::footer_cache::BLOOM_FILTER_FOOTER_KEY;
+        use crate::footer_cache::{BLOOM_FILTER_FOOTER_KEY, footer_cache_key};
         use datafusion::datasource::physical_plan::parquet::metadata::CachedParquetMetaData;
         use datafusion::object_store::path::Path as ObjectPath;
         use datafusion::parquet::file::metadata::KeyValue;
@@ -2014,6 +2012,7 @@ mod tests {
             .await
             .unwrap();
         let base_url = hudi.table.base_url();
+        let store_url = ObjectStoreUrl::parse(get_scheme_authority(&base_url)).unwrap();
         let slices = hudi.get_file_slices_cached(&[]).await.unwrap();
         ctx.register_table("t", Arc::new(hudi)).unwrap();
         ctx.sql("SELECT id FROM t WHERE id > 2")
@@ -2028,7 +2027,8 @@ mod tests {
         for slice in slices.iter() {
             let relative_path = slice.base_file_relative_path().unwrap().unwrap();
             let url = join_url_segments(&base_url, &[relative_path.as_str()]).unwrap();
-            let entry = metadata_cache.get(&ObjectPath::from(url.path())).unwrap();
+            let key = footer_cache_key(&store_url, &ObjectPath::from(url.path()));
+            let entry = metadata_cache.get(&key).unwrap();
             let cached = entry
                 .file_metadata
                 .as_any()
