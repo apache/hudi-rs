@@ -566,3 +566,33 @@ async fn test_compaction_lists_both_timelines_after_its_commit() {
         "{requests:?}"
     );
 }
+
+/// A write whose future is dropped before it ends ends its write too: the
+/// handle lists a metadata partition again rather than serve what the
+/// dropped write listed, which a later commit may have changed.
+#[tokio::test]
+async fn test_dropped_write_ends_its_write() {
+    let (dropped_at, requests) = requests_of(TableTypeValue::MergeOnRead, async |table| {
+        // A few round trips into a write that takes many more.
+        let dropped =
+            tokio::time::timeout(5 * DELAY, table.upsert([batch(&ids(100..115), 3)])).await;
+        assert!(dropped.is_err(), "the write finished before it was dropped");
+        assert!(!table.write_in_progress());
+        let dropped_at = tokio::time::Instant::now().into_std();
+        for _ in 0..2 {
+            let files = table
+                .metadata_partition_files_for_write("record_index")
+                .await
+                .unwrap();
+            assert!(files.is_some_and(|files| !files.is_empty()));
+        }
+        dropped_at
+    })
+    .await;
+    let listed_after_drop = requests
+        .iter()
+        .filter(|r| r.start >= dropped_at)
+        .filter(|r| r.kind == RequestKind::List && target(&r.path) == "metadata record_index")
+        .count();
+    assert_eq!(listed_after_drop, 2, "{requests:?}");
+}

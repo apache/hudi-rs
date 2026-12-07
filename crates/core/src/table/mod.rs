@@ -115,19 +115,38 @@ pub struct Table {
     /// next plan of the same snapshot. Shared across clones and dropped by
     /// [`Table::clear_read_caches`], like the metadata-table handle.
     cached_metadata_snapshot: Arc<std::sync::Mutex<Option<Arc<MetadataSnapshot>>>>,
-    /// The listings of metadata table partitions a write in progress has
-    /// taken, by partition, and `None` while no write is in progress; see
+    /// What a write in progress has listed of the metadata table, and `None`
+    /// while no write is in progress; see
     /// [`Table::metadata_partition_files_for_write`].
-    cached_metadata_partition_files:
-        Arc<std::sync::Mutex<Option<HashMap<String, PartitionFilesCell>>>>,
+    cached_metadata_partition_files: Arc<std::sync::Mutex<Option<WriteReads>>>,
     /// [`crate::write::lock::completed_write_count`] as read before the
     /// timeline listing of the write under way, or `None` outside a write.
     pub(crate) completed_writes_before_listing: Option<u64>,
+    /// The [`WriteScope`] of the write verb running on this handle, if any.
+    write_scope: std::sync::Weak<()>,
 }
 
 /// One listing of a metadata table partition, taken at most once: its files,
 /// or `None` when the partition does not exist.
 type PartitionFilesCell = Arc<OnceCell<Option<Arc<Vec<FileMetadata>>>>>;
+
+/// The metadata partition listings a write in progress has taken, by
+/// partition.
+#[derive(Debug, Default)]
+struct WriteReads {
+    partition_files: HashMap<String, PartitionFilesCell>,
+    /// The scope of the write verb these belong to; once it is dropped, as
+    /// when the verb's future is dropped before it ends, they serve nothing.
+    scope: Option<std::sync::Weak<()>>,
+}
+
+/// Held by a write verb for as long as it runs. A verb's future that is
+/// dropped before the verb ends never reaches [`Table::end_write`]; dropping
+/// this with it ends the write all the same, so what the write read is not
+/// served to the handle's later reads.
+struct WriteScope {
+    _alive: Arc<()>,
+}
 
 /// The metadata table as a plan of the whole table read it: the handle, the
 /// instants whose log blocks it may read, and the `files` partition records.
@@ -172,6 +191,7 @@ impl Clone for Table {
             cached_metadata_snapshot: self.cached_metadata_snapshot.clone(),
             cached_metadata_partition_files: self.cached_metadata_partition_files.clone(),
             completed_writes_before_listing: self.completed_writes_before_listing,
+            write_scope: self.write_scope.clone(),
         }
     }
 }
@@ -464,17 +484,42 @@ impl Table {
     /// the clearing that ends the write, a metadata partition is listed once.
     fn clear_read_caches_for_write(&mut self) {
         self.clear_read_caches();
-        self.cached_metadata_partition_files =
-            Arc::new(std::sync::Mutex::new(Some(HashMap::new())));
+        let scope = (self.write_scope.strong_count() > 0).then(|| self.write_scope.clone());
+        self.cached_metadata_partition_files = Arc::new(std::sync::Mutex::new(Some(WriteReads {
+            scope,
+            ..WriteReads::default()
+        })));
+    }
+
+    /// Start a write verb's scope; see [`WriteScope`].
+    fn begin_write_scope(&mut self) -> WriteScope {
+        let alive = Arc::new(());
+        self.write_scope = Arc::downgrade(&alive);
+        WriteScope { _alive: alive }
+    }
+
+    /// Run `f` on the reads of the write in progress, or return `None` when
+    /// no write is in progress, including one whose verb was dropped.
+    fn with_write_reads<R>(&self, f: impl FnOnce(&mut WriteReads) -> R) -> Option<R> {
+        let mut reads = self
+            .cached_metadata_partition_files
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let reads = reads.as_mut()?;
+        if reads
+            .scope
+            .as_ref()
+            .is_some_and(|scope| scope.strong_count() == 0)
+        {
+            return None;
+        }
+        Some(f(reads))
     }
 
     /// Whether a write on this handle has started and not ended, and so
     /// keeps what it lists.
     pub(crate) fn write_in_progress(&self) -> bool {
-        self.cached_metadata_partition_files
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_some()
+        self.with_write_reads(|_| ()).is_some()
     }
 
     /// End the write [`Self::reload_timeline_for_write`] started, however it
@@ -506,12 +551,13 @@ impl Table {
             .await?;
             Ok::<_, CoreError>(listed.map(Arc::new))
         };
-        let cell = self
-            .cached_metadata_partition_files
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_mut()
-            .map(|listings| listings.entry(partition.to_string()).or_default().clone());
+        let cell = self.with_write_reads(|reads| {
+            reads
+                .partition_files
+                .entry(partition.to_string())
+                .or_default()
+                .clone()
+        });
         match cell {
             Some(cell) => Ok(cell.get_or_try_init(list).await?.clone()),
             None => list().await,
@@ -791,6 +837,7 @@ impl Table {
         options: UpsertOptions,
     ) -> Result<WriteResult> {
         let batches: Vec<RecordBatch> = batches.into_iter().collect();
+        let _scope = self.begin_write_scope();
         let result = crate::write::upsert_batches(self, &batches, options).await;
         self.end_write(result)
     }
@@ -809,6 +856,7 @@ impl Table {
         batches: impl IntoIterator<Item = RecordBatch>,
     ) -> Result<WriteResult> {
         let batches: Vec<RecordBatch> = batches.into_iter().collect();
+        let _scope = self.begin_write_scope();
         let result = crate::write::overwrite_batches(self, &batches).await;
         self.end_write(result)
     }
@@ -828,6 +876,7 @@ impl Table {
         batches: impl IntoIterator<Item = RecordBatch>,
     ) -> Result<WriteResult> {
         let batches: Vec<RecordBatch> = batches.into_iter().collect();
+        let _scope = self.begin_write_scope();
         let result = crate::write::dynamic_partition_overwrite_batches(self, &batches).await;
         self.end_write(result)
     }
@@ -841,6 +890,7 @@ impl Table {
     pub async fn delete(&mut self, filter: &str) -> Result<WriteResult> {
         let filter = parse_write_filter(filter)?;
         ensure_record_key_list_parsable(&self.hudi_configs, &filter)?;
+        let _scope = self.begin_write_scope();
         let result = crate::write::delete_filter(self, filter).await;
         self.end_write(result)
     }
@@ -855,6 +905,7 @@ impl Table {
         keys: impl IntoIterator<Item = crate::index::HoodieKey>,
     ) -> Result<WriteResult> {
         let keys: Vec<crate::index::HoodieKey> = keys.into_iter().collect();
+        let _scope = self.begin_write_scope();
         let result = crate::write::delete_keys(self, &keys).await;
         self.end_write(result)
     }
@@ -878,6 +929,7 @@ impl Table {
     /// Returns [`CoreError::Unsupported`] on a copy-on-write table, which has no log files to
     /// compact, and while the table still holds a METADATA_ONLY bootstrap skeleton.
     pub async fn compact(&mut self) -> Result<CompactionResult> {
+        let _scope = self.begin_write_scope();
         let result = crate::write::compact_table(self).await;
         self.end_write(result)
     }
@@ -904,6 +956,7 @@ impl Table {
     pub async fn update(&mut self, filter: &str, updates: RecordBatch) -> Result<WriteResult> {
         let filter = parse_write_filter(filter)?;
         ensure_record_key_list_parsable(&self.hudi_configs, &filter)?;
+        let _scope = self.begin_write_scope();
         let result = crate::write::update_filter(self, filter, updates).await;
         self.end_write(result)
     }
@@ -2291,6 +2344,7 @@ impl Table {
         options: AppendOptions,
     ) -> Result<WriteResult> {
         let batches: Vec<RecordBatch> = batches.into_iter().collect();
+        let _scope = self.begin_write_scope();
         let result = crate::write::append_batches(self, &batches, options).await;
         self.end_write(result)
     }
