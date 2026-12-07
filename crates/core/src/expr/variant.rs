@@ -19,19 +19,23 @@
 //! Typed scalar projection over Hudi Variant columns.
 use std::sync::Arc;
 
-use arrow_array::{ArrayRef, RecordBatch};
+use arrow_array::{ArrayRef, BooleanArray, RecordBatch};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use parquet::file::metadata::ParquetMetaData;
 use parquet::variant::{
     VariantArray, VariantPath, VariantPathElement, VariantType, unshred_variant,
 };
 
 use crate::Result;
 use crate::error::CoreError;
+use crate::expr::filter::{Filter, SchemableFilter};
+use crate::statistics::VariantPathStatistics;
 
 /// Optional typed Variant expressions for one table or file-group scan.
 #[derive(Clone, Debug, Default)]
 pub struct VariantScan {
     pub(crate) scalar: Option<Arc<VariantProjection>>,
+    pub(crate) predicates: Vec<VariantPredicate>,
 }
 
 impl VariantScan {
@@ -47,6 +51,17 @@ impl VariantScan {
     /// The selected Variant column and path, if present.
     pub fn projection(&self) -> Option<(&str, &TypedVariantPath)> {
         self.scalar.as_ref().map(|p| (p.column.as_str(), &p.path))
+    }
+
+    /// Apply this comparison to the winning rows.
+    pub fn with_predicate(mut self, predicate: VariantPredicate) -> Self {
+        self.predicates.push(predicate);
+        self
+    }
+
+    /// The comparisons requested by this scan.
+    pub fn predicates(&self) -> &[VariantPredicate] {
+        &self.predicates
     }
 }
 
@@ -103,7 +118,7 @@ impl VariantProjection {
 
 /// A Variant path and the scalar Arrow type to extract. An empty path selects
 /// the root. Missing paths, nulls and failed scalar casts yield SQL null.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TypedVariantPath {
     elements: VariantPath<'static>,
     target: DataType,
@@ -210,6 +225,77 @@ impl TypedVariantPath {
                 "unsupported Variant scalar type {ty}"
             ))),
         }
+    }
+}
+
+/// A typed path comparison applied to the winning rows of a table read.
+#[derive(Debug, Clone)]
+pub struct VariantPredicate {
+    path: TypedVariantPath,
+    comparison: SchemableFilter,
+}
+
+impl VariantPredicate {
+    /// Compare a path in the filter's root column using its operator and literals.
+    pub fn new(filter: Filter, path: &str, as_type: DataType) -> Result<Self> {
+        let path = TypedVariantPath::new(path, as_type.clone())?;
+        let schema = Schema::new(vec![Field::new(&filter.field, as_type, true)]);
+        if !filter.operator.is_multi_value() && filter.values.len() != 1 {
+            return Err(CoreError::Schema(
+                "Variant comparison requires one literal".into(),
+            ));
+        }
+        let comparison = SchemableFilter::try_from((filter, &schema))?;
+        Ok(Self { path, comparison })
+    }
+
+    /// Variant column containing the path.
+    pub fn column(&self) -> &str {
+        self.comparison.field.name()
+    }
+
+    pub(crate) fn matches_projection(&self, column: &str, path: &TypedVariantPath) -> bool {
+        self.column() == column && &self.path == path
+    }
+
+    pub(crate) fn compare_values(&self, values: &ArrayRef) -> Result<BooleanArray> {
+        self.comparison.apply_comparison(values)
+    }
+
+    pub(crate) fn validate_root(&self, schema: &Schema) -> Result<()> {
+        schema
+            .field_with_name(self.column())?
+            .try_extension_type::<VariantType>()?;
+        Ok(())
+    }
+
+    /// Evaluate this predicate after schema reconciliation or record merging.
+    pub fn evaluate(&self, batch: &RecordBatch) -> Result<BooleanArray> {
+        let schema = batch.schema();
+        let index = schema.index_of(self.column())?;
+        let values = self
+            .path
+            .extract(schema.field(index), batch.column(index))?;
+        self.comparison.apply_comparison(&values)
+    }
+
+    pub(crate) fn pruning_bounds<'a>(
+        &'a self,
+        metadata: &'a ParquetMetaData,
+    ) -> Option<(VariantPathStatistics<'a>, &'a SchemableFilter)> {
+        let keys = self
+            .path
+            .elements
+            .iter()
+            .map(|part| match part {
+                VariantPathElement::Field { name } => Some(name.as_ref()),
+                VariantPathElement::Index { .. } => None,
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some((
+            VariantPathStatistics::resolve(metadata, self.column(), &keys)?,
+            &self.comparison,
+        ))
     }
 }
 
