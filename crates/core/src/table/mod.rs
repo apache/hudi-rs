@@ -752,10 +752,11 @@ impl Table {
     ///
     /// # Errors
     ///
-    /// Fails when `batches` hold no rows, when a record key field is missing, null or empty, when
-    /// only some partition fields are present, and with [`CoreError::Unsupported`] on a table
-    /// without configured record key fields. Unknown keys succeed without creating a commit and
-    /// report zero deletes.
+    /// Fails when `batches` hold no rows, when a record key field is missing, when a row's record
+    /// key is null or empty (for a composite key, when every component is; a single null or empty
+    /// component is kept as an upsert keeps it), when only some partition fields are present, and
+    /// with [`CoreError::Unsupported`] on a table without configured record key fields. Unknown
+    /// keys succeed without creating a commit and report zero deletes.
     pub async fn delete_records(
         &mut self,
         batches: impl IntoIterator<Item = RecordBatch>,
