@@ -56,6 +56,10 @@ impl Drop for FixedCores {
     }
 }
 
+/// Caps concurrent instant reads during timeline archival and rollback lookups.
+/// Each instant issues at most one object-store GET at a time.
+pub(crate) const TIMELINE_READ_CONCURRENCY: usize = 8;
+
 /// Aborts the spawned task when dropped. The task stops at its next await;
 /// work it already handed to the blocking pool still runs to completion.
 pub(crate) struct AbortOnDrop<T>(pub(crate) tokio::task::JoinHandle<T>);

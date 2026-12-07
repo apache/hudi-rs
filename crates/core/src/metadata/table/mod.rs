@@ -64,6 +64,7 @@ use crate::table::builder::TableBuilder;
 use crate::table::partition::PartitionPruner;
 use crate::timeline::instant::{Action, Instant, State};
 use crate::timeline::selector::TimelineSelector;
+use crate::util::concurrency::TIMELINE_READ_CONCURRENCY;
 
 use records::FilesPartitionRecord;
 
@@ -535,15 +536,6 @@ impl Table {
 /// timeline (`HoodieTableMetadata.SOLO_COMMIT_TIMESTAMP`).
 const SOLO_COMMIT_TIMESTAMP: &str = "00000000000000";
 
-/// How many rollback instants to read at once when assembling the valid-instant
-/// set.
-///
-/// Each read is one small GET of an instant file, so this bounds request
-/// concurrency rather than memory -- unlike the file-slice fan-out, nothing here
-/// retains a batch. Fixed rather than configurable because it is not a
-/// user-facing trade-off: the alternative is the sequential walk this replaces.
-const ROLLBACK_READ_CONCURRENCY: usize = 8;
-
 impl Table {
     /// The valid-instant set as of the data timeline in storage now rather than
     /// as of this handle's snapshot, for a write, and for a record index lookup
@@ -657,7 +649,7 @@ impl Table {
         // keeps that cost off the critical path without narrowing the set.
         let rolled_back = crate::util::concurrency::bounded_in_order(
             &in_scope,
-            ROLLBACK_READ_CONCURRENCY,
+            TIMELINE_READ_CONCURRENCY,
             |instant| self.commits_rolled_back_by(instant),
         )
         .await?;
