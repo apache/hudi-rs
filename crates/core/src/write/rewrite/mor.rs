@@ -970,7 +970,8 @@ pub(super) async fn moved_keys_rejected_by_event_time(
 }
 
 /// Merge-on-read delete log blocks encoded and not yet put, and the most held
-/// at once, counted on the calling thread.
+/// at once. The count is thread-local, so it sees every write task only on a
+/// current-thread runtime, as `#[tokio::test]` gives by default.
 #[cfg(test)]
 pub(super) mod encoded_delete_logs {
     use std::cell::Cell;
