@@ -68,6 +68,48 @@ where
     })
 }
 
+/// One permit per core, shared by every CPU job in the process.
+fn cpu_permits() -> &'static std::sync::Arc<tokio::sync::Semaphore> {
+    static PERMITS: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
+        std::sync::OnceLock::new();
+    PERMITS.get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(cpu_job_slots())))
+}
+
+/// How many CPU jobs may run at once across the process.
+pub(crate) fn cpu_job_slots() -> usize {
+    std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get)
+}
+
+type CpuJob<T> = AbortOnDrop<Result<T>>;
+
+fn spawn_cpu_job<T, F>(handle: &tokio::runtime::Handle, job: F) -> CpuJob<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T> + Send + 'static,
+{
+    let permits = cpu_permits().clone();
+    AbortOnDrop(handle.spawn(async move {
+        let permit = permits
+            .acquire_owned()
+            .await
+            .map_err(|e| CoreError::Write(format!("cpu job could not start: {e}")))?;
+        // The permit moves into the blocking closure: aborting this task does
+        // not stop a started job, so the job, not the task, must release its
+        // core.
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            job()
+        })
+        .await
+        .map_err(|e| CoreError::Write(format!("cpu job failed: {e}")))?
+    }))
+}
+
+async fn join_cpu_job<T>(job: CpuJob<T>) -> Result<T> {
+    job.await
+        .map_err(|e| CoreError::Write(format!("cpu job failed: {e}")))?
+}
+
 /// Run CPU-bound `jobs` on the blocking pool, results in job order.
 ///
 /// At most one job per core runs at a time across every caller in the process,
@@ -83,44 +125,74 @@ where
     T: Send + 'static,
     F: FnOnce() -> Result<T> + Send + 'static,
 {
-    static PERMITS: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
-        std::sync::OnceLock::new();
     let Ok(handle) = tokio::runtime::Handle::try_current() else {
         return jobs.into_iter().map(|job| job()).collect();
     };
-    let permits = PERMITS.get_or_init(|| {
-        let cores = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
-        std::sync::Arc::new(tokio::sync::Semaphore::new(cores))
-    });
     let running: Vec<_> = jobs
         .into_iter()
-        .map(|job| {
-            let permits = permits.clone();
-            AbortOnDrop(handle.spawn(async move {
-                let permit = permits
-                    .acquire_owned()
-                    .await
-                    .map_err(|e| CoreError::Write(format!("cpu job could not start: {e}")))?;
-                // The permit moves into the blocking closure: aborting this
-                // task does not stop a started job, so the job, not the task,
-                // must release its core.
-                tokio::task::spawn_blocking(move || {
-                    let _permit = permit;
-                    job()
-                })
-                .await
-                .map_err(|e| CoreError::Write(format!("cpu job failed: {e}")))?
-            }))
-        })
+        .map(|job| spawn_cpu_job(&handle, job))
         .collect();
     let mut results = Vec::with_capacity(running.len());
     for job in running {
-        results.push(
-            job.await
-                .map_err(|e| CoreError::Write(format!("cpu job failed: {e}")))??,
-        );
+        results.push(join_cpu_job(job).await?);
     }
     Ok(results)
+}
+
+/// Run each group of CPU jobs from `groups` as [`run_cpu_jobs`] does, and hand
+/// each group's results, in group order, to `append` on `acc` as soon as that
+/// group and every group before it are done.
+///
+/// A group is taken from `groups` only when fewer than `window` groups are
+/// running or waiting to be appended, so whatever a group holds (its inputs,
+/// its jobs, its results) is alive for at most `window` groups at a time.
+/// `append` runs as a CPU job of its own. The first error is returned.
+///
+/// Outside a runtime the groups run in place, one after another.
+pub(crate) async fn run_cpu_job_groups<T, F, G, A>(
+    groups: G,
+    window: usize,
+    mut acc: A,
+    append: fn(&mut A, Vec<T>) -> Result<()>,
+) -> Result<A>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T> + Send + 'static,
+    G: Iterator<Item = Result<Vec<F>>> + Send,
+    A: Send + 'static,
+{
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        for group in groups {
+            let results = group?.into_iter().map(|job| job()).collect::<Result<_>>()?;
+            append(&mut acc, results)?;
+        }
+        return Ok(acc);
+    };
+    let mut groups = groups.fuse();
+    let mut running = std::collections::VecDeque::<Vec<CpuJob<T>>>::new();
+    loop {
+        while running.len() < window.max(1) {
+            let Some(group) = groups.next() else { break };
+            running.push_back(
+                group?
+                    .into_iter()
+                    .map(|job| spawn_cpu_job(&handle, job))
+                    .collect(),
+            );
+        }
+        let Some(group) = running.pop_front() else {
+            return Ok(acc);
+        };
+        let mut results = Vec::with_capacity(group.len());
+        for job in group {
+            results.push(join_cpu_job(job).await?);
+        }
+        let appended = spawn_cpu_job(&handle, move || {
+            let mut acc = acc;
+            append(&mut acc, results).map(|()| acc)
+        });
+        acc = join_cpu_job(appended).await?;
+    }
 }
 
 /// Apply `op` to every item, at most `concurrency` at a time, keeping input
@@ -268,6 +340,108 @@ mod tests {
         let jobs: Vec<_> = (0..3u32).map(|n| move || Ok(n + 1)).collect();
         let got = futures::executor::block_on(run_cpu_jobs(jobs)).unwrap();
         assert_eq!(got, [1, 2, 3]);
+    }
+
+    type Job = Box<dyn FnOnce() -> Result<usize> + Send>;
+
+    /// Groups appended so far, and how many groups were taken but not yet
+    /// appended, right now and at most.
+    #[derive(Default)]
+    struct GroupLog {
+        appended: Vec<Vec<usize>>,
+        live: Arc<AtomicUsize>,
+        peak: Arc<AtomicUsize>,
+    }
+
+    impl GroupLog {
+        /// `groups` groups of `jobs` jobs, each group counted live from the
+        /// moment it is taken until it is appended.
+        fn groups(
+            &self,
+            groups: usize,
+            jobs: usize,
+        ) -> impl Iterator<Item = Result<Vec<Job>>> + use<> {
+            let (live, peak) = (self.live.clone(), self.peak.clone());
+            (0..groups).map(move |group| {
+                let now = live.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(now, Ordering::SeqCst);
+                Ok((0..jobs)
+                    .map(|job| -> Job {
+                        Box::new(move || {
+                            std::thread::sleep(std::time::Duration::from_micros((job % 3) as u64));
+                            Ok(group * jobs + job)
+                        })
+                    })
+                    .collect())
+            })
+        }
+
+        fn append(&mut self, results: Vec<usize>) -> Result<()> {
+            self.live.fetch_sub(1, Ordering::SeqCst);
+            self.appended.push(results);
+            Ok(())
+        }
+    }
+
+    /// With 1,024 groups of 32 jobs, no more than `window` groups are taken
+    /// and not yet appended at once, and every group is appended in order with
+    /// its results in job order.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cpu_job_groups_hold_at_most_window_groups() -> Result<()> {
+        let (groups, jobs, window) = (1024, 32, 3);
+        let log = GroupLog::default();
+        let taken = log.groups(groups, jobs);
+        let log = run_cpu_job_groups(taken, window, log, GroupLog::append).await?;
+        let peak = log.peak.load(Ordering::SeqCst);
+        assert!(
+            peak <= window,
+            "{peak} groups live with a window of {window}"
+        );
+        let expected: Vec<Vec<usize>> = (0..groups)
+            .map(|group| (group * jobs..(group + 1) * jobs).collect())
+            .collect();
+        assert_eq!(log.appended, expected);
+        assert_eq!(log.live.load(Ordering::SeqCst), 0);
+        Ok(())
+    }
+
+    /// A failing job fails the call without taking the groups behind the
+    /// window.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cpu_job_groups_stop_at_the_first_error() {
+        let taken = Arc::new(AtomicUsize::new(0));
+        let counter = taken.clone();
+        let groups = (0..100usize).map(move |group| -> Result<Vec<_>> {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![move || {
+                if group == 5 {
+                    Err(CoreError::Write("group five failed".to_string()))
+                } else {
+                    Ok(group)
+                }
+            }])
+        });
+        let append = |acc: &mut Vec<usize>, results: Vec<usize>| -> Result<()> {
+            acc.extend(results);
+            Ok(())
+        };
+        let err = run_cpu_job_groups(groups, 2, Vec::new(), append)
+            .await
+            .expect_err("the call must fail");
+        assert!(err.to_string().contains("group five failed"), "{err}");
+        let taken = taken.load(Ordering::SeqCst);
+        assert!(taken <= 7, "{taken} groups taken with a window of 2");
+    }
+
+    /// Outside a runtime the groups run in place, in order.
+    #[test]
+    fn cpu_job_groups_run_in_place_without_a_runtime() {
+        let log = GroupLog::default();
+        let taken = log.groups(3, 2);
+        let log = futures::executor::block_on(run_cpu_job_groups(taken, 2, log, GroupLog::append))
+            .unwrap();
+        assert_eq!(log.appended, [vec![0, 1], vec![2, 3], vec![4, 5]]);
+        assert_eq!(log.peak.load(Ordering::SeqCst), 1);
     }
 
     /// Output order follows input order, not completion order.
