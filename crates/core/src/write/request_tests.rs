@@ -354,7 +354,7 @@ async fn test_merge_on_read_delete_requests() {
         ]),
         "{report}"
     );
-    assert_eq!(serial_round_trips(&requests), 17, "{report}");
+    assert_eq!(serial_round_trips(&requests), 14, "{report}");
 }
 
 #[tokio::test]
@@ -418,7 +418,7 @@ async fn test_copy_on_write_delete_requests() {
         ]),
         "{report}"
     );
-    assert_eq!(serial_round_trips(&requests), 20, "{report}");
+    assert_eq!(serial_round_trips(&requests), 18, "{report}");
 }
 
 /// A delete that reaches two file groups puts their delete logs together.

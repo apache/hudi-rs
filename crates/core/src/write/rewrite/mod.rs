@@ -91,8 +91,9 @@ enum RewriteKind {
     Replace,
 }
 
-/// The fencing of a minted instant: stores its requested and inflight files
-/// and then releases the table lock.
+/// The fencing of a minted instant: stores its requested and inflight files,
+/// with the metadata delta commit's when the table has a metadata table, and
+/// then releases the table lock.
 type Fencing = futures::future::BoxFuture<'static, Result<()>>;
 
 /// Critical section 1: request the action. Mints the instant time under the
@@ -136,19 +137,27 @@ async fn begin_instant(
     let timeline_dir = timeline_dir(table);
     let inflight_bytes =
         crate::write::inflight_commit_metadata_bytes(operation, is_layout_two(table))?;
+    let fences_metadata_commit = crate::write::metadata::fences_metadata_commit_with_instant(table);
     let lock = crate::write::lock::lock_provider_for(table);
     let critical_section = lock.lock().await?;
     let instant = generate_instant_time().await;
     let fenced = instant.clone();
     let fencing = Box::pin(async move {
         let _critical_section = critical_section;
-        crate::write::fence_timeline_instant(
+        crate::write::fence_timeline_instant_and(
             storage.as_ref(),
             &timeline_dir,
             &fenced,
             action,
             requested_bytes,
             inflight_bytes,
+            async {
+                if fences_metadata_commit {
+                    crate::write::metadata::fence_metadata_commit(storage.as_ref(), &fenced)
+                        .await?;
+                }
+                Ok(())
+            },
         )
         .await
     });
@@ -166,6 +175,20 @@ async fn planned_while_fencing<T>(
     let (planned, fenced) = futures::join!(plan, fencing);
     fenced?;
     planned
+}
+
+/// Abort an instant [`begin_instant`] fenced that turned out to write
+/// nothing. The metadata delta commit's fencing files go first: a rollback
+/// finds them only through the pending data instant.
+async fn abort_begun_instant(table: &Table, instant: &str, action: Action) -> Result<()> {
+    if crate::write::metadata::fences_metadata_commit_with_instant(table) {
+        crate::write::metadata::abort_metadata_commit(
+            table.file_system_view.storage.as_ref(),
+            instant,
+        )
+        .await?;
+    }
+    abort_requested_instant(table, instant, action).await
 }
 
 /// [`begin_rewrite_instant`], fenced before it returns.
@@ -720,29 +743,33 @@ pub async fn delete_keys(table: &mut Table, delete_keys: &[HoodieKey]) -> Result
         return mor_delete_keys(table, delete_keys).await;
     }
     ensure_rewrite_supported(table)?;
+    let (instant, fencing) = begin_rewrite_instant(table, "DELETE", RewriteKind::Commit).await?;
+    // The instant is fenced while the keys are looked up.
     let index = crate::index::for_table_checked(table).await;
-    let copies = match index {
-        // The plan the merge plans below are built from is read with the
-        // lookup.
-        crate::index::TableIndex::Record(_) => {
-            index
+    let lookup = async {
+        match index {
+            // The plan the merge plans below are built from is read with the
+            // lookup.
+            crate::index::TableIndex::Record(_) => Ok(index
                 .lookup_with_plan(
                     index.stored_copies(table, delete_keys),
                     table.plan_file_slices(&ReadOptions::new()),
                 )
                 .await?
-                .0
+                .0),
+            // A simple index plans the file slices itself; without a metadata
+            // table a plan beside it would only list the data files again.
+            crate::index::TableIndex::Simple(_) => index.stored_copies(table, delete_keys).await,
         }
-        // A simple index plans the file slices itself; without a metadata
-        // table a plan beside it would only list the data files again.
-        crate::index::TableIndex::Simple(_) => index.stored_copies(table, delete_keys).await?,
     };
+    let copies = planned_while_fencing(lookup, fencing).await?;
     let affected_file_ids = copies
         .values()
         .flatten()
         .map(|location| location.file_id.clone())
         .collect::<HashSet<_>>();
     if affected_file_ids.is_empty() {
+        abort_begun_instant(table, &instant, Action::Commit).await?;
         return Ok(WriteResult::default());
     }
     let requested_exact = std::sync::Arc::new(
@@ -759,7 +786,6 @@ pub async fn delete_keys(table: &mut Table, delete_keys: &[HoodieKey]) -> Result
             .map(|key| key.record_key.clone())
             .collect::<HashSet<_>>(),
     );
-    let instant = request_rewrite_instant(table, "DELETE", RewriteKind::Commit).await?;
     let plans = merge_plans_for_slices(
         table,
         &instant,

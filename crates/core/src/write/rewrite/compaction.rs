@@ -549,6 +549,7 @@ async fn execute_compaction(
             record_index_inserts: Vec::new(),
             column_stats: stats_updates,
             replaced_paths,
+            metadata_commit_fenced: false,
         },
         &written_paths,
     )

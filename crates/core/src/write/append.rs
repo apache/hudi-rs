@@ -344,6 +344,7 @@ pub async fn append_batches(
             record_index_inserts: rli_inserts,
             column_stats: stats_updates,
             replaced_paths: Vec::new(),
+            metadata_commit_fenced: false,
         },
         &written_paths,
     )

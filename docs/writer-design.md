@@ -91,11 +91,11 @@ each one once and overlaps the ones that do not depend on each other:
   (again only when another commit completed while the write began). A
   completed instant file is read once per table handle, kept once it reads
   as a whole Avro file, and the commit a write stores is not read back.
-- An upsert looks its keys up in the record index and plans its file slices
-  together, while its instant is fenced. The fencing files are still stored
-  before any marker or data file.
-- The metadata partitions are updated together, while the metadata delta
-  commit's requested and inflight files are stored, so the completion section
+- An upsert or a delete looks its keys up in the record index and plans its
+  file slices together, while its instant is fenced. The metadata delta
+  commit's requested and inflight files are stored with the data instant's
+  fencing, and all of them before any marker or data file.
+- The metadata partitions are updated together, and the completion section
   stores only the two completed instants.
 - Archival and metadata compaction list a timeline only on the commit that
   makes one of them due, or when another instant, such as a compaction's
@@ -148,6 +148,10 @@ Writes are ordered so that readers can always fence correctly:
 ```
 fencing files → data files → MDT files → MDT deltacommit → data commit
 ```
+
+The fencing files include the MDT deltacommit's requested and inflight
+files, stored once the data instant's requested file is. No reader trusts a
+pending MDT deltacommit, so it may stay pending for the whole write.
 
 MDT reads are **fenced by the data timeline** through the reader's
 `Table::valid_instant_timestamps` (Java `getValidInstantTimestamps`): an MDT

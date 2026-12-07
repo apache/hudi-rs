@@ -279,6 +279,29 @@ pub(crate) async fn fence_timeline_instant(
     requested_bytes: Vec<u8>,
     inflight_bytes: Vec<u8>,
 ) -> Result<()> {
+    fence_timeline_instant_and(
+        storage,
+        timeline_dir,
+        timestamp,
+        action,
+        requested_bytes,
+        inflight_bytes,
+        async { Ok(()) },
+    )
+    .await
+}
+
+/// [`fence_timeline_instant`], running `beside` once the requested file is
+/// stored, while the inflight file is.
+pub(crate) async fn fence_timeline_instant_and(
+    storage: &Storage,
+    timeline_dir: &str,
+    timestamp: &str,
+    action: Action,
+    requested_bytes: Vec<u8>,
+    inflight_bytes: Vec<u8>,
+    beside: impl Future<Output = Result<()>>,
+) -> Result<()> {
     let requested = Instant::from_str(&format!("{}.{}.requested", timestamp, action.as_ref()))
         .map_err(|e| CoreError::Write(format!("invalid fencing instant: {e}")))?;
     let inflight = if action == Action::Commit {
@@ -296,13 +319,15 @@ pub(crate) async fn fence_timeline_instant(
             requested_bytes,
         )
         .await?;
-    storage
-        .put_file_if_absent(
-            &inflight.relative_path_with_base(timeline_dir)?,
-            inflight_bytes,
-        )
-        .await?;
-    Ok(())
+    let inflight_path = inflight.relative_path_with_base(timeline_dir)?;
+    // Both are awaited before a failure is reported, so neither put is
+    // dropped in flight to land behind a later rollback.
+    let (inflight, beside) = futures::join!(
+        storage.put_file_if_absent(&inflight_path, inflight_bytes),
+        beside
+    );
+    inflight?;
+    beside
 }
 
 /// Concurrent file-write tasks per write (optional
@@ -568,6 +593,10 @@ pub(crate) struct MetadataTableUpdates {
     /// write sends its puts through this or through `record_index`, not both.
     pub record_index_inserts: Vec<metadata::RecordIndexInserts>,
     pub column_stats: Vec<metadata::StatsFileUpdate>,
+    /// Whether the metadata delta commit was fenced with the data instant
+    /// (see [`metadata::fences_metadata_commit_with_instant`]), so completing
+    /// the write stores only its completed file.
+    pub metadata_commit_fenced: bool,
     /// Base files this write replaced or rewrote. The column stats update
     /// leaves them out of its partition_stats scan; they stay listed in the
     /// `files` partition until clean, like Java, because readers exclude
@@ -707,8 +736,11 @@ pub(crate) async fn complete_write(
     let codec = metadata::metadata_hfile_codec_for(table)?;
     let mut mdt_stats = HashMap::new();
     // A write that added files to the table has a files partition update, so
-    // its metadata delta commit is fenced while the partitions are updated.
-    let fences_metadata_commit = table.is_metadata_table_enabled() && !updates.files.is_empty();
+    // its metadata delta commit is fenced while the partitions are updated,
+    // unless it was fenced with the data instant.
+    let fenced_with_instant = updates.metadata_commit_fenced && table.is_metadata_table_enabled();
+    let fences_metadata_commit =
+        table.is_metadata_table_enabled() && !fenced_with_instant && !updates.files.is_empty();
     if table.is_metadata_table_enabled() {
         // Each partition's update reads and writes only its own partition, so
         // the three run together.
@@ -795,7 +827,7 @@ pub(crate) async fn complete_write(
     let lock = lock::lock_provider_for(table);
     let critical_section = lock.lock().await?;
     let metadata_commit = async {
-        if fences_metadata_commit {
+        if fences_metadata_commit || fenced_with_instant {
             metadata::complete_metadata_commit(storage.as_ref(), instant, mdt_stats).await
         } else if table.is_metadata_table_enabled() {
             metadata::write_metadata_commit(storage.as_ref(), instant, mdt_stats).await

@@ -1156,3 +1156,46 @@ async fn test_completed_write_count_moves_past_a_commit_put() {
         count.load(Ordering::SeqCst)
     );
 }
+
+/// A write fences its metadata delta commit once its data instant is
+/// requested, the requested file before the inflight one, so a crash between
+/// the two leaves a lone metadata requested file beside the pending data
+/// instant. The next write rolls both back.
+#[tokio::test]
+async fn test_rollback_removes_a_lone_metadata_requested_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let mut table = Table::create(uri)
+        .with_table_name("t")
+        .with_record_key_fields(["id"])
+        .with_ordering_fields(["ts"])
+        .create()
+        .await
+        .unwrap();
+    table
+        .append([batch(&[("a", "sf", 1, 10), ("b", "ny", 1, 20)])])
+        .await
+        .unwrap();
+
+    let failed = crate::write::append::generate_instant_time().await;
+    let storage = table.file_system_view.storage.clone();
+    for name in [
+        format!(".hoodie/timeline/{failed}.commit.requested"),
+        format!(".hoodie/timeline/{failed}.inflight"),
+        format!(".hoodie/metadata/.hoodie/timeline/{failed}.deltacommit.requested"),
+    ] {
+        storage.put_file(&name, Vec::<u8>::new()).await.unwrap();
+    }
+
+    let mut fresh = Table::new(uri).await.unwrap();
+    fresh.append([batch(&[("d", "ny", 3, 40)])]).await.unwrap();
+    for timeline in [".hoodie/timeline", ".hoodie/metadata/.hoodie/timeline"] {
+        let left: Vec<String> = std::fs::read_dir(dir.path().join(timeline))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+            .filter(|name| name.starts_with(&failed) && !name.contains(".rollback"))
+            .collect();
+        assert!(left.is_empty(), "{timeline}: {left:?}");
+    }
+    assert_eq!(rows(&Table::new(uri).await.unwrap()).await, 3);
+}

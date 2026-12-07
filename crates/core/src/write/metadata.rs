@@ -2028,6 +2028,15 @@ pub(crate) async fn write_metadata_commit(
     complete_metadata_commit(storage, instant, partition_to_write_stats).await
 }
 
+/// Whether a write fences its metadata delta commit with its data instant,
+/// once the data instant's requested file is stored: on every table with a
+/// metadata table. The metadata commit is then pending for the whole write,
+/// which no reader trusts, and a failed write leaves it for the rollback of
+/// the data instant, like one fenced later.
+pub(crate) fn fences_metadata_commit_with_instant(table: &Table) -> bool {
+    table.is_metadata_table_enabled()
+}
+
 /// The first half of [`write_metadata_commit`]: the requested and inflight
 /// files of the MDT deltacommit for one data instant.
 pub(crate) async fn fence_metadata_commit(storage: &Storage, instant: &str) -> Result<()> {
@@ -2040,6 +2049,18 @@ pub(crate) async fn fence_metadata_commit(storage: &Storage, instant: &str) -> R
         crate::write::inflight_commit_metadata_bytes("UPSERT", true)?,
     )
     .await
+}
+
+/// Delete the fencing files [`fence_metadata_commit`] stored for an instant
+/// that completes nothing, the inflight file first.
+pub(crate) async fn abort_metadata_commit(storage: &Storage, instant: &str) -> Result<()> {
+    let timeline = format!("{METADATA_BASE}/.hoodie/timeline");
+    for state in ["inflight", "requested"] {
+        storage
+            .delete_file(&format!("{timeline}/{instant}.deltacommit.{state}"))
+            .await?;
+    }
+    Ok(())
 }
 
 /// The second half of [`write_metadata_commit`]: the completed MDT
