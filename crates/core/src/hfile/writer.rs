@@ -78,7 +78,8 @@ impl HFileWriter {
 }
 
 /// Builds an HFile v3 from cells appended in key order, cutting a
-/// new data block once the current one reaches the block size.
+/// new data block once the current one reaches the block size and the key
+/// changes.
 ///
 /// Cells are taken as key content and value slices, so a caller holding a cell
 /// read from another HFile writes it without decoding the value.
@@ -95,10 +96,14 @@ pub struct HFileBuilder {
     last_data_block_offset: i64,
     total_uncompressed_bytes: u64,
     entry_count: u64,
+    /// Lets a full block be cut between cells of one key, to build files with
+    /// a key spanning blocks for reader tests.
+    split_keys: bool,
 }
 
 impl HFileBuilder {
-    /// A builder cutting data blocks at `block_size` bytes of cell data.
+    /// A builder cutting data blocks at `block_size` bytes of cell data,
+    /// keeping every cell of one key in the same block.
     pub fn new(block_size: usize) -> Self {
         Self {
             codec: CompressionCodec::None,
@@ -111,7 +116,15 @@ impl HFileBuilder {
             last_data_block_offset: -1,
             total_uncompressed_bytes: 0,
             entry_count: 0,
+            split_keys: false,
         }
+    }
+
+    /// Cut a full block even between cells of one key, as other writers may.
+    #[cfg(test)]
+    pub(crate) fn splitting_keys(mut self) -> Self {
+        self.split_keys = true;
+        self
     }
 
     /// Select NONE or GZIP before appending cells.
@@ -140,6 +153,13 @@ impl HFileBuilder {
                 String::from_utf8_lossy(&self.last_key_content)
             )));
         }
+        // A full block is cut only when the key changes, so every cell of a key
+        // sits in one block, as Java's writer keeps them.
+        if self.data.len() >= self.block_size
+            && (self.split_keys || key != self.last_key_content.as_slice())
+        {
+            self.flush_data_block()?;
+        }
         if self.first_key_of_block.is_none() {
             self.first_key_of_block = Some(structured_key(key)?);
         }
@@ -156,9 +176,6 @@ impl HFileBuilder {
         self.last_key_content.clear();
         self.last_key_content.extend_from_slice(key);
         self.entry_count += 1;
-        if self.data.len() >= self.block_size {
-            self.flush_data_block()?;
-        }
         Ok(())
     }
 
@@ -412,6 +429,34 @@ mod tests {
         );
         let found = reader.lookup_records(&["key037"]).unwrap();
         assert_eq!(found[0].1.as_ref().unwrap().value(), b"value-key037");
+    }
+
+    /// Copies of a key that run past the block size stay in one block, and
+    /// the block is cut at the next key.
+    #[test]
+    fn test_builder_keeps_a_repeated_key_in_one_block() {
+        let mut builder = HFileBuilder::new(64);
+        builder.append(b"key-a", b"value-a").unwrap();
+        for copy in 0..10 {
+            builder
+                .append(b"key-k", format!("value-k{copy}").as_bytes())
+                .unwrap();
+        }
+        builder.append(b"key-m", b"value-m").unwrap();
+        let reader = HFileReader::new(builder.finish(BTreeMap::new()).unwrap()).unwrap();
+        let blocks = reader.data_block_entries();
+        // key-a and the first copy of key-k fill the first block; every other
+        // copy of key-k stays with it past the size, and key-m starts the next.
+        assert_eq!(blocks.len(), 2, "{blocks:?}");
+        let found = reader.blocks_for_keys(&["key-k"]);
+        assert_eq!(found.len(), 1, "{found:?}");
+        let copies = reader
+            .records_in_block(&found[0], |key| key == "key-k")
+            .unwrap();
+        assert_eq!(copies.len(), 10);
+        let last = reader.records_in_block(&blocks[1], |_| true).unwrap();
+        assert_eq!(last.len(), 1);
+        assert_eq!(last[0].key_as_str(), Some("key-m"));
     }
 
     #[test]
