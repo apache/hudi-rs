@@ -307,6 +307,10 @@ fn without_row_index(schema: SchemaRef) -> SchemaRef {
 }
 
 impl HoodieFileGroupReader {
+    pub(super) fn projects_variant_before_merge(&self) -> bool {
+        self.schema_handler.variant_projection.is_some()
+    }
+
     /// Create a new file group reader.
     ///
     /// Mirrors Java's `HoodieFileGroupReader(readerContext, storage, tablePath,
@@ -360,12 +364,28 @@ impl HoodieFileGroupReader {
         // from the Avro JSON schemas passed through the Substrait proto.
         let mut schema_handler = if data_schema.is_some() || requested_schema.is_some() {
             let mut handler = FileGroupReaderSchemaHandler::new();
+            let projection = &reader_context.schema_handler.variant_projection;
+            let merge_schema = |schema: SchemaRef| -> Result<SchemaRef> {
+                match projection {
+                    Some(p) => {
+                        let index = schema.index_of(&p.column)?;
+                        schema
+                            .field(index)
+                            .try_extension_type::<parquet::variant::VariantType>()?;
+                        Ok(p.scalar_schema(&schema, index))
+                    }
+                    None => Ok(schema),
+                }
+            };
             if let Some(ds) = data_schema {
-                handler = handler.with_table_schema(ds.clone()).with_data_schema(ds);
+                handler = handler
+                    .with_table_schema(ds.clone())
+                    .with_data_schema(merge_schema(ds)?);
             }
             if let Some(rs) = requested_schema {
-                handler = handler.with_requested_schema(rs);
+                handler = handler.with_requested_schema(merge_schema(rs)?);
             }
+            handler.variant_projection = projection.clone();
             handler
         } else {
             reader_context.schema_handler.clone()
@@ -1356,22 +1376,44 @@ impl HoodieFileGroupReader {
             ))
         };
         let read_schema = base_read_schema.clone();
-        let evolved = futures::StreamExt::map(base_stream.into_stream(), move |b| match b {
-            Ok(batch) => {
-                let batch =
-                    crate::schema::batch_evolution::project_batch_to_schema(&batch, &evolve_to)?;
-                if skipped.is_empty() {
-                    Ok(batch)
-                } else {
-                    stand_in_columns(&batch, &read_schema, &skipped)
-                }
-            }
-            Err(e) => Err(CoreError::from(e)),
+        let rebuilds_variant = self.input_split.has_log_files() && evolve_to.fields().iter().any(|target| {
+            target.has_valid_extension_type::<parquet::variant::VariantType>()
+                && base_stream.schema().field_with_name(target.name()).is_ok_and(|source|
+                    matches!(source.data_type(), arrow_schema::DataType::Struct(fields) if fields.find("typed_value").is_some()))
         });
+        let scalar = self.schema_handler.variant_projection.clone();
+        let parallel_evolution = rebuilds_variant || scalar.is_some();
+        let evolve = move |batch: RecordBatch| {
+            let batch = match &scalar {
+                Some(projection) => projection.project_batch(&batch)?,
+                None => batch,
+            };
+            let batch =
+                crate::schema::batch_evolution::project_batch_to_schema(&batch, &evolve_to)?;
+            if skipped.is_empty() {
+                Ok(batch)
+            } else {
+                stand_in_columns(&batch, &read_schema, &skipped)
+            }
+        };
+        let batches = if parallel_evolution {
+            crate::util::concurrency::map_batches_ordered(
+                base_stream
+                    .into_stream()
+                    .map(|batch| batch.map_err(Into::into))
+                    .boxed(),
+                evolve,
+            )
+        } else {
+            base_stream
+                .into_stream()
+                .map(move |batch| evolve(batch?))
+                .boxed()
+        };
 
         Ok(BaseSource {
             schema: base_read_schema,
-            batches: evolved.boxed(),
+            batches,
         })
     }
 
