@@ -23,6 +23,8 @@
 //! created on the calling thread go through it, which reaches code that builds
 //! its own storage, such as opening a table. Each recorded request is delayed,
 //! so requests that run one after another cannot overlap by accident.
+//! [`record_all_storage_requests`] also records and delays each PUT and DELETE,
+//! for a test of a write.
 //! [`record_storage_requests_around_first_list`] also fixes the order of
 //! concurrent requests, to replay a writer acting between them, and can report
 //! GET last-modified times at whole seconds, as an HTTP `Last-Modified` header
@@ -36,6 +38,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use chrono::SubsecRound;
+use futures::StreamExt;
 use futures::stream::BoxStream;
 use object_store::path::Path;
 use object_store::{
@@ -47,11 +50,15 @@ use object_store::{
 pub(crate) enum RequestKind {
     Get,
     List,
+    Put,
+    Delete,
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct Request {
     pub(crate) kind: RequestKind,
+    /// A GET that asks for the object's metadata only.
+    pub(crate) head: bool,
     pub(crate) path: String,
     pub(crate) start: Instant,
     pub(crate) end: Instant,
@@ -64,13 +71,24 @@ pub(crate) struct RequestLog {
 }
 
 impl RequestLog {
+    /// The GETs and LISTs.
     pub(crate) fn requests(&self) -> Vec<Request> {
+        self.all_requests()
+            .into_iter()
+            .filter(|r| matches!(r.kind, RequestKind::Get | RequestKind::List))
+            .collect()
+    }
+
+    /// Every request, the PUTs and DELETEs of
+    /// [`record_all_storage_requests`] included.
+    pub(crate) fn all_requests(&self) -> Vec<Request> {
         self.requests.lock().unwrap().clone()
     }
 
-    /// The requests of `kind` whose path ends with `suffix`.
+    /// The requests of `kind` whose path ends with `suffix`, PUTs and DELETEs
+    /// included.
     pub(crate) fn matching(&self, kind: RequestKind, suffix: &str) -> Vec<Request> {
-        self.requests()
+        self.all_requests()
             .into_iter()
             .filter(|r| r.kind == kind && r.path.ends_with(suffix))
             .collect()
@@ -90,6 +108,8 @@ struct Recorder {
     fail_list_of: Option<Arc<str>>,
     first_list_hook: Option<Arc<FirstListHook>>,
     floor_get_last_modified: bool,
+    /// Whether PUTs and DELETEs are recorded and delayed too.
+    writes: bool,
 }
 
 /// Holds every GET until the first LIST is served and the hook has run.
@@ -127,6 +147,18 @@ impl Drop for RecordingGuard {
 /// which `#[tokio::test]` is by default.
 pub(crate) fn record_storage_requests(delay: Duration, fail_first_list: bool) -> RecordingGuard {
     install(delay, fail_first_list, None, None, false)
+}
+
+/// [`record_storage_requests`], also recording and delaying each PUT and each
+/// DELETE.
+pub(crate) fn record_all_storage_requests(delay: Duration) -> RecordingGuard {
+    let guard = install(delay, false, None, None, false);
+    RECORDER.with(|recorder| {
+        if let Some(recorder) = recorder.borrow_mut().as_mut() {
+            recorder.writes = true;
+        }
+    });
+    guard
 }
 
 /// [`record_storage_requests`], failing the first LIST of a path ending in
@@ -176,6 +208,7 @@ fn install(
             fail_list_of,
             first_list_hook,
             floor_get_last_modified,
+            writes: false,
         })
     });
     RecordingGuard { log }
@@ -192,6 +225,12 @@ pub(super) fn wrap_if_recording(store: Arc<dyn ObjectStore>) -> Arc<dyn ObjectSt
     }
 }
 
+/// The runtime's clock, so that a test which pauses it sees each request take
+/// exactly its delay and the work between requests take no time.
+fn now() -> Instant {
+    tokio::time::Instant::now().into_std()
+}
+
 #[derive(Debug)]
 struct RecordingObjectStore {
     inner: Arc<dyn ObjectStore>,
@@ -199,12 +238,13 @@ struct RecordingObjectStore {
 }
 
 impl RecordingObjectStore {
-    fn record(&self, kind: RequestKind, path: &str, start: Instant) {
+    fn record(&self, kind: RequestKind, head: bool, path: &str, start: Instant) {
         self.recorder.log.push(Request {
             kind,
+            head,
             path: path.to_string(),
             start,
-            end: Instant::now(),
+            end: now(),
         });
     }
 }
@@ -223,7 +263,14 @@ impl ObjectStore for RecordingObjectStore {
         payload: PutPayload,
         opts: PutOptions,
     ) -> Result<PutResult> {
-        self.inner.put_opts(location, payload, opts).await
+        if !self.recorder.writes {
+            return self.inner.put_opts(location, payload, opts).await;
+        }
+        let start = now();
+        tokio::time::sleep(self.recorder.delay).await;
+        let result = self.inner.put_opts(location, payload, opts).await;
+        self.record(RequestKind::Put, false, location.as_ref(), start);
+        result
     }
 
     async fn put_multipart_opts(
@@ -239,15 +286,16 @@ impl ObjectStore for RecordingObjectStore {
             // A permit is returned on drop, so once released every GET passes.
             let _permit = first_list_hook.gets_released.acquire().await;
         }
-        let start = Instant::now();
+        let start = now();
         tokio::time::sleep(self.recorder.delay).await;
+        let head = options.head;
         let mut result = self.inner.get_opts(location, options).await;
         if self.recorder.floor_get_last_modified
             && let Ok(get) = &mut result
         {
             get.meta.last_modified = get.meta.last_modified.trunc_subsecs(0);
         }
-        self.record(RequestKind::Get, location.as_ref(), start);
+        self.record(RequestKind::Get, head, location.as_ref(), start);
         result
     }
 
@@ -255,7 +303,37 @@ impl ObjectStore for RecordingObjectStore {
         &self,
         locations: BoxStream<'static, Result<Path>>,
     ) -> BoxStream<'static, Result<Path>> {
-        self.inner.delete_stream(locations)
+        if !self.recorder.writes {
+            return self.inner.delete_stream(locations);
+        }
+        // One request per location, as the single-object deletes of a write
+        // are; a bulk delete would batch them.
+        let inner = self.inner.clone();
+        let recorder = self.recorder.clone();
+        locations
+            .then(move |location| {
+                let inner = inner.clone();
+                let recorder = recorder.clone();
+                async move {
+                    let location = location?;
+                    let start = now();
+                    tokio::time::sleep(recorder.delay).await;
+                    let result = inner
+                        .delete_stream(futures::stream::iter([Ok(location.clone())]).boxed())
+                        .next()
+                        .await
+                        .unwrap_or(Ok(location.clone()));
+                    recorder.log.push(Request {
+                        kind: RequestKind::Delete,
+                        head: false,
+                        path: location.to_string(),
+                        start,
+                        end: now(),
+                    });
+                    result
+                }
+            })
+            .boxed()
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
@@ -263,7 +341,7 @@ impl ObjectStore for RecordingObjectStore {
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
-        let start = Instant::now();
+        let start = now();
         tokio::time::sleep(self.recorder.delay).await;
         let fails = self.recorder.fail_list_of.as_deref().is_none_or(|suffix| {
             prefix.is_some_and(|p| p.as_ref().trim_end_matches('/').ends_with(suffix))
@@ -285,6 +363,7 @@ impl ObjectStore for RecordingObjectStore {
         }
         self.record(
             RequestKind::List,
+            false,
             prefix.map(|p| p.as_ref()).unwrap_or_default(),
             start,
         );
@@ -293,5 +372,33 @@ impl ObjectStore for RecordingObjectStore {
 
     async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> Result<()> {
         self.inner.copy_opts(from, to, options).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::Storage;
+    use url::Url;
+
+    /// `matching` finds the recorded PUTs and DELETEs, which `requests` leaves
+    /// out.
+    #[tokio::test]
+    async fn matching_finds_every_recorded_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = record_all_storage_requests(Duration::from_millis(1));
+        let storage =
+            Storage::new_with_base_url(Url::from_directory_path(dir.path()).unwrap()).unwrap();
+        storage.put_file("dir/file", b"x".to_vec()).await.unwrap();
+        storage.get_file_data("dir/file").await.unwrap();
+        storage.delete_file("dir/file").await.unwrap();
+
+        let log = &guard.log;
+        for kind in [RequestKind::Put, RequestKind::Get, RequestKind::Delete] {
+            assert_eq!(log.matching(kind, "dir/file").len(), 1, "{kind:?}");
+        }
+        assert_eq!(log.matching(RequestKind::Put, "dir/other").len(), 0);
+        assert_eq!(log.requests().len(), 1);
+        assert_eq!(log.all_requests().len(), 3);
     }
 }

@@ -35,6 +35,8 @@ pub mod lock;
 pub(crate) mod markers;
 pub(crate) mod metadata;
 mod metadata_compaction;
+#[cfg(test)]
+mod request_tests;
 mod rewrite;
 mod variant;
 pub use variant::AppendOptions;
@@ -325,11 +327,7 @@ pub(crate) fn write_task_parallelism(table: &crate::table::Table) -> usize {
         .get("hoodie.write.task.parallelism")
         .and_then(|v| v.parse().ok())
         .filter(|n: &usize| *n >= 1)
-        .unwrap_or_else(|| {
-            2 * std::thread::available_parallelism()
-                .map(std::num::NonZeroUsize::get)
-                .unwrap_or(4)
-        })
+        .unwrap_or_else(|| 2 * crate::util::concurrency::available_cores())
 }
 
 /// Run write tasks with bounded concurrency on the runtime's worker threads;
