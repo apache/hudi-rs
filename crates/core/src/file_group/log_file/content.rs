@@ -19,6 +19,7 @@
 use crate::Result;
 use crate::config::HudiConfigs;
 use crate::error::CoreError;
+use crate::file_group::base_file::reader::KeyPredicate;
 use crate::file_group::log_file::avro::{AvroBlockDecoder, RegisteredWriterSchema};
 use crate::file_group::log_file::log_block::{
     BlockMetadataKey, BlockType, LogBlockContent, LogBlockVersion,
@@ -26,7 +27,7 @@ use crate::file_group::log_file::log_block::{
 use crate::file_group::log_file::log_format::LogFormatVersion;
 use crate::file_group::record_batches::RecordBatches;
 use crate::hfile::record_key::fill_empty_entry_keys;
-use crate::hfile::{HFileReader, HFileRecord};
+use crate::hfile::{BlockIndexEntry, HFileReader, HFileRecord};
 use crate::schema::avro_names::resolve_null_namespace_references;
 use crate::schema::delete::delete_record_list_schema_json;
 use crate::schema::extended_promotion::record_needs_rewrite_for_extended_promotion;
@@ -812,17 +813,26 @@ impl Decoder {
         // block index is in hand, so this costs an index lookup and saves parsing
         // and decompressing every other block.
         if let Some(predicate) = self.key_predicate.as_ref() {
-            let matcher = predicate.matcher();
-            for entry in hfile_reader.blocks_for_predicate(predicate) {
-                // A block is the smallest readable unit, so a selected block
-                // holds keys nobody asked for; only the admitted ones are built.
-                records.extend(
-                    hfile_reader
-                        .records_in_block(&entry, |key| matcher.admits(key))
-                        .map_err(|e| CoreError::HFile(e.to_string()))?,
-                );
-            }
-            return Ok(records);
+            let blocks = hfile_reader.blocks_for_predicate(predicate);
+            // A block is the smallest readable unit, so a selected block holds
+            // keys nobody asked for; only the admitted ones are built.
+            let hfile_reader = &hfile_reader;
+            return match predicate {
+                KeyPredicate::Keys(keys) => {
+                    let mut sorted: Vec<&[u8]> = keys.iter().map(String::as_bytes).collect();
+                    sorted.sort_unstable();
+                    sorted.dedup();
+                    decode_blocks_in_parallel(&blocks, |entry| {
+                        hfile_reader.records_in_block_matching(entry, &sorted)
+                    })
+                }
+                KeyPredicate::Prefixes(_) => {
+                    let matcher = predicate.matcher();
+                    decode_blocks_in_parallel(&blocks, |entry| {
+                        hfile_reader.records_in_block(entry, |key| matcher.admits(key))
+                    })
+                }
+            };
         }
 
         let iter = hfile_reader
@@ -839,6 +849,62 @@ impl Decoder {
 
         Ok(records)
     }
+}
+
+/// Blocks a thread decodes at least, so a thread costs far less to start
+/// than the inflating it takes over.
+const MIN_BLOCKS_PER_THREAD: usize = 4;
+
+/// The records `decode` finds in each of `blocks`, in block order, with the
+/// blocks shared out over up to one thread per core.
+///
+/// A metadata table log block written by a bulk load holds every record index
+/// entry of its shard, so one lookup can inflate a hundred megabytes from a
+/// single log block; on one thread that is the lookup's critical path.
+fn decode_blocks_in_parallel(
+    blocks: &[BlockIndexEntry],
+    decode: impl Fn(&BlockIndexEntry) -> crate::hfile::Result<Vec<HFileRecord>> + Sync,
+) -> Result<Vec<HFileRecord>> {
+    let hfile_error = |e: crate::hfile::HFileError| CoreError::HFile(e.to_string());
+    let threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(blocks.len() / MIN_BLOCKS_PER_THREAD);
+    if threads <= 1 {
+        let mut records = Vec::new();
+        for entry in blocks {
+            records.extend(decode(entry).map_err(hfile_error)?);
+        }
+        return Ok(records);
+    }
+    let chunk = blocks.len().div_ceil(threads);
+    let decode = &decode;
+    let parts: Vec<crate::hfile::Result<Vec<HFileRecord>>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = blocks
+            .chunks(chunk)
+            .map(|part| {
+                scope.spawn(move || {
+                    let mut records = Vec::new();
+                    for entry in part {
+                        records.extend(decode(entry)?);
+                    }
+                    Ok(records)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+            .collect()
+    });
+    let mut records = Vec::new();
+    for part in parts {
+        records.extend(part.map_err(hfile_error)?);
+    }
+    Ok(records)
 }
 
 /// `writer_schema_json`, a top-level Avro record, with its fields narrowed to
@@ -1018,6 +1084,59 @@ fn hoist_avro_definitions(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A keyed decode of an HFile log block with enough blocks to be shared
+    /// out over threads returns the wanted cells in key order, every copy of a
+    /// repeated key, and nothing for keys the block does not hold.
+    #[test]
+    fn test_keyed_hfile_decode_over_many_blocks() -> Result<()> {
+        let hfile_error = |e: crate::hfile::HFileError| CoreError::HFile(e.to_string());
+        let key = |i: usize| format!("key-{i:06}");
+        let mut builder = crate::hfile::HFileBuilder::new(512);
+        for i in 0..20_000 {
+            builder
+                .append(key(i).as_bytes(), format!("v{i}").as_bytes())
+                .map_err(hfile_error)?;
+            if i == 7_777 {
+                builder
+                    .append(key(i).as_bytes(), b"second")
+                    .map_err(hfile_error)?;
+            }
+        }
+        let bytes = builder
+            .finish(std::collections::BTreeMap::new())
+            .map_err(hfile_error)?;
+        let reader = HFileReader::new(bytes.clone()).map_err(hfile_error)?;
+        let all = KeyPredicate::Prefixes(vec![String::new()]);
+        let blocks = reader.blocks_for_predicate(&all).len();
+        assert!(blocks >= 8 * MIN_BLOCKS_PER_THREAD, "{blocks} blocks");
+
+        let wanted = [19_999, 0, 7_777, 12_345, 3];
+        let mut keys: Vec<String> = wanted.iter().map(|&i| key(i)).collect();
+        keys.push("key-absent".to_string());
+        keys.push("a-below-every-key".to_string());
+        let records = Decoder::new(Arc::new(HudiConfigs::empty()))
+            .with_key_predicate(Some(KeyPredicate::Keys(keys)))
+            .decode_hfile_record_content(bytes.as_slice())?;
+        let got: Vec<(String, Vec<u8>)> = records
+            .iter()
+            .map(|r| (r.key_as_str().unwrap().to_string(), r.value().to_vec()))
+            .collect();
+        let expected: Vec<(String, Vec<u8>)> = [0, 3, 7_777, 7_777, 12_345, 19_999]
+            .iter()
+            .enumerate()
+            .map(|(n, &i)| {
+                let value = if n == 3 {
+                    b"second".to_vec()
+                } else {
+                    format!("v{i}").into_bytes()
+                };
+                (key(i), value)
+            })
+            .collect();
+        assert_eq!(got, expected);
+        Ok(())
+    }
 
     #[test]
     fn narrow_avro_record_keeps_only_the_named_fields_in_writer_order() {

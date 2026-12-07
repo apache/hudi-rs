@@ -21,7 +21,8 @@
 use std::collections::BTreeMap;
 
 use crate::hfile::block::{
-    BLOCK_HEADER_SIZE, BlockIndexEntry, DataBlock, HFileBlock, read_var_long, var_long_size_on_disk,
+    BLOCK_HEADER_SIZE, BlockIndexEntry, DataBlock, EntryWalk, HFileBlock, InflatingEntries,
+    read_var_long, var_long_size_on_disk,
 };
 use crate::hfile::block_type::HFileBlockType;
 use crate::hfile::compression::CompressionCodec;
@@ -443,6 +444,73 @@ impl HFileReader {
     ) -> Result<Vec<HFileRecord>> {
         let mut records = Vec::new();
         Self::push_admitted(&self.data_block(entry)?, &admits, &mut records)?;
+        Ok(records)
+    }
+
+    /// The records of one data block whose key is one of `sorted_keys`, which
+    /// must be ascending, from a resident source.
+    ///
+    /// [`Self::records_in_block`] for an exact key set. A block's cells are in
+    /// key order, so the wanted keys are merged against them: a cell costs a
+    /// byte comparison rather than a UTF-8 check and a hash, and the walk ends at
+    /// the block's last wanted key instead of its last cell. A gzip block is
+    /// inflated only that far too. Every cell of a wanted key is returned, as
+    /// `records_in_block` returns them.
+    pub fn records_in_block_matching(
+        &self,
+        entry: &BlockIndexEntry,
+        sorted_keys: &[&[u8]],
+    ) -> Result<Vec<HFileRecord>> {
+        // A key above the next block's first key cannot be in this block, so the
+        // walk ends at this block's last wanted key. A key equal to it may have
+        // copies at this block's end, as `blocks_for_keys` explains.
+        let sorted_keys = match &entry.next_block_first_key {
+            Some(next) => {
+                let next = next.content();
+                &sorted_keys[..sorted_keys.partition_point(|key| *key <= next)]
+            }
+            None => sorted_keys,
+        };
+        if self.codec == CompressionCodec::Gzip {
+            let bytes = self
+                .source
+                .resident_range(entry.offset as usize, entry.size as usize)?;
+            return Self::merge_sorted_keys(InflatingEntries::new(bytes)?, sorted_keys);
+        }
+        Self::merge_sorted_keys(self.data_block(entry)?.entries(), sorted_keys)
+    }
+
+    fn merge_sorted_keys(
+        mut cells: impl EntryWalk,
+        sorted_keys: &[&[u8]],
+    ) -> Result<Vec<HFileRecord>> {
+        let mut records = Vec::new();
+        let mut wanted = sorted_keys;
+        if wanted.is_empty() {
+            return Ok(records);
+        }
+        let mut first_cell = true;
+        while let Some((key, value)) = cells.next_entry()? {
+            if first_cell {
+                // Keys below the block's first cell belong to earlier blocks.
+                wanted = &wanted[wanted.partition_point(|k| *k < key)..];
+                first_cell = false;
+            }
+            while let Some((next, rest)) = wanted.split_first() {
+                if *next < key {
+                    wanted = rest;
+                } else {
+                    break;
+                }
+            }
+            match wanted.first() {
+                None => break,
+                Some(next) if *next == key => {
+                    records.push(HFileRecord::new(key.to_vec(), value.to_vec()));
+                }
+                Some(_) => {}
+            }
+        }
         Ok(records)
     }
 
@@ -3628,12 +3696,18 @@ mod key_pushdown_tests {
     /// two blocks, five span three and seven span four, so one, two or three
     /// blocks have `key-k` as their index key.
     fn spanning_key_hfile(copies: usize) -> (Vec<u8>, Vec<Cell>) {
+        spanning_key_hfile_with(copies, CompressionCodec::None)
+    }
+
+    fn spanning_key_hfile_with(copies: usize, codec: CompressionCodec) -> (Vec<u8>, Vec<Cell>) {
         let mut cells = vec![("key-a".to_string(), "v00".to_string())];
         cells.extend((1..=copies).map(|i| ("key-k".to_string(), format!("v{i:02}"))));
         cells.push(("key-m".to_string(), format!("v{:02}", copies + 1)));
         // A cell is its key and value plus 21 bytes of framing, so this cuts a
         // block after every second cell.
-        let mut builder = crate::hfile::HFileBuilder::new(2 * ("key-a".len() + "v00".len() + 21));
+        let mut builder = crate::hfile::HFileBuilder::new(2 * ("key-a".len() + "v00".len() + 21))
+            .with_compression(codec)
+            .unwrap();
         for (key, value) in &cells {
             builder.append(key.as_bytes(), value.as_bytes()).unwrap();
         }
@@ -3651,6 +3725,110 @@ mod key_pushdown_tests {
                 (r.key_as_str().unwrap().to_string(), value)
             })
             .collect()
+    }
+
+    /// The sorted-key merge returns what the per-key filter does: every copy of
+    /// a key that spans blocks, nothing for a key below or above the file or
+    /// between its cells, and the selected blocks' cells in order.
+    #[test]
+    fn test_records_in_block_matching_agrees_with_the_key_filter() {
+        use crate::file_group::base_file::reader::KeyPredicate;
+        for (copies, codec) in [3, 5, 7].into_iter().flat_map(|copies| {
+            [
+                (copies, CompressionCodec::None),
+                (copies, CompressionCodec::Gzip),
+            ]
+        }) {
+            let (bytes, _) = spanning_key_hfile_with(copies, codec);
+            let reader = HFileReader::new(bytes).unwrap();
+            for keys in [
+                vec!["key-k"],
+                vec!["key-a", "key-m"],
+                vec!["key-0", "key-b", "key-k", "key-z"],
+                vec!["key-l"],
+            ] {
+                let predicate = KeyPredicate::Keys(keys.iter().map(|k| k.to_string()).collect());
+                let blocks = reader.blocks_for_predicate(&predicate);
+                let mut sorted: Vec<&[u8]> = keys.iter().map(|k| k.as_bytes()).collect();
+                sorted.sort_unstable();
+                let (mut merged, mut filtered) = (Vec::new(), Vec::new());
+                for entry in &blocks {
+                    merged.extend(reader.records_in_block_matching(entry, &sorted).unwrap());
+                    filtered.extend(
+                        reader
+                            .records_in_block(entry, |key| keys.contains(&key))
+                            .unwrap(),
+                    );
+                }
+                assert_eq!(
+                    cells_of(&merged),
+                    cells_of(&filtered),
+                    "{copies} {codec:?} {keys:?}"
+                );
+                if keys.contains(&"key-k") {
+                    assert_eq!(
+                        merged
+                            .iter()
+                            .filter(|r| r.key_as_str() == Some("key-k"))
+                            .count(),
+                        copies
+                    );
+                }
+            }
+        }
+    }
+
+    /// A gzip block is inflated as far as the merge reads it: one early key
+    /// leaves most of a large block inflated never, and a full walk sees every
+    /// cell the whole-block decode does.
+    #[test]
+    fn test_inflating_walk_stops_where_the_merge_does() {
+        let cells: Vec<(String, String)> = (0..20_000)
+            .map(|i| {
+                (
+                    format!("key-{i:06}"),
+                    format!("value-{i:06}-{}", "x".repeat(40)),
+                )
+            })
+            .collect();
+        let mut builder = crate::hfile::HFileBuilder::new(usize::MAX)
+            .with_compression(CompressionCodec::Gzip)
+            .unwrap();
+        for (key, value) in &cells {
+            builder.append(key.as_bytes(), value.as_bytes()).unwrap();
+        }
+        let reader = HFileReader::new(builder.finish(BTreeMap::new()).unwrap()).unwrap();
+        let entry = reader.blocks_for_keys(&["key-000000"]).remove(0);
+        let bytes = reader
+            .source
+            .resident_range(entry.offset as usize, entry.size as usize)
+            .unwrap();
+
+        let whole = reader.data_block(&entry).unwrap();
+        let mut walk = InflatingEntries::new(bytes).unwrap();
+        let mut entries = whole.entries();
+        loop {
+            let expected = entries.next().transpose().unwrap();
+            let got = walk.next_entry().unwrap();
+            assert_eq!(got, expected);
+            if got.is_none() {
+                break;
+            }
+        }
+        let inflated_whole = walk.inflated_len();
+
+        let mut walk = InflatingEntries::new(bytes).unwrap();
+        let (key, _) = walk.next_entry().unwrap().unwrap();
+        assert_eq!(key, b"key-000000");
+        assert!(walk.inflated_len() * 10 < inflated_whole);
+
+        let found = reader
+            .records_in_block_matching(&entry, &[b"key-000007".as_slice(), b"key-019999"])
+            .unwrap();
+        assert_eq!(
+            cells_of(&found),
+            vec![cells[7].clone(), cells[19_999].clone()]
+        );
     }
 
     async fn read_cells(

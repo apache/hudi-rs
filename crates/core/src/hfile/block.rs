@@ -324,6 +324,144 @@ impl<'a> Iterator for DataBlockEntries<'a> {
     }
 }
 
+/// A walk over a data block's entries, yielding each entry's key content and
+/// value in order until the last.
+pub(crate) trait EntryWalk {
+    fn next_entry(&mut self) -> Result<Option<(&[u8], &[u8])>>;
+}
+
+impl EntryWalk for DataBlockEntries<'_> {
+    fn next_entry(&mut self) -> Result<Option<(&[u8], &[u8])>> {
+        self.next().transpose()
+    }
+}
+
+/// Where the entry at `offset` of `data` lies: `Ok(Some((key_start, value_start,
+/// end)))`, with the MVCC byte at `end`; `Ok(None)` when `data` ends before the
+/// entry does; an error for lengths no entry can have.
+fn entry_bounds(data: &[u8], offset: usize) -> Result<Option<(usize, usize, usize)>> {
+    if offset + KEY_VALUE_HEADER_SIZE > data.len() {
+        return Ok(None);
+    }
+    let length =
+        |at: usize| i32::from_be_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]]);
+    let (Ok(key_length), Ok(value_length)) = (
+        usize::try_from(length(offset)),
+        usize::try_from(length(offset + 4)),
+    ) else {
+        return Err(truncated_entry(offset));
+    };
+    let key_start = offset + KEY_VALUE_HEADER_SIZE;
+    let value_start = key_start.saturating_add(key_length);
+    let end = value_start.saturating_add(value_length);
+    Ok((end.saturating_add(1) <= data.len()).then_some((key_start, value_start, end)))
+}
+
+fn truncated_entry(offset: usize) -> HFileError {
+    HFileError::InvalidFormat(format!(
+        "HFile data block entry at offset {offset} runs past the block"
+    ))
+}
+
+/// A walk over a gzip data block's entries that inflates the block only as far
+/// as the walk goes, so a caller that stops early skips inflating the rest. The
+/// entries are those [`DataBlock::entries`] yields for the same block.
+///
+/// A walk that stops early leaves the stream's trailing CRC unchecked.
+pub struct InflatingEntries<'a> {
+    decoder: flate2::read::GzDecoder<&'a [u8]>,
+    data: Vec<u8>,
+    offset: usize,
+    exhausted: bool,
+}
+
+impl<'a> InflatingEntries<'a> {
+    /// Bytes inflated per step; a smaller step stops closer to the last entry
+    /// read at the cost of more calls into the inflater.
+    const STEP: usize = 32 * 1024;
+
+    /// Walk the data block in `bytes`, a gzip-compressed block as stored.
+    pub fn new(bytes: &'a [u8]) -> Result<Self> {
+        let header = BlockHeader::parse(bytes)?;
+        if header.block_type != HFileBlockType::Data {
+            return Err(HFileError::UnexpectedBlockType {
+                expected: HFileBlockType::Data.to_string(),
+                actual: header.block_type.to_string(),
+            });
+        }
+        let compressed = bytes
+            .get(BLOCK_HEADER_SIZE..header.on_disk_data_size_with_header)
+            .ok_or_else(|| {
+                HFileError::InvalidFormat(format!(
+                    "HFile data block of {} bytes is shorter than its header says",
+                    bytes.len()
+                ))
+            })?;
+        Ok(Self {
+            decoder: flate2::read::GzDecoder::new(compressed),
+            data: Vec::with_capacity(header.uncompressed_size_without_header),
+            offset: 0,
+            exhausted: false,
+        })
+    }
+
+    /// How many bytes of the block are inflated so far.
+    #[cfg(test)]
+    pub(crate) fn inflated_len(&self) -> usize {
+        self.data.len()
+    }
+
+    /// Inflate the next step onto `data`; false once the stream has ended.
+    fn inflate_step(&mut self) -> Result<bool> {
+        use std::io::Read;
+        if self.exhausted {
+            return Ok(false);
+        }
+        let start = self.data.len();
+        self.data.resize(start + Self::STEP, 0);
+        let mut filled = start;
+        // `read` may return less than asked before the stream ends.
+        while filled < self.data.len() {
+            match self.decoder.read(&mut self.data[filled..]) {
+                Ok(0) => {
+                    self.exhausted = true;
+                    break;
+                }
+                Ok(n) => filled += n,
+                Err(e) => {
+                    return Err(HFileError::DecompressionError(format!(
+                        "GZIP decompression failed: {e}"
+                    )));
+                }
+            }
+        }
+        self.data.truncate(filled);
+        Ok(filled > start)
+    }
+}
+
+impl EntryWalk for InflatingEntries<'_> {
+    fn next_entry(&mut self) -> Result<Option<(&[u8], &[u8])>> {
+        let (key_start, value_start, end) = loop {
+            if let Some(bounds) = entry_bounds(&self.data, self.offset)? {
+                break bounds;
+            }
+            if !self.inflate_step()? {
+                return if self.offset + KEY_VALUE_HEADER_SIZE > self.data.len() {
+                    Ok(None)
+                } else {
+                    Err(truncated_entry(self.offset))
+                };
+            }
+        };
+        self.offset = end + 1;
+        Ok(Some((
+            key_content(&self.data[key_start..value_start]),
+            &self.data[value_start..end],
+        )))
+    }
+}
+
 /// Read a Hadoop VLong encoded integer from bytes.
 /// This is the encoding used in HFile root/leaf index blocks.
 /// Returns (value, bytes_consumed).
