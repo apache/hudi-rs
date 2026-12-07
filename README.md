@@ -67,7 +67,7 @@ bindings. It creates, writes, and reads Hudi tables from Rust and Python in a si
 | Table services    | Merge-on-read compaction (experimental: on demand, inline, or in the background), rollback of failed writes, timeline archival |
 | Metadata table    | File listings, column and partition stats, record-level index, kept up to date on every write and compacted as it grows (on by default) |
 | Base file formats | Parquet (read and write), Lance (read), HFile (metadata table)                                                  |
-| Variant columns   | Read, shredded or not, and append and upsert on version 9 tables; see the [reader spec](docs/reader-spec.md#variant-columns) and [writer spec](docs/writer-spec.md) |
+| Variant columns   | Read, shredded or not, and append and upsert on version 9 tables; see the [reader spec](docs/reader-spec.md#variant-columns) and [writer spec](docs/writer-spec.md#variant-writes) |
 | Storage           | Local file system, Amazon S3, Azure Blob Storage, Google Cloud Storage                                          |
 | APIs              | Rust and Python (read and write); C++ and a C ABI (`hudi-ffi`) for file-slice reads                              |
 | Query engines     | [Apache DataFusion](#apache-datafusion) (`datafusion` feature in Rust, included in Python); see [Other Integrations](#other-integrations) |
@@ -204,7 +204,7 @@ under [Documentation](#documentation).
 - Runnable Rust example: [`crates/core/examples/table_writes.rs`](https://github.com/apache/hudi-rs/blob/main/crates/core/examples/table_writes.rs).
 - Reader semantics (read options, filters, guarantees): [`docs/reader-spec.md`](https://github.com/apache/hudi-rs/blob/main/docs/reader-spec.md).
 - Writer design: [`docs/writer-design.md`](https://github.com/apache/hudi-rs/blob/main/docs/writer-design.md).
-- Variant writes: [`docs/writer-spec.md`](https://github.com/apache/hudi-rs/blob/main/docs/writer-spec.md).
+- Writer spec: [`docs/writer-spec.md`](https://github.com/apache/hudi-rs/blob/main/docs/writer-spec.md).
 - Packages: [PyPI](https://pypi.org/project/hudi/) and [crates.io](https://crates.io/crates/hudi).
   Source: [github.com/apache/hudi-rs](https://github.com/apache/hudi-rs). Contributing: [`CONTRIBUTING.md`](https://github.com/apache/hudi-rs/blob/main/CONTRIBUTING.md).
 - Hudi concepts (timeline, table types, query types): [hudi.apache.org/docs/overview](https://hudi.apache.org/docs/overview).
