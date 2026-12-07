@@ -87,11 +87,13 @@ On an object store a commit's time is mostly its requests, so a write makes
 each one once and overlaps the ones that do not depend on each other:
 
 - It lists the data timeline once to find failed writes and to reload its
-  handle. A completed instant file is read once per table handle, and the
-  commit a write stores is not read back.
+  handle. A completed instant file is read once per table handle, kept once
+  it reads as a whole Avro file, and the commit a write stores is not read
+  back.
 - The metadata partitions are updated together.
 - Archival and metadata compaction list a timeline only on the commit that
-  makes one of them due.
+  makes one of them due, or when another instant, such as a compaction's
+  beside the write, completed after the write listed its timelines.
 
 `write/request_tests.rs` pins the requests one commit makes, by kind and
 target, and how many of them wait for each other.
