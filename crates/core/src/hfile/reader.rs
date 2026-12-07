@@ -3778,6 +3778,42 @@ mod key_pushdown_tests {
         }
     }
 
+    /// A block holding none of the wanted keys yields nothing, whether the key
+    /// list is empty, every key is below the block's first cell, falls
+    /// between its cells, belongs to a later block, or is above the file.
+    #[test]
+    fn test_records_in_block_matching_without_a_wanted_key_in_the_block() {
+        use crate::file_group::base_file::reader::KeyPredicate;
+        for codec in [CompressionCodec::None, CompressionCodec::Gzip] {
+            // Blocks [key-a, key-k], [key-k, key-k], [key-m].
+            let (bytes, _) = spanning_key_hfile_with(3, codec);
+            let reader = HFileReader::new(bytes).unwrap();
+            let blocks = reader.blocks_for_predicate(&KeyPredicate::Prefixes(vec![String::new()]));
+            assert_eq!(blocks.len(), 3);
+            for entry in &blocks {
+                assert!(
+                    reader
+                        .records_in_block_matching(entry, &[])
+                        .unwrap()
+                        .is_empty()
+                );
+            }
+            for (block, keys) in [
+                (0, vec!["key-0"]),
+                (0, vec!["key-b"]),
+                (0, vec!["key-l"]),
+                (2, vec!["key-a", "key-k"]),
+                (2, vec!["key-z"]),
+            ] {
+                let sorted: Vec<&[u8]> = keys.iter().map(|k| k.as_bytes()).collect();
+                let found = reader
+                    .records_in_block_matching(&blocks[block], &sorted)
+                    .unwrap();
+                assert!(found.is_empty(), "{codec:?} block {block} {keys:?}");
+            }
+        }
+    }
+
     /// A gzip block is inflated as far as the merge reads it: one early key
     /// leaves most of a large block inflated never, and a full walk sees every
     /// cell the whole-block decode does.

@@ -1138,6 +1138,121 @@ mod tests {
         Ok(())
     }
 
+    /// A prefix decode of an HFile log block over enough blocks to be shared
+    /// out over threads returns each admitted cell once, in key order.
+    #[test]
+    fn test_prefix_hfile_decode_over_many_blocks() -> Result<()> {
+        let hfile_error = |e: crate::hfile::HFileError| CoreError::HFile(e.to_string());
+        let cell = |i: usize| (format!("key-{i:06}"), format!("v{i}").into_bytes());
+        let mut builder = crate::hfile::HFileBuilder::new(512);
+        for i in 0..20_000 {
+            let (key, value) = cell(i);
+            builder
+                .append(key.as_bytes(), &value)
+                .map_err(hfile_error)?;
+        }
+        let bytes = builder
+            .finish(std::collections::BTreeMap::new())
+            .map_err(hfile_error)?;
+        // Overlapping prefixes admit a cell once; a prefix above every key
+        // admits nothing.
+        let predicate = KeyPredicate::Prefixes(
+            ["key-015", "key-0123", "key-01", "key-9"]
+                .map(str::to_string)
+                .to_vec(),
+        );
+        let reader = HFileReader::new(bytes.clone()).map_err(hfile_error)?;
+        let blocks = reader.blocks_for_predicate(&predicate).len();
+        assert!(blocks >= 8 * MIN_BLOCKS_PER_THREAD, "{blocks} blocks");
+
+        let records = Decoder::new(Arc::new(HudiConfigs::empty()))
+            .with_key_predicate(Some(predicate))
+            .decode_hfile_record_content(bytes.as_slice())?;
+        let got: Vec<(String, Vec<u8>)> = records
+            .iter()
+            .map(|r| (r.key_as_str().unwrap().to_string(), r.value().to_vec()))
+            .collect();
+        let expected: Vec<(String, Vec<u8>)> = (10_000..20_000).map(cell).collect();
+        assert_eq!(got, expected);
+        Ok(())
+    }
+
+    /// `count` index entries whose offsets number them from zero; the
+    /// decodes below never read the blocks they point at.
+    fn numbered_blocks(count: u64) -> Vec<BlockIndexEntry> {
+        (0..count)
+            .map(|i| BlockIndexEntry::new(crate::hfile::Key::from_bytes(Vec::new()), None, i, 0))
+            .collect()
+    }
+
+    /// Whether the blocks are decoded on one thread or several, their records
+    /// come back in block order, and a block that fails to decode fails the
+    /// whole decode with its error.
+    #[test]
+    fn test_decode_blocks_in_parallel_keeps_block_order_and_fails_on_a_bad_block() {
+        for count in [0, 3, 64] {
+            let blocks = numbered_blocks(count);
+            let records = decode_blocks_in_parallel(&blocks, |entry| {
+                Ok((0..2)
+                    .map(|copy| HFileRecord::new(entry.offset.to_be_bytes().to_vec(), vec![copy]))
+                    .collect())
+            })
+            .unwrap();
+            let got: Vec<(u64, u8)> = records
+                .iter()
+                .map(|r| {
+                    (
+                        u64::from_be_bytes(r.key().try_into().unwrap()),
+                        r.value()[0],
+                    )
+                })
+                .collect();
+            let expected: Vec<(u64, u8)> = (0..count).flat_map(|i| [(i, 0), (i, 1)]).collect();
+            assert_eq!(got, expected, "{count} blocks");
+
+            let bad = count / 2;
+            let result = decode_blocks_in_parallel(&blocks, |entry| {
+                if entry.offset == bad {
+                    Err(crate::hfile::HFileError::InvalidFormat(format!(
+                        "block {bad} is corrupt"
+                    )))
+                } else {
+                    Ok(Vec::new())
+                }
+            });
+            if count == 0 {
+                assert!(result.unwrap().is_empty());
+            } else {
+                assert!(
+                    matches!(&result, Err(CoreError::HFile(m)) if m.contains(&format!("block {bad} is corrupt"))),
+                    "{count} blocks: {result:?}"
+                );
+            }
+        }
+    }
+
+    /// A panic decoding a block reaches the caller with its payload rather
+    /// than ending with the thread it happened on.
+    #[test]
+    fn test_decode_blocks_in_parallel_propagates_a_panic() {
+        for count in [3, 64] {
+            let blocks = numbered_blocks(count);
+            let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                decode_blocks_in_parallel(&blocks, |entry| {
+                    if entry.offset == count - 1 {
+                        panic!("block {} panicked", entry.offset);
+                    }
+                    Ok(Vec::new())
+                })
+            }));
+            let payload = caught.expect_err("the panic reaches the caller");
+            assert_eq!(
+                payload.downcast_ref::<String>().map(String::as_str),
+                Some(format!("block {} panicked", count - 1).as_str()),
+            );
+        }
+    }
+
     #[test]
     fn narrow_avro_record_keeps_only_the_named_fields_in_writer_order() {
         let writer = r#"{"type":"record","name":"r","fields":[

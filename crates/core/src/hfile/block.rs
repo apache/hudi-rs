@@ -723,4 +723,149 @@ mod tests {
         assert!(!data_block.is_valid_offset(50));
         assert!(!data_block.is_valid_offset(100));
     }
+
+    /// A block as the writer lays one out, less the checksums the inflating
+    /// walk does not read: a header for `uncompressed_len` bytes, then
+    /// `compressed`.
+    fn block_of(magic: &[u8; MAGIC_LENGTH], uncompressed_len: usize, compressed: &[u8]) -> Vec<u8> {
+        let mut bytes = magic.to_vec();
+        bytes.extend_from_slice(&(compressed.len() as i32).to_be_bytes());
+        bytes.extend_from_slice(&(uncompressed_len as i32).to_be_bytes());
+        bytes.extend_from_slice(&(-1i64).to_be_bytes());
+        bytes.push(1);
+        bytes.extend_from_slice(&16384i32.to_be_bytes());
+        bytes.extend_from_slice(&((BLOCK_HEADER_SIZE + compressed.len()) as i32).to_be_bytes());
+        bytes.extend_from_slice(compressed);
+        bytes
+    }
+
+    fn gzip_data_block(payload: &[u8]) -> Vec<u8> {
+        let compressed = CompressionCodec::Gzip.compress(payload).unwrap();
+        block_of(HFileBlockType::Data.magic(), payload.len(), &compressed)
+    }
+
+    type Entries = Vec<(Vec<u8>, Vec<u8>)>;
+
+    /// Every entry of the walk, or the first error it reports.
+    fn walk_all(walk: &mut impl EntryWalk) -> Result<Entries> {
+        let mut entries = Vec::new();
+        while let Some((key, value)) = walk.next_entry()? {
+            entries.push((key.to_vec(), value.to_vec()));
+        }
+        Ok(entries)
+    }
+
+    /// The inflating walk yields what the whole-block walk does, for an entry
+    /// spanning several inflate steps and for a tail too short to be an
+    /// entry, and stays ended once it has ended.
+    #[test]
+    fn test_inflating_entries_match_the_whole_block_walk() {
+        let large: Vec<u8> = (0..3 * InflatingEntries::STEP)
+            .map(|i| (i * 7 % 251) as u8)
+            .collect();
+        let mut payload = entry(b"k1", b"v1");
+        payload.extend(entry(b"k2", &large));
+        payload.extend(entry(b"k3", b"v3"));
+        for tail in [&[][..], &[0u8; 3][..]] {
+            let mut payload = payload.clone();
+            payload.extend_from_slice(tail);
+            let expected: Entries = data_block(payload.clone())
+                .entries()
+                .map(|e| e.map(|(k, v)| (k.to_vec(), v.to_vec())).unwrap())
+                .collect();
+            let bytes = gzip_data_block(&payload);
+            let mut walk = InflatingEntries::new(&bytes).unwrap();
+            assert_eq!(walk_all(&mut walk).unwrap(), expected);
+            assert_eq!(expected[1].1, large);
+            assert_eq!(walk.inflated_len(), payload.len());
+            assert_eq!(walk.next_entry().unwrap(), None);
+        }
+    }
+
+    /// Only a whole data block can be walked.
+    #[test]
+    fn test_inflating_entries_reject_a_block_that_is_not_data_or_is_cut_short() {
+        let payload = entry(b"k1", b"v1");
+        let compressed = CompressionCodec::Gzip.compress(&payload).unwrap();
+        let index = block_of(
+            HFileBlockType::RootIndex.magic(),
+            payload.len(),
+            &compressed,
+        );
+        assert!(matches!(
+            InflatingEntries::new(&index),
+            Err(HFileError::UnexpectedBlockType { .. })
+        ));
+
+        let bytes = gzip_data_block(&payload);
+        assert!(matches!(
+            InflatingEntries::new(&bytes[..bytes.len() - 1]),
+            Err(HFileError::InvalidFormat(_))
+        ));
+        assert!(matches!(
+            InflatingEntries::new(&bytes[..BLOCK_HEADER_SIZE - 1]),
+            Err(HFileError::InvalidFormat(_))
+        ));
+    }
+
+    /// An entry cut off by the end of the block, or with a length no entry
+    /// can have, is an error after the entries before it, not a quiet end.
+    #[test]
+    fn test_inflating_entries_reject_a_truncated_or_negative_length_entry() {
+        let mut payload = entry(b"k1", b"v1");
+        let second = entry(b"k2", b"value two");
+        payload.extend_from_slice(&second[..second.len() - 4]);
+        let bytes = gzip_data_block(&payload);
+        let mut walk = InflatingEntries::new(&bytes).unwrap();
+        assert_eq!(walk.next_entry().unwrap(), Some((&b"k1"[..], &b"v1"[..])));
+        assert!(matches!(
+            walk.next_entry(),
+            Err(HFileError::InvalidFormat(_))
+        ));
+
+        let mut payload = entry(b"k1", b"v1");
+        payload.extend_from_slice(&(-1i32).to_be_bytes());
+        payload.extend_from_slice(&0i32.to_be_bytes());
+        payload.extend_from_slice(&[0u8; 16]);
+        let bytes = gzip_data_block(&payload);
+        let mut walk = InflatingEntries::new(&bytes).unwrap();
+        assert!(walk.next_entry().unwrap().is_some());
+        assert!(matches!(
+            walk.next_entry(),
+            Err(HFileError::InvalidFormat(_))
+        ));
+    }
+
+    /// Bytes that are not a gzip stream fail the first step, and a corrupt
+    /// trailing CRC fails a walk that reaches the end of the stream but not
+    /// one that stops before it.
+    #[test]
+    fn test_inflating_entries_report_a_corrupt_stream() {
+        let payload = entry(b"k1", b"v1");
+        let garbage = block_of(HFileBlockType::Data.magic(), payload.len(), b"not gzip");
+        let mut walk = InflatingEntries::new(&garbage).unwrap();
+        assert!(matches!(
+            walk.next_entry(),
+            Err(HFileError::DecompressionError(_))
+        ));
+
+        let mut payload = Vec::new();
+        for i in 0..2_000u32 {
+            let value: Vec<u8> = (0..64).map(|j| ((i * 31 + j) % 251) as u8).collect();
+            payload.extend(entry(format!("key-{i:05}").as_bytes(), &value));
+        }
+        assert!(payload.len() > 2 * InflatingEntries::STEP);
+        let mut bytes = gzip_data_block(&payload);
+        // A gzip stream ends with its CRC-32 and then its length, four bytes each.
+        let crc = bytes.len() - 8;
+        bytes[crc] ^= 0xff;
+
+        let mut walk = InflatingEntries::new(&bytes).unwrap();
+        let (key, _) = walk.next_entry().unwrap().unwrap();
+        assert_eq!(key, b"key-00000");
+        assert!(matches!(
+            walk_all(&mut walk),
+            Err(HFileError::DecompressionError(_))
+        ));
+    }
 }
