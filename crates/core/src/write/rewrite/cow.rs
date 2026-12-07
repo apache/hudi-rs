@@ -477,13 +477,23 @@ pub(super) fn merge_file_group_task(
             .read_file_slice(&plan.slice, &ReadOptions::new())
             .await?;
         let storage = ctx.storage.clone();
+        let (props, bloom, collect_ranges) = (ctx.props.clone(), ctx.bloom, ctx.collect_ranges);
         let path = relative_data_path(&plan.partition, &plan.out_name);
-        // The merge and encode are long synchronous sections; on the blocking
-        // pool they cannot stall the async workers other tasks run on.
-        let (output, bytes) = tokio::task::spawn_blocking(move || plan.merge(ctx, old))
+        // The merge is a long synchronous section; on the blocking pool it
+        // cannot stall the async workers other tasks run on.
+        let (mut output, merged) = tokio::task::spawn_blocking(move || plan.merge(ctx, old))
             .await
             .map_err(|e| CoreError::Write(format!("merge task panicked: {e}")))??;
-        if let Some(bytes) = bytes {
+        if let Some(merged) = merged {
+            let (bytes, ranges) = crate::write::append::write_parquet_bytes_with_props(
+                props,
+                bloom,
+                merged,
+                collect_ranges,
+            )
+            .await?;
+            output.size = bytes.len() as i64;
+            output.ranges = ranges;
             storage.put_file(&path, bytes).await?;
         }
         Ok(output)
@@ -491,9 +501,15 @@ pub(super) fn merge_file_group_task(
 }
 
 impl MergePlan {
-    /// Apply the op to the group's current rows `old`, stamp meta, and encode;
-    /// the bytes are `None` when the op matched nothing and no file is written.
-    fn merge(self, ctx: MergeCtx, old: RecordBatch) -> Result<(MergeOutput, Option<Vec<u8>>)> {
+    /// Apply the op to the group's current rows `old` and stamp meta; the rows
+    /// to write are `None` when the op matched nothing and no file is written.
+    /// The output's size and ranges are for the caller to fill in once the
+    /// rows are encoded.
+    fn merge(
+        self,
+        ctx: MergeCtx,
+        old: RecordBatch,
+    ) -> Result<(MergeOutput, Option<Vec<RecordBatch>>)> {
         let key_field = MetaField::RecordKey.as_ref();
         let mut rli_deletes = Vec::new();
         let mut marker_deletes = 0usize;
@@ -737,25 +753,19 @@ impl MergePlan {
             .map(|batch| restamp_file_name(batch, &self.out_name))
             .collect::<Result<Vec<_>>>()?;
         let num_rows = merged.iter().map(RecordBatch::num_rows).sum();
-        let prepared = crate::write::variant::encode_batches(merged, &ctx.variant_shredding)?;
-        let (bytes, ranges) = crate::write::append::write_parquet_bytes_with_props(
-            ctx.props,
-            ctx.bloom,
-            &prepared,
-            ctx.collect_ranges,
-        )?;
+        let merged = crate::write::variant::encode_batches(merged, &ctx.variant_shredding)?;
         Ok((
             MergeOutput {
                 wrote: true,
-                size: bytes.len() as i64,
+                size: 0,
                 num_rows,
                 matched,
                 inserted,
                 marker_deletes,
-                ranges,
+                ranges: None,
                 rli_deletes,
             },
-            Some(bytes),
+            Some(merged),
         ))
     }
 }
