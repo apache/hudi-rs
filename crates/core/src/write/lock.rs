@@ -35,6 +35,7 @@
 //! a write that is still running.
 
 use std::collections::HashMap;
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use futures::future::BoxFuture;
@@ -96,6 +97,24 @@ impl LockProvider for InProcessLockProvider {
             })
         })
     }
+}
+
+/// A count of the write instants this process has completed on the table,
+/// moved under the table lock before and after each commit file is put. A
+/// write reads it before it lists the timeline, and finds it moved on at its
+/// own completion when another handle, such as a compaction running beside
+/// it, completed an instant its listing may lack.
+pub(crate) fn completed_write_count(table: &Table) -> Arc<AtomicU64> {
+    static COUNTS: OnceLock<Mutex<HashMap<String, Arc<AtomicU64>>>> = OnceLock::new();
+    let base_path: String = table
+        .hudi_configs
+        .get_or_default(HudiTableConfig::BasePath)
+        .into();
+    let registry = COUNTS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = registry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    map.entry(base_path).or_default().clone()
 }
 
 /// The lock provider for a table. Always in-process today; later this reads

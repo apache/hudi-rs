@@ -17,7 +17,8 @@
  * under the License.
  */
 
-//! Object stores that fail chosen puts or deletes.
+//! Object stores that fail chosen puts, deletes or multipart uploads, or act
+//! before a put or LIST.
 //!
 //! Test-only. It models the ambiguous outcomes of a cloud PUT: the request
 //! times out after the object landed, or a retried `If-None-Match` request
@@ -25,7 +26,7 @@
 
 use std::fmt::{Display, Formatter};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use futures::StreamExt;
@@ -33,7 +34,7 @@ use futures::stream::BoxStream;
 use object_store::path::Path;
 use object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-    PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult, Result,
+    PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult, Result, UploadPart,
 };
 
 /// What the faulted put does before it reports failure.
@@ -304,5 +305,351 @@ impl ObjectStore for GetFails {
 
     async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> Result<()> {
         self.0.copy_opts(from, to, options).await
+    }
+}
+
+/// Wraps a store in which a put the predicate matches lands a while after it
+/// is received, whether or not the caller still waits for it: a request an
+/// object store has received completes after its client stops waiting.
+pub(crate) struct LateLandingPutStore {
+    inner: Arc<dyn ObjectStore>,
+    lands_after: std::time::Duration,
+    matches: Box<dyn Fn(&Path) -> bool + Send + Sync>,
+}
+
+impl LateLandingPutStore {
+    pub(crate) fn new(
+        inner: Arc<dyn ObjectStore>,
+        lands_after: std::time::Duration,
+        matches: impl Fn(&Path) -> bool + Send + Sync + 'static,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            lands_after,
+            matches: Box::new(matches),
+        })
+    }
+}
+
+impl std::fmt::Debug for LateLandingPutStore {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(f, "LateLandingPutStore({:?})", self.lands_after)
+    }
+}
+
+impl Display for LateLandingPutStore {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(f, "LateLandingPutStore({})", self.inner)
+    }
+}
+
+#[async_trait]
+impl ObjectStore for LateLandingPutStore {
+    async fn put_opts(
+        &self,
+        location: &Path,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> Result<PutResult> {
+        if !(self.matches)(location) {
+            return self.inner.put_opts(location, payload, opts).await;
+        }
+        // On its own task, so that dropping this call does not stop the put.
+        let (inner, location, lands_after) =
+            (self.inner.clone(), location.clone(), self.lands_after);
+        let landing = tokio::spawn(async move {
+            tokio::time::sleep(lands_after).await;
+            inner.put_opts(&location, payload, opts).await
+        });
+        landing.await.map_err(|e| object_store::Error::Generic {
+            store: "LateLandingPutStore",
+            source: e.into(),
+        })?
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &Path,
+        opts: PutMultipartOptions,
+    ) -> Result<Box<dyn MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
+        self.inner.get_opts(location, options).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, Result<Path>>,
+    ) -> BoxStream<'static, Result<Path>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+/// Wraps a store and, before the first put or LIST the predicate matches
+/// goes out, runs a task to completion: another handle acting while a write
+/// is under way.
+pub(crate) struct BeforeRequestStore {
+    inner: Arc<dyn ObjectStore>,
+    /// Whether the predicate sees LIST prefixes rather than put locations.
+    on_list: bool,
+    matches: Box<dyn Fn(&Path) -> bool + Send + Sync>,
+    task: std::sync::Mutex<Option<futures::future::BoxFuture<'static, ()>>>,
+}
+
+impl BeforeRequestStore {
+    /// Runs `task` before the first put whose location `matches`.
+    pub(crate) fn before_put(
+        inner: Arc<dyn ObjectStore>,
+        matches: impl Fn(&Path) -> bool + Send + Sync + 'static,
+        task: futures::future::BoxFuture<'static, ()>,
+    ) -> Arc<Self> {
+        Self::build(inner, false, matches, task)
+    }
+
+    /// Runs `task` before the first LIST whose prefix `matches`.
+    pub(crate) fn before_list(
+        inner: Arc<dyn ObjectStore>,
+        matches: impl Fn(&Path) -> bool + Send + Sync + 'static,
+        task: futures::future::BoxFuture<'static, ()>,
+    ) -> Arc<Self> {
+        Self::build(inner, true, matches, task)
+    }
+
+    fn build(
+        inner: Arc<dyn ObjectStore>,
+        on_list: bool,
+        matches: impl Fn(&Path) -> bool + Send + Sync + 'static,
+        task: futures::future::BoxFuture<'static, ()>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            on_list,
+            matches: Box::new(matches),
+            task: std::sync::Mutex::new(Some(task)),
+        })
+    }
+
+    /// Whether the task is still waiting for a matching request.
+    pub(crate) fn is_armed(&self) -> bool {
+        self.task.lock().unwrap().is_some()
+    }
+
+    async fn run_task_before(&self, list: bool, path: &Path) {
+        let task = if list == self.on_list && (self.matches)(path) {
+            self.task.lock().unwrap().take()
+        } else {
+            None
+        };
+        if let Some(task) = task {
+            task.await;
+        }
+    }
+}
+
+impl std::fmt::Debug for BeforeRequestStore {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BeforeRequestStore").finish_non_exhaustive()
+    }
+}
+
+impl Display for BeforeRequestStore {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(f, "BeforeRequestStore({})", self.inner)
+    }
+}
+
+#[async_trait]
+impl ObjectStore for BeforeRequestStore {
+    async fn put_opts(
+        &self,
+        location: &Path,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> Result<PutResult> {
+        self.run_task_before(false, location).await;
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &Path,
+        opts: PutMultipartOptions,
+    ) -> Result<Box<dyn MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
+        self.inner.get_opts(location, options).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, Result<Path>>,
+    ) -> BoxStream<'static, Result<Path>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
+        if let Some(prefix) = prefix {
+            self.run_task_before(true, prefix).await;
+        }
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+/// How [`MultipartFaults`] fails a multipart upload.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum MultipartFault {
+    /// Starting the upload is refused, as for a writer without permission.
+    StartRefused,
+    /// Starting the upload succeeds and every part is refused, as Azure, which
+    /// starts an upload without a request, refuses a writer that may put a
+    /// blob but not stage blocks.
+    PartsRefused,
+    /// Every part lands and the completion fails.
+    CompletionFails,
+    /// No part ever finishes.
+    PartsHang,
+}
+
+/// Wraps a store and fails every multipart upload as its fault says, counting
+/// the uploads aborted.
+#[derive(Debug)]
+pub(crate) struct MultipartFaults {
+    inner: Arc<dyn ObjectStore>,
+    fault: MultipartFault,
+    aborts: Arc<AtomicUsize>,
+}
+
+impl MultipartFaults {
+    pub(crate) fn new(inner: Arc<dyn ObjectStore>, fault: MultipartFault) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            fault,
+            aborts: Arc::default(),
+        })
+    }
+
+    pub(crate) fn aborts(&self) -> usize {
+        self.aborts.load(Ordering::SeqCst)
+    }
+}
+
+impl Display for MultipartFaults {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(f, "MultipartFaults({})", self.inner)
+    }
+}
+
+#[derive(Debug)]
+struct FaultedUpload {
+    inner: Box<dyn MultipartUpload>,
+    fault: MultipartFault,
+    aborts: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl MultipartUpload for FaultedUpload {
+    fn put_part(&mut self, data: PutPayload) -> UploadPart {
+        match self.fault {
+            MultipartFault::PartsHang => Box::pin(futures::future::pending()),
+            MultipartFault::PartsRefused => Box::pin(futures::future::ready(Err(
+                object_store::Error::PermissionDenied {
+                    path: "part".to_string(),
+                    source: "injected missing staging permission".into(),
+                },
+            ))),
+            _ => self.inner.put_part(data),
+        }
+    }
+
+    async fn complete(&mut self) -> Result<PutResult> {
+        match self.fault {
+            MultipartFault::CompletionFails => Err(object_store::Error::Generic {
+                store: "MultipartFaults",
+                source: "injected completion failure".into(),
+            }),
+            _ => self.inner.complete().await,
+        }
+    }
+
+    async fn abort(&mut self) -> Result<()> {
+        self.aborts.fetch_add(1, Ordering::SeqCst);
+        self.inner.abort().await
+    }
+}
+
+#[async_trait]
+impl ObjectStore for MultipartFaults {
+    async fn put_opts(
+        &self,
+        location: &Path,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> Result<PutResult> {
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &Path,
+        opts: PutMultipartOptions,
+    ) -> Result<Box<dyn MultipartUpload>> {
+        if let MultipartFault::StartRefused = self.fault {
+            return Err(object_store::Error::PermissionDenied {
+                path: location.to_string(),
+                source: "injected missing multipart permission".into(),
+            });
+        }
+        Ok(Box::new(FaultedUpload {
+            inner: self.inner.put_multipart_opts(location, opts).await?,
+            fault: self.fault,
+            aborts: self.aborts.clone(),
+        }))
+    }
+
+    async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
+        self.inner.get_opts(location, options).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, Result<Path>>,
+    ) -> BoxStream<'static, Result<Path>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> Result<()> {
+        self.inner.copy_opts(from, to, options).await
     }
 }
