@@ -462,7 +462,7 @@ async fn execute_compaction(
 
     let tasks = plans
         .into_iter()
-        .map(|plan| merge_file_group_task(ctx.clone(), plan))
+        .map(|plan| merge_file_group_task(ctx.clone(), plan, None))
         .collect();
     let results =
         crate::write::run_write_tasks(tasks, crate::write::write_task_parallelism(table)).await;
@@ -550,6 +550,7 @@ async fn execute_compaction(
             record_index_inserts: Vec::new(),
             column_stats: stats_updates,
             replaced_paths,
+            metadata_commit_fenced: false,
         },
         &written_paths,
     )
@@ -1010,6 +1011,7 @@ mod tests {
             instant.clone(),
             crate::write::append::arrow_schema_to_avro_json(schema.as_ref()).unwrap(),
             false,
+            None,
         )
         .await
         .unwrap();
