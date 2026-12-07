@@ -30,7 +30,7 @@ use crate::file_group::base_file::reader::{KeyMatcher, KeyPredicate};
 use crate::file_group::log_file::scanner::{HFileRecordGroup, LogFileScanner};
 use crate::hfile::{HFileReader, HFileRecord};
 use crate::index::{HoodieIndex, HoodieKey, RecordLocation};
-use crate::metadata::table::encode::decode_record_index_entry;
+use crate::metadata::table::encode::RecordIndexDecoder;
 use crate::metadata::table::records::MetadataPartitionType;
 use crate::storage::Storage;
 use crate::storage::reader::{HFILE_WHOLE_READ_WITH_KEYS_MAX_SIZE, hfile_whole_read_max_size};
@@ -330,11 +330,12 @@ fn apply_hfile_records(
     schema: Option<&AvroSchema>,
     matcher: &KeyMatcher<'_>,
 ) -> Result<()> {
+    let decoder = RecordIndexDecoder::new(schema)?;
     for record in records {
         let Some(key) = record.key_as_str().filter(|key| matcher.admits(key)) else {
             continue;
         };
-        match decode_record_index_entry(key, record.value(), schema)? {
+        match decoder.decode_location(record.value())? {
             Some(entry) => {
                 merged.insert(
                     key.to_string(),
