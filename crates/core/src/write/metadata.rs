@@ -1043,22 +1043,37 @@ async fn read_index_definitions(table: &Table) -> Result<Option<(String, Option<
     Ok(Some((path, existing)))
 }
 
+/// A rewrite of the table's index definitions file. Every instant shares the
+/// file and rollback does not restore it, so a write puts it only once its
+/// markers and data files are stored.
+pub(crate) struct IndexDefinitionsUpdate {
+    path: String,
+    json: Vec<u8>,
+}
+
+impl IndexDefinitionsUpdate {
+    pub(crate) async fn put(self, storage: &Storage) -> Result<()> {
+        storage.put_file(&self.path, self.json).await?;
+        Ok(())
+    }
+}
+
 /// Keep the table's `column_stats` index definition in step with the indexed
 /// columns, as Java does on every commit. Spark only uses column_stats and
 /// partition_stats for data skipping on the columns this definition lists.
-async fn write_column_stats_index_definition(
-    table: &Table,
+fn column_stats_index_definition_update(
     definitions: Option<&(String, Option<bytes::Bytes>)>,
     columns: &[String],
     version: StatsIndexVersion,
-) -> Result<()> {
+) -> Result<Option<IndexDefinitionsUpdate>> {
     let Some((path, existing)) = definitions else {
-        return Ok(());
+        return Ok(None);
     };
-    if let Some(json) = column_stats_index_definition_json(existing.as_deref(), columns, version)? {
-        table.file_system_view.storage.put_file(path, json).await?;
-    }
-    Ok(())
+    let json = column_stats_index_definition_json(existing.as_deref(), columns, version)?;
+    Ok(json.map(|json| IndexDefinitionsUpdate {
+        path: path.clone(),
+        json,
+    }))
 }
 
 /// Update MDT `column_stats` and `partition_stats` for written files.
@@ -1070,7 +1085,8 @@ async fn write_column_stats_index_definition(
 /// (COW rewrites / replacecommits) to exclude from that scan.
 ///
 /// Returns per-MDT-partition write stats for the caller's single MDT
-/// deltacommit (see [`write_metadata_commit`]).
+/// deltacommit (see [`write_metadata_commit`]), and the index definitions
+/// update the caller puts.
 pub async fn update_column_stats_partitions(
     table: &Table,
     instant: &str,
@@ -1078,10 +1094,13 @@ pub async fn update_column_stats_partitions(
     schema: &Schema,
     replaced_files: &[String],
     codec: CompressionCodec,
-) -> Result<HashMap<String, Vec<HoodieWriteStat>>> {
+) -> Result<(
+    HashMap<String, Vec<HoodieWriteStat>>,
+    Option<IndexDefinitionsUpdate>,
+)> {
     let mut out: HashMap<String, Vec<HoodieWriteStat>> = HashMap::new();
     if updates.is_empty() {
-        return Ok(out);
+        return Ok((out, None));
     }
     // Written files always carry the meta fields, so their footers contribute
     // meta-column ranges. If the caller passed the raw user schema, those
@@ -1110,13 +1129,11 @@ pub async fn update_column_stats_partitions(
         })?;
     let stats_version = stats_index_version(table, parsed_definitions.as_ref())?;
     let indexed_columns = table_columns_to_index(table, &full_schema, stats_version);
-    write_column_stats_index_definition(
-        table,
+    let index_definitions_update = column_stats_index_definition_update(
         index_definitions.as_ref(),
         &indexed_columns,
         stats_version,
-    )
-    .await?;
+    )?;
     // Footers carry every supported column; only the indexed ones are written.
     let updates: Vec<StatsFileUpdate> = updates
         .iter()
@@ -1214,7 +1231,7 @@ pub async fn update_column_stats_partitions(
             stats,
         );
     }
-    Ok(out)
+    Ok((out, index_definitions_update))
 }
 
 fn split_partition_and_name(relative_path: &str) -> (String, String) {

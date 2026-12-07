@@ -320,6 +320,7 @@ pub async fn append_batches(
                 move || Ok(batches),
                 plan.base_file_path.clone(),
                 collect_ranges,
+                None,
             )
         })
         .collect();

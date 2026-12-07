@@ -56,6 +56,7 @@ async fn fabricate_log_only_slice(table: &mut Table, partition: &str, rows: Reco
         instant.clone(),
         schema_json,
         false,
+        None,
     )
     .await
     .unwrap()
@@ -1239,6 +1240,212 @@ async fn test_rollback_removes_a_lone_metadata_requested_file() {
         assert!(left.is_empty(), "{timeline}: {left:?}");
     }
     assert_eq!(rows(&Table::new(uri).await.unwrap()).await, 3);
+}
+
+/// Wraps `table`'s store so that puts `faulted` matches fail as `fault`
+/// does, each only once `delay`, when given, has passed.
+fn fault_puts(
+    table: &mut Table,
+    fault: crate::storage::fault::PutFault,
+    delay: Option<std::time::Duration>,
+    faulted: fn(&str) -> bool,
+) -> Arc<crate::storage::fault::FaultyPutStore> {
+    use crate::storage::fault::{FaultyPutStore, LateLandingPutStore};
+    let storage = table.file_system_view.storage.clone();
+    let inner: Arc<dyn object_store::ObjectStore> = match delay {
+        Some(delay) => LateLandingPutStore::new(storage.object_store.clone(), delay, move |p| {
+            faulted(p.as_ref())
+        }),
+        None => storage.object_store.clone(),
+    };
+    let store = FaultyPutStore::new_for_any_put(inner, fault, move |p| faulted(p.as_ref()));
+    table.file_system_view.storage = crate::storage::Storage::new_with_object_store(
+        storage.base_url.as_ref().clone(),
+        store.clone(),
+        storage.hudi_configs.clone(),
+    );
+    store
+}
+
+/// Every data file of the table, by path relative to its base.
+fn data_files(base: &std::path::Path) -> Vec<String> {
+    fn walk(root: &std::path::Path, dir: &std::path::Path, out: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            let relative = path
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .to_string();
+            if relative.starts_with(".hoodie") {
+                continue;
+            }
+            if path.is_dir() {
+                walk(root, &path, out);
+            } else if relative.contains(".parquet") || relative.contains(".log.") {
+                out.push(relative);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(base, base, &mut out);
+    out.sort();
+    out
+}
+
+/// `v` of the row keyed `id`.
+async fn value_of(table: &Table, id: &str) -> i64 {
+    use arrow::array::AsArray;
+    for batch in table.read(&ReadOptions::new()).await.unwrap() {
+        let ids = batch.column_by_name("id").unwrap().as_string::<i32>();
+        let values = batch
+            .column_by_name("v")
+            .unwrap()
+            .as_primitive::<arrow::datatypes::Int64Type>();
+        if let Some(row) = (0..batch.num_rows()).find(|&row| ids.value(row) == id) {
+            return values.value(row);
+        }
+    }
+    panic!("no row keyed {id}");
+}
+
+/// A merge-on-read upsert updates the metadata table while it puts its data
+/// files. One whose data put fails after its metadata logs have landed fails,
+/// and the next write rolls it back: the table reads as before the upsert.
+#[tokio::test]
+async fn test_failed_mor_data_put_after_metadata_logs_rolls_back() {
+    use crate::storage::fault::PutFault;
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let mut table = Table::create(uri)
+        .with_table_name("t")
+        .with_table_type(crate::config::table::TableTypeValue::MergeOnRead)
+        .with_record_key_fields(["id"])
+        .with_partition_fields(["city"])
+        .with_ordering_fields(["ts"])
+        .create()
+        .await
+        .unwrap();
+    table
+        .append([batch(&[("a", "sf", 1, 10), ("b", "ny", 1, 20)])])
+        .await
+        .unwrap();
+    let logs_before = mdt_log_files(dir.path());
+
+    // The update's log lands late and its put then fails.
+    let store = fault_puts(
+        &mut table,
+        PutFault::LandedThenError,
+        Some(std::time::Duration::from_millis(300)),
+        |path| !path.contains(".hoodie/") && path.contains(".log."),
+    );
+    let result = table.upsert([batch(&[("a", "sf", 2, 11)])]).await;
+    assert!(result.is_err(), "the faulted put must surface");
+    assert!(!store.is_armed(), "the faulted put was not hit");
+    let new_logs: Vec<_> = mdt_log_files(dir.path())
+        .into_iter()
+        .filter(|path| !logs_before.contains(path))
+        .collect();
+    assert!(!new_logs.is_empty(), "the metadata logs did not land");
+
+    let mut fresh = Table::new(uri).await.unwrap();
+    fresh.append([batch(&[("d", "ny", 3, 40)])]).await.unwrap();
+    assert!(new_logs.iter().all(|path| !path.exists()), "{new_logs:?}");
+    let reader = Table::new(uri).await.unwrap();
+    assert_eq!(rows(&reader).await, 3);
+    assert_eq!(value_of(&reader, "a").await, 10);
+}
+
+/// A write whose markers are not stored puts no data file: each put waits for
+/// the markers, which the reads and encodes do not.
+#[tokio::test]
+async fn test_failed_marker_put_puts_no_data_file() {
+    use crate::config::table::TableTypeValue;
+    use crate::storage::fault::PutFault;
+    for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let mut table = Table::create(uri)
+            .with_table_name("t")
+            .with_table_type(table_type.clone())
+            .with_record_key_fields(["id"])
+            .with_partition_fields(["city"])
+            .with_ordering_fields(["ts"])
+            .create()
+            .await
+            .unwrap();
+        table
+            .append([batch(&[("a", "sf", 1, 10), ("b", "ny", 1, 20)])])
+            .await
+            .unwrap();
+        let before = data_files(dir.path());
+
+        let store = fault_puts(&mut table, PutFault::NotLanded, None, |path| {
+            path.contains(".hoodie/.temp/") && path.ends_with("/MARKERS0")
+        });
+        // An update and an insert into an existing partition.
+        let result = table
+            .upsert([batch(&[("a", "sf", 2, 11), ("c", "sf", 2, 30)])])
+            .await;
+        assert!(
+            result.is_err(),
+            "{table_type:?}: the faulted put must surface"
+        );
+        assert!(
+            !store.is_armed(),
+            "{table_type:?}: the faulted put was not hit"
+        );
+        assert_eq!(data_files(dir.path()), before, "{table_type:?}");
+
+        let mut fresh = Table::new(uri).await.unwrap();
+        fresh.append([batch(&[("d", "ny", 3, 40)])]).await.unwrap();
+        assert_eq!(
+            rows(&Table::new(uri).await.unwrap()).await,
+            3,
+            "{table_type:?}"
+        );
+    }
+}
+
+/// A merge-on-read upsert whose markers are not stored leaves the table's
+/// index definitions as they were: every instant shares the file, so rolling
+/// the write back cannot restore it.
+#[tokio::test]
+async fn test_failed_marker_put_keeps_index_definitions() {
+    use crate::metadata::table::column_stats::COLUMN_STATS_COLUMN_LIST_KEY;
+    use crate::storage::fault::PutFault;
+    use crate::write::metadata::DEFAULT_INDEX_DEFINITION_PATH;
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let mut table = Table::create(uri)
+        .with_table_name("t")
+        .with_table_type(TableTypeValue::MergeOnRead)
+        .with_record_key_fields(["id"])
+        .with_partition_fields(["city"])
+        .with_ordering_fields(["ts"])
+        .create()
+        .await
+        .unwrap();
+    table
+        .append([batch(&[("a", "sf", 1, 10), ("b", "ny", 1, 20)])])
+        .await
+        .unwrap();
+    let definitions = dir.path().join(DEFAULT_INDEX_DEFINITION_PATH);
+    let before = std::fs::read(&definitions).unwrap();
+    // Indexing only `v` changes the column_stats definition.
+    let upsert = || batch(&[("a", "sf", 2, 11), ("c", "sf", 2, 30)]);
+    let narrowed = || Table::new_with_options(uri, [(COLUMN_STATS_COLUMN_LIST_KEY, "v")]);
+
+    let mut failing = narrowed().await.unwrap();
+    let store = fault_puts(&mut failing, PutFault::NotLanded, None, |path| {
+        path.contains(".hoodie/.temp/") && path.ends_with("/MARKERS0")
+    });
+    assert!(failing.upsert([upsert()]).await.is_err());
+    assert!(!store.is_armed(), "the faulted put was not hit");
+    assert_eq!(std::fs::read(&definitions).unwrap(), before);
+
+    narrowed().await.unwrap().upsert([upsert()]).await.unwrap();
+    assert_ne!(std::fs::read(&definitions).unwrap(), before);
 }
 
 /// A compaction that requests and completes while a merge-on-read delete

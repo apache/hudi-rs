@@ -97,8 +97,13 @@ each one once and overlaps the ones that do not depend on each other:
   requested meanwhile sorts below it. The metadata delta commit's requested
   and inflight files are stored with the data instant's fencing, and all of
   them before any marker or data file.
-- The metadata partitions are updated together, and the completion section
-  stores only the two completed instants.
+- The markers are stored while the files are read and encoded; each data
+  file put waits for them.
+- The metadata partitions are updated together. A merge-on-read upsert or
+  delete updates them while its data files are put, once every file is
+  encoded, since the updates need only the files' sizes and column ranges.
+  The index definitions file, which every instant shares and rollback does
+  not restore, is stored only once the data files are. The completion section stores only the two completed instants.
 - Archival and metadata compaction list a timeline only on the commit that
   makes one of them due, or when another instant, such as a compaction's
   beside the write, completed after the write listed its timelines.
@@ -148,12 +153,14 @@ running.
 Writes are ordered so that readers can always fence correctly:
 
 ```
-fencing files → data files → MDT files → MDT deltacommit → data commit
+fencing files → data files and MDT files → MDT deltacommit → data commit
 ```
 
 The fencing files include the MDT deltacommit's requested and inflight
-files, stored once the data instant's requested file is. No reader trusts a
-pending MDT deltacommit, so it may stay pending for the whole write.
+files, stored once the data instant's requested file is. A write may store
+its MDT files while its data files are stored: no reader trusts the MDT files
+before the MDT deltacommit completes, nor the data files before the data
+commit, and the MDT deltacommit is completed only once both are stored.
 
 MDT reads are **fenced by the data timeline** through the reader's
 `Table::valid_instant_timestamps` (Java `getValidInstantTimestamps`): an MDT
