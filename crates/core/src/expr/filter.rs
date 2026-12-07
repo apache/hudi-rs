@@ -22,6 +22,7 @@
 use crate::Result;
 use crate::error::CoreError;
 use crate::expr::ExprOperator;
+use crate::statistics::ColumnStatistics;
 use arrow_arith::boolean;
 use arrow_array::cast::AsArray;
 use arrow_array::{ArrayAccessor, ArrayRef, BooleanArray, Datum, Scalar, StringArray};
@@ -524,6 +525,184 @@ impl SchemableFilter {
             column
                 .as_string_view_opt()
                 .map(|column| probe(column, &set, negate))
+        }
+    }
+}
+
+impl SchemableFilter {
+    /// Whether these column bounds prove that no row can satisfy this filter.
+    pub(crate) fn rules_out(&self, col_stats: &ColumnStatistics) -> bool {
+        let min = &col_stats.min_value;
+        let max = &col_stats.max_value;
+
+        // IN/NOT IN carry multiple values and are handled separately
+        match self.operator {
+            ExprOperator::In => return self.can_prune_in(min, max),
+            ExprOperator::NotIn => return self.can_prune_not_in(min, max),
+            _ => {}
+        }
+
+        // Get the filter value as an ArrayRef
+        let filter_array = self
+            .values
+            .first()
+            .and_then(|v| Self::extract_value_array(v));
+        let Some(filter_value) = filter_array else {
+            return false; // Cannot extract value, don't prune
+        };
+
+        match self.operator {
+            ExprOperator::Eq => {
+                // Prune if: value < min OR value > max
+                self.can_prune_eq(&filter_value, min, max)
+            }
+            ExprOperator::Ne => {
+                // Prune if: min = max = value (all rows equal the excluded value)
+                self.can_prune_ne(&filter_value, min, max)
+            }
+            ExprOperator::Lt => {
+                // Prune if: min >= value (all values are >= the threshold)
+                self.can_prune_lt(&filter_value, min)
+            }
+            ExprOperator::Lte => {
+                // Prune if: min > value
+                self.can_prune_lte(&filter_value, min)
+            }
+            ExprOperator::Gt => {
+                // Prune if: max <= value (all values are <= the threshold)
+                self.can_prune_gt(&filter_value, max)
+            }
+            ExprOperator::Gte => {
+                // Prune if: max < value
+                self.can_prune_gte(&filter_value, max)
+            }
+            ExprOperator::In | ExprOperator::NotIn => {
+                unreachable!("Multi-value operators are handled above")
+            }
+        }
+    }
+
+    /// Prune for `col IN (v1, v2, ...)`: prune if every value is outside [min, max]
+    fn can_prune_in(&self, min: &Option<ArrayRef>, max: &Option<ArrayRef>) -> bool {
+        // Need both min and max to make this decision
+        if min.is_none() || max.is_none() || self.values.is_empty() {
+            return false;
+        }
+
+        // Prune if every value in the list is outside [min, max]
+        self.values.iter().all(|value| {
+            let Some(value_array) = Self::extract_value_array(value) else {
+                return false;
+            };
+            self.can_prune_eq(&value_array, min, max)
+        })
+    }
+
+    /// Prune for `col NOT IN (v1, v2, ...)`: prune if min = max = value for one of the excluded values
+    fn can_prune_not_in(&self, min: &Option<ArrayRef>, max: &Option<ArrayRef>) -> bool {
+        // `col NOT IN (v1, v2, ...)` is `col != v1 AND col != v2 AND ...`.
+        // The file can be pruned if any single `!=` term proves no rows can match.
+        self.values.iter().any(|value| {
+            Self::extract_value_array(value)
+                .is_some_and(|value| self.can_prune_ne(&value, min, max))
+        })
+    }
+
+    /// Prune for `col = value`: prune if value < min OR value > max
+    fn can_prune_eq(
+        &self,
+        value: &ArrayRef,
+        min: &Option<ArrayRef>,
+        max: &Option<ArrayRef>,
+    ) -> bool {
+        // Need both min and max to make this decision
+        let Some(min_val) = min else {
+            return false;
+        };
+        let Some(max_val) = max else {
+            return false;
+        };
+
+        // Prune if value < min OR value > max
+        let value_lt_min = lt(value, min_val).map(|r| r.value(0)).unwrap_or(false);
+        let value_gt_max = gt(value, max_val).map(|r| r.value(0)).unwrap_or(false);
+
+        value_lt_min || value_gt_max
+    }
+
+    /// Prune for `col != value`: prune if min = max = value
+    fn can_prune_ne(
+        &self,
+        value: &ArrayRef,
+        min: &Option<ArrayRef>,
+        max: &Option<ArrayRef>,
+    ) -> bool {
+        // Need both min and max to make this decision
+        let Some(min_val) = min else {
+            return false;
+        };
+        let Some(max_val) = max else {
+            return false;
+        };
+
+        // Prune only if min = max = value (all rows have the excluded value)
+        let min_eq_max = eq(min_val, max_val).map(|r| r.value(0)).unwrap_or(false);
+        let min_eq_value = eq(min_val, value).map(|r| r.value(0)).unwrap_or(false);
+
+        min_eq_max && min_eq_value
+    }
+
+    /// Prune for `col < value`: prune if min >= value
+    fn can_prune_lt(&self, value: &ArrayRef, min: &Option<ArrayRef>) -> bool {
+        let Some(min_val) = min else {
+            return false;
+        };
+
+        // Prune if min >= value
+        gt_eq(min_val, value).map(|r| r.value(0)).unwrap_or(false)
+    }
+
+    /// Prune for `col <= value`: prune if min > value
+    fn can_prune_lte(&self, value: &ArrayRef, min: &Option<ArrayRef>) -> bool {
+        let Some(min_val) = min else {
+            return false;
+        };
+
+        // Prune if min > value
+        gt(min_val, value).map(|r| r.value(0)).unwrap_or(false)
+    }
+
+    /// Prune for `col > value`: prune if max <= value
+    fn can_prune_gt(&self, value: &ArrayRef, max: &Option<ArrayRef>) -> bool {
+        let Some(max_val) = max else {
+            return false;
+        };
+
+        // Prune if max <= value
+        lt_eq(max_val, value).map(|r| r.value(0)).unwrap_or(false)
+    }
+
+    /// Prune for `col >= value`: prune if max < value
+    fn can_prune_gte(&self, value: &ArrayRef, max: &Option<ArrayRef>) -> bool {
+        let Some(max_val) = max else {
+            return false;
+        };
+
+        // Prune if max < value
+        lt(max_val, value).map(|r| r.value(0)).unwrap_or(false)
+    }
+
+    /// Extracts a single filter value as an ArrayRef.
+    fn extract_value_array(value: &Scalar<ArrayRef>) -> Option<ArrayRef> {
+        let (array, is_scalar) = value.get();
+        if array.is_empty() {
+            return None;
+        }
+        // Only use scalar values or single-element arrays for min/max pruning.
+        if is_scalar || array.len() == 1 {
+            Some(array.slice(0, 1))
+        } else {
+            None
         }
     }
 }

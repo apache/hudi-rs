@@ -19,6 +19,7 @@
 use crate::Result;
 use crate::config::HudiConfigs;
 use crate::error::CoreError;
+use crate::file_group::base_file::reader::KeyPredicate;
 use crate::file_group::log_file::avro::{AvroBlockDecoder, RegisteredWriterSchema};
 use crate::file_group::log_file::log_block::{
     BlockMetadataKey, BlockType, LogBlockContent, LogBlockVersion,
@@ -26,7 +27,7 @@ use crate::file_group::log_file::log_block::{
 use crate::file_group::log_file::log_format::LogFormatVersion;
 use crate::file_group::record_batches::RecordBatches;
 use crate::hfile::record_key::fill_empty_entry_keys;
-use crate::hfile::{HFileReader, HFileRecord};
+use crate::hfile::{BlockIndexEntry, HFileReader, HFileRecord};
 use crate::schema::avro_names::resolve_null_namespace_references;
 use crate::schema::delete::delete_record_list_schema_json;
 use crate::schema::extended_promotion::record_needs_rewrite_for_extended_promotion;
@@ -235,9 +236,8 @@ pub struct Decoder {
     /// it is safe to evaluate before the merge. See
     /// [`Decoder::with_row_filter`].
     row_filter: Option<RowFilterBuilder>,
-    /// Schema a parquet block's columns are checked against before the row
-    /// filter is pushed. See [`Decoder::with_repair_table_schema`].
-    repair_table_schema: Option<arrow_schema::SchemaRef>,
+    /// Table schema for logical Variant reconstruction and row-filter safety. See [`Decoder::with_repair_table_schema`].
+    table_schema: Option<arrow_schema::SchemaRef>,
     /// Schema an Avro block is resolved up to, as Avro JSON. See
     /// [`Decoder::with_reader_schema`].
     reader_schema_json: Option<String>,
@@ -266,7 +266,7 @@ impl Decoder {
     }
 
     /// The schema a parquet block is read as, for deciding whether the row filter
-    /// may be pushed into it.
+    /// may be pushed into it and restoring logical Variant columns before merging.
     ///
     /// A pushed predicate sees the block's physical values. A block whose footer
     /// needs the logical timestamp repair against this schema stores values its
@@ -277,7 +277,7 @@ impl Decoder {
         mut self,
         repair_table_schema: Option<arrow_schema::SchemaRef>,
     ) -> Self {
-        self.repair_table_schema = repair_table_schema;
+        self.table_schema = repair_table_schema;
         self
     }
 
@@ -286,7 +286,7 @@ impl Decoder {
     /// reader, and that is what its test asserts.
     #[cfg(test)]
     pub(crate) fn repair_table_schema(&self) -> Option<&arrow_schema::SchemaRef> {
-        self.repair_table_schema.as_ref()
+        self.table_schema.as_ref()
     }
 
     /// Resolve Avro blocks up to this schema as they are read.
@@ -348,7 +348,7 @@ impl Decoder {
             batch_size: 1024,
             hudi_configs,
             row_filter: None,
-            repair_table_schema: None,
+            table_schema: None,
             reader_schema_json: None,
             projection: None,
             hfile_as_records: false,
@@ -680,7 +680,7 @@ impl Decoder {
         // Withheld when the block needs the logical timestamp repair, as the base
         // file read does (see `with_repair_table_schema`). That costs only the
         // pushdown, the same as a predicate that is not `mor_pk_safe`.
-        let row_filter = match (&self.row_filter, &self.repair_table_schema) {
+        let row_filter = match (&self.row_filter, &self.table_schema) {
             (Some(build), Some(table))
                 if !crate::schema::batch_evolution::schema_needs_logical_type_repair(
                     builder.schema(),
@@ -705,11 +705,37 @@ impl Decoder {
         if let Some(row_filter) = row_filter {
             builder = builder.with_row_filter(row_filter);
         }
+        // The merge compares log and base columns when retaining a prior value.
+        // Align Variant layouts while preserving columns omitted by partial updates.
+        let source = builder.schema();
+        let logical = self.table_schema.as_ref().and_then(|table| {
+            let mut fields = None;
+            for (i, field) in source.fields().iter().enumerate() {
+                if let Ok(target) = table.field_with_name(field.name())
+                    && target.has_valid_extension_type::<parquet::variant::VariantType>()
+                    && target.data_type() != field.data_type()
+                {
+                    fields.get_or_insert_with(|| source.fields().to_vec())[i] =
+                        Arc::new(target.clone().with_nullable(field.is_nullable()));
+                }
+            }
+            fields.map(|f| {
+                Arc::new(arrow_schema::Schema::new_with_metadata(
+                    f,
+                    source.metadata().clone(),
+                ))
+            })
+        });
         let parquet_reader = builder.build()?;
         let mut batches = RecordBatches::new();
         for item in parquet_reader {
             let batch = item.map_err(CoreError::ArrowError)?;
-            batches.push_data_batch(batch);
+            batches.push_data_batch(match &logical {
+                Some(target) => {
+                    crate::schema::batch_evolution::project_batch_to_schema(&batch, target)?
+                }
+                None => batch,
+            });
         }
         Ok(batches)
     }
@@ -812,17 +838,26 @@ impl Decoder {
         // block index is in hand, so this costs an index lookup and saves parsing
         // and decompressing every other block.
         if let Some(predicate) = self.key_predicate.as_ref() {
-            let matcher = predicate.matcher();
-            for entry in hfile_reader.blocks_for_predicate(predicate) {
-                // A block is the smallest readable unit, so a selected block
-                // holds keys nobody asked for; only the admitted ones are built.
-                records.extend(
-                    hfile_reader
-                        .records_in_block(&entry, |key| matcher.admits(key))
-                        .map_err(|e| CoreError::HFile(e.to_string()))?,
-                );
-            }
-            return Ok(records);
+            let blocks = hfile_reader.blocks_for_predicate(predicate);
+            // A block is the smallest readable unit, so a selected block holds
+            // keys nobody asked for; only the admitted ones are built.
+            let hfile_reader = &hfile_reader;
+            return match predicate {
+                KeyPredicate::Keys(keys) => {
+                    let mut sorted: Vec<&[u8]> = keys.iter().map(String::as_bytes).collect();
+                    sorted.sort_unstable();
+                    sorted.dedup();
+                    decode_blocks_in_parallel(&blocks, |entry| {
+                        hfile_reader.records_in_block_matching(entry, &sorted)
+                    })
+                }
+                KeyPredicate::Prefixes(_) => {
+                    let matcher = predicate.matcher();
+                    decode_blocks_in_parallel(&blocks, |entry| {
+                        hfile_reader.records_in_block(entry, |key| matcher.admits(key))
+                    })
+                }
+            };
         }
 
         let iter = hfile_reader
@@ -839,6 +874,122 @@ impl Decoder {
 
         Ok(records)
     }
+}
+
+/// Blocks a thread decodes at least, so a thread costs far less to start
+/// than the inflating it takes over.
+const MIN_BLOCKS_PER_THREAD: usize = 4;
+
+/// Threads that keyed HFile log block decodes may start, shared by every
+/// decode in the process, so concurrent lookups split the cores between them
+/// rather than each starting a thread per core.
+static DECODE_THREADS: std::sync::LazyLock<ThreadBudget> = std::sync::LazyLock::new(|| {
+    ThreadBudget::new(std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get))
+});
+
+/// A count of threads that may still be started.
+struct ThreadBudget(std::sync::atomic::AtomicUsize);
+
+impl ThreadBudget {
+    fn new(threads: usize) -> Self {
+        Self(std::sync::atomic::AtomicUsize::new(threads))
+    }
+
+    /// Up to `wanted` threads, fewer when fewer are left, returned on drop.
+    fn take(&self, wanted: usize) -> ThreadPermits<'_> {
+        use std::sync::atomic::Ordering;
+        let free = self
+            .0
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |free| {
+                Some(free - wanted.min(free))
+            })
+            .unwrap_or_else(|free| free);
+        ThreadPermits {
+            budget: self,
+            count: wanted.min(free),
+        }
+    }
+}
+
+struct ThreadPermits<'a> {
+    budget: &'a ThreadBudget,
+    count: usize,
+}
+
+impl Drop for ThreadPermits<'_> {
+    fn drop(&mut self) {
+        self.budget
+            .0
+            .fetch_add(self.count, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// The records `decode` finds in each of `blocks`, in block order, with the
+/// blocks shared out over the calling thread and up to one more thread per
+/// core, as many as [`DECODE_THREADS`] has left.
+///
+/// A metadata table log block written by a bulk load holds every record index
+/// entry of its shard, so one lookup can inflate a hundred megabytes from a
+/// single log block; on one thread that is the lookup's critical path.
+fn decode_blocks_in_parallel(
+    blocks: &[BlockIndexEntry],
+    decode: impl Fn(&BlockIndexEntry) -> crate::hfile::Result<Vec<HFileRecord>> + Sync,
+) -> Result<Vec<HFileRecord>> {
+    decode_blocks_with(&DECODE_THREADS, std::thread::Builder::new, blocks, decode)
+}
+
+/// [`decode_blocks_in_parallel`] with threads from `budget`, each started
+/// from a `thread` builder. A part whose thread fails to start is decoded on
+/// the calling thread.
+fn decode_blocks_with(
+    budget: &ThreadBudget,
+    thread: impl Fn() -> std::thread::Builder,
+    blocks: &[BlockIndexEntry],
+    decode: impl Fn(&BlockIndexEntry) -> crate::hfile::Result<Vec<HFileRecord>> + Sync,
+) -> Result<Vec<HFileRecord>> {
+    let hfile_error = |e: crate::hfile::HFileError| CoreError::HFile(e.to_string());
+    let decode_part = |part: &[BlockIndexEntry]| -> crate::hfile::Result<Vec<HFileRecord>> {
+        let mut records = Vec::new();
+        for entry in part {
+            records.extend(decode(entry)?);
+        }
+        Ok(records)
+    };
+    let wanted = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(blocks.len() / MIN_BLOCKS_PER_THREAD);
+    let permits = budget.take(wanted.saturating_sub(1));
+    if permits.count == 0 {
+        return decode_part(blocks).map_err(hfile_error);
+    }
+    let parts: Vec<&[BlockIndexEntry]> = blocks
+        .chunks(blocks.len().div_ceil(permits.count + 1))
+        .collect();
+    let decode_part = &decode_part;
+    let results: Vec<crate::hfile::Result<Vec<HFileRecord>>> = std::thread::scope(|scope| {
+        let spawned: Vec<_> = parts[1..]
+            .iter()
+            .map(|&part| {
+                let handle = thread().spawn_scoped(scope, move || decode_part(part)).ok();
+                (part, handle)
+            })
+            .collect();
+        let mut results = vec![decode_part(parts[0])];
+        for (part, handle) in spawned {
+            results.push(match handle {
+                Some(handle) => handle
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+                None => decode_part(part),
+            });
+        }
+        results
+    });
+    let mut records = Vec::new();
+    for part in results {
+        records.extend(part.map_err(hfile_error)?);
+    }
+    Ok(records)
 }
 
 /// `writer_schema_json`, a top-level Avro record, with its fields narrowed to
@@ -1018,6 +1169,219 @@ fn hoist_avro_definitions(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A keyed decode of an HFile log block with enough blocks to be shared
+    /// out over threads returns the wanted cells in key order, every copy of a
+    /// repeated key, and nothing for keys the block does not hold.
+    #[test]
+    fn test_keyed_hfile_decode_over_many_blocks() -> Result<()> {
+        let hfile_error = |e: crate::hfile::HFileError| CoreError::HFile(e.to_string());
+        let key = |i: usize| format!("key-{i:06}");
+        let mut builder = crate::hfile::HFileBuilder::new(512);
+        for i in 0..20_000 {
+            builder
+                .append(key(i).as_bytes(), format!("v{i}").as_bytes())
+                .map_err(hfile_error)?;
+            if i == 7_777 {
+                builder
+                    .append(key(i).as_bytes(), b"second")
+                    .map_err(hfile_error)?;
+            }
+        }
+        let bytes = builder
+            .finish(std::collections::BTreeMap::new())
+            .map_err(hfile_error)?;
+        let reader = HFileReader::new(bytes.clone()).map_err(hfile_error)?;
+        let all = KeyPredicate::Prefixes(vec![String::new()]);
+        let blocks = reader.blocks_for_predicate(&all).len();
+        assert!(blocks >= 8 * MIN_BLOCKS_PER_THREAD, "{blocks} blocks");
+
+        let wanted = [19_999, 0, 7_777, 12_345, 3];
+        let mut keys: Vec<String> = wanted.iter().map(|&i| key(i)).collect();
+        keys.push("key-absent".to_string());
+        keys.push("a-below-every-key".to_string());
+        let records = Decoder::new(Arc::new(HudiConfigs::empty()))
+            .with_key_predicate(Some(KeyPredicate::Keys(keys)))
+            .decode_hfile_record_content(bytes.as_slice())?;
+        let got: Vec<(String, Vec<u8>)> = records
+            .iter()
+            .map(|r| (r.key_as_str().unwrap().to_string(), r.value().to_vec()))
+            .collect();
+        let expected: Vec<(String, Vec<u8>)> = [0, 3, 7_777, 7_777, 12_345, 19_999]
+            .iter()
+            .enumerate()
+            .map(|(n, &i)| {
+                let value = if n == 3 {
+                    b"second".to_vec()
+                } else {
+                    format!("v{i}").into_bytes()
+                };
+                (key(i), value)
+            })
+            .collect();
+        assert_eq!(got, expected);
+        Ok(())
+    }
+
+    /// A prefix decode of an HFile log block over enough blocks to be shared
+    /// out over threads returns each admitted cell once, in key order.
+    #[test]
+    fn test_prefix_hfile_decode_over_many_blocks() -> Result<()> {
+        let hfile_error = |e: crate::hfile::HFileError| CoreError::HFile(e.to_string());
+        let cell = |i: usize| (format!("key-{i:06}"), format!("v{i}").into_bytes());
+        let mut builder = crate::hfile::HFileBuilder::new(512);
+        for i in 0..20_000 {
+            let (key, value) = cell(i);
+            builder
+                .append(key.as_bytes(), &value)
+                .map_err(hfile_error)?;
+        }
+        let bytes = builder
+            .finish(std::collections::BTreeMap::new())
+            .map_err(hfile_error)?;
+        // Overlapping prefixes admit a cell once; a prefix above every key
+        // admits nothing.
+        let predicate = KeyPredicate::Prefixes(
+            ["key-015", "key-0123", "key-01", "key-9"]
+                .map(str::to_string)
+                .to_vec(),
+        );
+        let reader = HFileReader::new(bytes.clone()).map_err(hfile_error)?;
+        let blocks = reader.blocks_for_predicate(&predicate).len();
+        assert!(blocks >= 8 * MIN_BLOCKS_PER_THREAD, "{blocks} blocks");
+
+        let records = Decoder::new(Arc::new(HudiConfigs::empty()))
+            .with_key_predicate(Some(predicate))
+            .decode_hfile_record_content(bytes.as_slice())?;
+        let got: Vec<(String, Vec<u8>)> = records
+            .iter()
+            .map(|r| (r.key_as_str().unwrap().to_string(), r.value().to_vec()))
+            .collect();
+        let expected: Vec<(String, Vec<u8>)> = (10_000..20_000).map(cell).collect();
+        assert_eq!(got, expected);
+        Ok(())
+    }
+
+    /// `count` index entries whose offsets number them from zero; the
+    /// decodes below never read the blocks they point at.
+    fn numbered_blocks(count: u64) -> Vec<BlockIndexEntry> {
+        (0..count)
+            .map(|i| BlockIndexEntry::new(crate::hfile::Key::from_bytes(Vec::new()), None, i, 0))
+            .collect()
+    }
+
+    /// Whether the blocks are decoded on one thread or several, their records
+    /// come back in block order, and a block that fails to decode fails the
+    /// whole decode with its error.
+    #[test]
+    fn test_decode_blocks_in_parallel_keeps_block_order_and_fails_on_a_bad_block() {
+        for count in [0, 3, 64] {
+            let blocks = numbered_blocks(count);
+            let records = decode_blocks_in_parallel(&blocks, |entry| {
+                Ok((0..2)
+                    .map(|copy| HFileRecord::new(entry.offset.to_be_bytes().to_vec(), vec![copy]))
+                    .collect())
+            })
+            .unwrap();
+            let got: Vec<(u64, u8)> = records
+                .iter()
+                .map(|r| {
+                    (
+                        u64::from_be_bytes(r.key().try_into().unwrap()),
+                        r.value()[0],
+                    )
+                })
+                .collect();
+            let expected: Vec<(u64, u8)> = (0..count).flat_map(|i| [(i, 0), (i, 1)]).collect();
+            assert_eq!(got, expected, "{count} blocks");
+
+            let bad = count / 2;
+            let result = decode_blocks_in_parallel(&blocks, |entry| {
+                if entry.offset == bad {
+                    Err(crate::hfile::HFileError::InvalidFormat(format!(
+                        "block {bad} is corrupt"
+                    )))
+                } else {
+                    Ok(Vec::new())
+                }
+            });
+            if count == 0 {
+                assert!(result.unwrap().is_empty());
+            } else {
+                assert!(
+                    matches!(&result, Err(CoreError::HFile(m)) if m.contains(&format!("block {bad} is corrupt"))),
+                    "{count} blocks: {result:?}"
+                );
+            }
+        }
+    }
+
+    /// The decode starts no more threads than its budget has left, gives them
+    /// back when done, and decodes a part on the calling thread when its
+    /// thread fails to start; the records come back in block order each way.
+    #[test]
+    fn test_decode_blocks_with_stays_in_its_thread_budget() {
+        let blocks = numbered_blocks(64);
+        let caller = std::thread::current().id();
+        let run = |budget: &ThreadBudget, thread: fn() -> std::thread::Builder| {
+            let threads = std::sync::Mutex::new(std::collections::HashSet::new());
+            let records = decode_blocks_with(budget, thread, &blocks, |entry| {
+                threads.lock().unwrap().insert(std::thread::current().id());
+                Ok(vec![HFileRecord::new(
+                    entry.offset.to_be_bytes().to_vec(),
+                    Vec::new(),
+                )])
+            })
+            .unwrap();
+            let offsets: Vec<u64> = records
+                .iter()
+                .map(|r| u64::from_be_bytes(r.key().try_into().unwrap()))
+                .collect();
+            assert_eq!(offsets, (0..64).collect::<Vec<_>>());
+            threads.into_inner().unwrap()
+        };
+        let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+
+        let budget = ThreadBudget::new(0);
+        assert_eq!(
+            run(&budget, std::thread::Builder::new),
+            [caller].into_iter().collect()
+        );
+
+        let budget = ThreadBudget::new(2);
+        let threads = run(&budget, std::thread::Builder::new);
+        assert!(threads.contains(&caller));
+        assert_eq!(threads.len(), 3.min(cores));
+        assert_eq!(budget.take(usize::MAX).count, 2);
+
+        // No thread can have a stack this large, so every spawn fails.
+        let budget = ThreadBudget::new(2);
+        let unstartable = || std::thread::Builder::new().stack_size(1 << 60);
+        assert_eq!(run(&budget, unstartable), [caller].into_iter().collect());
+        assert_eq!(budget.take(usize::MAX).count, 2);
+    }
+
+    /// A panic decoding a block reaches the caller with its payload rather
+    /// than ending with the thread it happened on.
+    #[test]
+    fn test_decode_blocks_in_parallel_propagates_a_panic() {
+        for count in [3, 64] {
+            let blocks = numbered_blocks(count);
+            let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                decode_blocks_in_parallel(&blocks, |entry| {
+                    if entry.offset == count - 1 {
+                        panic!("block {} panicked", entry.offset);
+                    }
+                    Ok(Vec::new())
+                })
+            }));
+            let payload = caught.expect_err("the panic reaches the caller");
+            assert_eq!(
+                payload.downcast_ref::<String>().map(String::as_str),
+                Some(format!("block {} panicked", count - 1).as_str()),
+            );
+        }
+    }
 
     #[test]
     fn narrow_avro_record_keeps_only_the_named_fields_in_writer_order() {

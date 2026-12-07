@@ -673,7 +673,10 @@ impl Table {
         self.upsert_with(batches, UpsertOptions::default()).await
     }
 
-    /// Upsert records, optionally updating only selected columns on matched rows.
+    /// Upsert records with optional partial updates or Variant shredding.
+    ///
+    /// Variant input uses the logical unshredded Arrow type. Shredding applies
+    /// to v9 base files and Parquet log blocks written by this upsert.
     pub async fn upsert_with(
         &mut self,
         batches: impl IntoIterator<Item = RecordBatch>,
@@ -1541,6 +1544,21 @@ impl Table {
         self.finish_reader(reader).await
     }
 
+    async fn validate_variant_fields(&self, scan: &VariantScan) -> Result<()> {
+        if scan.scalar.is_some() || !scan.predicates.is_empty() {
+            let schema = self.get_schema().await?;
+            if let Some((column, _)) = scan.projection() {
+                schema
+                    .field_with_name(column)?
+                    .try_extension_type::<parquet::variant::VariantType>()?;
+            }
+            for predicate in &scan.predicates {
+                predicate.validate_root(&schema)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Convert caller-facing [`ReadOptions`] into the form that
     /// [`FileGroupReader`] expects: `AsOfTimestamp` resolved to
     /// `EndTimestamp` for snapshots; `StartTimestamp` / `EndTimestamp`
@@ -1878,7 +1896,7 @@ impl Table {
         options: &ReadOptions,
         scan: VariantScan,
     ) -> Result<Vec<RecordBatch>> {
-        self.validate_variant_projection(&scan).await?;
+        self.validate_variant_fields(&scan).await?;
         let prepared = self.prepare_reader_options(options)?;
         match prepared.query_type()? {
             QueryType::Snapshot => self.read_snapshot_inner(&prepared, scan).await,
@@ -2063,7 +2081,7 @@ impl Table {
         options: &ReadOptions,
         scan: VariantScan,
     ) -> Result<futures::stream::BoxStream<'static, Result<RecordBatch>>> {
-        self.validate_variant_projection(&scan).await?;
+        self.validate_variant_fields(&scan).await?;
         let prepared = self.prepare_reader_options(options)?;
         match prepared.query_type()? {
             QueryType::Snapshot => self.read_snapshot_stream_inner(&prepared, scan).await,
@@ -2071,16 +2089,6 @@ impl Table {
                 "Streaming for incremental queries is not yet supported".to_string(),
             )),
         }
-    }
-
-    async fn validate_variant_projection(&self, scan: &VariantScan) -> Result<()> {
-        if let Some((column, _)) = scan.projection() {
-            self.get_schema()
-                .await?
-                .field_with_name(column)?
-                .try_extension_type::<parquet::variant::VariantType>()?;
-        }
-        Ok(())
     }
 
     async fn read_snapshot_stream_inner(
@@ -3722,9 +3730,10 @@ mod tests {
         assert_eq!(metadata.num_records, actual_rows as i64);
     }
 
-    /// A write on the handle drops the footer sample taken before it.
+    /// A write on the handle drops the footer sample taken before it, and
+    /// caches the latest commit's metadata for the commit it wrote.
     #[tokio::test]
-    async fn test_write_drops_cached_estimator() {
+    async fn test_write_drops_cached_estimator_and_commit_metadata() {
         use arrow_array::{Int64Array, RecordBatch, StringArray};
         use arrow_schema::{DataType, Field, Schema};
 
@@ -3751,9 +3760,33 @@ mod tests {
         table.append([batch("a")]).await.unwrap();
         let latest_ts = table.timeline.get_latest_commit_timestamp().unwrap();
         assert!(table.get_or_init_estimator(&latest_ts).await.is_some());
+        let before = table.timeline.get_latest_commit_metadata().await.unwrap();
 
         table.append([batch("b")]).await.unwrap();
         assert!(table.cached_estimator.get().is_none());
+        let after = table.timeline.get_latest_commit_metadata().await.unwrap();
+        assert!(Arc::ptr_eq(
+            &after,
+            &table.timeline.get_latest_commit_metadata().await.unwrap()
+        ));
+        let reopened = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+        assert_ne!(after, before);
+        assert_eq!(
+            after,
+            reopened
+                .timeline
+                .get_latest_commit_metadata()
+                .await
+                .unwrap()
+        );
+        let rows: usize = table
+            .read(&ReadOptions::new())
+            .await
+            .unwrap()
+            .iter()
+            .map(|b| b.num_rows())
+            .sum();
+        assert_eq!(rows, 2);
     }
 
     /// The sample carries the size its commit recorded for it, which is the
@@ -5235,6 +5268,77 @@ mod tests {
         Ok((planned, requests))
     }
 
+    /// GETs of the data table's latest completed commit file among `requests`.
+    fn latest_commit_gets(table: &Table, requests: &[crate::storage::recording::Request]) -> usize {
+        let latest = format!(
+            "/{}",
+            table.timeline.completed_commits.last().unwrap().file_name()
+        );
+        requests
+            .iter()
+            .filter(|r| {
+                r.kind == crate::storage::recording::RequestKind::Get
+                    && !r.path.contains("/.hoodie/metadata/")
+                    && r.path.ends_with(&latest)
+            })
+            .count()
+    }
+
+    /// Opening a table and reading it fetches the latest commit's metadata
+    /// once, though the plan, the reader and the row estimate all use it.
+    #[tokio::test]
+    async fn a_read_fetches_the_latest_commit_metadata_once() -> Result<()> {
+        use crate::storage::recording::record_storage_requests;
+
+        for base_uri in [
+            SampleTable::V9TxnsSimpleMeta.path_to_cow_fresh(),
+            SampleTable::V9TxnsSimpleMeta.path_to_mor_avro(),
+        ] {
+            let recording = record_storage_requests(std::time::Duration::ZERO, false);
+            let table = Table::new(&base_uri).await?;
+            let batches = table.read(&ReadOptions::new()).await?;
+            let requests = recording.log.requests();
+            drop(recording);
+
+            assert!(batches.iter().any(|b| b.num_rows() > 0), "{base_uri}");
+            assert_eq!(
+                latest_commit_gets(&table, &requests),
+                1,
+                "{base_uri}: {requests:#?}"
+            );
+        }
+        Ok(())
+    }
+
+    /// A file group reader built after another of the same snapshot, on the
+    /// handle or a clone of it, makes no storage request; a DataFusion scan
+    /// builds one per query.
+    #[tokio::test]
+    async fn a_later_reader_of_the_snapshot_makes_no_storage_request() -> Result<()> {
+        use crate::storage::recording::record_storage_requests;
+
+        let base_uri = SampleTable::V9TxnsSimpleMeta.path_to_mor_avro();
+        let recording = record_storage_requests(std::time::Duration::ZERO, false);
+        let table = Table::new(&base_uri).await?;
+        table
+            .create_file_group_reader_with_options(None, empty_options())
+            .await?;
+        let clone = table.clone();
+        let (_, requests) = requests_of(&recording, async {
+            table
+                .create_file_group_reader_with_options(None, empty_options())
+                .await?;
+            clone
+                .create_file_group_reader_with_options(None, empty_options())
+                .await
+        })
+        .await?;
+        drop(recording);
+
+        assert!(requests.is_empty(), "{requests:#?}");
+        Ok(())
+    }
+
     /// A plan of the whole table after another of the same snapshot, on the
     /// handle or a clone of it, reads nothing from the metadata table and plans
     /// the same slices.
@@ -5300,11 +5404,11 @@ mod tests {
     }
 
     /// A plan restricted to some partitions neither reuses nor replaces what
-    /// a whole-table plan read, and opens the metadata table while it reads
-    /// the schema.
+    /// a whole-table plan read from the metadata table, and takes the schema
+    /// that plan read.
     #[tokio::test]
     async fn a_partition_pruned_plan_reads_the_metadata_table_itself() -> Result<()> {
-        use crate::storage::recording::{RequestKind, record_storage_requests};
+        use crate::storage::recording::record_storage_requests;
 
         let base_uri = SampleTable::V9TxnsSimpleMeta.path_to_cow_fresh();
         let recording = record_storage_requests(std::time::Duration::from_millis(50), false);
@@ -5325,24 +5429,7 @@ mod tests {
                 .any(|r| r.path.contains("/.hoodie/metadata/files/")),
             "{requests:#?}"
         );
-        let schema_reads: Vec<_> = requests
-            .iter()
-            .filter(|r| {
-                r.kind == RequestKind::Get
-                    && !r.path.contains("/.hoodie/metadata/")
-                    && r.path.ends_with(".commit")
-            })
-            .collect();
-        assert_eq!(schema_reads.len(), 1, "{requests:#?}");
-        assert!(
-            requests
-                .iter()
-                .filter(|r| r.path.ends_with("/.hoodie/metadata/.hoodie/timeline"))
-                .any(|m| schema_reads
-                    .iter()
-                    .any(|s| m.start < s.end && s.start < m.end)),
-            "{requests:#?}"
-        );
+        assert_eq!(latest_commit_gets(&table, &requests), 0, "{requests:#?}");
         assert!(!pruned.is_empty());
         assert!(pruned.iter().all(|fs| fs.partition_path == partition));
         let fresh = Table::new(&base_uri)
