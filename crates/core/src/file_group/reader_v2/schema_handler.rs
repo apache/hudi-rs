@@ -25,6 +25,7 @@
 
 use crate::Result;
 use crate::error::CoreError;
+use crate::expr::variant::VariantProjection;
 use crate::file_group::reader_v2::delete_context::DeleteContext;
 use crate::file_group::reader_v2::metadata_merger::{CustomMerger, resolve_custom_merger};
 use crate::file_group::reader_v2::output_converter::{OutputConverter, ProjectionConverter};
@@ -52,6 +53,8 @@ const COMMIT_TIME_FIELD: &str = "_hoodie_commit_time";
 /// That is not yet implemented in hudi-rs.
 #[derive(Debug, Clone, Default)]
 pub struct FileGroupReaderSchemaHandler {
+    /// Extract this scalar from base and log batches before they enter the merger.
+    pub(crate) variant_projection: Option<Arc<VariantProjection>>,
     /// The full table schema.
     pub table_schema: Option<SchemaRef>,
 

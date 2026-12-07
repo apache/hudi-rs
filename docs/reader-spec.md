@@ -351,9 +351,6 @@ Out of scope for this version: writer APIs, internal architecture (timeline pars
 
 ## Variant columns
 
-COW and MOR reads expose Variants as Arrow structs with the `arrow.parquet.variant` extension.
-Projection reconstructs shredded values from `typed_value` and the residual. SQL null and Variant null stay distinct.
-Use `parquet::variant::VariantArray::try_new` to decode by child name regardless of storage order.
+COW and MOR reads reconstruct shredded values as Arrow `arrow.parquet.variant` structs and preserve the distinction between SQL null and Variant null.
 
-DataFusion routes Variant tables through the Hudi file-group reader. This path supports filters on ordinary columns
-and skips Parquet row-group and page pruning. The provider does not push down Variant comparisons.
+Pass a `VariantScan` alongside `ReadOptions` in Rust, or register the DataFusion functions to query paths such as `variant_get_int64(v, 'price')`. Missing paths and failed casts return SQL null. MOR predicates evaluate the winning rows.
