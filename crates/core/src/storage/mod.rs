@@ -704,9 +704,10 @@ impl Storage {
     /// uploaded in parts of [`MULTIPART_PUT_PART_SIZE`], up to
     /// [`MULTIPART_PUT_CONCURRENCY`] at once: an object store takes one
     /// request's body at the rate of one connection, so a large file goes up
-    /// several times faster in parts. A store that refuses to start a
-    /// multipart upload, for want of support or of permission, takes the file
-    /// in one request. Either way the object appears whole or not at all.
+    /// several times faster in parts. A store that refuses a multipart upload,
+    /// for want of support or of permission, at its start or at its parts,
+    /// takes the file in one request. Either way the object appears whole or
+    /// not at all.
     pub async fn put_file(&self, relative_path: &str, bytes: impl Into<Bytes>) -> Result<()> {
         let obj_path = self.relative_obj_path(relative_path)?;
         let bytes: Bytes = bytes.into();
@@ -718,24 +719,34 @@ impl Storage {
                 .await?;
             return Ok(());
         }
-        let upload = match self.object_store.put_multipart(&obj_path).await {
-            Ok(upload) => upload,
-            // A writer allowed to create objects but not multipart uploads,
-            // as a GCS role without `storage.multipartUploads.create` is,
-            // still writes the file in one request.
+        // A writer allowed to create objects but not multipart uploads still
+        // writes the file in one request. A GCS role without
+        // `storage.multipartUploads.create` is refused at the start; Azure
+        // starts an upload without a request, so a SAS that may put a blob
+        // but not a block is refused at the parts, and the upload is aborted
+        // before the put.
+        let refused = match self.object_store.put_multipart(&obj_path).await {
+            Ok(upload) => match PendingUpload(Some(upload))
+                .upload_in_parts(bytes.clone())
+                .await
+            {
+                Err(error @ object_store::Error::PermissionDenied { .. }) => error,
+                uploaded => return Ok(uploaded?),
+            },
             Err(
-                object_store::Error::NotImplemented { .. }
+                error @ (object_store::Error::NotImplemented { .. }
                 | object_store::Error::NotSupported { .. }
-                | object_store::Error::PermissionDenied { .. },
-            ) if bytes.len() as u64 <= SINGLE_PUT_MAX_SIZE => {
-                self.object_store
-                    .put(&obj_path, PutPayload::from(bytes))
-                    .await?;
-                return Ok(());
-            }
+                | object_store::Error::PermissionDenied { .. }),
+            ) => error,
             Err(error) => return Err(error.into()),
         };
-        Ok(PendingUpload(Some(upload)).upload_in_parts(bytes).await?)
+        if bytes.len() as u64 > SINGLE_PUT_MAX_SIZE {
+            return Err(refused.into());
+        }
+        self.object_store
+            .put(&obj_path, PutPayload::from(bytes))
+            .await?;
+        Ok(())
     }
 
     /// Write a file only if nothing exists at the path (`PutMode::Create`).
@@ -1202,6 +1213,18 @@ mod tests {
         let (storage, _) = faulted_cloud_storage(MultipartFault::StartRefused);
         let file = multipart_sized_file();
         storage.put_file("large.bin", file.clone()).await.unwrap();
+        assert_eq!(storage.get_file_data("large.bin").await.unwrap(), file);
+    }
+
+    /// A writer that may create objects but not stage parts still writes a
+    /// large file, in one put after the refused upload is aborted.
+    #[tokio::test]
+    async fn put_file_takes_one_put_when_the_parts_are_refused() {
+        use crate::storage::fault::MultipartFault;
+        let (storage, store) = faulted_cloud_storage(MultipartFault::PartsRefused);
+        let file = multipart_sized_file();
+        storage.put_file("large.bin", file.clone()).await.unwrap();
+        assert_eq!(store.aborts(), 1);
         assert_eq!(storage.get_file_data("large.bin").await.unwrap(), file);
     }
 
