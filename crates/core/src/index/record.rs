@@ -222,21 +222,20 @@ async fn lookup_as_of(
         hfile_whole_read_max_size(&table.hudi_configs)?.min(HFILE_WHOLE_READ_WITH_KEYS_MAX_SIZE);
 
     // Shards hold disjoint keys, so each is folded on its own and the maps
-    // are combined afterwards. A read of a snapshot fans out under the
-    // ceiling of a table read; a lookup of the latest state, which a write
-    // makes, under that of a write's file tasks.
-    let concurrency: usize = match as_of {
-        Some(_) => table
-            .hudi_configs
-            .get_or_default(HudiReadConfig::FileSliceReadConcurrency)
-            .into(),
-        None => crate::write::write_task_parallelism(table),
-    };
+    // are combined afterwards, with the same fan-out ceiling as a table read.
+    let concurrency: usize = table
+        .hudi_configs
+        .get_or_default(HudiReadConfig::FileSliceReadConcurrency)
+        .into();
+    // The same ceiling holds for the log files of all shards together, which
+    // are read whole.
+    let log_reads = Arc::new(tokio::sync::Semaphore::new(concurrency.max(1)));
     let range = range.map(Arc::new);
     let per_shard = bounded_in_order(&touched, concurrency, |(predicate, base, logs)| {
         let storage = storage.clone();
         let hudi_configs = table.hudi_configs.clone();
         let range = range.clone();
+        let log_reads = log_reads.clone();
         let base_size = base.as_ref().and_then(|base| file_sizes.get(base).copied());
         let (predicate, base, logs) = (predicate.clone(), base.clone(), logs.clone());
         // Spawned so shards decode in parallel: `bounded_in_order` joins in one
@@ -245,8 +244,8 @@ async fn lookup_as_of(
         spawn_aborting(async move {
             let predicate: &KeyPredicate = &predicate;
             let matcher = predicate.matcher();
-            // The shard's logs are fetched while its base is read, up to
-            // `concurrency` at once, and folded in after it, in order.
+            // The shard's logs are fetched while its base is read, and folded
+            // in after it, in order.
             let scan_logs = async {
                 let (false, Some(range)) = (logs.is_empty(), range.as_deref()) else {
                     return Ok(Vec::new());
@@ -254,6 +253,7 @@ async fn lookup_as_of(
                 LogFileScanner::new(hudi_configs, storage.clone())
                     .with_key_predicate(Some(predicate.clone()))
                     .with_read_concurrency(concurrency)
+                    .with_read_permits(log_reads)
                     .scan_hfile_records(logs, range)
                     .await
             };

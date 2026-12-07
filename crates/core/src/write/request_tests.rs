@@ -33,7 +33,7 @@ use arrow_array::{Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 
 use crate::config::table::TableTypeValue;
-use crate::index::HoodieKey;
+use crate::index::{HoodieIndex, HoodieKey, RecordIndex};
 use crate::storage::recording::{Request, RequestKind, record_all_storage_requests};
 use crate::table::Table;
 use crate::util::concurrency::fix_available_cores;
@@ -153,6 +153,20 @@ fn record_index_shard_round_trips(requests: &[Request]) -> usize {
     by_shard
         .values()
         .map(|shard| serial_round_trips(shard))
+        .max()
+        .unwrap_or(0)
+}
+
+/// The most requests in flight at once.
+fn peak_in_flight(requests: &[Request]) -> usize {
+    requests
+        .iter()
+        .map(|request| {
+            requests
+                .iter()
+                .filter(|other| other.start <= request.start && request.start < other.end)
+                .count()
+        })
         .max()
         .unwrap_or(0)
 }
@@ -301,9 +315,10 @@ async fn test_merge_on_read_upsert_requests() {
         ]),
         "{report}"
     );
-    assert_eq!(serial_round_trips(&requests), 10, "{report}");
-    // Each shard holds a base file and two or three logs.
-    assert_eq!(record_index_shard_round_trips(&requests), 1, "{report}");
+    assert_eq!(serial_round_trips(&requests), 15, "{report}");
+    // Each shard holds a base file and two or three logs, and the four
+    // shards read at once share four log reads.
+    assert_eq!(record_index_shard_round_trips(&requests), 3, "{report}");
 }
 
 #[tokio::test]
@@ -331,7 +346,7 @@ async fn test_merge_on_read_delete_requests() {
         ]),
         "{report}"
     );
-    assert_eq!(serial_round_trips(&requests), 12, "{report}");
+    assert_eq!(serial_round_trips(&requests), 17, "{report}");
 }
 
 #[tokio::test]
@@ -363,7 +378,7 @@ async fn test_copy_on_write_upsert_requests() {
         ]),
         "{report}"
     );
-    assert_eq!(serial_round_trips(&requests), 13, "{report}");
+    assert_eq!(serial_round_trips(&requests), 18, "{report}");
 }
 
 #[tokio::test]
@@ -395,7 +410,7 @@ async fn test_copy_on_write_delete_requests() {
         ]),
         "{report}"
     );
-    assert_eq!(serial_round_trips(&requests), 15, "{report}");
+    assert_eq!(serial_round_trips(&requests), 20, "{report}");
 }
 
 /// A delete that reaches two file groups puts their delete logs together.
@@ -565,4 +580,63 @@ async fn test_compaction_lists_both_timelines_after_its_commit() {
         ["metadata timeline", "timeline", "timeline"],
         "{requests:?}"
     );
+}
+
+/// A record index lookup reads at most `hoodie.read.file.slice.read.concurrency`
+/// log files at once across all the shards it touches, in a write and through
+/// the public lookup alike; unset, at most the config's default of four.
+#[tokio::test]
+async fn test_record_index_lookup_bounds_log_reads_in_flight() {
+    const CONCURRENCY: &str = "hoodie.read.file.slice.read.concurrency";
+    let recording = record_all_storage_requests(DELAY);
+    let _cores = fix_available_cores(16);
+    let keys: Vec<HoodieKey> = ids(0..110)
+        .into_iter()
+        .map(|record_key| HoodieKey {
+            record_key,
+            partition_path: String::new(),
+        })
+        .collect();
+    for (concurrency, ceiling) in [(Some("2"), 2), (None, 4)] {
+        let dir = tempfile::tempdir().unwrap();
+        drop(written_table(dir.path(), TableTypeValue::MergeOnRead).await);
+        let mut table = Table::new_with_options(
+            dir.path().to_str().unwrap(),
+            concurrency.map(|value| (CONCURRENCY, value)),
+        )
+        .await
+        .unwrap();
+        let log_reads_since = |start: std::time::Instant| -> Vec<Request> {
+            recording
+                .log
+                .all_requests()
+                .into_iter()
+                .filter(|r| {
+                    r.start >= start
+                        && r.kind == RequestKind::Get
+                        && !r.head
+                        && r.path.contains("/record_index/.")
+                        && r.path.contains(".log.")
+                })
+                .collect()
+        };
+        tokio::time::pause();
+        let start = tokio::time::Instant::now().into_std();
+        let found = RecordIndex.tag_location(&table, &keys).await.unwrap();
+        assert_eq!(found.values().filter(|l| l.is_some()).count(), 105);
+        let lookup = log_reads_since(start);
+        let start = tokio::time::Instant::now().into_std();
+        table.upsert([batch(&ids(0..110), 3)]).await.unwrap();
+        let write = log_reads_since(start);
+        tokio::time::resume();
+        for (path, reads) in [("lookup", lookup), ("write", write)] {
+            // Ten shards of two or three logs each, so the ceiling binds.
+            assert!(reads.len() > 2 * ceiling, "{path}: {reads:?}");
+            assert_eq!(
+                peak_in_flight(&reads),
+                ceiling,
+                "{path} with {concurrency:?}: {reads:?}"
+            );
+        }
+    }
 }
