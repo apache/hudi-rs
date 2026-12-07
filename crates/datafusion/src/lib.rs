@@ -42,6 +42,7 @@
 
 pub(crate) mod hudi_exec;
 pub(crate) mod util;
+pub mod variant;
 
 use std::collections::{HashMap, VecDeque};
 use std::error::Error;
@@ -78,6 +79,7 @@ use hudi_core::config::read::HudiReadConfig::{
 use hudi_core::config::table::{BaseFileFormatValue, HudiTableConfig};
 use hudi_core::config::util::empty_options;
 use hudi_core::config::{ConfigParser, HudiConfigs};
+use hudi_core::expr::variant::VariantScan;
 use hudi_core::file_group::file_slice::FileSlice;
 use hudi_core::statistics::BaseFileColumnStats;
 use hudi_core::storage::util::{get_scheme_authority, join_url_segments};
@@ -932,24 +934,27 @@ impl HudiDataSource {
         exact_partition_cols: &[String],
         expr: &Expr,
     ) -> TableProviderFilterPushDown {
-        let conjuncts = split_conjunction(expr);
-        let has_pushable_conjunct = conjuncts
-            .iter()
-            .any(|conjunct| Self::can_push_down_expr(table_schema, conjunct));
-
-        if !has_pushable_conjunct {
-            return TableProviderFilterPushDown::Unsupported;
+        let mut support = TableProviderFilterPushDown::Exact;
+        let mut any_pushable = false;
+        for conjunct in split_conjunction(expr) {
+            if let Some((_, exact)) = variant::predicate(table_schema, conjunct) {
+                any_pushable = true;
+                if !exact {
+                    support = TableProviderFilterPushDown::Inexact;
+                }
+            } else if Self::can_push_down_expr(table_schema, conjunct) {
+                any_pushable = true;
+                if !Self::is_exact_partition_equality_filter(conjunct, exact_partition_cols) {
+                    support = TableProviderFilterPushDown::Inexact;
+                }
+            } else {
+                support = TableProviderFilterPushDown::Inexact;
+            }
         }
-
-        let all_conjuncts_are_exact_partition_eq = conjuncts.iter().all(|conjunct| {
-            Self::can_push_down_expr(table_schema, conjunct)
-                && Self::is_exact_partition_equality_filter(conjunct, exact_partition_cols)
-        });
-
-        if all_conjuncts_are_exact_partition_eq {
-            TableProviderFilterPushDown::Exact
+        if any_pushable {
+            support
         } else {
-            TableProviderFilterPushDown::Inexact
+            TableProviderFilterPushDown::Unsupported
         }
     }
 
@@ -1136,6 +1141,7 @@ impl HudiDataSource {
         input_partitions: usize,
         flat_slices: Arc<Vec<FileSlice>>,
         read_options: ReadOptions,
+        scan: VariantScan,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         // Derive the fan-out from the scan's memory budget when one is set. The
         // concurrency knob alone cannot express the peak: it multiplies by the
@@ -1157,7 +1163,8 @@ impl HudiDataSource {
             self.table
                 .create_file_group_reader_with_options(Some(&read_options), empty_options())
                 .await
-                .map_err(|e| external_error("Failed to create FileGroupReader", e))?,
+                .map_err(|e| external_error("Failed to create FileGroupReader", e))?
+                .with_variant_scan(scan),
         );
 
         let mut hudi_read_options =
@@ -1273,6 +1280,15 @@ impl TableProvider for HudiDataSource {
             self.scan_read_options(all_pushdown_filters.clone(), read_optimized)?
         };
 
+        let mut scan = VariantScan::default();
+        for (predicate, _) in filters
+            .iter()
+            .flat_map(split_conjunction)
+            .filter_map(|expr| variant::predicate(&self.schema, expr))
+        {
+            scan = scan.with_predicate(predicate);
+        }
+
         let format_decision =
             self.use_parquet_source_without_file_slices(&partition_read_options)?;
         match format_decision {
@@ -1284,6 +1300,7 @@ impl TableProvider for HudiDataSource {
                     input_partitions,
                     flat_slices,
                     all_read_options,
+                    scan,
                 )
                 .await
             }
@@ -1311,6 +1328,7 @@ impl TableProvider for HudiDataSource {
                         input_partitions,
                         flat_slices,
                         all_read_options,
+                        scan,
                     )
                     .await
                 }
@@ -2012,7 +2030,14 @@ mod tests {
         let flat_slices = hudi.table.get_file_slices(&read_options).await.unwrap();
 
         let plan = hudi
-            .scan_hudi(None, None, 1, Arc::new(flat_slices), read_options)
+            .scan_hudi(
+                None,
+                None,
+                1,
+                Arc::new(flat_slices),
+                read_options,
+                VariantScan::default(),
+            )
             .await
             .unwrap();
         let exec = plan
