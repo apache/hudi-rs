@@ -83,6 +83,39 @@ lock ─► generate completion time ─► complete data instant
       bookkeeping: marker cleanup, timeline archival ─► unlock
 ```
 
+On an object store a commit's time is mostly its requests, so a write makes
+each one once and overlaps the ones that do not depend on each other:
+
+- It lists the data timeline once to find failed writes and to reload its
+  handle, and beside that listing opens the metadata table and lists the
+  metadata partitions it reads, once each (again only when another commit
+  completed while the write began). The index definitions are read while
+  an upsert or a copy-on-write delete plans. A completed instant file is
+  read once per table handle, kept once it reads as a whole Avro file, and
+  the commit a write stores is not read back.
+- A plan reads the logs of a metadata `files` partition slice all at once.
+- An upsert, or a delete on a copy-on-write table, looks its keys up in the
+  record index and plans its file slices together, while its instant is
+  fenced. A merge-on-read delete looks its keys up first, so a compaction
+  requested meanwhile sorts below it. The metadata delta commit's requested
+  and inflight files are stored with the data instant's fencing, and all of
+  them before any marker or data file.
+- The markers are stored while the files are read and encoded; each data
+  file put waits for them.
+- The metadata partitions are updated together. A merge-on-read upsert or
+  delete updates them while its data files are put, once every file is
+  encoded, since the updates need only the files' sizes and column ranges.
+  The index definitions file, which every instant shares and rollback does
+  not restore, is stored only once the data files are. The completion section stores only the two completed instants.
+- Archival and metadata compaction list a timeline only on the commit that
+  makes one of them due, or when another instant, such as a compaction's
+  beside the write, completed after the write listed its timelines.
+- On a cloud store, a file of 32 MiB or more is uploaded in parts, or in one
+  put when the store refuses to start a multipart upload.
+
+`write/request_tests.rs` pins the requests one commit makes, by kind and
+target, and how many of them wait for each other.
+
 ### 3.1 Instants and time generation
 
 - `generate_instant_time` mints millisecond instants that are **monotonic
@@ -123,8 +156,14 @@ running.
 Writes are ordered so that readers can always fence correctly:
 
 ```
-fencing files → data files → MDT files → MDT deltacommit → data commit
+fencing files → data files and MDT files → MDT deltacommit → data commit
 ```
+
+The fencing files include the MDT deltacommit's requested and inflight
+files, stored once the data instant's requested file is. A write may store
+its MDT files while its data files are stored: no reader trusts the MDT files
+before the MDT deltacommit completes, nor the data files before the data
+commit, and the MDT deltacommit is completed only once both are stored.
 
 MDT reads are **fenced by the data timeline** through the reader's
 `Table::valid_instant_timestamps` (Java `getValidInstantTimestamps`): an MDT
@@ -212,7 +251,10 @@ SIMPLE and BLOOM indexes do not read log files.
 Data files are written on a task pool: encode work runs on blocking threads
 and uploads run concurrently, bounded by `hoodie.write.task.parallelism`
 (default `2 × cores`). Plans are computed sequentially, executed in parallel,
-and assembled in plan order, so results are deterministic.
+and assembled in plan order, so results are deterministic. An `append` builds
+its record index entries while its data files are encoded and stored, and
+puts the index logs only once every data file is in, keeping the order of
+§3.3.
 
 ### 4.5 Schema handling
 

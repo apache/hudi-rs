@@ -124,6 +124,51 @@ fn file_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
+fn max_delta_commits(table: &Table) -> usize {
+    table
+        .hudi_configs
+        .as_options()
+        .get(MAX_DELTA_COMMITS)
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|n| *n >= 1)
+        .unwrap_or(DEFAULT_MAX_DELTA_COMMITS)
+}
+
+/// Whether [`compact_metadata_table_if_needed`] would find nothing to do
+/// after a write that has just added its metadata delta commit, judged by
+/// the metadata timeline that write opened: it listed no pending instant, so
+/// there is no compaction to roll back, and its delta commits since the
+/// latest compaction, with the one the write added, stay under the threshold.
+///
+/// `false` when the write opened no metadata table, and whenever the
+/// timeline has to be listed to decide. Only for a handle whose metadata
+/// table was opened by the write that is completing.
+pub(crate) fn metadata_compaction_not_due(table: &Table) -> bool {
+    let max_delta_commits = max_delta_commits(table);
+    let Some(metadata_table) = table.opened_metadata_table() else {
+        return false;
+    };
+    let timeline = &metadata_table.timeline;
+    if !timeline.listed.pending.is_empty() {
+        return false;
+    }
+    let latest_compaction = timeline
+        .completed_commits
+        .iter()
+        .filter(|instant| instant.action == Action::Commit)
+        .map(|instant| instant.timestamp.as_str())
+        .max();
+    let delta_commits = timeline
+        .completed_commits
+        .iter()
+        .filter(|instant| {
+            instant.action == Action::DeltaCommit
+                && latest_compaction.is_none_or(|latest| instant.timestamp.as_str() > latest)
+        })
+        .count();
+    delta_commits + 1 < max_delta_commits
+}
+
 /// Compact the metadata table when its delta commits since the latest
 /// compaction reach the threshold. Called with the table lock held, after
 /// the data instant completed; returns the compaction instant, if one ran.
@@ -141,13 +186,7 @@ pub(crate) async fn compact_metadata_table_if_needed(
     if !table.is_metadata_table_enabled() {
         return Ok(None);
     }
-    let max_delta_commits = table
-        .hudi_configs
-        .as_options()
-        .get(MAX_DELTA_COMMITS)
-        .and_then(|value| value.trim().parse::<usize>().ok())
-        .filter(|n| *n >= 1)
-        .unwrap_or(DEFAULT_MAX_DELTA_COMMITS);
+    let max_delta_commits = max_delta_commits(table);
     let storage = table.file_system_view.storage.clone();
     let timeline = crate::write::rollback::list_timeline(storage.as_ref(), MDT_TIMELINE).await?;
     let mut blocked = false;
@@ -1314,6 +1353,47 @@ mod tests {
         let rows = data_rows(path).await;
         let got: BTreeMap<String, i64> = rows.into_iter().map(|r| (r.0, r.3)).collect();
         assert_eq!(got, expected);
+    }
+
+    /// An append to an unpartitioned table without partition stats never
+    /// opens the metadata table, so its write lists the metadata timeline to
+    /// find the compaction due rather than going by what it opened.
+    #[tokio::test]
+    async fn test_appends_compact_the_metadata_table_they_never_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        Table::create(uri)
+            .with_table_name("t")
+            .with_record_key_fields(["id"])
+            .with_ordering_fields(["ts"])
+            .create()
+            .await
+            .unwrap();
+        let completed = |suffix: &str| {
+            metadata_timeline_files(dir.path())
+                .iter()
+                .filter(|n| n.contains('_') && n.ends_with(suffix))
+                .count()
+        };
+        // Three more delta commits reach the threshold.
+        let threshold = (completed(".deltacommit") + 3).to_string();
+        let mut table = Table::new_with_options(uri, [(MAX_DELTA_COMMITS, threshold.as_str())])
+            .await
+            .unwrap();
+        for round in 0..3i64 {
+            assert_eq!(completed(".commit"), 0);
+            let id = format!("k{round}");
+            table
+                .append([batch(&[(id.as_str(), "sf", round, round)])])
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            completed(".commit"),
+            1,
+            "{:?}",
+            metadata_timeline_files(dir.path())
+        );
     }
 
     /// A pending data instant holds compaction back; a compaction a crash

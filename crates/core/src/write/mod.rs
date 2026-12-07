@@ -52,7 +52,7 @@ pub use lock::{InProcessLockProvider, LockLease, LockProvider};
 pub(crate) use rewrite::ensure_writable_table_version;
 pub use rewrite::{CompactionResult, UpsertOptions};
 pub(crate) use rewrite::{
-    await_async_compaction, compact_table, delete_filter, delete_keys,
+    await_async_compaction, compact_table, delete_filter, delete_keys, delete_records,
     dynamic_partition_overwrite_batches, maybe_compact_inline, overwrite_batches, update_filter,
     upsert_batches,
 };
@@ -60,17 +60,12 @@ pub(crate) use rewrite::{
 use std::collections::HashMap;
 use std::str::FromStr;
 
-use apache_avro::to_avro_datum;
-use apache_avro::types::Value as AvroValue;
-
 use crate::Result;
 use crate::error::CoreError;
 use crate::file_group::log_file::writer::LogFileWriter;
 use crate::file_group::log_file::{BlockMetadataKey, BlockType};
 use crate::metadata::meta_field::MetaField;
-use crate::schema::delete::{
-    avro_schema_for_delete_record_list, delete_record_list_avro_schema_json,
-};
+use crate::schema::delete::delete_record_list_avro_schema_json;
 use crate::storage::Storage;
 use crate::table::partition::PARTITION_METAFIELD_PREFIX;
 use crate::timeline::instant::{Action, Instant};
@@ -370,7 +365,7 @@ pub(crate) struct FileTaskOutput {
     pub ranges: Option<Vec<crate::metadata::table::column_stats::ColumnRangeStats>>,
 }
 
-/// A base-file write task: encode on a blocking thread, then put.
+/// A base-file write task: encode, then put.
 pub(crate) fn parquet_file_task(
     storage: std::sync::Arc<Storage>,
     props: parquet::file::properties::WriterProperties,
@@ -380,29 +375,24 @@ pub(crate) fn parquet_file_task(
     collect_ranges: bool,
 ) -> futures::future::BoxFuture<'static, Result<FileTaskOutput>> {
     Box::pin(async move {
-        let (bytes, ranges) = tokio::task::spawn_blocking(move || -> Result<_> {
-            let prepared = prepare()?;
-            let bytes =
-                crate::write::append::write_parquet_bytes_with_props(props, bloom, &prepared)?;
-            let ranges = if collect_ranges {
-                Some(
-                    crate::metadata::table::column_stats::column_ranges_from_parquet_bytes(&bytes)?,
-                )
-            } else {
-                None
-            };
-            Ok((bytes, ranges))
-        })
-        .await
-        .map_err(|e| CoreError::Write(format!("write task panicked: {e}")))??;
+        let prepared = tokio::task::spawn_blocking(prepare)
+            .await
+            .map_err(|e| CoreError::Write(format!("write task panicked: {e}")))??;
+        let (bytes, ranges) = crate::write::append::write_parquet_bytes_with_props(
+            props,
+            bloom,
+            prepared,
+            collect_ranges,
+        )
+        .await?;
         let size = bytes.len() as i64;
         storage.put_file(&relative_path, bytes).await?;
         Ok(FileTaskOutput { size, ranges })
     })
 }
 
-/// A MOR log-file write task: encode the parquet payload on a blocking
-/// thread, wrap it into a `ParquetData` log block, then put.
+/// A MOR log-file write task: encode the parquet payload, wrap it into a
+/// `ParquetData` log block, then put.
 pub(crate) fn log_file_task(
     storage: std::sync::Arc<Storage>,
     props: parquet::file::properties::WriterProperties,
@@ -413,31 +403,28 @@ pub(crate) fn log_file_task(
     collect_ranges: bool,
 ) -> futures::future::BoxFuture<'static, Result<FileTaskOutput>> {
     Box::pin(async move {
-        let (block, ranges) = tokio::task::spawn_blocking(move || -> Result<_> {
-            let prepared = prepare()?;
-            let parquet =
-                crate::write::append::write_parquet_bytes_with_props(props, None, &prepared)?;
-            let ranges = if collect_ranges {
-                Some(
-                    crate::metadata::table::column_stats::column_ranges_from_parquet_bytes(
-                        &parquet,
-                    )?,
-                )
-            } else {
-                None
-            };
-            let block = LogFileWriter::write_log_block(
+        let prepared = tokio::task::spawn_blocking(prepare)
+            .await
+            .map_err(|e| CoreError::Write(format!("write task panicked: {e}")))??;
+        let (parquet, ranges) = crate::write::append::write_parquet_bytes_with_props(
+            props,
+            None,
+            prepared,
+            collect_ranges,
+        )
+        .await?;
+        let block = tokio::task::spawn_blocking(move || {
+            LogFileWriter::write_log_block(
                 BlockType::ParquetData,
                 HashMap::from([
                     (BlockMetadataKey::InstantTime, instant),
                     (BlockMetadataKey::Schema, schema_json),
                 ]),
                 &parquet,
-            );
-            Ok((block, ranges))
+            )
         })
         .await
-        .map_err(|e| CoreError::Write(format!("write task panicked: {e}")))??;
+        .map_err(|e| CoreError::Write(format!("write task panicked: {e}")))?;
         let size = block.len() as i64;
         storage.put_file(&relative_path, block).await?;
         Ok(FileTaskOutput { size, ranges })
@@ -499,6 +486,65 @@ pub(crate) fn build_delete_log_block(
     keys: &[(String, String)],
     ordering_val: i64,
 ) -> Result<Vec<u8>> {
+    let payload = encode_delete_record_list(keys, ordering_val);
+    let mut content = Vec::with_capacity(8 + payload.len());
+    content.extend_from_slice(&3u32.to_be_bytes());
+    content.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    content.extend_from_slice(&payload);
+    Ok(LogFileWriter::write_log_block(
+        BlockType::Delete,
+        HashMap::from([
+            (BlockMetadataKey::InstantTime, instant.to_string()),
+            (
+                BlockMetadataKey::Schema,
+                delete_record_list_avro_schema_json().to_string(),
+            ),
+        ]),
+        &content,
+    ))
+}
+
+/// The `HoodieDeleteRecordList` Avro datum deleting `keys`, each a record key
+/// and its partition path.
+///
+/// Java wraps ordering primitives in wrapper records inside the `orderingVal`
+/// union. `HoodieRecord.DEFAULT_ORDERING_VALUE` (0, commit-time fallback) is
+/// an Integer serialized via IntWrapper (union position 2); readers only treat
+/// the Int32 zero as the default. A real bigint ordering value goes through
+/// LongWrapper (position 3).
+fn encode_delete_record_list(keys: &[(String, String)], ordering_val: i64) -> Vec<u8> {
+    use crate::metadata::table::encode::{put_long, put_string};
+    let key_bytes: usize = keys.iter().map(|(key, path)| key.len() + path.len()).sum();
+    let mut out = Vec::with_capacity(key_bytes + keys.len() * 16 + 16);
+    // An array is one block of its items, then an empty block.
+    if !keys.is_empty() {
+        put_long(&mut out, keys.len() as i64);
+    }
+    for (record_key, partition_path) in keys {
+        put_long(&mut out, 1);
+        put_string(&mut out, record_key);
+        put_long(&mut out, 1);
+        put_string(&mut out, partition_path);
+        if ordering_val == 0 {
+            put_long(&mut out, 2);
+            put_long(&mut out, 0);
+        } else {
+            put_long(&mut out, 3);
+            put_long(&mut out, ordering_val);
+        }
+    }
+    put_long(&mut out, 0);
+    out
+}
+
+/// The same datum through the generic Avro encoder; the reference for
+/// [`encode_delete_record_list`].
+#[cfg(test)]
+fn encode_delete_record_list_generic(
+    keys: &[(String, String)],
+    ordering_val: i64,
+) -> Result<Vec<u8>> {
+    use apache_avro::types::Value as AvroValue;
     let records = keys
         .iter()
         .map(|(record_key, partition_path)| {
@@ -513,12 +559,6 @@ pub(crate) fn build_delete_log_block(
                 ),
                 (
                     "orderingVal".to_string(),
-                    // Java wraps ordering primitives in wrapper records inside
-                    // the union. `HoodieRecord.DEFAULT_ORDERING_VALUE` (0,
-                    // commit-time fallback) is an Integer serialized via
-                    // IntWrapper (union position 2); readers only treat the
-                    // Int32 zero as the default. A real bigint ordering value
-                    // goes through LongWrapper (position 3).
                     if ordering_val == 0 {
                         AvroValue::Union(
                             2,
@@ -540,28 +580,13 @@ pub(crate) fn build_delete_log_block(
             ])
         })
         .collect();
-    let payload = to_avro_datum(
-        avro_schema_for_delete_record_list()?,
+    Ok(apache_avro::to_avro_datum(
+        crate::schema::delete::avro_schema_for_delete_record_list()?,
         AvroValue::Record(vec![(
             "deleteRecordList".to_string(),
             AvroValue::Array(records),
         )]),
-    )?;
-    let mut content = Vec::with_capacity(8 + payload.len());
-    content.extend_from_slice(&3u32.to_be_bytes());
-    content.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-    content.extend_from_slice(&payload);
-    Ok(LogFileWriter::write_log_block(
-        BlockType::Delete,
-        HashMap::from([
-            (BlockMetadataKey::InstantTime, instant.to_string()),
-            (
-                BlockMetadataKey::Schema,
-                delete_record_list_avro_schema_json().to_string(),
-            ),
-        ]),
-        &content,
-    ))
+    )?)
 }
 
 /// What a write adds to the metadata table when it completes.
@@ -573,6 +598,9 @@ pub(crate) struct MetadataTableUpdates {
     /// Record index puts grouped by the file their keys were written to. A
     /// write sends its puts through this or through `record_index`, not both.
     pub record_index_inserts: Vec<metadata::RecordIndexInserts>,
+    /// Write stats of record index logs the write already stored, in place of
+    /// `record_index` and `record_index_inserts`.
+    pub record_index_stats: Option<Vec<crate::metadata::commit::HoodieWriteStat>>,
     pub column_stats: Vec<metadata::StatsFileUpdate>,
     /// Base files this write replaced or rewrote. The column stats update
     /// leaves them out of its partition_stats scan; they stay listed in the
@@ -726,7 +754,11 @@ pub(crate) async fn complete_write(
                     .await?,
                 );
             }
-            if crate::index::is_record_index_enabled(table)
+            if let Some(stats) = updates.record_index_stats.take() {
+                if !stats.is_empty() {
+                    mdt_stats.insert("record_index".to_string(), stats);
+                }
+            } else if crate::index::is_record_index_enabled(table)
                 && (!updates.record_index.is_empty() || !updates.record_index_inserts.is_empty())
             {
                 let stats = metadata::update_record_index(
@@ -734,6 +766,7 @@ pub(crate) async fn complete_write(
                     instant,
                     std::mem::take(&mut updates.record_index),
                     std::mem::take(&mut updates.record_index_inserts),
+                    metadata::record_index_num_file_groups_for_write(table).await?,
                     write_task_parallelism(table),
                     codec,
                 )
@@ -837,6 +870,31 @@ pub(crate) struct CompletedWrite {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_delete_record_list_matches_generic_avro_encoding() -> Result<()> {
+        let key = |key: &str, path: &str| (key.to_string(), path.to_string());
+        let cases = [
+            vec![],
+            vec![key("k", "")],
+            vec![
+                key("id-1", "city=sf"),
+                key("wr_order_number:7,wr_item_sk:9", ""),
+                key(&"k".repeat(300), "p=\u{e9}t\u{e9}"),
+            ],
+        ];
+        for keys in &cases {
+            for ordering_val in [0, 1, -1, 1_780_000_000_000, i64::MIN, i64::MAX] {
+                assert_eq!(
+                    encode_delete_record_list(keys, ordering_val),
+                    encode_delete_record_list_generic(keys, ordering_val)?,
+                    "{} keys, ordering value {ordering_val}",
+                    keys.len()
+                );
+            }
+        }
+        Ok(())
+    }
 
     /// Two writers fencing the same instant: the second must get a conflict,
     /// not silently share the instant.

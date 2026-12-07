@@ -727,6 +727,24 @@ class HudiTable:
             HudiWriteResult: No commit is created when no key exists.
         """
         ...
+    def delete_records(self, data: WriteData) -> "HudiWriteResult":
+        """
+        Delete the records named by the rows of ``data``.
+
+        Each row's record key columns form its record key the way :meth:`upsert`
+        stores it, so a pyarrow table of just the key columns (or whole rows)
+        deletes without building key strings in Python. When the rows also carry
+        every partition column, each key is deleted only in its row's partition;
+        without partition columns, in any partition. Other columns are ignored.
+
+        Parameters:
+            data (WriteData): Rows holding the record key columns; see
+                :meth:`append` for accepted types.
+
+        Returns:
+            HudiWriteResult: No commit is created when no key exists.
+        """
+        ...
     def overwrite(self, data: WriteData) -> "HudiWriteResult":
         """
         Replace all rows in the table with ``data``.

@@ -36,11 +36,12 @@ use crate::storage::Storage;
 use crate::storage::reader::{HFILE_WHOLE_READ_WITH_KEYS_MAX_SIZE, hfile_whole_read_max_size};
 use crate::table::Table;
 use crate::timeline::selector::InstantRange;
-use crate::util::concurrency::{bounded_in_order, spawn_aborting};
+use crate::util::concurrency::{available_cores, bounded_in_order, spawn_aborting};
 use crate::write::metadata::{
     DEFAULT_RLI_NUM_FILE_GROUPS, RECORD_INDEX_FILE_ID_PREFIX, epoch_millis_to_instant_in,
-    map_record_key_to_file_group_index, mdt_partition_latest_slices_with_sizes,
-    record_index_file_id, shard_count_from_slices, timeline_timezone,
+    map_record_key_to_file_group_index, mdt_partition_latest_slices_for_write,
+    mdt_partition_latest_slices_with_sizes, record_index_file_id, shard_count_from_slices,
+    timeline_timezone,
 };
 
 /// Metadata-table record-level index (global: key = record key).
@@ -153,8 +154,12 @@ async fn lookup_as_of(
     // Slice-resolved: only each file group's LIVE slice (multi-base aware
     // after a Spark MDT compaction), logs in version order. One listing serves
     // both the shard modulus and the routing, so the two cannot disagree.
-    let (slices, file_sizes) =
-        mdt_partition_latest_slices_with_sizes(storage.as_ref(), partition).await?;
+    let (slices, file_sizes) = match as_of {
+        Some(_) => mdt_partition_latest_slices_with_sizes(storage.as_ref(), partition).await?,
+        // A lookup of the latest state takes the listing a write in progress
+        // keeps, and lists when there is none.
+        None => mdt_partition_latest_slices_for_write(table, partition).await?,
+    };
     if let Some(as_of) = as_of {
         // An empty partition answers every key with "absent", and a base file
         // compacted after the snapshot may hold later commits' changes, which
@@ -217,16 +222,17 @@ async fn lookup_as_of(
         hfile_whole_read_max_size(&table.hudi_configs)?.min(HFILE_WHOLE_READ_WITH_KEYS_MAX_SIZE);
 
     // Shards hold disjoint keys, so each is folded on its own and the maps
-    // are combined afterwards, with the same fan-out ceiling as a table read.
-    let concurrency: usize = table
-        .hudi_configs
-        .get_or_default(HudiReadConfig::FileSliceReadConcurrency)
-        .into();
+    // are combined afterwards.
+    let concurrency = record_index_lookup_concurrency(&table.hudi_configs)?;
+    // The same ceiling holds for the log files of all shards together, which
+    // are read whole.
+    let log_reads = Arc::new(tokio::sync::Semaphore::new(concurrency.max(1)));
     let range = range.map(Arc::new);
     let per_shard = bounded_in_order(&touched, concurrency, |(predicate, base, logs)| {
         let storage = storage.clone();
         let hudi_configs = table.hudi_configs.clone();
         let range = range.clone();
+        let log_reads = log_reads.clone();
         let base_size = base.as_ref().and_then(|base| file_sizes.get(base).copied());
         let (predicate, base, logs) = (predicate.clone(), base.clone(), logs.clone());
         // Spawned so shards decode in parallel: `bounded_in_order` joins in one
@@ -235,8 +241,24 @@ async fn lookup_as_of(
         spawn_aborting(async move {
             let predicate: &KeyPredicate = &predicate;
             let matcher = predicate.matcher();
-            let mut merged: HashMap<String, LoadedLocation> = HashMap::new();
-            if let Some(base) = &base {
+            // The shard's logs are fetched while its base is read, and folded
+            // in after it, in order.
+            let scan_logs = async {
+                let (false, Some(range)) = (logs.is_empty(), range.as_deref()) else {
+                    return Ok(Vec::new());
+                };
+                LogFileScanner::new(hudi_configs, storage.clone())
+                    .with_key_predicate(Some(predicate.clone()))
+                    .with_read_concurrency(concurrency)
+                    .with_read_permits(log_reads)
+                    .scan_hfile_records(logs, range)
+                    .await
+            };
+            let read_base = async {
+                let mut merged: HashMap<String, LoadedLocation> = HashMap::new();
+                let Some(base) = &base else {
+                    return Ok(merged);
+                };
                 let reader =
                     HFileReader::open_sized(storage.as_ref(), base, whole_below, base_size)
                         .await
@@ -263,21 +285,41 @@ async fn lookup_as_of(
                         })?;
                     apply_hfile_records(&mut merged, &records, schema, &matcher)?;
                 }
-            }
-            if let (false, Some(range)) = (logs.is_empty(), range.as_deref()) {
-                let scanner = LogFileScanner::new(hudi_configs, storage)
-                    .with_key_predicate(Some(predicate.clone()));
-                for HFileRecordGroup { schema, records } in
-                    scanner.scan_hfile_records(logs, range).await?
-                {
-                    apply_hfile_records(&mut merged, &records, schema.as_deref(), &matcher)?;
-                }
+                Ok::<_, CoreError>(merged)
+            };
+            let (mut merged, log_groups) = futures::try_join!(read_base, scan_logs)?;
+            for HFileRecordGroup { schema, records } in log_groups {
+                apply_hfile_records(&mut merged, &records, schema.as_deref(), &matcher)?;
             }
             Ok::<_, CoreError>(merged)
         })
     })
     .await?;
     Ok(Some(per_shard.into_iter().flatten().collect()))
+}
+
+/// The most shards a lookup reads at once when no concurrency is configured.
+/// Each shard in flight holds its own ranged read window, so the core count
+/// alone is not a safe bound on a large host.
+const SHARD_LOOKUP_DEFAULT_MAX_CONCURRENCY: usize = 16;
+
+/// How many shards a record index lookup reads at once, and how many log
+/// files at once across them: `hoodie.read.file.slice.read.concurrency` when
+/// set, otherwise one per core up to [`SHARD_LOOKUP_DEFAULT_MAX_CONCURRENCY`].
+/// Each shard decodes on its own task, so the config's default of a few slices
+/// per engine partition would leave the other cores idle. A configured value
+/// that does not parse, or is 0, is an error rather than a silent default; one
+/// above what a semaphore can hold is clamped to it.
+pub(crate) fn record_index_lookup_concurrency(
+    hudi_configs: &crate::config::HudiConfigs,
+) -> Result<usize> {
+    match hudi_configs.get(HudiReadConfig::FileSliceReadConcurrency) {
+        Ok(value) => Ok(usize::from(value).min(tokio::sync::Semaphore::MAX_PERMITS)),
+        Err(crate::config::error::ConfigError::NotFound(_)) => {
+            Ok(available_cores().min(SHARD_LOOKUP_DEFAULT_MAX_CONCURRENCY))
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// The instants whose record index log blocks a lookup reads.
@@ -299,7 +341,11 @@ async fn log_block_instants(
         // entries, so `admitted` changes no result here; it stays as a guard.
         Some(valid) => valid.iter().filter(|i| admitted(i)).cloned().collect(),
         None => {
-            let mut valid = table.valid_metadata_instants().await?;
+            let mut valid = match as_of {
+                Some(_) => table.valid_metadata_instants().await?,
+                // As for the listing: a write in progress holds the set.
+                None => table.valid_metadata_instants_for_write().await?,
+            };
             valid.retain(admitted);
             valid
         }
@@ -374,12 +420,12 @@ pub(crate) async fn record_index_has_file_groups(table: &Table) -> bool {
     if !is_record_index_enabled(table) {
         return false;
     }
-    crate::write::metadata::mdt_partition_latest_slices(
-        table.file_system_view.storage.as_ref(),
+    mdt_partition_latest_slices_for_write(
+        table,
         MetadataPartitionType::RecordIndex.partition_name(),
     )
     .await
-    .map(|slices| !slices.is_empty())
+    .map(|(slices, _)| !slices.is_empty())
     .unwrap_or(false)
 }
 
@@ -488,6 +534,160 @@ mod tests {
             .unwrap();
         assert_eq!(found.len(), keys.len());
         assert!(keys.iter().all(|k| found.contains_key(k)));
+    }
+
+    /// The largest accepted read concurrency still looks keys up.
+    #[tokio::test]
+    async fn test_lookup_with_maximum_read_concurrency() {
+        use arrow_array::{Int64Array, RecordBatch, StringArray};
+        use arrow_schema::{DataType, Field, Schema};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut table = Table::create(dir.path().to_str().unwrap())
+            .with_table_name("t")
+            .with_record_key_fields(["id"])
+            .create()
+            .await
+            .unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Utf8, false),
+            Field::new("value", DataType::Int64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(vec!["d"])),
+                Arc::new(Int64Array::from(vec![1])),
+            ],
+        )
+        .unwrap();
+        table.append([batch]).await.unwrap();
+
+        let max = usize::MAX.to_string();
+        let table = Table::new_with_options(
+            dir.path().to_str().unwrap(),
+            [("hoodie.read.file.slice.read.concurrency", max.as_str())],
+        )
+        .await
+        .unwrap();
+        let storage = table.file_system_view.storage.clone();
+        let found = lookup_record_index(&table, storage, &["d"]).await.unwrap();
+        assert!(found.contains_key("d"));
+    }
+
+    /// A lookup reads its shards' log files under one bound: with a concurrency
+    /// of 2 and several logs in every shard, two shards each reading two logs
+    /// would have four in flight, and at most two are.
+    #[tokio::test]
+    async fn test_lookup_reads_at_most_its_concurrency_of_log_files_at_once() {
+        use crate::storage::recording::{RequestKind, record_storage_requests};
+        use arrow_array::{Int64Array, RecordBatch, StringArray};
+        use arrow_schema::{DataType, Field, Schema};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut table = Table::create(dir.path().to_str().unwrap())
+            .with_table_name("t")
+            .with_record_key_fields(["id"])
+            .create()
+            .await
+            .unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Utf8, false),
+            Field::new("value", DataType::Int64, false),
+        ]));
+        // Each commit inserts keys into every shard, adding a log to each.
+        let mut keys = Vec::new();
+        for commit in 0..3 {
+            let inserted: Vec<String> = (0..200).map(|i| format!("key-{commit}-{i}")).collect();
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(StringArray::from(inserted.clone())),
+                    Arc::new(Int64Array::from_iter_values(0..inserted.len() as i64)),
+                ],
+            )
+            .unwrap();
+            table.append([batch]).await.unwrap();
+            keys.extend(inserted);
+        }
+
+        let recording = record_storage_requests(std::time::Duration::from_millis(20), false);
+        let table = Table::new_with_options(
+            dir.path().to_str().unwrap(),
+            [(HudiReadConfig::FileSliceReadConcurrency.as_ref(), "2")],
+        )
+        .await
+        .unwrap();
+        let storage = table.file_system_view.storage.clone();
+        let requested: Vec<&str> = keys.iter().map(String::as_str).collect();
+        let found = lookup_record_index(&table, storage, &requested)
+            .await
+            .unwrap();
+        assert_eq!(found.len(), keys.len());
+
+        let log_reads: Vec<_> = recording
+            .log
+            .requests()
+            .into_iter()
+            .filter(|r| {
+                r.kind == RequestKind::Get
+                    && r.path.contains("/record_index/")
+                    && r.path.contains(".log.")
+            })
+            .collect();
+        let mut shards_with_logs: HashMap<&str, usize> = HashMap::new();
+        for read in &log_reads {
+            let name = read.path.rsplit('/').next().unwrap();
+            let file_id = name.trim_start_matches('.').split('_').next().unwrap();
+            *shards_with_logs.entry(file_id).or_default() += 1;
+        }
+        assert_eq!(shards_with_logs.len(), DEFAULT_RLI_NUM_FILE_GROUPS);
+        assert!(
+            shards_with_logs.values().all(|logs| *logs >= 2),
+            "{shards_with_logs:?}"
+        );
+        let mut events: Vec<_> = log_reads
+            .iter()
+            .flat_map(|r| [(r.end, -1), (r.start, 1)])
+            .collect();
+        events.sort();
+        let (mut in_flight, mut most) = (0, 0);
+        for (_, change) in events {
+            in_flight += change;
+            most = most.max(in_flight);
+        }
+        assert_eq!(most, 2, "{log_reads:#?}");
+    }
+
+    #[test]
+    fn test_lookup_concurrency_defaults_to_the_capped_core_count() -> Result<()> {
+        let configs = |value: Option<&str>| {
+            crate::config::HudiConfigs::new(
+                value
+                    .map(|value| (HudiReadConfig::FileSliceReadConcurrency.as_ref(), value))
+                    .into_iter()
+                    .collect::<Vec<_>>(),
+            )
+        };
+        for (cores, expected) in [(6, 6), (16, 16), (96, 16)] {
+            let _cores = crate::util::concurrency::fix_available_cores(cores);
+            assert_eq!(record_index_lookup_concurrency(&configs(None))?, expected);
+        }
+        assert_eq!(record_index_lookup_concurrency(&configs(Some("3")))?, 3);
+        assert_eq!(record_index_lookup_concurrency(&configs(Some("64")))?, 64);
+        let absurd = usize::MAX.to_string();
+        let clamped = record_index_lookup_concurrency(&configs(Some(&absurd)))?;
+        assert_eq!(clamped, tokio::sync::Semaphore::MAX_PERMITS);
+        tokio::sync::Semaphore::new(clamped);
+        for invalid in ["0", "many"] {
+            let err = record_index_lookup_concurrency(&configs(Some(invalid))).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains(HudiReadConfig::FileSliceReadConcurrency.as_ref()),
+                "{invalid}: {err}"
+            );
+        }
+        Ok(())
     }
 
     /// A write whose record index entries outgrow one data block per shard

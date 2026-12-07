@@ -373,7 +373,7 @@ pub(crate) fn encode_record_index_location(
 }
 
 /// Avro zig-zag varint for a `long`.
-fn put_long(out: &mut Vec<u8>, value: i64) {
+pub(crate) fn put_long(out: &mut Vec<u8>, value: i64) {
     let mut zigzag = ((value << 1) ^ (value >> 63)) as u64;
     loop {
         let byte = (zigzag & 0x7f) as u8;
@@ -392,7 +392,7 @@ fn put_int(out: &mut Vec<u8>, value: i32) {
 }
 
 /// Avro `string`: byte length as a varint, then the UTF-8 bytes.
-fn put_string(out: &mut Vec<u8>, value: &str) {
+pub(crate) fn put_string(out: &mut Vec<u8>, value: &str) {
     put_long(out, value.len() as i64);
     out.extend_from_slice(value.as_bytes());
 }
