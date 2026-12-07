@@ -1048,6 +1048,15 @@ impl BaseHoodieLogRecordReader {
 
             match block.block_type {
                 BlockType::AvroData | BlockType::ParquetData | BlockType::HfileData => {
+                    if let Some(projection) = &self.reader_context.schema_handler.variant_projection
+                        && let crate::file_group::log_file::log_block::LogBlockContent::Records(
+                            records,
+                        ) = &mut block.content
+                    {
+                        for batch in &mut records.data_batches {
+                            *batch = projection.project_batch(batch)?;
+                        }
+                    }
                     profile_add!(
                         self.merge_upsert_us,
                         self.record_buffer.process_data_block(block)
