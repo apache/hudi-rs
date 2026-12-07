@@ -148,6 +148,31 @@ fn serial_round_trips(requests: &[Request]) -> usize {
     depth.into_iter().max().unwrap_or(0)
 }
 
+/// The most round trips the record index lookup waits for in one shard: its
+/// base file and its log files.
+fn record_index_shard_round_trips(requests: &[Request]) -> usize {
+    let mut by_shard: BTreeMap<String, Vec<Request>> = BTreeMap::new();
+    for request in requests {
+        if request.kind != RequestKind::Get {
+            continue;
+        }
+        let Some((_, file)) = request.path.split_once("/record_index/") else {
+            continue;
+        };
+        let shard: String = file
+            .trim_start_matches('.')
+            .chars()
+            .take("record-index-0000".len())
+            .collect();
+        by_shard.entry(shard).or_default().push(request.clone());
+    }
+    by_shard
+        .values()
+        .map(|shard| serial_round_trips(shard))
+        .max()
+        .unwrap_or(0)
+}
+
 fn expected(counts: &[(&str, usize)]) -> BTreeMap<String, usize> {
     counts
         .iter()
@@ -316,7 +341,6 @@ async fn test_merge_on_read_upsert_requests() {
             ("GET timeline", 8),
             ("HEAD data file", 1),
             ("HEAD index definitions", 1),
-            ("LIST markers", 2),
             ("LIST metadata column_stats", 1),
             ("LIST metadata files", 1),
             ("LIST metadata record_index", 4),
@@ -333,7 +357,9 @@ async fn test_merge_on_read_upsert_requests() {
         ]),
         "{report}"
     );
-    assert_eq!(serial_round_trips(&requests), 64, "{report}");
+    assert_eq!(serial_round_trips(&requests), 43, "{report}");
+    // Each shard holds a base file and two or three logs.
+    assert_eq!(record_index_shard_round_trips(&requests), 1, "{report}");
 }
 
 #[tokio::test]
@@ -350,7 +376,6 @@ async fn test_merge_on_read_delete_requests() {
             ("GET metadata record_index", 35),
             ("GET timeline", 3),
             ("HEAD data file", 1),
-            ("LIST markers", 2),
             ("LIST metadata files", 1),
             ("LIST metadata record_index", 4),
             ("LIST metadata timeline", 7),
@@ -365,7 +390,7 @@ async fn test_merge_on_read_delete_requests() {
         ]),
         "{report}"
     );
-    assert_eq!(serial_round_trips(&requests), 56, "{report}");
+    assert_eq!(serial_round_trips(&requests), 34, "{report}");
 }
 
 #[tokio::test]
@@ -384,7 +409,6 @@ async fn test_copy_on_write_upsert_requests() {
             ("GET timeline", 7),
             ("HEAD data file", 1),
             ("HEAD index definitions", 1),
-            ("LIST markers", 2),
             ("LIST metadata column_stats", 1),
             ("LIST metadata files", 1),
             ("LIST metadata record_index", 4),
@@ -401,7 +425,7 @@ async fn test_copy_on_write_upsert_requests() {
         ]),
         "{report}"
     );
-    assert_eq!(serial_round_trips(&requests), 71, "{report}");
+    assert_eq!(serial_round_trips(&requests), 45, "{report}");
 }
 
 #[tokio::test]
@@ -420,7 +444,6 @@ async fn test_copy_on_write_delete_requests() {
             ("GET timeline", 4),
             ("HEAD data file", 1),
             ("HEAD index definitions", 1),
-            ("LIST markers", 2),
             ("LIST metadata column_stats", 1),
             ("LIST metadata files", 1),
             ("LIST metadata record_index", 4),
@@ -437,7 +460,30 @@ async fn test_copy_on_write_delete_requests() {
         ]),
         "{report}"
     );
-    assert_eq!(serial_round_trips(&requests), 67, "{report}");
+    assert_eq!(serial_round_trips(&requests), 41, "{report}");
+}
+
+/// A delete that reaches two file groups puts their delete logs together.
+#[tokio::test]
+async fn test_merge_on_read_delete_puts_file_group_logs_together() {
+    let ((), requests) = requests_of(TableTypeValue::MergeOnRead, async |table| {
+        // Keys of the loaded file group and of the one the upsert added.
+        let keys = [ids(50..55), ids(105..110)]
+            .concat()
+            .into_iter()
+            .map(|record_key| HoodieKey {
+                record_key,
+                partition_path: String::new(),
+            });
+        assert_eq!(table.delete_keys(keys).await.unwrap().num_deletes, 10);
+    })
+    .await;
+    let delete_logs: Vec<Request> = requests
+        .into_iter()
+        .filter(|r| r.kind == RequestKind::Put && target(&r.path) == "data file")
+        .collect();
+    assert_eq!(delete_logs.len(), 2, "{delete_logs:?}");
+    assert_eq!(serial_round_trips(&delete_logs), 1, "{delete_logs:?}");
 }
 
 async fn partitioned_upsert(table: &mut Table) {
@@ -488,7 +534,6 @@ async fn test_partitioned_merge_on_read_upsert_requests() {
             ("GET timeline", 9),
             ("HEAD data file", 5),
             ("HEAD index definitions", 1),
-            ("LIST markers", 2),
             ("LIST metadata column_stats", 2),
             ("LIST metadata files", 1),
             ("LIST metadata partition_stats", 1),
@@ -507,7 +552,7 @@ async fn test_partitioned_merge_on_read_upsert_requests() {
         ]),
         "{report}"
     );
-    assert_eq!(serial_round_trips(&requests), 83, "{report}");
+    assert_eq!(serial_round_trips(&requests), 59, "{report}");
 }
 
 /// The copy-on-write counterpart of
@@ -537,7 +582,6 @@ async fn test_partitioned_copy_on_write_upsert_requests() {
             ("GET timeline", 8),
             ("HEAD data file", 4),
             ("HEAD index definitions", 1),
-            ("LIST markers", 2),
             ("LIST metadata column_stats", 1),
             ("LIST metadata files", 1),
             ("LIST metadata partition_stats", 1),
@@ -556,5 +600,5 @@ async fn test_partitioned_copy_on_write_upsert_requests() {
         ]),
         "{report}"
     );
-    assert_eq!(serial_round_trips(&requests), 80, "{report}");
+    assert_eq!(serial_round_trips(&requests), 51, "{report}");
 }

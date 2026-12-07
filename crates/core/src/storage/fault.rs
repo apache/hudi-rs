@@ -306,3 +306,94 @@ impl ObjectStore for GetFails {
         self.0.copy_opts(from, to, options).await
     }
 }
+
+/// Wraps a store in which a put the predicate matches lands a while after it
+/// is received, whether or not the caller still waits for it: a request an
+/// object store has received completes after its client stops waiting.
+pub(crate) struct LateLandingPutStore {
+    inner: Arc<dyn ObjectStore>,
+    lands_after: std::time::Duration,
+    matches: Box<dyn Fn(&Path) -> bool + Send + Sync>,
+}
+
+impl LateLandingPutStore {
+    pub(crate) fn new(
+        inner: Arc<dyn ObjectStore>,
+        lands_after: std::time::Duration,
+        matches: impl Fn(&Path) -> bool + Send + Sync + 'static,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            lands_after,
+            matches: Box::new(matches),
+        })
+    }
+}
+
+impl std::fmt::Debug for LateLandingPutStore {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(f, "LateLandingPutStore({:?})", self.lands_after)
+    }
+}
+
+impl Display for LateLandingPutStore {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(f, "LateLandingPutStore({})", self.inner)
+    }
+}
+
+#[async_trait]
+impl ObjectStore for LateLandingPutStore {
+    async fn put_opts(
+        &self,
+        location: &Path,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> Result<PutResult> {
+        if !(self.matches)(location) {
+            return self.inner.put_opts(location, payload, opts).await;
+        }
+        // On its own task, so that dropping this call does not stop the put.
+        let (inner, location, lands_after) =
+            (self.inner.clone(), location.clone(), self.lands_after);
+        let landing = tokio::spawn(async move {
+            tokio::time::sleep(lands_after).await;
+            inner.put_opts(&location, payload, opts).await
+        });
+        landing.await.map_err(|e| object_store::Error::Generic {
+            store: "LateLandingPutStore",
+            source: e.into(),
+        })?
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &Path,
+        opts: PutMultipartOptions,
+    ) -> Result<Box<dyn MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
+        self.inner.get_opts(location, options).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, Result<Path>>,
+    ) -> BoxStream<'static, Result<Path>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}

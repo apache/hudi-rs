@@ -83,6 +83,14 @@ lock ─► generate completion time ─► complete data instant
       bookkeeping: marker cleanup, timeline archival ─► unlock
 ```
 
+On an object store a commit's time is mostly its requests, so a write
+overlaps the ones that do not depend on each other:
+
+- The metadata partitions are updated together.
+
+`write/request_tests.rs` pins the requests one commit makes, by kind and
+target, and how many of them wait for each other.
+
 ### 3.1 Instants and time generation
 
 - `generate_instant_time` mints millisecond instants that are **monotonic

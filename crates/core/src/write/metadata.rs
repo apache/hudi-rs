@@ -532,17 +532,18 @@ pub async fn update_record_index(
         .filter(|&shard| !puts_by_shard[shard].is_empty() || !deletes_by_shard[shard].is_empty())
         .collect();
     // Building a shard's blocks (sorting its keys, encoding the HFile) is
-    // CPU-only, so up to one shard per core (and no more than `max_parallelism`)
-    // is built on the blocking pool while finished shards are written, in shard
-    // order, and released.
-    let mut builds = futures::stream::iter(shards)
+    // CPU-only and runs on the blocking pool, and each shard's log is put as
+    // soon as it is built, so the puts overlap: up to one shard per core (and
+    // no more than `max_parallelism`) is being built or written at once.
+    let mut writes = futures::stream::iter(shards)
         .map(|shard| {
             let puts = std::mem::take(&mut puts_by_shard[shard]);
             let deletes = std::mem::take(&mut deletes_by_shard[shard]);
             let payloads = payloads.clone();
             let schema_json = schema_json.clone();
-            let instant = instant.to_string();
-            tokio::task::spawn_blocking(move || -> Result<(usize, Vec<u8>, i64)> {
+            let block_instant = instant.to_string();
+            let build = tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, i64)> {
+                let instant = block_instant;
                 let mut cells: Vec<&(usize, String)> = puts.iter().flatten().collect();
                 // Stable: equal keys keep write order, and readers take the last.
                 cells.sort_by(|left, right| left.1.cmp(&right.1));
@@ -570,38 +571,52 @@ pub async fn update_record_index(
                     num_writes += deletes.len() as i64;
                     log_bytes.extend(crate::write::build_delete_log_block(&instant, &deletes, 0)?);
                 }
-                Ok((shard, log_bytes, num_writes))
-            })
+                Ok((log_bytes, num_writes))
+            });
+            async move {
+                let (log_bytes, num_writes) = build.await.map_err(|e| {
+                    crate::error::CoreError::Write(format!("record index shard build failed: {e}"))
+                })??;
+                if log_bytes.is_empty() {
+                    return Ok::<_, crate::error::CoreError>(None);
+                }
+                let file_id = record_index_file_id(shard);
+                let log_name = format!(".{file_id}_{instant}.log.1_0-0-0");
+                let log_rel = format!("record_index/{log_name}");
+                let log_size = log_bytes.len() as i64;
+                data_storage
+                    .put_file(&format!("{METADATA_BASE}/{log_rel}"), log_bytes)
+                    .await?;
+                Ok(Some(HoodieWriteStat {
+                    file_id: Some(file_id),
+                    path: Some(log_rel),
+                    log_files: Some(vec![log_name]),
+                    prev_commit: Some("null".to_string()),
+                    num_writes: Some(num_writes),
+                    total_write_bytes: Some(log_size),
+                    file_size_in_bytes: Some(log_size),
+                    partition_path: Some("record_index".to_string()),
+                    ..Default::default()
+                }))
+            }
         })
         .buffered(parallelism);
+    // In shard order, as the stream yields them. Every shard is awaited
+    // before a failure is reported, so no put is dropped while in flight.
     let mut stats = Vec::new();
-    while let Some(shard_build) = builds.next().await {
-        let (shard, log_bytes, num_writes) = shard_build.map_err(|e| {
-            crate::error::CoreError::Write(format!("record index shard build failed: {e}"))
-        })??;
-        if log_bytes.is_empty() {
-            continue;
+    let mut first_error = None;
+    while let Some(stat) = writes.next().await {
+        match stat {
+            Ok(stat) => stats.extend(stat),
+            Err(error) => {
+                first_error.get_or_insert(error);
+            }
         }
-        let file_id = record_index_file_id(shard);
-        let log_name = format!(".{file_id}_{instant}.log.1_0-0-0");
-        let log_rel = format!("record_index/{log_name}");
-        let log_size = log_bytes.len() as i64;
-        data_storage
-            .put_file(&format!("{METADATA_BASE}/{log_rel}"), log_bytes)
-            .await?;
-        stats.push(HoodieWriteStat {
-            file_id: Some(file_id),
-            path: Some(log_rel),
-            log_files: Some(vec![log_name]),
-            prev_commit: Some("null".to_string()),
-            num_writes: Some(num_writes),
-            total_write_bytes: Some(log_size),
-            file_size_in_bytes: Some(log_size),
-            partition_path: Some("record_index".to_string()),
-            ..Default::default()
-        });
     }
-    Ok(stats)
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(stats),
+    }
 }
 
 /// Record keys routed to one record index shard, each tagged with the index
@@ -1140,8 +1155,13 @@ pub async fn update_column_stats_partitions(
         }
     }
 
-    if !column_records.is_empty() {
-        let stats = write_stats_log_blocks(
+    // The partition_stats recompute reads the stats earlier commits stored,
+    // not the records written here, so the two partitions update together.
+    let write_column_stats = async {
+        if column_records.is_empty() {
+            return Ok(None);
+        }
+        write_stats_log_blocks(
             data_storage.as_ref(),
             instant,
             MetadataPartitionType::ColumnStats.partition_name(),
@@ -1153,16 +1173,13 @@ pub async fn update_column_stats_partitions(
             stats_version,
             codec,
         )
-        .await?;
-        out.insert(
-            MetadataPartitionType::ColumnStats
-                .partition_name()
-                .to_string(),
-            stats,
-        );
-    }
-
-    if is_partition_stats_enabled(table) {
+        .await
+        .map(Some)
+    };
+    let write_partition_stats = async {
+        if !is_partition_stats_enabled(table) {
+            return Ok(None);
+        }
         let partition_records = compute_partition_stats_records(
             table,
             updates,
@@ -1171,27 +1188,43 @@ pub async fn update_column_stats_partitions(
             replaced_files,
         )
         .await?;
-        if !partition_records.is_empty() {
-            let stats = write_stats_log_blocks(
-                data_storage.as_ref(),
-                instant,
-                MetadataPartitionType::PartitionStats.partition_name(),
-                "partition-stats-",
-                DEFAULT_PARTITION_STATS_NUM_FILE_GROUPS,
-                &partition_stats_file_id,
-                &partition_records,
-                false,
-                stats_version,
-                codec,
-            )
-            .await?;
-            out.insert(
-                MetadataPartitionType::PartitionStats
-                    .partition_name()
-                    .to_string(),
-                stats,
-            );
+        if partition_records.is_empty() {
+            return Ok(None);
         }
+        write_stats_log_blocks(
+            data_storage.as_ref(),
+            instant,
+            MetadataPartitionType::PartitionStats.partition_name(),
+            "partition-stats-",
+            DEFAULT_PARTITION_STATS_NUM_FILE_GROUPS,
+            &partition_stats_file_id,
+            &partition_records,
+            false,
+            stats_version,
+            codec,
+        )
+        .await
+        .map(Some)
+    };
+    // Both are awaited before a failure is reported, so no put is dropped
+    // while in flight.
+    let (column_stats, partition_stats) = futures::join!(write_column_stats, write_partition_stats);
+    let (column_stats, partition_stats) = (column_stats?, partition_stats?);
+    if let Some(stats) = column_stats {
+        out.insert(
+            MetadataPartitionType::ColumnStats
+                .partition_name()
+                .to_string(),
+            stats,
+        );
+    }
+    if let Some(stats) = partition_stats {
+        out.insert(
+            MetadataPartitionType::PartitionStats
+                .partition_name()
+                .to_string(),
+            stats,
+        );
     }
     Ok(out)
 }
@@ -1849,11 +1882,15 @@ async fn write_stats_log_blocks(
             .or_default()
             .push((key.clone(), bytes));
     }
-    let mut stats = Vec::new();
-    for (shard, entries) in by_shard {
+    // A file group's log holds only its own keys, so the groups are written
+    // together.
+    let schema_json = &schema_json;
+    // Every group is awaited before a failure is reported, so no put is
+    // dropped while in flight.
+    futures::future::join_all(by_shard.into_iter().map(|(shard, entries)| async move {
         let file_id = file_id_fn(shard);
         let num_writes = entries.len() as i64;
-        let hfile = write_metadata_hfile(entries, &schema_json, codec).await?;
+        let hfile = write_metadata_hfile(entries, schema_json, codec).await?;
         let block = LogFileWriter::write_log_block(
             BlockType::HfileData,
             HashMap::from([
@@ -1868,7 +1905,7 @@ async fn write_stats_log_blocks(
         data_storage
             .put_file(&format!("{METADATA_BASE}/{log_rel}"), block)
             .await?;
-        stats.push(HoodieWriteStat {
+        Ok(HoodieWriteStat {
             file_id: Some(file_id),
             path: Some(log_rel),
             log_files: Some(vec![log_name]),
@@ -1878,9 +1915,11 @@ async fn write_stats_log_blocks(
             file_size_in_bytes: Some(log_size),
             partition_path: Some(partition_name.to_string()),
             ..Default::default()
-        });
-    }
-    Ok(stats)
+        })
+    }))
+    .await
+    .into_iter()
+    .collect()
 }
 
 /// Write the MDT deltacommit for one data instant: requested + inflight fencing

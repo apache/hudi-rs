@@ -657,6 +657,136 @@ async fn test_rollback_deletes_orphan_mdt_logs_of_incomplete_mdt_commit() {
     }
 }
 
+/// A metadata update that fails while another metadata log put is in flight
+/// waits for that put before the write reports the failure. Dropped, the put
+/// can land after the next write's rollback has listed what to remove, and
+/// stay behind as a log of an instant with no metadata commit.
+#[tokio::test]
+async fn test_failed_metadata_update_leaves_no_put_in_flight() {
+    use crate::storage::fault::{FaultyPutStore, LateLandingPutStore, PutFault};
+    const LANDS_AFTER: std::time::Duration = std::time::Duration::from_millis(300);
+
+    // Each case delays one put and fails a sibling that runs beside it, after
+    // `fails_after` when the late put would otherwise not have started yet.
+    type Case = (
+        &'static str,
+        fn(&str) -> bool,
+        fn(&str) -> bool,
+        std::time::Duration,
+    );
+    let cases: [Case; 3] = [
+        (
+            "files log beside a failed record index log",
+            |path| path.contains(".hoodie/metadata/files/") && path.contains(".log."),
+            |path| path.contains(".hoodie/metadata/record_index/") && path.contains(".log."),
+            std::time::Duration::ZERO,
+        ),
+        (
+            "column_stats log beside a failed partition_stats log",
+            |path| path.contains(".hoodie/metadata/column_stats/") && path.contains(".log."),
+            |path| path.contains(".hoodie/metadata/partition_stats/") && path.contains(".log."),
+            std::time::Duration::ZERO,
+        ),
+        // Keys `a` and `c` route to record index shards 7 and 9.
+        (
+            "record index shard log beside a failed shard log",
+            |path| path.contains("/.record-index-0009-0_") && path.contains(".log."),
+            |path| path.contains("/.record-index-0007-0_") && path.contains(".log."),
+            std::time::Duration::from_millis(50),
+        ),
+    ];
+    for (case, lands_late, fails, fails_after) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let mut table = Table::create(uri)
+            .with_table_name("t")
+            .with_record_key_fields(["id"])
+            .with_partition_fields(["city"])
+            .with_ordering_fields(["ts"])
+            .create()
+            .await
+            .unwrap();
+        table
+            .append([batch(&[("a", "sf", 1, 10), ("b", "ny", 1, 20)])])
+            .await
+            .unwrap();
+
+        let storage = table.file_system_view.storage.clone();
+        let late = LateLandingPutStore::new(storage.object_store.clone(), LANDS_AFTER, move |p| {
+            lands_late(p.as_ref())
+        });
+        let store =
+            FaultyPutStore::new_for_any_put(late, PutFault::NotLanded, move |p| fails(p.as_ref()));
+        let outer: std::sync::Arc<dyn object_store::ObjectStore> = if fails_after.is_zero() {
+            store.clone()
+        } else {
+            LateLandingPutStore::new(store.clone(), fails_after, move |p| fails(p.as_ref()))
+        };
+        table.file_system_view.storage = crate::storage::Storage::new_with_object_store(
+            storage.base_url.as_ref().clone(),
+            outer,
+            storage.hudi_configs.clone(),
+        );
+        let before = mdt_log_files(dir.path());
+        let result = table
+            .upsert([batch(&[("a", "sf", 2, 11), ("c", "ny", 2, 30)])])
+            .await;
+        assert!(result.is_err(), "{case}: the faulted PUT must surface");
+        assert!(!store.is_armed(), "{case}: the faulted PUT was not hit");
+        assert!(
+            mdt_log_files(dir.path())
+                .iter()
+                .any(|path| !before.contains(path) && lands_late(&path.to_string_lossy())),
+            "{case}: the write failed before the late put landed"
+        );
+
+        // The retry rolls the failed write back at once.
+        let mut fresh = Table::new(uri).await.unwrap();
+        fresh.append([batch(&[("d", "ny", 3, 40)])]).await.unwrap();
+        // Long enough for a put the failed write dropped to land.
+        tokio::time::sleep(2 * LANDS_AFTER).await;
+
+        let metadata_timeline: Vec<String> =
+            std::fs::read_dir(dir.path().join(".hoodie/metadata/.hoodie/timeline"))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+                .collect();
+        let committed = |instant: &str| {
+            metadata_timeline
+                .iter()
+                .any(|name| name.starts_with(&format!("{instant}_")))
+        };
+        let pending: Vec<&String> = metadata_timeline
+            .iter()
+            .filter(|name| name.ends_with(".requested") || name.ends_with(".inflight"))
+            .filter(|name| !committed(name.split('.').next().unwrap()))
+            .collect();
+        assert!(
+            pending.is_empty(),
+            "{case}: pending metadata instants survived: {pending:?}"
+        );
+        // A metadata log is named `.{file id}_{instant}.log.{version}_{token}`.
+        let orphans: Vec<std::path::PathBuf> = mdt_log_files(dir.path())
+            .into_iter()
+            .filter(|path| {
+                let name = path.file_name().unwrap().to_string_lossy().to_string();
+                let instant = name
+                    .split(".log.")
+                    .next()
+                    .and_then(|stem| stem.rsplit('_').next())
+                    .unwrap()
+                    .to_string();
+                !committed(&instant)
+            })
+            .collect();
+        assert!(
+            orphans.is_empty(),
+            "{case}: metadata logs of an uncommitted instant survived: {orphans:?}"
+        );
+        assert_eq!(rows(&Table::new(uri).await.unwrap()).await, 3, "{case}");
+    }
+}
+
 /// A rollback that cannot delete the failed instant's fencing files fails the
 /// write that triggered it, as Java's rollback does, leaving the rollback
 /// pending; the next write resumes it rather than planning a second one.
@@ -745,4 +875,102 @@ async fn test_rollback_fence_delete_failure_fails_the_write() {
     }
     assert_eq!(completed_rollbacks(&timeline), 1);
     assert_eq!(rows(&Table::new(uri).await.unwrap()).await, 2);
+}
+
+/// A merge-on-read delete across many file groups holds no more encoded delete
+/// log blocks than the write task parallelism, and a failed log put still
+/// removes the delete logs that landed.
+#[tokio::test]
+async fn test_mor_delete_holds_at_most_parallelism_encoded_logs() {
+    use super::mor::encoded_delete_logs;
+    use crate::storage::fault::{FaultyPutStore, PutFault};
+    const GROUPS: usize = 8;
+
+    let cities: Vec<String> = (0..GROUPS).map(|i| format!("c{i}")).collect();
+    let keys: Vec<String> = (0..GROUPS).map(|i| format!("k{i}")).collect();
+    let rows_in = |ts: i64| -> Vec<(&str, &str, i64, i64)> {
+        (0..GROUPS)
+            .map(|i| (keys[i].as_str(), cities[i].as_str(), ts, i as i64))
+            .collect()
+    };
+    fn data_logs(dir: &std::path::Path) -> usize {
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| !path.ends_with(".hoodie"))
+            .map(|path| match path.is_dir() {
+                true => data_logs(&path),
+                false => path.to_string_lossy().contains(".log.") as usize,
+            })
+            .sum()
+    }
+    // Hold at most the parallelism, then fail one put with the rest drained.
+    for (parallelism, fail) in [(1, false), (3, false), (1, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        Table::create(uri)
+            .with_table_name("t")
+            .with_table_type(TableTypeValue::MergeOnRead)
+            .with_record_key_fields(["id"])
+            .with_partition_fields(["city"])
+            .with_ordering_fields(["ts"])
+            .create()
+            .await
+            .unwrap()
+            .append([batch(&rows_in(1))])
+            .await
+            .unwrap();
+        let mut table = Table::new_with_options(
+            uri,
+            [("hoodie.write.task.parallelism", parallelism.to_string())],
+        )
+        .await
+        .unwrap();
+        let store = if fail {
+            let storage = table.file_system_view.storage.clone();
+            let store = FaultyPutStore::new_for_any_put(
+                storage.object_store.clone(),
+                PutFault::NotLanded,
+                |path| path.as_ref().contains("c3/") && path.as_ref().contains(".log."),
+            );
+            table.file_system_view.storage = crate::storage::Storage::new_with_object_store(
+                storage.base_url.as_ref().clone(),
+                store.clone(),
+                storage.hudi_configs.clone(),
+            );
+            Some(store)
+        } else {
+            None
+        };
+        let logs_before = data_logs(dir.path());
+        encoded_delete_logs::take_peak();
+        let keys = (0..GROUPS).map(|i| crate::index::HoodieKey {
+            record_key: keys[i].clone(),
+            partition_path: format!("city={}", cities[i]),
+        });
+        let result = table.delete_keys(keys).await;
+        let peak = encoded_delete_logs::take_peak();
+        assert!(
+            (1..=parallelism).contains(&peak),
+            "parallelism {parallelism}: {peak} encoded logs held at once"
+        );
+        match store {
+            None => {
+                assert_eq!(result.unwrap().num_deletes, GROUPS);
+                assert_eq!(data_logs(dir.path()), logs_before + GROUPS);
+                assert_eq!(rows(&Table::new(uri).await.unwrap()).await, 0);
+            }
+            Some(store) => {
+                assert!(result.is_err(), "the failed delete log put must surface");
+                assert!(!store.is_armed(), "the delete log put was not faulted");
+                assert_eq!(
+                    data_logs(dir.path()),
+                    logs_before,
+                    "landed delete logs remain"
+                );
+            }
+        }
+    }
 }

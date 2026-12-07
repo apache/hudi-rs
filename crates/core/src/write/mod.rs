@@ -450,7 +450,7 @@ pub(crate) async fn post_complete_bookkeeping(
     storage: &Storage,
     instant: &str,
 ) -> Result<()> {
-    markers::delete_marker_dir(storage, instant).await;
+    markers::delete_written_markers(storage, instant).await;
     let (min_keep, max_keep) = archival::validated_keep_range(&table.hudi_configs)?;
     // Not held behind the latest MDT compaction as Java's archiver is: an
     // archived instant's MDT log blocks stay valid through its MDT
@@ -711,55 +711,74 @@ pub(crate) async fn complete_write(
     let codec = metadata::metadata_hfile_codec_for(table)?;
     let mut mdt_stats = HashMap::new();
     if table.is_metadata_table_enabled() {
-        let mdt_result = async {
-            if !updates.files.is_empty() {
-                mdt_stats.insert(
-                    "files".to_string(),
-                    metadata::update_files_partition_entries(
-                        storage.as_ref(),
-                        instant,
-                        &updates.files,
-                        codec,
-                    )
-                    .await?,
-                );
+        // Each partition's update reads and writes only its own partition, so
+        // the three run together.
+        let record_index_entries = std::mem::take(&mut updates.record_index);
+        let record_index_inserts = std::mem::take(&mut updates.record_index_inserts);
+        let files = async {
+            if updates.files.is_empty() {
+                return Ok(None);
             }
-            if crate::index::is_record_index_enabled(table)
-                && (!updates.record_index.is_empty() || !updates.record_index_inserts.is_empty())
+            metadata::update_files_partition_entries(
+                storage.as_ref(),
+                instant,
+                &updates.files,
+                codec,
+            )
+            .await
+            .map(Some)
+        };
+        let record_index = async {
+            if !crate::index::is_record_index_enabled(table)
+                || (record_index_entries.is_empty() && record_index_inserts.is_empty())
             {
-                let stats = metadata::update_record_index(
-                    storage.as_ref(),
-                    instant,
-                    std::mem::take(&mut updates.record_index),
-                    std::mem::take(&mut updates.record_index_inserts),
-                    write_task_parallelism(table),
-                    codec,
-                )
-                .await?;
-                if !stats.is_empty() {
-                    mdt_stats.insert("record_index".to_string(), stats);
+                return Ok(Vec::new());
+            }
+            metadata::update_record_index(
+                storage.as_ref(),
+                instant,
+                record_index_entries,
+                record_index_inserts,
+                write_task_parallelism(table),
+                codec,
+            )
+            .await
+        };
+        let column_stats = async {
+            if !metadata::is_column_stats_enabled(table) || updates.column_stats.is_empty() {
+                return Ok(HashMap::new());
+            }
+            metadata::update_column_stats_partitions(
+                table,
+                instant,
+                &updates.column_stats,
+                schema,
+                &updates.replaced_paths,
+                codec,
+            )
+            .await
+        };
+        // Every update is awaited before a failure is reported: a put that
+        // is dropped while in flight can still land, after the rollback of
+        // this write has listed what to remove.
+        let (files, record_index, column_stats) = futures::join!(files, record_index, column_stats);
+        let updated = (|| Ok::<_, CoreError>((files?, record_index?, column_stats?)))();
+        match updated {
+            Ok((files, record_index, column_stats)) => {
+                if let Some(files) = files {
+                    mdt_stats.insert("files".to_string(), files);
                 }
+                if !record_index.is_empty() {
+                    mdt_stats.insert("record_index".to_string(), record_index);
+                }
+                mdt_stats.extend(column_stats);
             }
-            if metadata::is_column_stats_enabled(table) && !updates.column_stats.is_empty() {
-                let stats = metadata::update_column_stats_partitions(
-                    table,
-                    instant,
-                    &updates.column_stats,
-                    schema,
-                    &updates.replaced_paths,
-                    codec,
-                )
-                .await?;
-                mdt_stats.extend(stats);
+            Err(error) => {
+                for path in written_paths {
+                    let _ = storage.delete_file(path).await;
+                }
+                return Err(error);
             }
-            Ok::<(), CoreError>(())
-        }
-        .await;
-        if let Err(error) = mdt_result {
-            for path in written_paths {
-                let _ = storage.delete_file(path).await;
-            }
-            return Err(error);
         }
     }
 
