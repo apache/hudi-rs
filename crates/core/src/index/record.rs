@@ -217,10 +217,11 @@ async fn lookup_as_of(
         hfile_whole_read_max_size(&table.hudi_configs)?.min(HFILE_WHOLE_READ_WITH_KEYS_MAX_SIZE);
 
     // Shards hold disjoint keys, so each is folded on its own and the maps
-    // are combined afterwards. The shards' whole-file log reads share the
-    // same bound, so one lookup has at most `concurrency` of them in flight.
+    // are combined afterwards.
     let concurrency = record_index_lookup_concurrency(&table.hudi_configs)?;
-    let log_reads = Arc::new(tokio::sync::Semaphore::new(concurrency));
+    // The same ceiling holds for the log files of all shards together, which
+    // are read whole.
+    let log_reads = Arc::new(tokio::sync::Semaphore::new(concurrency.max(1)));
     let range = range.map(Arc::new);
     let per_shard = bounded_in_order(&touched, concurrency, |(predicate, base, logs)| {
         let storage = storage.clone();

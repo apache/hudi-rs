@@ -144,7 +144,7 @@ pub struct LogFileScanner {
     key_predicate: Option<KeyPredicate>,
     /// How many log files to read at once. One by default.
     read_concurrency: usize,
-    /// Permits shared with other scanners; each log file is read holding one.
+    /// Permits shared with other scanners, one held per log file read.
     read_permits: Option<Arc<tokio::sync::Semaphore>>,
 }
 
@@ -172,8 +172,8 @@ impl LogFileScanner {
         self
     }
 
-    /// Read each log file holding one of `read_permits`, so the scanners that
-    /// share them read at most that many files at once between them.
+    /// Hold one of `read_permits` for each log file read, so that scanners
+    /// sharing them read no more files at once than it has permits.
     pub(crate) fn with_read_permits(mut self, read_permits: Arc<tokio::sync::Semaphore>) -> Self {
         self.read_permits = Some(read_permits);
         self
@@ -191,8 +191,8 @@ impl LogFileScanner {
             |path| async move {
                 let _permit = match &self.read_permits {
                     Some(permits) => Some(permits.acquire().await.map_err(|e| {
-                        crate::error::CoreError::LogFormatError(format!(
-                            "log read permits closed: {e}"
+                        crate::error::CoreError::ReadFileSliceError(format!(
+                            "log file read permits closed: {e}"
                         ))
                     })?),
                     None => None,
