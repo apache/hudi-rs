@@ -26,12 +26,13 @@ use crate::metadata::commit::HoodieCommitMetadata;
 use crate::metadata::replace_commit::HoodieReplaceCommitMetadata;
 use crate::storage::Storage;
 use crate::storage::file_metadata::FileMetadata;
-use crate::timeline::instant::Instant;
+use crate::timeline::instant::{Instant, State};
 use crate::timeline::selector::TimelineSelector;
+use bytes::Bytes;
 use log::debug;
 use serde_json::{Map, Value};
-use std::collections::HashSet;
-use std::sync::Arc;
+use std::collections::{HashSet, VecDeque};
+use std::sync::{Arc, Mutex};
 use url::Url;
 
 #[derive(Debug, Clone)]
@@ -39,6 +40,107 @@ pub struct TimelineLoader {
     hudi_configs: Arc<HudiConfigs>,
     storage: Arc<Storage>,
     layout: TimelineLayout,
+    /// Shared by the loader's clones, so by every clone of a table handle.
+    completed_instants: Arc<CompletedInstantFiles>,
+}
+
+/// How many completed instant files a loader keeps.
+const COMPLETED_INSTANT_FILES_KEPT: usize = 16;
+
+/// A completed instant file over this size is read each time it is needed.
+const COMPLETED_INSTANT_FILE_MAX_SIZE: usize = 4 * 1024 * 1024;
+
+/// The contents of the completed layout-2 instant files a loader read last, or
+/// was handed by the write that stored them, by path.
+///
+/// Such a file is created once, under a name that carries its completion
+/// time, and is never rewritten, so its contents hold for as long as it is
+/// listed.
+#[derive(Debug, Default)]
+struct CompletedInstantFiles {
+    /// Oldest first.
+    files: Mutex<VecDeque<(String, Bytes)>>,
+}
+
+impl CompletedInstantFiles {
+    fn get(&self, path: &str) -> Option<Bytes> {
+        let files = self
+            .files
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        files
+            .iter()
+            .find(|(cached, _)| cached == path)
+            .map(|(_, bytes)| bytes.clone())
+    }
+
+    fn keep(&self, path: String, bytes: Bytes) {
+        if bytes.len() > COMPLETED_INSTANT_FILE_MAX_SIZE {
+            return;
+        }
+        let mut files = self
+            .files
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if files.iter().any(|(cached, _)| *cached == path) {
+            return;
+        }
+        if files.len() == COMPLETED_INSTANT_FILES_KEPT {
+            files.pop_front();
+        }
+        files.push_back((path, bytes));
+    }
+}
+
+/// Whether `bytes` are an Avro object container file holding at least one
+/// data block, judged without decoding it: the header parses and the file
+/// ends with the header's sync marker, which closes every block. A file read
+/// before its writer closed it stops short of that marker.
+fn ends_a_whole_avro_block(bytes: &[u8]) -> bool {
+    /// An Avro `long`: a zigzag-encoded varint.
+    fn read_long(bytes: &[u8], pos: &mut usize) -> Option<i64> {
+        let mut value: u64 = 0;
+        for shift in (0..64).step_by(7) {
+            let byte = *bytes.get(*pos)?;
+            *pos += 1;
+            value |= u64::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                return Some((value >> 1) as i64 ^ -((value & 1) as i64));
+            }
+        }
+        None
+    }
+    if !bytes.starts_with(b"Obj\x01") {
+        return false;
+    }
+    let mut pos = 4;
+    // The metadata map: blocks of key and value byte strings, ending with an
+    // empty block. A negative count is followed by the block's size.
+    loop {
+        let Some(count) = read_long(bytes, &mut pos) else {
+            return false;
+        };
+        if count == 0 {
+            break;
+        }
+        if count < 0 && read_long(bytes, &mut pos).is_none() {
+            return false;
+        }
+        for _ in 0..count.unsigned_abs() * 2 {
+            let Some(len) = read_long(bytes, &mut pos).and_then(|len| usize::try_from(len).ok())
+            else {
+                return false;
+            };
+            match pos.checked_add(len) {
+                Some(end) if end <= bytes.len() => pos = end,
+                _ => return false,
+            }
+        }
+    }
+    match bytes.get(pos..pos + 16) {
+        Some(sync) => bytes.len() > pos + 16 && bytes.ends_with(sync),
+        None => false,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,6 +209,7 @@ impl TimelineLoader {
             hudi_configs,
             storage,
             layout: TimelineLayout::V1Active,
+            completed_instants: Arc::default(),
         }
     }
 
@@ -116,6 +219,7 @@ impl TimelineLoader {
             hudi_configs,
             storage,
             layout: TimelineLayout::V1Archived,
+            completed_instants: Arc::default(),
         }
     }
 
@@ -125,6 +229,7 @@ impl TimelineLoader {
             hudi_configs,
             storage,
             layout: TimelineLayout::V2Active,
+            completed_instants: Arc::default(),
         }
     }
 
@@ -134,6 +239,7 @@ impl TimelineLoader {
             hudi_configs,
             storage,
             layout: TimelineLayout::V2Archived,
+            completed_instants: Arc::default(),
         }
     }
 
@@ -408,18 +514,52 @@ impl TimelineLoader {
     /// plan is a different Avro record, so its reader needs the bytes rather
     /// than a decoded commit.
     pub(crate) async fn load_instant_bytes(&self, instant: &Instant) -> Result<Vec<u8>> {
-        let timeline_dir = self.get_timeline_dir();
-        let path = instant.relative_path_with_base(&timeline_dir)?;
-        Ok(self.storage.get_file_data(path.as_str()).await?.to_vec())
+        Ok(self.read_instant_file(instant).await?.to_vec())
+    }
+
+    /// Whether `instant`'s file can be kept: completed, and named with its
+    /// completion time as the layout-2 active timeline names it.
+    fn keeps_file_of(&self, instant: &Instant) -> bool {
+        matches!(self.layout, TimelineLayout::V2Active)
+            && instant.state == State::Completed
+            && instant.completion_timestamp.is_some()
+    }
+
+    /// The contents of `instant`'s file, read from storage unless kept.
+    ///
+    /// Read bytes are kept only when they end a whole Avro block: a store can
+    /// list a file before its writer has closed it, and a short read kept
+    /// would be served in place of the file for as long as it is listed.
+    async fn read_instant_file(&self, instant: &Instant) -> Result<Bytes> {
+        let path = instant.relative_path_with_base(&self.get_timeline_dir())?;
+        if !self.keeps_file_of(instant) {
+            return Ok(self.storage.get_file_data(path.as_str()).await?);
+        }
+        if let Some(bytes) = self.completed_instants.get(&path) {
+            return Ok(bytes);
+        }
+        let bytes = self.storage.get_file_data(path.as_str()).await?;
+        if bytes.len() <= COMPLETED_INSTANT_FILE_MAX_SIZE && ends_a_whole_avro_block(&bytes) {
+            self.completed_instants.keep(path, bytes.clone());
+        }
+        Ok(bytes)
+    }
+
+    /// Keep the contents a write stored as `instant`'s file, so that reading
+    /// the instant back does not fetch them.
+    pub(crate) fn keep_written_instant_file(&self, instant: &Instant, bytes: Bytes) -> Result<()> {
+        if self.keeps_file_of(instant) {
+            let path = instant.relative_path_with_base(&self.get_timeline_dir())?;
+            self.completed_instants.keep(path, bytes);
+        }
+        Ok(())
     }
 
     pub(crate) async fn load_instant_metadata(
         &self,
         instant: &Instant,
     ) -> Result<Map<String, Value>> {
-        let timeline_dir = self.get_timeline_dir();
-        let path = instant.relative_path_with_base(&timeline_dir)?;
-        let bytes = self.storage.get_file_data(path.as_str()).await?;
+        let bytes = self.read_instant_file(instant).await?;
 
         match self.layout {
             TimelineLayout::V1Active | TimelineLayout::V1Archived => {
@@ -444,9 +584,7 @@ impl TimelineLoader {
     /// Layout Version 1 (v6-v8): Return raw JSON bytes
     /// Layout Version 2 (v8+): Parse Avro and serialize to JSON
     pub(crate) async fn load_instant_metadata_as_json(&self, instant: &Instant) -> Result<String> {
-        let timeline_dir = self.get_timeline_dir();
-        let path = instant.relative_path_with_base(&timeline_dir)?;
-        let bytes = self.storage.get_file_data(path.as_str()).await?;
+        let bytes = self.read_instant_file(instant).await?;
 
         match self.layout {
             TimelineLayout::V1Active | TimelineLayout::V1Archived => {
@@ -652,6 +790,158 @@ mod tests {
             archived_loader.get_archived_timeline_dir(),
             format!("{HUDI_METADATA_DIR}/custom_timeline/custom_history")
         );
+    }
+
+    /// A layout-2 loader over a counting store, with one completed and one
+    /// requested instant file in its timeline.
+    fn commit_file() -> Vec<u8> {
+        HoodieCommitMetadata::default().to_avro_bytes().unwrap()
+    }
+
+    fn counted_layout_two_loader(
+        dir: &std::path::Path,
+    ) -> (
+        TimelineLoader,
+        Arc<crate::storage::counting::RequestCounts>,
+        Instant,
+        Instant,
+    ) {
+        use std::str::FromStr;
+        std::fs::create_dir_all(dir.join(".hoodie/timeline")).unwrap();
+        let completed = Instant::from_str("20240101000000000_20240101000001000.commit").unwrap();
+        let requested = Instant::from_str("20240102000000000.commit.requested").unwrap();
+        let timeline = dir.join(".hoodie/timeline");
+        std::fs::write(timeline.join(completed.file_name()), commit_file()).unwrap();
+        std::fs::write(timeline.join(requested.file_name()), "v1").unwrap();
+        let base_url = Url::from_directory_path(dir).unwrap();
+        let (storage, counts) =
+            crate::storage::counting::CountingObjectStore::local_storage(base_url.clone());
+        let configs = Arc::new(HudiConfigs::new([(
+            HudiTableConfig::BasePath.as_ref().to_string(),
+            base_url.to_string(),
+        )]));
+        let loader = TimelineLoader::new_layout_two_active(configs, storage);
+        (loader, counts, completed, requested)
+    }
+
+    #[tokio::test]
+    async fn test_load_instant_bytes_reads_a_completed_instant_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (loader, counts, completed, requested) = counted_layout_two_loader(dir.path());
+        let written = std::fs::read(
+            dir.path()
+                .join(".hoodie/timeline")
+                .join(completed.file_name()),
+        )
+        .unwrap();
+
+        for _ in 0..3 {
+            assert!(loader.load_instant_bytes(&completed).await.unwrap() == written);
+        }
+        assert_eq!(counts.gets(), 1);
+        // A clone shares what the loader has read.
+        let clone = loader.clone();
+        assert!(clone.load_instant_bytes(&completed).await.unwrap() == written);
+        assert_eq!(counts.gets(), 1);
+
+        // A pending instant's file may be replaced, so it is read every time.
+        for expected in ["v1", "v2"] {
+            let path = dir
+                .path()
+                .join(".hoodie/timeline")
+                .join(requested.file_name());
+            std::fs::write(path, expected).unwrap();
+            assert_eq!(
+                loader.load_instant_bytes(&requested).await.unwrap(),
+                expected.as_bytes()
+            );
+        }
+        assert_eq!(counts.gets(), 3);
+    }
+
+    /// A completed instant file read before its writer finished, empty, as a
+    /// bare header or cut short, is not kept: once the file is whole, the
+    /// same loader reads it from storage and keeps it then.
+    #[tokio::test]
+    async fn test_a_partial_completed_instant_file_is_not_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let (loader, counts, completed, _) = counted_layout_two_loader(dir.path());
+        let path = dir
+            .path()
+            .join(".hoodie/timeline")
+            .join(completed.file_name());
+        let whole = commit_file();
+        let schema = apache_avro::Schema::parse_str(r#""string""#).unwrap();
+        let header = apache_avro::Writer::new(&schema, Vec::new())
+            .into_inner()
+            .unwrap();
+        let partial: [&[u8]; 4] = [
+            &[],
+            &header,
+            &whole[..whole.len() / 2],
+            &whole[..whole.len() - 1],
+        ];
+        for (i, bytes) in partial.into_iter().enumerate() {
+            std::fs::write(&path, bytes).unwrap();
+            assert!(
+                loader.load_instant_metadata(&completed).await.is_err(),
+                "{i}"
+            );
+            assert!(
+                loader.load_instant_bytes(&completed).await.unwrap() == bytes,
+                "{i}"
+            );
+        }
+        assert_eq!(counts.gets(), 8);
+
+        std::fs::write(&path, &whole).unwrap();
+        for _ in 0..2 {
+            loader.load_instant_metadata(&completed).await.unwrap();
+        }
+        assert_eq!(counts.gets(), 9);
+    }
+
+    #[tokio::test]
+    async fn test_keep_written_instant_file_serves_the_read_back() {
+        use std::str::FromStr;
+        let dir = tempfile::tempdir().unwrap();
+        let (loader, counts, _, requested) = counted_layout_two_loader(dir.path());
+
+        let written = Instant::from_str("20240103000000000_20240103000001000.commit").unwrap();
+        loader
+            .keep_written_instant_file(&written, Bytes::from_static(b"written"))
+            .unwrap();
+        assert_eq!(
+            loader.load_instant_bytes(&written).await.unwrap(),
+            b"written"
+        );
+        assert_eq!(counts.gets(), 0);
+
+        // Only a completed instant is kept.
+        loader
+            .keep_written_instant_file(&requested, Bytes::from_static(b"kept?"))
+            .unwrap();
+        assert_eq!(loader.load_instant_bytes(&requested).await.unwrap(), b"v1");
+        assert_eq!(counts.gets(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_completed_instant_files_keep_the_newest_and_skip_large_ones() {
+        let files = CompletedInstantFiles::default();
+        for i in 0..=COMPLETED_INSTANT_FILES_KEPT {
+            files.keep(format!("instant-{i}"), Bytes::from(vec![i as u8]));
+        }
+        assert!(files.get("instant-0").is_none());
+        assert_eq!(files.get("instant-1").unwrap().as_ref(), [1]);
+        let newest = format!("instant-{COMPLETED_INSTANT_FILES_KEPT}");
+        assert!(files.get(&newest).is_some());
+
+        files.keep(
+            "large".to_string(),
+            Bytes::from(vec![0; COMPLETED_INSTANT_FILE_MAX_SIZE + 1]),
+        );
+        assert!(files.get("large").is_none());
+        assert!(files.get(&newest).is_some());
     }
 
     #[test]

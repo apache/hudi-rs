@@ -3445,7 +3445,9 @@ mod key_pushdown_tests {
     #[tokio::test]
     async fn an_admitted_read_matches_a_full_decode_then_filter() -> Result<()> {
         use crate::hfile::HFileBuilder;
-        let mut builder = HFileBuilder::new(256).with_compression(CompressionCodec::Gzip)?;
+        let mut builder = HFileBuilder::new(256)
+            .splitting_keys()
+            .with_compression(CompressionCodec::Gzip)?;
         for i in 0..400 {
             let key = format!("key-{i:04}");
             // Ten copies of one key span several 256-byte blocks.
@@ -3708,6 +3710,7 @@ mod key_pushdown_tests {
         // A cell is its key and value plus 21 bytes of framing, so this cuts a
         // block after every second cell.
         let mut builder = crate::hfile::HFileBuilder::new(2 * ("key-a".len() + "v00".len() + 21))
+            .splitting_keys()
             .with_compression(codec)
             .unwrap();
         for (key, value) in &cells {
