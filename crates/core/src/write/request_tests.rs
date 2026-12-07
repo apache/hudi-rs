@@ -640,3 +640,46 @@ async fn test_record_index_lookup_bounds_log_reads_in_flight() {
         }
     }
 }
+
+/// With the metadata table disabled, a copy-on-write delete lists the data
+/// files once to find its keys, and once more only when it rewrites a file
+/// group that holds one.
+#[tokio::test]
+async fn test_copy_on_write_delete_without_metadata_table_lists_data_files() {
+    let recording = record_all_storage_requests(DELAY);
+    let dir = tempfile::tempdir().unwrap();
+    let mut table = Table::create(dir.path().to_str().unwrap())
+        .with_table_name("t")
+        .with_table_type(TableTypeValue::CopyOnWrite)
+        .with_record_key_fields(["id"])
+        .with_ordering_fields(["ts"])
+        .with_metadata_table_enabled(false)
+        .create()
+        .await
+        .unwrap();
+    table.append([batch(&ids(0..100), 1)]).await.unwrap();
+    for (stored, deletes, lists) in [(false, 0, 1), (true, 5, 2)] {
+        let keys = if stored { ids(50..55) } else { ids(200..205) };
+        let start = std::time::Instant::now();
+        let result = table
+            .delete_keys(keys.into_iter().map(|record_key| HoodieKey {
+                record_key,
+                partition_path: String::new(),
+            }))
+            .await
+            .unwrap();
+        assert_eq!(result.num_deletes, deletes);
+        let requests: Vec<Request> = recording
+            .log
+            .all_requests()
+            .into_iter()
+            .filter(|r| r.start >= start)
+            .collect();
+        assert_eq!(
+            profile(&requests).get("LIST data file").copied(),
+            Some(lists),
+            "{}",
+            report("copy-on-write delete without metadata table", &requests)
+        );
+    }
+}
