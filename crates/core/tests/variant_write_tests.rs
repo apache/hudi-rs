@@ -21,6 +21,7 @@ mod fixture;
 use arrow_array::{Array, ArrayRef, BinaryArray, Int32Array, RecordBatch, StructArray};
 use arrow_schema::{DataType, Field};
 use hudi_core::config::table::TableTypeValue;
+use hudi_core::expr::variant::VariantScan;
 use hudi_core::table::{QueryType, ReadOptions, Table};
 use hudi_test::variant::variant_rows;
 use parquet::variant::{Variant, VariantArray, VariantType};
@@ -253,4 +254,197 @@ async fn append_to_spark_variant_table() {
         ]
     );
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn scalar_projection_reads_dense_and_residual_batches() {
+    use arrow_array::{cast::AsArray, types::Int64Type};
+    use futures::TryStreamExt;
+    use hudi_core::{expr::variant::TypedVariantPath, table::AppendOptions};
+    let dir = tempfile::tempdir().unwrap();
+    let mut table = Table::create(dir.path().to_str().unwrap())
+        .with_table_name("typed_paths")
+        .with_record_key_fields(["id"])
+        .create()
+        .await
+        .unwrap();
+    let options = AppendOptions {
+        variant_shredding: [(
+            "v".into(),
+            DataType::Struct(vec![Field::new("k", DataType::Int64, true)].into()),
+        )]
+        .into(),
+    };
+    for (ids, values) in [
+        (vec![1, 2], vec![Some(r#"{"k":3}"#), Some(r#"{"k":7}"#)]),
+        (vec![3, 4], vec![Some(r#"{"k":"other"}"#), None]),
+    ] {
+        table
+            .append_with([fixture::batch(ids, values)], options.clone())
+            .await
+            .unwrap();
+    }
+    let read = ReadOptions::new().with_filters([("id", ">", "1")]).unwrap();
+    let batches: Vec<_> = table
+        .read_stream_with_variant(
+            &read.clone().with_projection(["v"]),
+            VariantScan::default()
+                .with_projection("v", TypedVariantPath::new("k", DataType::Int64).unwrap()),
+        )
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    let mut got: Vec<_> = batches
+        .iter()
+        .flat_map(|b| b.column(0).as_primitive::<Int64Type>().iter())
+        .collect();
+    got.sort();
+    assert_eq!(got, [None, None, Some(7)]);
+    let batches: Vec<_> = table
+        .read_stream_with_variant(
+            &read.clone().with_projection(["v"]),
+            VariantScan::default()
+                .with_projection("v", TypedVariantPath::new("k", DataType::Utf8).unwrap()),
+        )
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    let mut got: Vec<_> = batches
+        .iter()
+        .flat_map(|b| b.column(0).as_string::<i32>().iter())
+        .collect();
+    got.sort();
+    assert_eq!(got, [None, None, Some("other")]);
+}
+
+#[tokio::test]
+async fn typed_path_filter_returns_expected_rows_across_layouts() {
+    use futures::TryStreamExt;
+    use hudi_core::expr::{filter::col, variant::VariantPredicate};
+    use hudi_core::table::AppendOptions;
+    let dir = tempfile::tempdir().unwrap();
+    let mut table = Table::create(dir.path().to_str().unwrap())
+        .with_table_name("mixed")
+        .with_record_key_fields(["id"])
+        .create()
+        .await
+        .unwrap();
+    let options = AppendOptions {
+        variant_shredding: [(
+            "v".into(),
+            DataType::Struct(vec![Field::new("k", DataType::Int64, true)].into()),
+        )]
+        .into(),
+    };
+    table
+        .append_with(
+            [fixture::batch(
+                vec![1, 2],
+                vec![Some(r#"{"k":1}"#), Some(r#"{"k":5}"#)],
+            )],
+            options.clone(),
+        )
+        .await
+        .unwrap();
+    table
+        .append_with(
+            [fixture::batch(
+                vec![3, 4],
+                vec![Some(r#"{"k":20}"#), Some(r#"{"k":"100"}"#)],
+            )],
+            options,
+        )
+        .await
+        .unwrap();
+    table
+        .append([fixture::batch(
+            vec![5, 6, 7, 8, 9],
+            vec![
+                Some(r#"{"k":100}"#),
+                None,
+                Some("null"),
+                Some("{}"),
+                Some(r#"{"k":"bad"}"#),
+            ],
+        )])
+        .await
+        .unwrap();
+    let predicate = VariantPredicate::new(col("v").eq("100"), "k", DataType::Int64).unwrap();
+    let ids = |batches: &[RecordBatch]| {
+        let mut result: Vec<_> = batches
+            .iter()
+            .flat_map(|b| {
+                b.column_by_name("id")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        result.sort();
+        result
+    };
+    for (predicate, expected) in [
+        (predicate, vec![5]),
+        (
+            VariantPredicate::new(col("v").eq("100"), "k", DataType::Utf8).unwrap(),
+            vec![4],
+        ),
+    ] {
+        let scan = VariantScan::default().with_predicate(predicate);
+        let options = ReadOptions::new().with_projection(["id"]);
+        assert_eq!(
+            ids(&table
+                .read_with_variant(&options, scan.clone())
+                .await
+                .unwrap()),
+            expected
+        );
+        let streamed: Vec<_> = table
+            .read_stream_with_variant(&options, scan.clone())
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(ids(&streamed), expected);
+        // A different projected type must still apply the original comparison.
+        let projected: Vec<_> = table
+            .read_stream_with_variant(
+                &options.clone().with_projection(["v"]),
+                scan.with_projection(
+                    "v",
+                    hudi_core::expr::variant::TypedVariantPath::new("k", DataType::Int64).unwrap(),
+                ),
+            )
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let values: Vec<_> = projected
+            .iter()
+            .flat_map(|b| {
+                use arrow_array::cast::AsArray;
+                b.column(0)
+                    .as_primitive::<arrow_array::types::Int64Type>()
+                    .iter()
+            })
+            .collect();
+        assert_eq!(
+            values,
+            if expected == [5] {
+                vec![Some(100)]
+            } else {
+                vec![None]
+            }
+        );
+    }
 }

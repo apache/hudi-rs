@@ -572,8 +572,30 @@ impl RecordIndexInfo {
 
 /// The record-index info of a payload through the generic Avro decoder; `None`
 /// when the payload carries none.
+///
+/// Decodes with an empty schemata list so `apache-avro` skips rebuilding a full
+/// `ResolvedSchema` per record: record-index payloads leave `ColumnStatsMetadata`
+/// null and do not visit its `Schema::Ref` wrappers. Falls back to
+/// `from_avro_datum` on `SchemaResolutionError` if a payload or writer schema
+/// reaches a named reference.
 fn read_record_index_info(schema: &Schema, bytes: &[u8]) -> Result<Option<RecordIndexInfo>> {
-    let value = apache_avro::from_avro_datum(schema, &mut &bytes[..], None)?;
+    let value =
+        match apache_avro::from_avro_datum_schemata(schema, Vec::new(), &mut &bytes[..], None) {
+            Ok(value) => value,
+            Err(err)
+                if matches!(
+                    err.details(),
+                    apache_avro::error::Details::SchemaResolutionError(_)
+                ) =>
+            {
+                apache_avro::from_avro_datum(schema, &mut &bytes[..], None)?
+            }
+            Err(err) => return Err(err.into()),
+        };
+    decode_record_index_value(value)
+}
+
+fn decode_record_index_value(value: Value) -> Result<Option<RecordIndexInfo>> {
     let Value::Record(fields) = value else {
         return Err(CoreError::MetadataTable(
             "record_index payload must be an Avro record".to_string(),
@@ -1523,9 +1545,8 @@ mod tests {
         assert_eq!(avro_key_field(&bytes), "");
     }
 
-    #[test]
-    fn encode_record_index_matches_generic_avro_encoding() {
-        let entries = [
+    fn sample_record_index_entries() -> [RecordIndexEntry; 4] {
+        [
             RecordIndexEntry {
                 record_key: "k".to_string(),
                 partition_path: String::new(),
@@ -1554,8 +1575,12 @@ mod tests {
                 instant_time_millis: -1,
                 is_deleted: false,
             },
-        ];
-        for entry in &entries {
+        ]
+    }
+
+    #[test]
+    fn encode_record_index_matches_generic_avro_encoding() {
+        for entry in &sample_record_index_entries() {
             let fast = encode_record_index_entry(entry).unwrap();
             let generic = encode_record_index_entry_generic(entry).unwrap();
             assert_eq!(fast, generic, "entry {entry:?}");
@@ -1958,6 +1983,451 @@ mod tests {
             decode_record_index_entry("k", &bytes, Some(&schema)).unwrap(),
             None
         );
+    }
+
+    // High/low bits of the RFC 4122 example UUID 3f2504e0-4f89-11d3-9a0c-0305e82c3301.
+    const RFC4122_HIGH: i64 = 0x3f2504e04f8911d3_u64 as i64;
+    const RFC4122_LOW: i64 = 0x9a0c0305e82c3301_u64 as i64;
+    const RFC4122_FILE_ID: &str = "3f2504e0-4f89-11d3-9a0c-0305e82c3301-0";
+
+    fn present(value: Value) -> Value {
+        Value::Union(1, Box::new(value))
+    }
+
+    fn decode_record_index_with_from_avro_datum(
+        key: &str,
+        bytes: &[u8],
+        schema: &Schema,
+    ) -> Result<Option<RecordIndexEntry>> {
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        let value = apache_avro::from_avro_datum(schema, &mut &bytes[..], None)?;
+        let info = decode_record_index_value(value)?;
+        Ok(info.map(|info| RecordIndexEntry {
+            record_key: key.to_string(),
+            ..info.into_location()
+        }))
+    }
+
+    /// The entry the generic decoder, which the direct read falls back to,
+    /// reads from `bytes`.
+    fn decode_record_index_generic(
+        key: &str,
+        bytes: &[u8],
+        schema: &Schema,
+    ) -> Result<Option<RecordIndexEntry>> {
+        let info = read_record_index_info(schema, bytes)?;
+        Ok(info.map(|info| RecordIndexEntry {
+            record_key: key.to_string(),
+            ..info.into_location()
+        }))
+    }
+
+    fn assert_empty_schemata_hits_ref(bytes: &[u8], schema: &Schema) {
+        let err = apache_avro::from_avro_datum_schemata(schema, Vec::new(), &mut &bytes[..], None)
+            .expect_err("empty schemata must fail when decoding a Schema::Ref");
+        assert!(
+            matches!(
+                err.details(),
+                apache_avro::error::Details::SchemaResolutionError(_)
+            ),
+            "expected SchemaResolutionError, got {err:?}"
+        );
+    }
+
+    fn rli_info_value(partition: &str, instant: i64) -> Value {
+        present(Value::Record(vec![
+            (
+                "partitionName".to_string(),
+                present(Value::String(partition.to_string())),
+            ),
+            (
+                "fileIdHighBits".to_string(),
+                present(Value::Long(RFC4122_HIGH)),
+            ),
+            (
+                "fileIdLowBits".to_string(),
+                present(Value::Long(RFC4122_LOW)),
+            ),
+            ("fileIndex".to_string(), present(Value::Int(0))),
+            ("fileId".to_string(), null_union()),
+            ("instantTime".to_string(), present(Value::Long(instant))),
+            ("fileIdEncoding".to_string(), Value::Int(0)),
+            ("position".to_string(), null_union()),
+        ]))
+    }
+
+    fn parse_mutated_metadata_schema(mutate: impl FnOnce(&mut serde_json::Value)) -> Schema {
+        let mut json: serde_json::Value =
+            serde_json::from_str(hoodie_metadata_schema_json().unwrap()).unwrap();
+        mutate(&mut json);
+        Schema::parse_str(&json.to_string()).unwrap()
+    }
+
+    fn schema_with_rli_ref() -> Schema {
+        parse_mutated_metadata_schema(|json| {
+            let fields = json["fields"].as_array_mut().unwrap();
+            let idx = fields
+                .iter()
+                .position(|f| f["name"] == "recordIndexMetadata")
+                .unwrap();
+            let rli_record = fields[idx]["type"][1].clone();
+            fields[idx]["type"] =
+                serde_json::json!(["null", "org.apache.hudi.avro.model.HoodieRecordIndexInfo"]);
+            fields.insert(
+                idx,
+                serde_json::json!({
+                    "name": "rliDefinition",
+                    "type": ["null", rli_record],
+                    "default": null
+                }),
+            );
+        })
+    }
+
+    /// Regression test for the empty-schemata fast path: when an unvisited
+    /// branch (`ColumnStatsMetadata`) holds an external `Schema::Ref`,
+    /// `from_avro_datum` fails while building `ResolvedSchema`, whereas
+    /// `decode_record_index_entry` succeeds without resolving the full schema.
+    #[test]
+    fn decode_record_index_skips_schema_resolution_on_fast_path() {
+        let external_stats = r#"{
+            "namespace": "org.apache.hudi.avro.model",
+            "type": "record",
+            "name": "ExternalColumnStats",
+            "fields": [{"name": "unused", "type": "boolean"}]
+        }"#;
+        let mut json: serde_json::Value =
+            serde_json::from_str(hoodie_metadata_schema_json().unwrap()).unwrap();
+        json["fields"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|f| f["name"] == "ColumnStatsMetadata")
+            .unwrap()["type"] =
+            serde_json::json!(["null", "org.apache.hudi.avro.model.ExternalColumnStats"]);
+        let schemas = Schema::parse_list([external_stats, &json.to_string()]).unwrap();
+        let schema_with_external_ref = &schemas[1];
+
+        let entry = &sample_record_index_entries()[0];
+        let bytes = encode_record_index_entry(entry).unwrap();
+
+        let err = apache_avro::from_avro_datum(schema_with_external_ref, &mut &bytes[..], None)
+            .expect_err("from_avro_datum must fail resolving external Schema::Ref");
+        assert!(
+            matches!(
+                err.details(),
+                apache_avro::error::Details::SchemaResolutionError(_)
+            ),
+            "expected SchemaResolutionError, got {err:?}"
+        );
+
+        let got = decode_record_index_entry("k", &bytes, Some(schema_with_external_ref)).unwrap();
+        assert_eq!(got.as_ref(), Some(entry));
+    }
+
+    /// Standard record-index shapes and tombstones decode on the empty-schemata
+    /// path and match `from_avro_datum`.
+    #[test]
+    fn decode_record_index_matches_from_avro_datum_on_standard_and_tombstone_entries() {
+        let schema = metadata_schema().unwrap();
+        for entry in &sample_record_index_entries() {
+            let bytes = encode_record_index_entry(entry).unwrap();
+            assert!(
+                apache_avro::from_avro_datum_schemata(schema, Vec::new(), &mut &bytes[..], None)
+                    .is_ok(),
+                "standard record-index payload should not hit Schema::Ref"
+            );
+            let expected = decode_record_index_with_from_avro_datum("k", &bytes, schema).unwrap();
+            assert_eq!(
+                decode_record_index_entry("k", &bytes, Some(schema)).unwrap(),
+                expected
+            );
+            assert_eq!(
+                decode_record_index_entry("k", &bytes, None).unwrap(),
+                expected
+            );
+        }
+
+        assert_eq!(decode_record_index_entry("k", &[], None).unwrap(), None);
+        assert_eq!(
+            decode_record_index_entry("k", &[], Some(schema)).unwrap(),
+            None
+        );
+        let null_rli = encode_metadata_record(vec![
+            ("key".to_string(), Value::String(String::new())),
+            (
+                "type".to_string(),
+                Value::Int(MetadataRecordType::RecordIndex as i32),
+            ),
+            ("filesystemMetadata".to_string(), null_union()),
+            ("BloomFilterMetadata".to_string(), null_union()),
+            ("ColumnStatsMetadata".to_string(), null_union()),
+            ("recordIndexMetadata".to_string(), null_union()),
+            ("SecondaryIndexMetadata".to_string(), null_union()),
+        ])
+        .unwrap();
+        assert!(
+            apache_avro::from_avro_datum_schemata(schema, Vec::new(), &mut &null_rli[..], None)
+                .is_ok()
+        );
+        assert_eq!(
+            decode_record_index_entry("k", &null_rli, Some(schema)).unwrap(),
+            None
+        );
+    }
+
+    /// An older writer schema omitting `position` and `SecondaryIndexMetadata`
+    /// decodes on the empty-schemata path and matches `from_avro_datum`.
+    #[test]
+    fn decode_record_index_matches_from_avro_datum_on_older_writer_schema() {
+        let older_schema = parse_mutated_metadata_schema(|json| {
+            let fields = json["fields"].as_array_mut().unwrap();
+            fields.retain(|f| f["name"] != "SecondaryIndexMetadata");
+            let rli = fields
+                .iter_mut()
+                .find(|f| f["name"] == "recordIndexMetadata")
+                .unwrap()["type"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|t| t["name"] == "HoodieRecordIndexInfo")
+                .unwrap()["fields"]
+                .as_array_mut()
+                .unwrap();
+            rli.retain(|f| f["name"] != "position");
+        });
+        let older_fields: Vec<(String, Value)> = MetaField::field_names()
+            .into_iter()
+            .map(|name| (name.to_string(), null_union()))
+            .chain([
+                ("key".to_string(), Value::String(String::new())),
+                (
+                    "type".to_string(),
+                    Value::Int(MetadataRecordType::RecordIndex as i32),
+                ),
+                ("filesystemMetadata".to_string(), null_union()),
+                ("BloomFilterMetadata".to_string(), null_union()),
+                ("ColumnStatsMetadata".to_string(), null_union()),
+                (
+                    "recordIndexMetadata".to_string(),
+                    present(Value::Record(vec![
+                        (
+                            "partitionName".to_string(),
+                            present(Value::String("p=1".to_string())),
+                        ),
+                        (
+                            "fileIdHighBits".to_string(),
+                            present(Value::Long(RFC4122_HIGH)),
+                        ),
+                        (
+                            "fileIdLowBits".to_string(),
+                            present(Value::Long(RFC4122_LOW)),
+                        ),
+                        ("fileIndex".to_string(), present(Value::Int(0))),
+                        ("fileId".to_string(), null_union()),
+                        ("instantTime".to_string(), present(Value::Long(123))),
+                        ("fileIdEncoding".to_string(), Value::Int(0)),
+                    ])),
+                ),
+            ])
+            .collect();
+        let older_bytes =
+            apache_avro::to_avro_datum(&older_schema, Value::Record(older_fields)).unwrap();
+        assert!(
+            apache_avro::from_avro_datum_schemata(
+                &older_schema,
+                Vec::new(),
+                &mut &older_bytes[..],
+                None,
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            decode_record_index_entry("k", &older_bytes, Some(&older_schema)).unwrap(),
+            decode_record_index_with_from_avro_datum("k", &older_bytes, &older_schema).unwrap()
+        );
+    }
+
+    /// A populated `ColumnStatsMetadata.maxValue` traverses a `Schema::Ref`
+    /// wrapper (defined inline on `minValue`), so empty-schemata decode fails
+    /// with `SchemaResolutionError` and the generic decoder must fall back to
+    /// `from_avro_datum` from the start of the slice.
+    #[test]
+    fn decode_record_index_falls_back_on_populated_column_stats_max_value() {
+        let schema = metadata_schema().unwrap();
+        let stats_bytes = encode_column_stats(
+            &ColumnStatsMetadata {
+                file_name: "f.parquet".to_string(),
+                column_name: "id".to_string(),
+                min_value: Some(ColumnStatValue::Long(1)),
+                max_value: Some(ColumnStatValue::Long(10)),
+                value_count: 10,
+                null_count: 0,
+                total_size: 100,
+                total_uncompressed_size: 200,
+                is_deleted: false,
+                is_tight_bound: false,
+                decoded_value_type_ordinal: None,
+            },
+            StatsIndexVersion::V2,
+        )
+        .unwrap();
+        assert_empty_schemata_hits_ref(&stats_bytes, schema);
+        let expected = decode_record_index_with_from_avro_datum("k", &stats_bytes, schema).unwrap();
+        assert_eq!(
+            decode_record_index_generic("k", &stats_bytes, schema).unwrap(),
+            expected
+        );
+        assert_eq!(
+            decode_record_index_entry("k", &stats_bytes, Some(schema)).unwrap(),
+            expected
+        );
+        assert_eq!(
+            decode_record_index_entry("k", &stats_bytes, Some(schema)).unwrap(),
+            None
+        );
+
+        // Also carry a populated recordIndexMetadata after ColumnStatsMetadata
+        // to prove the fallback rewinds the input slice and decodes the entry.
+        let Value::Record(mut mixed_fields) =
+            apache_avro::from_avro_datum(schema, &mut &stats_bytes[..], None).unwrap()
+        else {
+            panic!("expected record");
+        };
+        for (name, val) in &mut mixed_fields {
+            if name == "recordIndexMetadata" {
+                *val = rli_info_value("city=sf", 12_345);
+            }
+        }
+        let mixed_bytes = apache_avro::to_avro_datum(schema, Value::Record(mixed_fields)).unwrap();
+        assert_empty_schemata_hits_ref(&mixed_bytes, schema);
+        let expected = decode_record_index_with_from_avro_datum("k", &mixed_bytes, schema).unwrap();
+        assert_eq!(
+            decode_record_index_generic("k", &mixed_bytes, schema).unwrap(),
+            expected
+        );
+        let got = decode_record_index_entry("k", &mixed_bytes, Some(schema)).unwrap();
+        assert_eq!(got, expected);
+        let entry = got.expect("mixed payload carries a recordIndexMetadata entry");
+        assert_eq!(entry.file_id, RFC4122_FILE_ID);
+        assert_eq!(entry.partition_path, "city=sf");
+        assert_eq!(entry.instant_time_millis, 12_345);
+    }
+
+    /// When a container writer schema references `HoodieRecordIndexInfo` via an
+    /// explicit `Schema::Ref`, empty-schemata decode returns
+    /// `SchemaResolutionError` and the generic decoder must fall back to
+    /// `from_avro_datum`.
+    #[test]
+    fn decode_record_index_falls_back_on_explicit_schema_ref() {
+        let ref_schema = schema_with_rli_ref();
+        let fields: Vec<(String, Value)> = MetaField::field_names()
+            .into_iter()
+            .map(|name| (name.to_string(), null_union()))
+            .chain([
+                ("key".to_string(), Value::String(String::new())),
+                (
+                    "type".to_string(),
+                    Value::Int(MetadataRecordType::RecordIndex as i32),
+                ),
+                ("filesystemMetadata".to_string(), null_union()),
+                ("BloomFilterMetadata".to_string(), null_union()),
+                ("ColumnStatsMetadata".to_string(), null_union()),
+                ("rliDefinition".to_string(), null_union()),
+                (
+                    "recordIndexMetadata".to_string(),
+                    rli_info_value("city=nyc", 99),
+                ),
+                ("SecondaryIndexMetadata".to_string(), null_union()),
+            ])
+            .collect();
+        let bytes = apache_avro::to_avro_datum(&ref_schema, Value::Record(fields)).unwrap();
+        assert_empty_schemata_hits_ref(&bytes, &ref_schema);
+        let expected = decode_record_index_with_from_avro_datum("k", &bytes, &ref_schema).unwrap();
+        assert_eq!(
+            decode_record_index_generic("k", &bytes, &ref_schema).unwrap(),
+            expected
+        );
+        let got = decode_record_index_entry("k", &bytes, Some(&ref_schema)).unwrap();
+        assert_eq!(got, expected);
+        let entry = got.expect("ref writer schema payload carries a recordIndexMetadata entry");
+        assert_eq!(entry.file_id, RFC4122_FILE_ID);
+        assert_eq!(entry.partition_path, "city=nyc");
+        assert_eq!(entry.instant_time_millis, 99);
+    }
+
+    /// Spark-compacted record-index HFile fixture: every record decodes via the
+    /// empty-schemata path without fallback and matches `from_avro_datum`.
+    #[test]
+    fn decode_record_index_spark_hfile_matches_from_avro_datum() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
+            "../test/data/metadata_multi_block_hfile/record-index-0009-0_10-71-248_20260830075534042.hfile",
+        );
+        let mut reader = crate::hfile::HFileReader::new(std::fs::read(&path).unwrap()).unwrap();
+        let schema = reader
+            .get_avro_schema()
+            .unwrap()
+            .expect("fixture HFile embeds a writer schema")
+            .clone();
+        let records = reader.collect_records().unwrap();
+        assert!(!records.is_empty());
+        for rec in &records {
+            let key = rec.key_as_str().unwrap();
+            let bytes = rec.value();
+            assert!(
+                apache_avro::from_avro_datum_schemata(&schema, Vec::new(), &mut &bytes[..], None)
+                    .is_ok(),
+                "Spark record-index entry {key} should decode on the empty-schemata path"
+            );
+            let expected = decode_record_index_with_from_avro_datum(key, bytes, &schema).unwrap();
+            let got = decode_record_index_entry(key, bytes, Some(&schema)).unwrap();
+            assert_eq!(got, expected, "key {key}");
+        }
+    }
+
+    /// Decode errors are propagated rather than swallowed: both a direct
+    /// non-`SchemaResolutionError` failure on the empty-schemata path and a
+    /// truncated payload encountered after falling back on `Schema::Ref`.
+    #[test]
+    fn decode_record_index_propagates_decode_errors() {
+        let schema = metadata_schema().unwrap();
+        // Union branch 7 (zig-zag 14) is out of range for the first `[null, string]` meta field.
+        let bad_branch = [14u8];
+        let fast_err =
+            apache_avro::from_avro_datum_schemata(schema, Vec::new(), &mut &bad_branch[..], None)
+                .expect_err("illegal union branch must fail");
+        assert!(!matches!(
+            fast_err.details(),
+            apache_avro::error::Details::SchemaResolutionError(_)
+        ));
+        assert!(matches!(
+            decode_record_index_entry("k", &bad_branch, Some(schema)),
+            Err(CoreError::AvroError(_))
+        ));
+
+        // Hits Schema::Ref on `recordIndexMetadata` (triggering fallback), then
+        // fails inside `from_avro_datum` on a truncated varint for `fileIdHighBits`.
+        let ref_schema = schema_with_rli_ref();
+        let truncated_after_ref = [
+            0u8, 0, 0, 0, 0,  // five null _hoodie_* meta fields
+            0,  // empty key
+            10, // type = 5 (zig-zag 10)
+            0, 0, 0, 0,    // null fs/bloom/colstats/rliDefinition unions
+            2,    // recordIndexMetadata union branch 1 (Schema::Ref)
+            0,    // partitionName = null
+            2,    // fileIdHighBits union branch 1
+            0x80, // truncated varint
+        ];
+        assert_empty_schemata_hits_ref(&truncated_after_ref, &ref_schema);
+        assert!(
+            apache_avro::from_avro_datum(&ref_schema, &mut &truncated_after_ref[..], None).is_err()
+        );
+        assert!(matches!(
+            decode_record_index_entry("k", &truncated_after_ref, Some(&ref_schema)),
+            Err(CoreError::AvroError(_))
+        ));
     }
 
     /// V1 (tv8) and V2 (tv9) encodings must both decode back to the same
