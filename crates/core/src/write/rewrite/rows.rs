@@ -390,6 +390,15 @@ pub(super) fn deduplicate_last_by_key(
 }
 
 pub(super) fn string_values(batch: &RecordBatch, field: &str) -> Result<Vec<String>> {
+    Ok(string_column(batch, field)?
+        .iter()
+        .flatten()
+        .map(str::to_string)
+        .collect())
+}
+
+/// The Utf8 column `field` of `batch`, which must hold no null.
+pub(super) fn string_column<'a>(batch: &'a RecordBatch, field: &str) -> Result<&'a StringArray> {
     let array = batch
         .column_by_name(field)
         .ok_or_else(|| CoreError::Schema(format!("field '{field}' is missing")))?;
@@ -397,14 +406,10 @@ pub(super) fn string_values(batch: &RecordBatch, field: &str) -> Result<Vec<Stri
         .as_any()
         .downcast_ref::<StringArray>()
         .ok_or_else(|| CoreError::Unsupported(format!("field '{field}' must be Utf8")))?;
-    array
-        .iter()
-        .map(|value| {
-            value
-                .map(str::to_string)
-                .ok_or_else(|| CoreError::Write(format!("field '{field}' cannot be null")))
-        })
-        .collect()
+    if array.null_count() > 0 {
+        return Err(CoreError::Write(format!("field '{field}' cannot be null")));
+    }
+    Ok(array)
 }
 
 pub(super) fn take_batch(batch: &RecordBatch, indices: &[u32]) -> Result<RecordBatch> {
