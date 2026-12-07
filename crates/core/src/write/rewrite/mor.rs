@@ -349,7 +349,9 @@ pub(super) async fn mor_upsert_batches(
             &log_name,
         ));
     }
-    crate::write::markers::write_markers(storage.as_ref(), &instant, &planned_markers).await?;
+    // Stored while the files are prepared and encoded; each put waits for them.
+    let markers =
+        crate::write::markers::MarkersGate::new(storage.clone(), instant.clone(), planned_markers);
 
     let mut stats = Vec::new();
     let mut written_paths = Vec::<String>::new();
@@ -381,6 +383,7 @@ pub(super) async fn mor_upsert_batches(
         // evicted row may carry a higher ordering value than the mover.
         let content = crate::write::build_delete_log_block(&instant, &pairs, 0)?;
         let size = content.len() as i64;
+        markers.stored().await?;
         storage.put_file(&log_file, content).await?;
         written_paths.push(log_file.clone());
         files_mdt.push((partition_path.clone(), log_name.clone(), size, false));
@@ -417,6 +420,16 @@ pub(super) async fn mor_upsert_batches(
         let base_file_path = relative_data_path(partition_path, file_name);
         insert_prepared.push((index, prepared, base_file_path));
     }
+    // Each file task reports its file once encoded, for the metadata updates.
+    let mut encoded = Vec::new();
+    let mut before_put = || {
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        encoded.push(receiver);
+        Some(crate::write::BeforePut {
+            markers: markers.clone(),
+            encoded: Some(sender),
+        })
+    };
     let insert_tasks: Vec<
         futures::future::BoxFuture<'static, Result<crate::write::FileTaskOutput>>,
     > = insert_prepared
@@ -429,6 +442,7 @@ pub(super) async fn mor_upsert_batches(
                 prepared.clone(),
                 path.clone(),
                 collect_ranges,
+                before_put(),
             )
         })
         .collect();
@@ -491,6 +505,7 @@ pub(super) async fn mor_upsert_batches(
                 instant.clone(),
                 schema_json,
                 collect_ranges,
+                before_put(),
             ))
         })
         .collect::<Result<Vec<_>>>()?;
@@ -498,37 +513,87 @@ pub(super) async fn mor_upsert_batches(
     let num_insert_tasks = insert_tasks.len();
     let mut file_tasks = insert_tasks;
     file_tasks.extend(log_write_tasks);
-    let mut insert_results = crate::write::run_write_tasks(file_tasks, parallelism).await;
+    // The metadata partitions are updated while the files are put, once
+    // every file is encoded: the updates need only the files' sizes and
+    // column ranges, and the metadata delta commit, completed after both,
+    // keeps them from readers till then.
+    let schema = incoming.schema();
+    let metadata_commit_fenced = crate::write::metadata::fences_metadata_commit_with_instant(table);
+    let updated = async {
+        let mut outputs = Vec::with_capacity(encoded.len());
+        for receiver in encoded {
+            // A task that failed before encoding its file reports why itself.
+            let Ok(output) = receiver.await else {
+                return None;
+            };
+            outputs.push(output);
+        }
+        let (insert_outputs, log_outputs) = outputs.split_at(insert_prepared.len());
+        for ((index, _, _), output) in insert_prepared.iter().zip(insert_outputs) {
+            let (partition_path, file_id, file_name, insert_indices) = &new_group_inserts[*index];
+            if let Some(ranges) = &output.ranges {
+                stats_updates.push(crate::write::metadata::StatsFileUpdate {
+                    partition_path: partition_path.clone(),
+                    file_name: file_name.clone(),
+                    ranges: ranges.clone(),
+                });
+            }
+            files_mdt.push((
+                partition_path.clone(),
+                file_name.clone(),
+                output.size,
+                false,
+            ));
+            rli_entries.extend(insert_indices.iter().map(|row| {
+                let key = &tagged_keys[*row as usize];
+                RecordIndexEntry {
+                    record_key: key.record_key.clone(),
+                    partition_path: partition_path.clone(),
+                    file_id: file_id.clone(),
+                    instant_time_millis,
+                    is_deleted: false,
+                }
+            }));
+        }
+        for (plan, output) in log_plans.iter().zip(log_outputs) {
+            // Java HoodieAppendHandle collects column ranges for log
+            // appends; keyed by the log file name in column_stats.
+            if let Some(ranges) = &output.ranges {
+                stats_updates.push(crate::write::metadata::StatsFileUpdate {
+                    partition_path: plan.partition_path.clone(),
+                    file_name: plan.log_name.clone(),
+                    ranges: ranges.clone(),
+                });
+            }
+            files_mdt.push((
+                plan.partition_path.clone(),
+                plan.log_name.clone(),
+                output.size,
+                false,
+            ));
+        }
+        let updates = crate::write::MetadataTableUpdates {
+            files: files_mdt,
+            record_index: std::mem::take(&mut rli_entries),
+            record_index_inserts: Vec::new(),
+            column_stats: std::mem::take(&mut stats_updates),
+            replaced_paths: Vec::new(),
+            metadata_commit_fenced,
+        };
+        Some(crate::write::update_metadata_table(table, &instant, schema.as_ref(), updates).await)
+    };
+    let (stored, mut insert_results, updated) = futures::join!(
+        markers.finish(),
+        crate::write::run_write_tasks(file_tasks, parallelism),
+        updated
+    );
     let log_results = insert_results.split_off(num_insert_tasks);
-    let mut first_error = None;
+    let mut first_error = stored.err();
     for ((index, _, path), result) in insert_prepared.iter().zip(insert_results) {
         let (partition_path, file_id, file_name, insert_indices) = &new_group_inserts[*index];
         match result {
             Ok(output) => {
                 written_paths.push(path.clone());
-                if let Some(ranges) = output.ranges {
-                    stats_updates.push(crate::write::metadata::StatsFileUpdate {
-                        partition_path: partition_path.clone(),
-                        file_name: file_name.clone(),
-                        ranges,
-                    });
-                }
-                files_mdt.push((
-                    partition_path.clone(),
-                    file_name.clone(),
-                    output.size,
-                    false,
-                ));
-                rli_entries.extend(insert_indices.iter().map(|row| {
-                    let key = &tagged_keys[*row as usize];
-                    RecordIndexEntry {
-                        record_key: key.record_key.clone(),
-                        partition_path: partition_path.clone(),
-                        file_id: file_id.clone(),
-                        instant_time_millis,
-                        is_deleted: false,
-                    }
-                }));
                 stats.push(HoodieWriteStat {
                     file_id: Some(file_id.clone()),
                     path: Some(path.clone()),
@@ -554,21 +619,6 @@ pub(super) async fn mor_upsert_batches(
         match result {
             Ok(output) => {
                 written_paths.push(plan.log_file.clone());
-                // Java HoodieAppendHandle collects column ranges for log
-                // appends; keyed by the log file name in column_stats.
-                if let Some(ranges) = output.ranges {
-                    stats_updates.push(crate::write::metadata::StatsFileUpdate {
-                        partition_path: plan.partition_path.clone(),
-                        file_name: plan.log_name.clone(),
-                        ranges,
-                    });
-                }
-                files_mdt.push((
-                    plan.partition_path.clone(),
-                    plan.log_name.clone(),
-                    output.size,
-                    false,
-                ));
                 let total = plan.update_count as i64;
                 stats.push(HoodieWriteStat {
                     file_id: Some(plan.file_id.clone()),
@@ -595,35 +645,35 @@ pub(super) async fn mor_upsert_batches(
             }
         }
     }
-    if let Some(error) = first_error {
-        for path in &written_paths {
-            let _ = storage.delete_file(path).await;
+    let updated = match (updated, first_error) {
+        (Some(Ok(updated)), None) => Ok(updated),
+        (_, Some(error)) | (Some(Err(error)), None) => Err(error),
+        (None, None) => Err(CoreError::Write(
+            "a file task ended without encoding its file".to_string(),
+        )),
+    };
+    let updated = match updated {
+        Ok(updated) => updated,
+        Err(error) => {
+            for path in &written_paths {
+                let _ = storage.delete_file(path).await;
+            }
+            return Err(error);
         }
-        return Err(error);
-    }
+    };
     let commit_bytes = crate::write::commit_metadata_bytes(
         table,
         "UPSERT",
         crate::write::stats_by_partition(stats),
         None,
-        incoming.schema().as_ref(),
+        schema.as_ref(),
     )?;
-    let completed = crate::write::complete_write(
+    let completed = crate::write::complete_updated_write(
         table,
         &instant,
         Action::DeltaCommit,
         commit_bytes,
-        incoming.schema().as_ref(),
-        crate::write::MetadataTableUpdates {
-            files: files_mdt,
-            record_index: rli_entries,
-            record_index_inserts: Vec::new(),
-            column_stats: stats_updates,
-            replaced_paths: Vec::new(),
-            metadata_commit_fenced: crate::write::metadata::fences_metadata_commit_with_instant(
-                table,
-            ),
-        },
+        updated,
         &written_paths,
     )
     .await?;
@@ -746,7 +796,9 @@ async fn mor_delete_copies(
             &log_name,
         ));
     }
-    crate::write::markers::write_markers(storage.as_ref(), &instant, &planned_markers).await?;
+    // Stored while the delete blocks are built; each put waits for them.
+    let markers =
+        crate::write::markers::MarkersGate::new(storage.clone(), instant.clone(), planned_markers);
 
     let mut stats = Vec::new();
     let mut written_paths = Vec::<String>::new();
@@ -765,19 +817,23 @@ async fn mor_delete_copies(
         keys: std::sync::Arc<Vec<HoodieKey>>,
     }
     let mut logs = Vec::with_capacity(grouped.len());
-    let mut puts: Vec<futures::future::BoxFuture<'static, Result<i64>>> =
+    let mut puts: Vec<futures::future::BoxFuture<'static, Result<()>>> =
         Vec::with_capacity(grouped.len());
+    let mut sizes = Vec::with_capacity(grouped.len());
     for ((partition_path, file_id), (location, keys)) in grouped {
         let log_name = format!(".{file_id}_{instant}.log.1_0-0-0");
         let log_file = relative_data_path(&partition_path, &log_name);
         crate::write::ensure_partition_metadata(storage.as_ref(), &partition_path, &instant)
             .await?;
         let keys = std::sync::Arc::new(keys);
-        let (put_storage, put_path, put_keys, put_instant) = (
+        let (size_sender, size) = futures::channel::oneshot::channel();
+        sizes.push(size);
+        let (put_storage, put_path, put_keys, put_instant, put_markers) = (
             storage.clone(),
             log_file.clone(),
             keys.clone(),
             instant.clone(),
+            markers.clone(),
         );
         puts.push(Box::pin(async move {
             let pairs: Vec<(String, String)> = put_keys
@@ -787,14 +843,20 @@ async fn mor_delete_copies(
             // orderingVal=0: Java commit-time / unknown-ordering fallback (not i64::MAX).
             let content = crate::write::build_delete_log_block(&put_instant, &pairs, 0)?;
             drop(pairs);
-            let size = content.len() as i64;
+            let _ = size_sender.send(content.len() as i64);
             #[cfg(test)]
             encoded_delete_logs::encoded();
-            let put = put_storage.put_file(&put_path, content).await;
+            // The block is built while the markers are stored; the put waits
+            // for them.
+            let put = async {
+                put_markers.stored().await?;
+                put_storage.put_file(&put_path, content).await?;
+                Ok::<_, CoreError>(())
+            }
+            .await;
             #[cfg(test)]
             encoded_delete_logs::released();
-            put?;
-            Ok(size)
+            put
         }));
         logs.push(DeleteLog {
             partition_path,
@@ -805,94 +867,69 @@ async fn mor_delete_copies(
             keys,
         });
     }
-    let put_results =
-        crate::write::run_write_tasks(puts, crate::write::write_task_parallelism(table)).await;
-    let mut first_error = None;
-    let mut sizes = Vec::with_capacity(logs.len());
-    for (log, result) in logs.iter().zip(put_results) {
-        match result {
-            Ok(size) => {
-                written_paths.push(log.log_file.clone());
-                sizes.push(size);
-            }
-            Err(error) => {
-                first_error.get_or_insert(error);
-            }
-        }
-    }
-    if let Some(error) = first_error {
-        for path in written_paths {
-            let _ = storage.delete_file(&path).await;
-        }
-        return Err(error);
-    }
-    for (
-        DeleteLog {
-            partition_path,
-            file_id,
-            log_name,
-            log_file,
-            location,
-            keys,
-        },
-        size,
-    ) in logs.into_iter().zip(sizes)
-    {
-        deleted += keys.len();
-        record_index.extend(keys.iter().map(|key| RecordIndexEntry {
-            record_key: key.record_key.clone(),
-            partition_path: key.partition_path.clone(),
-            file_id: String::new(),
-            instant_time_millis,
-            is_deleted: true,
-        }));
-        files_mdt.push((partition_path.clone(), log_name.clone(), size, false));
-        // Empty when the file group is log-only: Java's delta write stat leaves
-        // `baseFile` empty in that case and the file-group builder treats it as
-        // an unattached log file.
-        let base_basename = location
-            .base_file_path
-            .as_deref()
-            .map(|path| {
-                std::path::Path::new(path)
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or(path)
-                    .to_string()
-            })
-            .unwrap_or_default();
-        stats.push(HoodieWriteStat {
-            file_id: Some(file_id),
-            path: Some(log_file),
-            base_file: Some(base_basename),
-            log_files: Some(vec![log_name]),
-            prev_commit: Some(location.base_instant.clone()),
-            num_writes: Some(keys.len() as i64),
-            num_deletes: Some(keys.len() as i64),
-            total_write_bytes: Some(size),
-            file_size_in_bytes: Some(size),
-            total_log_records: Some(keys.len() as i64),
-            total_log_files: Some(1),
-            total_log_blocks: Some(1),
-            partition_path: Some(partition_path),
-            ..Default::default()
-        });
-    }
     let schema = table.get_schema_with_meta_fields().await?;
-    let commit_bytes = crate::write::commit_metadata_bytes(
-        table,
-        "DELETE",
-        crate::write::stats_by_partition(stats),
-        None,
-        &schema,
-    )?;
-    let completed = crate::write::complete_write(
-        table,
-        &instant,
-        Action::DeltaCommit,
-        commit_bytes,
-        &schema,
-        crate::write::MetadataTableUpdates {
+    let parallelism = crate::write::write_task_parallelism(table);
+    let log_files: Vec<String> = logs.iter().map(|log| log.log_file.clone()).collect();
+    // The metadata partitions are updated while the delete logs are put, once
+    // every block is built: they need only the blocks' sizes, and the metadata
+    // delta commit, completed after both, keeps the updates from readers till
+    // then.
+    let metadata = async {
+        // A task that fails before its block is built reports its own error.
+        let sizes = futures::future::try_join_all(sizes).await.ok()?;
+        for (
+            DeleteLog {
+                partition_path,
+                file_id,
+                log_name,
+                log_file,
+                location,
+                keys,
+            },
+            size,
+        ) in logs.into_iter().zip(sizes)
+        {
+            deleted += keys.len();
+            record_index.extend(keys.iter().map(|key| RecordIndexEntry {
+                record_key: key.record_key.clone(),
+                partition_path: key.partition_path.clone(),
+                file_id: String::new(),
+                instant_time_millis,
+                is_deleted: true,
+            }));
+            files_mdt.push((partition_path.clone(), log_name.clone(), size, false));
+            // Empty when the file group is log-only: Java's delta write stat
+            // leaves `baseFile` empty in that case and the file-group builder
+            // treats it as an unattached log file.
+            let base_basename = location
+                .base_file_path
+                .as_deref()
+                .map(|path| {
+                    std::path::Path::new(path)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(path)
+                        .to_string()
+                })
+                .unwrap_or_default();
+            stats.push(HoodieWriteStat {
+                file_id: Some(file_id),
+                path: Some(log_file),
+                base_file: Some(base_basename),
+                log_files: Some(vec![log_name]),
+                prev_commit: Some(location.base_instant.clone()),
+                num_writes: Some(keys.len() as i64),
+                num_deletes: Some(keys.len() as i64),
+                total_write_bytes: Some(size),
+                file_size_in_bytes: Some(size),
+                total_log_records: Some(keys.len() as i64),
+                total_log_files: Some(1),
+                total_log_blocks: Some(1),
+                partition_path: Some(partition_path),
+                ..Default::default()
+            });
+        }
+        let updates = crate::write::MetadataTableUpdates {
             files: files_mdt,
             record_index,
             record_index_inserts: Vec::new(),
@@ -901,7 +938,53 @@ async fn mor_delete_copies(
             metadata_commit_fenced: crate::write::metadata::fences_metadata_commit_with_instant(
                 table,
             ),
-        },
+        };
+        Some(crate::write::update_metadata_table(table, &instant, &schema, updates).await)
+    };
+    let (stored, put_results, updated) = futures::join!(
+        markers.finish(),
+        crate::write::run_write_tasks(puts, parallelism),
+        metadata
+    );
+    let mut first_error = stored.err();
+    for (log_file, result) in log_files.into_iter().zip(put_results) {
+        match result {
+            Ok(()) => written_paths.push(log_file),
+            Err(error) => {
+                first_error.get_or_insert(error);
+            }
+        }
+    }
+    let updated = match (first_error, updated) {
+        (None, Some(Ok(updated))) => updated,
+        (Some(error), _) | (None, Some(Err(error))) => {
+            for path in written_paths {
+                let _ = storage.delete_file(&path).await;
+            }
+            return Err(error);
+        }
+        (None, None) => {
+            for path in written_paths {
+                let _ = storage.delete_file(&path).await;
+            }
+            return Err(CoreError::Write(
+                "a delete log task ended before its block was built".to_string(),
+            ));
+        }
+    };
+    let commit_bytes = crate::write::commit_metadata_bytes(
+        table,
+        "DELETE",
+        crate::write::stats_by_partition(stats),
+        None,
+        &schema,
+    )?;
+    let completed = crate::write::complete_updated_write(
+        table,
+        &instant,
+        Action::DeltaCommit,
+        commit_bytes,
+        updated,
         &written_paths,
     )
     .await?;

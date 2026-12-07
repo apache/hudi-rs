@@ -323,7 +323,7 @@ async fn test_merge_on_read_upsert_requests() {
         ]),
         "{report}"
     );
-    assert_eq!(serial_round_trips(&requests), 15, "{report}");
+    assert_eq!(serial_round_trips(&requests), 13, "{report}");
     // Each shard holds a base file and two or three logs, and the four
     // shards read at once share four log reads.
     assert_eq!(record_index_shard_round_trips(&requests), 3, "{report}");
@@ -354,7 +354,7 @@ async fn test_merge_on_read_delete_requests() {
         ]),
         "{report}"
     );
-    assert_eq!(serial_round_trips(&requests), 14, "{report}");
+    assert_eq!(serial_round_trips(&requests), 13, "{report}");
 }
 
 #[tokio::test]
@@ -386,7 +386,7 @@ async fn test_copy_on_write_upsert_requests() {
         ]),
         "{report}"
     );
-    assert_eq!(serial_round_trips(&requests), 18, "{report}");
+    assert_eq!(serial_round_trips(&requests), 17, "{report}");
 }
 
 #[tokio::test]
@@ -418,7 +418,7 @@ async fn test_copy_on_write_delete_requests() {
         ]),
         "{report}"
     );
-    assert_eq!(serial_round_trips(&requests), 18, "{report}");
+    assert_eq!(serial_round_trips(&requests), 17, "{report}");
 }
 
 /// A delete that reaches two file groups puts their delete logs together.

@@ -25,6 +25,7 @@
 //! rollback) consume the files straight from storage.
 
 use crate::Result;
+use crate::error::CoreError;
 use crate::storage::Storage;
 
 const TEMP_DIR: &str = ".hoodie/.temp";
@@ -126,6 +127,56 @@ pub(crate) async fn write_markers(
     type_put?;
     markers_put?;
     Ok(())
+}
+
+/// The markers of a write, stored while the write prepares its files: each
+/// data file put waits for [`Self::stored`] before it starts, so every marker
+/// is still stored before any data file, and reading or encoding a file does
+/// not wait for the markers.
+///
+/// Nothing is stored until the gate is first awaited. The write awaits
+/// [`Self::finish`] beside its file tasks, which starts the puts and waits for
+/// them however the tasks end, so no marker put is left in flight.
+#[derive(Clone)]
+pub(crate) struct MarkersGate(
+    futures::future::Shared<
+        futures::future::BoxFuture<'static, std::result::Result<(), std::sync::Arc<CoreError>>>,
+    >,
+);
+
+impl MarkersGate {
+    pub(crate) fn new(
+        storage: std::sync::Arc<Storage>,
+        instant: String,
+        markers: Vec<Marker>,
+    ) -> Self {
+        use futures::FutureExt;
+        Self(
+            async move {
+                write_markers(storage.as_ref(), &instant, &markers)
+                    .await
+                    .map_err(std::sync::Arc::new)
+            }
+            .boxed()
+            .shared(),
+        )
+    }
+
+    /// Wait for the markers before a data file put.
+    pub(crate) async fn stored(&self) -> Result<()> {
+        self.0.clone().await.map_err(|error| {
+            CoreError::Write(format!("the write's markers were not stored: {error}"))
+        })
+    }
+
+    /// Wait for the markers, failing with their own error.
+    pub(crate) async fn finish(self) -> Result<()> {
+        self.0.await.map_err(|error| {
+            std::sync::Arc::try_unwrap(error).unwrap_or_else(|error| {
+                CoreError::Write(format!("the write's markers were not stored: {error}"))
+            })
+        })
+    }
 }
 
 /// Delete the files [`write_markers`] stored for an instant, after it commits.

@@ -259,6 +259,7 @@ pub async fn append_batches(
                 plan.prepared.clone(),
                 plan.base_file_path.clone(),
                 collect_ranges,
+                None,
             )
         })
         .collect();

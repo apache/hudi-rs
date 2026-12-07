@@ -461,7 +461,7 @@ async fn execute_compaction(
 
     let tasks = plans
         .into_iter()
-        .map(|plan| merge_file_group_task(ctx.clone(), plan))
+        .map(|plan| merge_file_group_task(ctx.clone(), plan, None))
         .collect();
     let results =
         crate::write::run_write_tasks(tasks, crate::write::write_task_parallelism(table)).await;
@@ -1010,6 +1010,7 @@ mod tests {
             instant.clone(),
             crate::write::append::arrow_schema_to_avro_json(schema.as_ref()).unwrap(),
             false,
+            None,
         )
         .await
         .unwrap();
