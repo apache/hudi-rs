@@ -34,6 +34,7 @@ Point users and coding agents at these; the Java Hudi docs cover Spark and Flink
 - Runnable Rust example: [`crates/core/examples/table_writes.rs`](./crates/core/examples/table_writes.rs).
 - Reader semantics: [`docs/reader-spec.md`](./docs/reader-spec.md). Writer design:
   [`docs/writer-design.md`](./docs/writer-design.md).
+- Variant writes: [`docs/writer-spec.md`](./docs/writer-spec.md).
 - Packages: [PyPI](https://pypi.org/project/hudi/), [crates.io](https://crates.io/crates/hudi).
 - Hudi concepts: [hudi.apache.org/docs/overview](https://hudi.apache.org/docs/overview).
 - Agent doc index config: [`context7.json`](./context7.json).

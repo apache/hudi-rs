@@ -21,7 +21,7 @@
 
 The public reader APIs hudi-rs exposes for Apache Hudi tables: the methods callers can call, the options they accept, and what callers can expect back.
 
-For tutorials and end-to-end examples, see the [README](../README.md). Native Variant append is documented in the [writer spec](writer-spec.md). Covers Rust core (`hudi`) and the Python bindings (`hudi`); writer APIs, DataFusion, and C++ bindings are out of scope here.
+For tutorials and end-to-end examples, see the [README](../README.md). Native Variant appends and upserts are documented in the [writer spec](writer-spec.md). Covers Rust core (`hudi`) and the Python bindings (`hudi`); writer APIs, DataFusion, and C++ bindings are out of scope here.
 
 ## Contents
 
@@ -132,12 +132,15 @@ All public symbols are re-exported from the `hudi` crate.
 | `read(&ReadOptions)`                                                       | `Result<Vec<RecordBatch>>` (dispatches on `query_type`) |
 | `read_stream(&ReadOptions)`                                                | `Result<BoxStream<'static, Result<RecordBatch>>>` (errors on `Incremental`) |
 | `compute_table_stats(Option<&ReadOptions>)`                                | `Option<(u64, u64)>` — `(rows, byte_size)`; see §7   |
+| `base_file_column_stats(&[FileSlice])`                                     | `Result<Option<Vec<HashMap<String, BaseFileColumnStats>>>>`: approximate, from the metadata table's `column_stats` partition |
 
 ### `FileGroupReader`
 
 | Method                                                                  | Returns                                              |
 |-------------------------------------------------------------------------|------------------------------------------------------|
 | `FileGroupReader::new_with_options(base_uri, options)`                  | `Result<FileGroupReader>`                            |
+| `FileGroupReader::new_with_resolved_options(base_uri, hudi_options, storage_options)` | `Result<FileGroupReader>` (from table properties the caller already holds; reads no table metadata) |
+| `with_data_schema(SchemaRef)`                                           | `FileGroupReader` (reads against the table schema)   |
 | `read_file_slice(&FileSlice, &ReadOptions)`                             | `Result<RecordBatch>` (base + merge logs)            |
 | `read_file_slice_from_paths(base_path, log_paths, &ReadOptions)`        | `Result<RecordBatch>` (pass empty log_paths for base-only) |
 | `read_file_slice_stream(&FileSlice, &ReadOptions)`                      | `Result<BoxStream<'static, Result<RecordBatch>>>`    |
@@ -180,6 +183,8 @@ let table = HudiTableBuilder::from_base_uri("/tmp/trips_table")
 ```
 
 Available pairs: `with_hudi_option` / `with_hudi_options`, `with_storage_option` / `with_storage_options`, `with_option` / `with_options` (the generic forms route by key prefix). A read config passed at table construction is kept when its scope is `TableOrRead` (`hoodie.read.file.group.reader.version`, `hoodie.read.use.read_optimized.mode`, `hoodie.read.stream.batch_size`, `hoodie.read.file.slice.read.concurrency`, `hoodie.read.scan.max.memory.size`, `hoodie.read.input.partitions`, `hoodie.merge.use.record.positions`) and dropped when it is `ReadOnly` (`hoodie.read.query.type`, `hoodie.read.as.of.timestamp`, `hoodie.read.start.timestamp`, `hoodie.read.end.timestamp`) — those belong in `ReadOptions` per-call.
+
+`with_object_store(Arc<dyn ObjectStore>)` routes all of the table's reads and writes through a caller-supplied store instead of one built from the storage options. Only the Rust API exposes it.
 
 ### Filter, Timeline, FileSlice
 
