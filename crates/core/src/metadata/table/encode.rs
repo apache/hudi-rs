@@ -481,26 +481,127 @@ pub fn decode_record_index_entry(
     bytes: &[u8],
     writer_schema: Option<&Schema>,
 ) -> Result<Option<RecordIndexEntry>> {
-    if bytes.is_empty() {
-        return Ok(None);
+    RecordIndexDecoder::new(writer_schema)?.decode(key, bytes)
+}
+
+/// Decodes the record-index payloads of one container.
+///
+/// The fields a location is made of are read straight from the Avro bytes and
+/// every other field is stepped over. A schema or a payload this cannot follow
+/// goes through the generic Avro decoder, which is also what reports the error
+/// for a malformed one.
+pub(crate) struct RecordIndexDecoder<'a> {
+    schema: &'a Schema,
+    layout: Option<RecordIndexLayout>,
+}
+
+impl<'a> RecordIndexDecoder<'a> {
+    /// `writer_schema` as for [`decode_record_index_entry`].
+    pub(crate) fn new(writer_schema: Option<&'a Schema>) -> Result<Self> {
+        let schema = match writer_schema {
+            Some(schema) => schema,
+            None => metadata_schema()?,
+        };
+        Ok(Self {
+            schema,
+            layout: RecordIndexLayout::of(schema),
+        })
     }
-    let schema = match writer_schema {
-        Some(s) => s,
-        None => metadata_schema()?,
-    };
-    let value = apache_avro::from_avro_datum(schema, &mut &bytes[..], None)?;
+
+    /// The entry `bytes` holds for `key`, or `None` when it is a delete.
+    pub(crate) fn decode(&self, key: &str, bytes: &[u8]) -> Result<Option<RecordIndexEntry>> {
+        Ok(self
+            .decode_location(bytes)?
+            .map(|location| RecordIndexEntry {
+                record_key: key.to_string(),
+                ..location
+            }))
+    }
+
+    /// As [`Self::decode`], leaving the entry's record key empty for a caller
+    /// that already holds it.
+    pub(crate) fn decode_location(&self, bytes: &[u8]) -> Result<Option<RecordIndexEntry>> {
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        let info = match self.layout.as_ref().and_then(|layout| layout.read(bytes)) {
+            Some(info) => info,
+            None => read_record_index_info(self.schema, bytes)?,
+        };
+        Ok(info.map(RecordIndexInfo::into_location))
+    }
+}
+
+/// The `HoodieRecordIndexInfo` fields a location is made of.
+#[derive(Debug, Default, PartialEq)]
+struct RecordIndexInfo {
+    partition_path: String,
+    file_id: String,
+    file_id_high: Option<i64>,
+    file_id_low: Option<i64>,
+    file_index: Option<i32>,
+    file_id_encoding: i32,
+    instant_time_millis: i64,
+}
+
+impl RecordIndexInfo {
+    /// The entry for this location, with no record key.
+    fn into_location(self) -> RecordIndexEntry {
+        let mut file_id = self.file_id;
+        if file_id.is_empty()
+            && self.file_id_encoding == 0
+            && let (Some(high), Some(low), Some(idx)) =
+                (self.file_id_high, self.file_id_low, self.file_index)
+        {
+            let uuid = uuid_from_u64_pair(high as u64, low as u64);
+            file_id = if idx >= 0 {
+                format!("{uuid}-{idx}")
+            } else {
+                uuid
+            };
+        }
+        RecordIndexEntry {
+            record_key: String::new(),
+            partition_path: self.partition_path,
+            file_id,
+            instant_time_millis: self.instant_time_millis,
+            is_deleted: false,
+        }
+    }
+}
+
+/// The record-index info of a payload through the generic Avro decoder; `None`
+/// when the payload carries none.
+///
+/// Decodes with an empty schemata list so `apache-avro` skips rebuilding a full
+/// `ResolvedSchema` per record: record-index payloads leave `ColumnStatsMetadata`
+/// null and do not visit its `Schema::Ref` wrappers. Falls back to
+/// `from_avro_datum` on `SchemaResolutionError` if a payload or writer schema
+/// reaches a named reference.
+fn read_record_index_info(schema: &Schema, bytes: &[u8]) -> Result<Option<RecordIndexInfo>> {
+    let value =
+        match apache_avro::from_avro_datum_schemata(schema, Vec::new(), &mut &bytes[..], None) {
+            Ok(value) => value,
+            Err(err)
+                if matches!(
+                    err.details(),
+                    apache_avro::error::Details::SchemaResolutionError(_)
+                ) =>
+            {
+                apache_avro::from_avro_datum(schema, &mut &bytes[..], None)?
+            }
+            Err(err) => return Err(err.into()),
+        };
+    decode_record_index_value(value)
+}
+
+fn decode_record_index_value(value: Value) -> Result<Option<RecordIndexInfo>> {
     let Value::Record(fields) = value else {
         return Err(CoreError::MetadataTable(
             "record_index payload must be an Avro record".to_string(),
         ));
     };
-    let mut partition_path = String::new();
-    let mut file_id = String::new();
-    let mut file_id_high = None;
-    let mut file_id_low = None;
-    let mut file_index = None;
-    let mut file_id_encoding = 0_i32;
-    let mut instant_time_millis = 0_i64;
+    let mut info = RecordIndexInfo::default();
     let mut has_info = false;
     for (name, field_value) in fields {
         if name != "recordIndexMetadata" {
@@ -519,33 +620,33 @@ pub fn decode_record_index_entry(
                     match (fname.as_str(), fval) {
                         ("partitionName", Value::Union(1, v)) => {
                             if let Value::String(s) = *v {
-                                partition_path = s;
+                                info.partition_path = s;
                             }
                         }
                         ("fileId", Value::Union(1, v)) => {
                             if let Value::String(s) = *v {
-                                file_id = s;
+                                info.file_id = s;
                             }
                         }
                         ("fileIdHighBits", Value::Union(1, v)) => {
                             if let Value::Long(v) = *v {
-                                file_id_high = Some(v);
+                                info.file_id_high = Some(v);
                             }
                         }
                         ("fileIdLowBits", Value::Union(1, v)) => {
                             if let Value::Long(v) = *v {
-                                file_id_low = Some(v);
+                                info.file_id_low = Some(v);
                             }
                         }
                         ("fileIndex", Value::Union(1, v)) => {
                             if let Value::Int(v) = *v {
-                                file_index = Some(v);
+                                info.file_index = Some(v);
                             }
                         }
-                        ("fileIdEncoding", Value::Int(v)) => file_id_encoding = v,
+                        ("fileIdEncoding", Value::Int(v)) => info.file_id_encoding = v,
                         ("instantTime", Value::Union(1, v)) => {
                             if let Value::Long(ts) = *v {
-                                instant_time_millis = ts;
+                                info.instant_time_millis = ts;
                             }
                         }
                         _ => {}
@@ -555,27 +656,307 @@ pub fn decode_record_index_entry(
             _ => {}
         }
     }
-    if !has_info {
-        return Ok(None);
+    Ok(has_info.then_some(info))
+}
+
+/// Nesting beyond this is left to the generic decoder, which bounds a schema
+/// that refers to itself.
+const MAX_SKIP_DEPTH: usize = 32;
+
+/// How to step over one Avro value of a known schema.
+enum Skip {
+    /// A fixed number of bytes: `null` is none.
+    Fixed(usize),
+    /// A zig-zag varint: `int`, `long`, `enum` and their logical types.
+    Varint,
+    /// A byte length, then that many bytes: `bytes`, `string`.
+    LengthPrefixed,
+    /// Counted blocks whose items are each made of these parts: one for an
+    /// array, key then value for a map.
+    Blocks(Vec<Skip>),
+    Union(Vec<Skip>),
+    Record(Vec<Skip>),
+}
+
+impl Skip {
+    /// `None` for a schema this does not follow.
+    fn of(
+        schema: &Schema,
+        names: &apache_avro::schema::NamesRef<'_>,
+        namespace: &apache_avro::schema::Namespace,
+        depth: usize,
+    ) -> Option<Self> {
+        if depth > MAX_SKIP_DEPTH {
+            return None;
+        }
+        let of = |schema: &Schema| Self::of(schema, names, namespace, depth + 1);
+        Some(match schema {
+            Schema::Null => Self::Fixed(0),
+            Schema::Boolean => Self::Fixed(1),
+            Schema::Float => Self::Fixed(4),
+            Schema::Double => Self::Fixed(8),
+            Schema::Duration => Self::Fixed(12),
+            Schema::Fixed(fixed) => Self::Fixed(fixed.size),
+            Schema::Int
+            | Schema::Long
+            | Schema::Date
+            | Schema::TimeMillis
+            | Schema::TimeMicros
+            | Schema::TimestampMillis
+            | Schema::TimestampMicros
+            | Schema::TimestampNanos
+            | Schema::LocalTimestampMillis
+            | Schema::LocalTimestampMicros
+            | Schema::LocalTimestampNanos
+            | Schema::Enum(_) => Self::Varint,
+            Schema::Bytes | Schema::String | Schema::Uuid | Schema::BigDecimal => {
+                Self::LengthPrefixed
+            }
+            Schema::Decimal(decimal) => of(decimal.inner.as_ref())?,
+            Schema::Array(array) => Self::Blocks(vec![of(array.items.as_ref())?]),
+            Schema::Map(map) => Self::Blocks(vec![Self::LengthPrefixed, of(map.types.as_ref())?]),
+            Schema::Union(union) => {
+                Self::Union(union.variants().iter().map(of).collect::<Option<_>>()?)
+            }
+            Schema::Record(record) => {
+                let namespace = record.name.fully_qualified_name(namespace).namespace;
+                Self::Record(
+                    record
+                        .fields
+                        .iter()
+                        .map(|field| Self::of(&field.schema, names, &namespace, depth + 1))
+                        .collect::<Option<_>>()?,
+                )
+            }
+            Schema::Ref { name } => {
+                let name = name.fully_qualified_name(namespace);
+                Self::of(names.get(&name)?, names, &name.namespace, depth + 1)?
+            }
+        })
     }
-    if file_id.is_empty()
-        && file_id_encoding == 0
-        && let (Some(high), Some(low), Some(idx)) = (file_id_high, file_id_low, file_index)
-    {
-        let uuid = uuid_from_u64_pair(high as u64, low as u64);
-        file_id = if idx >= 0 {
-            format!("{uuid}-{idx}")
-        } else {
-            uuid
+}
+
+/// A `HoodieRecordIndexInfo` field the decoder reads.
+#[derive(Clone, Copy)]
+enum InfoValue {
+    PartitionName,
+    FileId,
+    FileIdHighBits,
+    FileIdLowBits,
+    FileIndex,
+    InstantTime,
+}
+
+enum InfoField {
+    /// A union read when it holds its second branch; the others are stepped over.
+    Nullable(InfoValue, Vec<Skip>),
+    FileIdEncoding,
+    Other(Skip),
+}
+
+/// Where the record-index info sits in a `HoodieMetadataRecord` of one schema.
+struct RecordIndexLayout {
+    /// The fields ahead of `recordIndexMetadata`.
+    leading: Vec<Skip>,
+    info: Vec<InfoField>,
+    /// The fields after `recordIndexMetadata`, stepped over so that a payload
+    /// cut short in them fails as it does through the generic decoder.
+    trailing: Vec<Skip>,
+}
+
+impl RecordIndexLayout {
+    /// `None` when `schema` is not a record whose `recordIndexMetadata` is a
+    /// union of null and the info record, in that order.
+    fn of(schema: &Schema) -> Option<Self> {
+        let resolved = apache_avro::schema::ResolvedSchema::try_from(schema).ok()?;
+        let names = resolved.get_names();
+        let Schema::Record(record) = schema else {
+            return None;
         };
+        let namespace = record.name.fully_qualified_name(&None).namespace;
+        let position = *record.lookup.get("recordIndexMetadata")?;
+        let skips = |fields: &[apache_avro::schema::RecordField]| {
+            fields
+                .iter()
+                .map(|field| Skip::of(&field.schema, names, &namespace, 0))
+                .collect::<Option<Vec<_>>>()
+        };
+        let leading = skips(&record.fields[..position])?;
+        let trailing = skips(&record.fields[position + 1..])?;
+        let Schema::Union(union) = &record.fields[position].schema else {
+            return None;
+        };
+        if !matches!(union.variants().first(), Some(Schema::Null)) {
+            return None;
+        }
+        let (info, namespace) = match union.variants().get(1)? {
+            Schema::Record(info) => (info, namespace),
+            Schema::Ref { name } => {
+                let name = name.fully_qualified_name(&namespace);
+                let Schema::Record(info) = names.get(&name)? else {
+                    return None;
+                };
+                (info, name.namespace)
+            }
+            _ => return None,
+        };
+        let namespace = info.name.fully_qualified_name(&namespace).namespace;
+        let info = info
+            .fields
+            .iter()
+            .map(|field| {
+                let nullable = |value: InfoValue, of: fn(&Schema) -> bool| match &field.schema {
+                    Schema::Union(union) if union.variants().get(1).is_some_and(of) => union
+                        .variants()
+                        .iter()
+                        .map(|variant| Skip::of(variant, names, &namespace, 0))
+                        .collect::<Option<_>>()
+                        .map(|variants| InfoField::Nullable(value, variants)),
+                    schema => Skip::of(schema, names, &namespace, 0).map(InfoField::Other),
+                };
+                let string = |schema: &Schema| matches!(schema, Schema::String);
+                let long = |schema: &Schema| matches!(schema, Schema::Long);
+                match field.name.as_str() {
+                    "partitionName" => nullable(InfoValue::PartitionName, string),
+                    "fileId" => nullable(InfoValue::FileId, string),
+                    "fileIdHighBits" => nullable(InfoValue::FileIdHighBits, long),
+                    "fileIdLowBits" => nullable(InfoValue::FileIdLowBits, long),
+                    "fileIndex" => {
+                        nullable(InfoValue::FileIndex, |schema| matches!(schema, Schema::Int))
+                    }
+                    "instantTime" => nullable(InfoValue::InstantTime, long),
+                    "fileIdEncoding" if matches!(field.schema, Schema::Int) => {
+                        Some(InfoField::FileIdEncoding)
+                    }
+                    _ => Skip::of(&field.schema, names, &namespace, 0).map(InfoField::Other),
+                }
+            })
+            .collect::<Option<_>>()?;
+        Some(Self {
+            leading,
+            info,
+            trailing,
+        })
     }
-    Ok(Some(RecordIndexEntry {
-        record_key: key.to_string(),
-        partition_path,
-        file_id,
-        instant_time_millis,
-        is_deleted: false,
-    }))
+
+    /// The info `bytes` holds: `Some(None)` for a delete, `None` when the
+    /// bytes do not read as this layout.
+    fn read(&self, bytes: &[u8]) -> Option<Option<RecordIndexInfo>> {
+        let mut input = AvroInput(bytes);
+        for skip in &self.leading {
+            input.skip(skip)?;
+        }
+        let info = match input.long()? {
+            0 => None,
+            1 => Some(Self::read_info(&self.info, &mut input)?),
+            _ => return None,
+        };
+        for skip in &self.trailing {
+            input.skip(skip)?;
+        }
+        Some(info)
+    }
+
+    fn read_info(fields: &[InfoField], input: &mut AvroInput<'_>) -> Option<RecordIndexInfo> {
+        let mut info = RecordIndexInfo::default();
+        for field in fields {
+            match field {
+                InfoField::Nullable(value, variants) => match input.long()? {
+                    1 => match value {
+                        InfoValue::PartitionName => info.partition_path = input.string()?,
+                        InfoValue::FileId => info.file_id = input.string()?,
+                        InfoValue::FileIdHighBits => info.file_id_high = Some(input.long()?),
+                        InfoValue::FileIdLowBits => info.file_id_low = Some(input.long()?),
+                        InfoValue::FileIndex => info.file_index = Some(input.int()?),
+                        InfoValue::InstantTime => info.instant_time_millis = input.long()?,
+                    },
+                    branch => input.skip(variants.get(usize::try_from(branch).ok()?)?)?,
+                },
+                InfoField::FileIdEncoding => info.file_id_encoding = input.int()?,
+                InfoField::Other(skip) => input.skip(skip)?,
+            }
+        }
+        Some(info)
+    }
+}
+
+/// Avro binary input; every read is `None` past the end or on a value that
+/// does not fit.
+struct AvroInput<'a>(&'a [u8]);
+
+impl<'a> AvroInput<'a> {
+    fn take(&mut self, len: usize) -> Option<&'a [u8]> {
+        let (taken, rest) = self.0.split_at_checked(len)?;
+        self.0 = rest;
+        Some(taken)
+    }
+
+    fn long(&mut self) -> Option<i64> {
+        let mut zigzag = 0u64;
+        for shift in (0..64).step_by(7) {
+            let byte = *self.take(1)?.first()?;
+            zigzag |= u64::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                return Some((zigzag >> 1) as i64 ^ -((zigzag & 1) as i64));
+            }
+        }
+        None
+    }
+
+    fn int(&mut self) -> Option<i32> {
+        i32::try_from(self.long()?).ok()
+    }
+
+    fn length_prefixed(&mut self) -> Option<&'a [u8]> {
+        let len = usize::try_from(self.long()?).ok()?;
+        self.take(len)
+    }
+
+    fn string(&mut self) -> Option<String> {
+        std::str::from_utf8(self.length_prefixed()?)
+            .ok()
+            .map(str::to_string)
+    }
+
+    fn skip(&mut self, skip: &Skip) -> Option<()> {
+        match skip {
+            Skip::Fixed(len) => {
+                self.take(*len)?;
+            }
+            Skip::Varint => {
+                self.long()?;
+            }
+            Skip::LengthPrefixed => {
+                self.length_prefixed()?;
+            }
+            Skip::Blocks(parts) => loop {
+                let count = match self.long()? {
+                    0 => break,
+                    // A negative count is followed by the block's byte size.
+                    count if count < 0 => {
+                        self.long()?;
+                        count.checked_neg()?
+                    }
+                    count => count,
+                };
+                for _ in 0..count {
+                    for part in parts {
+                        self.skip(part)?;
+                    }
+                }
+            },
+            Skip::Union(variants) => {
+                let branch = usize::try_from(self.long()?).ok()?;
+                self.skip(variants.get(branch)?)?;
+            }
+            Skip::Record(fields) => {
+                for field in fields {
+                    self.skip(field)?;
+                }
+            }
+        }
+        Some(())
+    }
 }
 
 /// Decode a column_stats / partition_stats Avro payload.
@@ -1164,9 +1545,8 @@ mod tests {
         assert_eq!(avro_key_field(&bytes), "");
     }
 
-    #[test]
-    fn encode_record_index_matches_generic_avro_encoding() {
-        let entries = [
+    fn sample_record_index_entries() -> [RecordIndexEntry; 4] {
+        [
             RecordIndexEntry {
                 record_key: "k".to_string(),
                 partition_path: String::new(),
@@ -1195,8 +1575,12 @@ mod tests {
                 instant_time_millis: -1,
                 is_deleted: false,
             },
-        ];
-        for entry in &entries {
+        ]
+    }
+
+    #[test]
+    fn encode_record_index_matches_generic_avro_encoding() {
+        for entry in &sample_record_index_entries() {
             let fast = encode_record_index_entry(entry).unwrap();
             let generic = encode_record_index_entry_generic(entry).unwrap();
             assert_eq!(fast, generic, "entry {entry:?}");
@@ -1299,6 +1683,751 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(decoded.file_id, file_id);
+    }
+
+    /// The info read straight from `bytes`, which must be what the generic
+    /// decoder reads from them.
+    fn direct_record_index_info(schema: &Schema, bytes: &[u8]) -> Option<RecordIndexInfo> {
+        let layout = RecordIndexLayout::of(schema).expect("the schema should have a layout");
+        let direct = layout
+            .read(bytes)
+            .expect("the payload should read directly");
+        assert_eq!(direct, read_record_index_info(schema, bytes).unwrap());
+        direct
+    }
+
+    #[test]
+    fn test_record_index_layout_reads_what_the_generic_decoder_reads() {
+        let schema = metadata_schema().unwrap();
+        let file_ids = [
+            "3f2504e0-4f89-11d3-9a0c-0305e82c3301-7",
+            "3f2504e0-4f89-11d3-9a0c-0305e82c3301",
+            "not-a-uuid-file-id",
+        ];
+        let partitions = ["", "city=sf", "p=\u{e9}t\u{e9}"];
+        for file_id in file_ids {
+            for partition in partitions {
+                for instant_time_millis in [0, -1, 1_780_000_000_000, i64::MIN, i64::MAX] {
+                    let bytes =
+                        encode_record_index_location(partition, file_id, instant_time_millis);
+                    let entry = direct_record_index_info(schema, &bytes)
+                        .expect("an entry")
+                        .into_location();
+                    assert_eq!(entry.record_key, "");
+                    assert_eq!(entry.file_id, file_id);
+                    assert_eq!(entry.partition_path, partition);
+                    assert_eq!(entry.instant_time_millis, instant_time_millis);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_record_index_layout_reads_other_partitions_payloads_as_no_entry() {
+        let schema = metadata_schema().unwrap();
+        let files = encode_files_record(
+            "city=sf",
+            MetadataRecordType::Files,
+            [FilesMetadataEntry {
+                name: "f.parquet".to_string(),
+                size: 100,
+                is_deleted: false,
+            }],
+        )
+        .unwrap();
+        let stats = encode_column_stats_v1_test(&ColumnStatsMetadata {
+            file_name: "f.parquet".to_string(),
+            column_name: "id".to_string(),
+            min_value: Some(ColumnStatValue::Long(1)),
+            max_value: Some(ColumnStatValue::String("z".to_string())),
+            value_count: 10,
+            null_count: 0,
+            total_size: 100,
+            total_uncompressed_size: 200,
+            is_deleted: false,
+            is_tight_bound: false,
+            decoded_value_type_ordinal: None,
+        })
+        .unwrap();
+        for bytes in [files, stats] {
+            assert_eq!(direct_record_index_info(schema, &bytes), None);
+            assert!(
+                decode_record_index_entry("k", &bytes, None)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    /// A writer schema that orders the info fields differently and puts every
+    /// kind of value ahead of them.
+    const REORDERED_RECORD_INDEX_SCHEMA: &str = r#"{
+        "type": "record", "name": "HoodieMetadataRecord",
+        "namespace": "org.apache.hudi.avro.model",
+        "fields": [
+            {"name": "key", "type": "string"},
+            {"name": "tags", "type": {"type": "array", "items": "long"}},
+            {"name": "props", "type": {"type": "map", "values": ["null", "double"]}},
+            {"name": "kind", "type": {"type": "enum", "name": "Kind", "symbols": ["A", "B"]}},
+            {"name": "digest", "type": {"type": "fixed", "name": "Digest", "size": 4}},
+            {"name": "flag", "type": "boolean"},
+            {"name": "ratio", "type": "float"},
+            {"name": "nested", "type": {"type": "record", "name": "Nested", "fields": [
+                {"name": "x", "type": "int"},
+                {"name": "y", "type": "bytes"}
+            ]}},
+            {"name": "again", "type": "Nested"},
+            {"name": "recordIndexMetadata", "type": ["null", {
+                "type": "record", "name": "HoodieRecordIndexInfo", "fields": [
+                    {"name": "instantTime", "type": ["null", "long"]},
+                    {"name": "extra", "type": ["null", "Nested"]},
+                    {"name": "partitionName", "type": ["null", "string"]},
+                    {"name": "fileId", "type": ["null", "string"]},
+                    {"name": "fileIdEncoding", "type": "int"},
+                    {"name": "fileIndex", "type": ["null", "int"]}
+                ]
+            }]},
+            {"name": "trailing", "type": "string"}
+        ]
+    }"#;
+
+    fn reordered_record_index_payload(schema: &Schema, info: Value) -> Vec<u8> {
+        let nested = |x: i32| {
+            Value::Record(vec![
+                ("x".to_string(), Value::Int(x)),
+                ("y".to_string(), Value::Bytes(vec![1, 2, 3])),
+            ])
+        };
+        let record = Value::Record(vec![
+            ("key".to_string(), Value::String("k".to_string())),
+            (
+                "tags".to_string(),
+                Value::Array(vec![Value::Long(1), Value::Long(-300)]),
+            ),
+            (
+                "props".to_string(),
+                Value::Map(HashMap::from([
+                    (
+                        "a".to_string(),
+                        Value::Union(1, Box::new(Value::Double(1.5))),
+                    ),
+                    ("b".to_string(), Value::Union(0, Box::new(Value::Null))),
+                ])),
+            ),
+            ("kind".to_string(), Value::Enum(1, "B".to_string())),
+            ("digest".to_string(), Value::Fixed(4, vec![9, 8, 7, 6])),
+            ("flag".to_string(), Value::Boolean(true)),
+            ("ratio".to_string(), Value::Float(0.25)),
+            ("nested".to_string(), nested(7)),
+            ("again".to_string(), nested(-7)),
+            ("recordIndexMetadata".to_string(), info),
+            ("trailing".to_string(), Value::String("t".to_string())),
+        ]);
+        apache_avro::to_avro_datum(schema, record).unwrap()
+    }
+
+    #[test]
+    fn test_record_index_layout_follows_the_writer_schema() {
+        let schema = Schema::parse_str(REORDERED_RECORD_INDEX_SCHEMA).unwrap();
+        let some = |value: Value| Value::Union(1, Box::new(value));
+        let info = some(Value::Record(vec![
+            ("instantTime".to_string(), some(Value::Long(42))),
+            (
+                "extra".to_string(),
+                some(Value::Record(vec![
+                    ("x".to_string(), Value::Int(1)),
+                    ("y".to_string(), Value::Bytes(vec![])),
+                ])),
+            ),
+            (
+                "partitionName".to_string(),
+                some(Value::String("city=sf".to_string())),
+            ),
+            ("fileId".to_string(), Value::Union(0, Box::new(Value::Null))),
+            ("fileIdEncoding".to_string(), Value::Int(1)),
+            ("fileIndex".to_string(), some(Value::Int(3))),
+        ]));
+        let bytes = reordered_record_index_payload(&schema, info);
+        let info = direct_record_index_info(&schema, &bytes).expect("an entry");
+        assert_eq!(
+            info,
+            RecordIndexInfo {
+                partition_path: "city=sf".to_string(),
+                file_index: Some(3),
+                file_id_encoding: 1,
+                instant_time_millis: 42,
+                ..Default::default()
+            }
+        );
+
+        let delete =
+            reordered_record_index_payload(&schema, Value::Union(0, Box::new(Value::Null)));
+        assert_eq!(direct_record_index_info(&schema, &delete), None);
+    }
+
+    /// `bytes` cut short anywhere decodes, or fails, as it does through the
+    /// generic decoder.
+    fn assert_cut_payload_reads_as_the_generic_decoder_does(schema: &Schema, bytes: &[u8]) {
+        let decoder = RecordIndexDecoder::new(Some(schema)).unwrap();
+        for len in 0..bytes.len() {
+            let cut = &bytes[..len];
+            let generic = if cut.is_empty() {
+                Ok(None)
+            } else {
+                read_record_index_info(schema, cut)
+            };
+            match (decoder.decode("k", cut), generic) {
+                (Ok(decoded), Ok(generic)) => {
+                    let generic = generic.map(|info| RecordIndexEntry {
+                        record_key: "k".to_string(),
+                        ..info.into_location()
+                    });
+                    assert_eq!(decoded, generic, "{len}")
+                }
+                (Err(_), Err(_)) => {}
+                (decoded, generic) => panic!("at {len}: {decoded:?} but generic {generic:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn test_record_index_decoder_reads_a_cut_payload_as_the_generic_decoder_does() {
+        let bytes = encode_record_index_location(
+            "city=sf",
+            "3f2504e0-4f89-11d3-9a0c-0305e82c3301-0",
+            1_780_000_000_000,
+        );
+        assert_cut_payload_reads_as_the_generic_decoder_does(metadata_schema().unwrap(), &bytes);
+
+        // The fields after the info, on an entry and on a delete.
+        let schema = Schema::parse_str(REORDERED_RECORD_INDEX_SCHEMA).unwrap();
+        let some = |value: Value| Value::Union(1, Box::new(value));
+        let info = some(Value::Record(vec![
+            ("instantTime".to_string(), some(Value::Long(42))),
+            ("extra".to_string(), Value::Union(0, Box::new(Value::Null))),
+            (
+                "partitionName".to_string(),
+                some(Value::String("city=sf".to_string())),
+            ),
+            ("fileId".to_string(), some(Value::String("f-0".to_string()))),
+            ("fileIdEncoding".to_string(), Value::Int(0)),
+            (
+                "fileIndex".to_string(),
+                Value::Union(0, Box::new(Value::Null)),
+            ),
+        ]));
+        for info in [info, Value::Union(0, Box::new(Value::Null))] {
+            let bytes = reordered_record_index_payload(&schema, info);
+            assert_cut_payload_reads_as_the_generic_decoder_does(&schema, &bytes);
+        }
+    }
+
+    #[test]
+    fn test_record_index_decoder_reads_a_non_null_first_branch_as_the_generic_decoder_does() {
+        let schema = Schema::parse_str(
+            r#"{"type": "record", "name": "HoodieMetadataRecord", "fields": [
+                {"name": "recordIndexMetadata", "type": ["string", {
+                    "type": "record", "name": "HoodieRecordIndexInfo", "fields": [
+                        {"name": "partitionName", "type": ["null", "string"]}
+                    ]
+                }]},
+                {"name": "trailing", "type": "string"}
+            ]}"#,
+        )
+        .unwrap();
+        let bytes = apache_avro::to_avro_datum(
+            &schema,
+            Value::Record(vec![
+                (
+                    "recordIndexMetadata".to_string(),
+                    Value::Union(0, Box::new(Value::String("x".to_string()))),
+                ),
+                ("trailing".to_string(), Value::String("t".to_string())),
+            ]),
+        )
+        .unwrap();
+        // A datum cut right after the branch value fails rather than reading as a delete.
+        assert_cut_payload_reads_as_the_generic_decoder_does(&schema, &bytes);
+        assert_eq!(
+            decode_record_index_entry("k", &bytes, Some(&schema)).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn test_record_index_decoder_leaves_an_unexpected_schema_to_the_generic_decoder() {
+        let schema = Schema::parse_str(
+            r#"{"type": "record", "name": "HoodieMetadataRecord", "fields": [
+                {"name": "recordIndexMetadata", "type": {
+                    "type": "record", "name": "HoodieRecordIndexInfo", "fields": [
+                        {"name": "partitionName", "type": ["null", "string"]}
+                    ]
+                }}
+            ]}"#,
+        )
+        .unwrap();
+        assert!(RecordIndexLayout::of(&schema).is_none());
+        let bytes = apache_avro::to_avro_datum(
+            &schema,
+            Value::Record(vec![(
+                "recordIndexMetadata".to_string(),
+                Value::Record(vec![(
+                    "partitionName".to_string(),
+                    Value::Union(1, Box::new(Value::String("city=sf".to_string()))),
+                )]),
+            )]),
+        )
+        .unwrap();
+        // Only a union's second branch is read as the info record.
+        assert_eq!(
+            decode_record_index_entry("k", &bytes, Some(&schema)).unwrap(),
+            None
+        );
+    }
+
+    // High/low bits of the RFC 4122 example UUID 3f2504e0-4f89-11d3-9a0c-0305e82c3301.
+    const RFC4122_HIGH: i64 = 0x3f2504e04f8911d3_u64 as i64;
+    const RFC4122_LOW: i64 = 0x9a0c0305e82c3301_u64 as i64;
+    const RFC4122_FILE_ID: &str = "3f2504e0-4f89-11d3-9a0c-0305e82c3301-0";
+
+    fn present(value: Value) -> Value {
+        Value::Union(1, Box::new(value))
+    }
+
+    fn decode_record_index_with_from_avro_datum(
+        key: &str,
+        bytes: &[u8],
+        schema: &Schema,
+    ) -> Result<Option<RecordIndexEntry>> {
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        let value = apache_avro::from_avro_datum(schema, &mut &bytes[..], None)?;
+        let info = decode_record_index_value(value)?;
+        Ok(info.map(|info| RecordIndexEntry {
+            record_key: key.to_string(),
+            ..info.into_location()
+        }))
+    }
+
+    /// The entry the generic decoder, which the direct read falls back to,
+    /// reads from `bytes`.
+    fn decode_record_index_generic(
+        key: &str,
+        bytes: &[u8],
+        schema: &Schema,
+    ) -> Result<Option<RecordIndexEntry>> {
+        let info = read_record_index_info(schema, bytes)?;
+        Ok(info.map(|info| RecordIndexEntry {
+            record_key: key.to_string(),
+            ..info.into_location()
+        }))
+    }
+
+    fn assert_empty_schemata_hits_ref(bytes: &[u8], schema: &Schema) {
+        let err = apache_avro::from_avro_datum_schemata(schema, Vec::new(), &mut &bytes[..], None)
+            .expect_err("empty schemata must fail when decoding a Schema::Ref");
+        assert!(
+            matches!(
+                err.details(),
+                apache_avro::error::Details::SchemaResolutionError(_)
+            ),
+            "expected SchemaResolutionError, got {err:?}"
+        );
+    }
+
+    fn rli_info_value(partition: &str, instant: i64) -> Value {
+        present(Value::Record(vec![
+            (
+                "partitionName".to_string(),
+                present(Value::String(partition.to_string())),
+            ),
+            (
+                "fileIdHighBits".to_string(),
+                present(Value::Long(RFC4122_HIGH)),
+            ),
+            (
+                "fileIdLowBits".to_string(),
+                present(Value::Long(RFC4122_LOW)),
+            ),
+            ("fileIndex".to_string(), present(Value::Int(0))),
+            ("fileId".to_string(), null_union()),
+            ("instantTime".to_string(), present(Value::Long(instant))),
+            ("fileIdEncoding".to_string(), Value::Int(0)),
+            ("position".to_string(), null_union()),
+        ]))
+    }
+
+    fn parse_mutated_metadata_schema(mutate: impl FnOnce(&mut serde_json::Value)) -> Schema {
+        let mut json: serde_json::Value =
+            serde_json::from_str(hoodie_metadata_schema_json().unwrap()).unwrap();
+        mutate(&mut json);
+        Schema::parse_str(&json.to_string()).unwrap()
+    }
+
+    fn schema_with_rli_ref() -> Schema {
+        parse_mutated_metadata_schema(|json| {
+            let fields = json["fields"].as_array_mut().unwrap();
+            let idx = fields
+                .iter()
+                .position(|f| f["name"] == "recordIndexMetadata")
+                .unwrap();
+            let rli_record = fields[idx]["type"][1].clone();
+            fields[idx]["type"] =
+                serde_json::json!(["null", "org.apache.hudi.avro.model.HoodieRecordIndexInfo"]);
+            fields.insert(
+                idx,
+                serde_json::json!({
+                    "name": "rliDefinition",
+                    "type": ["null", rli_record],
+                    "default": null
+                }),
+            );
+        })
+    }
+
+    /// Regression test for the empty-schemata fast path: when an unvisited
+    /// branch (`ColumnStatsMetadata`) holds an external `Schema::Ref`,
+    /// `from_avro_datum` fails while building `ResolvedSchema`, whereas
+    /// `decode_record_index_entry` succeeds without resolving the full schema.
+    #[test]
+    fn decode_record_index_skips_schema_resolution_on_fast_path() {
+        let external_stats = r#"{
+            "namespace": "org.apache.hudi.avro.model",
+            "type": "record",
+            "name": "ExternalColumnStats",
+            "fields": [{"name": "unused", "type": "boolean"}]
+        }"#;
+        let mut json: serde_json::Value =
+            serde_json::from_str(hoodie_metadata_schema_json().unwrap()).unwrap();
+        json["fields"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|f| f["name"] == "ColumnStatsMetadata")
+            .unwrap()["type"] =
+            serde_json::json!(["null", "org.apache.hudi.avro.model.ExternalColumnStats"]);
+        let schemas = Schema::parse_list([external_stats, &json.to_string()]).unwrap();
+        let schema_with_external_ref = &schemas[1];
+
+        let entry = &sample_record_index_entries()[0];
+        let bytes = encode_record_index_entry(entry).unwrap();
+
+        let err = apache_avro::from_avro_datum(schema_with_external_ref, &mut &bytes[..], None)
+            .expect_err("from_avro_datum must fail resolving external Schema::Ref");
+        assert!(
+            matches!(
+                err.details(),
+                apache_avro::error::Details::SchemaResolutionError(_)
+            ),
+            "expected SchemaResolutionError, got {err:?}"
+        );
+
+        let got = decode_record_index_entry("k", &bytes, Some(schema_with_external_ref)).unwrap();
+        assert_eq!(got.as_ref(), Some(entry));
+    }
+
+    /// Standard record-index shapes and tombstones decode on the empty-schemata
+    /// path and match `from_avro_datum`.
+    #[test]
+    fn decode_record_index_matches_from_avro_datum_on_standard_and_tombstone_entries() {
+        let schema = metadata_schema().unwrap();
+        for entry in &sample_record_index_entries() {
+            let bytes = encode_record_index_entry(entry).unwrap();
+            assert!(
+                apache_avro::from_avro_datum_schemata(schema, Vec::new(), &mut &bytes[..], None)
+                    .is_ok(),
+                "standard record-index payload should not hit Schema::Ref"
+            );
+            let expected = decode_record_index_with_from_avro_datum("k", &bytes, schema).unwrap();
+            assert_eq!(
+                decode_record_index_entry("k", &bytes, Some(schema)).unwrap(),
+                expected
+            );
+            assert_eq!(
+                decode_record_index_entry("k", &bytes, None).unwrap(),
+                expected
+            );
+        }
+
+        assert_eq!(decode_record_index_entry("k", &[], None).unwrap(), None);
+        assert_eq!(
+            decode_record_index_entry("k", &[], Some(schema)).unwrap(),
+            None
+        );
+        let null_rli = encode_metadata_record(vec![
+            ("key".to_string(), Value::String(String::new())),
+            (
+                "type".to_string(),
+                Value::Int(MetadataRecordType::RecordIndex as i32),
+            ),
+            ("filesystemMetadata".to_string(), null_union()),
+            ("BloomFilterMetadata".to_string(), null_union()),
+            ("ColumnStatsMetadata".to_string(), null_union()),
+            ("recordIndexMetadata".to_string(), null_union()),
+            ("SecondaryIndexMetadata".to_string(), null_union()),
+        ])
+        .unwrap();
+        assert!(
+            apache_avro::from_avro_datum_schemata(schema, Vec::new(), &mut &null_rli[..], None)
+                .is_ok()
+        );
+        assert_eq!(
+            decode_record_index_entry("k", &null_rli, Some(schema)).unwrap(),
+            None
+        );
+    }
+
+    /// An older writer schema omitting `position` and `SecondaryIndexMetadata`
+    /// decodes on the empty-schemata path and matches `from_avro_datum`.
+    #[test]
+    fn decode_record_index_matches_from_avro_datum_on_older_writer_schema() {
+        let older_schema = parse_mutated_metadata_schema(|json| {
+            let fields = json["fields"].as_array_mut().unwrap();
+            fields.retain(|f| f["name"] != "SecondaryIndexMetadata");
+            let rli = fields
+                .iter_mut()
+                .find(|f| f["name"] == "recordIndexMetadata")
+                .unwrap()["type"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|t| t["name"] == "HoodieRecordIndexInfo")
+                .unwrap()["fields"]
+                .as_array_mut()
+                .unwrap();
+            rli.retain(|f| f["name"] != "position");
+        });
+        let older_fields: Vec<(String, Value)> = MetaField::field_names()
+            .into_iter()
+            .map(|name| (name.to_string(), null_union()))
+            .chain([
+                ("key".to_string(), Value::String(String::new())),
+                (
+                    "type".to_string(),
+                    Value::Int(MetadataRecordType::RecordIndex as i32),
+                ),
+                ("filesystemMetadata".to_string(), null_union()),
+                ("BloomFilterMetadata".to_string(), null_union()),
+                ("ColumnStatsMetadata".to_string(), null_union()),
+                (
+                    "recordIndexMetadata".to_string(),
+                    present(Value::Record(vec![
+                        (
+                            "partitionName".to_string(),
+                            present(Value::String("p=1".to_string())),
+                        ),
+                        (
+                            "fileIdHighBits".to_string(),
+                            present(Value::Long(RFC4122_HIGH)),
+                        ),
+                        (
+                            "fileIdLowBits".to_string(),
+                            present(Value::Long(RFC4122_LOW)),
+                        ),
+                        ("fileIndex".to_string(), present(Value::Int(0))),
+                        ("fileId".to_string(), null_union()),
+                        ("instantTime".to_string(), present(Value::Long(123))),
+                        ("fileIdEncoding".to_string(), Value::Int(0)),
+                    ])),
+                ),
+            ])
+            .collect();
+        let older_bytes =
+            apache_avro::to_avro_datum(&older_schema, Value::Record(older_fields)).unwrap();
+        assert!(
+            apache_avro::from_avro_datum_schemata(
+                &older_schema,
+                Vec::new(),
+                &mut &older_bytes[..],
+                None,
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            decode_record_index_entry("k", &older_bytes, Some(&older_schema)).unwrap(),
+            decode_record_index_with_from_avro_datum("k", &older_bytes, &older_schema).unwrap()
+        );
+    }
+
+    /// A populated `ColumnStatsMetadata.maxValue` traverses a `Schema::Ref`
+    /// wrapper (defined inline on `minValue`), so empty-schemata decode fails
+    /// with `SchemaResolutionError` and the generic decoder must fall back to
+    /// `from_avro_datum` from the start of the slice.
+    #[test]
+    fn decode_record_index_falls_back_on_populated_column_stats_max_value() {
+        let schema = metadata_schema().unwrap();
+        let stats_bytes = encode_column_stats(
+            &ColumnStatsMetadata {
+                file_name: "f.parquet".to_string(),
+                column_name: "id".to_string(),
+                min_value: Some(ColumnStatValue::Long(1)),
+                max_value: Some(ColumnStatValue::Long(10)),
+                value_count: 10,
+                null_count: 0,
+                total_size: 100,
+                total_uncompressed_size: 200,
+                is_deleted: false,
+                is_tight_bound: false,
+                decoded_value_type_ordinal: None,
+            },
+            StatsIndexVersion::V2,
+        )
+        .unwrap();
+        assert_empty_schemata_hits_ref(&stats_bytes, schema);
+        let expected = decode_record_index_with_from_avro_datum("k", &stats_bytes, schema).unwrap();
+        assert_eq!(
+            decode_record_index_generic("k", &stats_bytes, schema).unwrap(),
+            expected
+        );
+        assert_eq!(
+            decode_record_index_entry("k", &stats_bytes, Some(schema)).unwrap(),
+            expected
+        );
+        assert_eq!(
+            decode_record_index_entry("k", &stats_bytes, Some(schema)).unwrap(),
+            None
+        );
+
+        // Also carry a populated recordIndexMetadata after ColumnStatsMetadata
+        // to prove the fallback rewinds the input slice and decodes the entry.
+        let Value::Record(mut mixed_fields) =
+            apache_avro::from_avro_datum(schema, &mut &stats_bytes[..], None).unwrap()
+        else {
+            panic!("expected record");
+        };
+        for (name, val) in &mut mixed_fields {
+            if name == "recordIndexMetadata" {
+                *val = rli_info_value("city=sf", 12_345);
+            }
+        }
+        let mixed_bytes = apache_avro::to_avro_datum(schema, Value::Record(mixed_fields)).unwrap();
+        assert_empty_schemata_hits_ref(&mixed_bytes, schema);
+        let expected = decode_record_index_with_from_avro_datum("k", &mixed_bytes, schema).unwrap();
+        assert_eq!(
+            decode_record_index_generic("k", &mixed_bytes, schema).unwrap(),
+            expected
+        );
+        let got = decode_record_index_entry("k", &mixed_bytes, Some(schema)).unwrap();
+        assert_eq!(got, expected);
+        let entry = got.expect("mixed payload carries a recordIndexMetadata entry");
+        assert_eq!(entry.file_id, RFC4122_FILE_ID);
+        assert_eq!(entry.partition_path, "city=sf");
+        assert_eq!(entry.instant_time_millis, 12_345);
+    }
+
+    /// When a container writer schema references `HoodieRecordIndexInfo` via an
+    /// explicit `Schema::Ref`, empty-schemata decode returns
+    /// `SchemaResolutionError` and the generic decoder must fall back to
+    /// `from_avro_datum`.
+    #[test]
+    fn decode_record_index_falls_back_on_explicit_schema_ref() {
+        let ref_schema = schema_with_rli_ref();
+        let fields: Vec<(String, Value)> = MetaField::field_names()
+            .into_iter()
+            .map(|name| (name.to_string(), null_union()))
+            .chain([
+                ("key".to_string(), Value::String(String::new())),
+                (
+                    "type".to_string(),
+                    Value::Int(MetadataRecordType::RecordIndex as i32),
+                ),
+                ("filesystemMetadata".to_string(), null_union()),
+                ("BloomFilterMetadata".to_string(), null_union()),
+                ("ColumnStatsMetadata".to_string(), null_union()),
+                ("rliDefinition".to_string(), null_union()),
+                (
+                    "recordIndexMetadata".to_string(),
+                    rli_info_value("city=nyc", 99),
+                ),
+                ("SecondaryIndexMetadata".to_string(), null_union()),
+            ])
+            .collect();
+        let bytes = apache_avro::to_avro_datum(&ref_schema, Value::Record(fields)).unwrap();
+        assert_empty_schemata_hits_ref(&bytes, &ref_schema);
+        let expected = decode_record_index_with_from_avro_datum("k", &bytes, &ref_schema).unwrap();
+        assert_eq!(
+            decode_record_index_generic("k", &bytes, &ref_schema).unwrap(),
+            expected
+        );
+        let got = decode_record_index_entry("k", &bytes, Some(&ref_schema)).unwrap();
+        assert_eq!(got, expected);
+        let entry = got.expect("ref writer schema payload carries a recordIndexMetadata entry");
+        assert_eq!(entry.file_id, RFC4122_FILE_ID);
+        assert_eq!(entry.partition_path, "city=nyc");
+        assert_eq!(entry.instant_time_millis, 99);
+    }
+
+    /// Spark-compacted record-index HFile fixture: every record decodes via the
+    /// empty-schemata path without fallback and matches `from_avro_datum`.
+    #[test]
+    fn decode_record_index_spark_hfile_matches_from_avro_datum() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
+            "../test/data/metadata_multi_block_hfile/record-index-0009-0_10-71-248_20260830075534042.hfile",
+        );
+        let mut reader = crate::hfile::HFileReader::new(std::fs::read(&path).unwrap()).unwrap();
+        let schema = reader
+            .get_avro_schema()
+            .unwrap()
+            .expect("fixture HFile embeds a writer schema")
+            .clone();
+        let records = reader.collect_records().unwrap();
+        assert!(!records.is_empty());
+        for rec in &records {
+            let key = rec.key_as_str().unwrap();
+            let bytes = rec.value();
+            assert!(
+                apache_avro::from_avro_datum_schemata(&schema, Vec::new(), &mut &bytes[..], None)
+                    .is_ok(),
+                "Spark record-index entry {key} should decode on the empty-schemata path"
+            );
+            let expected = decode_record_index_with_from_avro_datum(key, bytes, &schema).unwrap();
+            let got = decode_record_index_entry(key, bytes, Some(&schema)).unwrap();
+            assert_eq!(got, expected, "key {key}");
+        }
+    }
+
+    /// Decode errors are propagated rather than swallowed: both a direct
+    /// non-`SchemaResolutionError` failure on the empty-schemata path and a
+    /// truncated payload encountered after falling back on `Schema::Ref`.
+    #[test]
+    fn decode_record_index_propagates_decode_errors() {
+        let schema = metadata_schema().unwrap();
+        // Union branch 7 (zig-zag 14) is out of range for the first `[null, string]` meta field.
+        let bad_branch = [14u8];
+        let fast_err =
+            apache_avro::from_avro_datum_schemata(schema, Vec::new(), &mut &bad_branch[..], None)
+                .expect_err("illegal union branch must fail");
+        assert!(!matches!(
+            fast_err.details(),
+            apache_avro::error::Details::SchemaResolutionError(_)
+        ));
+        assert!(matches!(
+            decode_record_index_entry("k", &bad_branch, Some(schema)),
+            Err(CoreError::AvroError(_))
+        ));
+
+        // Hits Schema::Ref on `recordIndexMetadata` (triggering fallback), then
+        // fails inside `from_avro_datum` on a truncated varint for `fileIdHighBits`.
+        let ref_schema = schema_with_rli_ref();
+        let truncated_after_ref = [
+            0u8, 0, 0, 0, 0,  // five null _hoodie_* meta fields
+            0,  // empty key
+            10, // type = 5 (zig-zag 10)
+            0, 0, 0, 0,    // null fs/bloom/colstats/rliDefinition unions
+            2,    // recordIndexMetadata union branch 1 (Schema::Ref)
+            0,    // partitionName = null
+            2,    // fileIdHighBits union branch 1
+            0x80, // truncated varint
+        ];
+        assert_empty_schemata_hits_ref(&truncated_after_ref, &ref_schema);
+        assert!(
+            apache_avro::from_avro_datum(&ref_schema, &mut &truncated_after_ref[..], None).is_err()
+        );
+        assert!(matches!(
+            decode_record_index_entry("k", &truncated_after_ref, Some(&ref_schema)),
+            Err(CoreError::AvroError(_))
+        ));
     }
 
     /// V1 (tv8) and V2 (tv9) encodings must both decode back to the same

@@ -52,7 +52,7 @@ pub use lock::{InProcessLockProvider, LockLease, LockProvider};
 pub(crate) use rewrite::ensure_writable_table_version;
 pub use rewrite::{CompactionResult, UpsertOptions};
 pub(crate) use rewrite::{
-    await_async_compaction, compact_table, delete_filter, delete_keys,
+    await_async_compaction, compact_table, delete_filter, delete_keys, delete_records,
     dynamic_partition_overwrite_batches, maybe_compact_inline, overwrite_batches, update_filter,
     upsert_batches,
 };
@@ -100,10 +100,10 @@ pub(crate) async fn ensure_partition_metadata(
     Ok(())
 }
 
-/// Java-style data file id: `{uuid}-0` (FSUtils.createNewFileId).
 /// Align `batch` to `target` when the two schemas differ only in nullability
-/// or field metadata (e.g. a Spark writer evolved the table schema to
-/// all-nullable fields). Returns `None` when names, types, or order differ,
+/// or field metadata, or in the order of Variant storage children. Spark may
+/// order the Variant children differently and may evolve a table schema to
+/// all-nullable fields. Returns `None` for incompatible fields,
 /// or when tightening nullability would be invalidated by actual nulls.
 pub(crate) fn align_batch_to_schema(
     batch: &arrow_array::RecordBatch,
@@ -115,14 +115,25 @@ pub(crate) fn align_batch_to_schema(
     if batch.num_columns() != target.fields().len() {
         return None;
     }
-    for (batch_field, target_field) in batch.schema().fields().iter().zip(target.fields()) {
-        if batch_field.name() != target_field.name()
-            || batch_field.data_type() != target_field.data_type()
-        {
-            return None;
-        }
-    }
-    arrow_array::RecordBatch::try_new(target.clone(), batch.columns().to_vec()).ok()
+    let source = batch.schema();
+    let columns = source
+        .fields()
+        .iter()
+        .zip(target.fields())
+        .zip(batch.columns())
+        .map(|((from, to), array)| {
+            if !append::write_fields_match(from, to) {
+                return None;
+            }
+            if from.data_type() == to.data_type() {
+                return Some(array.clone());
+            }
+            // Compatible Variant structs may differ in child order. Arrow casts
+            // these by name, retaining the parent validity bitmap.
+            arrow_cast::cast(array, to.data_type()).ok()
+        })
+        .collect::<Option<Vec<_>>>()?;
+    arrow_array::RecordBatch::try_new(target.clone(), columns).ok()
 }
 
 /// Never tightens a column the table declares nullable: older files may hold
@@ -259,6 +270,7 @@ pub(crate) fn normalize_write_batch(
         .map_err(|e| CoreError::Schema(format!("cannot rebuild batch for writing: {e}")))
 }
 
+/// Java-style data file id used by FSUtils.createNewFileId.
 pub(crate) fn new_file_id() -> String {
     format!("{}-0", uuid::Uuid::new_v4())
 }
@@ -358,72 +370,66 @@ pub(crate) struct FileTaskOutput {
     pub ranges: Option<Vec<crate::metadata::table::column_stats::ColumnRangeStats>>,
 }
 
-/// A base-file write task: encode on a blocking thread, then put.
+/// A base-file write task: encode, then put.
 pub(crate) fn parquet_file_task(
     storage: std::sync::Arc<Storage>,
     props: parquet::file::properties::WriterProperties,
     bloom: Option<crate::bloom::BloomFilterConfig>,
-    prepared: Vec<arrow_array::RecordBatch>,
+    prepare: impl FnOnce() -> Result<Vec<arrow_array::RecordBatch>> + Send + 'static,
     relative_path: String,
     collect_ranges: bool,
 ) -> futures::future::BoxFuture<'static, Result<FileTaskOutput>> {
     Box::pin(async move {
-        let (bytes, ranges) = tokio::task::spawn_blocking(move || -> Result<_> {
-            let bytes =
-                crate::write::append::write_parquet_bytes_with_props(props, bloom, &prepared)?;
-            let ranges = if collect_ranges {
-                Some(
-                    crate::metadata::table::column_stats::column_ranges_from_parquet_bytes(&bytes)?,
-                )
-            } else {
-                None
-            };
-            Ok((bytes, ranges))
-        })
-        .await
-        .map_err(|e| CoreError::Write(format!("write task panicked: {e}")))??;
+        let prepared = tokio::task::spawn_blocking(prepare)
+            .await
+            .map_err(|e| CoreError::Write(format!("write task panicked: {e}")))??;
+        let (bytes, ranges) = crate::write::append::write_parquet_bytes_with_props(
+            props,
+            bloom,
+            prepared,
+            collect_ranges,
+        )
+        .await?;
         let size = bytes.len() as i64;
         storage.put_file(&relative_path, bytes).await?;
         Ok(FileTaskOutput { size, ranges })
     })
 }
 
-/// A MOR log-file write task: encode the parquet payload on a blocking
-/// thread, wrap it into a `ParquetData` log block, then put.
+/// A MOR log-file write task: encode the parquet payload, wrap it into a
+/// `ParquetData` log block, then put.
 pub(crate) fn log_file_task(
     storage: std::sync::Arc<Storage>,
     props: parquet::file::properties::WriterProperties,
-    prepared: Vec<arrow_array::RecordBatch>,
+    prepare: impl FnOnce() -> Result<Vec<arrow_array::RecordBatch>> + Send + 'static,
     relative_path: String,
     instant: String,
     schema_json: String,
     collect_ranges: bool,
 ) -> futures::future::BoxFuture<'static, Result<FileTaskOutput>> {
     Box::pin(async move {
-        let (block, ranges) = tokio::task::spawn_blocking(move || -> Result<_> {
-            let parquet =
-                crate::write::append::write_parquet_bytes_with_props(props, None, &prepared)?;
-            let ranges = if collect_ranges {
-                Some(
-                    crate::metadata::table::column_stats::column_ranges_from_parquet_bytes(
-                        &parquet,
-                    )?,
-                )
-            } else {
-                None
-            };
-            let block = LogFileWriter::write_log_block(
+        let prepared = tokio::task::spawn_blocking(prepare)
+            .await
+            .map_err(|e| CoreError::Write(format!("write task panicked: {e}")))??;
+        let (parquet, ranges) = crate::write::append::write_parquet_bytes_with_props(
+            props,
+            None,
+            prepared,
+            collect_ranges,
+        )
+        .await?;
+        let block = tokio::task::spawn_blocking(move || {
+            LogFileWriter::write_log_block(
                 BlockType::ParquetData,
                 HashMap::from([
                     (BlockMetadataKey::InstantTime, instant),
                     (BlockMetadataKey::Schema, schema_json),
                 ]),
                 &parquet,
-            );
-            Ok((block, ranges))
+            )
         })
         .await
-        .map_err(|e| CoreError::Write(format!("write task panicked: {e}")))??;
+        .map_err(|e| CoreError::Write(format!("write task panicked: {e}")))?;
         let size = block.len() as i64;
         storage.put_file(&relative_path, block).await?;
         Ok(FileTaskOutput { size, ranges })

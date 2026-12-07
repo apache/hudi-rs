@@ -407,6 +407,7 @@ async fn execute_compaction(
         collect_ranges: is_column_stats_enabled(table),
         event_time: uses_event_time_merge(&table.hudi_configs)?,
         collect_rli_deletes: false,
+        variant_shredding: Default::default(),
     };
 
     let mut groups = Vec::with_capacity(slices.len());
@@ -461,7 +462,7 @@ async fn execute_compaction(
 
     let tasks = plans
         .into_iter()
-        .map(|plan| merge_file_group_task(ctx.clone(), plan))
+        .map(|plan| merge_file_group_task(ctx.clone(), plan, None))
         .collect();
     let results =
         crate::write::run_write_tasks(tasks, crate::write::write_task_parallelism(table)).await;
@@ -549,6 +550,7 @@ async fn execute_compaction(
             record_index_inserts: Vec::new(),
             column_stats: stats_updates,
             replaced_paths,
+            metadata_commit_fenced: false,
         },
         &written_paths,
     )
@@ -1004,11 +1006,12 @@ mod tests {
         crate::write::log_file_task(
             storage.clone(),
             crate::write::append::parquet_writer_props(table),
-            prepared,
+            move || Ok(prepared),
             path.clone(),
             instant.clone(),
             crate::write::append::arrow_schema_to_avro_json(schema.as_ref()).unwrap(),
             false,
+            None,
         )
         .await
         .unwrap();
