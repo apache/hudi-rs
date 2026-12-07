@@ -283,18 +283,26 @@ async fn lookup_as_of(
     Ok(Some(per_shard.into_iter().flatten().collect()))
 }
 
+/// The most shards a lookup reads at once when no concurrency is configured.
+/// Each shard in flight holds its own ranged read window, so the core count
+/// alone is not a safe bound on a large host.
+const SHARD_LOOKUP_DEFAULT_MAX_CONCURRENCY: usize = 16;
+
 /// How many shards a record index lookup reads at once, and how many log
 /// files at once across them: `hoodie.read.file.slice.read.concurrency` when
-/// set, otherwise one per core. Each shard decodes on its own task, so the
-/// config's default of a few slices per engine partition would leave the
-/// other cores idle. A configured value that does not parse, or is 0, is an
-/// error rather than a silent default.
+/// set, otherwise one per core up to [`SHARD_LOOKUP_DEFAULT_MAX_CONCURRENCY`].
+/// Each shard decodes on its own task, so the config's default of a few slices
+/// per engine partition would leave the other cores idle. A configured value
+/// that does not parse, or is 0, is an error rather than a silent default; one
+/// above what a semaphore can hold is clamped to it.
 pub(crate) fn record_index_lookup_concurrency(
     hudi_configs: &crate::config::HudiConfigs,
 ) -> Result<usize> {
     match hudi_configs.get(HudiReadConfig::FileSliceReadConcurrency) {
-        Ok(value) => Ok(usize::from(value)),
-        Err(crate::config::error::ConfigError::NotFound(_)) => Ok(available_cores()),
+        Ok(value) => Ok(usize::from(value).min(tokio::sync::Semaphore::MAX_PERMITS)),
+        Err(crate::config::error::ConfigError::NotFound(_)) => {
+            Ok(available_cores().min(SHARD_LOOKUP_DEFAULT_MAX_CONCURRENCY))
+        }
         Err(e) => Err(e.into()),
     }
 }
@@ -593,8 +601,7 @@ mod tests {
     }
 
     #[test]
-    fn test_lookup_concurrency_defaults_to_the_core_count() -> Result<()> {
-        let _cores = crate::util::concurrency::fix_available_cores(48);
+    fn test_lookup_concurrency_defaults_to_the_capped_core_count() -> Result<()> {
         let configs = |value: Option<&str>| {
             crate::config::HudiConfigs::new(
                 value
@@ -603,8 +610,16 @@ mod tests {
                     .collect::<Vec<_>>(),
             )
         };
-        assert_eq!(record_index_lookup_concurrency(&configs(None))?, 48);
+        for (cores, expected) in [(6, 6), (16, 16), (96, 16)] {
+            let _cores = crate::util::concurrency::fix_available_cores(cores);
+            assert_eq!(record_index_lookup_concurrency(&configs(None))?, expected);
+        }
         assert_eq!(record_index_lookup_concurrency(&configs(Some("3")))?, 3);
+        assert_eq!(record_index_lookup_concurrency(&configs(Some("64")))?, 64);
+        let absurd = usize::MAX.to_string();
+        let clamped = record_index_lookup_concurrency(&configs(Some(&absurd)))?;
+        assert_eq!(clamped, tokio::sync::Semaphore::MAX_PERMITS);
+        tokio::sync::Semaphore::new(clamped);
         for invalid in ["0", "many"] {
             let err = record_index_lookup_concurrency(&configs(Some(invalid))).unwrap_err();
             assert!(
