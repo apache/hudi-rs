@@ -799,12 +799,16 @@ pub(crate) async fn complete_write(
     let completed = Instant::new_completed(instant.to_string(), action, completion.clone())?;
     let commit_relative_path = completed.relative_path_with_base(&append::timeline_dir(table))?;
     let commit_bytes = bytes::Bytes::from(commit_bytes);
-    // Counted before the put, which can land and still report a failure.
-    let completed_before =
-        lock::completed_write_count(table).fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    storage
+    // Counted before the put, which can land and still report a failure, and
+    // again after it, so a write that read the count while the put was under
+    // way, and may have listed without this commit, finds it moved on.
+    let completed_writes = lock::completed_write_count(table);
+    let completed_before = completed_writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let put = storage
         .put_file_if_absent(&commit_relative_path, commit_bytes.clone())
-        .await?;
+        .await;
+    completed_writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    put?;
     // The commit is durable, so nothing from here on fails the write. The
     // next plan reads this commit for the table schema.
     if let Err(error) = table

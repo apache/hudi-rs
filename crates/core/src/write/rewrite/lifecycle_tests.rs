@@ -1084,3 +1084,44 @@ async fn test_compaction_beside_a_write_leaves_its_bookkeeping_due() {
     );
     assert_eq!(rows(&Table::new(&uri).await.unwrap()).await, 2);
 }
+
+/// The completed write count read while a commit file is being put differs
+/// from the count once that put has landed, so a write that read it then, and
+/// listed the timeline before the commit landed, does not take its listing as
+/// complete.
+#[tokio::test]
+async fn test_completed_write_count_moves_past_a_commit_put() {
+    use crate::storage::fault::BeforePutStore;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let mut table = Table::create(dir.path().to_str().unwrap())
+        .with_table_name("t")
+        .with_record_key_fields(["id"])
+        .with_partition_fields(["city"])
+        .with_ordering_fields(["ts"])
+        .create()
+        .await
+        .unwrap();
+    table.append([batch(&[("a", "sf", 1, 10)])]).await.unwrap();
+
+    let count = crate::write::lock::completed_write_count(&table);
+    let during_put = Arc::new(AtomicU64::new(u64::MAX));
+    let (count_in_put, seen) = (count.clone(), during_put.clone());
+    let storage = table.file_system_view.storage.clone();
+    let store = BeforePutStore::new(
+        storage.object_store.clone(),
+        |path| path.as_ref().contains("/.hoodie/timeline/") && path.as_ref().ends_with(".commit"),
+        Box::pin(async move { seen.store(count_in_put.load(Ordering::SeqCst), Ordering::SeqCst) }),
+    );
+    table.file_system_view.storage = crate::storage::Storage::new_with_object_store(
+        storage.base_url.as_ref().clone(),
+        store.clone(),
+        storage.hudi_configs.clone(),
+    );
+    table.append([batch(&[("b", "sf", 2, 20)])]).await.unwrap();
+    assert!(!store.is_armed(), "the commit put was not reached");
+    assert_ne!(
+        during_put.load(Ordering::SeqCst),
+        count.load(Ordering::SeqCst)
+    );
+}
