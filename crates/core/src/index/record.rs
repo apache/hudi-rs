@@ -39,8 +39,9 @@ use crate::timeline::selector::InstantRange;
 use crate::util::concurrency::{bounded_in_order, spawn_aborting};
 use crate::write::metadata::{
     DEFAULT_RLI_NUM_FILE_GROUPS, RECORD_INDEX_FILE_ID_PREFIX, epoch_millis_to_instant_in,
-    map_record_key_to_file_group_index, mdt_partition_latest_slices_with_sizes,
-    record_index_file_id, shard_count_from_slices, timeline_timezone,
+    map_record_key_to_file_group_index, mdt_partition_latest_slices_for_write,
+    mdt_partition_latest_slices_with_sizes, record_index_file_id, shard_count_from_slices,
+    timeline_timezone,
 };
 
 /// Metadata-table record-level index (global: key = record key).
@@ -153,8 +154,12 @@ async fn lookup_as_of(
     // Slice-resolved: only each file group's LIVE slice (multi-base aware
     // after a Spark MDT compaction), logs in version order. One listing serves
     // both the shard modulus and the routing, so the two cannot disagree.
-    let (slices, file_sizes) =
-        mdt_partition_latest_slices_with_sizes(storage.as_ref(), partition).await?;
+    let (slices, file_sizes) = match as_of {
+        Some(_) => mdt_partition_latest_slices_with_sizes(storage.as_ref(), partition).await?,
+        // A lookup of the latest state takes the listing a write in progress
+        // keeps, and lists when there is none.
+        None => mdt_partition_latest_slices_for_write(table, partition).await?,
+    };
     if let Some(as_of) = as_of {
         // An empty partition answers every key with "absent", and a base file
         // compacted after the snapshot may hold later commits' changes, which
@@ -310,7 +315,11 @@ async fn log_block_instants(
         // entries, so `admitted` changes no result here; it stays as a guard.
         Some(valid) => valid.iter().filter(|i| admitted(i)).cloned().collect(),
         None => {
-            let mut valid = table.valid_metadata_instants().await?;
+            let mut valid = match as_of {
+                Some(_) => table.valid_metadata_instants().await?,
+                // As for the listing: a write in progress holds the set.
+                None => table.valid_metadata_instants_for_write().await?,
+            };
             valid.retain(admitted);
             valid
         }
@@ -385,12 +394,12 @@ pub(crate) async fn record_index_has_file_groups(table: &Table) -> bool {
     if !is_record_index_enabled(table) {
         return false;
     }
-    crate::write::metadata::mdt_partition_latest_slices(
-        table.file_system_view.storage.as_ref(),
+    mdt_partition_latest_slices_for_write(
+        table,
         MetadataPartitionType::RecordIndex.partition_name(),
     )
     .await
-    .map(|slices| !slices.is_empty())
+    .map(|(slices, _)| !slices.is_empty())
     .unwrap_or(false)
 }
 

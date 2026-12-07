@@ -117,9 +117,37 @@ pub struct Table {
     /// next plan of the same snapshot. Shared across clones and dropped by
     /// [`Table::clear_read_caches`], like the metadata-table handle.
     cached_metadata_snapshot: Arc<std::sync::Mutex<Option<Arc<MetadataSnapshot>>>>,
+    /// What a write in progress has listed of the metadata table, and `None`
+    /// while no write is in progress; see
+    /// [`Table::metadata_partition_files_for_write`].
+    cached_metadata_partition_files: Arc<std::sync::Mutex<Option<WriteReads>>>,
     /// [`crate::write::lock::completed_write_count`] as read before the
     /// timeline listing of the write under way, or `None` outside a write.
     pub(crate) completed_writes_before_listing: Option<u64>,
+    /// The [`WriteScope`] of the write verb running on this handle, if any.
+    write_scope: std::sync::Weak<()>,
+}
+
+/// One listing of a metadata table partition, taken at most once: its files,
+/// or `None` when the partition does not exist.
+type PartitionFilesCell = Arc<OnceCell<Option<Arc<Vec<FileMetadata>>>>>;
+
+/// The metadata partition listings a write in progress has taken, by
+/// partition.
+#[derive(Debug, Default)]
+struct WriteReads {
+    partition_files: HashMap<String, PartitionFilesCell>,
+    /// The scope of the write verb these belong to; once it is dropped, as
+    /// when the verb's future is dropped before it ends, they serve nothing.
+    scope: Option<std::sync::Weak<()>>,
+}
+
+/// Held by a write verb for as long as it runs. A verb's future that is
+/// dropped before the verb ends never reaches [`Table::end_write`]; dropping
+/// this with it ends the write all the same, so what the write read is not
+/// served to the handle's later reads.
+struct WriteScope {
+    _alive: Arc<()>,
 }
 
 /// The metadata table as a plan of the whole table read it: the handle, the
@@ -163,7 +191,9 @@ impl Clone for Table {
             cached_estimator: self.cached_estimator.clone(),
             cached_schema_history_check: self.cached_schema_history_check.clone(),
             cached_metadata_snapshot: self.cached_metadata_snapshot.clone(),
+            cached_metadata_partition_files: self.cached_metadata_partition_files.clone(),
             completed_writes_before_listing: self.completed_writes_before_listing,
+            write_scope: self.write_scope.clone(),
         }
     }
 }
@@ -449,6 +479,91 @@ impl Table {
         self.cached_estimator = Arc::new(OnceCell::new());
         self.cached_schema_history_check = Arc::new(OnceCell::new());
         self.cached_metadata_snapshot = Arc::default();
+        self.cached_metadata_partition_files = Arc::default();
+    }
+
+    /// [`Self::clear_read_caches`] for a write that is starting: from here to
+    /// the clearing that ends the write, a metadata partition is listed once.
+    fn clear_read_caches_for_write(&mut self) {
+        self.clear_read_caches();
+        let scope = (self.write_scope.strong_count() > 0).then(|| self.write_scope.clone());
+        self.cached_metadata_partition_files = Arc::new(std::sync::Mutex::new(Some(WriteReads {
+            scope,
+            ..WriteReads::default()
+        })));
+    }
+
+    /// Start a write verb's scope; see [`WriteScope`].
+    fn begin_write_scope(&mut self) -> WriteScope {
+        let alive = Arc::new(());
+        self.write_scope = Arc::downgrade(&alive);
+        WriteScope { _alive: alive }
+    }
+
+    /// Run `f` on the reads of the write in progress, or return `None` when
+    /// no write is in progress, including one whose verb was dropped.
+    fn with_write_reads<R>(&self, f: impl FnOnce(&mut WriteReads) -> R) -> Option<R> {
+        let mut reads = self
+            .cached_metadata_partition_files
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let reads = reads.as_mut()?;
+        if reads
+            .scope
+            .as_ref()
+            .is_some_and(|scope| scope.strong_count() == 0)
+        {
+            return None;
+        }
+        Some(f(reads))
+    }
+
+    /// Whether a write on this handle has started and not ended, and so
+    /// keeps what it lists.
+    pub(crate) fn write_in_progress(&self) -> bool {
+        self.with_write_reads(|_| ()).is_some()
+    }
+
+    /// End the write [`Self::reload_timeline_for_write`] started, however it
+    /// went: one that failed, or found nothing to do, completed no instant
+    /// and so never dropped what it listed.
+    fn end_write<T>(&mut self, result: Result<T>) -> Result<T> {
+        self.cached_metadata_partition_files = Arc::default();
+        result
+    }
+
+    /// The files of the metadata table partition `partition`, or `None` when
+    /// it does not exist, from one listing per write.
+    ///
+    /// A write checks, reads and routes into the same partition several
+    /// times, and between those only the write itself adds files to it, none
+    /// of which it reads back. [`Self::reload_timeline_for_write`] starts
+    /// keeping the listings before the write takes any, and the write drops
+    /// them when it completes. With no write in progress every call lists.
+    pub(crate) async fn metadata_partition_files_for_write(
+        &self,
+        partition: &str,
+    ) -> Result<Option<Arc<Vec<FileMetadata>>>> {
+        let list = || async {
+            let dir = format!(".hoodie/metadata/{partition}");
+            let listed = crate::write::metadata::list_mdt_partition(
+                self.file_system_view.storage.as_ref(),
+                &dir,
+            )
+            .await?;
+            Ok::<_, CoreError>(listed.map(Arc::new))
+        };
+        let cell = self.with_write_reads(|reads| {
+            reads
+                .partition_files
+                .entry(partition.to_string())
+                .or_default()
+                .clone()
+        });
+        match cell {
+            Some(cell) => Ok(cell.get_or_try_init(list).await?.clone()),
+            None => list().await,
+        }
     }
 
     /// Refuse to plan file slices when the schema-on-read history renames a
@@ -476,22 +591,72 @@ impl Table {
 
     /// Reload the active timeline and drop the read caches before a write plans.
     pub(crate) async fn reload_timeline_for_write(&mut self) -> Result<()> {
-        self.validate_for_write().await?;
-        // Eager rollback of crashed writes (Java rollbackFailedWrites) before
-        // any new instant is minted. One listing of the timeline serves the
-        // search for them and, when there is none, the reload.
+        // Read before anything the write keeps is listed.
         self.completed_writes_before_listing = Some(
             crate::write::lock::completed_write_count(self)
                 .load(std::sync::atomic::Ordering::SeqCst),
         );
+        // What a read cached, or a failed write left, does not serve this
+        // write; what the checks below open and list does.
+        self.clear_read_caches_for_write();
+        self.validate_for_write().await?;
+        // Eager rollback of crashed writes (Java rollbackFailedWrites) before
+        // any new instant is minted. One listing of the timeline serves the
+        // search for them and, when there is none, the reload.
         let listed = self.timeline.list_active_timeline().await?;
         let rolled_back =
             crate::write::rollback::rollback_failed_writes(self, &listed.files).await?;
+        if rolled_back {
+            // The rollback removed what the failed write left in the metadata
+            // table.
+            self.clear_read_caches_for_write();
+        }
         self.timeline
             .reload_completed_commits_from((!rolled_back).then_some(listed))
             .await?;
-        self.clear_read_caches();
+        self.reopen_metadata_table_if_behind();
         Ok(())
+    }
+
+    /// Drop what a starting write opened and listed of the metadata table
+    /// when a commit may have completed between those listings and the data
+    /// timeline listing after them, such as a compaction's beside the write.
+    /// The plan then opens and lists the metadata table again.
+    ///
+    /// Another write of this process that completed since the write began
+    /// moved the completed write count; it may have requested its instant
+    /// before the latest one listed, so no timestamp shows it. A commit from
+    /// elsewhere shows as a completed data commit newer than any metadata
+    /// delta commit the metadata table showed.
+    fn reopen_metadata_table_if_behind(&mut self) {
+        let completed_since = self.completed_writes_before_listing.is_some_and(|before| {
+            crate::write::lock::completed_write_count(self)
+                .load(std::sync::atomic::Ordering::SeqCst)
+                != before
+        });
+        if completed_since {
+            self.clear_read_caches_for_write();
+            return;
+        }
+        let Some(mdt) = self.opened_metadata_table() else {
+            return;
+        };
+        let latest_metadata = mdt
+            .timeline
+            .completed_commits
+            .iter()
+            .filter(|instant| instant.action == crate::timeline::instant::Action::DeltaCommit)
+            .map(|instant| instant.timestamp.as_str())
+            .max();
+        let latest_data = self
+            .timeline
+            .completed_commits
+            .iter()
+            .map(|instant| instant.timestamp.as_str())
+            .max();
+        if latest_data > latest_metadata {
+            self.clear_read_caches_for_write();
+        }
     }
 
     /// [`Self::reload_timeline_for_write`] for a compaction, which rolls back
@@ -499,11 +664,12 @@ impl Table {
     /// a write of this process, whose pending instant is live rather than
     /// crashed; the write's own eager rollback skips compactions the same way.
     pub(crate) async fn reload_timeline_for_compaction(&mut self) -> Result<()> {
+        self.clear_read_caches();
         self.validate_for_write().await?;
         self.completed_writes_before_listing = None;
         crate::write::rollback::rollback_pending_compactions(self).await?;
         self.timeline.reload_completed_commits().await?;
-        self.clear_read_caches();
+        self.clear_read_caches_for_write();
         Ok(())
     }
 
@@ -534,7 +700,10 @@ impl Table {
             return Ok(());
         }
         self.timeline.reload_completed_commits().await?;
+        // What a starting write has listed of the metadata table stays.
+        let listed = self.cached_metadata_partition_files.clone();
         self.clear_read_caches();
+        self.cached_metadata_partition_files = listed;
         let Some(latest) = self
             .timeline
             .get_latest_commit_timestamp_as_option()
@@ -715,7 +884,9 @@ impl Table {
         options: UpsertOptions,
     ) -> Result<WriteResult> {
         let batches: Vec<RecordBatch> = batches.into_iter().collect();
-        crate::write::upsert_batches(self, &batches, options).await
+        let _scope = self.begin_write_scope();
+        let result = crate::write::upsert_batches(self, &batches, options).await;
+        self.end_write(result)
     }
 
     /// Replaces all data in the table with `batches` (`INSERT_OVERWRITE_TABLE`), as one
@@ -732,7 +903,9 @@ impl Table {
         batches: impl IntoIterator<Item = RecordBatch>,
     ) -> Result<WriteResult> {
         let batches: Vec<RecordBatch> = batches.into_iter().collect();
-        crate::write::overwrite_batches(self, &batches).await
+        let _scope = self.begin_write_scope();
+        let result = crate::write::overwrite_batches(self, &batches).await;
+        self.end_write(result)
     }
 
     /// Replaces only the partitions present in `batches` (`INSERT_OVERWRITE`), leaving the others
@@ -750,7 +923,9 @@ impl Table {
         batches: impl IntoIterator<Item = RecordBatch>,
     ) -> Result<WriteResult> {
         let batches: Vec<RecordBatch> = batches.into_iter().collect();
-        crate::write::dynamic_partition_overwrite_batches(self, &batches).await
+        let _scope = self.begin_write_scope();
+        let result = crate::write::dynamic_partition_overwrite_batches(self, &batches).await;
+        self.end_write(result)
     }
 
     /// Delete rows matching a single binary filter such as `id = 'a'` or `value = 2`.
@@ -762,7 +937,9 @@ impl Table {
     pub async fn delete(&mut self, filter: &str) -> Result<WriteResult> {
         let filter = parse_write_filter(filter)?;
         ensure_record_key_list_parsable(&self.hudi_configs, &filter)?;
-        crate::write::delete_filter(self, filter).await
+        let _scope = self.begin_write_scope();
+        let result = crate::write::delete_filter(self, filter).await;
+        self.end_write(result)
     }
 
     /// Delete records identified by record key.
@@ -775,7 +952,9 @@ impl Table {
         keys: impl IntoIterator<Item = crate::index::HoodieKey>,
     ) -> Result<WriteResult> {
         let keys: Vec<crate::index::HoodieKey> = keys.into_iter().collect();
-        crate::write::delete_keys(self, &keys).await
+        let _scope = self.begin_write_scope();
+        let result = crate::write::delete_keys(self, &keys).await;
+        self.end_write(result)
     }
 
     /// Compact a merge-on-read table (experimental): every file group whose
@@ -797,7 +976,9 @@ impl Table {
     /// Returns [`CoreError::Unsupported`] on a copy-on-write table, which has no log files to
     /// compact, and while the table still holds a METADATA_ONLY bootstrap skeleton.
     pub async fn compact(&mut self) -> Result<CompactionResult> {
-        crate::write::compact_table(self).await
+        let _scope = self.begin_write_scope();
+        let result = crate::write::compact_table(self).await;
+        self.end_write(result)
     }
 
     /// Wait for a background compaction started by a write of this process
@@ -822,7 +1003,9 @@ impl Table {
     pub async fn update(&mut self, filter: &str, updates: RecordBatch) -> Result<WriteResult> {
         let filter = parse_write_filter(filter)?;
         ensure_record_key_list_parsable(&self.hudi_configs, &filter)?;
-        crate::write::update_filter(self, filter, updates).await
+        let _scope = self.begin_write_scope();
+        let result = crate::write::update_filter(self, filter, updates).await;
+        self.end_write(result)
     }
 
     /// A copy of the resolved Hudi configs as key-value pairs.
@@ -2251,7 +2434,9 @@ impl Table {
         options: AppendOptions,
     ) -> Result<WriteResult> {
         let batches: Vec<RecordBatch> = batches.into_iter().collect();
-        crate::write::append_batches(self, &batches, options).await
+        let _scope = self.begin_write_scope();
+        let result = crate::write::append_batches(self, &batches, options).await;
+        self.end_write(result)
     }
 
     /// Compute estimated table-level statistics for scan planning.
@@ -3988,6 +4173,199 @@ mod tests {
             .map(|b| b.num_rows())
             .sum();
         assert_eq!(rows, 2);
+    }
+
+    fn id_value_batch(id: &str) -> RecordBatch {
+        RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Utf8, false),
+                Field::new("value", DataType::Int64, false),
+            ])),
+            vec![
+                Arc::new(arrow_array::StringArray::from(vec![id])),
+                Arc::new(arrow_array::Int64Array::from(vec![1])),
+            ],
+        )
+        .unwrap()
+    }
+
+    /// A write opens the metadata table before it lists the data timeline.
+    /// When a commit lands between the two, the data listing shows it and the
+    /// metadata table does not, and the write opens the metadata table again
+    /// before it plans; otherwise it keeps the one it opened.
+    #[tokio::test]
+    async fn test_write_reopens_a_metadata_table_listed_before_a_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let mut table = Table::create(uri)
+            .with_table_name("t")
+            .with_record_key_fields(["id"])
+            .create()
+            .await
+            .unwrap();
+        table.append([id_value_batch("a")]).await.unwrap();
+
+        let count = crate::write::lock::completed_write_count(&table);
+        let completed_writes = || Some(count.load(std::sync::atomic::Ordering::SeqCst));
+
+        // The metadata table and the data timeline as a starting write lists them.
+        table.completed_writes_before_listing = completed_writes();
+        table.clear_read_caches_for_write();
+        table.get_or_init_metadata_table().await.unwrap();
+        table.timeline.reload_completed_commits().await.unwrap();
+        table.reopen_metadata_table_if_behind();
+        assert!(table.opened_metadata_table().is_some());
+
+        // Another commit completes after the metadata table was opened and
+        // before the data timeline is listed. The count is read after it, as
+        // for a commit from another process, which the count does not see.
+        table.clear_read_caches_for_write();
+        table.get_or_init_metadata_table().await.unwrap();
+        let mut other = Table::new(uri).await.unwrap();
+        other.append([id_value_batch("b")]).await.unwrap();
+        table.completed_writes_before_listing = completed_writes();
+        table.timeline.reload_completed_commits().await.unwrap();
+        let latest = table.timeline.get_latest_commit_timestamp().unwrap();
+        table.reopen_metadata_table_if_behind();
+        assert!(table.opened_metadata_table().is_none());
+        assert!(table.write_in_progress());
+
+        let mdt = table.open_metadata_table_for_plan().await.unwrap();
+        assert!(
+            mdt.timeline
+                .completed_commits
+                .iter()
+                .any(|instant| instant.timestamp == latest),
+            "{latest}"
+        );
+    }
+
+    /// A compaction requested before another write's instant, and completed
+    /// after that write and after the starting write opened the metadata
+    /// table, is older than the latest commit the data timeline lists, so no
+    /// timestamp shows it; the completed write count does, and the starting
+    /// write opens the metadata table again.
+    #[tokio::test]
+    async fn test_write_reopens_a_metadata_table_listed_before_an_older_commit() {
+        use crate::storage::fault::BeforeRequestStore;
+        use std::sync::atomic::Ordering;
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap().to_string();
+        let mut table = Table::create(&uri)
+            .with_table_name("t")
+            .with_table_type(crate::config::table::TableTypeValue::MergeOnRead)
+            .with_record_key_fields(["id"])
+            .create()
+            .await
+            .unwrap();
+        table.append([id_value_batch("a")]).await.unwrap();
+        table.upsert([id_value_batch("a")]).await.unwrap();
+        let starting = Arc::new(tokio::sync::Mutex::new(Table::new(&uri).await.unwrap()));
+
+        // Once the compaction has requested its instant, another write
+        // commits, and then the starting write begins: it reads the count,
+        // opens the metadata table and lists its files partition.
+        let (writer_uri, during) = (uri.clone(), starting.clone());
+        let between = Box::pin(async move {
+            let mut writer = Table::new(&writer_uri).await.unwrap();
+            writer.upsert([id_value_batch("b")]).await.unwrap();
+            let mut table = during.lock().await;
+            table.completed_writes_before_listing =
+                Some(crate::write::lock::completed_write_count(&table).load(Ordering::SeqCst));
+            table.clear_read_caches_for_write();
+            table.get_or_init_metadata_table().await.unwrap();
+            table
+                .metadata_partition_files_for_write("files")
+                .await
+                .unwrap();
+        });
+        let mut compactor = Table::new(&uri).await.unwrap();
+        let storage = compactor.file_system_view.storage.clone();
+        let store = BeforeRequestStore::before_put(
+            storage.object_store.clone(),
+            |path| !path.as_ref().contains("/.hoodie/"),
+            between,
+        );
+        compactor.file_system_view.storage = Storage::new_with_object_store(
+            storage.base_url.as_ref().clone(),
+            store.clone(),
+            storage.hudi_configs.clone(),
+        );
+        let compaction = compactor.compact().await.unwrap().requested_time.unwrap();
+        assert!(!store.is_armed(), "the compaction put no file");
+
+        let mut table = starting.lock().await;
+        table.timeline.reload_completed_commits().await.unwrap();
+        let latest = table.timeline.get_latest_commit_timestamp().unwrap();
+        assert!(latest > compaction, "{latest} {compaction}");
+        table.reopen_metadata_table_if_behind();
+        assert!(table.opened_metadata_table().is_none());
+        let files = table
+            .metadata_partition_files_for_write("files")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            files.iter().any(|file| file.name.contains(&compaction)),
+            "{files:?}"
+        );
+    }
+
+    /// An upsert whose data timeline listing shows a commit its metadata table
+    /// predates updates the key that commit wrote rather than inserting it
+    /// again.
+    #[tokio::test]
+    async fn test_upsert_updates_a_key_committed_before_its_timeline_listing() {
+        use crate::storage::fault::BeforeRequestStore;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap().to_string();
+        let mut table = Table::create(&uri)
+            .with_table_name("t")
+            .with_table_type(crate::config::table::TableTypeValue::MergeOnRead)
+            .with_record_key_fields(["id"])
+            .create()
+            .await
+            .unwrap();
+        table.append([id_value_batch("a")]).await.unwrap();
+
+        // By the data timeline listing, the upsert has opened the metadata
+        // table; another handle then commits the key the upsert writes.
+        let other_uri = uri.clone();
+        let other = Box::pin(async move {
+            let mut other = Table::new(&other_uri).await.unwrap();
+            other.append([id_value_batch("b")]).await.unwrap();
+        });
+        let armed = Arc::new(AtomicBool::new(false));
+        let storage = table.timeline.storage.clone();
+        let store = BeforeRequestStore::before_list(
+            storage.object_store.clone(),
+            {
+                let armed = armed.clone();
+                move |prefix| {
+                    armed.load(Ordering::SeqCst)
+                        && prefix.as_ref().ends_with(".hoodie/timeline")
+                        && !prefix.as_ref().contains(".hoodie/metadata")
+                }
+            },
+            other,
+        );
+        table.timeline = crate::timeline::Timeline::new_from_storage(
+            table.hudi_configs.clone(),
+            Storage::new_with_object_store(
+                storage.base_url.as_ref().clone(),
+                store.clone(),
+                storage.hudi_configs.clone(),
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+        armed.store(true, Ordering::SeqCst);
+
+        let result = table.upsert([id_value_batch("b")]).await.unwrap();
+        assert!(!store.is_armed(), "the data timeline was not listed");
+        assert_eq!((result.num_updates, result.num_inserts), (1, 0));
     }
 
     /// The sample carries the size its commit recorded for it, which is the
