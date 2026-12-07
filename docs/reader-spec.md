@@ -139,13 +139,15 @@ All public symbols are re-exported from the `hudi` crate.
 | Method                                                                  | Returns                                              |
 |-------------------------------------------------------------------------|------------------------------------------------------|
 | `FileGroupReader::new_with_options(base_uri, options)`                  | `Result<FileGroupReader>`                            |
-| `FileGroupReader::new_with_resolved_options(base_uri, hudi_options, storage_options)` | `Result<FileGroupReader>` (from table properties the caller already holds; reads no table metadata) |
+| `FileGroupReader::new_with_resolved_options(base_uri, hudi_options, storage_options)` | `Result<FileGroupReader>` (from table properties the caller already holds; timestamp bounds are requested times, see below) |
 | `with_data_schema(SchemaRef)`                                           | `FileGroupReader` (reads against the table schema)   |
 | `read_file_slice(&FileSlice, &ReadOptions)`                             | `Result<RecordBatch>` (base + merge logs)            |
 | `read_file_slice_from_paths(base_path, log_paths, &ReadOptions)`        | `Result<RecordBatch>` (pass empty log_paths for base-only) |
 | `read_file_slice_stream(&FileSlice, &ReadOptions)`                      | `Result<BoxStream<'static, Result<RecordBatch>>>`    |
 | `read_file_slice_from_paths_stream(base_path, log_paths, &ReadOptions)` | `Result<BoxStream<'static, Result<RecordBatch>>>`    |
 | `is_metadata_table()`                                                   | `bool`                                               |
+
+`new_with_resolved_options` takes `hoodie.read.start.timestamp` and `hoodie.read.end.timestamp` in `hudi_options` as *requested* instant times and does not translate them, while a `Table` read on timeline layout v2 takes them as completion times (§1). No requested-time range is exact for a completion-time window: a commit requested inside the range can complete after the window ends. So for a layout-v2 incremental read, the caller must also filter `_hoodie_commit_time` to the instants the completion-time window admits. `hoodie.read.as.of.timestamp` is rejected; pin a read to an instant by passing its requested time as `hoodie.read.end.timestamp`. Below table version 8, a reader built this way can return rows of a delta commit that never completed, since only the timeline knows which commits completed.
 
 ### `ReadOptions` builder
 

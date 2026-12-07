@@ -591,15 +591,16 @@ and reports zero rows.
 # SQL-style update: each value must fit its column's type exactly.
 table.update("city = 'san_francisco'", {"fare": 99.0})
 
-# Delete by predicate (single comparison, or IN for multiple keys).
+# Three ways to delete the row with key "a"; each call below is an alternative.
+# By predicate (single comparison, or IN for multiple keys).
 table.delete("uuid IN ('a')")
 
-# Delete by key, optionally with the partition path.
-table.delete_keys([("b", "city=san_francisco")])
+# By key, optionally with the partition path.
+table.delete_keys([("a", "city=san_francisco")])
 
-# Or delete by the key columns of Arrow data, such as the batch appended above;
-# with the partition column present, each key is deleted in its row's partition.
-table.delete_records(batch)
+# By the key columns of Arrow data; with the partition column present, each key
+# is deleted in its row's partition.
+table.delete_records(pa.table({"uuid": ["a"], "city": ["san_francisco"]}))
 ```
 
 #### Rust
@@ -619,7 +620,7 @@ table.delete_keys([HoodieKey {
     record_key: "a".to_string(),
     partition_path: "city=san_francisco".to_string(),
 }]).await?;
-// Delete by the key columns of record batches, e.g. a batch of `uuid` and `city`.
+// Or delete by the key columns of record batches, e.g. a batch of `uuid` and `city`.
 table.delete_records([keys_batch]).await?;
 ```
 
