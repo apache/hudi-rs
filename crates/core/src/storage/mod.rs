@@ -28,7 +28,8 @@ use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use object_store::path::Path as ObjPath;
 use object_store::{
-    ObjectStore, ObjectStoreExt, ObjectStoreScheme, PutMode, PutOptions, PutPayload, parse_url_opts,
+    MultipartUpload, ObjectStore, ObjectStoreExt, ObjectStoreScheme, PutMode, PutOptions,
+    PutPayload, parse_url_opts,
 };
 use url::{Position, Url};
 
@@ -273,6 +274,66 @@ const MULTIPART_PUT_CONCURRENCY: usize = 16;
 /// once, however many files are uploading: four files' worth.
 static MULTIPART_PARTS_IN_FLIGHT: tokio::sync::Semaphore =
     tokio::sync::Semaphore::const_new(4 * MULTIPART_PUT_CONCURRENCY);
+
+/// A multipart upload that is aborted unless it completes, since a store keeps
+/// the parts of an upload that is neither completed nor aborted. The future
+/// driving it can be dropped at any await, so dropping it unfinished spawns the
+/// abort on the runtime.
+struct PendingUpload(Option<Box<dyn MultipartUpload>>);
+
+impl PendingUpload {
+    /// Upload `bytes` in parts and complete the upload, or abort it when a part
+    /// or the completion fails.
+    async fn upload_in_parts(mut self, bytes: Bytes) -> object_store::Result<()> {
+        use futures::StreamExt;
+
+        let Some(upload) = self.0.as_mut() else {
+            // Only `drop` takes the upload out.
+            unreachable!("a pending upload holds its upload until dropped")
+        };
+        // Parts are numbered in the order they are handed over, and share the
+        // file's buffer.
+        let parts: Vec<_> = (0..bytes.len())
+            .step_by(MULTIPART_PUT_PART_SIZE)
+            .map(|start| {
+                let end = (start + MULTIPART_PUT_PART_SIZE).min(bytes.len());
+                let part = upload.put_part(PutPayload::from(bytes.slice(start..end)));
+                async move {
+                    let _in_flight = MULTIPART_PARTS_IN_FLIGHT.acquire().await;
+                    part.await
+                }
+            })
+            .collect();
+        // Every part is awaited before a failure is reported, so none is
+        // still in flight when the upload is aborted.
+        let uploaded: Vec<object_store::Result<()>> = futures::stream::iter(parts)
+            .buffer_unordered(MULTIPART_PUT_CONCURRENCY)
+            .collect()
+            .await;
+        let completed = match uploaded.into_iter().find_map(|part| part.err()) {
+            Some(error) => Err(error),
+            None => upload.complete().await.map(|_| ()),
+        };
+        if completed.is_err() {
+            // Best effort, as on drop.
+            let _ = upload.abort().await;
+        }
+        self.0 = None;
+        completed
+    }
+}
+
+impl Drop for PendingUpload {
+    fn drop(&mut self) {
+        if let Some(mut upload) = self.0.take()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            runtime.spawn(async move {
+                let _ = upload.abort().await;
+            });
+        }
+    }
+}
 
 #[cfg(test)]
 thread_local! {
@@ -634,24 +695,24 @@ impl Storage {
 
     /// Write bytes to a path relative to the table base path.
     ///
-    /// A file of [`MULTIPART_PUT_MIN_SIZE`] or more is uploaded in parts of
-    /// [`MULTIPART_PUT_PART_SIZE`], up to [`MULTIPART_PUT_CONCURRENCY`] at
-    /// once: an object store takes one request's body at the rate of one
-    /// connection, so a large file goes up several times faster in parts.
-    /// A store without multipart uploads takes it in one request. Either way
-    /// the object appears whole or not at all.
+    /// On a cloud store, a file of [`MULTIPART_PUT_MIN_SIZE`] or more is
+    /// uploaded in parts of [`MULTIPART_PUT_PART_SIZE`], up to
+    /// [`MULTIPART_PUT_CONCURRENCY`] at once: an object store takes one
+    /// request's body at the rate of one connection, so a large file goes up
+    /// several times faster in parts. A store without multipart uploads takes
+    /// it in one request. Either way the object appears whole or not at all.
     pub async fn put_file(&self, relative_path: &str, bytes: impl Into<Bytes>) -> Result<()> {
-        use futures::StreamExt;
-
         let obj_path = self.relative_obj_path(relative_path)?;
         let bytes: Bytes = bytes.into();
-        if bytes.len() < MULTIPART_PUT_MIN_SIZE {
+        // A local file system stages a multipart upload in a file that a
+        // failed completion leaves behind; one put cleans up after itself.
+        if bytes.len() < MULTIPART_PUT_MIN_SIZE || self.base_url.scheme() == "file" {
             self.object_store
                 .put(&obj_path, PutPayload::from(bytes))
                 .await?;
             return Ok(());
         }
-        let mut upload = match self.object_store.put_multipart(&obj_path).await {
+        let upload = match self.object_store.put_multipart(&obj_path).await {
             Ok(upload) => upload,
             // A store without multipart uploads takes the file in one request.
             Err(object_store::Error::NotImplemented { .. }) => {
@@ -662,36 +723,7 @@ impl Storage {
             }
             Err(error) => return Err(error.into()),
         };
-        // Parts are numbered in the order they are handed over, and share the
-        // file's buffer.
-        let parts: Vec<_> = (0..bytes.len())
-            .step_by(MULTIPART_PUT_PART_SIZE)
-            .map(|start| {
-                let end = (start + MULTIPART_PUT_PART_SIZE).min(bytes.len());
-                let part = upload.put_part(PutPayload::from(bytes.slice(start..end)));
-                async move {
-                    let _in_flight = MULTIPART_PARTS_IN_FLIGHT.acquire().await;
-                    part.await
-                }
-            })
-            .collect();
-        // Every part is awaited before a failure is reported, so none is
-        // still in flight when the upload is aborted.
-        let uploaded: Vec<object_store::Result<()>> = futures::stream::iter(parts)
-            .buffer_unordered(MULTIPART_PUT_CONCURRENCY)
-            .collect()
-            .await;
-        let completed = match uploaded.into_iter().find_map(|part| part.err()) {
-            Some(error) => Err(error),
-            None => upload.complete().await.map(|_| ()),
-        };
-        if let Err(error) = completed {
-            // Best effort: a store keeps the parts of an upload that is
-            // neither completed nor aborted.
-            let _ = upload.abort().await;
-            return Err(error.into());
-        }
-        Ok(())
+        Ok(PendingUpload(Some(upload)).upload_in_parts(bytes).await?)
     }
 
     /// Write a file only if nothing exists at the path (`PutMode::Create`).
@@ -1081,15 +1113,13 @@ mod tests {
         assert_eq!(root("unknown://host/a"), None);
     }
 
-    /// A file at the multipart threshold is uploaded in parts and read back
-    /// whole; a smaller one takes a single put.
+    /// A local file takes a single put at any size; a cloud store takes a
+    /// file at the multipart threshold in parts, and a smaller one in a single
+    /// put. Every file reads back whole.
     #[tokio::test]
-    async fn put_file_uploads_a_large_file_in_parts() {
+    async fn put_file_uploads_a_large_cloud_file_in_parts() {
         use crate::storage::recording::{RequestKind, record_all_storage_requests};
         let recording = record_all_storage_requests(std::time::Duration::ZERO);
-        let dir = tempfile::tempdir().unwrap();
-        let storage =
-            Storage::new_with_base_url(Url::from_directory_path(dir.path()).unwrap()).unwrap();
         let puts = || {
             recording
                 .log
@@ -1098,26 +1128,85 @@ mod tests {
                 .filter(|r| r.kind == RequestKind::Put)
                 .count()
         };
-
         let small: Vec<u8> = (0..MULTIPART_PUT_MIN_SIZE - 1).map(|i| i as u8).collect();
-        storage.put_file("small.bin", small.clone()).await.unwrap();
-        assert_eq!(puts(), 1);
-        assert_eq!(storage.get_file_data("small.bin").await.unwrap(), small);
-
         // Two and a half parts over the threshold, so the last part is short.
         let large: Vec<u8> = (0..MULTIPART_PUT_MIN_SIZE + MULTIPART_PUT_PART_SIZE / 2)
             .map(|i| (i % 251) as u8)
             .collect();
-        storage.put_file("large.bin", large.clone()).await.unwrap();
-        assert_eq!(puts(), 1, "a multipart upload is not a single put");
-        assert_eq!(storage.get_file_data("large.bin").await.unwrap(), large);
-        // Nothing but the two files is left behind.
-        let mut names: Vec<String> = std::fs::read_dir(dir.path())
+
+        let dir = tempfile::tempdir().unwrap();
+        let local =
+            Storage::new_with_base_url(Url::from_directory_path(dir.path()).unwrap()).unwrap();
+        local.put_file("large.bin", large.clone()).await.unwrap();
+        assert_eq!(puts(), 1, "a local file takes a single put");
+        assert_eq!(local.get_file_data("large.bin").await.unwrap(), large);
+        let names: Vec<String> = std::fs::read_dir(dir.path())
             .unwrap()
             .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
             .collect();
-        names.sort();
-        assert_eq!(names, ["large.bin", "small.bin"]);
+        assert_eq!(names, ["large.bin"]);
+
+        let cloud = Storage::new_with_object_store(
+            Url::parse("s3://bucket/t").unwrap(),
+            crate::storage::recording::wrap_if_recording(Arc::new(
+                object_store::memory::InMemory::new(),
+            )),
+            configs_at("s3://bucket/t"),
+        );
+        cloud.put_file("small.bin", small.clone()).await.unwrap();
+        assert_eq!(puts(), 2);
+        assert_eq!(cloud.get_file_data("small.bin").await.unwrap(), small);
+        cloud.put_file("large.bin", large.clone()).await.unwrap();
+        assert_eq!(puts(), 2, "a multipart upload is not a single put");
+        assert_eq!(cloud.get_file_data("large.bin").await.unwrap(), large);
+    }
+
+    fn faulted_cloud_storage(
+        fault: crate::storage::fault::MultipartFault,
+    ) -> (Arc<Storage>, Arc<crate::storage::fault::MultipartFaults>) {
+        let store = crate::storage::fault::MultipartFaults::new(
+            Arc::new(object_store::memory::InMemory::new()),
+            fault,
+        );
+        let storage = Storage::new_with_object_store(
+            Url::parse("gs://bucket/t").unwrap(),
+            store.clone(),
+            configs_at("gs://bucket/t"),
+        );
+        (storage, store)
+    }
+
+    fn multipart_sized_file() -> Vec<u8> {
+        (0..MULTIPART_PUT_MIN_SIZE).map(|i| (i % 251) as u8).collect()
+    }
+
+    /// A multipart upload whose completion fails is aborted, and no object
+    /// appears.
+    #[tokio::test]
+    async fn put_file_aborts_an_upload_whose_completion_fails() {
+        use crate::storage::fault::MultipartFault;
+        let (storage, store) = faulted_cloud_storage(MultipartFault::CompletionFails);
+        let err = storage
+            .put_file("large.bin", multipart_sized_file())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("injected completion failure"), "{err}");
+        assert_eq!(store.aborts(), 1);
+        assert!(storage.get_file_data("large.bin").await.is_err());
+    }
+
+    /// Dropping a write in the middle of a multipart upload aborts the
+    /// upload on the runtime.
+    #[tokio::test]
+    async fn put_file_aborts_an_upload_whose_write_is_dropped() {
+        use crate::storage::fault::MultipartFault;
+        let (storage, store) = faulted_cloud_storage(MultipartFault::PartsHang);
+        let put = storage.put_file("large.bin", multipart_sized_file());
+        let dropped = tokio::time::timeout(std::time::Duration::from_millis(50), put).await;
+        assert!(dropped.is_err(), "the parts never finish");
+        // The abort runs on its own task.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(store.aborts(), 1);
     }
 
     #[tokio::test]

@@ -17,7 +17,7 @@
  * under the License.
  */
 
-//! Object stores that fail chosen puts or deletes.
+//! Object stores that fail chosen puts, deletes or multipart uploads.
 //!
 //! Test-only. It models the ambiguous outcomes of a cloud PUT: the request
 //! times out after the object landed, or a retried `If-None-Match` request
@@ -25,7 +25,7 @@
 
 use std::fmt::{Display, Formatter};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use futures::StreamExt;
@@ -33,7 +33,7 @@ use futures::stream::BoxStream;
 use object_store::path::Path;
 use object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-    PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult, Result,
+    PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult, Result, UploadPart,
 };
 
 /// What the faulted put does before it reports failure.
@@ -372,6 +372,123 @@ impl ObjectStore for LateLandingPutStore {
         opts: PutMultipartOptions,
     ) -> Result<Box<dyn MultipartUpload>> {
         self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
+        self.inner.get_opts(location, options).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, Result<Path>>,
+    ) -> BoxStream<'static, Result<Path>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+/// How [`MultipartFaults`] fails a multipart upload.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum MultipartFault {
+    /// Every part lands and the completion fails.
+    CompletionFails,
+    /// No part ever finishes.
+    PartsHang,
+}
+
+/// Wraps a store and fails every multipart upload as its fault says, counting
+/// the uploads aborted.
+#[derive(Debug)]
+pub(crate) struct MultipartFaults {
+    inner: Arc<dyn ObjectStore>,
+    fault: MultipartFault,
+    aborts: Arc<AtomicUsize>,
+}
+
+impl MultipartFaults {
+    pub(crate) fn new(inner: Arc<dyn ObjectStore>, fault: MultipartFault) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            fault,
+            aborts: Arc::default(),
+        })
+    }
+
+    pub(crate) fn aborts(&self) -> usize {
+        self.aborts.load(Ordering::SeqCst)
+    }
+}
+
+impl Display for MultipartFaults {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(f, "MultipartFaults({})", self.inner)
+    }
+}
+
+#[derive(Debug)]
+struct FaultedUpload {
+    inner: Box<dyn MultipartUpload>,
+    fault: MultipartFault,
+    aborts: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl MultipartUpload for FaultedUpload {
+    fn put_part(&mut self, data: PutPayload) -> UploadPart {
+        match self.fault {
+            MultipartFault::PartsHang => Box::pin(futures::future::pending()),
+            _ => self.inner.put_part(data),
+        }
+    }
+
+    async fn complete(&mut self) -> Result<PutResult> {
+        match self.fault {
+            MultipartFault::CompletionFails => Err(object_store::Error::Generic {
+                store: "MultipartFaults",
+                source: "injected completion failure".into(),
+            }),
+            _ => self.inner.complete().await,
+        }
+    }
+
+    async fn abort(&mut self) -> Result<()> {
+        self.aborts.fetch_add(1, Ordering::SeqCst);
+        self.inner.abort().await
+    }
+}
+
+#[async_trait]
+impl ObjectStore for MultipartFaults {
+    async fn put_opts(
+        &self,
+        location: &Path,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> Result<PutResult> {
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &Path,
+        opts: PutMultipartOptions,
+    ) -> Result<Box<dyn MultipartUpload>> {
+        Ok(Box::new(FaultedUpload {
+            inner: self.inner.put_multipart_opts(location, opts).await?,
+            fault: self.fault,
+            aborts: self.aborts.clone(),
+        }))
     }
 
     async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
