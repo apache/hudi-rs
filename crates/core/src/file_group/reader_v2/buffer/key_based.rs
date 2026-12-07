@@ -219,6 +219,22 @@ const PARTIAL_UPDATE_MODE: &str = "hoodie.table.partial.update.mode";
 /// `PartialUpdateMode.IGNORE_DEFAULTS`.
 const PARTIAL_UPDATE_MODE_IGNORE_DEFAULTS: &str = "IGNORE_DEFAULTS";
 
+impl ReaderContext {
+    pub(crate) fn partial_update_rules(&self) -> (Option<&str>, bool) {
+        let config = |key| {
+            self.hoodie_reader_config
+                .get(key)
+                .or_else(|| self.table_config.get(key))
+        };
+        let unavailable = config(PARTIAL_UPDATE_UNAVAILABLE_VALUE)
+            .filter(|v| !v.is_empty())
+            .map(String::as_str);
+        let ignore_defaults = config(PARTIAL_UPDATE_MODE)
+            .is_some_and(|v| v.eq_ignore_ascii_case(PARTIAL_UPDATE_MODE_IGNORE_DEFAULTS));
+        (unavailable, ignore_defaults)
+    }
+}
+
 /// Name prefix of Hudi's writer-managed meta columns (`_hoodie_record_key`,
 /// `_hoodie_commit_time`, ...). Used to exempt meta columns from the
 /// partial-update blends.
@@ -355,25 +371,8 @@ impl KeyBasedFileGroupRecordBuffer {
         // Partial-update (FILL_UNAVAILABLE) sentinel, if the table's payload
         // configures one (Debezium toasted/unavailable values). Checked in the
         // reader config first, then the table config; empty → disabled.
-        let unavailable_value = reader_context
-            .hoodie_reader_config
-            .get(PARTIAL_UPDATE_UNAVAILABLE_VALUE)
-            .or_else(|| {
-                reader_context
-                    .table_config
-                    .get(PARTIAL_UPDATE_UNAVAILABLE_VALUE)
-            })
-            .filter(|v| !v.is_empty())
-            .cloned();
-
-        // Partial-update IGNORE_DEFAULTS flag, if the table configures it (e.g.
-        // PartialUpdateAvroPayload). Reader config first, then table config —
-        // same precedence as the unavailable-value sentinel above.
-        let ignore_defaults = reader_context
-            .hoodie_reader_config
-            .get(PARTIAL_UPDATE_MODE)
-            .or_else(|| reader_context.table_config.get(PARTIAL_UPDATE_MODE))
-            .is_some_and(|v| v.eq_ignore_ascii_case(PARTIAL_UPDATE_MODE_IGNORE_DEFAULTS));
+        let (unavailable_value, ignore_defaults) = reader_context.partial_update_rules();
+        let unavailable_value = unavailable_value.map(str::to_owned);
 
         // Per-field IGNORE_DEFAULTS retention rules from the table's declared Avro
         // field defaults. Prefer the data (writer/table) schema JSON, which carries
