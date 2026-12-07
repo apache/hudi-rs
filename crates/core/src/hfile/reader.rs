@@ -454,7 +454,8 @@ impl HFileReader {
     /// key order, so the wanted keys are merged against them: a cell costs a
     /// byte comparison rather than a UTF-8 check and a hash, and the walk ends at
     /// the block's last wanted key instead of its last cell. A gzip block is
-    /// inflated only that far too. Every cell of a wanted key is returned, as
+    /// kept inflated only that far; the rest is inflated to check the stream's
+    /// CRC and length but not kept. Every cell of a wanted key is returned, as
     /// `records_in_block` returns them.
     pub fn records_in_block_matching(
         &self,
@@ -511,6 +512,7 @@ impl HFileReader {
                 Some(_) => {}
             }
         }
+        cells.finish()?;
         Ok(records)
     }
 
@@ -3865,6 +3867,45 @@ mod key_pushdown_tests {
             cells_of(&found),
             vec![cells[7].clone(), cells[19_999].clone()]
         );
+    }
+
+    /// A gzip block whose trailing CRC or length is corrupt fails the sorted-key
+    /// merge even when the wanted key is the block's first cell, as it fails the
+    /// whole-block decode.
+    #[test]
+    fn test_records_in_block_matching_rejects_a_corrupt_gzip_trailer() {
+        let mut builder = crate::hfile::HFileBuilder::new(usize::MAX)
+            .with_compression(CompressionCodec::Gzip)
+            .unwrap();
+        for i in 0..20_000 {
+            let value = format!("value-{i:06}-{}", "x".repeat(40));
+            builder
+                .append(format!("key-{i:06}").as_bytes(), value.as_bytes())
+                .unwrap();
+        }
+        let bytes = builder.finish(BTreeMap::new()).unwrap();
+        let entry = HFileReader::new(bytes.clone())
+            .unwrap()
+            .blocks_for_keys(&["key-000000"])
+            .remove(0);
+        let offset = entry.offset as usize;
+        let header = crate::hfile::block::BlockHeader::parse(&bytes[offset..]).unwrap();
+        // A gzip stream ends with its CRC-32 and then its length, four bytes each.
+        let stream_end = offset + header.on_disk_data_size_with_header;
+        for corrupt in [stream_end - 8, stream_end - 4] {
+            let mut bytes = bytes.clone();
+            bytes[corrupt] ^= 0xff;
+            let reader = HFileReader::new(bytes).unwrap();
+            assert!(matches!(
+                reader.records_in_block(&entry, |key| key == "key-000000"),
+                Err(HFileError::DecompressionError(_))
+            ));
+            let merged = reader.records_in_block_matching(&entry, &[b"key-000000".as_slice()]);
+            assert!(
+                matches!(merged, Err(HFileError::DecompressionError(_))),
+                "byte {corrupt}: {merged:?}"
+            );
+        }
     }
 
     async fn read_cells(

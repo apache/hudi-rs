@@ -328,6 +328,12 @@ impl<'a> Iterator for DataBlockEntries<'a> {
 /// value in order until the last.
 pub(crate) trait EntryWalk {
     fn next_entry(&mut self) -> Result<Option<(&[u8], &[u8])>>;
+
+    /// Check the rest of the block, so a walk that stops early still reports
+    /// a block that fails its integrity checks.
+    fn finish(&mut self) -> Result<()> {
+        Ok(())
+    }
 }
 
 impl EntryWalk for DataBlockEntries<'_> {
@@ -367,7 +373,8 @@ fn truncated_entry(offset: usize) -> HFileError {
 /// as the walk goes, so a caller that stops early skips inflating the rest. The
 /// entries are those [`DataBlock::entries`] yields for the same block.
 ///
-/// A walk that stops early leaves the stream's trailing CRC unchecked.
+/// A walk that stops early leaves the stream's trailing CRC unchecked until
+/// [`EntryWalk::finish`].
 pub struct InflatingEntries<'a> {
     decoder: flate2::read::GzDecoder<&'a [u8]>,
     data: Vec<u8>,
@@ -459,6 +466,19 @@ impl EntryWalk for InflatingEntries<'_> {
             key_content(&self.data[key_start..value_start]),
             &self.data[value_start..end],
         )))
+    }
+
+    /// Inflate the rest of the stream without keeping it, which checks the
+    /// trailing CRC and length.
+    fn finish(&mut self) -> Result<()> {
+        if self.exhausted {
+            return Ok(());
+        }
+        std::io::copy(&mut self.decoder, &mut std::io::sink()).map_err(|e| {
+            HFileError::DecompressionError(format!("GZIP decompression failed: {e}"))
+        })?;
+        self.exhausted = true;
+        Ok(())
     }
 }
 
@@ -837,8 +857,8 @@ mod tests {
     }
 
     /// Bytes that are not a gzip stream fail the first step, and a corrupt
-    /// trailing CRC fails a walk that reaches the end of the stream but not
-    /// one that stops before it.
+    /// trailing CRC fails a walk that reaches the end of the stream, and the
+    /// `finish` of one that stops before it.
     #[test]
     fn test_inflating_entries_report_a_corrupt_stream() {
         let payload = entry(b"k1", b"v1");
@@ -865,6 +885,14 @@ mod tests {
         assert_eq!(key, b"key-00000");
         assert!(matches!(
             walk_all(&mut walk),
+            Err(HFileError::DecompressionError(_))
+        ));
+
+        let mut walk = InflatingEntries::new(&bytes).unwrap();
+        assert!(walk.next_entry().unwrap().is_some());
+        assert!(walk.inflated_len() < payload.len());
+        assert!(matches!(
+            walk.finish(),
             Err(HFileError::DecompressionError(_))
         ));
     }

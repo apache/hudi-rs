@@ -855,8 +855,53 @@ impl Decoder {
 /// than the inflating it takes over.
 const MIN_BLOCKS_PER_THREAD: usize = 4;
 
+/// Threads that keyed HFile log block decodes may start, shared by every
+/// decode in the process, so concurrent lookups split the cores between them
+/// rather than each starting a thread per core.
+static DECODE_THREADS: std::sync::LazyLock<ThreadBudget> = std::sync::LazyLock::new(|| {
+    ThreadBudget::new(std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get))
+});
+
+/// A count of threads that may still be started.
+struct ThreadBudget(std::sync::atomic::AtomicUsize);
+
+impl ThreadBudget {
+    fn new(threads: usize) -> Self {
+        Self(std::sync::atomic::AtomicUsize::new(threads))
+    }
+
+    /// Up to `wanted` threads, fewer when fewer are left, returned on drop.
+    fn take(&self, wanted: usize) -> ThreadPermits<'_> {
+        use std::sync::atomic::Ordering;
+        let free = self
+            .0
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |free| {
+                Some(free - wanted.min(free))
+            })
+            .unwrap_or_else(|free| free);
+        ThreadPermits {
+            budget: self,
+            count: wanted.min(free),
+        }
+    }
+}
+
+struct ThreadPermits<'a> {
+    budget: &'a ThreadBudget,
+    count: usize,
+}
+
+impl Drop for ThreadPermits<'_> {
+    fn drop(&mut self) {
+        self.budget
+            .0
+            .fetch_add(self.count, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
 /// The records `decode` finds in each of `blocks`, in block order, with the
-/// blocks shared out over up to one thread per core.
+/// blocks shared out over the calling thread and up to one more thread per
+/// core, as many as [`DECODE_THREADS`] has left.
 ///
 /// A metadata table log block written by a bulk load holds every record index
 /// entry of its shard, so one lookup can inflate a hundred megabytes from a
@@ -865,43 +910,58 @@ fn decode_blocks_in_parallel(
     blocks: &[BlockIndexEntry],
     decode: impl Fn(&BlockIndexEntry) -> crate::hfile::Result<Vec<HFileRecord>> + Sync,
 ) -> Result<Vec<HFileRecord>> {
+    decode_blocks_with(&DECODE_THREADS, std::thread::Builder::new, blocks, decode)
+}
+
+/// [`decode_blocks_in_parallel`] with threads from `budget`, each started
+/// from a `thread` builder. A part whose thread fails to start is decoded on
+/// the calling thread.
+fn decode_blocks_with(
+    budget: &ThreadBudget,
+    thread: impl Fn() -> std::thread::Builder,
+    blocks: &[BlockIndexEntry],
+    decode: impl Fn(&BlockIndexEntry) -> crate::hfile::Result<Vec<HFileRecord>> + Sync,
+) -> Result<Vec<HFileRecord>> {
     let hfile_error = |e: crate::hfile::HFileError| CoreError::HFile(e.to_string());
-    let threads = std::thread::available_parallelism()
+    let decode_part = |part: &[BlockIndexEntry]| -> crate::hfile::Result<Vec<HFileRecord>> {
+        let mut records = Vec::new();
+        for entry in part {
+            records.extend(decode(entry)?);
+        }
+        Ok(records)
+    };
+    let wanted = std::thread::available_parallelism()
         .map_or(1, std::num::NonZeroUsize::get)
         .min(blocks.len() / MIN_BLOCKS_PER_THREAD);
-    if threads <= 1 {
-        let mut records = Vec::new();
-        for entry in blocks {
-            records.extend(decode(entry).map_err(hfile_error)?);
-        }
-        return Ok(records);
+    let permits = budget.take(wanted.saturating_sub(1));
+    if permits.count == 0 {
+        return decode_part(blocks).map_err(hfile_error);
     }
-    let chunk = blocks.len().div_ceil(threads);
-    let decode = &decode;
-    let parts: Vec<crate::hfile::Result<Vec<HFileRecord>>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = blocks
-            .chunks(chunk)
-            .map(|part| {
-                scope.spawn(move || {
-                    let mut records = Vec::new();
-                    for entry in part {
-                        records.extend(decode(entry)?);
-                    }
-                    Ok(records)
-                })
+    let parts: Vec<&[BlockIndexEntry]> = blocks
+        .chunks(blocks.len().div_ceil(permits.count + 1))
+        .collect();
+    let decode_part = &decode_part;
+    let results: Vec<crate::hfile::Result<Vec<HFileRecord>>> = std::thread::scope(|scope| {
+        let spawned: Vec<_> = parts[1..]
+            .iter()
+            .map(|&part| {
+                let handle = thread().spawn_scoped(scope, move || decode_part(part)).ok();
+                (part, handle)
             })
             .collect();
-        handles
-            .into_iter()
-            .map(|handle| {
-                handle
+        let mut results = vec![decode_part(parts[0])];
+        for (part, handle) in spawned {
+            results.push(match handle {
+                Some(handle) => handle
                     .join()
-                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-            })
-            .collect()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+                None => decode_part(part),
+            });
+        }
+        results
     });
     let mut records = Vec::new();
-    for part in parts {
+    for part in results {
         records.extend(part.map_err(hfile_error)?);
     }
     Ok(records)
@@ -1229,6 +1289,51 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The decode starts no more threads than its budget has left, gives them
+    /// back when done, and decodes a part on the calling thread when its
+    /// thread fails to start; the records come back in block order each way.
+    #[test]
+    fn test_decode_blocks_with_stays_in_its_thread_budget() {
+        let blocks = numbered_blocks(64);
+        let caller = std::thread::current().id();
+        let run = |budget: &ThreadBudget, thread: fn() -> std::thread::Builder| {
+            let threads = std::sync::Mutex::new(std::collections::HashSet::new());
+            let records = decode_blocks_with(budget, thread, &blocks, |entry| {
+                threads.lock().unwrap().insert(std::thread::current().id());
+                Ok(vec![HFileRecord::new(
+                    entry.offset.to_be_bytes().to_vec(),
+                    Vec::new(),
+                )])
+            })
+            .unwrap();
+            let offsets: Vec<u64> = records
+                .iter()
+                .map(|r| u64::from_be_bytes(r.key().try_into().unwrap()))
+                .collect();
+            assert_eq!(offsets, (0..64).collect::<Vec<_>>());
+            threads.into_inner().unwrap()
+        };
+        let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+
+        let budget = ThreadBudget::new(0);
+        assert_eq!(
+            run(&budget, std::thread::Builder::new),
+            [caller].into_iter().collect()
+        );
+
+        let budget = ThreadBudget::new(2);
+        let threads = run(&budget, std::thread::Builder::new);
+        assert!(threads.contains(&caller));
+        assert_eq!(threads.len(), 3.min(cores));
+        assert_eq!(budget.take(usize::MAX).count, 2);
+
+        // No thread can have a stack this large, so every spawn fails.
+        let budget = ThreadBudget::new(2);
+        let unstartable = || std::thread::Builder::new().stack_size(1 << 60);
+        assert_eq!(run(&budget, unstartable), [caller].into_iter().collect());
+        assert_eq!(budget.take(usize::MAX).count, 2);
     }
 
     /// A panic decoding a block reaches the caller with its payload rather
