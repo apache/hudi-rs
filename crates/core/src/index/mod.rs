@@ -25,7 +25,7 @@ pub(crate) use record::locate_file_groups;
 pub use record::{RecordIndex, is_record_index_enabled};
 pub use simple::SimpleIndex;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::Result;
 use crate::table::Table;
@@ -50,6 +50,62 @@ pub struct RecordLocation {
     pub file_id: String,
     pub instant_time: String,
     pub partition_path: String,
+}
+
+/// A file group holding stored copies of requested keys: the positions, in the requested keys,
+/// of those whose copy it holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CopyGroup {
+    pub partition_path: String,
+    pub file_id: String,
+    pub positions: Vec<usize>,
+}
+
+/// Collects keys' stored copies into [`CopyGroup`]s, a record key at most once per group.
+#[derive(Default)]
+pub(crate) struct CopyGrouper<'a> {
+    groups: Vec<CopyGroup>,
+    group_of: HashMap<(&'a str, &'a str), usize, foldhash::fast::RandomState>,
+    seen: HashSet<(&'a str, usize), foldhash::fast::RandomState>,
+}
+
+impl<'a> CopyGrouper<'a> {
+    /// A grouper sized for `keys` requested keys.
+    pub(crate) fn with_capacity(keys: usize) -> Self {
+        Self {
+            groups: Vec::new(),
+            group_of: HashMap::default(),
+            seen: HashSet::with_capacity_and_hasher(keys, Default::default()),
+        }
+    }
+
+    pub(crate) fn add(
+        &mut self,
+        record_key: &'a str,
+        position: usize,
+        partition_path: &'a str,
+        file_id: &'a str,
+    ) {
+        let groups = &mut self.groups;
+        let group = *self
+            .group_of
+            .entry((partition_path, file_id))
+            .or_insert_with(|| {
+                groups.push(CopyGroup {
+                    partition_path: partition_path.to_string(),
+                    file_id: file_id.to_string(),
+                    positions: Vec::new(),
+                });
+                groups.len() - 1
+            });
+        if self.seen.insert((record_key, group)) {
+            self.groups[group].positions.push(position);
+        }
+    }
+
+    pub(crate) fn finish(self) -> Vec<CopyGroup> {
+        self.groups
+    }
 }
 
 /// Tags incoming record keys with their latest visible location.
@@ -109,6 +165,32 @@ impl TableIndex {
     }
 }
 
+impl TableIndex {
+    /// [`Self::stored_copies`] grouped by the file group holding each copy.
+    pub(crate) async fn stored_copy_groups(
+        &self,
+        table: &Table,
+        keys: &[HoodieKey],
+    ) -> Result<Vec<CopyGroup>> {
+        if let Self::Record(_) = self {
+            return record::stored_copy_groups(table, keys).await;
+        }
+        let copies = self.stored_copies(table, keys).await?;
+        let mut grouper = CopyGrouper::with_capacity(keys.len());
+        for (position, key) in keys.iter().enumerate() {
+            for location in copies.get(key).into_iter().flatten() {
+                grouper.add(
+                    &key.record_key,
+                    position,
+                    &location.partition_path,
+                    &location.file_id,
+                );
+            }
+        }
+        Ok(grouper.finish())
+    }
+}
+
 /// Select the write-path index: RLI when enabled, otherwise SimpleIndex.
 pub fn for_table(table: &Table) -> TableIndex {
     if is_record_index_enabled(table) {
@@ -127,5 +209,35 @@ pub async fn for_table_checked(table: &Table) -> TableIndex {
         TableIndex::Record(RecordIndex)
     } else {
         TableIndex::Simple(SimpleIndex)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_copy_grouper_keeps_a_record_key_once_per_group() {
+        let mut grouper = CopyGrouper::default();
+        grouper.add("a", 0, "p1", "f1");
+        grouper.add("b", 1, "p1", "f2");
+        // The same record key again, from another requested position.
+        grouper.add("a", 2, "p1", "f1");
+        // A second copy of `b` in another group is its own delete.
+        grouper.add("b", 1, "p2", "f2");
+        grouper.add("c", 3, "p1", "f1");
+        let group = |partition_path: &str, file_id: &str, positions: Vec<usize>| CopyGroup {
+            partition_path: partition_path.to_string(),
+            file_id: file_id.to_string(),
+            positions,
+        };
+        assert_eq!(
+            grouper.finish(),
+            vec![
+                group("p1", "f1", vec![0, 3]),
+                group("p1", "f2", vec![1]),
+                group("p2", "f2", vec![1]),
+            ]
+        );
     }
 }

@@ -156,8 +156,12 @@ async fn run_composite_key_lifecycle(table_type: TableTypeValue, record_index: b
         ]
     );
 
+    // A key named twice is deleted once.
     let deleted = table
-        .delete_keys([key("wr_order_number:2,wr_item_sk:a")])
+        .delete_keys([
+            key("wr_order_number:2,wr_item_sk:a"),
+            key("wr_order_number:2,wr_item_sk:a"),
+        ])
         .await
         .unwrap();
     assert_eq!(deleted.num_deletes, 1);
