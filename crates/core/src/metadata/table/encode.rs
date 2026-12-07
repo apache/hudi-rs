@@ -737,6 +737,9 @@ struct RecordIndexLayout {
     /// The fields ahead of `recordIndexMetadata`.
     leading: Vec<Skip>,
     info: Vec<InfoField>,
+    /// The fields after `recordIndexMetadata`, stepped over so that a payload
+    /// cut short in them fails as it does through the generic decoder.
+    trailing: Vec<Skip>,
 }
 
 impl RecordIndexLayout {
@@ -750,10 +753,14 @@ impl RecordIndexLayout {
         };
         let namespace = record.name.fully_qualified_name(&None).namespace;
         let position = *record.lookup.get("recordIndexMetadata")?;
-        let leading = record.fields[..position]
-            .iter()
-            .map(|field| Skip::of(&field.schema, names, &namespace, 0))
-            .collect::<Option<_>>()?;
+        let skips = |fields: &[apache_avro::schema::RecordField]| {
+            fields
+                .iter()
+                .map(|field| Skip::of(&field.schema, names, &namespace, 0))
+                .collect::<Option<Vec<_>>>()
+        };
+        let leading = skips(&record.fields[..position])?;
+        let trailing = skips(&record.fields[position + 1..])?;
         let Schema::Union(union) = &record.fields[position].schema else {
             return None;
         };
@@ -800,7 +807,11 @@ impl RecordIndexLayout {
                 }
             })
             .collect::<Option<_>>()?;
-        Some(Self { leading, info })
+        Some(Self {
+            leading,
+            info,
+            trailing,
+        })
     }
 
     /// The info `bytes` holds: `Some(None)` for a delete, `None` when the
@@ -810,13 +821,20 @@ impl RecordIndexLayout {
         for skip in &self.leading {
             input.skip(skip)?;
         }
-        match input.long()? {
-            0 => return Some(None),
-            1 => {}
+        let info = match input.long()? {
+            0 => None,
+            1 => Some(Self::read_info(&self.info, &mut input)?),
             _ => return None,
+        };
+        for skip in &self.trailing {
+            input.skip(skip)?;
         }
+        Some(info)
+    }
+
+    fn read_info(fields: &[InfoField], input: &mut AvroInput<'_>) -> Option<RecordIndexInfo> {
         let mut info = RecordIndexInfo::default();
-        for field in &self.info {
+        for field in fields {
             match field {
                 InfoField::Nullable(value, variants) => match input.long()? {
                     1 => match value {
@@ -833,7 +851,7 @@ impl RecordIndexLayout {
                 InfoField::Other(skip) => input.skip(skip)?,
             }
         }
-        Some(Some(info))
+        Some(info)
     }
 }
 
@@ -1819,17 +1837,10 @@ mod tests {
         assert_eq!(direct_record_index_info(&schema, &delete), None);
     }
 
-    /// A payload cut short anywhere decodes, or fails, as it does through the
+    /// `bytes` cut short anywhere decodes, or fails, as it does through the
     /// generic decoder.
-    #[test]
-    fn test_record_index_decoder_reads_a_cut_payload_as_the_generic_decoder_does() {
-        let schema = metadata_schema().unwrap();
-        let bytes = encode_record_index_location(
-            "city=sf",
-            "3f2504e0-4f89-11d3-9a0c-0305e82c3301-0",
-            1_780_000_000_000,
-        );
-        let decoder = RecordIndexDecoder::new(None).unwrap();
+    fn assert_cut_payload_reads_as_the_generic_decoder_does(schema: &Schema, bytes: &[u8]) {
+        let decoder = RecordIndexDecoder::new(Some(schema)).unwrap();
         for len in 0..bytes.len() {
             let cut = &bytes[..len];
             let generic = if cut.is_empty() {
@@ -1848,6 +1859,38 @@ mod tests {
                 (Err(_), Err(_)) => {}
                 (decoded, generic) => panic!("at {len}: {decoded:?} but generic {generic:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn test_record_index_decoder_reads_a_cut_payload_as_the_generic_decoder_does() {
+        let bytes = encode_record_index_location(
+            "city=sf",
+            "3f2504e0-4f89-11d3-9a0c-0305e82c3301-0",
+            1_780_000_000_000,
+        );
+        assert_cut_payload_reads_as_the_generic_decoder_does(metadata_schema().unwrap(), &bytes);
+
+        // The fields after the info, on an entry and on a delete.
+        let schema = Schema::parse_str(REORDERED_RECORD_INDEX_SCHEMA).unwrap();
+        let some = |value: Value| Value::Union(1, Box::new(value));
+        let info = some(Value::Record(vec![
+            ("instantTime".to_string(), some(Value::Long(42))),
+            ("extra".to_string(), Value::Union(0, Box::new(Value::Null))),
+            (
+                "partitionName".to_string(),
+                some(Value::String("city=sf".to_string())),
+            ),
+            ("fileId".to_string(), some(Value::String("f-0".to_string()))),
+            ("fileIdEncoding".to_string(), Value::Int(0)),
+            (
+                "fileIndex".to_string(),
+                Value::Union(0, Box::new(Value::Null)),
+            ),
+        ]));
+        for info in [info, Value::Union(0, Box::new(Value::Null))] {
+            let bytes = reordered_record_index_payload(&schema, info);
+            assert_cut_payload_reads_as_the_generic_decoder_does(&schema, &bytes);
         }
     }
 
