@@ -51,15 +51,17 @@ pub struct TimestampBasedKeyGenerator {
     /// Time unit for SCALAR timestamp type
     scalar_time_unit: Option<ScalarTimeUnit>,
 
-    /// Output date format that determines partition structure (e.g., "yyyy/MM/dd/HH")
-    output_dateformat: String,
+    /// `output.dateformat` (e.g. "yyyy/MM/dd/HH") split the way the Java writer's Joda formatter reads it, or
+    /// `None` when it uses a pattern letter this reader cannot reproduce. Without it no
+    /// partition path can be computed, so no filter on the source field prunes.
+    output_format: Option<Vec<OutputToken>>,
 
     /// Output timezone for converting timestamps to partition values
     output_timezone: Tz,
 
     /// Whether partitions use Hive-style naming, i.e. `ts=2024/01/24` rather than
     /// `2024/01/24`. The prefix is the declared partition field name, applied once to the
-    /// whole formatted value — see [`Self::format_partition_path`].
+    /// whole formatted value — see [`Self::render_partition_path`].
     is_hive_style: bool,
 }
 
@@ -201,6 +203,13 @@ impl TimestampBasedKeyGenerator {
         };
 
         let output_dateformat = Self::get_config_value_with_alt(hudi_configs, "output.dateformat")?;
+        let output_format = parse_output_format(&output_dateformat);
+        if output_format.is_none() {
+            log::debug!(
+                "output.dateformat `{output_dateformat}` uses a pattern this reader cannot \
+                 reproduce; filters on `{source_field}` will not prune any partition."
+            );
+        }
 
         let options = hudi_configs.as_options();
 
@@ -240,7 +249,7 @@ impl TimestampBasedKeyGenerator {
             input_dateformat,
             input_timezone,
             scalar_time_unit,
-            output_dateformat,
+            output_format,
             output_timezone,
             is_hive_style,
         })
@@ -405,9 +414,17 @@ impl TimestampBasedKeyGenerator {
     ///
     /// So field `ts` with format `yyyy/MM/dd` yields `ts=2024/03/01` — one hive prefix and
     /// three directory levels — and format `yyyy-MM-dd` yields `ts=2024-03-01`.
-    fn format_partition_path(&self, dt: &DateTime<Utc>) -> String {
+    ///
+    /// `tokens` is the parsed `output.dateformat`; see [`parse_output_format`].
+    fn render_partition_path(&self, tokens: &[OutputToken], dt: &DateTime<Utc>) -> String {
         let local_dt = dt.with_timezone(&self.output_timezone);
-        let value = Self::format_segment_value(&self.output_dateformat, &local_dt);
+        let value: String = tokens
+            .iter()
+            .map(|token| match token {
+                OutputToken::Literal(text) => text.clone(),
+                OutputToken::Field(field) => field.format(&local_dt),
+            })
+            .collect();
 
         if self.is_hive_style {
             format!("{}={}", self.source_field, value)
@@ -416,57 +433,150 @@ impl TimestampBasedKeyGenerator {
         }
     }
 
-    /// Formats a single date segment into its value string.
-    ///
-    /// Supports both simple tokens like `"yyyy"` and compound patterns like
-    /// `"yyyyMMdd"` or `"yyyy-MM-dd"` by progressively replacing known tokens.
-    fn format_segment_value<T: Datelike + Timelike>(segment: &str, dt: &T) -> String {
-        // Order matters: longer tokens must not be partially consumed by shorter ones.
-        // "mm" (minute) vs "MM" (month) are case-sensitive so they don't conflict.
-        segment
-            .replace("yyyy", &format!("{:04}", dt.year()))
-            .replace("MM", &format!("{:02}", dt.month()))
-            .replace("dd", &format!("{:02}", dt.day()))
-            .replace("HH", &format!("{:02}", dt.hour()))
-            .replace("mm", &format!("{:02}", dt.minute()))
-            .replace("ss", &format!("{:02}", dt.second()))
-    }
-
     /// Returns true if the output date format produces lexicographically sortable
     /// partition paths (i.e., string comparison preserves chronological order).
     ///
-    /// This requires date tokens across the full format to appear in strict
-    /// descending significance: year > month > day > hour > minute > second.
-    /// Supports both `/`-separated formats like `yyyy/MM/dd` and compound
-    /// formats like `yyyyMMdd` or `yyyy-MM-dd`.
+    /// Every field is zero-padded to a fixed width and every literal is the same in each
+    /// path, so this holds exactly when the fields run from the year down with none
+    /// skipped: `yyyy`, `yyyy/MM`, `yyyy-MM-dd'T'HH` and so on. A gap breaks it, since
+    /// `yyyy/dd` puts January 20 (`2024/20`) above February 10 (`2024/10`).
     fn is_lex_sortable_format(&self) -> bool {
-        // Known tokens in search order (longest first to avoid partial matches)
-        const TOKENS: &[(&str, u8)] = &[
-            ("yyyy", 6),
-            ("MM", 5),
-            ("dd", 4),
-            ("HH", 3),
-            ("mm", 2),
-            ("ss", 1),
-        ];
+        let Some(tokens) = &self.output_format else {
+            return false;
+        };
+        let ranks: Vec<u8> = tokens
+            .iter()
+            .filter_map(|token| match token {
+                OutputToken::Field(field) => Some(field.significance()),
+                OutputToken::Literal(_) => None,
+            })
+            .collect();
 
-        // Extract all token ranks in order of appearance
-        let mut ranks: Vec<u8> = Vec::new();
-        let mut remaining = self.output_dateformat.as_str();
-
-        while !remaining.is_empty() {
-            if let Some((token, rank)) = TOKENS.iter().find(|(t, _)| remaining.starts_with(t)) {
-                ranks.push(*rank);
-                remaining = &remaining[token.len()..];
-            } else {
-                // Skip non-token characters (separators like '/', '-', etc.)
-                remaining = &remaining[1..];
-            }
-        }
-
-        // Must have at least one token and be in strictly descending order
-        !ranks.is_empty() && ranks.windows(2).all(|w| w[0] > w[1])
+        !ranks.is_empty()
+            && ranks
+                .iter()
+                .zip((1..=DateField::Year.significance()).rev())
+                .all(|(rank, expected)| *rank == expected)
+            && ranks.len() <= usize::from(DateField::Year.significance())
     }
+}
+
+/// One piece of an `output.dateformat` pattern.
+#[derive(Debug, Clone, PartialEq)]
+enum OutputToken {
+    /// Text copied into the partition path as it is.
+    Literal(String),
+    /// A zero-padded date or time field.
+    Field(DateField),
+}
+
+/// The date and time fields this reader can reproduce, each in its zero-padded form.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum DateField {
+    /// `yyyy`
+    Year,
+    /// `MM`
+    Month,
+    /// `dd`
+    Day,
+    /// `HH`
+    Hour,
+    /// `mm`
+    Minute,
+    /// `ss`
+    Second,
+}
+
+impl DateField {
+    fn significance(self) -> u8 {
+        match self {
+            Self::Year => 6,
+            Self::Month => 5,
+            Self::Day => 4,
+            Self::Hour => 3,
+            Self::Minute => 2,
+            Self::Second => 1,
+        }
+    }
+
+    fn format<T: Datelike + Timelike>(self, dt: &T) -> String {
+        match self {
+            Self::Year => format!("{:04}", dt.year()),
+            Self::Month => format!("{:02}", dt.month()),
+            Self::Day => format!("{:02}", dt.day()),
+            Self::Hour => format!("{:02}", dt.hour()),
+            Self::Minute => format!("{:02}", dt.minute()),
+            Self::Second => format!("{:02}", dt.second()),
+        }
+    }
+}
+
+/// Splits `output.dateformat` the way the Java writer reads it. Hudi formats partition
+/// values with Joda's `DateTimeFormat.forPattern`, where every unquoted ASCII letter is a
+/// pattern letter, text inside single quotes is literal, and `''` is a single quote. So
+/// `yyyy-MM-dd'T'HH` writes `2024-03-01T05`, with no quotes in the path.
+///
+/// Returns `None` for any letter run other than `yyyy`, `MM`, `dd`, `HH`, `mm` and `ss`,
+/// and for an unterminated quote. Guessing at such a pattern would yield a path the
+/// writer never produced, and comparing against it would prune partitions that hold
+/// matching rows.
+fn parse_output_format(pattern: &str) -> Option<Vec<OutputToken>> {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut tokens = Vec::new();
+    let mut literal = String::new();
+    let mut i = 0;
+
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\'' {
+            if chars.get(i + 1) == Some(&'\'') {
+                literal.push('\'');
+                i += 2;
+                continue;
+            }
+            i += 1;
+            loop {
+                match chars.get(i) {
+                    None => return None,
+                    Some('\'') if chars.get(i + 1) == Some(&'\'') => {
+                        literal.push('\'');
+                        i += 2;
+                    }
+                    Some('\'') => {
+                        i += 1;
+                        break;
+                    }
+                    Some(&ch) => {
+                        literal.push(ch);
+                        i += 1;
+                    }
+                }
+            }
+        } else if c.is_ascii_alphabetic() {
+            let run = chars[i..].iter().take_while(|&&ch| ch == c).count();
+            let field = match (c, run) {
+                ('y', 4) => DateField::Year,
+                ('M', 2) => DateField::Month,
+                ('d', 2) => DateField::Day,
+                ('H', 2) => DateField::Hour,
+                ('m', 2) => DateField::Minute,
+                ('s', 2) => DateField::Second,
+                _ => return None,
+            };
+            if !literal.is_empty() {
+                tokens.push(OutputToken::Literal(std::mem::take(&mut literal)));
+            }
+            tokens.push(OutputToken::Field(field));
+            i += run;
+        } else {
+            literal.push(c);
+            i += 1;
+        }
+    }
+    if !literal.is_empty() {
+        tokens.push(OutputToken::Literal(literal));
+    }
+    Some(tokens)
 }
 
 impl KeyGeneratorFilterTransformer for TimestampBasedKeyGenerator {
@@ -479,14 +589,22 @@ impl KeyGeneratorFilterTransformer for TimestampBasedKeyGenerator {
             return Ok(vec![filter.clone()]);
         }
 
+        let Some(tokens) = self.output_format.as_deref() else {
+            // No partition path can be computed, so the filter cannot exclude one.
+            return Ok(vec![]);
+        };
+
         let field = MetaField::PartitionPath.as_ref().to_string();
+        let path_for = |value: &str| -> Result<String> {
+            let dt = self.parse_timestamp(value)?;
+            Ok(self.render_partition_path(tokens, &dt))
+        };
 
         match filter.operator {
             // Many timestamps share one partition, so excluding a timestamp cannot exclude it.
             ExprOperator::Ne | ExprOperator::NotIn => Ok(vec![]),
             ExprOperator::Eq => {
-                let dt = self.parse_timestamp(filter.single_value()?)?;
-                let path = self.format_partition_path(&dt);
+                let path = path_for(filter.single_value()?)?;
                 Ok(vec![Filter {
                     field,
                     operator: filter.operator,
@@ -494,14 +612,8 @@ impl KeyGeneratorFilterTransformer for TimestampBasedKeyGenerator {
                 }])
             }
             ExprOperator::In => {
-                let paths: Result<Vec<String>> = filter
-                    .values
-                    .iter()
-                    .map(|v| {
-                        let dt = self.parse_timestamp(v)?;
-                        Ok(self.format_partition_path(&dt))
-                    })
-                    .collect();
+                let paths: Result<Vec<String>> =
+                    filter.values.iter().map(|v| path_for(v)).collect();
                 Ok(vec![Filter {
                     field,
                     operator: filter.operator,
@@ -513,8 +625,7 @@ impl KeyGeneratorFilterTransformer for TimestampBasedKeyGenerator {
                     // Not safe for string comparison; skip pruning
                     return Ok(vec![]);
                 }
-                let dt = self.parse_timestamp(filter.single_value()?)?;
-                let path = self.format_partition_path(&dt);
+                let path = path_for(filter.single_value()?)?;
                 // Widen Gt→Gte and Lt→Lte for safe partition boundary approximation
                 let op = match filter.operator {
                     ExprOperator::Gt => ExprOperator::Gte,
@@ -950,7 +1061,10 @@ mod tests {
 
         // 2024-01-25 03:00:00 UTC = 2024-01-24 22:00:00 EST
         let dt = keygen.parse_timestamp("1706151600").unwrap();
-        assert_eq!(keygen.format_partition_path(&dt), "ts=2024/01/24");
+        assert_eq!(
+            keygen.render_partition_path(keygen.output_format.as_deref().unwrap(), &dt),
+            "ts=2024/01/24"
+        );
 
         // Fallback: hoodie.keygen.timebased.timezone used when output.timezone absent
         let configs = HudiConfigs::new([
@@ -965,7 +1079,10 @@ mod tests {
 
         // 2024-01-25 20:00:00 UTC = 2024-01-26 05:00:00 JST
         let dt = keygen.parse_timestamp("1706212800").unwrap();
-        assert_eq!(keygen.format_partition_path(&dt), "ts=2024/01/26");
+        assert_eq!(
+            keygen.render_partition_path(keygen.output_format.as_deref().unwrap(), &dt),
+            "ts=2024/01/26"
+        );
 
         // Precedence: deprecated shared `timezone` wins over specific `output.timezone`
         let configs = HudiConfigs::new([
@@ -1181,5 +1298,101 @@ mod tests {
         assert!(!make_keygen("MM/dd/yyyy").is_lex_sortable_format());
         assert!(!make_keygen("dd/MM/yyyy").is_lex_sortable_format());
         assert!(!make_keygen("ddMMyyyy").is_lex_sortable_format());
+        // A skipped field breaks chronological order, as does a missing year.
+        assert!(!make_keygen("yyyy/dd").is_lex_sortable_format());
+        assert!(!make_keygen("yyyy/MM/HH").is_lex_sortable_format());
+        assert!(!make_keygen("MM/dd").is_lex_sortable_format());
+
+        // A quoted literal is fixed text and does not affect the order.
+        assert!(make_keygen("yyyy-MM-dd'T'HH").is_lex_sortable_format());
+        // A format this reader cannot reproduce cannot be compared at all.
+        assert!(!make_keygen("yyyy-MM-dd HH:mm:ss.SSS").is_lex_sortable_format());
+    }
+
+    #[test]
+    fn test_parse_output_format_follows_joda_quoting() {
+        use DateField::*;
+        use OutputToken::{Field, Literal};
+        let lit = |s: &str| Literal(s.to_string());
+
+        assert_eq!(
+            parse_output_format("yyyy-MM-dd'T'HH"),
+            Some(vec![
+                Field(Year),
+                lit("-"),
+                Field(Month),
+                lit("-"),
+                Field(Day),
+                lit("T"),
+                Field(Hour),
+            ])
+        );
+        // `''` is a single quote, inside or outside a quoted run.
+        assert_eq!(
+            parse_output_format("yyyy''MM'o''clock'"),
+            Some(vec![Field(Year), lit("'"), Field(Month), lit("o'clock")])
+        );
+        // Pattern letters inside quotes are literal text.
+        assert_eq!(
+            parse_output_format("'yyyy'yyyy"),
+            Some(vec![lit("yyyy"), Field(Year)])
+        );
+        assert_eq!(
+            parse_output_format("yyyy/MM/dd/HH/mm/ss"),
+            Some(vec![
+                Field(Year),
+                lit("/"),
+                Field(Month),
+                lit("/"),
+                Field(Day),
+                lit("/"),
+                Field(Hour),
+                lit("/"),
+                Field(Minute),
+                lit("/"),
+                Field(Second),
+            ])
+        );
+
+        for unsupported in [
+            "yy/MM/dd",
+            "yyyy-M-d",
+            "yyyy-MM-dd HH:mm:ss.SSS",
+            "EEE",
+            "yyyyMMddZ",
+            "yyyy-MM-dd'T",
+        ] {
+            assert_eq!(parse_output_format(unsupported), None, "{unsupported}");
+        }
+    }
+
+    #[test]
+    fn test_unsupported_output_format_transforms_to_no_filter() {
+        let configs = HudiConfigs::new([
+            ("hoodie.table.partition.fields", "ts"),
+            ("hoodie.keygen.timebased.timestamp.type", "UNIX_TIMESTAMP"),
+            (
+                "hoodie.keygen.timebased.output.dateformat",
+                "yyyy/MM/dd HH:mm:ss.SSS",
+            ),
+            ("hoodie.datasource.write.hive_style_partitioning", "false"),
+        ]);
+        let keygen = TimestampBasedKeyGenerator::from_configs(&configs).unwrap();
+        for operator in [
+            ExprOperator::Eq,
+            ExprOperator::In,
+            ExprOperator::Lt,
+            ExprOperator::Gte,
+        ] {
+            let filter = Filter {
+                field: "ts".to_string(),
+                operator,
+                values: vec!["1706151600".to_string()],
+            };
+            assert!(
+                keygen.transform_filter(&filter).unwrap().is_empty(),
+                "{operator:?}"
+            );
+        }
     }
 }
