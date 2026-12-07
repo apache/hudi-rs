@@ -426,16 +426,12 @@ pub(crate) fn parquet_file_task(
     Box::pin(async move {
         let (bytes, ranges) = tokio::task::spawn_blocking(move || -> Result<_> {
             let prepared = prepare()?;
-            let bytes =
-                crate::write::append::write_parquet_bytes_with_props(props, bloom, &prepared)?;
-            let ranges = if collect_ranges {
-                Some(
-                    crate::metadata::table::column_stats::column_ranges_from_parquet_bytes(&bytes)?,
-                )
-            } else {
-                None
-            };
-            Ok((bytes, ranges))
+            crate::write::append::write_parquet_bytes_with_props(
+                props,
+                bloom,
+                &prepared,
+                collect_ranges,
+            )
         })
         .await
         .map_err(|e| CoreError::Write(format!("write task panicked: {e}")))??;
@@ -468,17 +464,12 @@ pub(crate) fn log_file_task(
     Box::pin(async move {
         let (block, ranges) = tokio::task::spawn_blocking(move || -> Result<_> {
             let prepared = prepare()?;
-            let parquet =
-                crate::write::append::write_parquet_bytes_with_props(props, None, &prepared)?;
-            let ranges = if collect_ranges {
-                Some(
-                    crate::metadata::table::column_stats::column_ranges_from_parquet_bytes(
-                        &parquet,
-                    )?,
-                )
-            } else {
-                None
-            };
+            let (parquet, ranges) = crate::write::append::write_parquet_bytes_with_props(
+                props,
+                None,
+                &prepared,
+                collect_ranges,
+            )?;
             let block = LogFileWriter::write_log_block(
                 BlockType::ParquetData,
                 HashMap::from([
