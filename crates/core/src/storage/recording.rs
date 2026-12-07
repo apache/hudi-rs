@@ -85,9 +85,10 @@ impl RequestLog {
         self.requests.lock().unwrap().clone()
     }
 
-    /// The requests of `kind` whose path ends with `suffix`.
+    /// The requests of `kind` whose path ends with `suffix`, PUTs and DELETEs
+    /// included.
     pub(crate) fn matching(&self, kind: RequestKind, suffix: &str) -> Vec<Request> {
-        self.requests()
+        self.all_requests()
             .into_iter()
             .filter(|r| r.kind == kind && r.path.ends_with(suffix))
             .collect()
@@ -371,5 +372,33 @@ impl ObjectStore for RecordingObjectStore {
 
     async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> Result<()> {
         self.inner.copy_opts(from, to, options).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::Storage;
+    use url::Url;
+
+    /// `matching` finds the recorded PUTs and DELETEs, which `requests` leaves
+    /// out.
+    #[tokio::test]
+    async fn matching_finds_every_recorded_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = record_all_storage_requests(Duration::from_millis(1));
+        let storage =
+            Storage::new_with_base_url(Url::from_directory_path(dir.path()).unwrap()).unwrap();
+        storage.put_file("dir/file", b"x".to_vec()).await.unwrap();
+        storage.get_file_data("dir/file").await.unwrap();
+        storage.delete_file("dir/file").await.unwrap();
+
+        let log = &guard.log;
+        for kind in [RequestKind::Put, RequestKind::Get, RequestKind::Delete] {
+            assert_eq!(log.matching(kind, "dir/file").len(), 1, "{kind:?}");
+        }
+        assert_eq!(log.matching(RequestKind::Put, "dir/other").len(), 0);
+        assert_eq!(log.requests().len(), 1);
+        assert_eq!(log.all_requests().len(), 3);
     }
 }
