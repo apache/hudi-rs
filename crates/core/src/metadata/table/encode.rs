@@ -744,7 +744,7 @@ struct RecordIndexLayout {
 
 impl RecordIndexLayout {
     /// `None` when `schema` is not a record whose `recordIndexMetadata` is a
-    /// union with the info record as its second branch.
+    /// union of null and the info record, in that order.
     fn of(schema: &Schema) -> Option<Self> {
         let resolved = apache_avro::schema::ResolvedSchema::try_from(schema).ok()?;
         let names = resolved.get_names();
@@ -764,6 +764,9 @@ impl RecordIndexLayout {
         let Schema::Union(union) = &record.fields[position].schema else {
             return None;
         };
+        if !matches!(union.variants().first(), Some(Schema::Null)) {
+            return None;
+        }
         let (info, namespace) = match union.variants().get(1)? {
             Schema::Record(info) => (info, namespace),
             Schema::Ref { name } => {
@@ -1892,6 +1895,38 @@ mod tests {
             let bytes = reordered_record_index_payload(&schema, info);
             assert_cut_payload_reads_as_the_generic_decoder_does(&schema, &bytes);
         }
+    }
+
+    #[test]
+    fn test_record_index_decoder_reads_a_non_null_first_branch_as_the_generic_decoder_does() {
+        let schema = Schema::parse_str(
+            r#"{"type": "record", "name": "HoodieMetadataRecord", "fields": [
+                {"name": "recordIndexMetadata", "type": ["string", {
+                    "type": "record", "name": "HoodieRecordIndexInfo", "fields": [
+                        {"name": "partitionName", "type": ["null", "string"]}
+                    ]
+                }]},
+                {"name": "trailing", "type": "string"}
+            ]}"#,
+        )
+        .unwrap();
+        let bytes = apache_avro::to_avro_datum(
+            &schema,
+            Value::Record(vec![
+                (
+                    "recordIndexMetadata".to_string(),
+                    Value::Union(0, Box::new(Value::String("x".to_string()))),
+                ),
+                ("trailing".to_string(), Value::String("t".to_string())),
+            ]),
+        )
+        .unwrap();
+        // A datum cut right after the branch value fails rather than reading as a delete.
+        assert_cut_payload_reads_as_the_generic_decoder_does(&schema, &bytes);
+        assert_eq!(
+            decode_record_index_entry("k", &bytes, Some(&schema)).unwrap(),
+            None
+        );
     }
 
     #[test]
