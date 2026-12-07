@@ -2625,6 +2625,101 @@ async fn test_auto_keys_unique_across_size_split_chunks() {
     assert_eq!(seen.len(), 4);
 }
 
+/// An append of several batches whose rows interleave partitions, split into
+/// files that straddle batch boundaries, stamps each row with its own key,
+/// partition, file and a sequence number unique in the commit, and the record
+/// index locates every key in the file group holding it. With auto keys, each
+/// row's key is its sequence number, as in Java.
+#[tokio::test]
+async fn test_append_of_interleaved_batches_stamps_each_row_with_its_own_keys() {
+    for auto_keys in [false, true] {
+        let dir = tempdir().unwrap();
+        // Three rows per file at the default 1024-byte record size estimate.
+        let mut builder = Table::create(dir.path().to_str().unwrap())
+            .with_table_name("t")
+            .with_partition_fields(["city"])
+            .with_option("hoodie.parquet.max.file.size", "3072");
+        if !auto_keys {
+            builder = builder.with_record_key_fields(["id"]);
+        }
+        let mut table = builder.create().await.unwrap();
+        let cities = ["sf", "la", "ny"];
+        let batches: Vec<RecordBatch> = (0..4)
+            .map(|b| {
+                let rows: Vec<(String, &str, i64)> = (0..5)
+                    .map(|r| (format!("k{b}{r}"), cities[(b + r) % 3], (b * 10 + r) as i64))
+                    .collect();
+                partitioned_batch(
+                    rows.iter()
+                        .map(|(id, c, v)| (id.as_str(), *c, *v))
+                        .collect(),
+                )
+            })
+            .collect();
+        table.append(batches).await.unwrap();
+
+        let column = |batch: &RecordBatch, name: &str| {
+            batch
+                .column_by_name(name)
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap()
+                .clone()
+        };
+        let mut rows = Vec::new();
+        for batch in table.read(&ReadOptions::new()).await.unwrap() {
+            let (time, seqno, key, partition, file, id, city) = (
+                column(&batch, "_hoodie_commit_time"),
+                column(&batch, "_hoodie_commit_seqno"),
+                column(&batch, "_hoodie_record_key"),
+                column(&batch, "_hoodie_partition_path"),
+                column(&batch, "_hoodie_file_name"),
+                column(&batch, "id"),
+                column(&batch, "city"),
+            );
+            for row in 0..batch.num_rows() {
+                assert_eq!(partition.value(row), format!("city={}", city.value(row)));
+                if auto_keys {
+                    assert_eq!(key.value(row), seqno.value(row));
+                } else {
+                    assert_eq!(key.value(row), id.value(row));
+                }
+                let suffix = seqno.value(row).strip_prefix(time.value(row)).unwrap();
+                rows.push((
+                    key.value(row).to_string(),
+                    partition.value(row).to_string(),
+                    file.value(row).to_string(),
+                    suffix.to_string(),
+                ));
+            }
+        }
+        assert_eq!(rows.len(), 20, "auto_keys={auto_keys}");
+        // sf and la hold 7 rows each, ny 6.
+        let files: std::collections::HashSet<&str> = rows.iter().map(|r| r.2.as_str()).collect();
+        assert_eq!(files.len(), 8, "auto_keys={auto_keys}: {files:?}");
+        let seqnos: std::collections::HashSet<&str> = rows.iter().map(|r| r.3.as_str()).collect();
+        assert_eq!(seqnos.len(), 20, "auto_keys={auto_keys}");
+
+        let keys: Vec<HoodieKey> = rows
+            .iter()
+            .map(|(key, partition, _, _)| HoodieKey {
+                record_key: key.clone(),
+                partition_path: partition.clone(),
+            })
+            .collect();
+        let located = hudi_core::index::for_table(&table)
+            .tag_location(&table, &keys)
+            .await
+            .unwrap();
+        for (key, (_, partition, file, _)) in keys.iter().zip(&rows) {
+            let location = located[key].as_ref().unwrap();
+            assert_eq!(&location.partition_path, partition, "{key:?}");
+            assert!(file.starts_with(&location.file_id), "{key:?} in {file}");
+        }
+    }
+}
+
 /// Auto-generated keys are unique across the batches of one overwrite, and
 /// the record index holds exactly the keys stored in the files.
 #[tokio::test]
