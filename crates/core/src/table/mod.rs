@@ -617,12 +617,25 @@ impl Table {
     }
 
     /// Drop what a starting write opened and listed of the metadata table
-    /// when the data timeline it listed after them holds a completed commit
-    /// newer than any metadata delta commit the metadata table showed: a
-    /// commit, such as a compaction's beside the write, completed between
-    /// the two listings. The plan then opens and lists the metadata table
-    /// again.
+    /// when a commit may have completed between those listings and the data
+    /// timeline listing after them, such as a compaction's beside the write.
+    /// The plan then opens and lists the metadata table again.
+    ///
+    /// Another write of this process that completed since the write began
+    /// moved the completed write count; it may have requested its instant
+    /// before the latest one listed, so no timestamp shows it. A commit from
+    /// elsewhere shows as a completed data commit newer than any metadata
+    /// delta commit the metadata table showed.
     fn reopen_metadata_table_if_behind(&mut self) {
+        let completed_since = self.completed_writes_before_listing.is_some_and(|before| {
+            crate::write::lock::completed_write_count(self)
+                .load(std::sync::atomic::Ordering::SeqCst)
+                != before
+        });
+        if completed_since {
+            self.clear_read_caches_for_write();
+            return;
+        }
         let Some(mdt) = self.opened_metadata_table() else {
             return;
         };
@@ -3970,7 +3983,11 @@ mod tests {
             .unwrap();
         table.append([id_value_batch("a")]).await.unwrap();
 
+        let count = crate::write::lock::completed_write_count(&table);
+        let completed_writes = || Some(count.load(std::sync::atomic::Ordering::SeqCst));
+
         // The metadata table and the data timeline as a starting write lists them.
+        table.completed_writes_before_listing = completed_writes();
         table.clear_read_caches_for_write();
         table.get_or_init_metadata_table().await.unwrap();
         table.timeline.reload_completed_commits().await.unwrap();
@@ -3978,11 +3995,13 @@ mod tests {
         assert!(table.opened_metadata_table().is_some());
 
         // Another commit completes after the metadata table was opened and
-        // before the data timeline is listed.
+        // before the data timeline is listed. The count is read after it, as
+        // for a commit from another process, which the count does not see.
         table.clear_read_caches_for_write();
         table.get_or_init_metadata_table().await.unwrap();
         let mut other = Table::new(uri).await.unwrap();
         other.append([id_value_batch("b")]).await.unwrap();
+        table.completed_writes_before_listing = completed_writes();
         table.timeline.reload_completed_commits().await.unwrap();
         let latest = table.timeline.get_latest_commit_timestamp().unwrap();
         table.reopen_metadata_table_if_behind();
@@ -3996,6 +4015,77 @@ mod tests {
                 .iter()
                 .any(|instant| instant.timestamp == latest),
             "{latest}"
+        );
+    }
+
+    /// A compaction requested before another write's instant, and completed
+    /// after that write and after the starting write opened the metadata
+    /// table, is older than the latest commit the data timeline lists, so no
+    /// timestamp shows it; the completed write count does, and the starting
+    /// write opens the metadata table again.
+    #[tokio::test]
+    async fn test_write_reopens_a_metadata_table_listed_before_an_older_commit() {
+        use crate::storage::fault::BeforePutStore;
+        use std::sync::atomic::Ordering;
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap().to_string();
+        let mut table = Table::create(&uri)
+            .with_table_name("t")
+            .with_table_type(crate::config::table::TableTypeValue::MergeOnRead)
+            .with_record_key_fields(["id"])
+            .create()
+            .await
+            .unwrap();
+        table.append([id_value_batch("a")]).await.unwrap();
+        table.upsert([id_value_batch("a")]).await.unwrap();
+        let starting = Arc::new(tokio::sync::Mutex::new(Table::new(&uri).await.unwrap()));
+
+        // Once the compaction has requested its instant, another write
+        // commits, and then the starting write begins: it reads the count,
+        // opens the metadata table and lists its files partition.
+        let (writer_uri, during) = (uri.clone(), starting.clone());
+        let between = Box::pin(async move {
+            let mut writer = Table::new(&writer_uri).await.unwrap();
+            writer.upsert([id_value_batch("b")]).await.unwrap();
+            let mut table = during.lock().await;
+            table.completed_writes_before_listing =
+                Some(crate::write::lock::completed_write_count(&table).load(Ordering::SeqCst));
+            table.clear_read_caches_for_write();
+            table.get_or_init_metadata_table().await.unwrap();
+            table
+                .metadata_partition_files_for_write("files")
+                .await
+                .unwrap();
+        });
+        let mut compactor = Table::new(&uri).await.unwrap();
+        let storage = compactor.file_system_view.storage.clone();
+        let store = BeforePutStore::new(
+            storage.object_store.clone(),
+            |path| !path.as_ref().contains("/.hoodie/"),
+            between,
+        );
+        compactor.file_system_view.storage = Storage::new_with_object_store(
+            storage.base_url.as_ref().clone(),
+            store.clone(),
+            storage.hudi_configs.clone(),
+        );
+        let compaction = compactor.compact().await.unwrap().requested_time.unwrap();
+        assert!(!store.is_armed(), "the compaction put no file");
+
+        let mut table = starting.lock().await;
+        table.timeline.reload_completed_commits().await.unwrap();
+        let latest = table.timeline.get_latest_commit_timestamp().unwrap();
+        assert!(latest > compaction, "{latest} {compaction}");
+        table.reopen_metadata_table_if_behind();
+        assert!(table.opened_metadata_table().is_none());
+        let files = table
+            .metadata_partition_files_for_write("files")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            files.iter().any(|file| file.name.contains(&compaction)),
+            "{files:?}"
         );
     }
 
