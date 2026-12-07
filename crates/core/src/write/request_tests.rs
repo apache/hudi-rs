@@ -1,0 +1,934 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+//! The object store requests one commit makes, pinned per write verb.
+//!
+//! On an object store a commit's time is mostly its requests, and above all
+//! the ones that wait for each other. Each test runs one commit on a small
+//! table whose handle has already written, and asserts every request the
+//! commit makes, by kind and by what it addresses, and how many of them form
+//! the longest chain in which each starts after the one before it ended.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::time::Duration;
+
+use arrow_array::{Int64Array, RecordBatch, StringArray};
+use arrow_schema::{DataType, Field, Schema};
+
+use crate::config::table::TableTypeValue;
+use crate::index::{HoodieIndex, HoodieKey, RecordIndex};
+use crate::storage::recording::{Request, RequestKind, record_all_storage_requests};
+use crate::table::Table;
+use crate::util::concurrency::fix_available_cores;
+
+/// Long enough that two requests issued one after the other never overlap.
+const DELAY: Duration = Duration::from_millis(10);
+
+fn batch(ids: &[String], ts: i64) -> RecordBatch {
+    batch_in(ids, ts, &vec!["sf"; ids.len()])
+}
+
+/// Rows of `ids` at `ts`, each in the city at its position in `cities`.
+fn batch_in(ids: &[String], ts: i64, cities: &[&str]) -> RecordBatch {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Utf8, false),
+        Field::new("ts", DataType::Int64, false),
+        Field::new("city", DataType::Utf8, false),
+    ]));
+    RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(StringArray::from(ids.to_vec())),
+            Arc::new(Int64Array::from(vec![ts; ids.len()])),
+            Arc::new(StringArray::from(cities.to_vec())),
+        ],
+    )
+    .unwrap()
+}
+
+fn ids(range: std::ops::Range<usize>) -> Vec<String> {
+    range.map(|i| format!("key-{i:04}")).collect()
+}
+
+/// The city of key `i` in a partitioned table: even keys in `sf`, odd in `nyc`.
+fn city(i: usize) -> &'static str {
+    if i.is_multiple_of(2) { "sf" } else { "nyc" }
+}
+
+/// Like [`batch`], with each key in its [`city`].
+fn two_city_batch(range: std::ops::Range<usize>, ts: i64) -> RecordBatch {
+    let cities: Vec<&str> = range.clone().map(city).collect();
+    batch_in(&ids(range), ts, &cities)
+}
+
+/// What a request addresses, from its path.
+fn target(path: &str) -> &'static str {
+    let Some((_, in_hoodie)) = path.split_once("/.hoodie/") else {
+        return if path.ends_with("/.hoodie") {
+            "table .hoodie"
+        } else {
+            "data file"
+        };
+    };
+    if let Some(in_metadata) = in_hoodie.strip_prefix("metadata/") {
+        return match in_metadata.split('/').next().unwrap_or_default() {
+            ".hoodie" if in_metadata.contains("/timeline") => "metadata timeline",
+            ".hoodie" => "metadata .hoodie",
+            "files" => "metadata files",
+            "record_index" => "metadata record_index",
+            "column_stats" => "metadata column_stats",
+            "partition_stats" => "metadata partition_stats",
+            _ => "metadata other",
+        };
+    }
+    match in_hoodie.split('/').next().unwrap_or_default() {
+        "metadata" => "metadata root",
+        "timeline" if in_hoodie.contains("/history") => "timeline history",
+        "timeline" => "timeline",
+        ".temp" => "markers",
+        "hoodie.properties" => "hoodie.properties",
+        ".index_defs" => "index definitions",
+        ".schema" => "schema history",
+        _ => "table .hoodie",
+    }
+}
+
+fn kind(request: &Request) -> &'static str {
+    match request.kind {
+        RequestKind::Get if request.head => "HEAD",
+        RequestKind::Get => "GET",
+        RequestKind::List => "LIST",
+        RequestKind::Put => "PUT",
+        RequestKind::Delete => "DELETE",
+    }
+}
+
+/// Requests counted by kind and target, as `"KIND target" -> count`.
+fn profile(requests: &[Request]) -> BTreeMap<String, usize> {
+    let mut counts = BTreeMap::new();
+    for request in requests {
+        *counts
+            .entry(format!("{} {}", kind(request), target(&request.path)))
+            .or_default() += 1;
+    }
+    counts
+}
+
+/// The longest chain of requests in which each starts after the one before
+/// it ended: the round trips a commit waits for one after another.
+fn serial_round_trips(requests: &[Request]) -> usize {
+    let mut by_start: Vec<&Request> = requests.iter().collect();
+    by_start.sort_by_key(|request| request.start);
+    let mut depth = vec![0usize; by_start.len()];
+    for i in 0..by_start.len() {
+        let before = (0..i)
+            .filter(|&j| by_start[j].end <= by_start[i].start)
+            .map(|j| depth[j])
+            .max()
+            .unwrap_or(0);
+        depth[i] = before + 1;
+    }
+    depth.into_iter().max().unwrap_or(0)
+}
+
+/// The most round trips the record index lookup waits for in one shard: its
+/// base file and its log files.
+fn record_index_shard_round_trips(requests: &[Request]) -> usize {
+    let mut by_shard: BTreeMap<String, Vec<Request>> = BTreeMap::new();
+    for request in requests {
+        if request.kind != RequestKind::Get {
+            continue;
+        }
+        let Some((_, file)) = request.path.split_once("/record_index/") else {
+            continue;
+        };
+        let shard: String = file
+            .trim_start_matches('.')
+            .chars()
+            .take("record-index-0000".len())
+            .collect();
+        by_shard.entry(shard).or_default().push(request.clone());
+    }
+    by_shard
+        .values()
+        .map(|shard| serial_round_trips(shard))
+        .max()
+        .unwrap_or(0)
+}
+
+/// The most requests in flight at once.
+fn peak_in_flight(requests: &[Request]) -> usize {
+    requests
+        .iter()
+        .map(|request| {
+            requests
+                .iter()
+                .filter(|other| other.start <= request.start && request.start < other.end)
+                .count()
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+fn expected(counts: &[(&str, usize)]) -> BTreeMap<String, usize> {
+    counts
+        .iter()
+        .map(|(name, count)| (name.to_string(), *count))
+        .collect()
+}
+
+/// An unpartitioned table with the default metadata table (files,
+/// column_stats, record_index; partition_stats only comes with partitions)
+/// that has taken a load and two commits, so the commit under test finds logs
+/// in every metadata partition.
+async fn written_table(dir: &std::path::Path, table_type: TableTypeValue) -> Table {
+    let mut table = Table::create(dir.to_str().unwrap())
+        .with_table_name("t")
+        .with_table_type(table_type)
+        .with_record_key_fields(["id"])
+        .with_ordering_fields(["ts"])
+        .create()
+        .await
+        .unwrap();
+    // A table opens from one listing of its timeline only when that holds a
+    // file the store stamped in a later second than `hoodie.properties`, as
+    // any table but one just created does. The metadata table opens in every
+    // write, so its timeline must be that much newer for the counts to hold.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    table.append([batch(&ids(0..100), 1)]).await.unwrap();
+    table.upsert([batch(&ids(90..110), 2)]).await.unwrap();
+    table
+        .delete_keys(ids(0..5).into_iter().map(|record_key| HoodieKey {
+            record_key,
+            partition_path: String::new(),
+        }))
+        .await
+        .unwrap();
+    table
+}
+
+/// [`written_table`] partitioned by `city`, with its keys in both cities: the
+/// metadata table then holds partition_stats too, and a write that updates
+/// keys in both cities touches a file group in each partition.
+async fn partitioned_written_table(dir: &std::path::Path, table_type: TableTypeValue) -> Table {
+    let mut table = Table::create(dir.to_str().unwrap())
+        .with_table_name("t")
+        .with_table_type(table_type)
+        .with_record_key_fields(["id"])
+        .with_partition_fields(["city"])
+        .with_ordering_fields(["ts"])
+        .create()
+        .await
+        .unwrap();
+    // See written_table.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    table.append([two_city_batch(0..100, 1)]).await.unwrap();
+    table.upsert([two_city_batch(90..110, 2)]).await.unwrap();
+    table
+        .delete_keys((0..5).zip(ids(0..5)).map(|(i, record_key)| HoodieKey {
+            record_key,
+            partition_path: format!("city={}", city(i)),
+        }))
+        .await
+        .unwrap();
+    table
+}
+
+/// The requests of `commit`, run on a handle that has already written.
+async fn requests_of<T>(
+    table_type: TableTypeValue,
+    commit: impl AsyncFnOnce(&mut Table) -> T,
+) -> (T, Vec<Request>) {
+    requests_on(async |dir| written_table(dir, table_type).await, commit).await
+}
+
+/// The requests of `commit`, run on the handle `setup` writes.
+async fn requests_on<T>(
+    setup: impl AsyncFnOnce(&std::path::Path) -> Table,
+    commit: impl AsyncFnOnce(&mut Table) -> T,
+) -> (T, Vec<Request>) {
+    let recording = record_all_storage_requests(DELAY);
+    // A write's concurrency follows the host's cores, and with it which of
+    // its requests run together, so every test runs as on sixteen.
+    let _cores = fix_available_cores(16);
+    let dir = tempfile::tempdir().unwrap();
+    let mut table = setup(dir.path()).await;
+    // On the wall clock, two requests issued together stop overlapping when
+    // the host stalls the second one for longer than the delay, as a loaded
+    // CI runner does. Paused, the clock moves only while every task waits on a
+    // timer, so each request takes exactly the delay and the work between
+    // requests none: which requests overlap then follows from which wait for
+    // which, whatever the host's speed.
+    tokio::time::pause();
+    let start = tokio::time::Instant::now().into_std();
+    let out = commit(&mut table).await;
+    tokio::time::resume();
+    let requests = recording
+        .log
+        .all_requests()
+        .into_iter()
+        .filter(|request| request.start >= start)
+        .collect();
+    (out, requests)
+}
+
+/// The counts as [`expected`] takes them, for a failed assertion to show. With
+/// `HUDI_REQUEST_TESTS_TRACE` set, every request follows in start order, with
+/// its start and end in milliseconds.
+fn report(name: &str, requests: &[Request]) -> String {
+    let mut lines: Vec<String> = profile(requests)
+        .into_iter()
+        .map(|(target, count)| format!("            (\"{target}\", {count}),"))
+        .collect();
+    if std::env::var_os("HUDI_REQUEST_TESTS_TRACE").is_some() {
+        let mut by_start: Vec<&Request> = requests.iter().collect();
+        by_start.sort_by_key(|request| request.start);
+        let origin = by_start.first().map(|request| request.start);
+        for request in by_start {
+            let since = |at: std::time::Instant| {
+                origin.map_or(0, |origin| at.duration_since(origin).as_millis())
+            };
+            let path = request
+                .path
+                .split_once("/.hoodie/")
+                .map_or(request.path.as_str(), |(_, in_hoodie)| in_hoodie);
+            lines.push(format!(
+                "{:>6} {:>6} {:<6} {path}",
+                since(request.start),
+                since(request.end),
+                kind(request)
+            ));
+        }
+    }
+    format!(
+        "{name}: {} requests, {} serial round trips\n{}",
+        requests.len(),
+        serial_round_trips(requests),
+        lines.join("\n")
+    )
+}
+
+async fn upsert(table: &mut Table) {
+    // Ten updates and five inserts.
+    let result = table.upsert([batch(&ids(100..115), 3)]).await.unwrap();
+    assert_eq!((result.num_updates, result.num_inserts), (10, 5));
+}
+
+async fn delete(table: &mut Table) {
+    let keys = ids(50..60).into_iter().map(|record_key| HoodieKey {
+        record_key,
+        partition_path: String::new(),
+    });
+    assert_eq!(table.delete_keys(keys).await.unwrap().num_deletes, 10);
+}
+
+#[tokio::test]
+async fn test_merge_on_read_upsert_requests() {
+    let ((), requests) = requests_of(TableTypeValue::MergeOnRead, upsert).await;
+    let report = report("merge-on-read upsert", &requests);
+    assert_eq!(
+        profile(&requests),
+        expected(&[
+            ("DELETE markers", 2),
+            ("GET index definitions", 1),
+            ("GET metadata .hoodie", 1),
+            ("GET metadata files", 4),
+            ("GET metadata record_index", 35),
+            ("LIST metadata column_stats", 1),
+            ("LIST metadata files", 1),
+            ("LIST metadata record_index", 1),
+            ("LIST metadata timeline", 1),
+            ("LIST schema history", 1),
+            ("LIST timeline", 2),
+            ("PUT data file", 2),
+            ("PUT markers", 2),
+            ("PUT metadata column_stats", 2),
+            ("PUT metadata files", 1),
+            ("PUT metadata record_index", 5),
+            ("PUT metadata timeline", 3),
+            ("PUT timeline", 3),
+        ]),
+        "{report}"
+    );
+    assert_eq!(serial_round_trips(&requests), 13, "{report}");
+    // Each shard holds a base file and two or three logs, and the four
+    // shards read at once share four log reads.
+    assert_eq!(record_index_shard_round_trips(&requests), 3, "{report}");
+}
+
+#[tokio::test]
+async fn test_merge_on_read_delete_requests() {
+    let ((), requests) = requests_of(TableTypeValue::MergeOnRead, delete).await;
+    let report = report("merge-on-read delete", &requests);
+    assert_eq!(
+        profile(&requests),
+        expected(&[
+            ("DELETE markers", 2),
+            ("GET metadata .hoodie", 1),
+            ("GET metadata files", 4),
+            ("GET metadata record_index", 35),
+            ("LIST metadata column_stats", 1),
+            ("LIST metadata files", 1),
+            ("LIST metadata record_index", 1),
+            ("LIST metadata timeline", 1),
+            ("LIST schema history", 1),
+            ("LIST timeline", 2),
+            ("PUT data file", 1),
+            ("PUT markers", 2),
+            ("PUT metadata files", 1),
+            ("PUT metadata record_index", 10),
+            ("PUT metadata timeline", 3),
+            ("PUT timeline", 3),
+        ]),
+        "{report}"
+    );
+    assert_eq!(serial_round_trips(&requests), 16, "{report}");
+}
+
+#[tokio::test]
+async fn test_copy_on_write_upsert_requests() {
+    let ((), requests) = requests_of(TableTypeValue::CopyOnWrite, upsert).await;
+    let report = report("copy-on-write upsert", &requests);
+    assert_eq!(
+        profile(&requests),
+        expected(&[
+            ("DELETE markers", 2),
+            ("GET data file", 3),
+            ("GET index definitions", 1),
+            ("GET metadata .hoodie", 1),
+            ("GET metadata files", 4),
+            ("GET metadata record_index", 35),
+            ("LIST metadata column_stats", 1),
+            ("LIST metadata files", 1),
+            ("LIST metadata record_index", 1),
+            ("LIST metadata timeline", 1),
+            ("LIST schema history", 1),
+            ("LIST timeline", 2),
+            ("PUT data file", 1),
+            ("PUT markers", 2),
+            ("PUT metadata column_stats", 2),
+            ("PUT metadata files", 1),
+            ("PUT metadata record_index", 10),
+            ("PUT metadata timeline", 3),
+            ("PUT timeline", 3),
+        ]),
+        "{report}"
+    );
+    assert_eq!(serial_round_trips(&requests), 16, "{report}");
+}
+
+#[tokio::test]
+async fn test_copy_on_write_delete_requests() {
+    let ((), requests) = requests_of(TableTypeValue::CopyOnWrite, delete).await;
+    let report = report("copy-on-write delete", &requests);
+    assert_eq!(
+        profile(&requests),
+        expected(&[
+            ("DELETE markers", 2),
+            ("GET data file", 3),
+            ("GET index definitions", 1),
+            ("GET metadata .hoodie", 1),
+            ("GET metadata files", 4),
+            ("GET metadata record_index", 35),
+            ("LIST metadata column_stats", 1),
+            ("LIST metadata files", 1),
+            ("LIST metadata record_index", 1),
+            ("LIST metadata timeline", 1),
+            ("LIST schema history", 1),
+            ("LIST timeline", 2),
+            ("PUT data file", 1),
+            ("PUT markers", 2),
+            ("PUT metadata column_stats", 2),
+            ("PUT metadata files", 1),
+            ("PUT metadata record_index", 10),
+            ("PUT metadata timeline", 3),
+            ("PUT timeline", 3),
+        ]),
+        "{report}"
+    );
+    assert_eq!(serial_round_trips(&requests), 16, "{report}");
+}
+
+/// A delete that reaches two file groups puts their delete logs together.
+#[tokio::test]
+async fn test_merge_on_read_delete_puts_file_group_logs_together() {
+    let ((), requests) = requests_of(TableTypeValue::MergeOnRead, async |table| {
+        // Keys of the loaded file group and of the one the upsert added.
+        let keys = [ids(50..55), ids(105..110)]
+            .concat()
+            .into_iter()
+            .map(|record_key| HoodieKey {
+                record_key,
+                partition_path: String::new(),
+            });
+        assert_eq!(table.delete_keys(keys).await.unwrap().num_deletes, 10);
+    })
+    .await;
+    let delete_logs: Vec<Request> = requests
+        .into_iter()
+        .filter(|r| r.kind == RequestKind::Put && target(&r.path) == "data file")
+        .collect();
+    assert_eq!(delete_logs.len(), 2, "{delete_logs:?}");
+    assert_eq!(serial_round_trips(&delete_logs), 1, "{delete_logs:?}");
+}
+
+/// A write that finds a failed write rolls it back and then lists the
+/// timeline again, since the listing it searched no longer holds.
+#[tokio::test]
+async fn test_write_after_failed_write_lists_the_timeline_again() {
+    let timeline_lists = |requests: &[Request]| {
+        requests
+            .iter()
+            .filter(|r| r.kind == RequestKind::List && target(&r.path) == "timeline")
+            .count()
+    };
+    let ((), clean) = requests_of(TableTypeValue::MergeOnRead, upsert).await;
+
+    let (failed, after_failure) = requests_of(TableTypeValue::MergeOnRead, async |table| {
+        let failed = crate::write::append::generate_instant_time().await;
+        let storage = table.file_system_view.storage.clone();
+        for state in ["requested", "inflight"] {
+            storage
+                .put_file(
+                    &format!(".hoodie/timeline/{failed}.deltacommit.{state}"),
+                    Vec::<u8>::new(),
+                )
+                .await
+                .unwrap();
+        }
+        upsert(table).await;
+        assert!(!table.timeline.listed.pending.contains(&failed));
+        assert_eq!(table.timeline.listed.rollbacks_and_restores.len(), 1);
+        failed
+    })
+    .await;
+    assert!(
+        after_failure
+            .iter()
+            .any(|r| r.kind == RequestKind::Delete && r.path.contains(&failed)),
+        "{after_failure:?}"
+    );
+    assert_eq!(timeline_lists(&after_failure), timeline_lists(&clean) + 1);
+}
+
+/// After its commit a write lists the data timeline once, to reload its
+/// handle. It lists neither timeline to find that archival and metadata
+/// compaction are not due, and still compacts the metadata table on the
+/// write that reaches the threshold.
+#[tokio::test]
+async fn test_write_lists_for_metadata_compaction_only_when_due() {
+    const MAX_DELTA_COMMITS: &str = "hoodie.metadata.compact.max.delta.commits";
+    let recording = record_all_storage_requests(DELAY);
+    let dir = tempfile::tempdir().unwrap();
+    drop(written_table(dir.path(), TableTypeValue::MergeOnRead).await);
+    let metadata_timeline = dir.path().join(".hoodie/metadata/.hoodie/timeline");
+    let completed = |action: &str| {
+        std::fs::read_dir(&metadata_timeline)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+            .filter(|name| name.contains('_') && name.ends_with(action))
+            .count()
+    };
+    // Two more delta commits reach the threshold.
+    let threshold = (completed(".deltacommit") + 2).to_string();
+    let mut table = Table::new_with_options(
+        dir.path().to_str().unwrap(),
+        [(MAX_DELTA_COMMITS, threshold.as_str())],
+    )
+    .await
+    .unwrap();
+
+    let start = std::time::Instant::now();
+    upsert(&mut table).await;
+    assert_eq!(completed(".commit"), 0);
+    let requests: Vec<Request> = recording
+        .log
+        .all_requests()
+        .into_iter()
+        .filter(|request| request.start >= start)
+        .collect();
+    let commit = requests
+        .iter()
+        .find(|r| {
+            r.kind == RequestKind::Put
+                && target(&r.path) == "timeline"
+                && r.path.ends_with(".deltacommit")
+        })
+        .expect("the completed instant");
+    let lists_after_commit: Vec<&'static str> = requests
+        .iter()
+        .filter(|r| r.kind == RequestKind::List && r.start >= commit.end)
+        .map(|r| target(&r.path))
+        .collect();
+    assert_eq!(lists_after_commit, ["timeline"], "{requests:?}");
+
+    delete(&mut table).await;
+    assert_eq!(completed(".commit"), 1);
+}
+
+/// With no write in progress nothing keeps a metadata partition's listing: a
+/// handle that is not writing may be looking at a table others write.
+#[tokio::test]
+async fn test_metadata_partition_is_listed_each_time_outside_a_write() {
+    let ((), requests) = requests_of(TableTypeValue::MergeOnRead, async |table| {
+        for _ in 0..2 {
+            let files = table
+                .metadata_partition_files_for_write("record_index")
+                .await
+                .unwrap();
+            assert!(files.is_some_and(|files| !files.is_empty()));
+        }
+    })
+    .await;
+    assert_eq!(
+        profile(&requests),
+        expected(&[("LIST metadata record_index", 2)])
+    );
+}
+
+/// A compaction may run beside this process's writes, so after its commit it
+/// lists both timelines to see whether archival or metadata compaction is
+/// due, where a write goes by what it listed when it began.
+#[tokio::test]
+async fn test_compaction_lists_both_timelines_after_its_commit() {
+    let (compacted, requests) = requests_of(TableTypeValue::MergeOnRead, async |table| {
+        table.compact().await.unwrap()
+    })
+    .await;
+    assert!(compacted.requested_time.is_some());
+    let commit = requests
+        .iter()
+        .find(|r| {
+            r.kind == RequestKind::Put
+                && target(&r.path) == "timeline"
+                && r.path.ends_with(".commit")
+        })
+        .expect("the completed compaction");
+    let mut lists_after_commit: Vec<&'static str> = requests
+        .iter()
+        .filter(|r| r.kind == RequestKind::List && r.start >= commit.end)
+        .map(|r| target(&r.path))
+        .collect();
+    lists_after_commit.sort_unstable();
+    // Archival, the metadata compaction check, and the handle's reload.
+    assert_eq!(
+        lists_after_commit,
+        ["metadata timeline", "timeline", "timeline"],
+        "{requests:?}"
+    );
+}
+
+/// A record index lookup reads at most `hoodie.read.file.slice.read.concurrency`
+/// log files at once across all the shards it touches, in a write and through
+/// the public lookup alike; unset, at most the config's default of four.
+#[tokio::test]
+async fn test_record_index_lookup_bounds_log_reads_in_flight() {
+    const CONCURRENCY: &str = "hoodie.read.file.slice.read.concurrency";
+    let recording = record_all_storage_requests(DELAY);
+    let _cores = fix_available_cores(16);
+    let keys: Vec<HoodieKey> = ids(0..110)
+        .into_iter()
+        .map(|record_key| HoodieKey {
+            record_key,
+            partition_path: String::new(),
+        })
+        .collect();
+    for (concurrency, ceiling) in [(Some("2"), 2), (None, 4)] {
+        let dir = tempfile::tempdir().unwrap();
+        drop(written_table(dir.path(), TableTypeValue::MergeOnRead).await);
+        let mut table = Table::new_with_options(
+            dir.path().to_str().unwrap(),
+            concurrency.map(|value| (CONCURRENCY, value)),
+        )
+        .await
+        .unwrap();
+        let log_reads_since = |start: std::time::Instant| -> Vec<Request> {
+            recording
+                .log
+                .all_requests()
+                .into_iter()
+                .filter(|r| {
+                    r.start >= start
+                        && r.kind == RequestKind::Get
+                        && !r.head
+                        && r.path.contains("/record_index/.")
+                        && r.path.contains(".log.")
+                })
+                .collect()
+        };
+        tokio::time::pause();
+        let start = tokio::time::Instant::now().into_std();
+        let found = RecordIndex.tag_location(&table, &keys).await.unwrap();
+        assert_eq!(found.values().filter(|l| l.is_some()).count(), 105);
+        let lookup = log_reads_since(start);
+        let start = tokio::time::Instant::now().into_std();
+        table.upsert([batch(&ids(0..110), 3)]).await.unwrap();
+        let write = log_reads_since(start);
+        tokio::time::resume();
+        for (path, reads) in [("lookup", lookup), ("write", write)] {
+            // Ten shards of two or three logs each, so the ceiling binds.
+            assert!(reads.len() > 2 * ceiling, "{path}: {reads:?}");
+            assert_eq!(
+                peak_in_flight(&reads),
+                ceiling,
+                "{path} with {concurrency:?}: {reads:?}"
+            );
+        }
+    }
+}
+
+/// With the metadata table disabled, a copy-on-write delete lists the data
+/// files once to find its keys, and once more only when it rewrites a file
+/// group that holds one.
+#[tokio::test]
+async fn test_copy_on_write_delete_without_metadata_table_lists_data_files() {
+    let recording = record_all_storage_requests(DELAY);
+    let dir = tempfile::tempdir().unwrap();
+    let mut table = Table::create(dir.path().to_str().unwrap())
+        .with_table_name("t")
+        .with_table_type(TableTypeValue::CopyOnWrite)
+        .with_record_key_fields(["id"])
+        .with_ordering_fields(["ts"])
+        .with_metadata_table_enabled(false)
+        .create()
+        .await
+        .unwrap();
+    table.append([batch(&ids(0..100), 1)]).await.unwrap();
+    for (stored, deletes, lists) in [(false, 0, 1), (true, 5, 2)] {
+        let keys = if stored { ids(50..55) } else { ids(200..205) };
+        let start = std::time::Instant::now();
+        let result = table
+            .delete_keys(keys.into_iter().map(|record_key| HoodieKey {
+                record_key,
+                partition_path: String::new(),
+            }))
+            .await
+            .unwrap();
+        assert_eq!(result.num_deletes, deletes);
+        let requests: Vec<Request> = recording
+            .log
+            .all_requests()
+            .into_iter()
+            .filter(|r| r.start >= start)
+            .collect();
+        assert_eq!(
+            profile(&requests).get("LIST data file").copied(),
+            Some(lists),
+            "{}",
+            report("copy-on-write delete without metadata table", &requests)
+        );
+    }
+}
+
+/// A write whose future is dropped before it ends ends its write too: the
+/// handle lists a metadata partition again rather than serve what the
+/// dropped write listed, which a later commit may have changed.
+#[tokio::test]
+async fn test_dropped_write_ends_its_write() {
+    let (dropped_at, requests) = requests_of(TableTypeValue::MergeOnRead, async |table| {
+        // A few round trips into a write that takes many more.
+        let dropped =
+            tokio::time::timeout(5 * DELAY, table.upsert([batch(&ids(100..115), 3)])).await;
+        assert!(dropped.is_err(), "the write finished before it was dropped");
+        assert!(!table.write_in_progress());
+        let dropped_at = tokio::time::Instant::now().into_std();
+        for _ in 0..2 {
+            let files = table
+                .metadata_partition_files_for_write("record_index")
+                .await
+                .unwrap();
+            assert!(files.is_some_and(|files| !files.is_empty()));
+        }
+        dropped_at
+    })
+    .await;
+    let listed_after_drop = requests
+        .iter()
+        .filter(|r| r.start >= dropped_at)
+        .filter(|r| r.kind == RequestKind::List && target(&r.path) == "metadata record_index")
+        .count();
+    assert_eq!(listed_after_drop, 2, "{requests:?}");
+}
+
+/// An append to a partition that already holds files reads those files'
+/// column_stats for the partition's stats, from the listing of the
+/// column_stats partition the write already took.
+#[tokio::test]
+async fn test_partitioned_append_requests() {
+    let setup = async |dir: &std::path::Path| {
+        let mut table = Table::create(dir.to_str().unwrap())
+            .with_table_name("t")
+            .with_record_key_fields(["id"])
+            .with_partition_fields(["city"])
+            .with_ordering_fields(["ts"])
+            .create()
+            .await
+            .unwrap();
+        // See written_table.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        table.append([batch(&ids(0..100), 1)]).await.unwrap();
+        table
+    };
+    let (_, requests) = requests_on(setup, async |table| {
+        table.append([batch(&ids(100..110), 2)]).await.unwrap()
+    })
+    .await;
+    let report = report("partitioned append", &requests);
+    assert_eq!(
+        profile(&requests),
+        expected(&[
+            ("DELETE markers", 2),
+            ("GET index definitions", 1),
+            ("GET metadata .hoodie", 1),
+            ("GET metadata column_stats", 4),
+            ("GET metadata files", 2),
+            ("HEAD data file", 1),
+            ("LIST metadata column_stats", 1),
+            ("LIST metadata files", 1),
+            ("LIST metadata partition_stats", 1),
+            ("LIST metadata record_index", 1),
+            ("LIST metadata timeline", 1),
+            ("LIST schema history", 1),
+            ("LIST timeline", 2),
+            ("PUT data file", 1),
+            ("PUT markers", 2),
+            ("PUT metadata column_stats", 2),
+            ("PUT metadata files", 1),
+            ("PUT metadata partition_stats", 1),
+            ("PUT metadata record_index", 10),
+            ("PUT metadata timeline", 3),
+            ("PUT timeline", 3),
+        ]),
+        "{report}"
+    );
+    assert_eq!(serial_round_trips(&requests), 15, "{report}");
+}
+
+async fn partitioned_upsert(table: &mut Table) {
+    // Ten updates, five in each city, and five inserts.
+    let result = table.upsert([two_city_batch(100..115, 3)]).await.unwrap();
+    assert_eq!((result.num_updates, result.num_inserts), (10, 5));
+}
+
+/// The partitions of the data files `requests` put.
+fn partitions_put(requests: &[Request]) -> BTreeSet<&str> {
+    requests
+        .iter()
+        .filter(|request| request.kind == RequestKind::Put && target(&request.path) == "data file")
+        .filter_map(|request| {
+            request
+                .path
+                .split('/')
+                .find(|part| part.starts_with("city="))
+        })
+        .collect()
+}
+
+/// An upsert to a partitioned table updates a file group in each of two
+/// partitions and also writes partition_stats.
+#[tokio::test]
+async fn test_partitioned_merge_on_read_upsert_requests() {
+    let ((), requests) = requests_on(
+        async |dir| partitioned_written_table(dir, TableTypeValue::MergeOnRead).await,
+        partitioned_upsert,
+    )
+    .await;
+    let report = report("partitioned merge-on-read upsert", &requests);
+    assert_eq!(
+        partitions_put(&requests),
+        BTreeSet::from(["city=nyc", "city=sf"]),
+        "{report}"
+    );
+    assert_eq!(
+        profile(&requests),
+        expected(&[
+            ("DELETE markers", 2),
+            ("GET index definitions", 1),
+            ("GET metadata .hoodie", 1),
+            ("GET metadata column_stats", 6),
+            ("GET metadata files", 4),
+            ("GET metadata record_index", 35),
+            ("HEAD data file", 4),
+            ("LIST metadata column_stats", 1),
+            ("LIST metadata files", 1),
+            ("LIST metadata partition_stats", 1),
+            ("LIST metadata record_index", 1),
+            ("LIST metadata timeline", 1),
+            ("LIST schema history", 1),
+            ("LIST timeline", 2),
+            ("PUT data file", 4),
+            ("PUT markers", 2),
+            ("PUT metadata column_stats", 2),
+            ("PUT metadata files", 1),
+            ("PUT metadata partition_stats", 1),
+            ("PUT metadata record_index", 5),
+            ("PUT metadata timeline", 3),
+            ("PUT timeline", 3),
+        ]),
+        "{report}"
+    );
+    assert_eq!(serial_round_trips(&requests), 21, "{report}");
+}
+
+/// The copy-on-write counterpart of
+/// [`test_partitioned_merge_on_read_upsert_requests`].
+#[tokio::test]
+async fn test_partitioned_copy_on_write_upsert_requests() {
+    let ((), requests) = requests_on(
+        async |dir| partitioned_written_table(dir, TableTypeValue::CopyOnWrite).await,
+        partitioned_upsert,
+    )
+    .await;
+    let report = report("partitioned copy-on-write upsert", &requests);
+    assert_eq!(
+        partitions_put(&requests),
+        BTreeSet::from(["city=nyc", "city=sf"]),
+        "{report}"
+    );
+    assert_eq!(
+        profile(&requests),
+        expected(&[
+            ("DELETE markers", 2),
+            ("GET data file", 6),
+            ("GET index definitions", 1),
+            ("GET metadata .hoodie", 1),
+            ("GET metadata files", 4),
+            ("GET metadata record_index", 35),
+            ("HEAD data file", 2),
+            ("LIST metadata column_stats", 1),
+            ("LIST metadata files", 1),
+            ("LIST metadata partition_stats", 1),
+            ("LIST metadata record_index", 1),
+            ("LIST metadata timeline", 1),
+            ("LIST schema history", 1),
+            ("LIST timeline", 2),
+            ("PUT data file", 2),
+            ("PUT markers", 2),
+            ("PUT metadata column_stats", 2),
+            ("PUT metadata files", 1),
+            ("PUT metadata partition_stats", 1),
+            ("PUT metadata record_index", 10),
+            ("PUT metadata timeline", 3),
+            ("PUT timeline", 3),
+        ]),
+        "{report}"
+    );
+    assert_eq!(serial_round_trips(&requests), 19, "{report}");
+}

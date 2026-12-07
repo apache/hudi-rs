@@ -25,6 +25,7 @@
 //! rollback) consume the files straight from storage.
 
 use crate::Result;
+use crate::error::CoreError;
 use crate::storage::Storage;
 
 const TEMP_DIR: &str = ".hoodie/.temp";
@@ -108,24 +109,87 @@ pub(crate) async fn write_markers(
         return Ok(());
     }
     let dir = marker_dir(instant);
-    storage
-        .put_file(
-            &format!("{dir}/{MARKER_TYPE_FILENAME}"),
-            b"TIMELINE_SERVER_BASED".to_vec(),
-        )
-        .await?;
     let mut body = String::new();
     for marker in markers {
         body.push_str(&marker.name());
         body.push('\n');
     }
-    storage
-        .put_file(
-            &format!("{dir}/{MARKERS_FILENAME_PREFIX}0"),
-            body.into_bytes(),
-        )
-        .await?;
+    // Either file alone marks nothing a rollback acts on, and no data file is
+    // put until both are stored, so the two need no order between them.
+    let type_file = format!("{dir}/{MARKER_TYPE_FILENAME}");
+    let markers_file = format!("{dir}/{MARKERS_FILENAME_PREFIX}0");
+    // Both are awaited before a failure is reported: a put dropped while in
+    // flight could land after a rollback has read the markers.
+    let (type_put, markers_put) = futures::join!(
+        storage.put_file(&type_file, b"TIMELINE_SERVER_BASED".to_vec()),
+        storage.put_file(&markers_file, body.into_bytes()),
+    );
+    type_put?;
+    markers_put?;
     Ok(())
+}
+
+/// The markers of a write, stored while the write prepares its files: each
+/// data file put waits for [`Self::stored`] before it starts, so every marker
+/// is still stored before any data file, and reading or encoding a file does
+/// not wait for the markers.
+///
+/// Nothing is stored until the gate is first awaited. The write awaits
+/// [`Self::finish`] beside its file tasks, which starts the puts and waits for
+/// them however the tasks end, so no marker put is left in flight.
+#[derive(Clone)]
+pub(crate) struct MarkersGate(
+    futures::future::Shared<
+        futures::future::BoxFuture<'static, std::result::Result<(), std::sync::Arc<CoreError>>>,
+    >,
+);
+
+impl MarkersGate {
+    pub(crate) fn new(
+        storage: std::sync::Arc<Storage>,
+        instant: String,
+        markers: Vec<Marker>,
+    ) -> Self {
+        use futures::FutureExt;
+        Self(
+            async move {
+                write_markers(storage.as_ref(), &instant, &markers)
+                    .await
+                    .map_err(std::sync::Arc::new)
+            }
+            .boxed()
+            .shared(),
+        )
+    }
+
+    /// Wait for the markers before a data file put.
+    pub(crate) async fn stored(&self) -> Result<()> {
+        self.0.clone().await.map_err(|error| {
+            CoreError::Write(format!("the write's markers were not stored: {error}"))
+        })
+    }
+
+    /// Wait for the markers, failing with their own error.
+    pub(crate) async fn finish(self) -> Result<()> {
+        self.0.await.map_err(|error| {
+            std::sync::Arc::try_unwrap(error).unwrap_or_else(|error| {
+                CoreError::Write(format!("the write's markers were not stored: {error}"))
+            })
+        })
+    }
+}
+
+/// Delete the files [`write_markers`] stored for an instant, after it commits.
+/// Best-effort like [`delete_marker_dir`], which lists the directory first
+/// and so also removes markers another writer laid out differently.
+pub(crate) async fn delete_written_markers(storage: &Storage, instant: &str) {
+    let dir = marker_dir(instant);
+    let type_file = format!("{dir}/{MARKER_TYPE_FILENAME}");
+    let markers_file = format!("{dir}/{MARKERS_FILENAME_PREFIX}0");
+    let _ = futures::join!(
+        storage.delete_file(&type_file),
+        storage.delete_file(&markers_file),
+    );
 }
 
 /// Read all marker names for an instant (relative to the marker dir).
