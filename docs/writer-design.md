@@ -100,6 +100,8 @@ each one once and overlaps the ones that do not depend on each other:
 - Archival and metadata compaction list a timeline only on the commit that
   makes one of them due, or when another instant, such as a compaction's
   beside the write, completed after the write listed its timelines.
+- On a cloud store, a file of 32 MiB or more is uploaded in parts, or in one
+  put when the store refuses to start a multipart upload.
 
 `write/request_tests.rs` pins the requests one commit makes, by kind and
 target, and how many of them wait for each other.
