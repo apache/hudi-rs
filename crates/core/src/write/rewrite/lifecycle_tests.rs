@@ -847,8 +847,8 @@ async fn test_rollback_fence_delete_failure_fails_the_write() {
 /// removes the delete logs that landed.
 #[tokio::test]
 async fn test_mor_delete_holds_at_most_parallelism_encoded_logs() {
-    use crate::storage::fault::{FaultyPutStore, PutFault};
     use super::mor::encoded_delete_logs;
+    use crate::storage::fault::{FaultyPutStore, PutFault};
     const GROUPS: usize = 8;
 
     let cities: Vec<String> = (0..GROUPS).map(|i| format!("c{i}")).collect();
@@ -930,7 +930,11 @@ async fn test_mor_delete_holds_at_most_parallelism_encoded_logs() {
             Some(store) => {
                 assert!(result.is_err(), "the failed delete log put must surface");
                 assert!(!store.is_armed(), "the delete log put was not faulted");
-                assert_eq!(data_logs(dir.path()), logs_before, "landed delete logs remain");
+                assert_eq!(
+                    data_logs(dir.path()),
+                    logs_before,
+                    "landed delete logs remain"
+                );
             }
         }
     }
