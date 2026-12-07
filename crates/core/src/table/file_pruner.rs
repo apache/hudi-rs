@@ -20,12 +20,9 @@
 //! File-level pruner for filtering files based on column statistics.
 
 use crate::Result;
-use crate::expr::ExprOperator;
 use crate::expr::filter::{Filter, SchemableFilter};
-use crate::statistics::{ColumnStatistics, StatisticsContainer};
+use crate::statistics::StatisticsContainer;
 
-use arrow_array::{ArrayRef, Datum, Scalar};
-use arrow_ord::cmp;
 use arrow_schema::Schema;
 use std::collections::HashSet;
 
@@ -114,218 +111,20 @@ impl FilePruner {
             };
 
             // Check if this filter can prune the file
-            if self.can_prune_by_filter(filter, col_stats) {
+            if filter.rules_out(col_stats) {
                 return false; // File can be pruned
             }
         }
 
         true // File should be included
     }
-
-    /// Determines if a file can be pruned based on a single filter and column stats.
-    ///
-    /// Returns `true` if the file can definitely be pruned (no rows can match).
-    fn can_prune_by_filter(&self, filter: &SchemableFilter, col_stats: &ColumnStatistics) -> bool {
-        let min = &col_stats.min_value;
-        let max = &col_stats.max_value;
-
-        // IN/NOT IN carry multiple values and are handled separately
-        match filter.operator {
-            ExprOperator::In => return self.can_prune_in(filter, min, max),
-            ExprOperator::NotIn => return self.can_prune_not_in(filter, min, max),
-            _ => {}
-        }
-
-        // Get the filter value as an ArrayRef
-        let filter_array = self.extract_filter_array(filter);
-        let Some(filter_value) = filter_array else {
-            return false; // Cannot extract value, don't prune
-        };
-
-        match filter.operator {
-            ExprOperator::Eq => {
-                // Prune if: value < min OR value > max
-                self.can_prune_eq(&filter_value, min, max)
-            }
-            ExprOperator::Ne => {
-                // Prune if: min = max = value (all rows equal the excluded value)
-                self.can_prune_ne(&filter_value, min, max)
-            }
-            ExprOperator::Lt => {
-                // Prune if: min >= value (all values are >= the threshold)
-                self.can_prune_lt(&filter_value, min)
-            }
-            ExprOperator::Lte => {
-                // Prune if: min > value
-                self.can_prune_lte(&filter_value, min)
-            }
-            ExprOperator::Gt => {
-                // Prune if: max <= value (all values are <= the threshold)
-                self.can_prune_gt(&filter_value, max)
-            }
-            ExprOperator::Gte => {
-                // Prune if: max < value
-                self.can_prune_gte(&filter_value, max)
-            }
-            ExprOperator::In | ExprOperator::NotIn => {
-                unreachable!("Multi-value operators are handled above")
-            }
-        }
-    }
-
-    /// Prune for `col IN (v1, v2, ...)`: prune if every value is outside [min, max]
-    fn can_prune_in(
-        &self,
-        filter: &SchemableFilter,
-        min: &Option<ArrayRef>,
-        max: &Option<ArrayRef>,
-    ) -> bool {
-        // Need both min and max to make this decision
-        if min.is_none() || max.is_none() || filter.values.is_empty() {
-            return false;
-        }
-
-        // Prune if every value in the list is outside [min, max]
-        filter.values.iter().all(|value| {
-            let Some(value_array) = self.extract_value_array(value) else {
-                return false;
-            };
-            self.can_prune_eq(&value_array, min, max)
-        })
-    }
-
-    /// Prune for `col NOT IN (v1, v2, ...)`: prune if min = max = value for one of the excluded values
-    fn can_prune_not_in(
-        &self,
-        filter: &SchemableFilter,
-        min: &Option<ArrayRef>,
-        max: &Option<ArrayRef>,
-    ) -> bool {
-        // `col NOT IN (v1, v2, ...)` is `col != v1 AND col != v2 AND ...`.
-        // The file can be pruned if any single `!=` term proves no rows can match.
-        filter.values.iter().any(|value| {
-            self.extract_value_array(value)
-                .is_some_and(|value| self.can_prune_ne(&value, min, max))
-        })
-    }
-
-    /// Prune for `col = value`: prune if value < min OR value > max
-    fn can_prune_eq(
-        &self,
-        value: &ArrayRef,
-        min: &Option<ArrayRef>,
-        max: &Option<ArrayRef>,
-    ) -> bool {
-        // Need both min and max to make this decision
-        let Some(min_val) = min else {
-            return false;
-        };
-        let Some(max_val) = max else {
-            return false;
-        };
-
-        // Prune if value < min OR value > max
-        let value_lt_min = cmp::lt(value, min_val).map(|r| r.value(0)).unwrap_or(false);
-        let value_gt_max = cmp::gt(value, max_val).map(|r| r.value(0)).unwrap_or(false);
-
-        value_lt_min || value_gt_max
-    }
-
-    /// Prune for `col != value`: prune if min = max = value
-    fn can_prune_ne(
-        &self,
-        value: &ArrayRef,
-        min: &Option<ArrayRef>,
-        max: &Option<ArrayRef>,
-    ) -> bool {
-        // Need both min and max to make this decision
-        let Some(min_val) = min else {
-            return false;
-        };
-        let Some(max_val) = max else {
-            return false;
-        };
-
-        // Prune only if min = max = value (all rows have the excluded value)
-        let min_eq_max = cmp::eq(min_val, max_val)
-            .map(|r| r.value(0))
-            .unwrap_or(false);
-        let min_eq_value = cmp::eq(min_val, value).map(|r| r.value(0)).unwrap_or(false);
-
-        min_eq_max && min_eq_value
-    }
-
-    /// Prune for `col < value`: prune if min >= value
-    fn can_prune_lt(&self, value: &ArrayRef, min: &Option<ArrayRef>) -> bool {
-        let Some(min_val) = min else {
-            return false;
-        };
-
-        // Prune if min >= value
-        cmp::gt_eq(min_val, value)
-            .map(|r| r.value(0))
-            .unwrap_or(false)
-    }
-
-    /// Prune for `col <= value`: prune if min > value
-    fn can_prune_lte(&self, value: &ArrayRef, min: &Option<ArrayRef>) -> bool {
-        let Some(min_val) = min else {
-            return false;
-        };
-
-        // Prune if min > value
-        cmp::gt(min_val, value).map(|r| r.value(0)).unwrap_or(false)
-    }
-
-    /// Prune for `col > value`: prune if max <= value
-    fn can_prune_gt(&self, value: &ArrayRef, max: &Option<ArrayRef>) -> bool {
-        let Some(max_val) = max else {
-            return false;
-        };
-
-        // Prune if max <= value
-        cmp::lt_eq(max_val, value)
-            .map(|r| r.value(0))
-            .unwrap_or(false)
-    }
-
-    /// Prune for `col >= value`: prune if max < value
-    fn can_prune_gte(&self, value: &ArrayRef, max: &Option<ArrayRef>) -> bool {
-        let Some(max_val) = max else {
-            return false;
-        };
-
-        // Prune if max < value
-        cmp::lt(max_val, value).map(|r| r.value(0)).unwrap_or(false)
-    }
-
-    /// Extracts the (single-value) filter value as an ArrayRef.
-    fn extract_filter_array(&self, filter: &SchemableFilter) -> Option<ArrayRef> {
-        filter
-            .values
-            .first()
-            .and_then(|v| self.extract_value_array(v))
-    }
-
-    /// Extracts a single filter value as an ArrayRef.
-    fn extract_value_array(&self, value: &Scalar<ArrayRef>) -> Option<ArrayRef> {
-        let (array, is_scalar) = value.get();
-        if array.is_empty() {
-            return None;
-        }
-        // Only use scalar values or single-element arrays for min/max pruning.
-        if is_scalar || array.len() == 1 {
-            Some(array.slice(0, 1))
-        } else {
-            None
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow_array::{Int64Array, StringArray};
+    use crate::statistics::ColumnStatistics;
+    use arrow_array::{ArrayRef, Int64Array, StringArray};
     use arrow_schema::{DataType, Field};
     use std::sync::Arc;
 

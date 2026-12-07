@@ -407,6 +407,7 @@ async fn execute_compaction(
         collect_ranges: is_column_stats_enabled(table),
         event_time: uses_event_time_merge(&table.hudi_configs)?,
         collect_rli_deletes: false,
+        variant_shredding: Default::default(),
     };
 
     let mut groups = Vec::with_capacity(slices.len());
@@ -1005,7 +1006,7 @@ mod tests {
         crate::write::log_file_task(
             storage.clone(),
             crate::write::append::parquet_writer_props(table),
-            prepared,
+            move || Ok(prepared),
             path.clone(),
             instant.clone(),
             crate::write::append::arrow_schema_to_avro_json(schema.as_ref()).unwrap(),

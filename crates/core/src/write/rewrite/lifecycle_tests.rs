@@ -51,7 +51,7 @@ async fn fabricate_log_only_slice(table: &mut Table, partition: &str, rows: Reco
     let log_size = crate::write::log_file_task(
         storage.clone(),
         crate::write::append::parquet_writer_props(table),
-        prepared,
+        move || Ok(prepared),
         rel.clone(),
         instant.clone(),
         schema_json,
@@ -409,6 +409,7 @@ async fn test_cow_verb_lifecycle_in_crate() {
             [batch(&[("b", "sf", 3, 999)])],
             UpsertOptions {
                 update_columns: Some(vec!["v".to_string()]),
+                ..Default::default()
             },
         )
         .await

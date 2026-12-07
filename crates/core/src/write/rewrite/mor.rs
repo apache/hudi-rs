@@ -409,6 +409,11 @@ pub(super) async fn mor_upsert_batches(
     let parallelism = crate::write::write_task_parallelism(table);
 
     // New base file groups: prepare sequentially.
+    let targets = std::sync::Arc::new(options.variant_shredding);
+    let encode = |batches| {
+        let targets = targets.clone();
+        move || crate::write::variant::encode_batches(batches, &targets)
+    };
     let mut insert_prepared: Vec<(usize, Vec<RecordBatch>, String)> = Vec::new();
     for (index, (partition_path, _, file_name, insert_indices)) in
         new_group_inserts.iter().enumerate()
@@ -439,7 +444,7 @@ pub(super) async fn mor_upsert_batches(
                 storage.clone(),
                 props.clone(),
                 bloom,
-                prepared.clone(),
+                encode(prepared.clone()),
                 path.clone(),
                 collect_ranges,
                 before_put(),
@@ -500,7 +505,7 @@ pub(super) async fn mor_upsert_batches(
             Ok(crate::write::log_file_task(
                 storage.clone(),
                 props.clone(),
-                plan.prepared.clone(),
+                encode(plan.prepared.clone()),
                 plan.log_file.clone(),
                 instant.clone(),
                 schema_json,
