@@ -2286,9 +2286,10 @@ impl Table {
                     .is_none_or(|columns| columns.contains(field.name()))
             })
             .collect();
-        // key -> (slice index, column index) for every base file x indexed column.
+        // key -> (column index, slice indices) for every base file x indexed column. A
+        // slice passed more than once has one slice index per occurrence.
         let mut wanted: HashMap<String, (String, String)> = HashMap::new();
-        let mut positions: HashMap<String, (usize, usize)> = HashMap::new();
+        let mut positions: HashMap<String, (usize, Vec<usize>)> = HashMap::new();
         for (slice_idx, slice) in file_slices.iter().enumerate() {
             let Some(base_file) = slice.base_file.as_ref() else {
                 continue;
@@ -2301,7 +2302,11 @@ impl Table {
                     field.name(),
                 );
                 wanted.insert(key.clone(), (file_name.clone(), field.name().clone()));
-                positions.insert(key, (slice_idx, column_idx));
+                positions
+                    .entry(key)
+                    .or_insert_with(|| (column_idx, Vec::new()))
+                    .1
+                    .push(slice_idx);
             }
         }
 
@@ -2330,7 +2335,7 @@ impl Table {
         .await?;
 
         for (key, record) in &records {
-            let Some(&(slice_idx, column_idx)) = positions.get(key) else {
+            let Some((column_idx, slice_indices)) = positions.get(key) else {
                 continue;
             };
             if record.is_deleted {
@@ -2343,22 +2348,22 @@ impl Table {
             ) else {
                 continue;
             };
-            let field = schema.field(column_idx);
+            let field = schema.field(*column_idx);
             let to_array = |value: &Option<_>| {
                 value.as_ref().and_then(|v| {
                     crate::metadata::table::column_stats::stat_value_to_array(v, field.data_type())
                 })
             };
-            stats[slice_idx].insert(
-                field.name().clone(),
-                BaseFileColumnStats {
-                    min_value: to_array(&record.min_value),
-                    max_value: to_array(&record.max_value),
-                    value_count,
-                    null_count,
-                    total_uncompressed_size,
-                },
-            );
+            let column_stats = BaseFileColumnStats {
+                min_value: to_array(&record.min_value),
+                max_value: to_array(&record.max_value),
+                value_count,
+                null_count,
+                total_uncompressed_size,
+            };
+            for &slice_idx in slice_indices {
+                stats[slice_idx].insert(field.name().clone(), column_stats.clone());
+            }
         }
         Ok(Some(stats))
     }
@@ -4571,6 +4576,37 @@ mod tests {
             }
         }
         assert!(bounds_checked > 0);
+    }
+
+    /// A slice passed twice gets the same statistics at both positions.
+    #[tokio::test]
+    async fn test_base_file_column_stats_of_a_repeated_slice() {
+        let base_url = SampleTable::V9TxnsSimpleMeta.url_to_cow();
+        let table = Table::new(base_url.path()).await.unwrap();
+        let slice = table.get_file_slices(&ReadOptions::new()).await.unwrap()[0].clone();
+        let single = table
+            .base_file_column_stats(std::slice::from_ref(&slice))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!single[0].is_empty());
+
+        let stats = table
+            .base_file_column_stats(&[slice.clone(), slice])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stats.len(), 2);
+        for columns in &stats {
+            assert_eq!(columns.len(), single[0].len());
+            for (name, expected) in &single[0] {
+                let actual = &columns[name];
+                assert_eq!(actual.value_count, expected.value_count, "{name}");
+                assert_eq!(actual.null_count, expected.null_count, "{name}");
+                assert_eq!(actual.min_value, expected.min_value, "{name}");
+                assert_eq!(actual.max_value, expected.max_value, "{name}");
+            }
+        }
     }
 
     #[tokio::test]
