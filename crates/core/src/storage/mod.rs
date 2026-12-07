@@ -275,6 +275,11 @@ const MULTIPART_PUT_CONCURRENCY: usize = 16;
 static MULTIPART_PARTS_IN_FLIGHT: tokio::sync::Semaphore =
     tokio::sync::Semaphore::const_new(4 * MULTIPART_PUT_CONCURRENCY);
 
+/// The largest file [`Storage::put_file`] sends in one request when a store
+/// refuses a multipart upload: the smallest single-request limit of the
+/// supported stores, Azure's 5000 MiB.
+const SINGLE_PUT_MAX_SIZE: u64 = 5000 * 1024 * 1024;
+
 /// A multipart upload that is aborted unless it completes, since a store keeps
 /// the parts of an upload that is neither completed nor aborted. The future
 /// driving it can be dropped at any await, so dropping it unfinished spawns the
@@ -699,8 +704,9 @@ impl Storage {
     /// uploaded in parts of [`MULTIPART_PUT_PART_SIZE`], up to
     /// [`MULTIPART_PUT_CONCURRENCY`] at once: an object store takes one
     /// request's body at the rate of one connection, so a large file goes up
-    /// several times faster in parts. A store without multipart uploads takes
-    /// it in one request. Either way the object appears whole or not at all.
+    /// several times faster in parts. A store that refuses to start a
+    /// multipart upload, for want of support or of permission, takes the file
+    /// in one request. Either way the object appears whole or not at all.
     pub async fn put_file(&self, relative_path: &str, bytes: impl Into<Bytes>) -> Result<()> {
         let obj_path = self.relative_obj_path(relative_path)?;
         let bytes: Bytes = bytes.into();
@@ -714,8 +720,14 @@ impl Storage {
         }
         let upload = match self.object_store.put_multipart(&obj_path).await {
             Ok(upload) => upload,
-            // A store without multipart uploads takes the file in one request.
-            Err(object_store::Error::NotImplemented { .. }) => {
+            // A writer allowed to create objects but not multipart uploads,
+            // as a GCS role without `storage.multipartUploads.create` is,
+            // still writes the file in one request.
+            Err(
+                object_store::Error::NotImplemented { .. }
+                | object_store::Error::NotSupported { .. }
+                | object_store::Error::PermissionDenied { .. },
+            ) if bytes.len() as u64 <= SINGLE_PUT_MAX_SIZE => {
                 self.object_store
                     .put(&obj_path, PutPayload::from(bytes))
                     .await?;
@@ -1178,6 +1190,17 @@ mod tests {
 
     fn multipart_sized_file() -> Vec<u8> {
         (0..MULTIPART_PUT_MIN_SIZE).map(|i| (i % 251) as u8).collect()
+    }
+
+    /// A writer that may create objects but not start a multipart upload
+    /// still writes a large file, in one put.
+    #[tokio::test]
+    async fn put_file_takes_one_put_when_a_multipart_upload_is_refused() {
+        use crate::storage::fault::MultipartFault;
+        let (storage, _) = faulted_cloud_storage(MultipartFault::StartRefused);
+        let file = multipart_sized_file();
+        storage.put_file("large.bin", file.clone()).await.unwrap();
+        assert_eq!(storage.get_file_data("large.bin").await.unwrap(), file);
     }
 
     /// A multipart upload whose completion fails is aborted, and no object

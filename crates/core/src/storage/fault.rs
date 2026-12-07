@@ -401,6 +401,8 @@ impl ObjectStore for LateLandingPutStore {
 /// How [`MultipartFaults`] fails a multipart upload.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum MultipartFault {
+    /// Starting the upload is refused, as for a writer without permission.
+    StartRefused,
     /// Every part lands and the completion fails.
     CompletionFails,
     /// No part ever finishes.
@@ -484,6 +486,12 @@ impl ObjectStore for MultipartFaults {
         location: &Path,
         opts: PutMultipartOptions,
     ) -> Result<Box<dyn MultipartUpload>> {
+        if let MultipartFault::StartRefused = self.fault {
+            return Err(object_store::Error::PermissionDenied {
+                path: location.to_string(),
+                source: "injected missing multipart permission".into(),
+            });
+        }
         Ok(Box::new(FaultedUpload {
             inner: self.inner.put_multipart_opts(location, opts).await?,
             fault: self.fault,
