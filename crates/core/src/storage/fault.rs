@@ -575,12 +575,12 @@ impl MultipartUpload for FaultedUpload {
     fn put_part(&mut self, data: PutPayload) -> UploadPart {
         match self.fault {
             MultipartFault::PartsHang => Box::pin(futures::future::pending()),
-            MultipartFault::PartsRefused => {
-                Box::pin(futures::future::ready(Err(object_store::Error::PermissionDenied {
+            MultipartFault::PartsRefused => Box::pin(futures::future::ready(Err(
+                object_store::Error::PermissionDenied {
                     path: "part".to_string(),
                     source: "injected missing staging permission".into(),
-                })))
-            }
+                },
+            ))),
             _ => self.inner.put_part(data),
         }
     }
