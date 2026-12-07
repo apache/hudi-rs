@@ -592,6 +592,7 @@ pub(super) async fn mor_upsert_batches(
             files: files_mdt,
             record_index: std::mem::take(&mut rli_entries),
             record_index_inserts: Vec::new(),
+            record_index_stats: None,
             column_stats: std::mem::take(&mut stats_updates),
             replaced_paths: Vec::new(),
             metadata_commit_fenced,
@@ -942,6 +943,7 @@ async fn mor_delete_copies(
             files: files_mdt,
             record_index,
             record_index_inserts: Vec::new(),
+            record_index_stats: None,
             column_stats: Vec::new(),
             replaced_paths: Vec::new(),
             metadata_commit_fenced: crate::write::metadata::fences_metadata_commit_with_instant(

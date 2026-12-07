@@ -548,6 +548,7 @@ async fn execute_compaction(
             // index has nothing to learn.
             record_index: Vec::new(),
             record_index_inserts: Vec::new(),
+            record_index_stats: None,
             column_stats: stats_updates,
             replaced_paths,
             metadata_commit_fenced: false,

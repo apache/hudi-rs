@@ -604,6 +604,9 @@ pub(crate) struct MetadataTableUpdates {
     /// Record index puts grouped by the file their keys were written to. A
     /// write sends its puts through this or through `record_index`, not both.
     pub record_index_inserts: Vec<metadata::RecordIndexInserts>,
+    /// Write stats of record index logs the write already stored, in place of
+    /// `record_index` and `record_index_inserts`.
+    pub record_index_stats: Option<Vec<crate::metadata::commit::HoodieWriteStat>>,
     pub column_stats: Vec<metadata::StatsFileUpdate>,
     /// Base files this write replaced or rewrote. The column stats update
     /// leaves them out of its partition_stats scan; they stay listed in the
@@ -757,7 +760,11 @@ pub(crate) async fn complete_write(
                     .await?,
                 );
             }
-            if crate::index::is_record_index_enabled(table)
+            if let Some(stats) = updates.record_index_stats.take() {
+                if !stats.is_empty() {
+                    mdt_stats.insert("record_index".to_string(), stats);
+                }
+            } else if crate::index::is_record_index_enabled(table)
                 && (!updates.record_index.is_empty() || !updates.record_index_inserts.is_empty())
             {
                 let stats = metadata::update_record_index(
@@ -765,6 +772,7 @@ pub(crate) async fn complete_write(
                     instant,
                     std::mem::take(&mut updates.record_index),
                     std::mem::take(&mut updates.record_index_inserts),
+                    metadata::record_index_num_file_groups_for_write(table).await?,
                     write_task_parallelism(table),
                     codec,
                 )
