@@ -310,7 +310,7 @@ async fn test_merge_on_read_upsert_requests() {
             ("LIST metadata column_stats", 1),
             ("LIST metadata files", 1),
             ("LIST metadata record_index", 1),
-            ("LIST metadata timeline", 2),
+            ("LIST metadata timeline", 1),
             ("LIST schema history", 1),
             ("LIST timeline", 2),
             ("PUT data file", 2),
@@ -337,12 +337,14 @@ async fn test_merge_on_read_delete_requests() {
         profile(&requests),
         expected(&[
             ("DELETE markers", 2),
+            ("GET index definitions", 1),
             ("GET metadata .hoodie", 1),
             ("GET metadata files", 4),
             ("GET metadata record_index", 35),
+            ("LIST metadata column_stats", 1),
             ("LIST metadata files", 1),
             ("LIST metadata record_index", 1),
-            ("LIST metadata timeline", 2),
+            ("LIST metadata timeline", 1),
             ("LIST schema history", 1),
             ("LIST timeline", 2),
             ("PUT data file", 1),
@@ -373,7 +375,7 @@ async fn test_copy_on_write_upsert_requests() {
             ("LIST metadata column_stats", 1),
             ("LIST metadata files", 1),
             ("LIST metadata record_index", 1),
-            ("LIST metadata timeline", 2),
+            ("LIST metadata timeline", 1),
             ("LIST schema history", 1),
             ("LIST timeline", 2),
             ("PUT data file", 1),
@@ -386,7 +388,7 @@ async fn test_copy_on_write_upsert_requests() {
         ]),
         "{report}"
     );
-    assert_eq!(serial_round_trips(&requests), 17, "{report}");
+    assert_eq!(serial_round_trips(&requests), 16, "{report}");
 }
 
 #[tokio::test]
@@ -405,7 +407,7 @@ async fn test_copy_on_write_delete_requests() {
             ("LIST metadata column_stats", 1),
             ("LIST metadata files", 1),
             ("LIST metadata record_index", 1),
-            ("LIST metadata timeline", 2),
+            ("LIST metadata timeline", 1),
             ("LIST schema history", 1),
             ("LIST timeline", 2),
             ("PUT data file", 1),
@@ -418,7 +420,7 @@ async fn test_copy_on_write_delete_requests() {
         ]),
         "{report}"
     );
-    assert_eq!(serial_round_trips(&requests), 17, "{report}");
+    assert_eq!(serial_round_trips(&requests), 16, "{report}");
 }
 
 /// A delete that reaches two file groups puts their delete logs together.
@@ -759,7 +761,7 @@ async fn test_partitioned_append_requests() {
             ("LIST metadata files", 1),
             ("LIST metadata partition_stats", 1),
             ("LIST metadata record_index", 1),
-            ("LIST metadata timeline", 2),
+            ("LIST metadata timeline", 1),
             ("LIST schema history", 1),
             ("LIST timeline", 2),
             ("PUT data file", 1),
@@ -773,5 +775,5 @@ async fn test_partitioned_append_requests() {
         ]),
         "{report}"
     );
-    assert_eq!(serial_round_trips(&requests), 16, "{report}");
+    assert_eq!(serial_round_trips(&requests), 15, "{report}");
 }
