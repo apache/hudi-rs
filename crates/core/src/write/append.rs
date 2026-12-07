@@ -322,6 +322,7 @@ pub async fn append_batches(
                 move || Ok(batches),
                 plan.base_file_path.clone(),
                 collect_ranges,
+                None,
             )
         })
         .collect();
@@ -437,6 +438,7 @@ pub async fn append_batches(
             record_index_inserts: Vec::new(),
             record_index_stats,
             column_stats: stats_updates,
+            metadata_commit_fenced: false,
             replaced_paths: Vec::new(),
         },
         &written_paths,
@@ -1515,6 +1517,45 @@ pub(crate) fn prepare_batches_for_write_with_offset(
             )
         })
         .collect()
+}
+
+/// [`prepare_batches_for_write`] for one batch whose rows' keys, `keys`, are
+/// already derived.
+pub(crate) fn prepare_batch_for_write_with_keys(
+    hudi_configs: &crate::config::HudiConfigs,
+    batch: &RecordBatch,
+    keys: &[&HoodieKey],
+    instant: &str,
+    file_name: &str,
+) -> Result<RecordBatch> {
+    let populates_meta_fields: bool = hudi_configs.get_or_default(PopulatesMetaFields).into();
+    if !populates_meta_fields
+        || batch
+            .column_by_name(MetaField::RecordKey.as_ref())
+            .is_some()
+    {
+        return Ok(batch.clone());
+    }
+    if keys.len() != batch.num_rows() {
+        return Err(CoreError::Write(format!(
+            "{} keys were derived for a batch of {} rows",
+            keys.len(),
+            batch.num_rows()
+        )));
+    }
+    with_meta_columns(
+        batch,
+        Arc::new(StringArray::from_iter_values(
+            keys.iter().map(|key| key.record_key.as_str()),
+        )),
+        Arc::new(StringArray::from_iter_values(
+            keys.iter().map(|key| key.partition_path.as_str()),
+        )),
+        instant,
+        file_name,
+        0,
+        0,
+    )
 }
 
 /// Rows whose keys one job derives, so a few large batches still spread

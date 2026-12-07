@@ -1065,28 +1065,6 @@ impl Table {
         crate::write::delete_records(self, &batches).await
     }
 
-    /// Delete the records whose keys are in `batches`.
-    ///
-    /// Each row's record key fields render its record key the way an upsert of that row would
-    /// store it, so a batch of the table's own rows, or of just their key columns, names them
-    /// without building key strings first. When the rows also carry every partition field, each
-    /// key is deleted only in its row's partition; without partition fields, in any partition, as
-    /// a bare key does for [`Self::delete_keys`]. Other columns are ignored.
-    ///
-    /// # Errors
-    ///
-    /// Fails when `batches` hold no rows, when a record key field is missing, null or empty, when
-    /// only some partition fields are present, and with [`CoreError::Unsupported`] on a table
-    /// without configured record key fields. Unknown keys succeed without creating a commit and
-    /// report zero deletes.
-    pub async fn delete_records(
-        &mut self,
-        batches: impl IntoIterator<Item = RecordBatch>,
-    ) -> Result<WriteResult> {
-        let batches: Vec<RecordBatch> = batches.into_iter().collect();
-        crate::write::delete_records(self, &batches).await
-    }
-
     /// Compact a merge-on-read table (experimental): every file group whose
     /// latest file slice carries log files gets a new base file holding its
     /// merged rows, under one compaction instant that completes as a `commit`.

@@ -86,7 +86,7 @@ pub(super) async fn rewrite(
         }
         // Untargeted rows: new file groups sized by the insert bucket size.
         let sizing = crate::write::sizing::SizingConfig::from_table(table);
-        let avg = crate::write::sizing::average_record_size(table, storage.as_ref(), &sizing).await;
+        let avg = crate::write::sizing::average_record_size(table, &sizing).await;
         let per_bucket = sizing.insert_records_per_bucket(avg);
         let mut sorted_new: Vec<_> = new_rows_by_partition.into_iter().collect();
         sorted_new.sort_by(|a, b| a.0.cmp(&b.0));
@@ -160,6 +160,7 @@ pub(super) async fn rewrite(
                 move || Ok(batches),
                 path.clone(),
                 collect_ranges,
+                None,
             )
         })
         .collect();
@@ -315,6 +316,9 @@ pub(super) async fn finalize_rewrite_commit(
             record_index_stats: None,
             column_stats: stats_updates,
             replaced_paths: old_paths.to_vec(),
+            metadata_commit_fenced: crate::write::metadata::fences_metadata_commit_with_instant(
+                table,
+            ),
         },
         &written_paths,
     )
@@ -469,6 +473,7 @@ pub(super) fn restamp_matched_rows(
 pub(super) fn merge_file_group_task(
     ctx: MergeCtx,
     plan: MergePlan,
+    markers: Option<crate::write::markers::MarkersGate>,
 ) -> futures::future::BoxFuture<'static, Result<MergeOutput>> {
     Box::pin(async move {
         let reader = ctx.reader.as_ref().ok_or_else(|| {
@@ -495,6 +500,9 @@ pub(super) fn merge_file_group_task(
             .await?;
             output.size = bytes.len() as i64;
             output.ranges = ranges;
+            if let Some(markers) = markers {
+                markers.stored().await?;
+            }
             storage.put_file(&path, bytes).await?;
         }
         Ok(output)
@@ -881,7 +889,12 @@ pub(super) async fn commit_merge_plans(
             &group.out_name,
         ));
     }
-    crate::write::markers::write_markers(storage.as_ref(), instant, &planned_markers).await?;
+    // Stored while the workers read and merge; each waits for them to put.
+    let markers = crate::write::markers::MarkersGate::new(
+        storage.clone(),
+        instant.to_string(),
+        planned_markers,
+    );
     for partition in plans
         .iter()
         .map(|p| p.partition.clone())
@@ -903,13 +916,18 @@ pub(super) async fn commit_merge_plans(
             plan.prev_commit.clone(),
             plan.slice.base_file_relative_path()?,
         ));
-        tasks.push(merge_file_group_task(ctx.clone(), plan));
+        tasks.push(merge_file_group_task(
+            ctx.clone(),
+            plan,
+            Some(markers.clone()),
+        ));
     }
     for group in &new_groups {
         let path = relative_data_path(&group.partition, &group.out_name);
         let storage = storage.clone();
         let props = props.clone();
         let prepared = group.prepared.clone();
+        let markers = markers.clone();
         let targets = variant_shredding.clone();
         tasks.push(Box::pin(async move {
             let num_rows = prepared.iter().map(RecordBatch::num_rows).sum();
@@ -920,6 +938,10 @@ pub(super) async fn commit_merge_plans(
                 move || crate::write::variant::encode_batches(prepared, &targets),
                 path,
                 collect_ranges,
+                Some(crate::write::BeforePut {
+                    markers,
+                    encoded: None,
+                }),
             )
             .await?;
             Ok(MergeOutput {
@@ -934,8 +956,10 @@ pub(super) async fn commit_merge_plans(
             })
         }));
     }
-    let results =
-        crate::write::run_write_tasks(tasks, crate::write::write_task_parallelism(table)).await;
+    let (stored, results) = futures::join!(
+        markers.finish(),
+        crate::write::run_write_tasks(tasks, crate::write::write_task_parallelism(table))
+    );
 
     // Assemble in plan order; clean up written files on the first error.
     let mut additions = Vec::new();
@@ -946,7 +970,7 @@ pub(super) async fn commit_merge_plans(
     let mut matched_total = 0usize;
     let mut marker_deletes_total = 0usize;
     let mut num_writes = 0usize;
-    let mut first_error = None;
+    let mut first_error = stored.err();
     let group_info: Vec<(String, String, String, String, Option<String>)> = plan_meta
         .into_iter()
         .chain(new_groups.iter().map(|g| {
@@ -1028,7 +1052,7 @@ pub(super) async fn commit_merge_plans(
         // markers and fencing files are the trail a rollback follows, so
         // removing them while a data file survives orphans that file forever.
         if all_deleted {
-            let _ = abort_requested_instant(table, instant, Action::Commit).await;
+            let _ = abort_begun_instant(table, instant, Action::Commit).await;
         }
         return Err(error);
     }
@@ -1041,7 +1065,7 @@ pub(super) async fn commit_merge_plans(
 
     // Zero effect anywhere: abort the fenced instant, leave no commit.
     if abort_on_noop && written_paths.is_empty() {
-        abort_requested_instant(table, instant, Action::Commit).await?;
+        abort_begun_instant(table, instant, Action::Commit).await?;
         return Ok(WriteResult::default());
     }
 

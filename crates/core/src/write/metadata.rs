@@ -532,6 +532,7 @@ pub(crate) type RecordIndexGate =
 /// build its record index while it stores its data files and still store
 /// metadata after data. A gate that opens with `false`, or is dropped, puts
 /// nothing.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn update_record_index_behind(
     data_storage: &Storage,
     instant: &str,

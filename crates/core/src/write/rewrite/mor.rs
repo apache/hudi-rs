@@ -21,6 +21,7 @@
 //! groups the index locates, with inserts written to new base file groups.
 
 use super::*;
+use std::sync::Arc;
 
 pub(super) struct MorFileLocation {
     pub(super) file_id: String,
@@ -35,7 +36,7 @@ pub(super) struct MorFileLocation {
 pub(super) async fn mor_file_locations(
     table: &Table,
     keys: &[HoodieKey],
-) -> Result<HashMap<String, MorFileLocation>> {
+) -> Result<HashMap<String, Arc<MorFileLocation>>> {
     Ok(mor_key_locations(table, keys)
         .await?
         .into_iter()
@@ -43,20 +44,22 @@ pub(super) async fn mor_file_locations(
         .collect())
 }
 
-/// Base file and creation instant of each latest slice, by partition and file id.
-type SliceFiles = HashMap<(String, String), (Option<String>, String)>;
+/// The location of each latest slice, by partition then file id.
+type SliceFiles = HashMap<String, HashMap<String, Arc<MorFileLocation>>>;
 
 async fn latest_slice_files(table: &Table) -> Result<SliceFiles> {
-    let slices = table.plan_file_slices(&ReadOptions::new()).await?;
-    let mut slices_by_file_id = HashMap::with_capacity(slices.len());
-    for slice in slices {
-        slices_by_file_id.insert(
-            (slice.partition_path.clone(), slice.file_id().to_string()),
-            (
-                slice.base_file_relative_path()?,
-                slice.creation_instant_time().to_string(),
-            ),
-        );
+    let mut slices_by_file_id = SliceFiles::new();
+    for slice in table.plan_file_slices(&ReadOptions::new()).await? {
+        let location = MorFileLocation {
+            file_id: slice.file_id().to_string(),
+            partition_path: slice.partition_path.clone(),
+            base_file_path: slice.base_file_relative_path()?,
+            base_instant: slice.creation_instant_time().to_string(),
+        };
+        slices_by_file_id
+            .entry(slice.partition_path.clone())
+            .or_default()
+            .insert(slice.file_id().to_string(), Arc::new(location));
     }
     Ok(slices_by_file_id)
 }
@@ -68,15 +71,8 @@ fn mor_location(
     partition_path: &str,
     file_id: &str,
     slices: &SliceFiles,
-) -> Option<MorFileLocation> {
-    let (base_file_path, base_instant) =
-        slices.get(&(partition_path.to_string(), file_id.to_string()))?;
-    Some(MorFileLocation {
-        file_id: file_id.to_string(),
-        partition_path: partition_path.to_string(),
-        base_file_path: base_file_path.clone(),
-        base_instant: base_instant.clone(),
-    })
+) -> Option<Arc<MorFileLocation>> {
+    slices.get(partition_path)?.get(file_id).cloned()
 }
 
 /// Locations by requested key: a key stored in several partitions resolves
@@ -84,7 +80,7 @@ fn mor_location(
 async fn mor_key_locations(
     table: &Table,
     keys: &[HoodieKey],
-) -> Result<HashMap<HoodieKey, MorFileLocation>> {
+) -> Result<HashMap<HoodieKey, Arc<MorFileLocation>>> {
     let index = crate::index::for_table_checked(table).await;
     let (tagged, slices) = index
         .lookup_with_plan(index.tag_location(table, keys), latest_slice_files(table))
@@ -118,16 +114,12 @@ pub(super) async fn mor_upsert_batches(
 
     let batches = &validate_write_input(table, batches, "upsert").await?;
     let incoming = concat(batches)?;
-    let incoming_keys = batch_record_keys(table, &incoming)?;
     let ordering_fields = event_time_ordering_fields(&table.hudi_configs)?;
-    let incoming = deduplicate_last_by_key(&incoming, &incoming_keys, &ordering_fields)?;
-    crate::write::keygen::validate_keygen_inputs(
-        &table.hudi_configs,
-        std::slice::from_ref(&incoming),
-    )?;
+    // Derived before the instant is fenced, so input the key generator
+    // refuses leaves no timeline trace.
+    let (incoming, tagged_keys) = deduplicate_and_key(table, &incoming, &ordering_fields)?;
     let (instant, fencing) = begin_deltacommit(table, "UPSERT").await?;
     let instant_time_millis = crate::write::metadata::instant_millis(&table.hudi_configs, &instant);
-    let tagged_keys = hoodie_keys_for_batch(&table.hudi_configs, &incoming, Some(&instant))?;
     let incoming_keys: Vec<String> = tagged_keys.iter().map(|k| k.record_key.clone()).collect();
     // The instant is fenced while the write looks its keys up and plans.
     let locations =
@@ -398,8 +390,17 @@ pub(super) async fn mor_upsert_batches(
     {
         let insert_batch = take_batch(&incoming, insert_indices)?;
         crate::write::ensure_partition_metadata(storage.as_ref(), partition_path, &instant).await?;
-        let prepared =
-            prepare_batches_for_write(&table.hudi_configs, &[insert_batch], &instant, file_name)?;
+        let keys: Vec<&HoodieKey> = insert_indices
+            .iter()
+            .map(|row| &tagged_keys[*row as usize])
+            .collect();
+        let prepared = vec![prepare_batch_for_write_with_keys(
+            &table.hudi_configs,
+            &insert_batch,
+            &keys,
+            &instant,
+            file_name,
+        )?];
         let base_file_path = relative_data_path(partition_path, file_name);
         insert_prepared.push((index, prepared, base_file_path));
     }
@@ -460,9 +461,18 @@ pub(super) async fn mor_upsert_batches(
         crate::write::ensure_partition_metadata(storage.as_ref(), &partition_path, &instant)
             .await?;
         let update_batch = take_batch(&incoming, &update_rows)?;
+        let keys: Vec<&HoodieKey> = update_rows
+            .iter()
+            .map(|row| &tagged_keys[*row as usize])
+            .collect();
         // Java's append handle stamps log records with the file group id.
-        let prepared =
-            prepare_batches_for_write(&table.hudi_configs, &[update_batch], &instant, &file_id)?;
+        let prepared = vec![prepare_batch_for_write_with_keys(
+            &table.hudi_configs,
+            &update_batch,
+            &keys,
+            &instant,
+            &file_id,
+        )?];
         log_plans.push(LogTaskPlan {
             partition_path,
             file_id,
@@ -755,17 +765,14 @@ async fn mor_delete_copies(
     groups: &[crate::index::CopyGroup],
     record_keys: &[&str],
 ) -> Result<WriteResult> {
-    let grouped: Vec<(MorFileLocation, Vec<HoodieKey>)> = groups
+    let grouped: Vec<(Arc<MorFileLocation>, Vec<&str>)> = groups
         .iter()
         .filter_map(|group| {
             let location = mor_location(&group.partition_path, &group.file_id, slices)?;
             let keys = group
                 .positions
                 .iter()
-                .map(|&position| HoodieKey {
-                    record_key: record_keys[position].to_string(),
-                    partition_path: location.partition_path.clone(),
-                })
+                .map(|&position| record_keys[position])
                 .collect();
             Some((location, keys))
         })
@@ -802,8 +809,8 @@ async fn mor_delete_copies(
         file_id: String,
         log_name: String,
         log_file: String,
-        location: MorFileLocation,
-        keys: std::sync::Arc<Vec<HoodieKey>>,
+        location: Arc<MorFileLocation>,
+        keys: std::sync::Arc<Vec<String>>,
     }
     let mut logs = Vec::with_capacity(grouped.len());
     let mut puts: Vec<futures::future::BoxFuture<'static, Result<()>>> =
@@ -821,20 +828,22 @@ async fn mor_delete_copies(
         let file_id = location.file_id.clone();
         let log_name = log_name(&location);
         let log_file = relative_data_path(&partition_path, &log_name);
-        let keys = std::sync::Arc::new(keys);
+        let keys: std::sync::Arc<Vec<String>> =
+            std::sync::Arc::new(keys.into_iter().map(str::to_string).collect());
         let (size_sender, size) = futures::channel::oneshot::channel();
         sizes.push(size);
-        let (put_storage, put_path, put_keys, put_instant, put_markers) = (
+        let (put_storage, put_path, put_keys, put_partition, put_instant, put_markers) = (
             storage.clone(),
             log_file.clone(),
             keys.clone(),
+            partition_path.clone(),
             instant.clone(),
             markers.clone(),
         );
         puts.push(Box::pin(async move {
-            let pairs: Vec<(String, String)> = put_keys
+            let pairs: Vec<(&str, &str)> = put_keys
                 .iter()
-                .map(|key| (key.record_key.clone(), key.partition_path.clone()))
+                .map(|key| (key.as_str(), put_partition.as_str()))
                 .collect();
             // orderingVal=0: Java commit-time / unknown-ordering fallback (not i64::MAX).
             let content = crate::write::build_delete_log_block(&put_instant, &pairs, 0)?;
@@ -887,8 +896,8 @@ async fn mor_delete_copies(
         {
             deleted += keys.len();
             record_index.extend(keys.iter().map(|key| RecordIndexEntry {
-                record_key: key.record_key.clone(),
-                partition_path: key.partition_path.clone(),
+                record_key: key.clone(),
+                partition_path: partition_path.clone(),
                 file_id: String::new(),
                 instant_time_millis,
                 is_deleted: true,

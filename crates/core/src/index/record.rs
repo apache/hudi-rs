@@ -54,35 +54,33 @@ impl HoodieIndex for RecordIndex {
         table: &Table,
         keys: &[HoodieKey],
     ) -> Result<HashMap<HoodieKey, Option<RecordLocation>>> {
-        let mut locations = keys
-            .iter()
-            .cloned()
-            .map(|key| (key, None))
-            .collect::<HashMap<_, _>>();
         if keys.is_empty() {
-            return Ok(locations);
+            return Ok(HashMap::new());
         }
 
         let storage = table.file_system_view.storage.clone();
         let record_keys: Vec<&str> = keys.iter().map(|key| key.record_key.as_str()).collect();
         let found = lookup_record_index(table, storage, &record_keys).await?;
         let timezone = timeline_timezone(&table.hudi_configs);
-        for key in keys {
-            if let Some(entry) = found.get(&key.record_key) {
-                locations.insert(
-                    key.clone(),
-                    Some(RecordLocation {
-                        file_id: entry.file_id.clone(),
-                        instant_time: epoch_millis_to_instant_in(
-                            entry.instant_time_millis,
-                            &timezone,
-                        ),
-                        partition_path: entry.partition_path.clone(),
-                    }),
-                );
-            }
-        }
-        Ok(locations)
+        // Entries written by one commit share its instant, so it is formatted
+        // once per commit rather than once per key.
+        let mut instants: HashMap<i64, String> = HashMap::new();
+        Ok(keys
+            .iter()
+            .map(|key| {
+                let location = found.get(&key.record_key).map(|entry| RecordLocation {
+                    file_id: entry.file_id.clone(),
+                    instant_time: instants
+                        .entry(entry.instant_time_millis)
+                        .or_insert_with(|| {
+                            epoch_millis_to_instant_in(entry.instant_time_millis, &timezone)
+                        })
+                        .clone(),
+                    partition_path: entry.partition_path.clone(),
+                });
+                (key.clone(), location)
+            })
+            .collect())
     }
 }
 
@@ -215,14 +213,16 @@ async fn lookup_as_of(
         RECORD_INDEX_FILE_ID_PREFIX,
         DEFAULT_RLI_NUM_FILE_GROUPS,
     )?;
-    let mut keys_by_shard: HashMap<String, Vec<String>> = HashMap::new();
+    let mut keys_of_shard = vec![Vec::new(); num_groups.max(1)];
     for key in record_keys {
-        let shard = map_record_key_to_file_group_index(key, num_groups);
-        keys_by_shard
-            .entry(record_index_file_id(shard))
-            .or_default()
-            .push((*key).to_string());
+        keys_of_shard[map_record_key_to_file_group_index(key, num_groups)].push((*key).to_string());
     }
+    let mut keys_by_shard: HashMap<String, Vec<String>> = keys_of_shard
+        .into_iter()
+        .enumerate()
+        .filter(|(_, keys)| !keys.is_empty())
+        .map(|(shard, keys)| (record_index_file_id(shard), keys))
+        .collect();
     let touched: Vec<(Arc<KeyPredicate>, Option<String>, Vec<String>)> = slices
         .into_iter()
         .filter_map(|(file_id, base, logs)| {
