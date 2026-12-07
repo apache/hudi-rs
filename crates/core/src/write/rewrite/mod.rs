@@ -720,14 +720,23 @@ pub async fn delete_keys(table: &mut Table, delete_keys: &[HoodieKey]) -> Result
         return mor_delete_keys(table, delete_keys).await;
     }
     ensure_rewrite_supported(table)?;
-    // The plan the merge plans below are built from is read with the lookup.
     let index = crate::index::for_table_checked(table).await;
-    let (copies, _) = index
-        .lookup_with_plan(
-            index.stored_copies(table, delete_keys),
-            table.plan_file_slices(&ReadOptions::new()),
-        )
-        .await?;
+    let copies = match index {
+        // The plan the merge plans below are built from is read with the
+        // lookup.
+        crate::index::TableIndex::Record(_) => {
+            index
+                .lookup_with_plan(
+                    index.stored_copies(table, delete_keys),
+                    table.plan_file_slices(&ReadOptions::new()),
+                )
+                .await?
+                .0
+        }
+        // A simple index plans the file slices itself; without a metadata
+        // table a plan beside it would only list the data files again.
+        crate::index::TableIndex::Simple(_) => index.stored_copies(table, delete_keys).await?,
+    };
     let affected_file_ids = copies
         .values()
         .flatten()
