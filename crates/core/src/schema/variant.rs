@@ -58,6 +58,52 @@ pub(crate) fn has_shredded_variant(schema: &apache_avro::Schema) -> bool {
     }
 }
 
+/// Decode each logical value once using Arrow's fully checked binary constructor.
+/// The SQL validity bitmap takes precedence over placeholder bytes in null rows.
+pub(crate) fn visit_logical_values(
+    array: &parquet::variant::VariantArray,
+    column: &str,
+    mut visit: impl FnMut(Option<parquet::variant::Variant<'_, '_>>),
+) -> crate::Result<()> {
+    use crate::error::CoreError;
+    use arrow_array::{Array, cast::AsArray};
+    let metadata = arrow_cast::cast(array.metadata_column(), &DataType::BinaryView)?;
+    let values = arrow_cast::cast(array.value_column(), &DataType::BinaryView)?;
+    let metadata = metadata.as_binary_view();
+    let values = values.as_binary_view();
+    // Adjacent rows commonly share an identical metadata dictionary. Reuse its
+    // checked representation, but validate each row's value against that dictionary.
+    let mut last_dictionary: Option<(&[u8], parquet::variant::VariantMetadata<'_>)> = None;
+    for row in 0..array.len() {
+        if array.is_null(row) {
+            visit(None);
+            continue;
+        }
+        if metadata.is_null(row) || values.is_null(row) {
+            return Err(CoreError::Schema(format!(
+                "missing Variant bytes in '{column}' at row {row}"
+            )));
+        }
+        let bytes = metadata.value(row);
+        let decoded = (|| {
+            let dict = match &last_dictionary {
+                Some((previous, dict)) if *previous == bytes => dict.clone(),
+                _ => {
+                    let dict = parquet::variant::VariantMetadata::try_new(bytes)?;
+                    last_dictionary = Some((bytes, dict.clone()));
+                    dict
+                }
+            };
+            parquet::variant::Variant::try_new_with_metadata(dict, values.value(row))
+        })();
+        let value = decoded.map_err(|e| {
+            CoreError::Schema(format!("invalid Variant '{column}' at row {row}: {e}"))
+        })?;
+        visit(Some(value));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
