@@ -131,6 +131,12 @@ pub fn stream_window_size(hudi_configs: &HudiConfigs) -> Result<u64> {
     }
 }
 
+/// A block content read larger than this is split into parts of about this
+/// size, fetched concurrently.
+pub const CONTENT_PART_SIZE: u64 = 8 * 1024 * 1024;
+/// How many parts of one content read are in flight at once.
+const CONTENT_PART_CONCURRENCY: usize = 8;
+
 /// Fetch `[offset, offset + length)` in one ranged request.
 async fn get_range(
     object_store: &Arc<dyn ObjectStore>,
@@ -231,6 +237,51 @@ impl LogBlockFetcher {
         Ok(bytes)
     }
 
+    /// Read `[offset, offset + length)` after the `prefix.len()` bytes the caller
+    /// already holds, and return the whole range as one buffer. A remainder
+    /// larger than [`CONTENT_PART_SIZE`] is read in parts of about that size,
+    /// concurrently, since one ranged GET streams at a single connection's rate.
+    pub async fn read_content_with_prefix(
+        &self,
+        offset: u64,
+        length: u64,
+        prefix: Option<Bytes>,
+    ) -> Result<Bytes> {
+        use futures::{StreamExt, TryStreamExt};
+        let have = prefix.as_ref().map_or(0, |p| p.len() as u64).min(length);
+        let start = offset + have;
+        let rest = length - have;
+        let parts: Vec<std::ops::Range<u64>> = if rest <= CONTENT_PART_SIZE * 3 / 2 {
+            std::iter::once(start..start + rest).collect()
+        } else {
+            let n = rest.div_ceil(CONTENT_PART_SIZE);
+            let size = rest.div_ceil(n);
+            (0..n)
+                .map(|i| start + i * size..(start + (i + 1) * size).min(start + rest))
+                .collect()
+        };
+        if have == 0 && parts.len() == 1 {
+            return self.read_content(start, rest).await;
+        }
+        // Parts are appended as they arrive, in order, so the peak is the whole
+        // range plus the parts in flight rather than every part and its copy.
+        let mut whole = bytes::BytesMut::with_capacity(length as usize);
+        if let Some(prefix) = prefix {
+            whole.extend_from_slice(&prefix[..have as usize]);
+        }
+        let mut fetched = futures::stream::iter(parts.into_iter().map(|r| {
+            let store = self.object_store.clone();
+            let location = self.location.clone();
+            async move { get_range(&store, &location, r.start, r.end - r.start).await }
+        }))
+        .buffered(CONTENT_PART_CONCURRENCY);
+        while let Some(part) = fetched.try_next().await? {
+            self.reads.record(1, part.len() as u64);
+            whole.extend_from_slice(&part);
+        }
+        Ok(whole.freeze())
+    }
+
     /// The file these ranges are read from, so a caller batching across blocks
     /// can group them by the file they belong to.
     pub fn location(&self) -> &ObjPath {
@@ -290,6 +341,11 @@ pub struct StorageReader {
     window_start: u64,
     /// How much to fetch per window refill. See [`stream_window_size`].
     window_size: u64,
+    /// Streaming mode: a small range fetched beside the window, so a read far
+    /// ahead of the cursor (a block's trailer) does not evict the window the
+    /// cursor comes back to. See [`StorageReader::fetch_beside`].
+    side: Bytes,
+    side_start: u64,
 }
 
 impl StorageReader {
@@ -323,6 +379,8 @@ impl StorageReader {
             window: Bytes::new(),
             window_start: 0,
             window_size: DEFAULT_STREAM_WINDOW_SIZE,
+            side: Bytes::new(),
+            side_start: 0,
         })
     }
 
@@ -346,6 +404,8 @@ impl StorageReader {
             window: Bytes::new(),
             window_start: 0,
             window_size,
+            side: Bytes::new(),
+            side_start: 0,
         }
     }
 
@@ -391,6 +451,52 @@ impl StorageReader {
         start >= self.window_start && end <= self.window_start + self.window.len() as u64
     }
 
+    /// Whether `[start, end)` lies inside the range fetched beside the window.
+    fn side_covers(&self, start: u64, end: u64) -> bool {
+        start >= self.side_start && end <= self.side_start + self.side.len() as u64
+    }
+
+    /// Fetch `[start, end)` (clamped to the file) beside the window, unless the
+    /// window or the previous side range already holds it.
+    ///
+    /// For a small read far from the cursor that the cursor then returns from,
+    /// such as a log block's trailer: reading it through the window would
+    /// replace the window with those few bytes, and the read that follows at
+    /// the old position would fetch the whole window again. The side range
+    /// holds only what was asked for and is replaced by the next one.
+    pub async fn fetch_beside(&mut self, start: u64, end: u64) -> Result<()> {
+        let end = end.min(self.file_len);
+        if self.whole.is_some()
+            || start >= end
+            || self.window_covers(start, end)
+            || self.side_covers(start, end)
+        {
+            return Ok(());
+        }
+        self.side = get_range(&self.object_store, &self.location, start, end - start).await?;
+        self.side_start = start;
+        Ok(())
+    }
+
+    /// The resident window's bytes from `start` to the window's end, if the
+    /// window holds `start`: what a streaming reader already fetched of a range
+    /// that runs past it.
+    pub fn window_from(&self, start: u64) -> Option<Bytes> {
+        if self.whole.is_some() {
+            return None;
+        }
+        let end = self.window_start + self.window.len() as u64;
+        if start < self.window_start || start >= end {
+            return None;
+        }
+        Some(self.window.slice((start - self.window_start) as usize..))
+    }
+
+    /// How much a window refill fetches.
+    pub fn window_size(&self) -> u64 {
+        self.window_size
+    }
+
     /// Whether `[start, end)` can be handed out without another request.
     ///
     /// True for a whole-file reader, and for a streaming one whose current window
@@ -402,7 +508,7 @@ impl StorageReader {
         if self.whole.is_some() {
             return end <= self.file_len;
         }
-        self.window_covers(start, end)
+        self.window_covers(start, end) || self.side_covers(start, end)
     }
 
     /// Fetch a window starting at the cursor.
@@ -452,6 +558,13 @@ impl StorageReader {
         // alone, rather than growing what the reader keeps resident to fit one
         // read. A log block's content can be larger than the window a caller
         // tuned for sweeping headers, and it has to be contiguous to decode.
+        if !self.window_covers(self.pos, end) && self.side_covers(self.pos, end) {
+            let off = (self.pos - self.side_start) as usize;
+            let bytes = self.side.slice(off..off + len as usize);
+            self.pos = end;
+            return Ok(bytes);
+        }
+
         if len > self.window_size {
             let bytes = get_range(&self.object_store, &self.location, self.pos, len).await?;
             self.pos = end;
@@ -516,6 +629,38 @@ mod tests {
         let location = ObjPath::from("data.bin");
         let meta = store.head(&location).await.unwrap();
         (store, meta, bytes, dir)
+    }
+
+    /// A content read past a held prefix returns the exact range, in order,
+    /// whether the remainder is one request or several concurrent parts.
+    #[tokio::test]
+    async fn test_read_content_with_prefix_reads_only_the_rest() {
+        let part = CONTENT_PART_SIZE as usize;
+        let len = part * 3 + 12_345;
+        let (store, meta, bytes, _dir) = make_store(len).await;
+        let offset = 777u64;
+        let cases = [
+            // (content length, held prefix, requests expected)
+            (4096u64, 0usize, 1u64),
+            (4096, 1000, 1),
+            ((part + part / 4) as u64, 100, 1),
+            ((len as u64) - offset, 0, 4),
+            ((len as u64) - offset, part / 2 + 3, 3),
+        ];
+        for (length, held, requests) in cases {
+            let fetcher = LogBlockFetcher::new(store.clone(), meta.location.clone());
+            let range = offset as usize..(offset + length) as usize;
+            let prefix =
+                (held > 0).then(|| Bytes::copy_from_slice(&bytes[range.start..range.start + held]));
+            let got = fetcher
+                .read_content_with_prefix(offset, length, prefix)
+                .await
+                .unwrap();
+            let case = format!("length {length}, prefix {held}");
+            assert!(got[..] == bytes[range], "{case}: bytes differ");
+            assert_eq!(fetcher.reads().calls(), requests, "{case}");
+            assert_eq!(fetcher.reads().bytes(), length - held as u64, "{case}");
+        }
     }
 
     /// Read the whole file in `chunk`-sized reads.

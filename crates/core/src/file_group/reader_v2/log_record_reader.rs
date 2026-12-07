@@ -525,15 +525,17 @@ impl BaseHoodieLogRecordReader {
         let hudi_configs = Arc::new(crate::config::HudiConfigs::new(
             self.reader_context.table_config.clone(),
         ));
-        // One window's worth of content may be kept from the walk across the whole
-        // scan, not per file. Blocks the walk was already holding bytes for cost no
-        // second request, but keeping them is memory, and Pass 3's budget bounds
-        // only the deferred remainder. Every walk reserves from this one budget,
-        // including the concurrent ones below, which is what keeps the content
-        // kept from the walk at one window, the bound the headers-only walk exists
-        // to buy.
+        // Content the walk already fetched may be kept across the whole scan, up to
+        // one window per concurrent walk: whole blocks that fit in the window, and
+        // the start of a larger block (its prefix), so Pass 3 reads only the rest.
+        // Kept bytes cost no second request, but they are memory that Pass 3's
+        // budget does not bound, so every walk reserves from this one budget.
+        // With a single window for the scan, only the first of a slice's large
+        // log files could keep its prefix.
         let resident_budget = Arc::new(ResidentBudget::new(
-            crate::storage::reader::stream_window_size(&hudi_configs).unwrap_or(0),
+            crate::storage::reader::stream_window_size(&hudi_configs)
+                .unwrap_or(0)
+                .saturating_mul(LOG_FILE_WALK_CONCURRENCY as u64),
         ));
         profile_once!(self.log_block_read_us, {
             // Walk headers only, out of a bounded fetch window. Passes 1 and 2
@@ -833,6 +835,18 @@ impl BaseHoodieLogRecordReader {
             let len = location.content_length;
             let file = fetcher.location();
 
+            // A block whose start the walk kept is fetched on its own, so only
+            // its remainder is read.
+            if block.resident_prefix.is_some() {
+                if !current.is_empty() {
+                    windows.push(std::mem::take(&mut current));
+                    current_bytes = 0;
+                    current_file = None;
+                }
+                windows.push(vec![idx]);
+                continue;
+            }
+
             let spans_files = current_file.is_some_and(|f| f != file);
             let over_budget = !current.is_empty() && current_bytes.saturating_add(len) > budget;
             if spans_files || over_budget {
@@ -859,11 +873,32 @@ impl BaseHoodieLogRecordReader {
     /// at a time is the same bytes and many more round trips, which is what
     /// dominates on object storage.
     async fn fetch_window(
-        blocks: &[LogBlock],
+        blocks: &mut [LogBlock],
         batch: &[usize],
         out: &mut HashMap<usize, bytes::Bytes>,
     ) -> Result<()> {
         use crate::file_group::log_file::log_block::DeferredContent;
+
+        // A block alone in its window is one that is large or whose start the
+        // walk kept: read what it lacks, in parallel parts when that is large.
+        if let [idx] = batch {
+            let block = &mut blocks[*idx];
+            let prefix = block.resident_prefix.take();
+            let Some(DeferredContent { fetcher, location }) = block.deferred_content.as_ref()
+            else {
+                return Ok(());
+            };
+            let bytes = fetcher
+                .read_content_with_prefix(
+                    location.content_position,
+                    location.content_length,
+                    prefix,
+                )
+                .await
+                .map_err(crate::error::CoreError::ReadLogFileError)?;
+            out.insert(*idx, bytes);
+            return Ok(());
+        }
 
         let Some(DeferredContent { fetcher, .. }) = blocks[batch[0]].deferred_content.as_ref()
         else {
@@ -1307,7 +1342,7 @@ mod tests {
         // regime in which the prefetch has anything to do. With a budget the walk
         // keeps both blocks' bytes, `plan_content_windows` returns nothing, and
         // this test would pass without ever calling `fetch_window`.
-        let blocks = reader.read_all_blocks_metadata_only(&mut 0).await.unwrap();
+        let mut blocks = reader.read_all_blocks_metadata_only(&mut 0).await.unwrap();
         let admitted = blocks
             .iter()
             .filter(|b| {
@@ -1322,7 +1357,7 @@ mod tests {
         let budget = crate::storage::reader::stream_window_size(&configs).unwrap();
         let mut fetched: HashMap<usize, bytes::Bytes> = HashMap::new();
         for window in BaseHoodieLogRecordReader::plan_content_windows(&blocks, budget) {
-            BaseHoodieLogRecordReader::fetch_window(&blocks, &window, &mut fetched)
+            BaseHoodieLogRecordReader::fetch_window(&mut blocks, &window, &mut fetched)
                 .await
                 .unwrap();
         }

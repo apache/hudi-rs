@@ -314,6 +314,10 @@ pub struct LogBlock {
     /// Undecoded on purpose: decoding here would cost a block the gates go on to
     /// discard, which is the property the headers-only walk exists to keep.
     pub resident_content: Option<bytes::Bytes>,
+    /// The start of the content, when the walk's fetch window held the start
+    /// but the content ran past the window. Fetching the content then reads
+    /// only what follows it. Never set together with `resident_content`.
+    pub resident_prefix: Option<bytes::Bytes>,
     pub skipped: bool,
 }
 
@@ -348,7 +352,11 @@ impl LogBlock {
         };
 
         let bytes = fetcher
-            .read_content(location.content_position, location.content_length)
+            .read_content_with_prefix(
+                location.content_position,
+                location.content_length,
+                self.resident_prefix.take(),
+            )
             .await
             .map_err(CoreError::ReadLogFileError)?;
         self.decode_fetched(decoder, bytes)
@@ -420,6 +428,7 @@ impl LogBlock {
             footer,
             deferred_content: None,
             resident_content: None,
+            resident_prefix: None,
             skipped: false,
         }
     }
@@ -440,6 +449,7 @@ impl LogBlock {
             footer: HashMap::new(),
             deferred_content: None,
             resident_content: None,
+            resident_prefix: None,
             skipped: true,
         }
     }
