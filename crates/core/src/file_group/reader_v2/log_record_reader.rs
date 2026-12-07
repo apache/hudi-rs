@@ -58,6 +58,13 @@ use futures::{StreamExt, TryStreamExt};
 /// many windows; content kept past the walk is bounded by one shared budget.
 const LOG_FILE_WALK_CONCURRENCY: usize = 4;
 
+/// [`LOG_FILE_WALK_CONCURRENCY`] for a slice of the metadata table's `files`
+/// partition. Its logs hold one commit's file listing each, so they are a few
+/// KB, and metadata compaction keeps them few (10 by default), so a plan
+/// waiting on them reads them all at once. Every other slice keeps the default
+/// bound: a record index log, for one, can hold a whole load's keys.
+const FILES_PARTITION_LOG_FILE_WALK_CONCURRENCY: usize = 16;
+
 // =========================================================================
 // Pass 1 result
 // =========================================================================
@@ -537,15 +544,22 @@ impl BaseHoodieLogRecordReader {
             // undecodable. No instant range is applied here: the gates decide,
             // rather than filtering twice with different rules.
             //
-            // The files are walked concurrently, up to LOG_FILE_WALK_CONCURRENCY at
-            // a time, so a slice's log GETs overlap instead of queueing;
-            // `buffered` returns the walks in file order whatever order they
-            // finish in, so the gates see the blocks in log order. Each walk
-            // holds one fetch window while it runs, so the transient memory is up
-            // to that many windows; what is kept past the walk stays within the
-            // one shared budget.
+            // The files are walked concurrently, up to `concurrency` at a time, so
+            // a slice's log GETs overlap instead of queueing; `buffered` returns
+            // the walks in file order whatever order they finish in, so the gates
+            // see the blocks in log order. Each walk holds one fetch window while
+            // it runs, so the transient memory is up to that many windows; what
+            // is kept past the walk stays within the one shared budget.
             let paths = self.log_file_paths.clone();
             let storage = self.storage.clone();
+            let files_partition =
+                crate::util::path::is_metadata_table_path(storage.base_url.path())
+                    && paths.iter().all(|path| path.starts_with("files/"));
+            let concurrency = if files_partition {
+                FILES_PARTITION_LOG_FILE_WALK_CONCURRENCY
+            } else {
+                LOG_FILE_WALK_CONCURRENCY
+            };
             let walks = paths.into_iter().map(|path: String| {
                 let hudi_configs = hudi_configs.clone();
                 let storage = storage.clone();
@@ -568,7 +582,7 @@ impl BaseHoodieLogRecordReader {
                 }
             });
             let walked: Vec<Vec<LogBlock>> = futures::stream::iter(walks)
-                .buffered(LOG_FILE_WALK_CONCURRENCY)
+                .buffered(concurrency)
                 .try_collect()
                 .await?;
             for blocks in walked {
@@ -1048,6 +1062,15 @@ impl BaseHoodieLogRecordReader {
 
             match block.block_type {
                 BlockType::AvroData | BlockType::ParquetData | BlockType::HfileData => {
+                    if let Some(projection) = &self.reader_context.schema_handler.variant_projection
+                        && let crate::file_group::log_file::log_block::LogBlockContent::Records(
+                            records,
+                        ) = &mut block.content
+                    {
+                        for batch in &mut records.data_batches {
+                            *batch = projection.project_batch(batch)?;
+                        }
+                    }
                     profile_add!(
                         self.merge_upsert_us,
                         self.record_buffer.process_data_block(block)

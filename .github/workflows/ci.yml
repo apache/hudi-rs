@@ -68,6 +68,11 @@ jobs:
         run: |
           apt-get update
           apt-get install -y protobuf-compiler clang libclang-dev
+      # Cargo.lock is not committed, and rust-cache hashes it into the key only
+      # when it exists. Resolving it first makes the key follow dependency
+      # releases, so main saves a cache that matches what pull requests build.
+      - name: Resolve dependencies
+        run: cargo generate-lockfile
       - name: Cache dependencies
         uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -110,6 +115,9 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
+      # Resolved before caching so the key follows dependency releases; see rust-tests.
+      - name: Resolve dependencies
+        run: cargo generate-lockfile
       - name: Cache dependencies
         uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -198,6 +206,9 @@ jobs:
           fi
           rustup toolchain install "$msrv" --profile minimal
           echo "MSRV=$msrv" >> "$GITHUB_ENV"
+      # Resolved before caching so the key follows dependency releases; see rust-tests.
+      - name: Resolve dependencies
+        run: cargo +"$MSRV" generate-lockfile
       - name: Cache dependencies
         uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -246,6 +257,9 @@ jobs:
         if: runner.os == 'macOS'
         run: brew install protobuf
 
+      # Resolved before caching so the key follows dependency releases; see rust-tests.
+      - name: Resolve dependencies
+        run: cargo generate-lockfile
       # Cache Rust dependencies and build artifacts
       - name: Cache Rust dependencies
         uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3

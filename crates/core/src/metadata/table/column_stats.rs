@@ -66,7 +66,9 @@ pub fn column_ranges_from_parquet_bytes(bytes: &[u8]) -> Result<Vec<ColumnRangeS
     ))
 }
 
-fn column_ranges_from_parquet_metadata(
+/// File-level column ranges from a Parquet footer and the Arrow schema of
+/// the file it describes.
+pub(crate) fn column_ranges_from_parquet_metadata(
     metadata: &parquet::file::metadata::ParquetMetaData,
     schema: &Schema,
 ) -> Vec<ColumnRangeStats> {
