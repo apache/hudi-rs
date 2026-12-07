@@ -31,7 +31,7 @@ use arrow_array::{ArrayRef, Scalar};
 use arrow_schema::{DataType, Field, Schema};
 
 use crate::config::table::HudiTableConfig::{KeyGeneratorClass, KeyGeneratorType, PartitionFields};
-use crate::keygen::is_timestamp_based_keygen;
+use crate::keygen::{is_timestamp_based_keygen, partition_field_specs};
 use crate::metadata::meta_field::MetaField;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -123,15 +123,40 @@ impl PartitionPruner {
         partition_schema: &Schema,
         hudi_configs: &HudiConfigs,
     ) -> Result<Self> {
+        // CustomKeyGenerator writes a `TIMESTAMP` field as its formatted timestamp
+        // (`ts_str=2024-03-01`), and nothing here reproduces that formatting, so comparing a
+        // filter's raw literal with the segment would prune partitions that hold matching
+        // rows. Such filters prune nothing and are left to row-level evaluation.
+        let deferred_fields: Vec<&str> = if is_timestamp_based_keygen(hudi_configs)? {
+            Vec::new()
+        } else {
+            partition_field_specs(hudi_configs)
+                .into_iter()
+                .filter(|spec| spec.is_timestamp())
+                .map(|spec| spec.name)
+                .collect()
+        };
+        let (deferred, prunable): (Vec<Filter>, Vec<Filter>) = and_filters
+            .iter()
+            .cloned()
+            .partition(|filter| deferred_fields.contains(&filter.field.as_str()));
+        for filter in &deferred {
+            log::debug!(
+                "Filter on `{}` will not prune any partition: the field is a CustomKeyGenerator \
+                 TIMESTAMP field, whose partition value is a formatted timestamp.",
+                filter.field
+            );
+        }
+
         // Transform filters based on key generator configuration
         let (transformed_filters, keygen_unavailable) =
-            Self::transform_filters_for_keygen(and_filters, partition_schema, hudi_configs)?;
+            Self::transform_filters_for_keygen(&prunable, partition_schema, hudi_configs)?;
 
         // A filter that does not bind to the partition schema is dropped here, which is
         // correct for a genuine data-column predicate but is also how a partition predicate
         // silently disappears when its key generator could not rewrite it. Dropping it
         // quietly then reads as a successful unfiltered scan, so record every drop.
-        let mut unapplied_filters = Vec::new();
+        let mut unapplied_filters = deferred;
         let mut and_filters: Vec<SchemableFilter> = Vec::new();
         for filter in &transformed_filters {
             match SchemableFilter::try_from((filter.clone(), partition_schema)) {
