@@ -1189,7 +1189,9 @@ mod tests {
     }
 
     fn multipart_sized_file() -> Vec<u8> {
-        (0..MULTIPART_PUT_MIN_SIZE).map(|i| (i % 251) as u8).collect()
+        (0..MULTIPART_PUT_MIN_SIZE)
+            .map(|i| (i % 251) as u8)
+            .collect()
     }
 
     /// A writer that may create objects but not start a multipart upload
@@ -1213,7 +1215,10 @@ mod tests {
             .put_file("large.bin", multipart_sized_file())
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("injected completion failure"), "{err}");
+        assert!(
+            err.to_string().contains("injected completion failure"),
+            "{err}"
+        );
         assert_eq!(store.aborts(), 1);
         assert!(storage.get_file_data("large.bin").await.is_err());
     }
