@@ -1249,7 +1249,10 @@ async fn test_compaction_during_a_delete_lookup_keeps_the_row_deleted() {
     use crate::storage::fault::BeforeRequestStore;
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap().to_string();
-    let keep = [("hoodie.keep.min.commits", "1"), ("hoodie.keep.max.commits", "1")];
+    let keep = [
+        ("hoodie.keep.min.commits", "1"),
+        ("hoodie.keep.max.commits", "1"),
+    ];
     // File listing comes from storage, so the delete lists the partition it
     // looks its keys up in.
     let mut table = Table::create(&uri)
