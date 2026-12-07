@@ -198,12 +198,20 @@ async fn requests_of<T>(
     table_type: TableTypeValue,
     commit: impl AsyncFnOnce(&mut Table) -> T,
 ) -> (T, Vec<Request>) {
+    requests_on(async |dir| written_table(dir, table_type).await, commit).await
+}
+
+/// The requests of `commit`, run on the handle `setup` writes.
+async fn requests_on<T>(
+    setup: impl AsyncFnOnce(&std::path::Path) -> Table,
+    commit: impl AsyncFnOnce(&mut Table) -> T,
+) -> (T, Vec<Request>) {
     let recording = record_all_storage_requests(DELAY);
     // A write's concurrency follows the host's cores, and with it which of
     // its requests run together, so every test runs as on sixteen.
     let _cores = fix_available_cores(16);
     let dir = tempfile::tempdir().unwrap();
-    let mut table = written_table(dir.path(), table_type).await;
+    let mut table = setup(dir.path()).await;
     // On the wall clock, two requests issued together stop overlapping when
     // the host stalls the second one for longer than the delay, as a loaded
     // CI runner does. Paused, the clock moves only while every task waits on a
@@ -595,4 +603,58 @@ async fn test_dropped_write_ends_its_write() {
         .filter(|r| r.kind == RequestKind::List && target(&r.path) == "metadata record_index")
         .count();
     assert_eq!(listed_after_drop, 2, "{requests:?}");
+}
+
+/// An append to a partition that already holds files reads those files'
+/// column_stats for the partition's stats, from the listing of the
+/// column_stats partition the write already took.
+#[tokio::test]
+async fn test_partitioned_append_requests() {
+    let setup = async |dir: &std::path::Path| {
+        let mut table = Table::create(dir.to_str().unwrap())
+            .with_table_name("t")
+            .with_record_key_fields(["id"])
+            .with_partition_fields(["city"])
+            .with_ordering_fields(["ts"])
+            .create()
+            .await
+            .unwrap();
+        // See written_table.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        table.append([batch(&ids(0..100), 1)]).await.unwrap();
+        table
+    };
+    let (_, requests) = requests_on(setup, async |table| {
+        table.append([batch(&ids(100..110), 2)]).await.unwrap()
+    })
+    .await;
+    let report = report("partitioned append", &requests);
+    assert_eq!(
+        profile(&requests),
+        expected(&[
+            ("DELETE markers", 2),
+            ("GET index definitions", 1),
+            ("GET metadata .hoodie", 1),
+            ("GET metadata column_stats", 4),
+            ("GET metadata files", 2),
+            ("HEAD data file", 1),
+            ("LIST metadata column_stats", 1),
+            ("LIST metadata files", 1),
+            ("LIST metadata partition_stats", 1),
+            ("LIST metadata record_index", 1),
+            ("LIST metadata timeline", 2),
+            ("LIST schema history", 1),
+            ("LIST timeline", 2),
+            ("PUT data file", 1),
+            ("PUT markers", 2),
+            ("PUT metadata column_stats", 2),
+            ("PUT metadata files", 1),
+            ("PUT metadata partition_stats", 1),
+            ("PUT metadata record_index", 10),
+            ("PUT metadata timeline", 3),
+            ("PUT timeline", 3),
+        ]),
+        "{report}"
+    );
+    assert_eq!(serial_round_trips(&requests), 20, "{report}");
 }

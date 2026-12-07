@@ -1274,16 +1274,27 @@ async fn compute_partition_stats_records(
             }
         }
     }
-    let valid_instants = table.valid_metadata_instants_for_write().await?;
-    let existing = load_column_stats_records(
-        table.file_system_view.storage.clone(),
-        table.hudi_configs.clone(),
-        &wanted,
-        &valid_instants,
-        None,
-        1,
-    )
-    .await?;
+    let existing = if wanted.is_empty() {
+        HashMap::new()
+    } else {
+        // From the listing the column_stats update of this write routes by.
+        let partition = MetadataPartitionType::ColumnStats.partition_name();
+        let ((slices, _), valid_instants) = futures::try_join!(
+            mdt_partition_latest_slices_for_write(table, partition),
+            table.valid_metadata_instants_for_write()
+        )?;
+        let (base_paths, log_paths) = base_and_log_paths(slices);
+        read_column_stats_records(
+            table.file_system_view.storage.clone(),
+            table.hudi_configs.clone(),
+            &wanted,
+            &valid_instants,
+            1,
+            base_paths,
+            log_paths,
+        )
+        .await?
+    };
 
     // Ranges per (partition, file): this commit's in-memory ranges + survivors.
     let mut ranges: BTreeMap<String, BTreeMap<String, Vec<ColumnRangeStats>>> = BTreeMap::new();
@@ -1664,6 +1675,29 @@ pub(crate) async fn load_column_stats_records(
         return Ok(HashMap::new());
     }
     let (base_paths, log_paths) = column_stats_slices(storage.as_ref(), mdt_timeline, None).await?;
+    read_column_stats_records(
+        storage,
+        hudi_configs,
+        wanted,
+        valid_instants,
+        log_read_concurrency,
+        base_paths,
+        log_paths,
+    )
+    .await
+}
+
+/// [`load_column_stats_records`] from the base and log files of the latest
+/// `column_stats` slices.
+async fn read_column_stats_records(
+    storage: std::sync::Arc<Storage>,
+    hudi_configs: std::sync::Arc<crate::config::HudiConfigs>,
+    wanted: &HashMap<String, (String, String)>,
+    valid_instants: &std::collections::HashSet<String>,
+    log_read_concurrency: usize,
+    base_paths: Vec<String>,
+    log_paths: Vec<String>,
+) -> Result<HashMap<String, ColumnStatsMetadata>> {
     let sorted_keys = sorted_keys(wanted);
 
     // The keys are known, so each base is looked up as soon as it is read and
@@ -1699,15 +1733,22 @@ async fn column_stats_slices(
     listed: Option<Vec<crate::storage::file_metadata::FileMetadata>>,
 ) -> Result<(Vec<String>, Vec<String>)> {
     let partition = MetadataPartitionType::ColumnStats.partition_name();
+    Ok(base_and_log_paths(
+        mdt_partition_latest_slices_fenced(storage, partition, mdt_timeline, listed).await?,
+    ))
+}
+
+/// The base files and the log files of `slices`, each in slice order.
+fn base_and_log_paths(
+    slices: Vec<(String, Option<String>, Vec<String>)>,
+) -> (Vec<String>, Vec<String>) {
     let mut base_paths = Vec::new();
     let mut log_paths = Vec::new();
-    for (_, base, logs) in
-        mdt_partition_latest_slices_fenced(storage, partition, mdt_timeline, listed).await?
-    {
+    for (_, base, logs) in slices {
         base_paths.extend(base);
         log_paths.extend(logs);
     }
-    Ok((base_paths, log_paths))
+    (base_paths, log_paths)
 }
 
 fn sorted_keys(wanted: &HashMap<String, (String, String)>) -> Vec<&str> {
