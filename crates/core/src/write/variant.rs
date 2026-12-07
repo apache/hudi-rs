@@ -38,38 +38,87 @@ pub struct AppendOptions {
     pub variant_shredding: BTreeMap<String, DataType>,
 }
 
-impl AppendOptions {
-    pub(super) fn encode(&self, batches: Vec<RecordBatch>) -> Result<Vec<RecordBatch>> {
-        if self.variant_shredding.is_empty() {
-            return Ok(batches);
+// Accept only targets that the Arrow writer maps to a Parquet Variant shredded type.
+// In particular, FixedSizeBinary(16) would lack the required UUID annotation.
+fn validate_shredding_target(name: &str, target: &DataType) -> Result<()> {
+    use arrow_schema::TimeUnit::{Microsecond, Nanosecond};
+    match target {
+        DataType::Struct(fields) if fields.is_empty() => Err(CoreError::Schema(format!(
+            "Variant shredding target for '{name}' contains an empty struct"
+        ))),
+        DataType::Struct(fields) => fields
+            .iter()
+            .try_for_each(|f| validate_shredding_target(name, f.data_type())),
+        DataType::List(f)
+        | DataType::LargeList(f)
+        | DataType::ListView(f)
+        | DataType::LargeListView(f)
+        | DataType::FixedSizeList(f, _) => validate_shredding_target(name, f.data_type()),
+        DataType::Boolean
+        | DataType::Int8
+        | DataType::Int16
+        | DataType::Int32
+        | DataType::Int64
+        | DataType::Float32
+        | DataType::Float64
+        | DataType::Date32
+        | DataType::Time64(Microsecond)
+        | DataType::Timestamp(Microsecond | Nanosecond, _)
+        | DataType::Utf8
+        | DataType::LargeUtf8
+        | DataType::Utf8View
+        | DataType::Binary
+        | DataType::LargeBinary
+        | DataType::BinaryView => Ok(()),
+        DataType::Decimal32(p @ 1..=arrow_schema::DECIMAL32_MAX_PRECISION, s)
+        | DataType::Decimal64(p @ 1..=arrow_schema::DECIMAL64_MAX_PRECISION, s)
+        | DataType::Decimal128(p @ 1..=arrow_schema::DECIMAL128_MAX_PRECISION, s)
+            if u8::try_from(*s).is_ok_and(|scale| scale <= *p) =>
+        {
+            Ok(())
         }
-        batches
-            .into_iter()
-            .map(|batch| {
-                let schema = batch.schema();
-                let mut fields = schema.fields().to_vec();
-                let mut columns = batch.columns().to_vec();
-                for (name, target) in &self.variant_shredding {
-                    let index = schema.index_of(name)?;
-                    let field = &fields[index];
-                    field.try_extension_type::<VariantType>()?;
-                    let array = VariantArray::try_new(columns[index].as_ref())?;
-                    let shredded = shred_variant(&array, target)?;
-                    fields[index] = Arc::new(
-                        field
-                            .as_ref()
-                            .clone()
-                            .with_data_type(shredded.data_type().clone()),
-                    );
-                    columns[index] = Arc::new(shredded.into_inner());
-                }
-                Ok(RecordBatch::try_new(
-                    Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone())),
-                    columns,
-                )?)
-            })
-            .collect()
+        _ => Err(CoreError::Schema(format!(
+            "unsupported Variant shredding target {target} for '{name}'"
+        ))),
     }
+}
+
+pub(super) fn encode_batches(
+    batches: Vec<RecordBatch>,
+    targets: &BTreeMap<String, DataType>,
+) -> Result<Vec<RecordBatch>> {
+    if targets.is_empty() {
+        return Ok(batches);
+    }
+    for (name, target) in targets {
+        validate_shredding_target(name, target)?;
+    }
+    batches
+        .into_iter()
+        .map(|batch| {
+            let schema = batch.schema();
+            let mut fields = schema.fields().to_vec();
+            let mut columns = batch.columns().to_vec();
+            for (name, target) in targets {
+                let index = schema.index_of(name)?;
+                let field = &fields[index];
+                field.try_extension_type::<VariantType>()?;
+                let array = VariantArray::try_new(columns[index].as_ref())?;
+                let shredded = shred_variant(&array, target)?;
+                fields[index] = Arc::new(
+                    field
+                        .as_ref()
+                        .clone()
+                        .with_data_type(shredded.data_type().clone()),
+                );
+                columns[index] = Arc::new(shredded.into_inner());
+            }
+            Ok(RecordBatch::try_new(
+                Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone())),
+                columns,
+            )?)
+        })
+        .collect()
 }
 
 // Validate logical input before normalization can drop a physical child or a

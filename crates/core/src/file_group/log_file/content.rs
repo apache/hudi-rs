@@ -235,9 +235,8 @@ pub struct Decoder {
     /// it is safe to evaluate before the merge. See
     /// [`Decoder::with_row_filter`].
     row_filter: Option<RowFilterBuilder>,
-    /// Schema a parquet block's columns are checked against before the row
-    /// filter is pushed. See [`Decoder::with_repair_table_schema`].
-    repair_table_schema: Option<arrow_schema::SchemaRef>,
+    /// Table schema for logical Variant reconstruction and row-filter safety. See [`Decoder::with_repair_table_schema`].
+    table_schema: Option<arrow_schema::SchemaRef>,
     /// Schema an Avro block is resolved up to, as Avro JSON. See
     /// [`Decoder::with_reader_schema`].
     reader_schema_json: Option<String>,
@@ -266,7 +265,7 @@ impl Decoder {
     }
 
     /// The schema a parquet block is read as, for deciding whether the row filter
-    /// may be pushed into it.
+    /// may be pushed into it and restoring logical Variant columns before merging.
     ///
     /// A pushed predicate sees the block's physical values. A block whose footer
     /// needs the logical timestamp repair against this schema stores values its
@@ -277,7 +276,7 @@ impl Decoder {
         mut self,
         repair_table_schema: Option<arrow_schema::SchemaRef>,
     ) -> Self {
-        self.repair_table_schema = repair_table_schema;
+        self.table_schema = repair_table_schema;
         self
     }
 
@@ -286,7 +285,7 @@ impl Decoder {
     /// reader, and that is what its test asserts.
     #[cfg(test)]
     pub(crate) fn repair_table_schema(&self) -> Option<&arrow_schema::SchemaRef> {
-        self.repair_table_schema.as_ref()
+        self.table_schema.as_ref()
     }
 
     /// Resolve Avro blocks up to this schema as they are read.
@@ -348,7 +347,7 @@ impl Decoder {
             batch_size: 1024,
             hudi_configs,
             row_filter: None,
-            repair_table_schema: None,
+            table_schema: None,
             reader_schema_json: None,
             projection: None,
             hfile_as_records: false,
@@ -680,7 +679,7 @@ impl Decoder {
         // Withheld when the block needs the logical timestamp repair, as the base
         // file read does (see `with_repair_table_schema`). That costs only the
         // pushdown, the same as a predicate that is not `mor_pk_safe`.
-        let row_filter = match (&self.row_filter, &self.repair_table_schema) {
+        let row_filter = match (&self.row_filter, &self.table_schema) {
             (Some(build), Some(table))
                 if !crate::schema::batch_evolution::schema_needs_logical_type_repair(
                     builder.schema(),
@@ -705,11 +704,37 @@ impl Decoder {
         if let Some(row_filter) = row_filter {
             builder = builder.with_row_filter(row_filter);
         }
+        // The merge compares log and base columns when retaining a prior value.
+        // Align Variant layouts while preserving columns omitted by partial updates.
+        let source = builder.schema();
+        let logical = self.table_schema.as_ref().and_then(|table| {
+            let mut fields = None;
+            for (i, field) in source.fields().iter().enumerate() {
+                if let Ok(target) = table.field_with_name(field.name())
+                    && target.has_valid_extension_type::<parquet::variant::VariantType>()
+                    && target.data_type() != field.data_type()
+                {
+                    fields.get_or_insert_with(|| source.fields().to_vec())[i] =
+                        Arc::new(target.clone().with_nullable(field.is_nullable()));
+                }
+            }
+            fields.map(|f| {
+                Arc::new(arrow_schema::Schema::new_with_metadata(
+                    f,
+                    source.metadata().clone(),
+                ))
+            })
+        });
         let parquet_reader = builder.build()?;
         let mut batches = RecordBatches::new();
         for item in parquet_reader {
             let batch = item.map_err(CoreError::ArrowError)?;
-            batches.push_data_batch(batch);
+            batches.push_data_batch(match &logical {
+                Some(target) => {
+                    crate::schema::batch_evolution::project_batch_to_schema(&batch, target)?
+                }
+                None => batch,
+            });
         }
         Ok(batches)
     }

@@ -673,7 +673,10 @@ impl Table {
         self.upsert_with(batches, UpsertOptions::default()).await
     }
 
-    /// Upsert records, optionally updating only selected columns on matched rows.
+    /// Upsert records with optional partial updates or Variant shredding.
+    ///
+    /// Variant input uses the logical unshredded Arrow type. Shredding applies
+    /// to v9 base files and Parquet log blocks written by this upsert.
     pub async fn upsert_with(
         &mut self,
         batches: impl IntoIterator<Item = RecordBatch>,

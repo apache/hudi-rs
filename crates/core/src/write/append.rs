@@ -84,7 +84,7 @@ pub async fn append_batches(
 
     crate::write::keygen::validate_keygen_inputs(&table.hudi_configs, &batches)?;
 
-    let batches = options.encode(batches)?;
+    let batches = super::variant::encode_batches(batches, &options.variant_shredding)?;
     let physical_schema = batches[0].schema();
     let layout_two = is_layout_two(table);
     let action = if table.is_mor() {
@@ -252,11 +252,12 @@ pub async fn append_batches(
     let tasks = chunk_plans
         .iter()
         .map(|plan| {
+            let batches = plan.prepared.clone();
             crate::write::parquet_file_task(
                 storage.clone(),
                 props.clone(),
                 bloom,
-                plan.prepared.clone(),
+                move || Ok(batches),
                 plan.base_file_path.clone(),
                 collect_ranges,
             )
@@ -1061,7 +1062,7 @@ fn schemas_equal_by_fields(a: &arrow_schema::Schema, b: &arrow_schema::Schema) -
         .all(|(x, y)| write_fields_match(x, y))
 }
 
-fn write_fields_match(a: &arrow_schema::Field, b: &arrow_schema::Field) -> bool {
+pub(super) fn write_fields_match(a: &arrow_schema::Field, b: &arrow_schema::Field) -> bool {
     use arrow_schema::DataType;
     use parquet::variant::VariantType;
     if a.name() != b.name() {
