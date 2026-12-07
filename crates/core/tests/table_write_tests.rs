@@ -2057,6 +2057,51 @@ async fn test_input_meta_columns_are_replaced() {
     }
 }
 
+/// A record index lookup concurrency of 0 is refused when the write checks
+/// its configs, before it requests an instant, on both table types.
+#[tokio::test]
+async fn test_upsert_rejects_zero_lookup_concurrency_before_requesting_an_instant() {
+    for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
+        let dir = tempdir().unwrap();
+        let mut table = Table::create(dir.path().to_str().unwrap())
+            .with_table_name("trips")
+            .with_table_type(table_type.clone())
+            .with_record_key_fields(["id"])
+            .with_record_index_enabled(true)
+            .create()
+            .await
+            .unwrap();
+        table
+            .append([batch(vec![("a", 1), ("b", 2)])])
+            .await
+            .unwrap();
+        let timeline_files = timeline_file_count(dir.path());
+
+        let mut table = Table::new_with_options(
+            dir.path().to_str().unwrap(),
+            [(HudiReadConfig::FileSliceReadConcurrency.as_ref(), "0")],
+        )
+        .await
+        .unwrap();
+        let err = table
+            .upsert([batch(vec![("a", 10)])])
+            .await
+            .expect_err("a lookup concurrency of 0 must be refused");
+        assert!(
+            matches!(&err, CoreError::Config(_))
+                && err
+                    .to_string()
+                    .contains(HudiReadConfig::FileSliceReadConcurrency.as_ref()),
+            "{table_type:?}: {err}"
+        );
+        assert_eq!(
+            timeline_file_count(dir.path()),
+            timeline_files,
+            "{table_type:?}"
+        );
+    }
+}
+
 /// Batches are concatenated by position, so a later batch whose columns are
 /// renamed or reordered must be rejected rather than merged.
 #[tokio::test]
