@@ -780,6 +780,7 @@ pub(crate) async fn complete_write(
 /// The metadata table partitions a write has updated, for its delta commit.
 pub(crate) struct UpdatedMetadataTable {
     stats: HashMap<String, Vec<crate::metadata::commit::HoodieWriteStat>>,
+    index_definitions: Option<metadata::IndexDefinitionsUpdate>,
     codec: crate::hfile::CompressionCodec,
     fences_metadata_commit: bool,
     fenced_with_instant: bool,
@@ -801,6 +802,7 @@ pub(crate) async fn update_metadata_table(
     // the write started.
     let codec = metadata::metadata_hfile_codec_for(table)?;
     let mut mdt_stats = HashMap::new();
+    let mut index_definitions = None;
     // A write that added files to the table has a files partition update, so
     // its metadata delta commit is fenced while the partitions are updated,
     // unless it was fenced with the data instant.
@@ -844,7 +846,7 @@ pub(crate) async fn update_metadata_table(
         };
         let column_stats = async {
             if !metadata::is_column_stats_enabled(table) || updates.column_stats.is_empty() {
-                return Ok(HashMap::new());
+                return Ok((HashMap::new(), None));
             }
             metadata::update_column_stats_partitions(
                 table,
@@ -871,7 +873,8 @@ pub(crate) async fn update_metadata_table(
             fenced?;
             Ok::<_, CoreError>((files?, record_index?, column_stats?))
         })();
-        let (files, record_index, column_stats) = updated?;
+        let (files, record_index, (column_stats, column_stats_definitions)) = updated?;
+        index_definitions = column_stats_definitions;
         if let Some(files) = files {
             mdt_stats.insert("files".to_string(), files);
         }
@@ -882,6 +885,7 @@ pub(crate) async fn update_metadata_table(
     }
     Ok(UpdatedMetadataTable {
         stats: mdt_stats,
+        index_definitions,
         codec,
         fences_metadata_commit,
         fenced_with_instant,
@@ -889,8 +893,9 @@ pub(crate) async fn update_metadata_table(
 }
 
 /// The second half of [`complete_write`], after [`update_metadata_table`]:
-/// under the lock, the metadata delta commit, the completed data instant and
-/// post-commit bookkeeping, then a reload of this handle's timeline.
+/// the index definitions, then under the lock the metadata delta commit, the
+/// completed data instant and post-commit bookkeeping, then a reload of this
+/// handle's timeline.
 pub(crate) async fn complete_updated_write(
     table: &mut crate::table::Table,
     instant: &str,
@@ -902,10 +907,19 @@ pub(crate) async fn complete_updated_write(
     let storage = table.file_system_view.storage.clone();
     let UpdatedMetadataTable {
         stats: mdt_stats,
+        index_definitions,
         codec,
         fences_metadata_commit,
         fenced_with_instant,
     } = updated;
+    if let Some(index_definitions) = index_definitions
+        && let Err(error) = index_definitions.put(storage.as_ref()).await
+    {
+        for path in written_paths {
+            let _ = storage.delete_file(path).await;
+        }
+        return Err(error);
+    }
     let lock = lock::lock_provider_for(table);
     let critical_section = lock.lock().await?;
     let metadata_commit = async {

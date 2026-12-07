@@ -381,7 +381,6 @@ async fn test_merge_on_read_delete_requests() {
         profile(&requests),
         expected(&[
             ("DELETE markers", 2),
-            ("GET index definitions", 1),
             ("GET metadata .hoodie", 1),
             ("GET metadata files", 4),
             ("GET metadata record_index", 35),
@@ -400,7 +399,7 @@ async fn test_merge_on_read_delete_requests() {
         ]),
         "{report}"
     );
-    assert_eq!(serial_round_trips(&requests), 13, "{report}");
+    assert_eq!(serial_round_trips(&requests), 16, "{report}");
 }
 
 #[tokio::test]

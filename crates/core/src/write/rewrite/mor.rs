@@ -726,11 +726,11 @@ pub(super) async fn mor_delete_keys(
             "delete requires at least one record key".to_string(),
         ));
     }
-    let (instant, fencing) = begin_deltacommit(table, "DELETE").await?;
-    // The instant is fenced while the write looks its keys up.
-    let copies =
-        planned_while_fencing(table, mor_stored_copies(table, delete_keys), fencing).await?;
-    mor_delete_copies(table, delete_keys, &copies, Some(instant)).await
+    // The keys are looked up before the instant is minted, so a compaction
+    // requested meanwhile sorts below the delete: once archival drops the
+    // delete's completion time, its log attaches to a slice by requested time.
+    let copies = mor_stored_copies(table, delete_keys).await?;
+    mor_delete_copies(table, delete_keys, &copies).await
 }
 
 /// Deletes each matched row's key only from the file group the row was read
@@ -748,17 +748,14 @@ pub(super) async fn mor_delete_rows(
         }
     }
     let keys = rows.iter().map(|(key, _)| key.clone()).collect::<Vec<_>>();
-    mor_delete_copies(table, &keys, &copies, None).await
+    mor_delete_copies(table, &keys, &copies).await
 }
 
-/// Writes one delete log block per file group holding a copy in `copies`,
-/// under `fenced` when the caller has already fenced the instant and under one
-/// it requests otherwise.
+/// Writes one delete log block per file group holding a copy in `copies`.
 async fn mor_delete_copies(
     table: &mut Table,
     delete_keys: &[HoodieKey],
     copies: &HashMap<HoodieKey, Vec<MorFileLocation>>,
-    fenced: Option<String>,
 ) -> Result<WriteResult> {
     // Each stored copy a requested key resolves to is deleted once.
     let mut grouped: HashMap<(String, String), (&MorFileLocation, Vec<HoodieKey>)> = HashMap::new();
@@ -778,16 +775,10 @@ async fn mor_delete_copies(
         }
     }
     if grouped.is_empty() {
-        if let Some(instant) = fenced {
-            abort_begun_instant(table, &instant, Action::DeltaCommit).await?;
-        }
         return Ok(WriteResult::default());
     }
 
-    let instant = match fenced {
-        Some(instant) => instant,
-        None => request_deltacommit(table, "DELETE").await?,
-    };
+    let instant = request_deltacommit(table, "DELETE").await?;
     let storage = table.file_system_view.storage.clone();
     // Markers for the delete log blocks before any data file is put.
     let mut planned_markers = Vec::new();

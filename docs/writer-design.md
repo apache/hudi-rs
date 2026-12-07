@@ -90,20 +90,23 @@ each one once and overlaps the ones that do not depend on each other:
   handle, and beside that listing opens the metadata table and lists the
   metadata partitions it reads, once each (again only when another commit
   completed while the write began). The index definitions are read while
-  the write plans. A completed instant file is read once per table handle,
-  kept once it reads as a whole Avro file, and the commit a write stores is
-  not read back.
+  an upsert or a copy-on-write delete plans. A completed instant file is
+  read once per table handle, kept once it reads as a whole Avro file, and
+  the commit a write stores is not read back.
 - A plan reads the logs of a metadata `files` partition slice all at once.
-- An upsert or a delete looks its keys up in the record index and plans its
-  file slices together, while its instant is fenced. The metadata delta
-  commit's requested and inflight files are stored with the data instant's
-  fencing, and all of them before any marker or data file.
+- An upsert, or a delete on a copy-on-write table, looks its keys up in the
+  record index and plans its file slices together, while its instant is
+  fenced. A merge-on-read delete looks its keys up first, so a compaction
+  requested meanwhile sorts below it. The metadata delta commit's requested
+  and inflight files are stored with the data instant's fencing, and all of
+  them before any marker or data file.
 - The markers are stored while the files are read and encoded; each data
   file put waits for them.
 - The metadata partitions are updated together. A merge-on-read upsert or
   delete updates them while its data files are put, once every file is
   encoded, since the updates need only the files' sizes and column ranges.
-  The completion section stores only the two completed instants.
+  The index definitions file, which every instant shares and rollback does
+  not restore, is stored only once the data files are. The completion section stores only the two completed instants.
 - Archival and metadata compaction list a timeline only on the commit that
   makes one of them due, or when another instant, such as a compaction's
   beside the write, completed after the write listed its timelines.
