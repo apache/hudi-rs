@@ -2111,10 +2111,7 @@ async fn test_mor_upsert_ignores_the_partition_value_of_a_replaced_duplicate() {
         .create()
         .await
         .unwrap();
-    table
-        .append([flagged(vec![("a", None, 1)])])
-        .await
-        .unwrap();
+    table.append([flagged(vec![("a", None, 1)])]).await.unwrap();
 
     table
         .upsert([flagged(vec![("b", Some(true), 2), ("b", None, 3)])])
@@ -2125,12 +2122,15 @@ async fn test_mor_upsert_ignores_the_partition_value_of_a_replaced_duplicate() {
         rows_by_id(&read),
         vec![("a".to_string(), 1), ("b".to_string(), 3)]
     );
+    let default_partition = |id: &str| {
+        (
+            id.to_string(),
+            "flag=__HIVE_DEFAULT_PARTITION__".to_string(),
+        )
+    };
     assert_eq!(
         meta_keys(&read),
-        vec![
-            ("a".to_string(), "flag=__HIVE_DEFAULT_PARTITION__".to_string()),
-            ("b".to_string(), "flag=__HIVE_DEFAULT_PARTITION__".to_string()),
-        ]
+        vec![default_partition("a"), default_partition("b")]
     );
 }
 
