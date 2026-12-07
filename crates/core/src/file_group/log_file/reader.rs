@@ -48,8 +48,9 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 
 /// Bytes of log-block content a scan may keep from its header walk, shared by
 /// every log file the scan walks, concurrently or not. A walk keeps a block's
-/// content only when it can reserve the block's whole length here; the rest is
-/// deferred and fetched later.
+/// content only when it can reserve the block's whole length here, or the start
+/// of a block that runs past the fetch window when it can reserve that start;
+/// the rest is deferred and fetched later.
 #[derive(Debug)]
 pub(crate) struct ResidentBudget(std::sync::atomic::AtomicU64);
 
@@ -152,8 +153,8 @@ impl LogFileReader {
     ///
     /// For callers that are measuring or exercising the walk itself rather than a
     /// scan. A scan walks every log file against one budget they all reserve
-    /// from, concurrent walks included, which is what keeps the content kept
-    /// from the walk within one window.
+    /// from, concurrent walks included, which is what bounds the content kept
+    /// from the walk.
     pub async fn read_all_blocks_metadata_only_unbounded(&mut self) -> Result<Vec<LogBlock>> {
         self.read_all_blocks_metadata_only_within(&ResidentBudget::new(u64::MAX))
             .await
@@ -627,17 +628,20 @@ impl LogFileReader {
             LogBlockContent::Empty,
             footer,
         );
+        let fetcher = match resident_prefix {
+            Some(prefix) => fetcher.clone().with_held_prefix(prefix),
+            None => fetcher.clone(),
+        };
         block.deferred_content = Some(DeferredContent {
             location: LogBlockContentLocation {
                 content_position,
                 content_length,
             },
-            fetcher: fetcher.clone(),
+            fetcher,
         });
         // Bytes already in hand short-circuit the fetch, not the checks: the
         // location above is what the decode validates the byte count against.
         block.resident_content = resident_content;
-        block.resident_prefix = resident_prefix;
         Ok(Some(block))
     }
 
@@ -885,7 +889,8 @@ mod tests {
             assert_eq!(blocks.len(), blocks_expected, "{name}");
             let decoder = Decoder::new(configs.clone());
             for block in blocks.iter_mut() {
-                assert!(block.resident_prefix.is_some(), "{name}: the head is kept");
+                let fetcher = &block.deferred_content.as_ref().unwrap().fetcher;
+                assert!(fetcher.held_prefix().is_some(), "{name}: the head is kept");
                 block.load_content(&decoder).await?;
             }
             // The file once, plus a trailer read of a sixteenth of the window per

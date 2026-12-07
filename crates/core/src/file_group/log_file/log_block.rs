@@ -314,10 +314,6 @@ pub struct LogBlock {
     /// Undecoded on purpose: decoding here would cost a block the gates go on to
     /// discard, which is the property the headers-only walk exists to keep.
     pub resident_content: Option<bytes::Bytes>,
-    /// The start of the content, when the walk's fetch window held the start
-    /// but the content ran past the window. Fetching the content then reads
-    /// only what follows it. Never set together with `resident_content`.
-    pub resident_prefix: Option<bytes::Bytes>,
     pub skipped: bool,
 }
 
@@ -325,7 +321,8 @@ pub struct LogBlock {
 #[derive(Debug, Clone)]
 pub struct DeferredContent {
     pub location: LogBlockContentLocation,
-    /// Reads this block's own content range, holding no file bytes.
+    /// Reads this block's own content range. Holds no file bytes, except the
+    /// start of the content when the walk kept it.
     pub fetcher: LogBlockFetcher,
 }
 
@@ -345,18 +342,15 @@ impl LogBlock {
         if let Some(bytes) = self.resident_content.take() {
             return self.decode_fetched(decoder, bytes);
         }
-        let Some(DeferredContent { location, fetcher }) = self.deferred_content.as_ref() else {
+        let Some(DeferredContent { location, fetcher }) = self.deferred_content.as_mut() else {
             return Err(CoreError::LogBlockError(
                 "Cannot load the content of a block that was not read headers-only".to_string(),
             ));
         };
 
+        let prefix = fetcher.take_held_prefix();
         let bytes = fetcher
-            .read_content_with_prefix(
-                location.content_position,
-                location.content_length,
-                self.resident_prefix.take(),
-            )
+            .read_content_with_prefix(location.content_position, location.content_length, prefix)
             .await
             .map_err(CoreError::ReadLogFileError)?;
         self.decode_fetched(decoder, bytes)
@@ -428,7 +422,6 @@ impl LogBlock {
             footer,
             deferred_content: None,
             resident_content: None,
-            resident_prefix: None,
             skipped: false,
         }
     }
@@ -449,7 +442,6 @@ impl LogBlock {
             footer: HashMap::new(),
             deferred_content: None,
             resident_content: None,
-            resident_prefix: None,
             skipped: true,
         }
     }

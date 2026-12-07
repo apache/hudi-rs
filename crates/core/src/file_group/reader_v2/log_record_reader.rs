@@ -526,12 +526,12 @@ impl BaseHoodieLogRecordReader {
             self.reader_context.table_config.clone(),
         ));
         // Content the walk already fetched may be kept across the whole scan, up to
-        // one window per concurrent walk: whole blocks that fit in the window, and
-        // the start of a larger block (its prefix), so Pass 3 reads only the rest.
-        // Kept bytes cost no second request, but they are memory that Pass 3's
-        // budget does not bound, so every walk reserves from this one budget.
-        // With a single window for the scan, only the first of a slice's large
-        // log files could keep its prefix.
+        // `LOG_FILE_WALK_CONCURRENCY` windows: whole blocks that fit in the window,
+        // and the start of a block that runs past it (its prefix), so Pass 3 reads
+        // only the rest. Kept bytes cost no second request, but they are memory
+        // that Pass 3's budget does not bound, so every walk reserves from this one
+        // budget. With a single window for the scan, only the first of a slice's
+        // large log files could keep its prefix.
         let resident_budget = Arc::new(ResidentBudget::new(
             crate::storage::reader::stream_window_size(&hudi_configs)
                 .unwrap_or(0)
@@ -837,7 +837,7 @@ impl BaseHoodieLogRecordReader {
 
             // A block whose start the walk kept is fetched on its own, so only
             // its remainder is read.
-            if block.resident_prefix.is_some() {
+            if fetcher.held_prefix().is_some() {
                 if !current.is_empty() {
                     windows.push(std::mem::take(&mut current));
                     current_bytes = 0;
@@ -867,6 +867,8 @@ impl BaseHoodieLogRecordReader {
     }
 
     /// Issue one batched read for `window` and record the bytes against each index.
+    /// A block alone in its window is read by itself instead, after any start the
+    /// walk kept of it.
     ///
     /// `get_ranges` coalesces ranges that sit close together, so a run of
     /// adjacent blocks costs one round trip instead of one each; reading them one
@@ -882,12 +884,12 @@ impl BaseHoodieLogRecordReader {
         // A block alone in its window is one that is large or whose start the
         // walk kept: read what it lacks, in parallel parts when that is large.
         if let [idx] = batch {
-            let block = &mut blocks[*idx];
-            let prefix = block.resident_prefix.take();
-            let Some(DeferredContent { fetcher, location }) = block.deferred_content.as_ref()
+            let Some(DeferredContent { fetcher, location }) =
+                blocks[*idx].deferred_content.as_mut()
             else {
                 return Ok(());
             };
+            let prefix = fetcher.take_held_prefix();
             let bytes = fetcher
                 .read_content_with_prefix(
                     location.content_position,
@@ -1076,6 +1078,9 @@ impl BaseHoodieLogRecordReader {
                     | BlockType::HfileData
             ) {
                 block.resident_content = None;
+                if let Some(deferred) = block.deferred_content.as_mut() {
+                    deferred.fetcher.take_held_prefix();
+                }
             }
 
             // Decode this block's content now that it is known to be admitted. A
@@ -1384,6 +1389,98 @@ mod tests {
                 "block {idx} must get exactly its own range"
             );
         }
+    }
+
+    /// A block whose start the walk kept is fetched alone and only past that
+    /// start, and comes back whole. Grouped with a neighbour, the batched read
+    /// would fetch its whole range again.
+    #[tokio::test]
+    async fn test_prefetch_reads_only_what_the_walk_did_not_keep() {
+        use crate::config::HudiConfigs;
+        use crate::storage::counting::CountingObjectStore;
+        use std::path::PathBuf;
+
+        // Two copies of a one-block fixture, each block longer than the window.
+        let dir = PathBuf::from("tests/data/log_files/valid_log_avro_data");
+        let one = std::fs::read(
+            dir.join(".ff32ab89-5ad0-4968-83b4-89a34c95d32f-0_20250316025816068.log.1_0-54-122"),
+        )
+        .unwrap();
+        let mut doubled = one.clone();
+        doubled.extend_from_slice(&one);
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("doubled.log"), &doubled).unwrap();
+        let base_url = url::Url::from_directory_path(tmp.path()).unwrap();
+        let window: u64 = 1024;
+        assert!(
+            one.len() as u64 > window,
+            "each block must outgrow the window"
+        );
+        let configs = Arc::new(HudiConfigs::new([(
+            crate::storage::reader::CONFIG_DFS_BUFFER_MAX_SIZE,
+            window.to_string(),
+        )]));
+        let (store, counts) =
+            CountingObjectStore::new(Arc::new(object_store::local::LocalFileSystem::new()));
+        let storage = Storage::new_with_object_store(base_url, store, configs.clone());
+        let mut reader = LogFileReader::new_streaming(configs, storage, "doubled.log")
+            .await
+            .unwrap();
+        let mut blocks = reader
+            .read_all_blocks_metadata_only_within(&ResidentBudget::new(u64::MAX))
+            .await
+            .unwrap();
+        let kept: Vec<u64> = blocks
+            .iter()
+            .map(|b| {
+                let fetcher = &b.deferred_content.as_ref().unwrap().fetcher;
+                fetcher.held_prefix().map_or(0, |p| p.len() as u64)
+            })
+            .collect();
+        assert_eq!(kept.len(), 2);
+        assert!(
+            kept.iter().all(|k| *k > 0),
+            "the walk keeps each block's start"
+        );
+        let walked = counts.bytes_read() as u64;
+
+        // A budget both blocks fit in, so only the kept start sends each alone.
+        let windows = BaseHoodieLogRecordReader::plan_content_windows(&blocks, u64::MAX);
+        assert_eq!(windows, vec![vec![0], vec![1]]);
+        let mut fetched: HashMap<usize, bytes::Bytes> = HashMap::new();
+        for window in windows {
+            BaseHoodieLogRecordReader::fetch_window(&mut blocks, &window, &mut fetched)
+                .await
+                .unwrap();
+        }
+
+        let mut rest = 0;
+        for (idx, block) in blocks.iter().enumerate() {
+            let loc = &block.deferred_content.as_ref().unwrap().location;
+            rest += loc.content_length - kept[idx];
+            let range =
+                loc.content_position as usize..(loc.content_position + loc.content_length) as usize;
+            assert_eq!(
+                fetched[&idx][..],
+                doubled[range],
+                "block {idx} comes back whole"
+            );
+            assert!(
+                block
+                    .deferred_content
+                    .as_ref()
+                    .unwrap()
+                    .fetcher
+                    .held_prefix()
+                    .is_none(),
+                "block {idx} gives up its start"
+            );
+        }
+        assert_eq!(
+            counts.bytes_read() as u64 - walked,
+            rest,
+            "only what the walk did not keep is read"
+        );
     }
 
     /// Create a data block with given instant time and a tag for identification.

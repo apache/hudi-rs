@@ -131,11 +131,69 @@ pub fn stream_window_size(hudi_configs: &HudiConfigs) -> Result<u64> {
     }
 }
 
-/// A block content read larger than this is split into parts of about this
-/// size, fetched concurrently.
-pub const CONTENT_PART_SIZE: u64 = 8 * 1024 * 1024;
-/// How many parts of one content read are in flight at once.
-const CONTENT_PART_CONCURRENCY: usize = 8;
+/// Size of one part of a split read. Large enough that a part's transfer time
+/// dominates its request latency, small enough that a large range spreads over
+/// several connections.
+pub(crate) const PART_SIZE: u64 = 8 * 1024 * 1024;
+
+/// Parts in flight per split read. Bounds the connections one read takes from
+/// the store's pool.
+pub(crate) const MAX_PARTS_IN_FLIGHT: usize = 8;
+
+/// Contiguous, near-equal parts of `range`, none longer than `part_size`.
+pub(crate) fn split_range(
+    range: &std::ops::Range<u64>,
+    part_size: u64,
+) -> impl Iterator<Item = std::ops::Range<u64>> + use<> {
+    let len = range.end.saturating_sub(range.start);
+    let step = len.div_ceil(len.div_ceil(part_size.max(1)).max(1)).max(1);
+    let end = range.end;
+    (range.start..end)
+        .step_by(step as usize)
+        .map(move |start| start..(start + step).min(end))
+}
+
+/// Fetch `range` into `dst`, the slice of a larger buffer that the range
+/// covers, copying the response body chunk by chunk as it arrives, so a part
+/// in flight holds no buffer of its own. A body that is not the length of
+/// `dst` fails rather than leaving its tail unwritten or writing past it.
+pub(crate) async fn fill_range(
+    object_store: &Arc<dyn ObjectStore>,
+    location: &ObjPath,
+    range: std::ops::Range<u64>,
+    mut dst: bytes::BytesMut,
+) -> Result<bytes::BytesMut> {
+    use futures::TryStreamExt;
+    let mis_sized = |returned: &dyn std::fmt::Display| {
+        Error::other(format!("read of range {range:?} returned {returned} bytes"))
+    };
+    let options = object_store::GetOptions {
+        range: Some(object_store::GetRange::Bounded(range.clone())),
+        ..Default::default()
+    };
+    let mut body = object_store
+        .get_opts(location, options)
+        .await
+        .map_err(|e| Error::other(format!("ranged object-store read failed: {e}")))?
+        .into_stream();
+    let mut written = 0;
+    while let Some(chunk) = body
+        .try_next()
+        .await
+        .map_err(|e| Error::other(format!("ranged object-store read failed: {e}")))?
+    {
+        let end = written + chunk.len();
+        let slot = dst
+            .get_mut(written..end)
+            .ok_or_else(|| mis_sized(&format!("at least {end}")))?;
+        slot.copy_from_slice(&chunk);
+        written = end;
+    }
+    if written != dst.len() {
+        return Err(mis_sized(&written));
+    }
+    Ok(dst)
+}
 
 /// Fetch `[offset, offset + length)` in one ranged request.
 async fn get_range(
@@ -158,16 +216,21 @@ async fn get_range(
 /// Reads one log block's content range without holding the file.
 ///
 /// A block that has been admitted needs its own bytes and nothing else. This
-/// carries an object-store handle and a path — no file bytes — so a block can
-/// keep one cheaply and fetch its range when it is actually read. Cloning bumps
-/// an `Arc` and copies a path.
-#[derive(Clone, Debug)]
+/// carries an object-store handle and a path, and at most the start of the
+/// block's content that the header walk already fetched, so a block can keep
+/// one cheaply and fetch its range when it is actually read. Cloning bumps
+/// reference counts and copies a path.
+#[derive(Clone)]
 pub struct LogBlockFetcher {
     object_store: Arc<dyn ObjectStore>,
     location: ObjPath,
     /// What this fetcher has actually read, shared across clones so a caller
     /// holding one clone can account for reads made through another.
     reads: Arc<FetchCounts>,
+    /// The start of the block's content that the header walk already fetched,
+    /// when the content ran past the walk's window. Set on the block's own
+    /// clone, so reading the content fetches only what follows it.
+    held_prefix: Option<Bytes>,
 }
 
 /// What a fetcher read, as opposed to what it was asked for.
@@ -216,13 +279,46 @@ impl FetchCounts {
     }
 }
 
+impl std::fmt::Debug for LogBlockFetcher {
+    // The held prefix can be a whole fetch window: its length, not its bytes.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LogBlockFetcher")
+            .field("object_store", &self.object_store)
+            .field("location", &self.location)
+            .field("reads", &self.reads)
+            .field(
+                "held_prefix_len",
+                &self.held_prefix.as_ref().map(Bytes::len),
+            )
+            .finish()
+    }
+}
+
 impl LogBlockFetcher {
     pub fn new(object_store: Arc<dyn ObjectStore>, location: ObjPath) -> Self {
         Self {
             object_store,
             location,
             reads: Arc::new(FetchCounts::default()),
+            held_prefix: None,
         }
+    }
+
+    /// This fetcher, holding `prefix` as the start of its block's content.
+    pub(crate) fn with_held_prefix(mut self, prefix: Bytes) -> Self {
+        self.held_prefix = Some(prefix);
+        self
+    }
+
+    /// The start of the block's content this fetcher holds, if any.
+    pub(crate) fn held_prefix(&self) -> Option<&Bytes> {
+        self.held_prefix.as_ref()
+    }
+
+    /// Give up the held start, so its memory goes as soon as it is used or no
+    /// longer needed.
+    pub(crate) fn take_held_prefix(&mut self) -> Option<Bytes> {
+        self.held_prefix.take()
     }
 
     /// What this fetcher has read so far.
@@ -239,9 +335,11 @@ impl LogBlockFetcher {
 
     /// Read `[offset, offset + length)` after the `prefix.len()` bytes the caller
     /// already holds, and return the whole range as one buffer. A remainder
-    /// larger than [`CONTENT_PART_SIZE`] is read in parts of about that size,
+    /// larger than [`PART_SIZE`] is read in parts of at most that size,
     /// concurrently, since one ranged GET streams at a single connection's rate.
-    pub async fn read_content_with_prefix(
+    /// Each part is written straight into its place in the one buffer, so the
+    /// peak is the range itself, whatever the number of parts.
+    pub(crate) async fn read_content_with_prefix(
         &self,
         offset: u64,
         length: u64,
@@ -251,33 +349,31 @@ impl LogBlockFetcher {
         let have = prefix.as_ref().map_or(0, |p| p.len() as u64).min(length);
         let start = offset + have;
         let rest = length - have;
-        let parts: Vec<std::ops::Range<u64>> = if rest <= CONTENT_PART_SIZE * 3 / 2 {
-            std::iter::once(start..start + rest).collect()
-        } else {
-            let n = rest.div_ceil(CONTENT_PART_SIZE);
-            let size = rest.div_ceil(n);
-            (0..n)
-                .map(|i| start + i * size..(start + (i + 1) * size).min(start + rest))
-                .collect()
-        };
-        if have == 0 && parts.len() == 1 {
+        if rest == 0 {
+            return Ok(prefix.map_or_else(Bytes::new, |p| p.slice(..have as usize)));
+        }
+        if have == 0 && rest <= PART_SIZE {
             return self.read_content(start, rest).await;
         }
-        // Parts are appended as they arrive, in order, so the peak is the whole
-        // range plus the parts in flight rather than every part and its copy.
-        let mut whole = bytes::BytesMut::with_capacity(length as usize);
+        let mut whole = bytes::BytesMut::zeroed(length as usize);
         if let Some(prefix) = prefix {
-            whole.extend_from_slice(&prefix[..have as usize]);
+            whole[..have as usize].copy_from_slice(&prefix[..have as usize]);
         }
-        let mut fetched = futures::stream::iter(parts.into_iter().map(|r| {
-            let store = self.object_store.clone();
-            let location = self.location.clone();
-            async move { get_range(&store, &location, r.start, r.end - r.start).await }
-        }))
-        .buffered(CONTENT_PART_CONCURRENCY);
-        while let Some(part) = fetched.try_next().await? {
-            self.reads.record(1, part.len() as u64);
-            whole.extend_from_slice(&part);
+        let mut tail = whole.split_off(have as usize);
+        let slots: Vec<_> = split_range(&(start..start + rest), PART_SIZE)
+            .map(|part| {
+                let slot = tail.split_to((part.end - part.start) as usize);
+                (part, slot)
+            })
+            .collect();
+        // In order, so each filled slot rejoins the one before it, which copies
+        // nothing: they were split from one allocation.
+        let mut filled = futures::stream::iter(slots)
+            .map(|(part, slot)| fill_range(&self.object_store, &self.location, part, slot))
+            .buffered(MAX_PARTS_IN_FLIGHT);
+        while let Some(slot) = filled.try_next().await? {
+            self.reads.record(1, slot.len() as u64);
+            whole.unsplit(slot);
         }
         Ok(whole.freeze())
     }
@@ -464,7 +560,7 @@ impl StorageReader {
     /// replace the window with those few bytes, and the read that follows at
     /// the old position would fetch the whole window again. The side range
     /// holds only what was asked for and is replaced by the next one.
-    pub async fn fetch_beside(&mut self, start: u64, end: u64) -> Result<()> {
+    pub(crate) async fn fetch_beside(&mut self, start: u64, end: u64) -> Result<()> {
         let end = end.min(self.file_len);
         if self.whole.is_some()
             || start >= end
@@ -481,7 +577,7 @@ impl StorageReader {
     /// The resident window's bytes from `start` to the window's end, if the
     /// window holds `start`: what a streaming reader already fetched of a range
     /// that runs past it.
-    pub fn window_from(&self, start: u64) -> Option<Bytes> {
+    pub(crate) fn window_from(&self, start: u64) -> Option<Bytes> {
         if self.whole.is_some() {
             return None;
         }
@@ -493,7 +589,7 @@ impl StorageReader {
     }
 
     /// How much a window refill fetches.
-    pub fn window_size(&self) -> u64 {
+    pub(crate) fn window_size(&self) -> u64 {
         self.window_size
     }
 
@@ -554,10 +650,7 @@ impl StorageReader {
             return Ok(bytes);
         }
 
-        // Longer than a window: fetch exactly this range and leave the window
-        // alone, rather than growing what the reader keeps resident to fit one
-        // read. A log block's content can be larger than the window a caller
-        // tuned for sweeping headers, and it has to be contiguous to decode.
+        // Held beside the window: served from there, leaving the window in place.
         if !self.window_covers(self.pos, end) && self.side_covers(self.pos, end) {
             let off = (self.pos - self.side_start) as usize;
             let bytes = self.side.slice(off..off + len as usize);
@@ -565,6 +658,10 @@ impl StorageReader {
             return Ok(bytes);
         }
 
+        // Longer than a window: fetch exactly this range and leave the window
+        // alone, rather than growing what the reader keeps resident to fit one
+        // read. A log block's content can be larger than the window a caller
+        // tuned for sweeping headers, and it has to be contiguous to decode.
         if len > self.window_size {
             let bytes = get_range(&self.object_store, &self.location, self.pos, len).await?;
             self.pos = end;
@@ -635,7 +732,7 @@ mod tests {
     /// whether the remainder is one request or several concurrent parts.
     #[tokio::test]
     async fn test_read_content_with_prefix_reads_only_the_rest() {
-        let part = CONTENT_PART_SIZE as usize;
+        let part = PART_SIZE as usize;
         let len = part * 3 + 12_345;
         let (store, meta, bytes, _dir) = make_store(len).await;
         let offset = 777u64;
@@ -643,9 +740,12 @@ mod tests {
             // (content length, held prefix, requests expected)
             (4096u64, 0usize, 1u64),
             (4096, 1000, 1),
-            ((part + part / 4) as u64, 100, 1),
+            ((part / 2) as u64, 100, 1),
+            ((part + part / 4) as u64, 100, 2),
             ((len as u64) - offset, 0, 4),
             ((len as u64) - offset, part / 2 + 3, 3),
+            // Already whole: nothing left to read.
+            (4096, 4096, 0),
         ];
         for (length, held, requests) in cases {
             let fetcher = LogBlockFetcher::new(store.clone(), meta.location.clone());

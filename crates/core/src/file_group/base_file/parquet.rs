@@ -45,6 +45,7 @@ use crate::statistics::StatisticsContainer;
 use crate::storage::ReadVolume;
 use crate::storage::error::{Result, StorageError};
 use crate::storage::file_metadata::FileMetadata;
+use crate::storage::reader::{MAX_PARTS_IN_FLIGHT, PART_SIZE, fill_range, split_range};
 use crate::storage::util::join_url_segments;
 use crate::storage::{PageSelector, Storage};
 use crate::util::concurrency::AbortOnDrop;
@@ -218,15 +219,6 @@ impl<R: AsyncFileReader> AsyncFileReader for CountingReader<R> {
     }
 }
 
-/// Size of one part of a split read. Large enough that a part's transfer time
-/// dominates its request latency, small enough that a large column chunk
-/// spreads over several connections.
-const PART_SIZE: u64 = 8 * 1024 * 1024;
-
-/// Parts in flight per call. Bounds the connections one read takes from the
-/// store's pool.
-const MAX_PARTS_IN_FLIGHT: usize = 8;
-
 /// `AsyncFileReader` wrapper that fetches large reads as concurrent ranged
 /// requests, since one connection's throughput caps a single large GET.
 ///
@@ -278,35 +270,14 @@ impl PartSource for StoreParts {
     fn fill(
         &self,
         range: Range<u64>,
-        mut dst: bytes::BytesMut,
+        dst: bytes::BytesMut,
     ) -> BoxFuture<'static, parquet::errors::Result<bytes::BytesMut>> {
         let store = self.store.clone();
         let path = self.path.clone();
         Box::pin(async move {
-            let external =
-                |e: object_store::Error| parquet::errors::ParquetError::External(Box::new(e));
-            let options = object_store::GetOptions {
-                range: Some(object_store::GetRange::Bounded(range.clone())),
-                ..Default::default()
-            };
-            let mut body = store
-                .get_opts(&path, options)
+            fill_range(&store, &path, range, dst)
                 .await
-                .map_err(external)?
-                .into_stream();
-            let mut written = 0;
-            while let Some(chunk) = body.try_next().await.map_err(external)? {
-                let end = written + chunk.len();
-                let slot = dst
-                    .get_mut(written..end)
-                    .ok_or_else(|| mis_sized_part(&range, format!("at least {end}")))?;
-                slot.copy_from_slice(&chunk);
-                written = end;
-            }
-            if written != dst.len() {
-                return Err(mis_sized_part(&range, written));
-            }
-            Ok(dst)
+                .map_err(|e| parquet::errors::ParquetError::External(Box::new(e)))
         })
     }
 }
@@ -329,16 +300,6 @@ fn coalesce(ranges: &[Range<u64>]) -> Vec<Range<u64>> {
         }
     }
     merged
-}
-
-/// Contiguous, near-equal parts of `range`, none longer than `part_size`.
-fn split(range: &Range<u64>, part_size: u64) -> impl Iterator<Item = Range<u64>> {
-    let len = range.end.saturating_sub(range.start);
-    let step = len.div_ceil(len.div_ceil(part_size.max(1)).max(1)).max(1);
-    let end = range.end;
-    (range.start..end)
-        .step_by(step as usize)
-        .map(move |start| start..(start + step).min(end))
 }
 
 impl<R: AsyncFileReader + Clone, P: PartSource> SplittingReader<R, P> {
@@ -369,7 +330,7 @@ impl<R: AsyncFileReader + Clone, P: PartSource> SplittingReader<R, P> {
         for (i, range) in merged.iter().enumerate() {
             let mut buffer =
                 bytes::BytesMut::zeroed(range.end.saturating_sub(range.start) as usize);
-            for (j, part) in split(range, self.part_size).enumerate() {
+            for (j, part) in split_range(range, self.part_size).enumerate() {
                 let slice = buffer.split_to((part.end - part.start) as usize);
                 parts.push((i, j, part, slice));
             }
