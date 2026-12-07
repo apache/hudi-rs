@@ -92,20 +92,55 @@ impl CompletedInstantFiles {
     }
 }
 
-/// Whether `bytes` are an Avro object container file whose every block reads,
-/// with at least one record, as every layout-2 instant file holds.
-fn holds_whole_avro_records(bytes: &[u8]) -> bool {
-    let Ok(reader) = apache_avro::Reader::new(bytes) else {
+/// Whether `bytes` are an Avro object container file holding at least one
+/// data block, judged without decoding it: the header parses and the file
+/// ends with the header's sync marker, which closes every block. A file read
+/// before its writer closed it stops short of that marker.
+fn ends_a_whole_avro_block(bytes: &[u8]) -> bool {
+    /// An Avro `long`: a zigzag-encoded varint.
+    fn read_long(bytes: &[u8], pos: &mut usize) -> Option<i64> {
+        let mut value: u64 = 0;
+        for shift in (0..64).step_by(7) {
+            let byte = *bytes.get(*pos)?;
+            *pos += 1;
+            value |= u64::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                return Some((value >> 1) as i64 ^ -((value & 1) as i64));
+            }
+        }
+        None
+    }
+    if !bytes.starts_with(b"Obj\x01") {
         return false;
-    };
-    let mut records = 0;
-    for record in reader {
-        if record.is_err() {
+    }
+    let mut pos = 4;
+    // The metadata map: blocks of key and value byte strings, ending with an
+    // empty block. A negative count is followed by the block's size.
+    loop {
+        let Some(count) = read_long(bytes, &mut pos) else {
+            return false;
+        };
+        if count == 0 {
+            break;
+        }
+        if count < 0 && read_long(bytes, &mut pos).is_none() {
             return false;
         }
-        records += 1;
+        for _ in 0..count.unsigned_abs() * 2 {
+            let Some(len) = read_long(bytes, &mut pos).and_then(|len| usize::try_from(len).ok())
+            else {
+                return false;
+            };
+            match pos.checked_add(len) {
+                Some(end) if end <= bytes.len() => pos = end,
+                _ => return false,
+            }
+        }
     }
-    records > 0
+    match bytes.get(pos..pos + 16) {
+        Some(sync) => bytes.len() > pos + 16 && bytes.ends_with(sync),
+        None => false,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -492,8 +527,8 @@ impl TimelineLoader {
 
     /// The contents of `instant`'s file, read from storage unless kept.
     ///
-    /// Read bytes are kept only when they hold a whole Avro record: a store
-    /// can list a file before its writer has closed it, and a short read kept
+    /// Read bytes are kept only when they end a whole Avro block: a store can
+    /// list a file before its writer has closed it, and a short read kept
     /// would be served in place of the file for as long as it is listed.
     async fn read_instant_file(&self, instant: &Instant) -> Result<Bytes> {
         let path = instant.relative_path_with_base(&self.get_timeline_dir())?;
@@ -504,7 +539,7 @@ impl TimelineLoader {
             return Ok(bytes);
         }
         let bytes = self.storage.get_file_data(path.as_str()).await?;
-        if holds_whole_avro_records(&bytes) {
+        if bytes.len() <= COMPLETED_INSTANT_FILE_MAX_SIZE && ends_a_whole_avro_block(&bytes) {
             self.completed_instants.keep(path, bytes.clone());
         }
         Ok(bytes)
