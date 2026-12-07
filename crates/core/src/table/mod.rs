@@ -117,6 +117,9 @@ pub struct Table {
     /// next plan of the same snapshot. Shared across clones and dropped by
     /// [`Table::clear_read_caches`], like the metadata-table handle.
     cached_metadata_snapshot: Arc<std::sync::Mutex<Option<Arc<MetadataSnapshot>>>>,
+    /// [`crate::write::lock::completed_write_count`] as read before the
+    /// timeline listing of the write under way, or `None` outside a write.
+    pub(crate) completed_writes_before_listing: Option<u64>,
 }
 
 /// The metadata table as a plan of the whole table read it: the handle, the
@@ -160,6 +163,7 @@ impl Clone for Table {
             cached_estimator: self.cached_estimator.clone(),
             cached_schema_history_check: self.cached_schema_history_check.clone(),
             cached_metadata_snapshot: self.cached_metadata_snapshot.clone(),
+            completed_writes_before_listing: self.completed_writes_before_listing,
         }
     }
 }
@@ -218,6 +222,15 @@ enum KeyLookup {
     Skip,
 }
 
+/// Whether a plan fills in each file's uncompressed size and row count, which
+/// it estimates from the footer of one sampled base file.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FileStats {
+    Estimate,
+    /// For a write's plan, which reads neither.
+    Skip,
+}
+
 /// The `files` partition records `files` reads, with what `stats` reads
 /// alongside them. A plan whose filters keep no file looks nothing up, so
 /// `stats` is then dropped rather than awaited.
@@ -251,6 +264,12 @@ impl Table {
                 self.new_metadata_table().await
             })
             .await
+    }
+
+    /// The metadata table handle, when this handle has opened it since
+    /// [`Self::clear_read_caches`], with its timeline as listed then.
+    pub(crate) fn opened_metadata_table(&self) -> Option<&Table> {
+        self.cached_metadata_table.get()
     }
 
     /// The metadata table with its timeline as it is in storage now: the cached
@@ -459,9 +478,18 @@ impl Table {
     pub(crate) async fn reload_timeline_for_write(&mut self) -> Result<()> {
         self.validate_for_write().await?;
         // Eager rollback of crashed writes (Java rollbackFailedWrites) before
-        // any new instant is minted.
-        crate::write::rollback::rollback_failed_writes(self).await?;
-        self.timeline.reload_completed_commits().await?;
+        // any new instant is minted. One listing of the timeline serves the
+        // search for them and, when there is none, the reload.
+        self.completed_writes_before_listing = Some(
+            crate::write::lock::completed_write_count(self)
+                .load(std::sync::atomic::Ordering::SeqCst),
+        );
+        let listed = self.timeline.list_active_timeline().await?;
+        let rolled_back =
+            crate::write::rollback::rollback_failed_writes(self, &listed.files).await?;
+        self.timeline
+            .reload_completed_commits_from((!rolled_back).then_some(listed))
+            .await?;
         self.clear_read_caches();
         Ok(())
     }
@@ -472,6 +500,7 @@ impl Table {
     /// crashed; the write's own eager rollback skips compactions the same way.
     pub(crate) async fn reload_timeline_for_compaction(&mut self) -> Result<()> {
         self.validate_for_write().await?;
+        self.completed_writes_before_listing = None;
         crate::write::rollback::rollback_pending_compactions(self).await?;
         self.timeline.reload_completed_commits().await?;
         self.clear_read_caches();
@@ -513,7 +542,9 @@ impl Table {
         else {
             return Ok(());
         };
-        let file_slices = self.get_file_slices_inner(&latest, &[], false).await?;
+        let file_slices = self
+            .get_file_slices_inner(&latest, &[], false, FileStats::Skip)
+            .await?;
         refuse_bootstrap_skeletons(&self.hudi_configs, &file_slices)
     }
 
@@ -1011,14 +1042,26 @@ impl Table {
     /// Returns [`CoreError::Unsupported`] when the read reaches a file slice whose base file is
     /// still a METADATA_ONLY bootstrap skeleton.
     pub async fn get_file_slices(&self, options: &ReadOptions) -> Result<Vec<FileSlice>> {
-        let file_slices = self.plan_file_slices(options).await?;
+        let file_slices = self
+            .plan_file_slices_with(options, FileStats::Estimate)
+            .await?;
         refuse_bootstrap_skeletons(&self.hudi_configs, &file_slices)?;
         Ok(file_slices)
     }
 
     /// [`Self::get_file_slices`] without the bootstrap skeleton refusal, for write
     /// planning: a write refuses a bootstrapped table before it fences an instant.
+    /// It leaves out the file size and row count estimates, which no write
+    /// reads, and with them the read of the sampled footer.
     pub(crate) async fn plan_file_slices(&self, options: &ReadOptions) -> Result<Vec<FileSlice>> {
+        self.plan_file_slices_with(options, FileStats::Skip).await
+    }
+
+    async fn plan_file_slices_with(
+        &self,
+        options: &ReadOptions,
+        file_stats: FileStats,
+    ) -> Result<Vec<FileSlice>> {
         let prepared = self.prepare_reader_options(options)?;
         let base_file_only = self.is_base_file_only(&prepared)?;
         match prepared.query_type()? {
@@ -1026,7 +1069,7 @@ impl Table {
                 let Some(timestamp) = prepared.end_timestamp() else {
                     return Ok(Vec::new());
                 };
-                self.get_snapshot_file_slices(&prepared, timestamp, base_file_only)
+                self.get_snapshot_file_slices(&prepared, timestamp, base_file_only, file_stats)
                     .await
             }
             QueryType::Incremental => {
@@ -1057,11 +1100,12 @@ impl Table {
         prepared: &ReadOptions,
         timestamp: &str,
         base_file_only: bool,
+        file_stats: FileStats,
     ) -> Result<Vec<FileSlice>> {
         if prepared.as_of_timestamp().is_some() {
             self.timeline.validate_timestamp_as_of(timestamp).await?;
         }
-        self.get_file_slices_inner(timestamp, &prepared.filters, base_file_only)
+        self.get_file_slices_inner(timestamp, &prepared.filters, base_file_only, file_stats)
             .await
     }
 
@@ -1070,6 +1114,7 @@ impl Table {
         timestamp: &str,
         filters: &[Filter],
         base_file_only: bool,
+        file_stats: FileStats,
     ) -> Result<Vec<FileSlice>> {
         // The schema history check lists storage on its own, so it runs while
         // the plan reads. Its refusal names the real reason a plan of such a
@@ -1082,6 +1127,7 @@ impl Table {
                 filters,
                 base_file_only,
                 KeyLookup::UseIndex,
+                file_stats,
             ))
             .await)
         })?;
@@ -1105,6 +1151,7 @@ impl Table {
         filters: &[Filter],
         base_file_only: bool,
         key_lookup: KeyLookup,
+        file_stats: FileStats,
     ) -> Result<Vec<FileSlice>> {
         // A plan of the whole table that an earlier plan of this snapshot read
         // the metadata table for reuses what it read.
@@ -1206,7 +1253,10 @@ impl Table {
         // plan reads, so it runs alongside it.
         let ((timeline_view, table_schema, partition_pruner, file_pruner, metadata), estimator) =
             futures::try_join!(plan, async {
-                Ok(self.get_or_init_estimator(timestamp).await)
+                Ok(match file_stats {
+                    FileStats::Estimate => self.get_or_init_estimator(timestamp).await,
+                    FileStats::Skip => None,
+                })
             })?;
         let metadata_listing = metadata.as_ref().map(|(snapshot, column_stats)| {
             crate::table::fs_view::MetadataListing {
@@ -1430,6 +1480,7 @@ impl Table {
             filters,
             base_file_only,
             KeyLookup::Skip,
+            FileStats::Estimate,
         ))
         .await?
         .into_iter()
@@ -1915,7 +1966,7 @@ impl Table {
         };
         let base_file_only = self.is_base_file_only(prepared)?;
         let file_slices = self
-            .get_snapshot_file_slices(prepared, timestamp, base_file_only)
+            .get_snapshot_file_slices(prepared, timestamp, base_file_only, FileStats::Estimate)
             .await?;
         refuse_bootstrap_skeletons(&self.hudi_configs, &file_slices)?;
         // The table's current schema, not the base file's: a base file written
@@ -2105,7 +2156,7 @@ impl Table {
 
         let base_file_only = self.is_base_file_only(prepared)?;
         let file_slices = self
-            .get_snapshot_file_slices(prepared, timestamp, base_file_only)
+            .get_snapshot_file_slices(prepared, timestamp, base_file_only, FileStats::Estimate)
             .await?;
         refuse_bootstrap_skeletons(&self.hudi_configs, &file_slices)?;
 

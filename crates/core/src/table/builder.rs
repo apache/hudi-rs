@@ -277,6 +277,7 @@ impl TableBuilder {
             cached_estimator: std::sync::Arc::new(tokio::sync::OnceCell::new()),
             cached_schema_history_check: std::sync::Arc::new(tokio::sync::OnceCell::new()),
             cached_metadata_snapshot: Default::default(),
+            completed_writes_before_listing: None,
         })
     }
 
@@ -793,9 +794,10 @@ mod tests {
         let files = table.read_metadata_table_files_partition_arrow(&[]).await?;
         assert!(files.num_rows() > 0);
         assert!(counts.gets() > gets_before_mdt, "metadata table reads");
-        assert!(
-            counts.heads() > after_open.1,
-            "file opens that look a size up go through the injected store"
+        assert_eq!(
+            counts.heads(),
+            after_open.1,
+            "file opens take the size the listing recorded"
         );
 
         let injected = Arc::as_ptr(&store) as *const ();
