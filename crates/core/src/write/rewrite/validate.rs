@@ -48,15 +48,7 @@ pub(super) fn ensure_set_columns_updatable(table: &Table, updates: &RecordBatch)
         .hudi_configs
         .get_or_default(crate::config::table::HudiTableConfig::PartitionFields)
         .into();
-    // A custom key generator records each field as `<name>:<type>`.
-    identity.extend(
-        partition_fields
-            .into_iter()
-            .map(|field| match field.split_once(':') {
-                Some((name, _)) => name.to_string(),
-                None => field,
-            }),
-    );
+    identity.extend(partition_fields);
     for field in updates.schema().fields() {
         if identity.iter().any(|name| name == field.name()) {
             return Err(CoreError::Write(format!(
@@ -104,14 +96,28 @@ pub(super) async fn validate_write_input(
         .is_some()
     {
         let table_schema = std::sync::Arc::new(table.get_schema().await?);
-        for batch in batches {
-            if crate::write::align_batch_to_schema(batch, &table_schema).is_none() {
-                return Err(CoreError::Schema(format!(
-                    "{verb} batch schema does not match the current table schema"
-                )));
-            }
-        }
-        return crate::write::widen_to_table_nullability(batches, &table_schema);
+        return crate::write::widen_to_table_nullability(batches, &table_schema)?
+            .into_iter()
+            .map(|batch| {
+                let aligned = crate::write::align_batch_to_schema(&batch, &table_schema)
+                    .ok_or_else(|| {
+                        CoreError::Schema(format!(
+                            "{verb} batch schema does not match the current table schema"
+                        ))
+                    })?;
+                if batch
+                    .schema()
+                    .fields()
+                    .iter()
+                    .zip(table_schema.fields())
+                    .all(|(input, target)| input.data_type() == target.data_type())
+                {
+                    Ok(batch)
+                } else {
+                    Ok(aligned)
+                }
+            })
+            .collect();
     }
     Ok(batches.to_vec())
 }
