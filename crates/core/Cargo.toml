@@ -119,6 +119,8 @@ serial_test = { workspace = true }
 # Repeated here because tests outside the spill tier use it too, and must keep
 # building in the `--no-default-features` configuration.
 tempfile = { workspace = true }
+# `test-util` pauses the runtime's clock, for tests that time requests.
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints.clippy]
 result_large_err = "allow"
