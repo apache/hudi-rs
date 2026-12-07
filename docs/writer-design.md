@@ -100,7 +100,8 @@ each one once and overlaps the ones that do not depend on each other:
 - The metadata partitions are updated together. A merge-on-read upsert or
   delete updates them while its data files are put, once every file is
   encoded, since the updates need only the files' sizes and column ranges.
-  The completion section stores only the two completed instants.
+  The index definitions file, which every instant shares and rollback does
+  not restore, is stored only once the data files are. The completion section stores only the two completed instants.
 - Archival and metadata compaction list a timeline only on the commit that
   makes one of them due, or when another instant, such as a compaction's
   beside the write, completed after the write listed its timelines.

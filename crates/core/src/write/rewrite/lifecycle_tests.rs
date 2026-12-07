@@ -1405,3 +1405,44 @@ async fn test_failed_marker_put_puts_no_data_file() {
         );
     }
 }
+
+/// A merge-on-read upsert whose markers are not stored leaves the table's
+/// index definitions as they were: every instant shares the file, so rolling
+/// the write back cannot restore it.
+#[tokio::test]
+async fn test_failed_marker_put_keeps_index_definitions() {
+    use crate::metadata::table::column_stats::COLUMN_STATS_COLUMN_LIST_KEY;
+    use crate::storage::fault::PutFault;
+    use crate::write::metadata::DEFAULT_INDEX_DEFINITION_PATH;
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let mut table = Table::create(uri)
+        .with_table_name("t")
+        .with_table_type(TableTypeValue::MergeOnRead)
+        .with_record_key_fields(["id"])
+        .with_partition_fields(["city"])
+        .with_ordering_fields(["ts"])
+        .create()
+        .await
+        .unwrap();
+    table
+        .append([batch(&[("a", "sf", 1, 10), ("b", "ny", 1, 20)])])
+        .await
+        .unwrap();
+    let definitions = dir.path().join(DEFAULT_INDEX_DEFINITION_PATH);
+    let before = std::fs::read(&definitions).unwrap();
+    // Indexing only `v` changes the column_stats definition.
+    let upsert = || batch(&[("a", "sf", 2, 11), ("c", "sf", 2, 30)]);
+    let narrowed = || Table::new_with_options(uri, [(COLUMN_STATS_COLUMN_LIST_KEY, "v")]);
+
+    let mut failing = narrowed().await.unwrap();
+    let store = fault_puts(&mut failing, PutFault::NotLanded, None, |path| {
+        path.contains(".hoodie/.temp/") && path.ends_with("/MARKERS0")
+    });
+    assert!(failing.upsert([upsert()]).await.is_err());
+    assert!(!store.is_armed(), "the faulted put was not hit");
+    assert_eq!(std::fs::read(&definitions).unwrap(), before);
+
+    narrowed().await.unwrap().upsert([upsert()]).await.unwrap();
+    assert_ne!(std::fs::read(&definitions).unwrap(), before);
+}
