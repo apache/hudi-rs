@@ -33,6 +33,7 @@ use crate::Result;
 use crate::config::HudiConfigs;
 use crate::config::read::HudiReadConfig;
 use crate::error::CoreError;
+use crate::expr::variant::VariantProjection;
 use crate::file_group::pushdown::FilterPushdown;
 use crate::file_group::reader_v2::MAX_INSTANT_TIME;
 use crate::file_group::reader_v2::engine::HoodieFileGroupReader;
@@ -75,6 +76,7 @@ pub(crate) async fn read_file_slice(
         data_schema,
         requested_schema,
         completion_gate_inputs,
+        None,
     )?;
 
     reader.read().await
@@ -97,7 +99,11 @@ pub(crate) async fn read_file_slice_stream(
     data_schema: Option<SchemaRef>,
     requested_schema: Option<SchemaRef>,
     completion_gate_inputs: Option<Arc<CompletionGateInputs>>,
-) -> Result<futures::stream::BoxStream<'static, Result<RecordBatch>>> {
+    scalar: Option<Arc<VariantProjection>>,
+) -> Result<(
+    futures::stream::BoxStream<'static, Result<RecordBatch>>,
+    bool,
+)> {
     let mut reader = build_reader(
         hudi_configs,
         storage,
@@ -109,9 +115,11 @@ pub(crate) async fn read_file_slice_stream(
         data_schema,
         requested_schema,
         completion_gate_inputs,
+        scalar,
     )?;
 
-    reader.open_stream().await
+    let projected = reader.projects_variant_before_merge();
+    Ok((reader.open_stream().await?, projected))
 }
 
 /// Assemble the reader both entry points use, so the eager and streaming reads
@@ -128,6 +136,7 @@ fn build_reader(
     data_schema: Option<SchemaRef>,
     requested_schema: Option<SchemaRef>,
     completion_gate_inputs: Option<Arc<CompletionGateInputs>>,
+    scalar: Option<Arc<VariantProjection>>,
 ) -> Result<HoodieFileGroupReader> {
     let has_log_files = !log_file_paths.is_empty();
     let hudi_configs = with_unbounded_end_timestamp(hudi_configs);
@@ -172,6 +181,9 @@ fn build_reader(
         use_record_position: context.should_merge_use_record_position,
         ..ReaderParameters::default()
     };
+
+    context.schema_handler.variant_projection =
+        scalar.filter(|projection| context.can_project_variant(&projection.column));
 
     HoodieFileGroupReader::new(
         Arc::new(context),

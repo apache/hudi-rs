@@ -274,6 +274,28 @@ impl std::fmt::Debug for ReaderContext {
 }
 
 impl ReaderContext {
+    // Value-dependent merge rules must see the original Variant, including its nullness.
+    pub(crate) fn can_project_variant(&self, column: &str) -> bool {
+        let uses_column = |name: &str| {
+            name.eq_ignore_ascii_case(column)
+                || name
+                    .split_once('.')
+                    .is_some_and(|(root, _)| root.eq_ignore_ascii_case(column))
+        };
+        matches!(
+            self.merge_mode.as_str(),
+            "COMMIT_TIME_ORDERING" | "EVENT_TIME_ORDERING"
+        ) && self.partial_update_rules() == (None, false)
+            && !self
+                .record_key_fields()
+                .iter()
+                .chain(self.ordering_field_names())
+                .any(|name| uses_column(name))
+            && !super::delete_context::DeleteContext::from_props(&self.table_config)
+                .custom_delete_marker
+                .is_some_and(|(name, _)| uses_column(&name))
+    }
+
     /// Get the record context for record-level operations.
     ///
     /// Mirrors Java's `HoodieReaderContext.getRecordContext()`.
