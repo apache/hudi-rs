@@ -121,8 +121,9 @@ impl BloomFilter {
             BloomFilterType::Simple => 0,
             BloomFilterType::DynamicV0 => self.active_row(),
         };
-        for position in self.positions(key) {
-            self.rows[row][position / 8] |= 1 << (position % 8);
+        let bits = &mut self.rows[row];
+        for position in Self::positions(key, self.vector_size, self.num_hashes) {
+            bits[position / 8] |= 1 << (position % 8);
         }
         self.current_row_keys = self.current_row_keys.wrapping_add(1);
     }
@@ -148,19 +149,21 @@ impl BloomFilter {
     }
 
     /// Java's `HashFunction#hash`: each murmur hash seeds the next.
-    fn positions(&self, key: &[u8]) -> Vec<usize> {
+    fn positions(
+        key: &[u8],
+        vector_size: i32,
+        num_hashes: i32,
+    ) -> impl Iterator<Item = usize> + '_ {
         let mut seed = 0;
-        (0..self.num_hashes)
-            .map(|_| {
-                seed = murmur_hash(key, seed);
-                (seed % self.vector_size).unsigned_abs() as usize
-            })
-            .collect()
+        (0..num_hashes).map(move |_| {
+            seed = murmur_hash(key, seed);
+            (seed % vector_size).unsigned_abs() as usize
+        })
     }
 
     #[cfg(test)]
     pub(crate) fn might_contain(&self, key: &[u8]) -> bool {
-        let positions = self.positions(key);
+        let positions: Vec<_> = Self::positions(key, self.vector_size, self.num_hashes).collect();
         self.rows.iter().any(|row| {
             positions
                 .iter()
