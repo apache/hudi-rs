@@ -656,7 +656,7 @@ async fn test_rollback_deletes_orphan_mdt_logs_of_incomplete_mdt_commit() {
     }
 }
 
-/// A metadata update that fails while another partition's put is in flight
+/// A metadata update that fails while another metadata log put is in flight
 /// waits for that put before the write reports the failure. Dropped, the put
 /// can land after the next write's rollback has listed what to remove, and
 /// stay behind as a log of an instant with no metadata commit.
@@ -665,14 +665,36 @@ async fn test_failed_metadata_update_leaves_no_put_in_flight() {
     use crate::storage::fault::{FaultyPutStore, LateLandingPutStore, PutFault};
     const LANDS_AFTER: std::time::Duration = std::time::Duration::from_millis(300);
 
-    // Each case delays one put and fails a sibling that runs beside it.
-    type Case = (&'static str, fn(&str) -> bool, fn(&str) -> bool);
-    let cases: [Case; 1] = [(
-        "files log beside a failed record index log",
-        |path| path.contains(".hoodie/metadata/files/") && path.contains(".log."),
-        |path| path.contains(".hoodie/metadata/record_index/") && path.contains(".log."),
-    )];
-    for (case, lands_late, fails) in cases {
+    // Each case delays one put and fails a sibling that runs beside it, after
+    // `fails_after` when the late put would otherwise not have started yet.
+    type Case = (
+        &'static str,
+        fn(&str) -> bool,
+        fn(&str) -> bool,
+        std::time::Duration,
+    );
+    let cases: [Case; 3] = [
+        (
+            "files log beside a failed record index log",
+            |path| path.contains(".hoodie/metadata/files/") && path.contains(".log."),
+            |path| path.contains(".hoodie/metadata/record_index/") && path.contains(".log."),
+            std::time::Duration::ZERO,
+        ),
+        (
+            "column_stats log beside a failed partition_stats log",
+            |path| path.contains(".hoodie/metadata/column_stats/") && path.contains(".log."),
+            |path| path.contains(".hoodie/metadata/partition_stats/") && path.contains(".log."),
+            std::time::Duration::ZERO,
+        ),
+        // Keys `a` and `c` route to record index shards 7 and 9.
+        (
+            "record index shard log beside a failed shard log",
+            |path| path.contains("/.record-index-0009-0_") && path.contains(".log."),
+            |path| path.contains("/.record-index-0007-0_") && path.contains(".log."),
+            std::time::Duration::from_millis(50),
+        ),
+    ];
+    for (case, lands_late, fails, fails_after) in cases {
         let dir = tempfile::tempdir().unwrap();
         let uri = dir.path().to_str().unwrap();
         let mut table = Table::create(uri)
@@ -694,16 +716,28 @@ async fn test_failed_metadata_update_leaves_no_put_in_flight() {
         });
         let store =
             FaultyPutStore::new_for_any_put(late, PutFault::NotLanded, move |p| fails(p.as_ref()));
+        let outer: std::sync::Arc<dyn object_store::ObjectStore> = if fails_after.is_zero() {
+            store.clone()
+        } else {
+            LateLandingPutStore::new(store.clone(), fails_after, move |p| fails(p.as_ref()))
+        };
         table.file_system_view.storage = crate::storage::Storage::new_with_object_store(
             storage.base_url.as_ref().clone(),
-            store.clone(),
+            outer,
             storage.hudi_configs.clone(),
         );
+        let before = mdt_log_files(dir.path());
         let result = table
             .upsert([batch(&[("a", "sf", 2, 11), ("c", "ny", 2, 30)])])
             .await;
         assert!(result.is_err(), "{case}: the faulted PUT must surface");
         assert!(!store.is_armed(), "{case}: the faulted PUT was not hit");
+        assert!(
+            mdt_log_files(dir.path())
+                .iter()
+                .any(|path| !before.contains(path) && lands_late(&path.to_string_lossy())),
+            "{case}: the write failed before the late put landed"
+        );
 
         // The retry rolls the failed write back at once.
         let mut fresh = Table::new(uri).await.unwrap();
