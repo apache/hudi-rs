@@ -17,7 +17,8 @@
  * under the License.
  */
 
-//! Object stores that fail chosen puts, deletes or multipart uploads.
+//! Object stores that fail chosen puts, deletes or multipart uploads, or act
+//! before a put.
 //!
 //! Test-only. It models the ambiguous outcomes of a cloud PUT: the request
 //! times out after the object landed, or a retried `If-None-Match` request
@@ -364,6 +365,97 @@ impl ObjectStore for LateLandingPutStore {
             store: "LateLandingPutStore",
             source: e.into(),
         })?
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &Path,
+        opts: PutMultipartOptions,
+    ) -> Result<Box<dyn MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
+        self.inner.get_opts(location, options).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, Result<Path>>,
+    ) -> BoxStream<'static, Result<Path>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+/// Wraps a store and, before the first put the predicate matches goes out,
+/// runs a task to completion: another handle acting while a write is under
+/// way.
+pub(crate) struct BeforePutStore {
+    inner: Arc<dyn ObjectStore>,
+    matches: Box<dyn Fn(&Path) -> bool + Send + Sync>,
+    task: std::sync::Mutex<Option<futures::future::BoxFuture<'static, ()>>>,
+}
+
+impl BeforePutStore {
+    pub(crate) fn new(
+        inner: Arc<dyn ObjectStore>,
+        matches: impl Fn(&Path) -> bool + Send + Sync + 'static,
+        task: futures::future::BoxFuture<'static, ()>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            matches: Box::new(matches),
+            task: std::sync::Mutex::new(Some(task)),
+        })
+    }
+
+    /// Whether the task is still waiting for a matching put.
+    pub(crate) fn is_armed(&self) -> bool {
+        self.task.lock().unwrap().is_some()
+    }
+}
+
+impl std::fmt::Debug for BeforePutStore {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BeforePutStore").finish_non_exhaustive()
+    }
+}
+
+impl Display for BeforePutStore {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(f, "BeforePutStore({})", self.inner)
+    }
+}
+
+#[async_trait]
+impl ObjectStore for BeforePutStore {
+    async fn put_opts(
+        &self,
+        location: &Path,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> Result<PutResult> {
+        let task = if (self.matches)(location) {
+            self.task.lock().unwrap().take()
+        } else {
+            None
+        };
+        if let Some(task) = task {
+            task.await;
+        }
+        self.inner.put_opts(location, payload, opts).await
     }
 
     async fn put_multipart_opts(

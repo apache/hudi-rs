@@ -928,3 +928,231 @@ async fn test_rollback_fence_delete_failure_fails_the_write() {
     assert_eq!(completed_rollbacks(&timeline), 1);
     assert_eq!(rows(&Table::new(uri).await.unwrap()).await, 2);
 }
+
+/// A merge-on-read delete across many file groups holds no more encoded delete
+/// log blocks than the write task parallelism, and a failed log put still
+/// removes the delete logs that landed.
+#[tokio::test]
+async fn test_mor_delete_holds_at_most_parallelism_encoded_logs() {
+    use super::mor::encoded_delete_logs;
+    use crate::storage::fault::{FaultyPutStore, PutFault};
+    const GROUPS: usize = 8;
+
+    let cities: Vec<String> = (0..GROUPS).map(|i| format!("c{i}")).collect();
+    let keys: Vec<String> = (0..GROUPS).map(|i| format!("k{i}")).collect();
+    let rows_in = |ts: i64| -> Vec<(&str, &str, i64, i64)> {
+        (0..GROUPS)
+            .map(|i| (keys[i].as_str(), cities[i].as_str(), ts, i as i64))
+            .collect()
+    };
+    fn data_logs(dir: &std::path::Path) -> usize {
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| !path.ends_with(".hoodie"))
+            .map(|path| match path.is_dir() {
+                true => data_logs(&path),
+                false => path.to_string_lossy().contains(".log.") as usize,
+            })
+            .sum()
+    }
+    // Hold at most the parallelism, then fail one put with the rest drained.
+    for (parallelism, fail) in [(1, false), (3, false), (1, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        Table::create(uri)
+            .with_table_name("t")
+            .with_table_type(TableTypeValue::MergeOnRead)
+            .with_record_key_fields(["id"])
+            .with_partition_fields(["city"])
+            .with_ordering_fields(["ts"])
+            .create()
+            .await
+            .unwrap()
+            .append([batch(&rows_in(1))])
+            .await
+            .unwrap();
+        let mut table = Table::new_with_options(
+            uri,
+            [("hoodie.write.task.parallelism", parallelism.to_string())],
+        )
+        .await
+        .unwrap();
+        let store = if fail {
+            let storage = table.file_system_view.storage.clone();
+            let store = FaultyPutStore::new_for_any_put(
+                storage.object_store.clone(),
+                PutFault::NotLanded,
+                |path| path.as_ref().contains("c3/") && path.as_ref().contains(".log."),
+            );
+            table.file_system_view.storage = crate::storage::Storage::new_with_object_store(
+                storage.base_url.as_ref().clone(),
+                store.clone(),
+                storage.hudi_configs.clone(),
+            );
+            Some(store)
+        } else {
+            None
+        };
+        let logs_before = data_logs(dir.path());
+        encoded_delete_logs::take_peak();
+        let keys = (0..GROUPS).map(|i| crate::index::HoodieKey {
+            record_key: keys[i].clone(),
+            partition_path: format!("city={}", cities[i]),
+        });
+        let result = table.delete_keys(keys).await;
+        let peak = encoded_delete_logs::take_peak();
+        assert!(
+            (1..=parallelism).contains(&peak),
+            "parallelism {parallelism}: {peak} encoded logs held at once"
+        );
+        match store {
+            None => {
+                assert_eq!(result.unwrap().num_deletes, GROUPS);
+                assert_eq!(data_logs(dir.path()), logs_before + GROUPS);
+                assert_eq!(rows(&Table::new(uri).await.unwrap()).await, 0);
+            }
+            Some(store) => {
+                assert!(result.is_err(), "the failed delete log put must surface");
+                assert!(!store.is_armed(), "the delete log put was not faulted");
+                assert_eq!(
+                    data_logs(dir.path()),
+                    logs_before,
+                    "landed delete logs remain"
+                );
+            }
+        }
+    }
+}
+
+/// A compaction that completes while a merge-on-read write is under way is
+/// missing from the timelines the write listed as it began, so the write
+/// lists them again to decide whether archival and metadata compaction are
+/// due.
+#[tokio::test]
+async fn test_compaction_beside_a_write_leaves_its_bookkeeping_due() {
+    use crate::storage::fault::BeforePutStore;
+    const KEEP: [(&str, &str); 2] = [
+        ("hoodie.keep.min.commits", "2"),
+        ("hoodie.keep.max.commits", "3"),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap().to_string();
+    let mut table = Table::create(&uri)
+        .with_table_name("t")
+        .with_table_type(TableTypeValue::MergeOnRead)
+        .with_record_key_fields(["id"])
+        .with_partition_fields(["city"])
+        .with_ordering_fields(["ts"])
+        .with_option(KEEP[0].0, KEEP[0].1)
+        .with_option(KEEP[1].0, KEEP[1].1)
+        .create()
+        .await
+        .unwrap();
+    table.append([batch(&[("a", "sf", 1, 10)])]).await.unwrap();
+    table.upsert([batch(&[("a", "sf", 2, 11)])]).await.unwrap();
+
+    // Completed instant files of a timeline directory, by suffix.
+    let completed = |timeline: &str, suffix: &str| -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir.path().join(timeline))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+            .filter(|name| name.ends_with(suffix) && name.contains('_'))
+            .collect();
+        names.sort();
+        names
+    };
+    const MDT: &str = ".hoodie/metadata/.hoodie/timeline";
+    let mdt_compactions = completed(MDT, ".commit").len();
+    let latest_mdt_compaction = completed(MDT, ".commit").pop().unwrap_or_default();
+    let mdt_delta_commits = completed(MDT, ".deltacommit")
+        .into_iter()
+        .filter(|name| *name > latest_mdt_compaction)
+        .count();
+
+    // The data compaction and this write each add a metadata delta commit,
+    // which brings the metadata table to its threshold.
+    let threshold = (mdt_delta_commits + 2).to_string();
+    let mut options = KEEP.map(|(k, v)| (k.to_string(), v.to_string())).to_vec();
+    options.push((
+        "hoodie.metadata.compact.max.delta.commits".to_string(),
+        threshold,
+    ));
+    let mut writer = Table::new_with_options(&uri, options).await.unwrap();
+    let compaction_uri = uri.clone();
+    let compaction = Box::pin(async move {
+        let mut compactor = Table::new(&compaction_uri).await.unwrap();
+        assert!(compactor.compact().await.unwrap().requested_time.is_some());
+    });
+    let storage = writer.file_system_view.storage.clone();
+    let store = BeforePutStore::new(
+        storage.object_store.clone(),
+        |path| !path.as_ref().contains("/.hoodie/"),
+        compaction,
+    );
+    writer.file_system_view.storage = crate::storage::Storage::new_with_object_store(
+        storage.base_url.as_ref().clone(),
+        store.clone(),
+        storage.hudi_configs.clone(),
+    );
+    writer.upsert([batch(&[("b", "ny", 3, 30)])]).await.unwrap();
+    assert!(!store.is_armed(), "the compaction did not run");
+
+    let data_commits = [".commit", ".deltacommit"]
+        .iter()
+        .map(|suffix| completed(".hoodie/timeline", suffix).len())
+        .sum::<usize>();
+    assert!(
+        data_commits <= 3,
+        "{data_commits} active commits, keep.max=3"
+    );
+    assert_eq!(
+        completed(MDT, ".commit").len(),
+        mdt_compactions + 1,
+        "the metadata table was not compacted at its threshold"
+    );
+    assert_eq!(rows(&Table::new(&uri).await.unwrap()).await, 2);
+}
+
+/// The completed write count read while a commit file is being put differs
+/// from the count once that put has landed, so a write that read it then, and
+/// listed the timeline before the commit landed, does not take its listing as
+/// complete.
+#[tokio::test]
+async fn test_completed_write_count_moves_past_a_commit_put() {
+    use crate::storage::fault::BeforePutStore;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let mut table = Table::create(dir.path().to_str().unwrap())
+        .with_table_name("t")
+        .with_record_key_fields(["id"])
+        .with_partition_fields(["city"])
+        .with_ordering_fields(["ts"])
+        .create()
+        .await
+        .unwrap();
+    table.append([batch(&[("a", "sf", 1, 10)])]).await.unwrap();
+
+    let count = crate::write::lock::completed_write_count(&table);
+    let during_put = Arc::new(AtomicU64::new(u64::MAX));
+    let (count_in_put, seen) = (count.clone(), during_put.clone());
+    let storage = table.file_system_view.storage.clone();
+    let store = BeforePutStore::new(
+        storage.object_store.clone(),
+        |path| path.as_ref().contains("/.hoodie/timeline/") && path.as_ref().ends_with(".commit"),
+        Box::pin(async move { seen.store(count_in_put.load(Ordering::SeqCst), Ordering::SeqCst) }),
+    );
+    table.file_system_view.storage = crate::storage::Storage::new_with_object_store(
+        storage.base_url.as_ref().clone(),
+        store.clone(),
+        storage.hudi_configs.clone(),
+    );
+    table.append([batch(&[("b", "sf", 2, 20)])]).await.unwrap();
+    assert!(!store.is_armed(), "the commit put was not reached");
+    assert_ne!(
+        during_put.load(Ordering::SeqCst),
+        count.load(Ordering::SeqCst)
+    );
+}
