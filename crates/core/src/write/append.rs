@@ -686,9 +686,26 @@ pub(crate) fn max_records_per_file(table: &Table) -> usize {
     ((max_file_size / record_size) as usize).max(1)
 }
 
+/// The parquet codec `hoodie.parquet.compression.codec` names, zstd when it
+/// is unset or unrecognized.
+///
+/// The default is zstd rather than Java's gzip, at level 1: a rewrite encodes
+/// every row of the file groups it touches, and level 1 compresses nearly as
+/// tightly as level 3 for much less CPU.
+fn parquet_compression(codec: Option<&str>) -> parquet::basic::Compression {
+    use parquet::basic::{Compression, GzipLevel, ZstdLevel};
+    match codec.unwrap_or("zstd").to_ascii_lowercase().as_str() {
+        "uncompressed" | "none" => Compression::UNCOMPRESSED,
+        "snappy" => Compression::SNAPPY,
+        "gzip" | "gz" => Compression::GZIP(GzipLevel::try_new(6).unwrap_or_default()),
+        "lz4" => Compression::LZ4,
+        "brotli" => Compression::BROTLI(Default::default()),
+        _ => Compression::ZSTD(ZstdLevel::try_new(1).unwrap_or_default()),
+    }
+}
+
 /// Parquet `WriterProperties` resolved from `hoodie.parquet.*` configs.
 pub(crate) fn parquet_writer_props(table: &Table) -> parquet::file::properties::WriterProperties {
-    use parquet::basic::{Compression, GzipLevel, ZstdLevel};
     use parquet::file::properties::WriterProperties;
 
     let options = table.hudi_configs.as_options();
@@ -713,19 +730,11 @@ pub(crate) fn parquet_writer_props(table: &Table) -> parquet::file::properties::
         .get("hoodie.parquet.dictionary.enabled")
         .map(|v| v.eq_ignore_ascii_case("true"))
         .unwrap_or(true);
-    let codec = options
-        .get("hoodie.parquet.compression.codec")
-        .map(|s| s.as_str())
-        .unwrap_or("zstd");
-    let compression = match codec.to_ascii_lowercase().as_str() {
-        "uncompressed" | "none" => Compression::UNCOMPRESSED,
-        "snappy" => Compression::SNAPPY,
-        "gzip" | "gz" => Compression::GZIP(GzipLevel::try_new(6).unwrap_or_default()),
-        "lz4" => Compression::LZ4,
-        "brotli" => Compression::BROTLI(Default::default()),
-        // Default zstd — intentional vs Java's gzip; honor hoodie.parquet.compression.codec.
-        _ => Compression::ZSTD(ZstdLevel::try_new(3).unwrap_or_default()),
-    };
+    let compression = parquet_compression(
+        options
+            .get("hoodie.parquet.compression.codec")
+            .map(String::as_str),
+    );
 
     let builder = WriterProperties::builder()
         .set_compression(compression)
@@ -1741,6 +1750,24 @@ mod tests {
         assert_eq!(sizes(usize::MAX), [vec![5, 1, 6]]);
         assert!(split_into_row_groups(&[batch(0..0)?], 4).is_empty());
         Ok(())
+    }
+
+    #[test]
+    fn test_parquet_compression_defaults_to_zstd_level_1() {
+        use parquet::basic::{Compression, GzipLevel, ZstdLevel};
+        let zstd1 = Compression::ZSTD(ZstdLevel::try_new(1).unwrap());
+        assert_eq!(parquet_compression(None), zstd1);
+        assert_eq!(parquet_compression(Some("zstd")), zstd1);
+        assert_eq!(parquet_compression(Some("ZSTD")), zstd1);
+        // A named codec wins over the default.
+        assert_eq!(parquet_compression(Some("snappy")), Compression::SNAPPY);
+        assert_eq!(parquet_compression(Some("SNAPPY")), Compression::SNAPPY);
+        assert_eq!(parquet_compression(Some("none")), Compression::UNCOMPRESSED);
+        assert_eq!(
+            parquet_compression(Some("gzip")),
+            Compression::GZIP(GzipLevel::try_new(6).unwrap())
+        );
+        assert_eq!(parquet_compression(Some("lz4")), Compression::LZ4);
     }
 
     #[test]
