@@ -171,6 +171,62 @@ pub(crate) fn keys_with_partition_paths(
         .collect()
 }
 
+/// The keys a delete names by the rows of `batch`: each row's record key as an upsert of
+/// that row would store it, and its partition path when the batch carries every partition
+/// field. Without partition fields a key names its record in any partition.
+pub(crate) fn delete_keys_for_batch(
+    hudi_configs: &HudiConfigs,
+    batch: &RecordBatch,
+) -> Result<Vec<HoodieKey>> {
+    ensure_supported_key_generator(hudi_configs)?;
+    let record_key_fields = configured_record_key_fields(hudi_configs)?;
+    if record_key_fields.is_empty() {
+        return Err(CoreError::Unsupported(
+            "deleting by records requires hoodie.table.recordkey.fields".to_string(),
+        ));
+    }
+    let partition_fields: Vec<String> = hudi_configs.get_or_default(PartitionFields).into();
+    let (present, absent): (Vec<&String>, Vec<&String>) = partition_fields
+        .iter()
+        .partition(|field| batch.column_by_name(field).is_some());
+    if !present.is_empty() && !absent.is_empty() {
+        return Err(CoreError::Schema(format!(
+            "delete batch carries partition fields {present:?} but not {absent:?}; \
+             pass every partition field or none"
+        )));
+    }
+    let record_keys = encode_record_keys(hudi_configs, &record_key_fields, batch)?;
+    if present.is_empty() {
+        return Ok(record_keys
+            .into_iter()
+            .map(|record_key| HoodieKey {
+                record_key,
+                partition_path: String::new(),
+            })
+            .collect());
+    }
+    let hive_style: bool = hudi_configs.get_or_default(IsHiveStylePartitioning).into();
+    let url_encode: bool = hudi_configs
+        .get_or_default(IsPartitionPathUrlencoded)
+        .into();
+    record_keys
+        .into_iter()
+        .enumerate()
+        .map(|(row, record_key)| {
+            Ok(HoodieKey {
+                record_key,
+                partition_path: partition_path_for_row(
+                    batch,
+                    row,
+                    &partition_fields,
+                    hive_style,
+                    url_encode,
+                )?,
+            })
+        })
+        .collect()
+}
+
 fn partition_path_for_row(
     batch: &RecordBatch,
     row: usize,
@@ -554,5 +610,90 @@ mod tests {
         );
         let err = hoodie_keys_for_batch(&cfg, &b, None).unwrap_err();
         assert!(err.to_string().contains("non-empty"), "{err}");
+    }
+
+    #[test]
+    fn test_delete_keys_for_batch_partitions_all_or_none() {
+        let cfg = configs(&[
+            ("hoodie.table.recordkey.fields", "id,n"),
+            ("hoodie.table.partition.fields", "city,day"),
+            ("hoodie.datasource.write.hive_style_partitioning", "true"),
+        ]);
+        let id = Field::new("id", DataType::Utf8, false);
+        let n = Field::new("n", DataType::Int64, false);
+        let ids: arrow::array::ArrayRef = Arc::new(StringArray::from(vec!["a", "b"]));
+        let ns: arrow::array::ArrayRef = Arc::new(Int64Array::from(vec![1, 2]));
+
+        let keys_only = batch(vec![id.clone(), n.clone()], vec![ids.clone(), ns.clone()]);
+        let keys = delete_keys_for_batch(&cfg, &keys_only).unwrap();
+        assert_eq!(
+            keys,
+            vec![
+                HoodieKey {
+                    record_key: "id:a,n:1".to_string(),
+                    partition_path: String::new(),
+                },
+                HoodieKey {
+                    record_key: "id:b,n:2".to_string(),
+                    partition_path: String::new(),
+                },
+            ]
+        );
+        // The same rows render the same record keys as an upsert would store.
+        let upsert_keys = hoodie_keys_for_batch(
+            &configs(&[("hoodie.table.recordkey.fields", "id,n")]),
+            &keys_only,
+            None,
+        )
+        .unwrap();
+        assert_eq!(keys, upsert_keys);
+
+        let city: arrow::array::ArrayRef = Arc::new(StringArray::from(vec![Some("sf"), None]));
+        let day: arrow::array::ArrayRef = Arc::new(Int32Array::from(vec![1, 2]));
+        let with_partitions = batch(
+            vec![
+                Field::new("day", DataType::Int32, false),
+                id.clone(),
+                Field::new("city", DataType::Utf8, true),
+                n.clone(),
+            ],
+            vec![day, ids.clone(), city.clone(), ns.clone()],
+        );
+        let paths: Vec<String> = delete_keys_for_batch(&cfg, &with_partitions)
+            .unwrap()
+            .into_iter()
+            .map(|key| key.partition_path)
+            .collect();
+        assert_eq!(
+            paths,
+            vec![
+                "city=sf/day=1".to_string(),
+                format!("city={DEFAULT_PARTITION_PATH}/day=2")
+            ]
+        );
+
+        let some_partitions = batch(
+            vec![id, Field::new("city", DataType::Utf8, true), n],
+            vec![ids, city, ns],
+        );
+        let err = delete_keys_for_batch(&cfg, &some_partitions).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("pass every partition field or none"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn test_delete_keys_for_batch_requires_record_key_fields() {
+        let b = batch(
+            vec![Field::new("id", DataType::Utf8, false)],
+            vec![Arc::new(StringArray::from(vec!["a"]))],
+        );
+        let err = delete_keys_for_batch(&configs(&[]), &b).unwrap_err();
+        assert!(matches!(err, CoreError::Unsupported(_)), "{err:?}");
+        let cfg = configs(&[("hoodie.table.recordkey.fields", "other")]);
+        let err = delete_keys_for_batch(&cfg, &b).unwrap_err();
+        assert!(err.to_string().contains("'other' is missing"), "{err}");
     }
 }

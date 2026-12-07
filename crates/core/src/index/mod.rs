@@ -21,8 +21,8 @@
 mod record;
 mod simple;
 
-pub(crate) use record::locate_file_groups;
 pub use record::{RecordIndex, is_record_index_enabled};
+pub(crate) use record::{locate_file_groups, record_index_lookup_concurrency};
 pub use simple::SimpleIndex;
 
 use std::collections::HashMap;
@@ -106,6 +106,32 @@ impl TableIndex {
             }
         }
         Ok(copies)
+    }
+}
+
+impl TableIndex {
+    /// Run a write's `lookup` in this index and its `plan` of the table's
+    /// file slices, which read different metadata partitions, together. A
+    /// simple index scans the file slices itself, so its lookup runs after
+    /// the plan and reuses what the plan read.
+    ///
+    /// Boxed: the two futures held together would otherwise sit inline in
+    /// every write future, which then outgrows a test thread's stack in a
+    /// debug build.
+    pub(crate) fn lookup_with_plan<'a, L: Send + 'a, P: Send + 'a>(
+        &'a self,
+        lookup: impl Future<Output = Result<L>> + Send + 'a,
+        plan: impl Future<Output = Result<P>> + Send + 'a,
+    ) -> futures::future::BoxFuture<'a, Result<(L, P)>> {
+        Box::pin(async move {
+            match self {
+                Self::Record(_) => futures::try_join!(lookup, plan),
+                Self::Simple(_) => {
+                    let planned = plan.await?;
+                    Ok((lookup.await?, planned))
+                }
+            }
+        })
     }
 }
 
