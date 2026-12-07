@@ -87,14 +87,17 @@ const NULL_TOKEN: &str = "<null>";
 /// than printed so a fixture cannot quietly stop being compared.
 const EXPECTED_WITHOUT_GOLD: &[&str] = &[
     "table_hfile_log_block [MorAvro]",
+    // Partition-pruning fixture, like the timestamp ones below.
+    "v6_customkeygen_hivestyle [Cow]",
     "v6_schema_on_read_add_column [Cow]",
     "v6_schema_on_read_rename [Cow]",
     "v6_schema_on_read_rename [MorAvro]",
     // Partition-pruning fixtures. They exist to pin the on-disk partition path shape a
-    // hive-style timestamp key generator produces, which is asserted directly in
+    // hive-style timestamp or custom key generator produces, which is asserted directly in
     // table_read_tests, so they carry no Hudi read snapshot.
     "v6_timebasedkeygen_hivestyle_day [Cow]",
     "v6_timebasedkeygen_hivestyle_hour [Cow]",
+    "v9_customkeygen_hivestyle [Cow]",
     "v9_lance_nonhivestyle [MorAvro]",
     "v9_lance_nonpartitioned [Cow]",
     "v9_lance_txns_nonpart [Cow]",
