@@ -663,6 +663,19 @@ pub async fn update_filter(
     .await
 }
 
+/// Deletes the records named by the rows of `batches`, whose key columns render the record keys
+/// as an upsert would (`keygen::delete_keys_for_batch`).
+pub async fn delete_records(table: &mut Table, batches: &[RecordBatch]) -> Result<WriteResult> {
+    let mut keys = Vec::with_capacity(batches.iter().map(RecordBatch::num_rows).sum());
+    for batch in batches {
+        keys.extend(crate::write::keygen::delete_keys_for_batch(
+            &table.hudi_configs,
+            batch,
+        )?);
+    }
+    delete_keys(table, &keys).await
+}
+
 pub async fn delete_keys(table: &mut Table, delete_keys: &[HoodieKey]) -> Result<WriteResult> {
     if delete_keys.is_empty() {
         return Err(CoreError::Write(

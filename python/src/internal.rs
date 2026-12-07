@@ -992,6 +992,15 @@ impl HudiTable {
         Ok(HudiWriteResult::from(result))
     }
 
+    fn delete_records(&mut self, data: &Bound<'_, PyAny>, py: Python) -> PyResult<HudiWriteResult> {
+        let batches = to_batches(data)?;
+        let result = py.detach(|| {
+            rt().block_on(self.inner.delete_records(batches))
+                .map_err(PythonError::from)
+        })?;
+        Ok(HudiWriteResult::from(result))
+    }
+
     fn overwrite(&mut self, data: &Bound<'_, PyAny>, py: Python) -> PyResult<HudiWriteResult> {
         let batches = to_batches(data)?;
         let result = py.detach(|| {
