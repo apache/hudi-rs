@@ -367,10 +367,10 @@ async fn test_merge_on_read_upsert_requests() {
         ]),
         "{report}"
     );
-    assert_eq!(serial_round_trips(&requests), 13, "{report}");
-    // Each shard holds a base file and two or three logs, and the four
-    // shards read at once share four log reads.
-    assert_eq!(record_index_shard_round_trips(&requests), 3, "{report}");
+    assert_eq!(serial_round_trips(&requests), 9, "{report}");
+    // Each shard holds a base file and two or three logs. With a lookup
+    // concurrency of one per core, every shard reads all its logs at once.
+    assert_eq!(record_index_shard_round_trips(&requests), 2, "{report}");
 }
 
 #[tokio::test]
@@ -399,7 +399,7 @@ async fn test_merge_on_read_delete_requests() {
         ]),
         "{report}"
     );
-    assert_eq!(serial_round_trips(&requests), 16, "{report}");
+    assert_eq!(serial_round_trips(&requests), 11, "{report}");
 }
 
 #[tokio::test]
@@ -431,7 +431,7 @@ async fn test_copy_on_write_upsert_requests() {
         ]),
         "{report}"
     );
-    assert_eq!(serial_round_trips(&requests), 16, "{report}");
+    assert_eq!(serial_round_trips(&requests), 12, "{report}");
 }
 
 #[tokio::test]
@@ -463,7 +463,7 @@ async fn test_copy_on_write_delete_requests() {
         ]),
         "{report}"
     );
-    assert_eq!(serial_round_trips(&requests), 16, "{report}");
+    assert_eq!(serial_round_trips(&requests), 12, "{report}");
 }
 
 /// A delete that reaches two file groups puts their delete logs together.
@@ -637,12 +637,12 @@ async fn test_compaction_lists_both_timelines_after_its_commit() {
 
 /// A record index lookup reads at most `hoodie.read.file.slice.read.concurrency`
 /// log files at once across all the shards it touches, in a write and through
-/// the public lookup alike; unset, at most the config's default of four.
+/// the public lookup alike; unset, one per core, here four.
 #[tokio::test]
 async fn test_record_index_lookup_bounds_log_reads_in_flight() {
     const CONCURRENCY: &str = "hoodie.read.file.slice.read.concurrency";
     let recording = record_all_storage_requests(DELAY);
-    let _cores = fix_available_cores(16);
+    let _cores = fix_available_cores(4);
     let keys: Vec<HoodieKey> = ids(0..110)
         .into_iter()
         .map(|record_key| HoodieKey {
@@ -818,7 +818,7 @@ async fn test_partitioned_append_requests() {
         ]),
         "{report}"
     );
-    assert_eq!(serial_round_trips(&requests), 15, "{report}");
+    assert_eq!(serial_round_trips(&requests), 16, "{report}");
 }
 
 async fn partitioned_upsert(table: &mut Table) {
@@ -884,7 +884,7 @@ async fn test_partitioned_merge_on_read_upsert_requests() {
         ]),
         "{report}"
     );
-    assert_eq!(serial_round_trips(&requests), 21, "{report}");
+    assert_eq!(serial_round_trips(&requests), 17, "{report}");
 }
 
 /// The copy-on-write counterpart of
@@ -930,5 +930,5 @@ async fn test_partitioned_copy_on_write_upsert_requests() {
         ]),
         "{report}"
     );
-    assert_eq!(serial_round_trips(&requests), 19, "{report}");
+    assert_eq!(serial_round_trips(&requests), 15, "{report}");
 }
