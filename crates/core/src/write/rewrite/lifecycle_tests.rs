@@ -847,8 +847,8 @@ async fn test_rollback_fence_delete_failure_fails_the_write() {
 /// removes the delete logs that landed.
 #[tokio::test]
 async fn test_mor_delete_holds_at_most_parallelism_encoded_logs() {
-    use crate::storage::fault::{FaultyPutStore, PutFault};
     use super::mor::encoded_delete_logs;
+    use crate::storage::fault::{FaultyPutStore, PutFault};
     const GROUPS: usize = 8;
 
     let cities: Vec<String> = (0..GROUPS).map(|i| format!("c{i}")).collect();
@@ -930,8 +930,101 @@ async fn test_mor_delete_holds_at_most_parallelism_encoded_logs() {
             Some(store) => {
                 assert!(result.is_err(), "the failed delete log put must surface");
                 assert!(!store.is_armed(), "the delete log put was not faulted");
-                assert_eq!(data_logs(dir.path()), logs_before, "landed delete logs remain");
+                assert_eq!(
+                    data_logs(dir.path()),
+                    logs_before,
+                    "landed delete logs remain"
+                );
             }
         }
     }
+}
+
+/// A compaction that completes while a merge-on-read write is under way is
+/// missing from the timelines the write listed as it began, so the write
+/// lists them again to decide whether archival and metadata compaction are
+/// due.
+#[tokio::test]
+async fn test_compaction_beside_a_write_leaves_its_bookkeeping_due() {
+    use crate::storage::fault::BeforePutStore;
+    const KEEP: [(&str, &str); 2] = [
+        ("hoodie.keep.min.commits", "2"),
+        ("hoodie.keep.max.commits", "3"),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap().to_string();
+    let mut table = Table::create(&uri)
+        .with_table_name("t")
+        .with_table_type(TableTypeValue::MergeOnRead)
+        .with_record_key_fields(["id"])
+        .with_partition_fields(["city"])
+        .with_ordering_fields(["ts"])
+        .with_option(KEEP[0].0, KEEP[0].1)
+        .with_option(KEEP[1].0, KEEP[1].1)
+        .create()
+        .await
+        .unwrap();
+    table.append([batch(&[("a", "sf", 1, 10)])]).await.unwrap();
+    table.upsert([batch(&[("a", "sf", 2, 11)])]).await.unwrap();
+
+    // Completed instant files of a timeline directory, by suffix.
+    let completed = |timeline: &str, suffix: &str| -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir.path().join(timeline))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+            .filter(|name| name.ends_with(suffix) && name.contains('_'))
+            .collect();
+        names.sort();
+        names
+    };
+    const MDT: &str = ".hoodie/metadata/.hoodie/timeline";
+    let mdt_compactions = completed(MDT, ".commit").len();
+    let latest_mdt_compaction = completed(MDT, ".commit").pop().unwrap_or_default();
+    let mdt_delta_commits = completed(MDT, ".deltacommit")
+        .into_iter()
+        .filter(|name| *name > latest_mdt_compaction)
+        .count();
+
+    // The data compaction and this write each add a metadata delta commit,
+    // which brings the metadata table to its threshold.
+    let threshold = (mdt_delta_commits + 2).to_string();
+    let mut options = KEEP.map(|(k, v)| (k.to_string(), v.to_string())).to_vec();
+    options.push((
+        "hoodie.metadata.compact.max.delta.commits".to_string(),
+        threshold,
+    ));
+    let mut writer = Table::new_with_options(&uri, options).await.unwrap();
+    let compaction_uri = uri.clone();
+    let compaction = Box::pin(async move {
+        let mut compactor = Table::new(&compaction_uri).await.unwrap();
+        assert!(compactor.compact().await.unwrap().requested_time.is_some());
+    });
+    let storage = writer.file_system_view.storage.clone();
+    let store = BeforePutStore::new(
+        storage.object_store.clone(),
+        |path| !path.as_ref().contains("/.hoodie/"),
+        compaction,
+    );
+    writer.file_system_view.storage = crate::storage::Storage::new_with_object_store(
+        storage.base_url.as_ref().clone(),
+        store.clone(),
+        storage.hudi_configs.clone(),
+    );
+    writer.upsert([batch(&[("b", "ny", 3, 30)])]).await.unwrap();
+    assert!(!store.is_armed(), "the compaction did not run");
+
+    let data_commits = [".commit", ".deltacommit"]
+        .iter()
+        .map(|suffix| completed(".hoodie/timeline", suffix).len())
+        .sum::<usize>();
+    assert!(
+        data_commits <= 3,
+        "{data_commits} active commits, keep.max=3"
+    );
+    assert_eq!(
+        completed(MDT, ".commit").len(),
+        mdt_compactions + 1,
+        "the metadata table was not compacted at its threshold"
+    );
+    assert_eq!(rows(&Table::new(&uri).await.unwrap()).await, 2);
 }

@@ -115,6 +115,9 @@ pub struct Table {
     /// next plan of the same snapshot. Shared across clones and dropped by
     /// [`Table::clear_read_caches`], like the metadata-table handle.
     cached_metadata_snapshot: Arc<std::sync::Mutex<Option<Arc<MetadataSnapshot>>>>,
+    /// [`crate::write::lock::completed_write_count`] as read before the
+    /// timeline listing of the write under way, or `None` outside a write.
+    pub(crate) completed_writes_before_listing: Option<u64>,
 }
 
 /// The metadata table as a plan of the whole table read it: the handle, the
@@ -158,6 +161,7 @@ impl Clone for Table {
             cached_estimator: self.cached_estimator.clone(),
             cached_schema_history_check: self.cached_schema_history_check.clone(),
             cached_metadata_snapshot: self.cached_metadata_snapshot.clone(),
+            completed_writes_before_listing: self.completed_writes_before_listing,
         }
     }
 }
@@ -474,6 +478,10 @@ impl Table {
         // Eager rollback of crashed writes (Java rollbackFailedWrites) before
         // any new instant is minted. One listing of the timeline serves the
         // search for them and, when there is none, the reload.
+        self.completed_writes_before_listing = Some(
+            crate::write::lock::completed_write_count(self)
+                .load(std::sync::atomic::Ordering::SeqCst),
+        );
         let listed = self.timeline.list_active_timeline().await?;
         let rolled_back =
             crate::write::rollback::rollback_failed_writes(self, &listed.files).await?;
@@ -490,6 +498,7 @@ impl Table {
     /// crashed; the write's own eager rollback skips compactions the same way.
     pub(crate) async fn reload_timeline_for_compaction(&mut self) -> Result<()> {
         self.validate_for_write().await?;
+        self.completed_writes_before_listing = None;
         crate::write::rollback::rollback_pending_compactions(self).await?;
         self.timeline.reload_completed_commits().await?;
         self.clear_read_caches();
