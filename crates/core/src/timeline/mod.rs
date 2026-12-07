@@ -47,6 +47,7 @@ use crate::timeline::loader::{PrelistedTimeline, TimelineLoader};
 use crate::timeline::selector::TimelineSelector;
 use crate::timeline::view::TimelineView;
 use arrow_schema::{Schema, SchemaRef};
+use futures::FutureExt;
 use instant::Instant;
 
 use serde_json::{Map, Value};
@@ -478,13 +479,17 @@ impl Timeline {
                 .await
                 .map(Arc::new)
         };
+        // Boxed and type-erased: inline, the cached load deepens every
+        // caller's future past the compiler's layout and auto-trait depth
+        // limits in the integration tests.
         if self.listed.latest_commit.as_ref() != Some(instant) {
-            return load().await;
+            return load().boxed().await;
         }
         let metadata = self
             .listed
             .latest_commit_metadata
             .get_or_try_init(load)
+            .boxed()
             .await?;
         Ok(metadata.clone())
     }
@@ -634,14 +639,16 @@ impl Timeline {
                 .await
                 .map(SchemaRef::new)
         };
+        // Boxed for the same layout-depth reason as `get_instant_metadata`.
         let schema = if self.listed.latest_commit.as_ref() == Some(latest) {
             self.listed
                 .latest_data_schema
                 .get_or_try_init(resolve)
+                .boxed()
                 .await?
                 .clone()
         } else {
-            resolve().await?
+            resolve().boxed().await?
         };
         Ok(schema.as_ref().clone())
     }
