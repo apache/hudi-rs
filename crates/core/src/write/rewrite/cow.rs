@@ -152,11 +152,12 @@ pub(super) async fn rewrite(
     let tasks = group_prepared
         .iter()
         .map(|(_, prepared, path)| {
+            let batches = prepared.clone();
             crate::write::parquet_file_task(
                 storage.clone(),
                 props.clone(),
                 bloom,
-                prepared.clone(),
+                move || Ok(batches),
                 path.clone(),
                 collect_ranges,
             )
@@ -342,6 +343,8 @@ pub(super) struct MergeCtx {
     pub(super) bloom: Option<crate::bloom::BloomFilterConfig>,
     pub(super) collect_ranges: bool,
     pub(super) event_time: bool,
+    pub(super) variant_shredding:
+        std::sync::Arc<std::collections::BTreeMap<String, arrow_schema::DataType>>,
     /// Collect (key, partition) of removed rows for RLI tombstones.
     pub(super) collect_rli_deletes: bool,
 }
@@ -734,10 +737,11 @@ impl MergePlan {
             .map(|batch| restamp_file_name(batch, &self.out_name))
             .collect::<Result<Vec<_>>>()?;
         let num_rows = merged.iter().map(RecordBatch::num_rows).sum();
+        let prepared = crate::write::variant::encode_batches(merged, &ctx.variant_shredding)?;
         let (bytes, ranges) = crate::write::append::write_parquet_bytes_with_props(
             ctx.props,
             ctx.bloom,
-            &merged,
+            &prepared,
             ctx.collect_ranges,
         )?;
         Ok((
@@ -778,11 +782,19 @@ pub(super) async fn abort_requested_instant(
 }
 
 /// Which result slot worker `matched` counts land in.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Default, PartialEq)]
 pub(super) enum MatchedSlot {
+    #[default]
     None,
     Updates,
     Deletes,
+}
+
+#[derive(Default)]
+pub(super) struct MergeCommitOptions {
+    pub(super) matched_slot: MatchedSlot,
+    pub(super) abort_on_noop: bool,
+    pub(super) variant_shredding: std::collections::BTreeMap<String, arrow_schema::DataType>,
 }
 
 /// A pre-stamped new file group write (inserts that open new groups).
@@ -808,9 +820,13 @@ pub(super) async fn commit_merge_plans(
     mut rli_entries: Vec<RecordIndexEntry>,
     updates: usize,
     inserts: usize,
-    matched_slot: MatchedSlot,
-    abort_on_noop: bool,
+    options: MergeCommitOptions,
 ) -> Result<WriteResult> {
+    let MergeCommitOptions {
+        matched_slot,
+        abort_on_noop,
+        variant_shredding,
+    } = options;
     let storage = table.file_system_view.storage.clone();
     let props = crate::write::append::parquet_writer_props(table);
     let bloom = crate::write::append::base_file_bloom_filter_config(table);
@@ -836,6 +852,7 @@ pub(super) async fn commit_merge_plans(
         bloom,
         collect_ranges,
         event_time: uses_event_time_merge(&table.hudi_configs)?,
+        variant_shredding: std::sync::Arc::new(variant_shredding),
         collect_rli_deletes: rli_enabled && matched_slot == MatchedSlot::Deletes,
     };
 
@@ -866,6 +883,7 @@ pub(super) async fn commit_merge_plans(
     // All file work on one bounded pool: merge workers + new-group encoders.
     let mut tasks: Vec<futures::future::BoxFuture<'static, Result<MergeOutput>>> = Vec::new();
     let mut plan_meta = Vec::with_capacity(plans.len());
+    let variant_shredding = ctx.variant_shredding.clone();
     for plan in plans {
         plan_meta.push((
             plan.partition.clone(),
@@ -881,17 +899,18 @@ pub(super) async fn commit_merge_plans(
         let storage = storage.clone();
         let props = props.clone();
         let prepared = group.prepared.clone();
+        let targets = variant_shredding.clone();
         tasks.push(Box::pin(async move {
+            let num_rows = prepared.iter().map(RecordBatch::num_rows).sum();
             let output = crate::write::parquet_file_task(
                 storage,
                 props,
                 bloom,
-                prepared.clone(),
+                move || crate::write::variant::encode_batches(prepared, &targets),
                 path,
                 collect_ranges,
             )
             .await?;
-            let num_rows = prepared.iter().map(RecordBatch::num_rows).sum();
             Ok(MergeOutput {
                 wrote: true,
                 size: output.size,
