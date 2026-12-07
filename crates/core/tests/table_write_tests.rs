@@ -632,6 +632,7 @@ async fn test_partial_upsert_preserves_unselected_columns() {
             [batch(vec![("a", 2)])],
             UpsertOptions {
                 update_columns: Some(vec!["value".to_string()]),
+                ..Default::default()
             },
         )
         .await
@@ -709,6 +710,7 @@ async fn test_cow_merge_keeps_untouched_duplicates_and_partial_baseline() {
             [ordered_batch(vec![("b", 999, 20)])],
             UpsertOptions {
                 update_columns: Some(vec!["value".to_string()]),
+                ..Default::default()
             },
         )
         .await
@@ -743,6 +745,7 @@ async fn test_partial_upsert_orders_by_event_time_only_when_setting_it() {
         .unwrap();
     let partial = |columns: &[&str]| UpsertOptions {
         update_columns: Some(columns.iter().map(|c| c.to_string()).collect()),
+        ..Default::default()
     };
     let rows = |batches: Vec<RecordBatch>| rows_with_event_time(&batches);
 
@@ -796,6 +799,7 @@ async fn test_partial_upsert_without_ordering_field_dedupes_and_moves_by_commit_
             ])],
             UpsertOptions {
                 update_columns: Some(vec!["city".to_string(), "value".to_string()]),
+                ..Default::default()
             },
         )
         .await
@@ -870,6 +874,7 @@ async fn test_partial_upsert_routes_by_merged_partition() {
                 [zoned_batch(&[("a", "ny", "z9", 2, 20)])],
                 UpsertOptions {
                     update_columns: Some(update_columns.iter().map(|c| c.to_string()).collect()),
+                    ..Default::default()
                 },
             )
             .await
@@ -963,6 +968,7 @@ async fn test_partial_upsert_stale_event_time_keeps_lineage() {
             [ordered_batch(vec![("a", 2, 50)])],
             UpsertOptions {
                 update_columns: Some(vec!["value".to_string(), "event_time".to_string()]),
+                ..Default::default()
             },
         )
         .await
@@ -1037,6 +1043,7 @@ async fn test_invalid_input_leaves_no_pending_instant() {
             [partitioned_batch(vec![("a", "sf", 2)])],
             UpsertOptions {
                 update_columns: Some(vec!["nope".to_string()]),
+                ..Default::default()
             },
         )
         .await
@@ -1419,6 +1426,7 @@ async fn test_cow_event_time_upsert_merges_only_touched_keys() {
             ])],
             UpsertOptions {
                 update_columns: Some(vec!["value".to_string()]),
+                ..Default::default()
             },
         )
         .await
@@ -3242,6 +3250,7 @@ async fn test_mor_unsupported_verbs_error_clearly() {
             [ordered_batch(vec![("a", 2, 2)])],
             UpsertOptions {
                 update_columns: Some(vec!["value".to_string()]),
+                ..Default::default()
             },
         )
         .await
@@ -3471,6 +3480,7 @@ async fn test_partial_upsert_honors_delete_marker() {
                 [flagged_batch(vec![("a", input_city, 9, true)])],
                 UpsertOptions {
                     update_columns: Some(vec!["value".to_string()]),
+                    ..Default::default()
                 },
             )
             .await
@@ -5171,6 +5181,7 @@ async fn test_partial_upsert_orders_by_nested_ordering_field_when_setting_its_st
         .unwrap();
     let partial = |columns: &[&str]| UpsertOptions {
         update_columns: Some(columns.iter().map(|c| c.to_string()).collect()),
+        ..Default::default()
     };
     for (columns, value, ts, expected) in [
         (&["meta", "v"][..], "y", 1, "x"),
