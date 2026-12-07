@@ -743,45 +743,53 @@ async fn mor_delete_copies(
     let mut deleted = 0;
     let instant_time_millis = crate::write::metadata::instant_millis(&table.hudi_configs, &instant);
     let mut record_index = Vec::new();
-    // One delete log per file group: every block is built first, then the
-    // logs are put together on the write task pool.
+    // One delete log per file group. Each task encodes its block and puts it,
+    // so no more blocks than the task parallelism are held at once.
     struct DeleteLog<'a> {
         partition_path: String,
         file_id: String,
         log_name: String,
         log_file: String,
-        size: i64,
         location: &'a MorFileLocation,
-        keys: Vec<HoodieKey>,
+        keys: std::sync::Arc<Vec<HoodieKey>>,
     }
     let mut logs = Vec::with_capacity(grouped.len());
-    let mut puts: Vec<futures::future::BoxFuture<'static, Result<()>>> =
+    let mut puts: Vec<futures::future::BoxFuture<'static, Result<i64>>> =
         Vec::with_capacity(grouped.len());
     for ((partition_path, file_id), (location, keys)) in grouped {
         let log_name = format!(".{file_id}_{instant}.log.1_0-0-0");
         let log_file = relative_data_path(&partition_path, &log_name);
         crate::write::ensure_partition_metadata(storage.as_ref(), &partition_path, &instant)
             .await?;
-        let content = {
-            let pairs: Vec<(String, String)> = keys
+        let keys = std::sync::Arc::new(keys);
+        let (put_storage, put_path, put_keys, put_instant) = (
+            storage.clone(),
+            log_file.clone(),
+            keys.clone(),
+            instant.clone(),
+        );
+        puts.push(Box::pin(async move {
+            let pairs: Vec<(String, String)> = put_keys
                 .iter()
                 .map(|key| (key.record_key.clone(), key.partition_path.clone()))
                 .collect();
             // orderingVal=0: Java commit-time / unknown-ordering fallback (not i64::MAX).
-            crate::write::build_delete_log_block(&instant, &pairs, 0)?
-        };
-        let size = content.len() as i64;
-        let (put_storage, put_path) = (storage.clone(), log_file.clone());
-        puts.push(Box::pin(async move {
-            put_storage.put_file(&put_path, content).await?;
-            Ok(())
+            let content = crate::write::build_delete_log_block(&put_instant, &pairs, 0)?;
+            drop(pairs);
+            let size = content.len() as i64;
+            #[cfg(test)]
+            encoded_delete_logs::encoded();
+            let put = put_storage.put_file(&put_path, content).await;
+            #[cfg(test)]
+            encoded_delete_logs::released();
+            put?;
+            Ok(size)
         }));
         logs.push(DeleteLog {
             partition_path,
             file_id,
             log_name,
             log_file,
-            size,
             location,
             keys,
         });
@@ -789,9 +797,13 @@ async fn mor_delete_copies(
     let put_results =
         crate::write::run_write_tasks(puts, crate::write::write_task_parallelism(table)).await;
     let mut first_error = None;
+    let mut sizes = Vec::with_capacity(logs.len());
     for (log, result) in logs.iter().zip(put_results) {
         match result {
-            Ok(()) => written_paths.push(log.log_file.clone()),
+            Ok(size) => {
+                written_paths.push(log.log_file.clone());
+                sizes.push(size);
+            }
             Err(error) => {
                 first_error.get_or_insert(error);
             }
@@ -803,15 +815,17 @@ async fn mor_delete_copies(
         }
         return Err(error);
     }
-    for DeleteLog {
-        partition_path,
-        file_id,
-        log_name,
-        log_file,
+    for (
+        DeleteLog {
+            partition_path,
+            file_id,
+            log_name,
+            log_file,
+            location,
+            keys,
+        },
         size,
-        location,
-        keys,
-    } in logs
+    ) in logs.into_iter().zip(sizes)
     {
         deleted += keys.len();
         record_index.extend(keys.iter().map(|key| RecordIndexEntry {
@@ -952,4 +966,34 @@ pub(super) async fn moved_keys_rejected_by_event_time(
         }
     }
     Ok(rejected)
+}
+
+/// Merge-on-read delete log blocks encoded and not yet put, and the most held
+/// at once, counted on the calling thread.
+#[cfg(test)]
+pub(super) mod encoded_delete_logs {
+    use std::cell::Cell;
+
+    thread_local! {
+        static HELD: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+    }
+
+    pub(crate) fn encoded() {
+        HELD.with(|held| {
+            let (now, peak) = held.get();
+            held.set((now + 1, peak.max(now + 1)));
+        });
+    }
+
+    pub(crate) fn released() {
+        HELD.with(|held| {
+            let (now, peak) = held.get();
+            held.set((now - 1, peak));
+        });
+    }
+
+    /// The most held at once since the last call, which resets the count.
+    pub(crate) fn take_peak() -> usize {
+        HELD.with(|held| held.replace((0, 0)).1)
+    }
 }

@@ -120,6 +120,9 @@ pub struct Table {
     /// [`Table::metadata_partition_files_for_write`].
     cached_metadata_partition_files:
         Arc<std::sync::Mutex<Option<HashMap<String, PartitionFilesCell>>>>,
+    /// [`crate::write::lock::completed_write_count`] as read before the
+    /// timeline listing of the write under way, or `None` outside a write.
+    pub(crate) completed_writes_before_listing: Option<u64>,
 }
 
 /// One listing of a metadata table partition, taken at most once: its files,
@@ -168,6 +171,7 @@ impl Clone for Table {
             cached_schema_history_check: self.cached_schema_history_check.clone(),
             cached_metadata_snapshot: self.cached_metadata_snapshot.clone(),
             cached_metadata_partition_files: self.cached_metadata_partition_files.clone(),
+            completed_writes_before_listing: self.completed_writes_before_listing,
         }
     }
 }
@@ -539,6 +543,11 @@ impl Table {
 
     /// Reload the active timeline and drop the read caches before a write plans.
     pub(crate) async fn reload_timeline_for_write(&mut self) -> Result<()> {
+        // Read before anything the write keeps is listed.
+        self.completed_writes_before_listing = Some(
+            crate::write::lock::completed_write_count(self)
+                .load(std::sync::atomic::Ordering::SeqCst),
+        );
         // What a read cached, or a failed write left, does not serve this
         // write; what the checks below open and list does.
         self.clear_read_caches_for_write();
@@ -567,6 +576,7 @@ impl Table {
     pub(crate) async fn reload_timeline_for_compaction(&mut self) -> Result<()> {
         self.clear_read_caches();
         self.validate_for_write().await?;
+        self.completed_writes_before_listing = None;
         crate::write::rollback::rollback_pending_compactions(self).await?;
         self.timeline.reload_completed_commits().await?;
         self.clear_read_caches_for_write();

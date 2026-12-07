@@ -799,6 +799,9 @@ pub(crate) async fn complete_write(
     let completed = Instant::new_completed(instant.to_string(), action, completion.clone())?;
     let commit_relative_path = completed.relative_path_with_base(&append::timeline_dir(table))?;
     let commit_bytes = bytes::Bytes::from(commit_bytes);
+    // Counted before the put, which can land and still report a failure.
+    let completed_before =
+        lock::completed_write_count(table).fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     storage
         .put_file_if_absent(&commit_relative_path, commit_bytes.clone())
         .await?;
@@ -813,7 +816,10 @@ pub(crate) async fn complete_write(
     // A compaction completes as a `commit` on a merge-on-read table, and may
     // have run beside this process's writes, so what its handle listed when
     // it started does not tell whether archival or metadata compaction is due.
-    let listed_at_start = !(completed.action == Action::Commit && table.is_mor());
+    // Nor does a write's listing once another handle, such as a compaction
+    // running beside the write, has completed an instant after it.
+    let listed_at_start = !(completed.action == Action::Commit && table.is_mor())
+        && table.completed_writes_before_listing == Some(completed_before);
     // Bookkeeping retries on the next write.
     if let Err(error) =
         post_complete_bookkeeping(table, storage.as_ref(), instant, listed_at_start).await
