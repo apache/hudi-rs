@@ -263,13 +263,13 @@ impl ConfigParser for HudiTableConfig {
             // field named "", which no schema contains.
             //
             // `CustomKeyGenerator` annotates each field with its key type
-            // (`region:SIMPLE,ts_str:TIMESTAMP`); the field name is what
-            // precedes the annotation.
+            // (`region:SIMPLE,ts_str:TIMESTAMP`); this list holds the names,
+            // and `keygen::partition_field_specs` keeps the types.
             Self::PartitionFields => get_result.map(|v| {
                 HudiConfigValue::List(
                     v.split(',')
                         .map(str::trim)
-                        .map(|field| field.split(':').next().unwrap_or_default().trim())
+                        .map(|field| crate::keygen::PartitionFieldSpec::parse(field).name)
                         .filter(|field| !field.is_empty())
                         .map(str::to_string)
                         .collect(),

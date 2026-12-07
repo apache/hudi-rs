@@ -88,6 +88,51 @@ fn declared<'a>(hudi_configs: &'a HudiConfigs, config: &HudiTableConfig) -> Opti
         .filter(|v| !v.is_empty())
 }
 
+/// One entry of `hoodie.table.partition.fields`. `CustomKeyGenerator` annotates each
+/// field with its key type (`region:SIMPLE,ts_str:TIMESTAMP`), as Java
+/// `CustomAvroKeyGenerator` reads it; other generators record bare names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PartitionFieldSpec<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) key_type: Option<&'a str>,
+}
+
+impl<'a> PartitionFieldSpec<'a> {
+    pub(crate) fn parse(entry: &'a str) -> Self {
+        match entry.split_once(':') {
+            Some((name, key_type)) => Self {
+                name: name.trim(),
+                key_type: Some(key_type.trim()),
+            },
+            None => Self {
+                name: entry.trim(),
+                key_type: None,
+            },
+        }
+    }
+
+    /// A `TIMESTAMP` field's partition value is its formatted timestamp
+    /// (`ts_str=2024-03-01`), not the column value.
+    pub(crate) fn is_timestamp(&self) -> bool {
+        self.key_type
+            .is_some_and(|key_type| key_type.eq_ignore_ascii_case("TIMESTAMP"))
+    }
+}
+
+/// The entries of `hoodie.table.partition.fields` as the table declares them,
+/// key-type annotations included.
+pub(crate) fn partition_field_specs(hudi_configs: &HudiConfigs) -> Vec<PartitionFieldSpec<'_>> {
+    declared(hudi_configs, &PartitionFields)
+        .map(|value| {
+            value
+                .split(',')
+                .map(PartitionFieldSpec::parse)
+                .filter(|spec| !spec.name.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// The generator the table config names. The class wins over the type, as in
 /// Java `KeyGeneratorType.getKeyGeneratorClassName`.
 fn declared_key_generator(hudi_configs: &HudiConfigs) -> Option<KeyGeneratorKind> {
@@ -104,11 +149,9 @@ pub(crate) fn key_generator_kind(hudi_configs: &HudiConfigs) -> Result<KeyGenera
     let kind = match declared_key_generator(hudi_configs) {
         Some(kind) => kind,
         None => {
-            // The parsed field list drops the `field:type` annotations, so read
-            // them from the raw value.
-            let is_custom_spec = declared(hudi_configs, &PartitionFields)
-                .and_then(|v| v.split(',').next())
-                .is_some_and(|f| f.contains(':'));
+            let is_custom_spec = partition_field_specs(hudi_configs)
+                .first()
+                .is_some_and(|spec| spec.key_type.is_some());
             let partition_fields: Vec<String> = hudi_configs.get_or_default(PartitionFields).into();
             if is_custom_spec {
                 // A `field:type` partition spec is the custom key generator.
@@ -194,6 +237,38 @@ mod tests {
 
     fn configs(pairs: &[(&str, &str)]) -> HudiConfigs {
         HudiConfigs::new(pairs.iter().map(|(k, v)| (*k, v.to_string())))
+    }
+
+    #[test]
+    fn test_partition_field_specs_keep_custom_key_types() {
+        let specs = configs(&[(
+            "hoodie.table.partition.fields",
+            "region:SIMPLE, ts_str:timestamp,,",
+        )]);
+        let specs = partition_field_specs(&specs);
+        assert_eq!(
+            specs,
+            vec![
+                PartitionFieldSpec {
+                    name: "region",
+                    key_type: Some("SIMPLE"),
+                },
+                PartitionFieldSpec {
+                    name: "ts_str",
+                    key_type: Some("timestamp"),
+                },
+            ]
+        );
+        assert!(!specs[0].is_timestamp());
+        assert!(specs[1].is_timestamp());
+
+        let bare = configs(&[("hoodie.table.partition.fields", "region,ts_str")]);
+        assert!(
+            partition_field_specs(&bare)
+                .iter()
+                .all(|spec| spec.key_type.is_none())
+        );
+        assert!(partition_field_specs(&configs(&[])).is_empty());
     }
 
     #[test]

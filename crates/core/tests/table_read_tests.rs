@@ -4419,12 +4419,6 @@ mod custom_keygen_partition_paths {
             ],
             "a plain partition-column predicate prunes without any keygen rewrite"
         );
-
-        let opts = ReadOptions::new().with_filters([("ts_str", "=", "2024-03-02")])?;
-        assert_eq!(
-            partitions_of(&hudi_table.get_file_slices(&opts).await?),
-            vec!["region=eu/ts_str=2024-03-02", "region=us/ts_str=2024-03-02",]
-        );
         Ok(())
     }
 
@@ -4448,6 +4442,30 @@ mod custom_keygen_partition_paths {
             partitions_of(&hudi_table.get_file_slices(&opts).await?),
             vec!["region=eu/ts_str=2024-03-01", "region=eu/ts_str=2024-03-02",]
         );
+        Ok(())
+    }
+
+    /// `ts_str:TIMESTAMP` is written as the formatted day, while its rows hold the raw
+    /// timestamp. A raw-timestamp filter therefore cannot be compared with the path and
+    /// must reach the rows instead, without pruning the partition that holds them.
+    #[tokio::test]
+    async fn timestamp_field_filter_is_evaluated_on_rows_v9() -> Result<()> {
+        let (hudi_table, _) = table_and_partitions(SampleTable::V9CustomkeygenHivestyle).await?;
+        let opts =
+            ReadOptions::new().with_filters([("ts_str", "=", "2024-03-01T08:00:00.000Z")])?;
+
+        assert_eq!(
+            partitions_of(&hudi_table.get_file_slices(&opts).await?).len(),
+            3,
+            "a filter on a TIMESTAMP field prunes no partition"
+        );
+
+        let records = hudi_table.read(&opts).await?;
+        let ids: Vec<i32> = records
+            .iter()
+            .flat_map(|batch| hudi_test::util::get_i32_column(batch, "id"))
+            .collect();
+        assert_eq!(ids, vec![1]);
         Ok(())
     }
 }
