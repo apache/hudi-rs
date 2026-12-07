@@ -785,6 +785,17 @@ pub(crate) fn base_file_bloom_filter_config(table: &Table) -> Option<BloomFilter
 /// columns are too small to be worth handing out one by one.
 const PARALLEL_ENCODE_MIN_CELLS: usize = 1 << 16;
 
+/// A file whose row groups average fewer rows than this is also encoded as
+/// one job: each column of a row group would be a job too small to pay for
+/// handing it out.
+const PARALLEL_ENCODE_MIN_ROWS_PER_ROW_GROUP: usize = 8192;
+
+fn encodes_in_one_job(rows: usize, fields: usize, max_rows: usize) -> bool {
+    let row_groups = rows.div_ceil(max_rows).max(1);
+    rows * fields < PARALLEL_ENCODE_MIN_CELLS
+        || rows / row_groups < PARALLEL_ENCODE_MIN_ROWS_PER_ROW_GROUP
+}
+
 /// Encode batches to parquet bytes with pre-resolved properties. With `bloom`,
 /// the footer also carries the bloom filter and range of the batches'
 /// `_hoodie_record_key`s. With `collect_ranges`, the file's column ranges come
@@ -805,14 +816,15 @@ pub(crate) async fn write_parquet_bytes_with_props(
         .first()
         .ok_or_else(|| CoreError::Write("no batches to encode".to_string()))?
         .schema();
+    let max_rows = props.max_row_group_row_count().unwrap_or(usize::MAX).max(1);
     let mut writer = ArrowWriter::try_new_with_options(
         Vec::new(),
         schema.clone(),
         super::variant::writer_options(schema.as_ref(), props)?,
     )?;
     let num_fields = schema.fields().len();
-    let cells = batches.iter().map(RecordBatch::num_rows).sum::<usize>() * num_fields;
-    if cells < PARALLEL_ENCODE_MIN_CELLS {
+    let rows = batches.iter().map(RecordBatch::num_rows).sum::<usize>();
+    if encodes_in_one_job(rows, num_fields, max_rows) {
         let encode = move || {
             for batch in &batches {
                 writer.write(batch)?;
@@ -830,11 +842,6 @@ pub(crate) async fn write_parquet_bytes_with_props(
     for leaf in 0..file.schema_descr().num_columns() {
         leaves_per_field[file.schema_descr().get_column_root_idx(leaf)] += 1;
     }
-    let max_rows = file
-        .properties()
-        .max_row_group_row_count()
-        .unwrap_or(usize::MAX)
-        .max(1);
     let fields = schema.fields().clone();
     let row_groups = split_into_row_groups(&batches, max_rows)
         .into_iter()
@@ -1511,34 +1518,57 @@ mod tests {
         Ok(())
     }
 
-    /// A file of 32 columns and 1,024 row groups, many more row groups than
-    /// are encoded at a time, still comes out byte for byte as `ArrowWriter`
-    /// writes it.
+    /// A file with many more row groups than are encoded at a time comes out
+    /// byte for byte as `ArrowWriter` writes it, whether its row groups are
+    /// large enough to encode column by column or so small (32 columns of
+    /// 1,024 row groups of 64 rows) that the file is encoded as one job.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn test_write_parquet_bytes_with_many_row_groups_matches_arrow_writer_bytes() -> Result<()>
     {
         use arrow::array::Int64Array;
-        let (columns, row_groups, rows_per_group) = (32, 1024, 64);
-        let schema = Arc::new(Schema::new(
-            (0..columns)
-                .map(|c| Field::new(format!("c{c}"), DataType::Int64, false))
-                .collect::<Vec<_>>(),
-        ));
-        let rows = (row_groups * rows_per_group) as i64;
-        let batch = RecordBatch::try_new(
-            schema.clone(),
-            (0..columns as i64)
-                .map(|c| {
-                    Arc::new(Int64Array::from_iter_values((0..rows).map(|r| r * c % 977)))
-                        as ArrayRef
-                })
-                .collect(),
-        )?;
-        assert!(row_groups * rows_per_group * columns >= PARALLEL_ENCODE_MIN_CELLS);
-        let props = parquet::file::properties::WriterProperties::builder()
-            .set_max_row_group_row_count(Some(rows_per_group))
-            .build();
-        assert_encodes_like_arrow_writer(&props, vec![batch], row_groups).await
+        for (columns, row_groups, rows_per_group, one_job) in
+            [(8, 64, 8192, false), (32, 1024, 64, true)]
+        {
+            let schema = Arc::new(Schema::new(
+                (0..columns)
+                    .map(|c| Field::new(format!("c{c}"), DataType::Int64, false))
+                    .collect::<Vec<_>>(),
+            ));
+            let rows = row_groups * rows_per_group;
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                (0..columns as i64)
+                    .map(|c| {
+                        Arc::new(Int64Array::from_iter_values(
+                            (0..rows as i64).map(|r| r * c % 977),
+                        )) as ArrayRef
+                    })
+                    .collect(),
+            )?;
+            assert!(rows * columns >= PARALLEL_ENCODE_MIN_CELLS);
+            assert_eq!(encodes_in_one_job(rows, columns, rows_per_group), one_job);
+            let props = parquet::file::properties::WriterProperties::builder()
+                .set_max_row_group_row_count(Some(rows_per_group))
+                .build();
+            assert_encodes_like_arrow_writer(&props, vec![batch], row_groups).await?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_encodes_in_one_job_when_the_file_or_its_row_groups_are_small() {
+        let min_rows = PARALLEL_ENCODE_MIN_ROWS_PER_ROW_GROUP;
+        // Few cells in the whole file.
+        assert!(encodes_in_one_job(1000, 4, usize::MAX));
+        // Many cells, row groups at and above the minimum.
+        assert!(!encodes_in_one_job(min_rows * 64, 8, min_rows));
+        assert!(!encodes_in_one_job(1 << 22, 32, 1 << 20));
+        assert!(!encodes_in_one_job(min_rows * 8, 32, usize::MAX));
+        // Many cells, row groups below the minimum on average.
+        assert!(encodes_in_one_job(1 << 18, 32, 256));
+        assert!(encodes_in_one_job((min_rows - 1) * 64, 32, min_rows - 1));
+        // A short last row group does not pull a large average under.
+        assert!(!encodes_in_one_job(min_rows * 2 + 1, 32, min_rows * 2));
     }
 
     async fn assert_encodes_like_arrow_writer(
