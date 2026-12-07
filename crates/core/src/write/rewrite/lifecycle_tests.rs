@@ -1446,3 +1446,77 @@ async fn test_failed_marker_put_keeps_index_definitions() {
     narrowed().await.unwrap().upsert([upsert()]).await.unwrap();
     assert_ne!(std::fs::read(&definitions).unwrap(), before);
 }
+
+/// A compaction that requests and completes while a merge-on-read delete
+/// looks its keys up is not requested above the delete's instant, so once
+/// archival takes the delete's completion time out of the active timeline the
+/// delete log still attaches to the compacted slice and the row stays deleted.
+#[tokio::test]
+async fn test_compaction_during_a_delete_lookup_keeps_the_row_deleted() {
+    use crate::storage::fault::BeforeRequestStore;
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap().to_string();
+    let keep = [
+        ("hoodie.keep.min.commits", "1"),
+        ("hoodie.keep.max.commits", "1"),
+    ];
+    // File listing comes from storage, so the delete lists the partition it
+    // looks its keys up in.
+    let mut table = Table::create(&uri)
+        .with_table_name("t")
+        .with_table_type(TableTypeValue::MergeOnRead)
+        .with_record_key_fields(["id"])
+        .with_partition_fields(["city"])
+        .with_ordering_fields(["ts"])
+        .with_metadata_table_enabled(false)
+        .create()
+        .await
+        .unwrap();
+    table
+        .append([batch(&[("a", "sf", 1, 10), ("b", "sf", 1, 20)])])
+        .await
+        .unwrap();
+    table.upsert([batch(&[("b", "sf", 2, 21)])]).await.unwrap();
+
+    let mut writer = Table::new_with_options(&uri, keep).await.unwrap();
+    let compaction_uri = uri.clone();
+    let compaction = Box::pin(async move {
+        let mut compactor = Table::new(&compaction_uri).await.unwrap();
+        assert!(compactor.compact().await.unwrap().requested_time.is_some());
+    });
+    let storage = writer.file_system_view.storage.clone();
+    let store = BeforeRequestStore::before_list(
+        storage.object_store.clone(),
+        |prefix| prefix.as_ref().contains("city=sf"),
+        compaction,
+    );
+    writer.file_system_view.storage = crate::storage::Storage::new_with_object_store(
+        storage.base_url.as_ref().clone(),
+        store.clone(),
+        storage.hudi_configs.clone(),
+    );
+    writer
+        .delete_keys([crate::index::HoodieKey {
+            record_key: "a".to_string(),
+            partition_path: "city=sf".to_string(),
+        }])
+        .await
+        .unwrap();
+    assert!(!store.is_armed(), "the compaction did not run");
+    writer.append([batch(&[("c", "ny", 3, 30)])]).await.unwrap();
+
+    let mut ids = Vec::new();
+    for batch in Table::new(&uri)
+        .await
+        .unwrap()
+        .read(&ReadOptions::new())
+        .await
+        .unwrap()
+    {
+        let column = batch.column_by_name("id").unwrap();
+        let column = column.as_any().downcast_ref::<StringArray>().unwrap();
+        ids.extend(column.iter().flatten().map(str::to_string));
+    }
+    ids.sort();
+    assert_eq!(ids, ["b", "c"]);
+}

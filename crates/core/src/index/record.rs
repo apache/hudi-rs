@@ -223,10 +223,13 @@ async fn lookup_as_of(
 
     // Shards hold disjoint keys, so each is folded on its own and the maps
     // are combined afterwards, with the same fan-out ceiling as a table read.
-    let concurrency: usize = table
-        .hudi_configs
-        .get_or_default(HudiReadConfig::FileSliceReadConcurrency)
-        .into();
+    // A configured value above what a semaphore can hold is clamped to it.
+    let concurrency = usize::from(
+        table
+            .hudi_configs
+            .get_or_default(HudiReadConfig::FileSliceReadConcurrency),
+    )
+    .min(tokio::sync::Semaphore::MAX_PERMITS);
     // The same ceiling holds for the log files of all shards together, which
     // are read whole.
     let log_reads = Arc::new(tokio::sync::Semaphore::new(concurrency.max(1)));
@@ -512,6 +515,45 @@ mod tests {
             .unwrap();
         assert_eq!(found.len(), keys.len());
         assert!(keys.iter().all(|k| found.contains_key(k)));
+    }
+
+    /// The largest accepted read concurrency still looks keys up.
+    #[tokio::test]
+    async fn test_lookup_with_maximum_read_concurrency() {
+        use arrow_array::{Int64Array, RecordBatch, StringArray};
+        use arrow_schema::{DataType, Field, Schema};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut table = Table::create(dir.path().to_str().unwrap())
+            .with_table_name("t")
+            .with_record_key_fields(["id"])
+            .create()
+            .await
+            .unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Utf8, false),
+            Field::new("value", DataType::Int64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(vec!["d"])),
+                Arc::new(Int64Array::from(vec![1])),
+            ],
+        )
+        .unwrap();
+        table.append([batch]).await.unwrap();
+
+        let max = usize::MAX.to_string();
+        let table = Table::new_with_options(
+            dir.path().to_str().unwrap(),
+            [("hoodie.read.file.slice.read.concurrency", max.as_str())],
+        )
+        .await
+        .unwrap();
+        let storage = table.file_system_view.storage.clone();
+        let found = lookup_record_index(&table, storage, &["d"]).await.unwrap();
+        assert!(found.contains_key("d"));
     }
 
     /// An error raised inside a shard's task fails the lookup.

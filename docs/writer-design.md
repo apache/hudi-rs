@@ -91,10 +91,12 @@ each one once and overlaps the ones that do not depend on each other:
   (again only when another commit completed while the write began). A
   completed instant file is read once per table handle, kept once it reads
   as a whole Avro file, and the commit a write stores is not read back.
-- An upsert or a delete looks its keys up in the record index and plans its
-  file slices together, while its instant is fenced. The metadata delta
-  commit's requested and inflight files are stored with the data instant's
-  fencing, and all of them before any marker or data file.
+- An upsert, or a delete on a copy-on-write table, looks its keys up in the
+  record index and plans its file slices together, while its instant is
+  fenced. A merge-on-read delete looks its keys up first, so a compaction
+  requested meanwhile sorts below it. The metadata delta commit's requested
+  and inflight files are stored with the data instant's fencing, and all of
+  them before any marker or data file.
 - The markers are stored while the files are read and encoded; each data
   file put waits for them.
 - The metadata partitions are updated together. A merge-on-read upsert or
