@@ -92,6 +92,22 @@ impl CompletedInstantFiles {
     }
 }
 
+/// Whether `bytes` are an Avro object container file whose every block reads,
+/// with at least one record, as every layout-2 instant file holds.
+fn holds_whole_avro_records(bytes: &[u8]) -> bool {
+    let Ok(reader) = apache_avro::Reader::new(bytes) else {
+        return false;
+    };
+    let mut records = 0;
+    for record in reader {
+        if record.is_err() {
+            return false;
+        }
+        records += 1;
+    }
+    records > 0
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TimelineLayout {
     V1Active,
@@ -475,6 +491,10 @@ impl TimelineLoader {
     }
 
     /// The contents of `instant`'s file, read from storage unless kept.
+    ///
+    /// Read bytes are kept only when they hold a whole Avro record: a store
+    /// can list a file before its writer has closed it, and a short read kept
+    /// would be served in place of the file for as long as it is listed.
     async fn read_instant_file(&self, instant: &Instant) -> Result<Bytes> {
         let path = instant.relative_path_with_base(&self.get_timeline_dir())?;
         if !self.keeps_file_of(instant) {
@@ -484,7 +504,9 @@ impl TimelineLoader {
             return Ok(bytes);
         }
         let bytes = self.storage.get_file_data(path.as_str()).await?;
-        self.completed_instants.keep(path, bytes.clone());
+        if holds_whole_avro_records(&bytes) {
+            self.completed_instants.keep(path, bytes.clone());
+        }
         Ok(bytes)
     }
 
@@ -737,6 +759,10 @@ mod tests {
 
     /// A layout-2 loader over a counting store, with one completed and one
     /// requested instant file in its timeline.
+    fn commit_file() -> Vec<u8> {
+        HoodieCommitMetadata::default().to_avro_bytes().unwrap()
+    }
+
     fn counted_layout_two_loader(
         dir: &std::path::Path,
     ) -> (
@@ -749,9 +775,9 @@ mod tests {
         std::fs::create_dir_all(dir.join(".hoodie/timeline")).unwrap();
         let completed = Instant::from_str("20240101000000000_20240101000001000.commit").unwrap();
         let requested = Instant::from_str("20240102000000000.commit.requested").unwrap();
-        for instant in [&completed, &requested] {
-            std::fs::write(dir.join(".hoodie/timeline").join(instant.file_name()), "v1").unwrap();
-        }
+        let timeline = dir.join(".hoodie/timeline");
+        std::fs::write(timeline.join(completed.file_name()), commit_file()).unwrap();
+        std::fs::write(timeline.join(requested.file_name()), "v1").unwrap();
         let base_url = Url::from_directory_path(dir).unwrap();
         let (storage, counts) =
             crate::storage::counting::CountingObjectStore::local_storage(base_url.clone());
@@ -767,14 +793,20 @@ mod tests {
     async fn test_load_instant_bytes_reads_a_completed_instant_once() {
         let dir = tempfile::tempdir().unwrap();
         let (loader, counts, completed, requested) = counted_layout_two_loader(dir.path());
+        let written = std::fs::read(
+            dir.path()
+                .join(".hoodie/timeline")
+                .join(completed.file_name()),
+        )
+        .unwrap();
 
         for _ in 0..3 {
-            assert_eq!(loader.load_instant_bytes(&completed).await.unwrap(), b"v1");
+            assert!(loader.load_instant_bytes(&completed).await.unwrap() == written);
         }
         assert_eq!(counts.gets(), 1);
         // A clone shares what the loader has read.
         let clone = loader.clone();
-        assert_eq!(clone.load_instant_bytes(&completed).await.unwrap(), b"v1");
+        assert!(clone.load_instant_bytes(&completed).await.unwrap() == written);
         assert_eq!(counts.gets(), 1);
 
         // A pending instant's file may be replaced, so it is read every time.
@@ -790,6 +822,48 @@ mod tests {
             );
         }
         assert_eq!(counts.gets(), 3);
+    }
+
+    /// A completed instant file read before its writer finished, empty, as a
+    /// bare header or cut short, is not kept: once the file is whole, the
+    /// same loader reads it from storage and keeps it then.
+    #[tokio::test]
+    async fn test_a_partial_completed_instant_file_is_not_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let (loader, counts, completed, _) = counted_layout_two_loader(dir.path());
+        let path = dir
+            .path()
+            .join(".hoodie/timeline")
+            .join(completed.file_name());
+        let whole = commit_file();
+        let schema = apache_avro::Schema::parse_str(r#""string""#).unwrap();
+        let header = apache_avro::Writer::new(&schema, Vec::new())
+            .into_inner()
+            .unwrap();
+        let partial: [&[u8]; 4] = [
+            &[],
+            &header,
+            &whole[..whole.len() / 2],
+            &whole[..whole.len() - 1],
+        ];
+        for (i, bytes) in partial.into_iter().enumerate() {
+            std::fs::write(&path, bytes).unwrap();
+            assert!(
+                loader.load_instant_metadata(&completed).await.is_err(),
+                "{i}"
+            );
+            assert!(
+                loader.load_instant_bytes(&completed).await.unwrap() == bytes,
+                "{i}"
+            );
+        }
+        assert_eq!(counts.gets(), 8);
+
+        std::fs::write(&path, &whole).unwrap();
+        for _ in 0..2 {
+            loader.load_instant_metadata(&completed).await.unwrap();
+        }
+        assert_eq!(counts.gets(), 9);
     }
 
     #[tokio::test]
