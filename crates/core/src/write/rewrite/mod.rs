@@ -21,7 +21,7 @@ use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 
 use arrow::array::{Array, ArrayRef, BooleanArray, StringArray, UInt32Array};
-use arrow::compute::concat_batches;
+use arrow::compute::{concat_batches, filter_record_batch};
 use arrow::datatypes::DataType;
 use arrow::record_batch::RecordBatch;
 use arrow_select::take::take;
@@ -391,9 +391,11 @@ pub async fn upsert_batches(
         &ordering_fields,
     )
     .await?;
-    let (incoming, route_keys) = match &options.update_columns {
+    // The keys rows are routed by: those of a partial move resolved against
+    // the stored row, the incoming keys otherwise.
+    let (incoming, resolved_keys) = match &options.update_columns {
         Some(columns) if !moved_candidates.is_empty() => {
-            resolve_partial_moves(
+            let (incoming, route_keys) = resolve_partial_moves(
                 table,
                 &incoming,
                 &incoming_hoodie_keys,
@@ -402,12 +404,14 @@ pub async fn upsert_batches(
                 &rejected_moves,
                 columns,
             )
-            .await?
+            .await?;
+            (incoming, Some(route_keys))
         }
-        _ => (incoming, incoming_hoodie_keys.clone()),
+        _ => (incoming, None),
     };
+    let route_keys = resolved_keys.as_deref().unwrap_or(&incoming_hoodie_keys);
     let mut moved_deletes = Vec::new();
-    for (index, (hoodie_key, route_key)) in incoming_hoodie_keys.iter().zip(&route_keys).enumerate()
+    for (index, (hoodie_key, route_key)) in incoming_hoodie_keys.iter().zip(route_keys).enumerate()
     {
         // A location whose file group has no live slice is a stale index
         // entry (its group was replaced); the row no longer exists, so the
@@ -463,10 +467,12 @@ pub async fn upsert_batches(
             }
         };
         match &target {
-            Some(file_id) => rows_by_group
-                .entry(file_id.clone())
-                .or_default()
-                .push(index as u32),
+            Some(file_id) => match rows_by_group.get_mut(file_id) {
+                Some(rows) => rows.push(index as u32),
+                None => {
+                    rows_by_group.insert(file_id.clone(), vec![index as u32]);
+                }
+            },
             None => new_rows_by_partition
                 .entry(route_key.partition_path.clone())
                 .or_default()
@@ -518,7 +524,7 @@ pub async fn upsert_batches(
             prev_commit: slice.creation_instant_time().to_string(),
             slice,
             op: GroupOp::DeleteKeys {
-                exact: std::sync::Arc::new(HashSet::new()),
+                exact: std::sync::Arc::new(HashMap::new()),
                 keys_only: std::sync::Arc::new(evicted),
             },
         });
@@ -553,11 +559,10 @@ pub async fn upsert_batches(
     // must carry the old partition, not the losing incoming value.
     let rli_entries = incoming_hoodie_keys
         .iter()
+        .zip(row_target)
         .enumerate()
-        .filter_map(|(row, key)| {
-            let file_id = row_target[row]
-                .clone()
-                .or_else(|| new_group_by_row.get(&(row as u32)).cloned())?;
+        .filter_map(|(row, (key, target))| {
+            let file_id = target.or_else(|| new_group_by_row.get(&(row as u32)).cloned())?;
             let partition_path = if rejected_moves.contains(&key.record_key) {
                 locations
                     .get(key)
@@ -799,13 +804,17 @@ pub async fn delete_keys(table: &mut Table, delete_keys: &[HoodieKey]) -> Result
         abort_begun_instant(table, &instant, Action::Commit).await?;
         return Ok(WriteResult::default());
     }
-    let requested_exact = std::sync::Arc::new(
-        delete_keys
-            .iter()
-            .filter(|key| !key.partition_path.is_empty())
-            .map(|key| (key.record_key.clone(), key.partition_path.clone()))
-            .collect::<HashSet<_>>(),
-    );
+    let mut requested_exact: HashMap<String, HashSet<String>> = HashMap::new();
+    for key in delete_keys
+        .iter()
+        .filter(|key| !key.partition_path.is_empty())
+    {
+        requested_exact
+            .entry(key.record_key.clone())
+            .or_default()
+            .insert(key.partition_path.clone());
+    }
+    let requested_exact = std::sync::Arc::new(requested_exact);
     let requested_keys_only = std::sync::Arc::new(
         delete_keys
             .iter()
