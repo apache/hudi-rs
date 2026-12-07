@@ -324,7 +324,10 @@ strategy id. Written partitions:
   each write. The recompute fails the write when a surviving stat cannot be
   converted to the column's current type, rather than writing a tight bound
   it cannot compute.
-- **record_index** — record key → file group location, 10 shards.
+- **record_index** — record key → file group location, 10 shards. A write
+  adds one log block per shard it touches, holding an HFile of 1 MiB data
+  blocks (Java's default `hoodie.hfile.block.size`) that are compressed in
+  parallel, so a lookup inflates only the blocks its keys can be in.
 
 A write to a table whose metadata table lists any other partition, or holds a
 partitioned record index, fails with `Unsupported` before it requests an

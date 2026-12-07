@@ -29,7 +29,7 @@ use crate::file_group::base_file::BaseFile;
 use crate::file_group::base_file::reader::{KeyMatcher, KeyPredicate};
 use crate::file_group::log_file::scanner::{HFileRecordGroup, LogFileScanner};
 use crate::hfile::{HFileReader, HFileRecord};
-use crate::index::{HoodieIndex, HoodieKey, RecordLocation};
+use crate::index::{CopyGroup, CopyGrouper, HoodieIndex, HoodieKey, RecordLocation};
 use crate::metadata::table::encode::RecordIndexDecoder;
 use crate::metadata::table::records::MetadataPartitionType;
 use crate::storage::Storage;
@@ -84,6 +84,38 @@ impl HoodieIndex for RecordIndex {
     }
 }
 
+/// [`crate::index::TableIndex::stored_copy_groups`] through the record index, which holds at most
+/// one copy per record key; a key with a partition path counts only a copy in that partition.
+pub(super) async fn stored_copy_groups(
+    table: &Table,
+    keys: &[HoodieKey],
+) -> Result<Vec<CopyGroup>> {
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let storage = table.file_system_view.storage.clone();
+    let record_keys: Vec<&str> = keys.iter().map(|key| key.record_key.as_str()).collect();
+    let found = lookup_record_index(table, storage, &record_keys).await?;
+    let mut grouper = CopyGrouper::with_capacity(keys.len());
+    for (position, key) in keys.iter().enumerate() {
+        let Some(location) = found.get(key.record_key.as_str()) else {
+            continue;
+        };
+        if key.partition_path.is_empty() || key.partition_path == location.partition_path {
+            grouper.add(
+                &key.record_key,
+                position,
+                &location.partition_path,
+                &location.file_id,
+            );
+        }
+    }
+    Ok(grouper.finish())
+}
+
+/// Located record keys; the maps hold every key of a lookup, so they hash with foldhash.
+type Located = HashMap<String, LoadedLocation, foldhash::fast::RandomState>;
+
 struct LoadedLocation {
     file_id: String,
     partition_path: String,
@@ -95,7 +127,7 @@ async fn lookup_record_index(
     table: &Table,
     storage: Arc<Storage>,
     record_keys: &[&str],
-) -> Result<HashMap<String, LoadedLocation>> {
+) -> Result<Located> {
     Ok(lookup_as_of(table, storage, record_keys, None, None)
         .await?
         .unwrap_or_default())
@@ -147,7 +179,7 @@ async fn lookup_as_of(
     record_keys: &[&str],
     as_of: Option<&str>,
     snapshot_valid_instants: Option<&HashSet<String>>,
-) -> Result<Option<HashMap<String, LoadedLocation>>> {
+) -> Result<Option<Located>> {
     let partition = MetadataPartitionType::RecordIndex.partition_name();
     // Slice-resolved: only each file group's LIVE slice (multi-base aware
     // after a Spark MDT compaction), logs in version order. One listing serves
@@ -255,7 +287,7 @@ async fn lookup_as_of(
                     .await
             };
             let read_base = async {
-                let mut merged: HashMap<String, LoadedLocation> = HashMap::new();
+                let mut merged = Located::default();
                 let Some(base) = &base else {
                     return Ok(merged);
                 };
@@ -295,7 +327,14 @@ async fn lookup_as_of(
         })
     })
     .await?;
-    Ok(Some(per_shard.into_iter().flatten().collect()))
+    let mut found = Located::with_capacity_and_hasher(
+        per_shard.iter().map(HashMap::len).sum(),
+        Default::default(),
+    );
+    for shard in per_shard {
+        found.extend(shard);
+    }
+    Ok(Some(found))
 }
 
 /// The most shards a lookup reads at once when no concurrency is configured.
@@ -360,7 +399,7 @@ async fn log_block_instants(
 /// commit removed, so `matcher` still drops those tombstones; the UTF-8 check is
 /// only a guard.
 fn apply_hfile_records(
-    merged: &mut HashMap<String, LoadedLocation>,
+    merged: &mut Located,
     records: &[HFileRecord],
     schema: Option<&AvroSchema>,
     matcher: &KeyMatcher<'_>,
@@ -690,6 +729,63 @@ mod tests {
         Ok(())
     }
 
+    /// A write whose record index entries outgrow one data block per shard
+    /// leaves log HFiles of several data blocks, and every key is still found
+    /// through them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_lookup_finds_keys_in_multi_block_log_hfiles() {
+        use arrow_array::{Int64Array, RecordBatch, StringArray};
+        use arrow_schema::{DataType, Field, Schema};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut table = Table::create(dir.path().to_str().unwrap())
+            .with_table_name("t")
+            .with_record_key_fields(["id"])
+            .create()
+            .await
+            .unwrap();
+        // About 2 MiB of cells per shard before compression.
+        let keys: Vec<String> = (0..100_000).map(|i| format!("{i:0>120}")).collect();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Utf8, false),
+            Field::new("value", DataType::Int64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(keys.clone())),
+                Arc::new(Int64Array::from_iter_values(0..keys.len() as i64)),
+            ],
+        )
+        .unwrap();
+        table.append([batch]).await.unwrap();
+
+        // Block headers stay uncompressed, so each data block shows its magic.
+        let rli = dir.path().join(".hoodie/metadata/record_index");
+        let mut data_blocks_per_log = Vec::new();
+        for entry in std::fs::read_dir(&rli).unwrap() {
+            let path = entry.unwrap().path();
+            if path.to_string_lossy().contains(".log.") {
+                let bytes = std::fs::read(&path).unwrap();
+                data_blocks_per_log.push(bytes.windows(8).filter(|w| w == b"DATABLK*").count());
+            }
+        }
+        assert_eq!(data_blocks_per_log.len(), DEFAULT_RLI_NUM_FILE_GROUPS);
+        assert!(
+            data_blocks_per_log.iter().all(|&blocks| blocks > 1),
+            "{data_blocks_per_log:?}"
+        );
+
+        let table = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+        let storage = table.file_system_view.storage.clone();
+        let requested: Vec<&str> = keys.iter().step_by(997).map(String::as_str).collect();
+        let found = lookup_record_index(&table, storage, &requested)
+            .await
+            .unwrap();
+        assert_eq!(found.len(), requested.len());
+        assert!(requested.iter().all(|k| found.contains_key(*k)));
+    }
+
     /// An error raised inside a shard's task fails the lookup.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_lookup_returns_a_shard_task_error() {
@@ -970,7 +1066,7 @@ mod tests {
         let every: Vec<String> = (0..600).map(|i| format!("key-{i:04}")).collect();
         probes.push(every.iter().chain(&absent).map(String::as_str).collect());
 
-        let as_tuples = |found: HashMap<String, LoadedLocation>| {
+        let as_tuples = |found: Located| {
             found
                 .into_iter()
                 .map(|(k, l)| (k, (l.file_id, l.partition_path, l.instant_time_millis)))
@@ -987,7 +1083,7 @@ mod tests {
             let storage = table.file_system_view.storage.clone();
             for keys in &probes {
                 let predicate = KeyPredicate::Keys(keys.iter().map(|k| k.to_string()).collect());
-                let mut expected = HashMap::new();
+                let mut expected = Located::default();
                 apply_hfile_records(&mut expected, &all, schema.as_ref(), &predicate.matcher())
                     .unwrap();
                 let found = lookup_record_index(&table, storage.clone(), keys)

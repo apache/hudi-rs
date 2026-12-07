@@ -95,29 +95,6 @@ async fn mor_key_locations(
         .collect())
 }
 
-/// Every stored copy each key names, as a delete must reach all of them.
-async fn mor_stored_copies(
-    table: &Table,
-    keys: &[HoodieKey],
-) -> Result<HashMap<HoodieKey, Vec<Arc<MorFileLocation>>>> {
-    let index = crate::index::for_table_checked(table).await;
-    let (copies, slices) = index
-        .lookup_with_plan(index.stored_copies(table, keys), latest_slice_files(table))
-        .await?;
-    Ok(copies
-        .into_iter()
-        .map(|(key, locations)| {
-            let locations = locations
-                .into_iter()
-                .filter_map(|location| {
-                    mor_location(&location.partition_path, &location.file_id, &slices)
-                })
-                .collect();
-            (key, locations)
-        })
-        .collect())
-}
-
 pub(super) async fn mor_upsert_batches(
     table: &mut Table,
     batches: &[RecordBatch],
@@ -742,11 +719,22 @@ pub(super) async fn mor_delete_keys(
             "delete requires at least one record key".to_string(),
         ));
     }
+    // Every stored copy each key names, as a delete must reach all of them.
     // The keys are looked up before the instant is minted, so a compaction
     // requested meanwhile sorts below the delete: once archival drops the
     // delete's completion time, its log attaches to a slice by requested time.
-    let copies = mor_stored_copies(table, delete_keys).await?;
-    mor_delete_copies(table, delete_keys, &copies).await
+    let index = crate::index::for_table_checked(table).await;
+    let (groups, slices) = index
+        .lookup_with_plan(
+            index.stored_copy_groups(table, delete_keys),
+            latest_slice_files(table),
+        )
+        .await?;
+    let record_keys: Vec<&str> = delete_keys
+        .iter()
+        .map(|key| key.record_key.as_str())
+        .collect();
+    mor_delete_copies(table, &slices, &groups, &record_keys).await
 }
 
 /// Deletes each matched row's key only from the file group the row was read
@@ -756,39 +744,39 @@ pub(super) async fn mor_delete_rows(
     table: &mut Table,
     rows: &[(HoodieKey, String)],
 ) -> Result<WriteResult> {
-    let slices = latest_slice_files(table).await?;
-    let mut copies: HashMap<HoodieKey, Vec<Arc<MorFileLocation>>> = HashMap::new();
-    for (key, file_id) in rows {
-        if let Some(location) = mor_location(&key.partition_path, file_id, &slices) {
-            copies.entry(key.clone()).or_default().push(location);
-        }
+    let mut grouper = crate::index::CopyGrouper::with_capacity(rows.len());
+    for (position, (key, file_id)) in rows.iter().enumerate() {
+        grouper.add(&key.record_key, position, &key.partition_path, file_id);
     }
-    let keys = rows.iter().map(|(key, _)| key.clone()).collect::<Vec<_>>();
-    mor_delete_copies(table, &keys, &copies).await
+    let groups = grouper.finish();
+    let record_keys: Vec<&str> = rows
+        .iter()
+        .map(|(key, _)| key.record_key.as_str())
+        .collect();
+    let slices = latest_slice_files(table).await?;
+    mor_delete_copies(table, &slices, &groups, &record_keys).await
 }
 
-/// Writes one delete log block per file group holding a copy in `copies`.
+/// Writes one delete log block per file group in `groups` that has a latest
+/// slice in `slices`, deleting the record keys at its positions in `record_keys`.
 async fn mor_delete_copies(
     table: &mut Table,
-    delete_keys: &[HoodieKey],
-    copies: &HashMap<HoodieKey, Vec<Arc<MorFileLocation>>>,
+    slices: &SliceFiles,
+    groups: &[crate::index::CopyGroup],
+    record_keys: &[&str],
 ) -> Result<WriteResult> {
-    // Each stored copy a requested key resolves to is deleted once. A group
-    // holds its location and the record keys to delete from it.
-    let mut grouped: HashMap<(&str, &str), (&MorFileLocation, Vec<&str>)> = HashMap::new();
-    let mut seen = HashSet::new();
-    for key in delete_keys {
-        for location in copies.get(key).into_iter().flatten() {
-            let group = (location.partition_path.as_str(), location.file_id.as_str());
-            if seen.insert((key.record_key.as_str(), group)) {
-                grouped
-                    .entry(group)
-                    .or_insert_with(|| (location.as_ref(), Vec::new()))
-                    .1
-                    .push(key.record_key.as_str());
-            }
-        }
-    }
+    let grouped: Vec<(Arc<MorFileLocation>, Vec<&str>)> = groups
+        .iter()
+        .filter_map(|group| {
+            let location = mor_location(&group.partition_path, &group.file_id, slices)?;
+            let keys = group
+                .positions
+                .iter()
+                .map(|&position| record_keys[position])
+                .collect();
+            Some((location, keys))
+        })
+        .collect();
     if grouped.is_empty() {
         return Ok(WriteResult::default());
     }
@@ -796,14 +784,14 @@ async fn mor_delete_copies(
     let instant = request_deltacommit(table, "DELETE").await?;
     let storage = table.file_system_view.storage.clone();
     // Markers for the delete log blocks before any data file is put.
-    let mut planned_markers = Vec::new();
-    for (partition_path, file_id) in grouped.keys() {
-        let log_name = format!(".{file_id}_{instant}.log.1_0-0-0");
-        planned_markers.push(crate::write::markers::Marker::create(
-            partition_path,
-            &log_name,
-        ));
-    }
+    let log_name =
+        |location: &MorFileLocation| format!(".{}_{instant}.log.1_0-0-0", location.file_id);
+    let planned_markers: Vec<_> = grouped
+        .iter()
+        .map(|(location, _)| {
+            crate::write::markers::Marker::create(&location.partition_path, &log_name(location))
+        })
+        .collect();
     // Stored while the delete blocks are built; each put waits for them.
     let markers =
         crate::write::markers::MarkersGate::new(storage.clone(), instant.clone(), planned_markers);
@@ -816,25 +804,32 @@ async fn mor_delete_copies(
     let mut record_index = Vec::new();
     // One delete log per file group. Each task encodes its block and puts it,
     // so no more blocks than the task parallelism are held at once.
-    struct DeleteLog<'a> {
+    struct DeleteLog {
         partition_path: String,
         file_id: String,
         log_name: String,
         log_file: String,
-        location: &'a MorFileLocation,
+        location: Arc<MorFileLocation>,
         keys: std::sync::Arc<Vec<String>>,
     }
     let mut logs = Vec::with_capacity(grouped.len());
     let mut puts: Vec<futures::future::BoxFuture<'static, Result<()>>> =
         Vec::with_capacity(grouped.len());
     let mut sizes = Vec::with_capacity(grouped.len());
-    for ((partition_path, file_id), (location, keys)) in grouped {
-        let log_name = format!(".{file_id}_{instant}.log.1_0-0-0");
-        let log_file = relative_data_path(partition_path, &log_name);
+    let partitions: HashSet<&str> = grouped
+        .iter()
+        .map(|(location, _)| location.partition_path.as_str())
+        .collect();
+    for partition_path in partitions {
         crate::write::ensure_partition_metadata(storage.as_ref(), partition_path, &instant).await?;
+    }
+    for (location, keys) in grouped {
+        let partition_path = location.partition_path.clone();
+        let file_id = location.file_id.clone();
+        let log_name = log_name(&location);
+        let log_file = relative_data_path(&partition_path, &log_name);
         let keys: std::sync::Arc<Vec<String>> =
             std::sync::Arc::new(keys.into_iter().map(str::to_string).collect());
-        let partition_path = partition_path.to_string();
         let (size_sender, size) = futures::channel::oneshot::channel();
         sizes.push(size);
         let (put_storage, put_path, put_keys, put_partition, put_instant, put_markers) = (
@@ -870,7 +865,7 @@ async fn mor_delete_copies(
         }));
         logs.push(DeleteLog {
             partition_path,
-            file_id: file_id.to_string(),
+            file_id,
             log_name,
             log_file,
             location,
