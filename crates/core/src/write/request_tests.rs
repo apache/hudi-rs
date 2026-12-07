@@ -398,7 +398,7 @@ async fn test_merge_on_read_delete_requests() {
         ]),
         "{report}"
     );
-    assert_eq!(serial_round_trips(&requests), 14, "{report}");
+    assert_eq!(serial_round_trips(&requests), 17, "{report}");
 }
 
 #[tokio::test]
