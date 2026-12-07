@@ -937,7 +937,10 @@ impl HudiTable {
         py: Python,
     ) -> PyResult<HudiWriteResult> {
         let batches = to_batches(data)?;
-        let options = UpsertOptions { update_columns };
+        let options = UpsertOptions {
+            update_columns,
+            ..Default::default()
+        };
         let result = py.detach(|| {
             rt().block_on(self.inner.upsert_with(batches, options))
                 .map_err(PythonError::from)

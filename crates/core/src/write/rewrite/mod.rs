@@ -80,6 +80,9 @@ pub struct UpsertOptions {
     /// update wins as under commit-time ordering and the row keeps its stored
     /// ordering value.
     pub update_columns: Option<Vec<String>>,
+    /// Shredding target types for top-level Variant columns in newly written
+    /// base files and Parquet log blocks. Unlisted columns use unshredded storage.
+    pub variant_shredding: std::collections::BTreeMap<String, arrow_schema::DataType>,
 }
 
 /// How a COW rewrite commits: same file-group slice vs replacecommit overwrite.
@@ -153,6 +156,13 @@ pub async fn upsert_batches(
     table.reload_timeline_for_write().await?;
     let batches = &crate::write::normalize_for_write(table, batches)?;
     ensure_configured_record_key(table)?;
+    if let Some(batch) = batches
+        .first()
+        .filter(|_| !options.variant_shredding.is_empty())
+    {
+        // Check the targets before creating any timeline artifacts.
+        crate::write::variant::encode_batches(vec![batch.slice(0, 0)], &options.variant_shredding)?;
+    }
     if table.is_mor() {
         return mor_upsert_batches(table, batches, options).await;
     }
@@ -512,8 +522,10 @@ pub async fn upsert_batches(
         rli_entries,
         updates,
         inserts,
-        MatchedSlot::None,
-        false,
+        MergeCommitOptions {
+            variant_shredding: options.variant_shredding,
+            ..Default::default()
+        },
     )
     .await
 }
@@ -580,8 +592,11 @@ pub async fn delete_filter(table: &mut Table, filter: Filter) -> Result<WriteRes
         Vec::new(),
         0,
         0,
-        MatchedSlot::Deletes,
-        true,
+        MergeCommitOptions {
+            matched_slot: MatchedSlot::Deletes,
+            abort_on_noop: true,
+            ..Default::default()
+        },
     )
     .await
 }
@@ -657,8 +672,11 @@ pub async fn update_filter(
         Vec::new(),
         0,
         0,
-        MatchedSlot::Updates,
-        true,
+        MergeCommitOptions {
+            matched_slot: MatchedSlot::Updates,
+            abort_on_noop: true,
+            ..Default::default()
+        },
     )
     .await
 }
@@ -723,8 +741,11 @@ pub async fn delete_keys(table: &mut Table, delete_keys: &[HoodieKey]) -> Result
         Vec::new(),
         0,
         0,
-        MatchedSlot::Deletes,
-        true,
+        MergeCommitOptions {
+            matched_slot: MatchedSlot::Deletes,
+            abort_on_noop: true,
+            ..Default::default()
+        },
     )
     .await
 }
