@@ -150,6 +150,11 @@ pub(crate) fn reconcile_batch_to_schema(
             if source_col.data_type() == target_field.data_type() {
                 return Ok(source_col.clone());
             }
+            // Parquet log batches reach the merge in their physical schema.
+            // Rebuild logical Variant values before any positional metadata rewrite.
+            if crate::schema::variant::contains_variant(target_field) {
+                return crate::schema::batch_evolution::evolve_array(source_col, target_field);
+            }
             // A base file written before a column was promoted holds the narrow
             // type, and the target is the table's current one. That is a real
             // value conversion, not a naming difference, so cast it the way the
