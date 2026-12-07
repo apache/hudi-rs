@@ -927,6 +927,42 @@ fn table_columns_to_index(
     columns_to_index(schema, version, &column_list, max_columns)
 }
 
+/// The top-level columns of `schema` the `column_stats` index definition lists in its
+/// `sourceFields`, or `None` when the table records no such definition.
+///
+/// Writers keep the definition in step with the columns they index, so a lookup needs keys
+/// for the listed columns alone. A table without a definition was written by a writer that
+/// predates them and may have indexed any column.
+pub(crate) async fn column_stats_lookup_columns(
+    table: &Table,
+    schema: &Schema,
+) -> Result<Option<Vec<String>>> {
+    let name = MetadataPartitionType::ColumnStats.partition_name();
+    let definitions: Option<serde_json::Value> = read_index_definitions(table)
+        .await?
+        .as_ref()
+        .and_then(|(_, existing)| existing.as_deref())
+        .filter(|bytes| !bytes.is_empty())
+        .map(serde_json::from_slice)
+        .transpose()
+        .map_err(|e| {
+            crate::error::CoreError::MetadataTable(format!("invalid index definitions: {e}"))
+        })?;
+    Ok(definitions.as_ref().and_then(|root| {
+        let fields = root
+            .pointer(&format!("/indexDefinitions/{name}/sourceFields"))?
+            .as_array()?;
+        Some(
+            fields
+                .iter()
+                .filter_map(|field| field.as_str())
+                .filter(|field| schema.field_with_name(field).is_ok())
+                .map(str::to_string)
+                .collect(),
+        )
+    }))
+}
+
 /// Java `HoodieTableConfig.RELATIVE_INDEX_DEFINITION_PATH`.
 pub(crate) const INDEX_DEFINITION_PATH_KEY: &str = "hoodie.table.index.defs.path";
 
