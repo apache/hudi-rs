@@ -617,23 +617,34 @@ mod tests {
     }
 
     /// With one cell per block, blocks held for parallel compression are
-    /// written in key order, and the thread count cannot change once cells
-    /// are appended, which would send later blocks past the held ones.
+    /// written in key order whether `finish` or a later append flushes the
+    /// last block, and the thread count cannot change once cells are
+    /// appended, which would send later blocks past the held ones.
     #[test]
     fn test_compression_threads_cannot_change_after_cells_are_appended() {
         let cells = [(b"a", b"1"), (b"b", b"2"), (b"c", b"3")];
-        let write = |threads: usize| {
+        let write = |threads: usize, count: usize| {
             let mut builder = HFileBuilder::new(1)
                 .with_compression(CompressionCodec::Gzip)
                 .unwrap()
                 .with_compression_threads(threads)
                 .unwrap();
-            for (key, value) in cells {
-                builder.append(key, value).unwrap();
+            for (key, value) in &cells[..count] {
+                builder.append(*key, *value).unwrap();
             }
             builder.finish(BTreeMap::new()).unwrap()
         };
-        assert_eq!(write(2), write(1));
+        for count in [2, 3] {
+            let bytes = write(2, count);
+            assert_eq!(bytes, write(1, count), "{count} cells");
+            let mut reader = HFileReader::new(bytes).unwrap();
+            let keys = ["a", "b", "c"];
+            let found = reader.lookup_records(&keys[..count]).unwrap();
+            for ((key, value), (found_key, record)) in cells.iter().zip(&found) {
+                assert_eq!(found_key.as_bytes(), *key);
+                assert_eq!(record.as_ref().unwrap().value(), *value);
+            }
+        }
 
         let mut builder = HFileBuilder::new(1)
             .with_compression(CompressionCodec::Gzip)
