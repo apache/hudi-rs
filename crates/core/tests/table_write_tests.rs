@@ -2079,6 +2079,61 @@ async fn test_upsert_dedupes_input_that_carries_record_keys() {
     }
 }
 
+/// A merge-on-read upsert checks the partition value of only the rows its
+/// deduplication keeps: a Boolean value, which the key generator refuses, on
+/// a row a later duplicate replaces does not fail the write, and the winner's
+/// null value puts it in the default partition.
+#[tokio::test]
+async fn test_mor_upsert_ignores_the_partition_value_of_a_replaced_duplicate() {
+    let flagged = |rows: Vec<(&str, Option<bool>, i64)>| {
+        RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Utf8, false),
+                Field::new("flag", DataType::Boolean, true),
+                Field::new("value", DataType::Int64, false),
+            ])),
+            vec![
+                Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.0))),
+                Arc::new(BooleanArray::from(
+                    rows.iter().map(|r| r.1).collect::<Vec<_>>(),
+                )),
+                Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.2))),
+            ],
+        )
+        .unwrap()
+    };
+    let dir = tempdir().unwrap();
+    let mut table = Table::create(dir.path().to_str().unwrap())
+        .with_table_name("trips")
+        .with_table_type(TableTypeValue::MergeOnRead)
+        .with_record_key_fields(["id"])
+        .with_partition_fields(["flag"])
+        .create()
+        .await
+        .unwrap();
+    table
+        .append([flagged(vec![("a", None, 1)])])
+        .await
+        .unwrap();
+
+    table
+        .upsert([flagged(vec![("b", Some(true), 2), ("b", None, 3)])])
+        .await
+        .unwrap();
+    let read = table.read(&ReadOptions::new()).await.unwrap();
+    assert_eq!(
+        rows_by_id(&read),
+        vec![("a".to_string(), 1), ("b".to_string(), 3)]
+    );
+    assert_eq!(
+        meta_keys(&read),
+        vec![
+            ("a".to_string(), "flag=__HIVE_DEFAULT_PARTITION__".to_string()),
+            ("b".to_string(), "flag=__HIVE_DEFAULT_PARTITION__".to_string()),
+        ]
+    );
+}
+
 /// Batches are concatenated by position, so a later batch whose columns are
 /// renamed or reordered must be rejected rather than merged.
 #[tokio::test]

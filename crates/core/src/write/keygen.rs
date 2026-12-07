@@ -123,14 +123,7 @@ pub fn hoodie_keys_for_batch_with_offset(
     row_id_offset: usize,
     partition_id: u32,
 ) -> Result<Vec<HoodieKey>> {
-    ensure_supported_key_generator(hudi_configs)?;
     let record_key_fields = configured_record_key_fields(hudi_configs)?;
-    let partition_fields: Vec<String> = hudi_configs.get_or_default(PartitionFields).into();
-    let hive_style: bool = hudi_configs.get_or_default(IsHiveStylePartitioning).into();
-    let url_encode: bool = hudi_configs
-        .get_or_default(IsPartitionPathUrlencoded)
-        .into();
-
     let record_keys = if record_key_fields.is_empty() {
         let instant = instant.ok_or_else(|| {
             CoreError::Write(
@@ -144,6 +137,22 @@ pub fn hoodie_keys_for_batch_with_offset(
     } else {
         encode_record_keys(hudi_configs, &record_key_fields, batch)?
     };
+    keys_with_partition_paths(hudi_configs, batch, record_keys)
+}
+
+/// The [`HoodieKey`]s of `batch`'s rows, whose record keys, `record_keys`, are
+/// already derived: each pairs with its row's partition path.
+pub(crate) fn keys_with_partition_paths(
+    hudi_configs: &HudiConfigs,
+    batch: &RecordBatch,
+    record_keys: Vec<String>,
+) -> Result<Vec<HoodieKey>> {
+    ensure_supported_key_generator(hudi_configs)?;
+    let partition_fields: Vec<String> = hudi_configs.get_or_default(PartitionFields).into();
+    let hive_style: bool = hudi_configs.get_or_default(IsHiveStylePartitioning).into();
+    let url_encode: bool = hudi_configs
+        .get_or_default(IsPartitionPathUrlencoded)
+        .into();
     record_keys
         .into_iter()
         .enumerate()

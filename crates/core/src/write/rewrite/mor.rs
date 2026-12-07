@@ -139,17 +139,10 @@ pub(super) async fn mor_upsert_batches(
 
     let batches = &validate_write_input(table, batches, "upsert").await?;
     let incoming = concat(batches)?;
+    let ordering_fields = event_time_ordering_fields(&table.hudi_configs)?;
     // Derived before the instant is requested, so input the key generator
     // refuses leaves no timeline trace.
-    let input_keys = hoodie_keys_for_batch(&table.hudi_configs, &incoming, None)?;
-    let ordering_fields = event_time_ordering_fields(&table.hudi_configs)?;
-    let deduplicated = deduplicate_input(&incoming, &input_keys, &ordering_fields)?;
-    let tagged_keys = if deduplicated.num_rows() == incoming.num_rows() {
-        input_keys
-    } else {
-        hoodie_keys_for_batch(&table.hudi_configs, &deduplicated, None)?
-    };
-    let incoming = deduplicated;
+    let (incoming, tagged_keys) = deduplicate_and_key(table, &incoming, &ordering_fields)?;
     let instant = request_deltacommit(table, "UPSERT").await?;
     let instant_time_millis = crate::write::metadata::instant_millis(&table.hudi_configs, &instant);
     let incoming_keys: Vec<String> = tagged_keys.iter().map(|k| k.record_key.clone()).collect();

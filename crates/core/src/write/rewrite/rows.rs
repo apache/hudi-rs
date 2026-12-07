@@ -160,6 +160,51 @@ pub(super) fn deduplicate_input(
     }
 }
 
+/// `batch` without its duplicate keys, as [`deduplicate_input`] leaves it, and
+/// the keys of the rows it keeps. Partition paths are derived for the kept rows
+/// only: a replaced row is never written, so a partition value the key
+/// generator refuses on it does not fail the write.
+pub(super) fn deduplicate_and_key(
+    table: &Table,
+    batch: &RecordBatch,
+    ordering_fields: &[String],
+) -> Result<(RecordBatch, Vec<HoodieKey>)> {
+    if batch
+        .column_by_name(MetaField::RecordKey.as_ref())
+        .is_some()
+    {
+        let deduplicated = deduplicate_last_by_key(
+            batch,
+            string_column(batch, MetaField::RecordKey.as_ref())?
+                .iter()
+                .flatten(),
+            ordering_fields,
+        )?;
+        let keys = hoodie_keys_for_batch(&table.hudi_configs, &deduplicated, None)?;
+        return Ok((deduplicated, keys));
+    }
+    let mut record_keys = batch_record_keys(table, batch)?;
+    let (deduplicated, record_keys) = match winner_rows(
+        batch,
+        record_keys.iter().map(String::as_str),
+        ordering_fields,
+    )? {
+        None => (batch.clone(), record_keys),
+        Some(rows) => (
+            take_batch(batch, &rows)?,
+            rows.iter()
+                .map(|row| std::mem::take(&mut record_keys[*row as usize]))
+                .collect(),
+        ),
+    };
+    let keys = crate::write::keygen::keys_with_partition_paths(
+        &table.hudi_configs,
+        &deduplicated,
+        record_keys,
+    )?;
+    Ok((deduplicated, keys))
+}
+
 /// Record keys of `batch`: `_hoodie_record_key` when the batch carries it,
 /// otherwise derived from the configured record key fields.
 pub(super) fn batch_record_keys(table: &Table, batch: &RecordBatch) -> Result<Vec<String>> {
@@ -371,6 +416,19 @@ pub(super) fn deduplicate_last_by_key<'a>(
     keys: impl Iterator<Item = &'a str>,
     ordering_fields: &[String],
 ) -> Result<RecordBatch> {
+    match winner_rows(batch, keys, ordering_fields)? {
+        None => Ok(batch.clone()),
+        Some(rows) => take_batch(batch, &rows),
+    }
+}
+
+/// The rows of `batch` that [`deduplicate_last_by_key`] keeps, in input order,
+/// or `None` when it keeps every row.
+fn winner_rows<'a>(
+    batch: &RecordBatch,
+    keys: impl Iterator<Item = &'a str>,
+    ordering_fields: &[String],
+) -> Result<Option<Vec<u32>>> {
     // One comparator per ordering field, hoisted out of the duplicate loop;
     // fields compare lexicographically (first field breaks ties via the next).
     let columns = ordering_fields
@@ -410,11 +468,11 @@ pub(super) fn deduplicate_last_by_key<'a>(
         }
     }
     if winners.len() == batch.num_rows() {
-        return Ok(batch.clone());
+        return Ok(None);
     }
     let mut indices = winners.into_values().collect::<Vec<_>>();
     indices.sort_unstable();
-    take_batch(batch, &indices)
+    Ok(Some(indices))
 }
 
 pub(super) fn string_values(batch: &RecordBatch, field: &str) -> Result<Vec<String>> {
