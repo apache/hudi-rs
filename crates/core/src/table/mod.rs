@@ -612,7 +612,36 @@ impl Table {
         self.timeline
             .reload_completed_commits_from((!rolled_back).then_some(listed))
             .await?;
+        self.reopen_metadata_table_if_behind();
         Ok(())
+    }
+
+    /// Drop what a starting write opened and listed of the metadata table
+    /// when the data timeline it listed after them holds a completed commit
+    /// newer than any metadata delta commit the metadata table showed: a
+    /// commit, such as a compaction's beside the write, completed between
+    /// the two listings. The plan then opens and lists the metadata table
+    /// again.
+    fn reopen_metadata_table_if_behind(&mut self) {
+        let Some(mdt) = self.opened_metadata_table() else {
+            return;
+        };
+        let latest_metadata = mdt
+            .timeline
+            .completed_commits
+            .iter()
+            .filter(|instant| instant.action == crate::timeline::instant::Action::DeltaCommit)
+            .map(|instant| instant.timestamp.as_str())
+            .max();
+        let latest_data = self
+            .timeline
+            .completed_commits
+            .iter()
+            .map(|instant| instant.timestamp.as_str())
+            .max();
+        if latest_data > latest_metadata {
+            self.clear_read_caches_for_write();
+        }
     }
 
     /// [`Self::reload_timeline_for_write`] for a compaction, which rolls back
@@ -3909,6 +3938,65 @@ mod tests {
 
         table.append([batch("b")]).await.unwrap();
         assert!(table.cached_estimator.get().is_none());
+    }
+
+    fn id_value_batch(id: &str) -> RecordBatch {
+        RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Utf8, false),
+                Field::new("value", DataType::Int64, false),
+            ])),
+            vec![
+                Arc::new(arrow_array::StringArray::from(vec![id])),
+                Arc::new(arrow_array::Int64Array::from(vec![1])),
+            ],
+        )
+        .unwrap()
+    }
+
+    /// A write opens the metadata table before it lists the data timeline.
+    /// When a commit lands between the two, the data listing shows it and the
+    /// metadata table does not, and the write opens the metadata table again
+    /// before it plans; otherwise it keeps the one it opened.
+    #[tokio::test]
+    async fn test_write_reopens_a_metadata_table_listed_before_a_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let mut table = Table::create(uri)
+            .with_table_name("t")
+            .with_record_key_fields(["id"])
+            .create()
+            .await
+            .unwrap();
+        table.append([id_value_batch("a")]).await.unwrap();
+
+        // The metadata table and the data timeline as a starting write lists them.
+        table.clear_read_caches_for_write();
+        table.get_or_init_metadata_table().await.unwrap();
+        table.timeline.reload_completed_commits().await.unwrap();
+        table.reopen_metadata_table_if_behind();
+        assert!(table.opened_metadata_table().is_some());
+
+        // Another commit completes after the metadata table was opened and
+        // before the data timeline is listed.
+        table.clear_read_caches_for_write();
+        table.get_or_init_metadata_table().await.unwrap();
+        let mut other = Table::new(uri).await.unwrap();
+        other.append([id_value_batch("b")]).await.unwrap();
+        table.timeline.reload_completed_commits().await.unwrap();
+        let latest = table.timeline.get_latest_commit_timestamp().unwrap();
+        table.reopen_metadata_table_if_behind();
+        assert!(table.opened_metadata_table().is_none());
+        assert!(table.write_in_progress());
+
+        let mdt = table.open_metadata_table_for_plan().await.unwrap();
+        assert!(
+            mdt.timeline
+                .completed_commits
+                .iter()
+                .any(|instant| instant.timestamp == latest),
+            "{latest}"
+        );
     }
 
     /// The sample carries the size its commit recorded for it, which is the
