@@ -153,7 +153,8 @@ pub(super) async fn mor_upsert_batches(
     let tagged_keys = hoodie_keys_for_batch(&table.hudi_configs, &incoming, Some(&instant))?;
     let incoming_keys: Vec<String> = tagged_keys.iter().map(|k| k.record_key.clone()).collect();
     // The instant is fenced while the write looks its keys up and plans.
-    let locations = planned_while_fencing(mor_file_locations(table, &tagged_keys), fencing).await?;
+    let locations =
+        planned_while_fencing(table, mor_file_locations(table, &tagged_keys), fencing).await?;
     let mut update_indices: HashMap<(String, String), Vec<u32>> = HashMap::new();
     let mut insert_indices_by_partition: HashMap<String, Vec<u32>> = HashMap::new();
     let mut updates = 0;

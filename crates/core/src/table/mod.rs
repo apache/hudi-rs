@@ -117,7 +117,7 @@ pub struct Table {
     /// next plan of the same snapshot. Shared across clones and dropped by
     /// [`Table::clear_read_caches`], like the metadata-table handle.
     cached_metadata_snapshot: Arc<std::sync::Mutex<Option<Arc<MetadataSnapshot>>>>,
-    /// What a write in progress has listed of the metadata table, and `None`
+    /// What a write in progress has read of the metadata table, and `None`
     /// while no write is in progress; see
     /// [`Table::metadata_partition_files_for_write`].
     cached_metadata_partition_files: Arc<std::sync::Mutex<Option<WriteReads>>>,
@@ -132,11 +132,16 @@ pub struct Table {
 /// or `None` when the partition does not exist.
 type PartitionFilesCell = Arc<OnceCell<Option<Arc<Vec<FileMetadata>>>>>;
 
-/// The metadata partition listings a write in progress has taken, by
-/// partition.
+/// The index definitions path and the file's contents, if it exists, read at
+/// most once.
+type IndexDefinitionsCell = Arc<OnceCell<Option<(String, Option<bytes::Bytes>)>>>;
+
+/// The reads a write in progress has taken: metadata partition listings, by
+/// partition, and the index definitions.
 #[derive(Debug, Default)]
 struct WriteReads {
     partition_files: HashMap<String, PartitionFilesCell>,
+    index_definitions: IndexDefinitionsCell,
     /// The scope of the write verb these belong to; once it is dropped, as
     /// when the verb's future is dropped before it ends, they serve nothing.
     scope: Option<std::sync::Weak<()>>,
@@ -319,7 +324,15 @@ impl Table {
         if !self.is_metadata_table_enabled() {
             return None;
         }
-        match self.metadata_table_now().await {
+        // A write opens the metadata table as it begins, beside the listing
+        // of the data timeline it plans from, and again if that listing shows
+        // a commit the metadata table did not. A table has one writer, so
+        // nothing but this write's own commit changes either after that.
+        let opened = match self.opened_metadata_table() {
+            Some(mdt) if self.write_in_progress() => Ok(mdt.clone()),
+            _ => self.metadata_table_now().await,
+        };
+        match opened {
             Ok(mdt) => Some(mdt),
             Err(e) => {
                 log::warn!("Failed to create metadata table, falling back to storage listing: {e}");
@@ -439,7 +452,19 @@ impl Table {
         let storage = &self.file_system_view.storage;
         let list = |partition: &str| {
             let dir = format!(".hoodie/metadata/{partition}");
-            async move { storage.list_files(Some(&dir)).await.ok() }
+            let partition = partition.to_string();
+            async move {
+                // A write lists each partition once, as it begins.
+                if self.write_in_progress() {
+                    return self
+                        .metadata_partition_files_for_write(&partition)
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|files| files.as_ref().clone());
+                }
+                storage.list_files(Some(&dir)).await.ok()
+            }
         };
         // The read's file pruner also drops filters the table schema cannot
         // bind, which is not read yet, so this may list for a plan that then
@@ -566,6 +591,41 @@ impl Table {
         }
     }
 
+    /// The table's index definitions path and the file's contents, if it
+    /// exists, from one read per write; with no write in progress every call
+    /// reads. A write may store new definitions, which it does not read back.
+    pub(crate) async fn index_definitions_for_write(
+        &self,
+    ) -> Result<Option<(String, Option<bytes::Bytes>)>> {
+        let cell = self.with_write_reads(|reads| reads.index_definitions.clone());
+        let read = || crate::write::metadata::read_index_definitions(self);
+        match cell {
+            Some(cell) => Ok(cell.get_or_try_init(read).await?.clone()),
+            None => read().await,
+        }
+    }
+
+    /// Open the metadata table and take the listings of the metadata
+    /// partitions every write reads besides the record index, which the
+    /// layout check lists: `files` for the plan, and `column_stats` for the
+    /// commit when the table keeps column stats.
+    async fn list_metadata_partitions_for_write(&self) {
+        use crate::metadata::table::records::{FilesPartitionRecord, MetadataPartitionType};
+        if !self.is_metadata_table_enabled() || self.get_metadata_table_partitions().is_empty() {
+            return;
+        }
+        let _ = futures::join!(
+            self.get_or_init_metadata_table(),
+            self.metadata_partition_files_for_write(FilesPartitionRecord::PARTITION_NAME),
+            async {
+                if crate::write::metadata::is_column_stats_enabled(self) {
+                    let partition = MetadataPartitionType::ColumnStats.partition_name();
+                    let _ = self.metadata_partition_files_for_write(partition).await;
+                }
+            }
+        );
+    }
+
     /// Refuse to plan file slices when the schema-on-read history renames a
     /// column or reuses a dropped column's name: base files keep the old
     /// names, and reading them by name returns NULLs or another column's values.
@@ -603,8 +663,18 @@ impl Table {
         // any new instant is minted. One listing of the timeline serves the
         // search for them and, when there is none, the reload.
         let timeline = self.timeline.clone();
+        let this = self.clone();
         let listed = self
-            .validate_for_write(async move { timeline.list_active_timeline().await })
+            .validate_for_write(async move {
+                // The metadata partitions the plan and the commit read are
+                // listed beside the timeline. A failed listing is left for
+                // its reader to take again and report.
+                let (listed, ..) = futures::join!(
+                    timeline.list_active_timeline(),
+                    this.list_metadata_partitions_for_write()
+                );
+                listed
+            })
             .await?;
         let rolled_back =
             crate::write::rollback::rollback_failed_writes(self, &listed.files).await?;

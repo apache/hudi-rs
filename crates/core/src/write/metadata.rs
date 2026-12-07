@@ -1023,7 +1023,9 @@ pub(crate) fn column_stats_index_definition_json(
 
 /// The table's configured index definitions path and the file's contents, if
 /// it exists.
-async fn read_index_definitions(table: &Table) -> Result<Option<(String, Option<bytes::Bytes>)>> {
+pub(crate) async fn read_index_definitions(
+    table: &Table,
+) -> Result<Option<(String, Option<bytes::Bytes>)>> {
     let Some(path) = table
         .hudi_configs
         .as_options()
@@ -1111,7 +1113,7 @@ pub async fn update_column_stats_partitions(
     // The listing the column_stats write routes by is taken while the
     // definitions are read, when the write keeps it; a failed listing is
     // that write's to report.
-    let (index_definitions, _) = futures::join!(read_index_definitions(table), async {
+    let (index_definitions, _) = futures::join!(table.index_definitions_for_write(), async {
         if table.write_in_progress() {
             let partition = MetadataPartitionType::ColumnStats.partition_name();
             let _ = table.metadata_partition_files_for_write(partition).await;

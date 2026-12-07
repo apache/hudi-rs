@@ -87,10 +87,13 @@ On an object store a commit's time is mostly its requests, so a write makes
 each one once and overlaps the ones that do not depend on each other:
 
 - It lists the data timeline once to find failed writes and to reload its
-  handle, and lists each metadata partition and the metadata timeline once
-  (again only when another commit completed while the write began). A
-  completed instant file is read once per table handle, kept once it reads
-  as a whole Avro file, and the commit a write stores is not read back.
+  handle, and beside that listing opens the metadata table and lists the
+  metadata partitions it reads, once each (again only when another commit
+  completed while the write began). The index definitions are read while
+  an upsert or a copy-on-write delete plans. A completed instant file is
+  read once per table handle, kept once it reads as a whole Avro file, and
+  the commit a write stores is not read back.
+- A plan reads the logs of a metadata `files` partition slice all at once.
 - An upsert, or a delete on a copy-on-write table, looks its keys up in the
   record index and plans its file slices together, while its instant is
   fenced. A merge-on-read delete looks its keys up first, so a compaction

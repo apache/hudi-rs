@@ -171,11 +171,19 @@ async fn begin_instant(
 /// files. The fencing is awaited even when the plan fails, so its puts are
 /// never dropped in flight to land behind a later rollback, and its failure
 /// is the one reported.
+///
+/// The index definitions the commit reads with column stats are read here
+/// too; a failed read is left for the commit to take again and report.
 async fn planned_while_fencing<T>(
+    table: &Table,
     plan: impl Future<Output = Result<T>>,
     fencing: Fencing,
 ) -> Result<T> {
-    let (planned, fenced) = futures::join!(plan, fencing);
+    let (planned, fenced, _) = futures::join!(plan, fencing, async {
+        if is_column_stats_enabled(table) {
+            let _ = table.index_definitions_for_write().await;
+        }
+    });
     fenced?;
     planned
 }
@@ -284,6 +292,7 @@ pub async fn upsert_batches(
     let index = crate::index::for_table_checked(table).await;
     // The instant is fenced while the write looks its keys up and plans.
     let ((locations, avg_record_size), slices_by_partition) = planned_while_fencing(
+        table,
         index.lookup_with_plan(
             async {
                 futures::try_join!(index.tag_location(table, &incoming_hoodie_keys), async {
@@ -780,7 +789,7 @@ pub async fn delete_keys(table: &mut Table, delete_keys: &[HoodieKey]) -> Result
             crate::index::TableIndex::Simple(_) => index.stored_copies(table, delete_keys).await,
         }
     };
-    let copies = planned_while_fencing(lookup, fencing).await?;
+    let copies = planned_while_fencing(table, lookup, fencing).await?;
     let affected_file_ids = copies
         .values()
         .flatten()
