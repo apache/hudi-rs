@@ -46,7 +46,8 @@ use crate::timeline::instant::{Action, State};
 use crate::timeline::loader::{PrelistedTimeline, TimelineLoader};
 use crate::timeline::selector::TimelineSelector;
 use crate::timeline::view::TimelineView;
-use arrow_schema::Schema;
+use arrow_schema::{Schema, SchemaRef};
+use futures::FutureExt;
 use instant::Instant;
 
 use serde_json::{Map, Value};
@@ -118,6 +119,15 @@ pub(crate) struct ListedInstants {
     /// [`Self::latest_clean`]'s earliest commit to retain, decoded once: a
     /// DataFusion scan plans more than once per query.
     pub retained_by_latest_clean: Arc<tokio::sync::OnceCell<Option<String>>>,
+    /// The latest completed commit in this listing, which is also the last of
+    /// [`Timeline::completed_commits`] unless a timeline narrowed that set
+    /// while sharing the listing.
+    latest_commit: Option<Instant>,
+    /// [`Self::latest_commit`]'s metadata, read once per listing: a read
+    /// resolves the schema and samples a base file from it more than once.
+    latest_commit_metadata: Arc<tokio::sync::OnceCell<Arc<Map<String, Value>>>>,
+    /// The data schema resolved from [`Self::latest_commit_metadata`].
+    latest_data_schema: Arc<tokio::sync::OnceCell<SchemaRef>>,
 }
 
 pub const EARLIEST_START_TIMESTAMP: &str = "19700101000000000";
@@ -216,6 +226,7 @@ impl Timeline {
             None,
             None,
         )?;
+        let admitted = TimelineLoader::instants_from_files(&files, selector, false);
         self.listed = Arc::new(ListedInstants {
             pending: TimelineLoader::pending_instant_times(&files),
             rollbacks_and_restores: TimelineLoader::instants_from_files(
@@ -228,8 +239,16 @@ impl Timeline {
                 .into_iter()
                 .next(),
             retained_by_latest_clean: Arc::default(),
+            // The same instant `set_active_instants` ends `completed_commits` with.
+            latest_commit: admitted
+                .iter()
+                .rev()
+                .find(|i| i.state == State::Completed && i.action != Action::Compaction)
+                .cloned(),
+            latest_commit_metadata: Arc::default(),
+            latest_data_schema: Arc::default(),
         });
-        Ok(TimelineLoader::instants_from_files(&files, selector, false))
+        Ok(admitted)
     }
 
     /// Set the completed commits, the pending instants and the archival
@@ -467,11 +486,31 @@ impl Timeline {
         Ok(clustering_instants)
     }
 
+    /// The commit metadata of `instant`, served from the listing's cache when
+    /// it is the listing's latest completed commit.
     pub(crate) async fn get_instant_metadata(
         &self,
         instant: &Instant,
-    ) -> Result<Map<String, Value>> {
-        self.active_loader.load_instant_metadata(instant).await
+    ) -> Result<Arc<Map<String, Value>>> {
+        let load = || async {
+            self.active_loader
+                .load_instant_metadata(instant)
+                .await
+                .map(Arc::new)
+        };
+        // Boxed and type-erased: inline, the cached load deepens every
+        // caller's future past the compiler's layout and auto-trait depth
+        // limits in the integration tests.
+        if self.listed.latest_commit.as_ref() != Some(instant) {
+            return load().boxed().await;
+        }
+        let metadata = self
+            .listed
+            .latest_commit_metadata
+            .get_or_try_init(load)
+            .boxed()
+            .await?;
+        Ok(metadata.clone())
     }
 
     /// The raw bytes of one instant file, for readers that decode a record
@@ -498,7 +537,7 @@ impl Timeline {
             .await
     }
 
-    pub(crate) async fn get_latest_commit_metadata(&self) -> Result<Map<String, Value>> {
+    pub(crate) async fn get_latest_commit_metadata(&self) -> Result<Arc<Map<String, Value>>> {
         match self.completed_commits.iter().next_back() {
             Some(instant) => self.get_instant_metadata(instant).await,
             None => Err(CoreError::TimelineNoCommit),
@@ -619,8 +658,28 @@ impl Timeline {
     /// This API behaves differently from [crate::table::Table::get_schema],
     /// which additionally looks for [HudiTableConfig::CreateSchema](crate::config::table::HudiTableConfig::CreateSchema) in the table config.
     pub async fn get_latest_schema(&self) -> Result<Schema> {
-        let commit_metadata = self.get_latest_commit_metadata().await?;
-        resolve_data_schema_from_commit_metadata(&commit_metadata, self.storage.clone()).await
+        let latest = self
+            .completed_commits
+            .last()
+            .ok_or(CoreError::TimelineNoCommit)?;
+        let resolve = || async {
+            let commit_metadata = self.get_instant_metadata(latest).await?;
+            resolve_data_schema_from_commit_metadata(&commit_metadata, self.storage.clone())
+                .await
+                .map(SchemaRef::new)
+        };
+        // Boxed for the same layout-depth reason as `get_instant_metadata`.
+        let schema = if self.listed.latest_commit.as_ref() == Some(latest) {
+            self.listed
+                .latest_data_schema
+                .get_or_try_init(resolve)
+                .boxed()
+                .await?
+                .clone()
+        } else {
+            resolve().boxed().await?
+        };
+        Ok(schema.as_ref().clone())
     }
 
     /// Get all completed instants (commit/deltacommit/replacecommit) whose
@@ -934,6 +993,44 @@ mod tests {
                 Instant::from_str("20240402144910683.commit").unwrap(),
             ]
         )
+    }
+
+    /// Only the listing's latest commit is cached: a timeline narrowed below
+    /// it while sharing the listing reads its own latest commit uncached and
+    /// leaves the cache to the listing's.
+    #[tokio::test]
+    async fn only_the_listings_latest_commit_metadata_is_cached() -> Result<()> {
+        let table = crate::table::Table::new(&SampleTable::V9TxnsSimpleMeta.path_to_cow()).await?;
+        let timeline = &table.timeline;
+        let commits = &timeline.completed_commits;
+        assert!(commits.len() > 1);
+        let previous = &commits[commits.len() - 2];
+        let narrowed =
+            timeline.as_of_completion_time(previous.completion_timestamp.as_deref().unwrap())?;
+        assert_eq!(narrowed.completed_commits.last(), Some(previous));
+
+        let expected = timeline
+            .active_loader
+            .load_instant_metadata(previous)
+            .await?;
+        assert_eq!(*narrowed.get_latest_commit_metadata().await?, expected);
+        narrowed.get_latest_schema().await?;
+        assert!(!timeline.listed.latest_commit_metadata.initialized());
+        assert!(!timeline.listed.latest_data_schema.initialized());
+
+        let latest = timeline.get_latest_commit_metadata().await?;
+        assert_ne!(*latest, expected);
+        assert!(Arc::ptr_eq(
+            &latest,
+            &timeline.get_latest_commit_metadata().await?
+        ));
+        assert!(Arc::ptr_eq(
+            &latest,
+            &narrowed
+                .get_instant_metadata(commits.last().unwrap())
+                .await?
+        ));
+        Ok(())
     }
 
     #[tokio::test]

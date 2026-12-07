@@ -179,6 +179,58 @@ pub(crate) fn filter_pushdown(
     })
 }
 
+/// Add typed bounds only on base-only reads. The row mask still evaluates every
+/// surviving row, including residuals and paths without usable statistics.
+pub(super) fn with_variant_predicates(
+    ordinary: Option<FilterPushdown>,
+    predicates: &[crate::expr::variant::VariantPredicate],
+    schema: &Schema,
+) -> Option<FilterPushdown> {
+    if predicates.is_empty()
+        || !predicates.iter().all(|p| {
+            schema
+                .field_with_name(p.column())
+                .is_ok_and(|f| f.has_valid_extension_type::<parquet::variant::VariantType>())
+        })
+    {
+        return ordinary;
+    }
+    let mut pushdown = ordinary.unwrap_or_else(|| FilterPushdown {
+        row_filter: Arc::new(|_, _| None),
+        row_groups: Arc::new(|_| None),
+        pages: None,
+        mor_pk_safe: false,
+    });
+    pushdown.row_groups = variant_row_groups(predicates.to_vec(), Some(pushdown.row_groups));
+    pushdown.mor_pk_safe = false;
+    Some(pushdown)
+}
+
+pub(super) fn variant_row_groups(
+    predicates: Vec<crate::expr::variant::VariantPredicate>,
+    existing: Option<RowGroupSelector>,
+) -> RowGroupSelector {
+    Arc::new(move |metadata| {
+        let mut groups = existing
+            .as_ref()
+            .and_then(|select| select(metadata))
+            .unwrap_or_else(|| (0..metadata.num_row_groups()).collect());
+        let paths: Vec<_> = predicates
+            .iter()
+            .filter_map(|p| p.pruning_bounds(metadata))
+            .collect();
+        groups.retain(|&i| {
+            !paths.iter().any(|(path, comparison)| {
+                path.bounds(i).is_some_and(|bounds| {
+                    bounds.data_type == *comparison.field.data_type()
+                        && comparison.rules_out(&bounds)
+                })
+            })
+        });
+        Some(groups)
+    })
+}
+
 /// The rows of `row_groups`, in order, that no page statistics rule out, or
 /// `None` when the page index rules out none of them.
 ///

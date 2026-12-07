@@ -36,6 +36,7 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::Int32Type;
 use arrow_array::{Array, ArrayRef, RecordBatch};
 use arrow_schema::DataType;
+use hudi_core::expr::variant::VariantScan;
 use hudi_core::table::{QueryType, ReadOptions, Table};
 use hudi_test::variant::{variant_rows, variant_table_path};
 use parquet::arrow::parquet_to_arrow_schema;
@@ -57,6 +58,32 @@ async fn test_spark_variant_tables_snapshot_time_travel_and_projection() {
             vec![(1, json!({"new_field": 123, "updated": true}))],
             "{name} snapshot"
         );
+        use futures::TryStreamExt;
+        use hudi_core::expr::variant::TypedVariantPath;
+        let path = TypedVariantPath::new("new_field", DataType::Int64).unwrap();
+        let batches: Vec<_> = table
+            .read_stream_with_variant(
+                &ReadOptions {
+                    filters: vec![],
+                    projection: Some(vec!["v".into()]),
+                    hudi_options: Default::default(),
+                },
+                VariantScan::default().with_projection("v", path),
+            )
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let actual: Vec<_> = batches
+            .iter()
+            .flat_map(|b| {
+                b.column(0)
+                    .as_primitive::<arrow_array::types::Int64Type>()
+                    .iter()
+            })
+            .collect();
+        assert_eq!(actual, [Some(123)], "{name} scalar snapshot");
         let commits = &table.get_timeline().completed_commits;
         let incremental = table
             .read(
@@ -271,6 +298,128 @@ fn rows(batches: &[RecordBatch]) -> BTreeMap<i32, Row> {
             (ids.value(i), (v[i].clone(), nv[i].clone(), elements))
         })
         .collect()
+}
+
+async fn string_path_for_id(table: &Table, path: &str, id: &str) -> Vec<Option<String>> {
+    use futures::TryStreamExt;
+    use hudi_core::expr::variant::TypedVariantPath;
+
+    let options = ReadOptions::new().with_filters([("id", "=", id)]).unwrap();
+    let path = TypedVariantPath::new(path, DataType::Utf8).unwrap();
+    let batches: Vec<_> = table
+        .read_stream_with_variant(
+            &options.with_projection(["v"]),
+            VariantScan::default().with_projection("v", path),
+        )
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    batches
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_string::<i32>()
+                .iter()
+                .map(|v| v.map(str::to_owned))
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn file_group_scalar_rejects_an_ordinary_column_of_the_requested_type() {
+    use futures::TryStreamExt;
+    use hudi_core::expr::variant::TypedVariantPath;
+    let opts = ReadOptions::new();
+    let table = Table::new(&table_path("variant_shredded_cow"))
+        .await
+        .unwrap();
+    let slice = table.get_file_slices(&opts).await.unwrap().remove(0);
+    let reader = table
+        .create_file_group_reader_with_options(None, std::iter::empty::<(&str, &str)>())
+        .await
+        .unwrap()
+        .with_variant_scan(VariantScan::default().with_projection(
+            "id",
+            TypedVariantPath::new("no_such_path", DataType::Int32).unwrap(),
+        ));
+    let mut stream = reader.read_file_slice_stream(&slice, &opts).await.unwrap();
+    assert!(stream.try_next().await.is_err());
+}
+
+#[tokio::test]
+async fn shredded_scalar_reads_the_latest_value() {
+    for fixture in ["variant_shredded_cow", "variant_shredded_mor"] {
+        let table = Table::new(&table_path(fixture)).await.unwrap();
+        assert_eq!(
+            string_path_for_id(&table, "b", "1").await,
+            [Some("y".to_owned())],
+            "{fixture}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn v1_scalar_reads_use_the_table_variant_field() {
+    let table = Table::new_with_options(
+        &table_path("variant_mor_avro"),
+        [("hoodie.read.file.group.reader.version", "1")],
+    )
+    .await
+    .unwrap();
+    use hudi_core::expr::variant::TypedVariantPath;
+    let options = ReadOptions::new().with_projection(["v"]);
+    let scan = VariantScan::default().with_projection(
+        "v",
+        TypedVariantPath::new("new_field", DataType::Int64).unwrap(),
+    );
+    let batches = table.read_with_variant(&options, scan).await.unwrap();
+    let values: Vec<_> = batches
+        .iter()
+        .flat_map(|b| {
+            b.column(0)
+                .as_primitive::<arrow_array::types::Int64Type>()
+                .iter()
+        })
+        .collect();
+    assert_eq!(values, [Some(123)]);
+}
+
+#[tokio::test]
+async fn ignore_defaults_merges_the_variant_before_extracting_its_scalar() {
+    let table = Table::new_with_options(
+        &table_path("variant_shredded_mor"),
+        [("hoodie.table.partial.update.mode", "IGNORE_DEFAULTS")],
+    )
+    .await
+    .unwrap();
+    use futures::TryStreamExt;
+    use hudi_core::expr::variant::TypedVariantPath;
+    let options = ReadOptions::new()
+        .with_filters([("id", "=", "1")])
+        .unwrap()
+        .with_projection(["v"]);
+    let scan = VariantScan::default()
+        .with_projection("v", TypedVariantPath::new("c[0]", DataType::Int64).unwrap());
+    let batches: Vec<_> = table
+        .read_stream_with_variant(&options, scan)
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    // The winning object omits c. Projecting before IGNORE_DEFAULTS would retain the base value 1.
+    let values: Vec<_> = batches
+        .iter()
+        .flat_map(|b| {
+            b.column(0)
+                .as_primitive::<arrow_array::types::Int64Type>()
+                .iter()
+        })
+        .collect();
+    assert_eq!(values, [None]);
 }
 
 #[tokio::test]
