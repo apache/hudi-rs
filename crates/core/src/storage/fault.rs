@@ -524,6 +524,10 @@ impl ObjectStore for BeforeRequestStore {
 pub(crate) enum MultipartFault {
     /// Starting the upload is refused, as for a writer without permission.
     StartRefused,
+    /// Starting the upload succeeds and every part is refused, as Azure, which
+    /// starts an upload without a request, refuses a writer that may put a
+    /// blob but not stage blocks.
+    PartsRefused,
     /// Every part lands and the completion fails.
     CompletionFails,
     /// No part ever finishes.
@@ -571,6 +575,12 @@ impl MultipartUpload for FaultedUpload {
     fn put_part(&mut self, data: PutPayload) -> UploadPart {
         match self.fault {
             MultipartFault::PartsHang => Box::pin(futures::future::pending()),
+            MultipartFault::PartsRefused => {
+                Box::pin(futures::future::ready(Err(object_store::Error::PermissionDenied {
+                    path: "part".to_string(),
+                    source: "injected missing staging permission".into(),
+                })))
+            }
             _ => self.inner.put_part(data),
         }
     }
