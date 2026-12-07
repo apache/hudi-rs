@@ -841,3 +841,97 @@ async fn test_rollback_fence_delete_failure_fails_the_write() {
     assert_eq!(completed_rollbacks(&timeline), 1);
     assert_eq!(rows(&Table::new(uri).await.unwrap()).await, 2);
 }
+
+/// A merge-on-read delete across many file groups holds no more encoded delete
+/// log blocks than the write task parallelism, and a failed log put still
+/// removes the delete logs that landed.
+#[tokio::test]
+async fn test_mor_delete_holds_at_most_parallelism_encoded_logs() {
+    use crate::storage::fault::{FaultyPutStore, PutFault};
+    use super::mor::encoded_delete_logs;
+    const GROUPS: usize = 8;
+
+    let cities: Vec<String> = (0..GROUPS).map(|i| format!("c{i}")).collect();
+    let keys: Vec<String> = (0..GROUPS).map(|i| format!("k{i}")).collect();
+    let rows_in = |ts: i64| -> Vec<(&str, &str, i64, i64)> {
+        (0..GROUPS)
+            .map(|i| (keys[i].as_str(), cities[i].as_str(), ts, i as i64))
+            .collect()
+    };
+    fn data_logs(dir: &std::path::Path) -> usize {
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| !path.ends_with(".hoodie"))
+            .map(|path| match path.is_dir() {
+                true => data_logs(&path),
+                false => path.to_string_lossy().contains(".log.") as usize,
+            })
+            .sum()
+    }
+    // Hold at most the parallelism, then fail one put with the rest drained.
+    for (parallelism, fail) in [(1, false), (3, false), (1, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        Table::create(uri)
+            .with_table_name("t")
+            .with_table_type(TableTypeValue::MergeOnRead)
+            .with_record_key_fields(["id"])
+            .with_partition_fields(["city"])
+            .with_ordering_fields(["ts"])
+            .create()
+            .await
+            .unwrap()
+            .append([batch(&rows_in(1))])
+            .await
+            .unwrap();
+        let mut table = Table::new_with_options(
+            uri,
+            [("hoodie.write.task.parallelism", parallelism.to_string())],
+        )
+        .await
+        .unwrap();
+        let store = if fail {
+            let storage = table.file_system_view.storage.clone();
+            let store = FaultyPutStore::new_for_any_put(
+                storage.object_store.clone(),
+                PutFault::NotLanded,
+                |path| path.as_ref().contains("c3/") && path.as_ref().contains(".log."),
+            );
+            table.file_system_view.storage = crate::storage::Storage::new_with_object_store(
+                storage.base_url.as_ref().clone(),
+                store.clone(),
+                storage.hudi_configs.clone(),
+            );
+            Some(store)
+        } else {
+            None
+        };
+        let logs_before = data_logs(dir.path());
+        encoded_delete_logs::take_peak();
+        let keys = (0..GROUPS).map(|i| crate::index::HoodieKey {
+            record_key: keys[i].clone(),
+            partition_path: format!("city={}", cities[i]),
+        });
+        let result = table.delete_keys(keys).await;
+        let peak = encoded_delete_logs::take_peak();
+        assert!(
+            (1..=parallelism).contains(&peak),
+            "parallelism {parallelism}: {peak} encoded logs held at once"
+        );
+        match store {
+            None => {
+                assert_eq!(result.unwrap().num_deletes, GROUPS);
+                assert_eq!(data_logs(dir.path()), logs_before + GROUPS);
+                assert_eq!(rows(&Table::new(uri).await.unwrap()).await, 0);
+            }
+            Some(store) => {
+                assert!(result.is_err(), "the failed delete log put must surface");
+                assert!(!store.is_armed(), "the delete log put was not faulted");
+                assert_eq!(data_logs(dir.path()), logs_before, "landed delete logs remain");
+            }
+        }
+    }
+}
