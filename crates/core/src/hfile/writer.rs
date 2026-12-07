@@ -138,9 +138,17 @@ impl HFileBuilder {
     /// Compress the data blocks on up to `threads` threads when the file is
     /// finished rather than one by one as they fill. The bytes written are
     /// the same either way.
-    pub fn with_compression_threads(mut self, threads: usize) -> Self {
+    ///
+    /// Set before appending cells, so every block takes the same path and the
+    /// blocks are written in key order.
+    pub fn with_compression_threads(mut self, threads: usize) -> Result<Self> {
+        if self.entry_count != 0 {
+            return Err(HFileError::InvalidFormat(
+                "HFile compression threads must be set before appending cells".to_string(),
+            ));
+        }
         self.compression_threads = threads.max(1);
-        self
+        Ok(self)
     }
 
     /// Select NONE or GZIP before appending cells.
@@ -561,7 +569,8 @@ mod tests {
             let mut builder = HFileBuilder::new(512)
                 .with_compression(codec)
                 .unwrap()
-                .with_compression_threads(threads);
+                .with_compression_threads(threads)
+                .unwrap();
             for (key, value) in &cells {
                 builder.append(key.as_bytes(), value).unwrap();
             }
@@ -600,10 +609,43 @@ mod tests {
             .with_compression(CompressionCodec::Gzip)
             .unwrap()
             .with_compression_threads(4)
+            .unwrap()
             .finish(info())
             .unwrap();
         let mut reader = HFileReader::new(empty).unwrap();
         assert!(reader.collect_records().unwrap().is_empty());
+    }
+
+    /// With one cell per block, blocks held for parallel compression are
+    /// written in key order, and the thread count cannot change once cells
+    /// are appended, which would send later blocks past the held ones.
+    #[test]
+    fn test_compression_threads_cannot_change_after_cells_are_appended() {
+        let cells = [(b"a", b"1"), (b"b", b"2"), (b"c", b"3")];
+        let write = |threads: usize| {
+            let mut builder = HFileBuilder::new(1)
+                .with_compression(CompressionCodec::Gzip)
+                .unwrap()
+                .with_compression_threads(threads)
+                .unwrap();
+            for (key, value) in cells {
+                builder.append(key, value).unwrap();
+            }
+            builder.finish(BTreeMap::new()).unwrap()
+        };
+        assert_eq!(write(2), write(1));
+
+        let mut builder = HFileBuilder::new(1)
+            .with_compression(CompressionCodec::Gzip)
+            .unwrap()
+            .with_compression_threads(2)
+            .unwrap();
+        builder.append(b"a", b"1").unwrap();
+        builder.append(b"b", b"2").unwrap();
+        assert!(matches!(
+            builder.with_compression_threads(1),
+            Err(HFileError::InvalidFormat(_))
+        ));
     }
 
     #[test]

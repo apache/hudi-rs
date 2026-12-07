@@ -135,7 +135,8 @@ fn encode_sorted_metadata_hfile<'a>(
     let mut builder = HFileBuilder::new(METADATA_HFILE_BLOCK_SIZE)
         .with_compression(codec)
         .map_err(hfile_error)?
-        .with_compression_threads(compression_threads);
+        .with_compression_threads(compression_threads)
+        .map_err(hfile_error)?;
     for (key, value) in cells {
         builder.append(key, value).map_err(hfile_error)?;
     }
