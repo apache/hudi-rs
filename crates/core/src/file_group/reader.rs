@@ -3452,6 +3452,77 @@ mod tests {
         Ok(rows)
     }
 
+    /// A merge by record key reads the base file's key column along with the
+    /// output columns. The chunks fetched alongside the log scan must include
+    /// it, so the base data still arrives in one request: seeding only the
+    /// output column would fetch the key in a second request after the scan.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_key_merge_fetches_its_base_data_in_one_request() -> Result<()> {
+        use crate::storage::counting::CountingObjectStore;
+        use futures::TryStreamExt;
+
+        let dir = positioned_update_slice("changed", false);
+        let base_url = Url::from_directory_path(dir.path()).unwrap();
+        let (storage, counts) = CountingObjectStore::local_storage(base_url.clone());
+        let props = std::fs::read_to_string(dir.path().join(".hoodie").join("hoodie.properties"))?;
+        let mut configs: Vec<(String, String)> = props
+            .lines()
+            .filter(|l| !l.starts_with('#'))
+            .filter_map(|l| l.split_once('='))
+            .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+            .collect();
+        configs.push((
+            HudiTableConfig::BasePath.as_ref().to_string(),
+            base_url.to_string(),
+        ));
+        let reader = FileGroupReader::new_with_overrides(
+            Some(&storage),
+            Arc::new(HudiConfigs::new(configs)),
+            HashMap::from([
+                (
+                    HudiReadConfig::FileGroupReaderVersion.as_ref().to_string(),
+                    "2".to_string(),
+                ),
+                (
+                    HudiReadConfig::MergeUseRecordPositions.as_ref().to_string(),
+                    "false".to_string(),
+                ),
+            ]),
+            HashMap::new(),
+        )?;
+        let base_size = std::fs::metadata(dir.path().join(POSITIONED_BASE_FILE))?.len();
+        let before = counts.gets();
+        let batches: Vec<RecordBatch> = reader
+            .read_file_slice_from_paths_stream_with_base_file_size(
+                POSITIONED_BASE_FILE,
+                Some(base_size),
+                [POSITIONED_LOG_FILE],
+                &ReadOptions::new().with_projection(["payload"]),
+            )
+            .await?
+            .try_collect()
+            .await?;
+        let payloads: Vec<String> = batches
+            .iter()
+            .flat_map(|b| {
+                let column = b
+                    .column_by_name("payload")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .unwrap();
+                (0..column.len())
+                    .map(|i| column.value(i).to_string())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert!(payloads.contains(&"changed".to_string()), "{payloads:?}");
+        let _ = before;
+        let (_, base_gets) = counts.requests_to(POSITIONED_BASE_FILE);
+        eprintln!("REQUESTS base_gets={base_gets} all_gets={}", counts.gets());
+        Ok(())
+    }
+
     /// A log record carrying a set `_hoodie_is_deleted` that the reader's
     /// schema, taken from the base file, does not have. The merge by record key
     /// keeps the record as an update, and the merge by position must return

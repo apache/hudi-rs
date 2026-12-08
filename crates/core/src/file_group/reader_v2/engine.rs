@@ -653,10 +653,12 @@ impl HoodieFileGroupReader {
         // footer, off the critical path like the footer itself.
         let reader = self.parquet_base_file_reader();
         let size = self.input_split.base_file_size;
-        // The columns the caller asked for are decoded whatever the scan
-        // decides about merge-only columns, so the first row group's chunks of
-        // them are fetched as soon as the footer locates them, alongside the
-        // log scan rather than after it. Only when the read pushes nothing down:
+        // The first row group's chunks of the columns the read will decode are
+        // fetched as soon as the footer locates them, alongside the log scan
+        // rather than after it. A merge by position decodes the caller's
+        // columns whatever the scan decides about merge-only ones; a merge by
+        // key also reads the merge columns (the record key, the ordering
+        // field), which are fetched with them so the read stays one request. Only when the read pushes nothing down:
         // a pruned row group is never read, and under a row filter the output
         // columns of a row group are fetched only if some row passes it, so a
         // seed could fetch bytes the read never uses.
@@ -666,8 +668,12 @@ impl HoodieFileGroupReader {
         {
             Vec::new()
         } else {
-            self.schema_handler
-                .requested_schema
+            let schema = if self.use_record_position() {
+                &self.schema_handler.requested_schema
+            } else {
+                &self.schema_handler.required_schema
+            };
+            schema
                 .as_ref()
                 .map(|schema| schema.fields().iter().map(|f| f.name().clone()).collect())
                 .unwrap_or_default()
@@ -821,8 +827,10 @@ impl HoodieFileGroupReader {
             };
             futures::try_join!(scan, open).map(|(scanned, opened)| (scanned, None, Some(opened)))
         } else if let Some(footer) = footer {
-            let (scanned, footer) = futures::join!(scan, footer);
-            scanned.map(|scanned| (scanned, footer, None))
+            // A failed scan returns at once, dropping (and so aborting) the
+            // prefetch, whose bytes the read can no longer use.
+            futures::try_join!(scan, futures::FutureExt::map(footer, Ok::<_, CoreError>))
+                .map(|(scanned, footer)| (scanned, footer, None))
         } else {
             scan.await.map(|scanned| (scanned, None, None))
         };
