@@ -3566,7 +3566,14 @@ mod tests {
                 "2".to_string(),
             )]),
             HashMap::new(),
-        )?;
+        )?
+        // The table schema, as a reader holding a timeline has it, so the read
+        // opens nothing of the base file before its log scan.
+        .with_data_schema(Arc::new(Schema::new(vec![
+            Field::new(MetaField::RecordKey.as_ref(), DataType::Utf8, false),
+            Field::new("payload", DataType::Utf8, false),
+            Field::new("ts", DataType::Int64, false),
+        ])));
         let base_size = std::fs::metadata(dir.path().join(POSITIONED_BASE_FILE))?.len();
         let started = std::time::Instant::now();
         let result = reader
