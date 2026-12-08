@@ -3511,8 +3511,10 @@ mod tests {
                     .as_any()
                     .downcast_ref::<StringArray>()
                     .unwrap();
-                (0..column.len())
-                    .map(|i| column.value(i).to_string())
+                column
+                    .iter()
+                    .flatten()
+                    .map(String::from)
                     .collect::<Vec<_>>()
             })
             .collect();
