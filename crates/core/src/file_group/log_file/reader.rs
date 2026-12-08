@@ -922,6 +922,53 @@ mod tests {
         Ok(())
     }
 
+    /// A local log file truncated while the rest of a block is being read
+    /// fails the read instead of hanging. The local filesystem's streamed body
+    /// yields empty chunks without end once the truncated file runs out, so the
+    /// rest of a block whose start the walk kept must come from one buffered
+    /// range, which fails at the end of the file.
+    #[tokio::test]
+    async fn reading_the_rest_of_a_truncated_local_log_fails() -> Result<()> {
+        use crate::storage::fault::TruncateAfterGet;
+
+        let (dir, file_name) = get_valid_log_avro_data();
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("one.log");
+        std::fs::copy(PathBuf::from(&dir).join(&file_name), &path)?;
+        let base_url = url::Url::from_directory_path(tmp.path()).unwrap();
+        let configs = Arc::new(HudiConfigs::new([
+            (HudiTableConfig::BasePath.as_ref(), base_url.as_str()),
+            (HudiTableConfig::OrderingFields.as_ref(), "ts"),
+            (crate::storage::reader::CONFIG_DFS_BUFFER_MAX_SIZE, "1024"),
+        ]));
+        let store = Arc::new(TruncateAfterGet::new(
+            Arc::new(object_store::local::LocalFileSystem::new()),
+            path,
+        ));
+        let storage = Storage::new_with_object_store(base_url, store.clone(), configs.clone());
+        let mut reader = LogFileReader::new_streaming(configs.clone(), storage, "one.log").await?;
+        let mut blocks = reader
+            .read_all_blocks_metadata_only_within(&ResidentBudget::new(u64::MAX))
+            .await?;
+        let deferred = blocks[0].deferred_content.as_ref().unwrap();
+        let kept = deferred
+            .fetcher
+            .held_prefix()
+            .expect("the head is kept")
+            .len() as u64;
+        store.arm(deferred.location.content_position + kept + 10);
+
+        let decoder = Decoder::new(configs);
+        let read = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            blocks[0].load_content(&decoder),
+        )
+        .await
+        .expect("the read must end, not hang, at the truncated end of the file");
+        assert!(read.is_err(), "a short read must fail");
+        Ok(())
+    }
+
     fn get_valid_log_avro_data() -> (String, String) {
         let dir = PathBuf::from("tests/data/log_files/valid_log_avro_data");
         (

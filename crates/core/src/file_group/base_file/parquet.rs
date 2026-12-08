@@ -1012,7 +1012,7 @@ impl ParquetBaseFileReader {
                     store: self.storage.object_store.clone(),
                     path,
                 },
-                self.storage.base_url.scheme() != "file",
+                self.storage.splits_large_reads(),
             ),
             volume: self.storage.read_volume.clone(),
         };

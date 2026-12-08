@@ -537,6 +537,15 @@ impl Storage {
         Ok(bytes)
     }
 
+    /// Whether a large read is split into concurrent ranged parts. Not on the
+    /// local filesystem: it has no per-connection throughput to spread a read
+    /// over, its streamed body reads in small chunks that make a split read
+    /// slower than one buffered range, and that body does not end early on a
+    /// file truncated mid-read.
+    pub(crate) fn splits_large_reads(&self) -> bool {
+        self.base_url.scheme() != "file"
+    }
+
     pub async fn get_storage_reader(&self, relative_path: &str) -> Result<StorageReader> {
         let obj_url = join_url_segments(&self.base_url, &[relative_path])?;
         let obj_path = ObjPath::from_url_path(obj_url.path())?;
@@ -558,11 +567,10 @@ impl Storage {
         let obj_meta = obj_store.head(&obj_path).await?;
         let window_size = crate::storage::reader::stream_window_size(&self.hudi_configs)
             .map_err(StorageError::ReaderError)?;
-        Ok(StorageReader::new_streaming(
-            obj_store,
-            obj_meta,
-            window_size,
-        ))
+        Ok(
+            StorageReader::new_streaming(obj_store, obj_meta, window_size)
+                .with_split_reads(self.splits_large_reads()),
+        )
     }
 
     /// [`Self::get_streaming_storage_reader`] for a caller that reads the file
@@ -604,7 +612,8 @@ impl Storage {
                                 obj_meta,
                                 window_size,
                                 window,
-                            ));
+                            )
+                            .with_split_reads(self.splits_large_reads()));
                         }
                         Ok(window) => log::debug!(
                             "'{relative_path}' returned {} bytes for its first window \

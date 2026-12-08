@@ -17,8 +17,8 @@
  * under the License.
  */
 
-//! Object stores that fail chosen puts, deletes or multipart uploads, or act
-//! before a put or LIST.
+//! Object stores that fail chosen puts, deletes or multipart uploads, act
+//! before a put or LIST, or truncate a file under a read.
 //!
 //! Test-only. It models the ambiguous outcomes of a cloud PUT: the request
 //! times out after the object landed, or a retried `If-None-Match` request
@@ -305,6 +305,93 @@ impl ObjectStore for GetFails {
 
     async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> Result<()> {
         self.0.copy_opts(from, to, options).await
+    }
+}
+
+/// Once armed, truncates a local file right after the next ranged read of it
+/// has opened, so the read's body runs out before the range it asked for.
+#[derive(Debug)]
+pub(crate) struct TruncateAfterGet {
+    inner: Arc<dyn ObjectStore>,
+    file: std::path::PathBuf,
+    /// The length to truncate to, or `u64::MAX` while disarmed.
+    truncate_to: std::sync::atomic::AtomicU64,
+}
+
+impl TruncateAfterGet {
+    pub(crate) fn new(inner: Arc<dyn ObjectStore>, file: std::path::PathBuf) -> Self {
+        Self {
+            inner,
+            file,
+            truncate_to: std::sync::atomic::AtomicU64::new(u64::MAX),
+        }
+    }
+
+    /// Truncate the file to `len` bytes after the next ranged read opens.
+    pub(crate) fn arm(&self, len: u64) {
+        self.truncate_to.store(len, Ordering::SeqCst);
+    }
+}
+
+impl Display for TruncateAfterGet {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(f, "TruncateAfterGet({})", self.inner)
+    }
+}
+
+#[async_trait]
+impl ObjectStore for TruncateAfterGet {
+    async fn put_opts(
+        &self,
+        location: &Path,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> Result<PutResult> {
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &Path,
+        opts: PutMultipartOptions,
+    ) -> Result<Box<dyn MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
+        let ranged = options.range.is_some();
+        let result = self.inner.get_opts(location, options).await?;
+        let len = self.truncate_to.swap(u64::MAX, Ordering::SeqCst);
+        if ranged && len != u64::MAX {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&self.file)
+                .and_then(|f| f.set_len(len))
+                .map_err(|e| object_store::Error::Generic {
+                    store: "TruncateAfterGet",
+                    source: e.into(),
+                })?;
+        }
+        Ok(result)
+    }
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, Result<Path>>,
+    ) -> BoxStream<'static, Result<Path>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> Result<()> {
+        self.inner.copy_opts(from, to, options).await
     }
 }
 
