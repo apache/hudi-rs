@@ -3454,8 +3454,9 @@ mod tests {
 
     /// A merge by record key reads the base file's key column along with the
     /// output columns. The chunks fetched alongside the log scan must include
-    /// it, so the base data still arrives in one request: seeding only the
-    /// output column would fetch the key in a second request after the scan.
+    /// it, so a read projecting only `payload` costs the base file as many
+    /// requests as one projecting every merge column: seeding only the output
+    /// column would fetch the key in one more request after the scan.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_key_merge_fetches_its_base_data_in_one_request() -> Result<()> {
         use crate::storage::counting::CountingObjectStore;
@@ -3463,7 +3464,6 @@ mod tests {
 
         let dir = positioned_update_slice("changed", false);
         let base_url = Url::from_directory_path(dir.path()).unwrap();
-        let (storage, counts) = CountingObjectStore::local_storage(base_url.clone());
         let props = std::fs::read_to_string(dir.path().join(".hoodie").join("hoodie.properties"))?;
         let mut configs: Vec<(String, String)> = props
             .lines()
@@ -3475,53 +3475,57 @@ mod tests {
             HudiTableConfig::BasePath.as_ref().to_string(),
             base_url.to_string(),
         ));
-        let reader = FileGroupReader::new_with_overrides(
-            Some(&storage),
-            Arc::new(HudiConfigs::new(configs)),
-            HashMap::from([
-                (
-                    HudiReadConfig::FileGroupReaderVersion.as_ref().to_string(),
-                    "2".to_string(),
-                ),
-                (
-                    HudiReadConfig::MergeUseRecordPositions.as_ref().to_string(),
-                    "false".to_string(),
-                ),
-            ]),
-            HashMap::new(),
-        )?;
         let base_size = std::fs::metadata(dir.path().join(POSITIONED_BASE_FILE))?.len();
-        let before = counts.gets();
-        let batches: Vec<RecordBatch> = reader
-            .read_file_slice_from_paths_stream_with_base_file_size(
-                POSITIONED_BASE_FILE,
-                Some(base_size),
-                [POSITIONED_LOG_FILE],
-                &ReadOptions::new().with_projection(["payload"]),
-            )
-            .await?
-            .try_collect()
-            .await?;
-        let payloads: Vec<String> = batches
-            .iter()
-            .flat_map(|b| {
-                let column = b
-                    .column_by_name("payload")
-                    .unwrap()
-                    .as_any()
-                    .downcast_ref::<StringArray>()
-                    .unwrap();
-                column
-                    .iter()
-                    .flatten()
-                    .map(String::from)
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        assert!(payloads.contains(&"changed".to_string()), "{payloads:?}");
-        let _ = before;
-        let (_, base_gets) = counts.requests_to(POSITIONED_BASE_FILE);
-        eprintln!("REQUESTS base_gets={base_gets} all_gets={}", counts.gets());
+        // Base file requests of one key-merge read projecting `columns`, and
+        // whether the update reached the output.
+        let read = |columns: &'static [&'static str]| {
+            let (dir_url, configs) = (base_url.clone(), configs.clone());
+            async move {
+                let (storage, counts) = CountingObjectStore::local_storage(dir_url);
+                let reader = FileGroupReader::new_with_overrides(
+                    Some(&storage),
+                    Arc::new(HudiConfigs::new(configs)),
+                    HashMap::from([
+                        (
+                            HudiReadConfig::FileGroupReaderVersion.as_ref().to_string(),
+                            "2".to_string(),
+                        ),
+                        (
+                            HudiReadConfig::MergeUseRecordPositions.as_ref().to_string(),
+                            "false".to_string(),
+                        ),
+                    ]),
+                    HashMap::new(),
+                )?;
+                let batches: Vec<RecordBatch> = reader
+                    .read_file_slice_from_paths_stream_with_base_file_size(
+                        POSITIONED_BASE_FILE,
+                        Some(base_size),
+                        [POSITIONED_LOG_FILE],
+                        &ReadOptions::new().with_projection(columns.iter().copied()),
+                    )
+                    .await?
+                    .try_collect()
+                    .await?;
+                let updated = batches.iter().any(|b| {
+                    b.column_by_name("payload")
+                        .unwrap()
+                        .as_any()
+                        .downcast_ref::<StringArray>()
+                        .unwrap()
+                        .iter()
+                        .any(|v| v == Some("changed"))
+                });
+                Ok::<_, CoreError>((counts.requests_to(POSITIONED_BASE_FILE).1, updated))
+            }
+        };
+        let (output_only, updated) = read(&["payload"]).await?;
+        assert!(updated, "the key merge applied the update");
+        let (all_merge_columns, _) = read(&["_hoodie_record_key", "payload", "ts"]).await?;
+        assert_eq!(
+            output_only, all_merge_columns,
+            "projecting fewer columns cost the base file another request"
+        );
         Ok(())
     }
 
