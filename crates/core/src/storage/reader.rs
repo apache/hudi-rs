@@ -131,6 +131,75 @@ pub fn stream_window_size(hudi_configs: &HudiConfigs) -> Result<u64> {
     }
 }
 
+/// Size of one part of a split read. Large enough that a part's transfer time
+/// dominates its request latency, small enough that a large range spreads over
+/// several connections.
+pub(crate) const PART_SIZE: u64 = 8 * 1024 * 1024;
+
+/// Parts in flight per split read. Bounds the connections one read takes from
+/// the store's pool.
+pub(crate) const MAX_PARTS_IN_FLIGHT: usize = 8;
+
+/// Contiguous, near-equal parts of `range`, none longer than `part_size`.
+pub(crate) fn split_range(
+    range: &std::ops::Range<u64>,
+    part_size: u64,
+) -> impl Iterator<Item = std::ops::Range<u64>> + use<> {
+    let len = range.end.saturating_sub(range.start);
+    let step = len.div_ceil(len.div_ceil(part_size.max(1)).max(1)).max(1);
+    let end = range.end;
+    (range.start..end)
+        .step_by(step as usize)
+        .map(move |start| start..(start + step).min(end))
+}
+
+/// Fetch `range` into `dst`, the slice of a larger buffer that the range
+/// covers, copying the response body chunk by chunk as it arrives, so a part
+/// in flight holds no buffer of its own. A body that is not the length of
+/// `dst` fails rather than leaving its tail unwritten or writing past it.
+///
+/// Not for the local filesystem: its streamed body yields empty chunks
+/// without end once a file truncated after the read opened runs out, so the
+/// length check is never reached. Local reads take one buffered range instead,
+/// which fails at the end of the file; see [`crate::storage::Storage::splits_large_reads`].
+pub(crate) async fn fill_range(
+    object_store: &Arc<dyn ObjectStore>,
+    location: &ObjPath,
+    range: std::ops::Range<u64>,
+    mut dst: bytes::BytesMut,
+) -> Result<bytes::BytesMut> {
+    use futures::TryStreamExt;
+    let mis_sized = |returned: &dyn std::fmt::Display| {
+        Error::other(format!("read of range {range:?} returned {returned} bytes"))
+    };
+    let options = object_store::GetOptions {
+        range: Some(object_store::GetRange::Bounded(range.clone())),
+        ..Default::default()
+    };
+    let mut body = object_store
+        .get_opts(location, options)
+        .await
+        .map_err(|e| Error::other(format!("ranged object-store read failed: {e}")))?
+        .into_stream();
+    let mut written = 0;
+    while let Some(chunk) = body
+        .try_next()
+        .await
+        .map_err(|e| Error::other(format!("ranged object-store read failed: {e}")))?
+    {
+        let end = written + chunk.len();
+        let slot = dst
+            .get_mut(written..end)
+            .ok_or_else(|| mis_sized(&format!("at least {end}")))?;
+        slot.copy_from_slice(&chunk);
+        written = end;
+    }
+    if written != dst.len() {
+        return Err(mis_sized(&written));
+    }
+    Ok(dst)
+}
+
 /// Fetch `[offset, offset + length)` in one ranged request.
 async fn get_range(
     object_store: &Arc<dyn ObjectStore>,
@@ -152,16 +221,24 @@ async fn get_range(
 /// Reads one log block's content range without holding the file.
 ///
 /// A block that has been admitted needs its own bytes and nothing else. This
-/// carries an object-store handle and a path — no file bytes — so a block can
-/// keep one cheaply and fetch its range when it is actually read. Cloning bumps
-/// an `Arc` and copies a path.
-#[derive(Clone, Debug)]
+/// carries an object-store handle and a path, and at most the start of the
+/// block's content that the header walk already fetched, so a block can keep
+/// one cheaply and fetch its range when it is actually read. Cloning bumps
+/// reference counts and copies a path.
+#[derive(Clone)]
 pub struct LogBlockFetcher {
     object_store: Arc<dyn ObjectStore>,
     location: ObjPath,
     /// What this fetcher has actually read, shared across clones so a caller
     /// holding one clone can account for reads made through another.
     reads: Arc<FetchCounts>,
+    /// The start of the block's content that the header walk already fetched,
+    /// when the content ran past the walk's window. Set on the block's own
+    /// clone, so reading the content fetches only what follows it.
+    held_prefix: Option<Bytes>,
+    /// Whether a large content read is split into concurrent parts, which only
+    /// a store with per-connection throughput benefits from.
+    split_reads: bool,
 }
 
 /// What a fetcher read, as opposed to what it was asked for.
@@ -210,13 +287,54 @@ impl FetchCounts {
     }
 }
 
+impl std::fmt::Debug for LogBlockFetcher {
+    // The held prefix can be a whole fetch window: its length, not its bytes.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LogBlockFetcher")
+            .field("object_store", &self.object_store)
+            .field("location", &self.location)
+            .field("reads", &self.reads)
+            .field(
+                "held_prefix_len",
+                &self.held_prefix.as_ref().map(Bytes::len),
+            )
+            .field("split_reads", &self.split_reads)
+            .finish()
+    }
+}
+
 impl LogBlockFetcher {
     pub fn new(object_store: Arc<dyn ObjectStore>, location: ObjPath) -> Self {
         Self {
             object_store,
             location,
             reads: Arc::new(FetchCounts::default()),
+            held_prefix: None,
+            split_reads: false,
         }
+    }
+
+    /// This fetcher, splitting a large content read into concurrent parts or not.
+    pub(crate) fn with_split_reads(mut self, split: bool) -> Self {
+        self.split_reads = split;
+        self
+    }
+
+    /// This fetcher, holding `prefix` as the start of its block's content.
+    pub(crate) fn with_held_prefix(mut self, prefix: Bytes) -> Self {
+        self.held_prefix = Some(prefix);
+        self
+    }
+
+    /// The start of the block's content this fetcher holds, if any.
+    pub(crate) fn held_prefix(&self) -> Option<&Bytes> {
+        self.held_prefix.as_ref()
+    }
+
+    /// Give up the held start, so its memory goes as soon as it is used or no
+    /// longer needed.
+    pub(crate) fn take_held_prefix(&mut self) -> Option<Bytes> {
+        self.held_prefix.take()
     }
 
     /// What this fetcher has read so far.
@@ -229,6 +347,64 @@ impl LogBlockFetcher {
         let bytes = get_range(&self.object_store, &self.location, offset, length).await?;
         self.reads.record(1, bytes.len() as u64);
         Ok(bytes)
+    }
+
+    /// Read `[offset, offset + length)` after the `prefix.len()` bytes the caller
+    /// already holds, and return the whole range as one buffer. On a fetcher
+    /// that splits reads, a remainder larger than [`PART_SIZE`] is read in parts
+    /// of at most that size, concurrently, since one ranged GET streams at a
+    /// single connection's rate. Each part is written straight into its place in
+    /// the one buffer, so the peak is the range itself, whatever the number of
+    /// parts. Otherwise the remainder is one request.
+    pub(crate) async fn read_content_with_prefix(
+        &self,
+        offset: u64,
+        length: u64,
+        prefix: Option<Bytes>,
+    ) -> Result<Bytes> {
+        use futures::{StreamExt, TryStreamExt};
+        let have = prefix.as_ref().map_or(0, |p| p.len() as u64).min(length);
+        let start = offset + have;
+        let rest = length - have;
+        if rest == 0 {
+            return Ok(prefix.map_or_else(Bytes::new, |p| p.slice(..have as usize)));
+        }
+        let part_size = if self.split_reads {
+            PART_SIZE
+        } else {
+            u64::MAX
+        };
+        if rest <= part_size {
+            let fetched = self.read_content(start, rest).await?;
+            let Some(prefix) = prefix.filter(|_| have > 0) else {
+                return Ok(fetched);
+            };
+            let mut whole = bytes::BytesMut::with_capacity(length as usize);
+            whole.extend_from_slice(&prefix[..have as usize]);
+            whole.extend_from_slice(&fetched);
+            return Ok(whole.freeze());
+        }
+        let mut whole = bytes::BytesMut::zeroed(length as usize);
+        if let Some(prefix) = prefix {
+            whole[..have as usize].copy_from_slice(&prefix[..have as usize]);
+        }
+        let mut tail = whole.split_off(have as usize);
+        let slots: Vec<_> = split_range(&(start..start + rest), part_size)
+            .map(|part| {
+                let slot = tail.split_to((part.end - part.start) as usize);
+                (part, slot)
+            })
+            .collect();
+        // In order, so each filled slot rejoins the one before it, which copies
+        // nothing: they were split from one allocation.
+        let mut filled = futures::stream::iter(slots)
+            .map(|(part, slot)| fill_range(&self.object_store, &self.location, part, slot))
+            .buffered(MAX_PARTS_IN_FLIGHT);
+        while let Some(slot) = filled.try_next().await? {
+            self.reads.record(1, slot.len() as u64);
+            whole.unsplit(slot);
+        }
+        Ok(whole.freeze())
     }
 
     /// The file these ranges are read from, so a caller batching across blocks
@@ -290,6 +466,14 @@ pub struct StorageReader {
     window_start: u64,
     /// How much to fetch per window refill. See [`stream_window_size`].
     window_size: u64,
+    /// Streaming mode: a small range fetched beside the window, so a read far
+    /// ahead of the cursor (a block's trailer) does not evict the window the
+    /// cursor comes back to. See [`StorageReader::fetch_beside`].
+    side: Bytes,
+    side_start: u64,
+    /// Handed to [`Self::block_fetcher`]'s fetchers. See
+    /// [`LogBlockFetcher::with_split_reads`].
+    split_reads: bool,
 }
 
 impl StorageReader {
@@ -323,6 +507,9 @@ impl StorageReader {
             window: Bytes::new(),
             window_start: 0,
             window_size: DEFAULT_STREAM_WINDOW_SIZE,
+            side: Bytes::new(),
+            side_start: 0,
+            split_reads: false,
         })
     }
 
@@ -346,6 +533,9 @@ impl StorageReader {
             window: Bytes::new(),
             window_start: 0,
             window_size,
+            side: Bytes::new(),
+            side_start: 0,
+            split_reads: false,
         }
     }
 
@@ -363,10 +553,18 @@ impl StorageReader {
         reader
     }
 
+    /// This reader, handing out fetchers that split a large content read into
+    /// concurrent parts or not.
+    pub(crate) fn with_split_reads(mut self, split: bool) -> Self {
+        self.split_reads = split;
+        self
+    }
+
     /// A fetcher over the same file, for reading a block's content later
     /// without re-opening it.
     pub fn block_fetcher(&self) -> LogBlockFetcher {
         LogBlockFetcher::new(self.object_store.clone(), self.location.clone())
+            .with_split_reads(self.split_reads)
     }
 
     /// Length of the whole file, known without reading any of it.
@@ -391,6 +589,52 @@ impl StorageReader {
         start >= self.window_start && end <= self.window_start + self.window.len() as u64
     }
 
+    /// Whether `[start, end)` lies inside the range fetched beside the window.
+    fn side_covers(&self, start: u64, end: u64) -> bool {
+        start >= self.side_start && end <= self.side_start + self.side.len() as u64
+    }
+
+    /// Fetch `[start, end)` (clamped to the file) beside the window, unless the
+    /// window or the previous side range already holds it.
+    ///
+    /// For a small read far from the cursor that the cursor then returns from,
+    /// such as a log block's trailer: reading it through the window would
+    /// replace the window with those few bytes, and the read that follows at
+    /// the old position would fetch the whole window again. The side range
+    /// holds only what was asked for and is replaced by the next one.
+    pub(crate) async fn fetch_beside(&mut self, start: u64, end: u64) -> Result<()> {
+        let end = end.min(self.file_len);
+        if self.whole.is_some()
+            || start >= end
+            || self.window_covers(start, end)
+            || self.side_covers(start, end)
+        {
+            return Ok(());
+        }
+        self.side = get_range(&self.object_store, &self.location, start, end - start).await?;
+        self.side_start = start;
+        Ok(())
+    }
+
+    /// The resident window's bytes from `start` to the window's end, if the
+    /// window holds `start`: what a streaming reader already fetched of a range
+    /// that runs past it.
+    pub(crate) fn window_from(&self, start: u64) -> Option<Bytes> {
+        if self.whole.is_some() {
+            return None;
+        }
+        let end = self.window_start + self.window.len() as u64;
+        if start < self.window_start || start >= end {
+            return None;
+        }
+        Some(self.window.slice((start - self.window_start) as usize..))
+    }
+
+    /// How much a window refill fetches.
+    pub(crate) fn window_size(&self) -> u64 {
+        self.window_size
+    }
+
     /// Whether `[start, end)` can be handed out without another request.
     ///
     /// True for a whole-file reader, and for a streaming one whose current window
@@ -402,7 +646,7 @@ impl StorageReader {
         if self.whole.is_some() {
             return end <= self.file_len;
         }
-        self.window_covers(start, end)
+        self.window_covers(start, end) || self.side_covers(start, end)
     }
 
     /// Fetch a window starting at the cursor.
@@ -444,6 +688,14 @@ impl StorageReader {
 
         if let Some(whole) = self.whole.as_ref() {
             let bytes = whole.slice(self.pos as usize..end as usize);
+            self.pos = end;
+            return Ok(bytes);
+        }
+
+        // Held beside the window: served from there, leaving the window in place.
+        if !self.window_covers(self.pos, end) && self.side_covers(self.pos, end) {
+            let off = (self.pos - self.side_start) as usize;
+            let bytes = self.side.slice(off..off + len as usize);
             self.pos = end;
             return Ok(bytes);
         }
@@ -516,6 +768,46 @@ mod tests {
         let location = ObjPath::from("data.bin");
         let meta = store.head(&location).await.unwrap();
         (store, meta, bytes, dir)
+    }
+
+    /// A content read past a held prefix returns the exact range, in order,
+    /// whether the remainder is one request or several concurrent parts, and a
+    /// fetcher that does not split reads a large remainder in one request.
+    #[tokio::test]
+    async fn test_read_content_with_prefix_reads_only_the_rest() {
+        let part = PART_SIZE as usize;
+        let len = part * 3 + 12_345;
+        let (store, meta, bytes, _dir) = make_store(len).await;
+        let offset = 777u64;
+        let all = (len as u64) - offset;
+        let cases = [
+            // (content length, held prefix, split reads, requests expected)
+            (4096u64, 0usize, true, 1u64),
+            (4096, 1000, true, 1),
+            ((part / 2) as u64, 100, true, 1),
+            ((part + part / 4) as u64, 100, true, 2),
+            (all, 0, true, 4),
+            (all, part / 2 + 3, true, 3),
+            (all, 0, false, 1),
+            (all, part / 2 + 3, false, 1),
+            // Already whole: nothing left to read.
+            (4096, 4096, true, 0),
+        ];
+        for (length, held, split, requests) in cases {
+            let fetcher =
+                LogBlockFetcher::new(store.clone(), meta.location.clone()).with_split_reads(split);
+            let range = offset as usize..(offset + length) as usize;
+            let prefix =
+                (held > 0).then(|| Bytes::copy_from_slice(&bytes[range.start..range.start + held]));
+            let got = fetcher
+                .read_content_with_prefix(offset, length, prefix)
+                .await
+                .unwrap();
+            let case = format!("length {length}, prefix {held}, split {split}");
+            assert!(got[..] == bytes[range], "{case}: bytes differ");
+            assert_eq!(fetcher.reads().calls(), requests, "{case}");
+            assert_eq!(fetcher.reads().bytes(), length - held as u64, "{case}");
+        }
     }
 
     /// Read the whole file in `chunk`-sized reads.
