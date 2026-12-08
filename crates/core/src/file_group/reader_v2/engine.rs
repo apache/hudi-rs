@@ -162,8 +162,13 @@ pub struct HoodieFileGroupReader {
 }
 
 /// A parquet base file's footer and the file's size, fetched before it is
-/// opened.
-type BaseFooter = (Arc<ParquetMetaData>, u64);
+/// opened, with the first row group's output columns when they were fetched
+/// too (see [`HoodieFileGroupReader::base_footer_prefetch`]).
+type BaseFooter = (
+    Arc<ParquetMetaData>,
+    u64,
+    Option<crate::file_group::base_file::parquet::SeededRowGroup>,
+);
 
 /// Rows per base batch handed to the merge, and therefore per merged chunk.
 ///
@@ -648,13 +653,47 @@ impl HoodieFileGroupReader {
         // footer, off the critical path like the footer itself.
         let reader = self.parquet_base_file_reader();
         let size = self.input_split.base_file_size;
-        Some(Box::pin(async move {
-            reader
+        // The columns the caller asked for are decoded whatever the scan
+        // decides about merge-only columns, so the first row group's chunks of
+        // them are fetched as soon as the footer locates them, alongside the
+        // log scan rather than after it. Only when no row group can be pruned:
+        // otherwise the first one may never be read and its bytes are wasted.
+        let seed_columns: Vec<String> = if self.base_read_pushdown_is_safe()
+            && self.reader_context.row_group_selector.is_some()
+        {
+            Vec::new()
+        } else {
+            self.schema_handler
+                .requested_schema
+                .as_ref()
+                .map(|schema| schema.fields().iter().map(|f| f.name().clone()).collect())
+                .unwrap_or_default()
+        };
+        let prefetch = async move {
+            let (footer, size) = reader
                 .fetch_metadata(&path, size)
                 .await
                 .inspect_err(|e| log::debug!("prefetching the footer of '{path}' failed: {e}"))
-                .ok()
-        }))
+                .ok()?;
+            let seed = if seed_columns.is_empty() {
+                None
+            } else {
+                reader
+                    .seed_row_group(&path, size, &footer, &seed_columns)
+                    .await
+            };
+            Some((footer, size, seed))
+        };
+        // Spawned now on a multi-thread runtime: joined with the log scan on
+        // one task, it would only progress while the scan waits, and the
+        // scan's decode would hold back the chunk fetch the footer enables.
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                let task = crate::util::concurrency::AbortOnDrop(handle.spawn(prefetch));
+                Some(Box::pin(async move { task.await.ok().flatten() }))
+            }
+            _ => Some(Box::pin(prefetch)),
+        }
     }
 
     /// The batch size the caller asked for, or `MERGE_CHUNK_ROWS` when it set
@@ -1325,13 +1364,14 @@ impl HoodieFileGroupReader {
             // Only a parquet base file is prefetched, and its reader takes the
             // footer directly. The prefetch learned the size if the split did
             // not carry it, so the open needs no lookup of its own either.
-            Some((footer, size)) => {
+            Some((footer, size, seed)) => {
                 self.parquet_base_file_reader()
                     .read_stream_with_footer(
                         &path,
                         open_options.with_known_file_size(size),
                         Box::new(choose),
                         footer,
+                        seed,
                     )
                     .await
             }
