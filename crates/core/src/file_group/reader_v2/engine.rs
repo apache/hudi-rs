@@ -656,10 +656,13 @@ impl HoodieFileGroupReader {
         // The columns the caller asked for are decoded whatever the scan
         // decides about merge-only columns, so the first row group's chunks of
         // them are fetched as soon as the footer locates them, alongside the
-        // log scan rather than after it. Only when no row group can be pruned:
-        // otherwise the first one may never be read and its bytes are wasted.
+        // log scan rather than after it. Only when the read pushes nothing down:
+        // a pruned row group is never read, and under a row filter the output
+        // columns of a row group are fetched only if some row passes it, so a
+        // seed could fetch bytes the read never uses.
         let seed_columns: Vec<String> = if self.base_read_pushdown_is_safe()
-            && self.reader_context.row_group_selector.is_some()
+            && (self.reader_context.row_group_selector.is_some()
+                || self.reader_context.row_filter_builder.is_some())
         {
             Vec::new()
         } else {

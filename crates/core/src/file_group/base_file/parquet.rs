@@ -1002,11 +1002,21 @@ impl ParquetBaseFileReader {
             volume: self.storage.read_volume.clone(),
         };
         match reader.get_byte_ranges(ranges.clone()).await {
-            Ok(buffers) if buffers.len() == ranges.len() => Some(SeededRowGroup {
-                file_size,
-                span: span_start..span_end,
-                chunks: ranges.into_iter().zip(buffers).collect(),
-            }),
+            // A short or mis-sized answer is dropped, as a prefetch part's is,
+            // so that slicing a seeded chunk can never go out of bounds.
+            Ok(buffers)
+                if buffers.len() == ranges.len()
+                    && ranges
+                        .iter()
+                        .zip(&buffers)
+                        .all(|(r, b)| b.len() as u64 == r.end - r.start) =>
+            {
+                Some(SeededRowGroup {
+                    file_size,
+                    span: span_start..span_end,
+                    chunks: ranges.into_iter().zip(buffers).collect(),
+                })
+            }
             Ok(_) => None,
             Err(e) => {
                 log::debug!("seeding the first row group of '{relative_path}' failed: {e}");
