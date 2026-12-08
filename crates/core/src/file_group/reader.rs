@@ -3452,6 +3452,147 @@ mod tests {
         Ok(rows)
     }
 
+    /// A merge by record key reads the base file's key column along with the
+    /// output columns. The chunks fetched alongside the log scan must include
+    /// it, so a read projecting only `payload` costs the base file as many
+    /// requests as one projecting every merge column: seeding only the output
+    /// column would fetch the key in one more request after the scan.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_key_merge_fetches_its_base_data_in_one_request() -> Result<()> {
+        use crate::storage::counting::CountingObjectStore;
+        use futures::TryStreamExt;
+
+        let dir = positioned_update_slice("changed", false);
+        let base_url = Url::from_directory_path(dir.path()).unwrap();
+        let props = std::fs::read_to_string(dir.path().join(".hoodie").join("hoodie.properties"))?;
+        let mut configs: Vec<(String, String)> = props
+            .lines()
+            .filter(|l| !l.starts_with('#'))
+            .filter_map(|l| l.split_once('='))
+            .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+            .collect();
+        configs.push((
+            HudiTableConfig::BasePath.as_ref().to_string(),
+            base_url.to_string(),
+        ));
+        let base_size = std::fs::metadata(dir.path().join(POSITIONED_BASE_FILE))?.len();
+        // Base file requests of one key-merge read projecting `columns`, and
+        // whether the update reached the output.
+        let read = |columns: &'static [&'static str]| {
+            let (dir_url, configs) = (base_url.clone(), configs.clone());
+            async move {
+                let (storage, counts) = CountingObjectStore::local_storage(dir_url);
+                let reader = FileGroupReader::new_with_overrides(
+                    Some(&storage),
+                    Arc::new(HudiConfigs::new(configs)),
+                    HashMap::from([
+                        (
+                            HudiReadConfig::FileGroupReaderVersion.as_ref().to_string(),
+                            "2".to_string(),
+                        ),
+                        (
+                            HudiReadConfig::MergeUseRecordPositions.as_ref().to_string(),
+                            "false".to_string(),
+                        ),
+                    ]),
+                    HashMap::new(),
+                )?;
+                let batches: Vec<RecordBatch> = reader
+                    .read_file_slice_from_paths_stream_with_base_file_size(
+                        POSITIONED_BASE_FILE,
+                        Some(base_size),
+                        [POSITIONED_LOG_FILE],
+                        &ReadOptions::new().with_projection(columns.iter().copied()),
+                    )
+                    .await?
+                    .try_collect()
+                    .await?;
+                let updated = batches.iter().any(|b| {
+                    b.column_by_name("payload")
+                        .unwrap()
+                        .as_any()
+                        .downcast_ref::<StringArray>()
+                        .unwrap()
+                        .iter()
+                        .any(|v| v == Some("changed"))
+                });
+                Ok::<_, CoreError>((counts.requests_to(POSITIONED_BASE_FILE).1, updated))
+            }
+        };
+        let (output_only, updated) = read(&["payload"]).await?;
+        assert!(updated, "the key merge applied the update");
+        let (all_merge_columns, _) = read(&["_hoodie_record_key", "payload", "ts"]).await?;
+        assert_eq!(
+            output_only, all_merge_columns,
+            "projecting fewer columns cost the base file another request"
+        );
+        Ok(())
+    }
+
+    /// A merged read whose log scan fails returns the error at once, without
+    /// waiting for the base file chunks fetched alongside the scan, which the
+    /// read can no longer use.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_log_scan_does_not_wait_for_the_base_prefetch() -> Result<()> {
+        use crate::storage::counting::CountingObjectStore;
+
+        let dir = positioned_update_slice("changed", false);
+        let base_url = Url::from_directory_path(dir.path()).unwrap();
+        let props = std::fs::read_to_string(dir.path().join(".hoodie").join("hoodie.properties"))?;
+        let mut configs: Vec<(String, String)> = props
+            .lines()
+            .filter(|l| !l.starts_with('#'))
+            .filter_map(|l| l.split_once('='))
+            .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+            .collect();
+        configs.push((
+            HudiTableConfig::BasePath.as_ref().to_string(),
+            base_url.to_string(),
+        ));
+        let (store, _) =
+            CountingObjectStore::new(Arc::new(object_store::local::LocalFileSystem::new()));
+        let delay = std::time::Duration::from_secs(5);
+        store.delay_reads(POSITIONED_BASE_FILE, delay);
+        let storage = crate::storage::Storage::new_with_object_store(
+            base_url,
+            store,
+            Arc::new(HudiConfigs::empty()),
+        );
+        let reader = FileGroupReader::new_with_overrides(
+            Some(&storage),
+            Arc::new(HudiConfigs::new(configs)),
+            HashMap::from([(
+                HudiReadConfig::FileGroupReaderVersion.as_ref().to_string(),
+                "2".to_string(),
+            )]),
+            HashMap::new(),
+        )?
+        // The table schema, as a reader holding a timeline has it, so the read
+        // opens nothing of the base file before its log scan.
+        .with_data_schema(Arc::new(Schema::new(vec![
+            Field::new(MetaField::RecordKey.as_ref(), DataType::Utf8, false),
+            Field::new("payload", DataType::Utf8, false),
+            Field::new("ts", DataType::Int64, false),
+        ])));
+        let base_size = std::fs::metadata(dir.path().join(POSITIONED_BASE_FILE))?.len();
+        let started = std::time::Instant::now();
+        let result = reader
+            .read_file_slice_from_paths_stream_with_base_file_size(
+                POSITIONED_BASE_FILE,
+                Some(base_size),
+                [".f1-0_20260816160949986.log.9_0-1-0"],
+                &ReadOptions::new().with_projection(["payload"]),
+            )
+            .await;
+        assert!(result.is_err(), "the log file does not exist");
+        assert!(
+            started.elapsed() < delay / 2,
+            "the error waited {:?} for the base prefetch",
+            started.elapsed()
+        );
+        Ok(())
+    }
+
     /// A log record carrying a set `_hoodie_is_deleted` that the reader's
     /// schema, taken from the base file, does not have. The merge by record key
     /// keeps the record as an update, and the merge by position must return
