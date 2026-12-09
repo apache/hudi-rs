@@ -355,9 +355,8 @@ impl Builder {
     /// Mirrors Java's `build()` which calls the constructor, and the
     /// constructor calls `performScan()` when `forceFullScan=true`.
     ///
-    /// If `instant_range` was not explicitly set, it is derived from
-    /// `reader_context.instant_range` (matching Java's pattern where
-    /// the caller passes `readerContext.getInstantRange()` to the builder).
+    /// If no range was explicitly set, use the context's exact log selection
+    /// when available and its ordinary bounds otherwise.
     pub async fn build(self) -> Result<HoodieMergedLogRecordReader> {
         let reader_context = self
             .reader_context
@@ -373,7 +372,11 @@ impl Builder {
         let instant_range = if self.instant_range_explicitly_set {
             self.instant_range
         } else {
-            reader_context.instant_range.clone()
+            reader_context
+                .log_instant_range
+                .as_ref()
+                .or(reader_context.instant_range.as_ref())
+                .cloned()
         };
 
         let base = BaseHoodieLogRecordReader {
