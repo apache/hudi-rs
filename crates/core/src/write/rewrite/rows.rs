@@ -712,7 +712,17 @@ mod tests {
 
     #[test]
     fn test_selected_indices_for_merged_uses_both_columns_and_last_duplicate() -> Result<()> {
-        let rows = combined(&[("001", "a", 100), ("002", "a", 200), ("001", "b", 100)]);
+        // Each column alone is ambiguous: both the key and the sequence number repeat.
+        let record_keys: ArrayRef = Arc::new(StringArray::from(vec!["a", "a", "b"]));
+        let commit_seqnos: ArrayRef = Arc::new(StringArray::from(vec![
+            "001_0-0-0",
+            "002_0-1-0",
+            "001_0-0-0",
+        ]));
+        let rows = RecordBatch::try_from_iter([
+            (MetaField::RecordKey.as_ref(), record_keys),
+            (MetaField::CommitSeqno.as_ref(), commit_seqnos),
+        ])?;
         let candidates = take_batch(&rows, &[0, 1, 0, 2])?;
         let merged = take_batch(&rows, &[2, 0, 1])?;
 
