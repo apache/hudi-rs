@@ -53,10 +53,12 @@ use arrow::compute::filter_record_batch;
 use arrow_array::{BooleanArray, RecordBatch};
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryFutureExt, TryStreamExt};
+use object_store::ObjectStore;
 use std::collections::HashMap;
 use std::convert::TryFrom;
 use std::str::FromStr;
 use std::sync::Arc;
+use url::Url;
 
 /// The reader that handles all read operations against a file group.
 #[derive(Clone)]
@@ -135,6 +137,10 @@ impl FileGroupReader {
             Some(shared) => shared.derive(storage_opts, hudi_configs.clone())?,
             None => Storage::new(storage_opts, hudi_configs.clone())?,
         };
+        Self::from_storage(hudi_configs, storage)
+    }
+
+    fn from_storage(hudi_configs: Arc<HudiConfigs>, storage: Arc<Storage>) -> Result<Self> {
         let format = BaseFileFormatValue::resolve_from_configs(&hudi_configs, None)?;
         let base_file_reader = Self::create_optional_base_file_reader(&storage, &format)?;
 
@@ -205,18 +211,7 @@ impl FileGroupReader {
         let hudi_configs = Arc::new(HudiConfigs::new(resolver.hudi_options));
         Self::reject_scan_budget(&hudi_configs)?;
         let storage = storage.derive(Arc::new(resolver.storage_options), hudi_configs.clone())?;
-        let format = BaseFileFormatValue::resolve_from_configs(&hudi_configs, None)?;
-        let base_file_reader = Self::create_optional_base_file_reader(&storage, &format)?;
-
-        Ok(Self {
-            variant_scan: VariantScan::default(),
-            hudi_configs,
-            storage,
-            base_file_format: format,
-            base_file_reader,
-            data_schema_override: None,
-            completion_gate_inputs: None,
-        })
+        Self::from_storage(hudi_configs, storage)
     }
 
     /// Creates a reader from table configuration the caller already holds,
@@ -287,6 +282,49 @@ impl FileGroupReader {
         SK: AsRef<str>,
         SV: Into<String>,
     {
+        let hudi_configs = Self::resolved_hudi_configs(base_uri, hudi_options)?;
+        let storage_options = storage_options
+            .into_iter()
+            .map(|(k, v)| (k.as_ref().to_string(), v.into()))
+            .collect();
+        Self::new_with_overrides(None, hudi_configs, HashMap::new(), storage_options)
+    }
+
+    /// Creates a reader from resolved Hudi options and a caller-supplied object store.
+    ///
+    /// This has the same configuration and commit visibility contract as
+    /// [`Self::new_with_resolved_options`]. The caller supplies the visible file slices
+    /// and may set their read schema with [`Self::with_data_schema`].
+    /// The absolute base URI may use a scheme unknown to
+    /// `object_store`. The store receives full URL paths without the leading slash.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid base URI or invalid Hudi read options.
+    pub fn new_with_resolved_options_and_object_store<I, K, V>(
+        base_uri: &str,
+        hudi_options: I,
+        object_store: Arc<dyn ObjectStore>,
+    ) -> Result<Self>
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: AsRef<str>,
+        V: Into<String>,
+    {
+        let hudi_configs = Self::resolved_hudi_configs(base_uri, hudi_options)?;
+        let base_url = Url::parse(base_uri).map_err(|e| {
+            CoreError::InvalidValue(format!("invalid table base URI '{base_uri}': {e}"))
+        })?;
+        let storage = Storage::new_with_object_store(base_url, object_store, hudi_configs.clone());
+        Self::from_storage(hudi_configs, storage)
+    }
+
+    fn resolved_hudi_configs<I, K, V>(base_uri: &str, hudi_options: I) -> Result<Arc<HudiConfigs>>
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: AsRef<str>,
+        V: Into<String>,
+    {
         let mut hudi_options: HashMap<String, String> = hudi_options
             .into_iter()
             .map(|(k, v)| (k.as_ref().to_string(), v.into()))
@@ -317,11 +355,49 @@ impl FileGroupReader {
                 HudiReadConfig::EndTimestamp.as_ref()
             )));
         }
-        let storage_options = storage_options
+        Ok(hudi_configs)
+    }
+
+    /// Returns only rows whose stored commit time matches a requested instant in `instants`.
+    ///
+    /// Use this when the caller has already resolved an incremental window. This filters
+    /// the rows after merging a file slice. The caller supplies slices visible at the
+    /// window end and sets [`HudiReadConfig::EndTimestamp`] when the log scan needs a
+    /// bound. An empty set emits no rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if metadata fields are disabled or an instant cannot be parsed.
+    pub fn with_incremental_instants<I, S>(mut self, instants: I) -> Result<Self>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        if !bool::from(
+            self.hudi_configs
+                .get_or_default(HudiTableConfig::PopulatesMetaFields),
+        ) {
+            return Err(CoreError::Unsupported(
+                "an exact incremental read requires stored Hudi metadata fields".to_string(),
+            ));
+        }
+        let timezone: String = self
+            .hudi_configs
+            .get_or_default(HudiTableConfig::TimelineTimezone)
+            .into();
+        let instants = instants
             .into_iter()
-            .map(|(k, v)| (k.as_ref().to_string(), v.into()))
-            .collect();
-        Self::new_with_overrides(None, hudi_configs, HashMap::new(), storage_options)
+            .map(|instant| format_timestamp(instant.as_ref(), &timezone))
+            .collect::<Result<Vec<_>>>()?;
+        let mut options = self.hudi_configs.as_options();
+        options.insert(
+            HudiInternalConfig::IncrementalInstantTimes
+                .as_ref()
+                .to_string(),
+            instants.join(","),
+        );
+        self.hudi_configs = Arc::new(HudiConfigs::new(options));
+        Ok(self)
     }
 
     fn resolve_read_options(&self, options: &ReadOptions) -> Result<ReadOptions> {
@@ -592,10 +668,13 @@ impl FileGroupReader {
             .get_or_default(HudiTableConfig::PopulatesMetaFields)
             .into();
         let needs_commit_time_col = populates_meta_fields
-            && self
+            && (self
                 .hudi_configs
                 .try_get(HudiReadConfig::StartTimestamp)?
-                .is_some();
+                .is_some()
+                || self
+                    .hudi_configs
+                    .contains(HudiInternalConfig::IncrementalInstantTimes.as_ref()));
         let mut combined: Vec<String> = projection.clone();
         for filter in &options.filters {
             let field = filter.field.as_str();
@@ -2300,6 +2379,87 @@ mod tests {
             "the error must name the missing column, got: {err}"
         );
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_external_reader_matches_exact_instants_after_merge() -> Result<()> {
+        use hudi_test::QuickstartTripsTable;
+        use object_store::ObjectStoreExt;
+        use object_store::memory::InMemory;
+        use object_store::path::Path as ObjectPath;
+
+        let table_path = QuickstartTripsTable::V9MorCompactedIncremental.path_to_mor_avro();
+        let fixture_uri = Url::from_directory_path(&table_path).unwrap().to_string();
+        let mut props = table_properties_of(&fixture_uri);
+        props.insert(
+            HudiReadConfig::EndTimestamp.as_ref().to_string(),
+            "20260807223531000".to_string(),
+        );
+        let base = "71682de1-30cf-46a9-ae33-f473d7b0960c-0_0-17-24_20260807223529164.parquet";
+        let log = ".71682de1-30cf-46a9-ae33-f473d7b0960c-0_20260807223530452.log.1_0-22-29";
+        let store = Arc::new(InMemory::new());
+        for file in [base, log] {
+            let bytes = tokio::fs::read(std::path::Path::new(&table_path).join(file))
+                .await
+                .unwrap();
+            store
+                .put(&ObjectPath::from(format!("warehouse/{file}")), bytes.into())
+                .await
+                .unwrap();
+        }
+        let reader = FileGroupReader::new_with_resolved_options_and_object_store(
+            "engine://bucket/warehouse",
+            props,
+            store,
+        )?
+        .with_incremental_instants(["20260807223526409", "20260807223530452"])?;
+        let options = ReadOptions::new()
+            .with_projection(["uuid"])
+            .with_batch_size(1)?;
+        let eager = reader
+            .read_file_slice_from_paths(base, [log], &options)
+            .await?;
+        let streamed: Vec<RecordBatch> = reader
+            .read_file_slice_from_paths_stream(base, [log], &options)
+            .await?
+            .try_collect()
+            .await?;
+        let keys = |batches: &[RecordBatch]| {
+            let mut keys = Vec::new();
+            for batch in batches {
+                assert_eq!(batch.num_columns(), 1);
+                let column = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<arrow_array::StringArray>()
+                    .unwrap();
+                keys.extend(column.iter().flatten().map(str::to_owned));
+            }
+            keys.sort_unstable();
+            keys
+        };
+        assert_eq!(keys(&[eager]), ["a", "c"]);
+        assert_eq!(keys(&streamed), ["a", "c"]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_with_incremental_instants_rejects_tables_without_commit_metadata() {
+        let mut props = table_properties_of(&get_base_uri_with_valid_props_minimum());
+        props.insert(
+            HudiTableConfig::PopulatesMetaFields.as_ref().to_string(),
+            "false".to_string(),
+        );
+        let reader = FileGroupReader::new_with_resolved_options(
+            &get_non_existent_base_uri(),
+            props,
+            empty_options(),
+        )
+        .unwrap();
+        let error = reader
+            .with_incremental_instants(["20260807223526409"])
+            .unwrap_err();
+        assert!(matches!(error, CoreError::Unsupported(_)), "{error}");
     }
 
     #[test]
