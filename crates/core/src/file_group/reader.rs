@@ -33,6 +33,7 @@ use crate::file_group::base_file::reader::{
     BaseFileReadOptions, BaseFileReader, create_base_file_reader,
 };
 use crate::file_group::file_slice::FileSlice;
+use crate::file_group::incremental::{exact_instant_range, set_instants};
 use crate::file_group::log_file::scanner::{LogFileScanner, ScanResult};
 use crate::file_group::reader_v2::metadata_merger::resolve_custom_merger;
 use crate::file_group::reader_v2::reader_context::CompletionGateInputs;
@@ -98,7 +99,96 @@ impl std::fmt::Debug for FileGroupReader {
     }
 }
 
+/// Builds a file-group reader from configuration resolved by the caller.
+pub struct FileGroupReaderBuilder {
+    base_uri: String,
+    hudi_options: HashMap<String, String>,
+    storage_options: HashMap<String, String>,
+    object_store: Option<Arc<dyn ObjectStore>>,
+    data_schema: Option<arrow_schema::SchemaRef>,
+}
+
+impl FileGroupReaderBuilder {
+    /// Set the resolved table and read options.
+    ///
+    /// See [`FileGroupReader::new_with_resolved_options`] for the required
+    /// options and the caller's responsibility for selecting visible files.
+    pub fn with_resolved_options<I, K, V>(mut self, options: I) -> Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: AsRef<str>,
+        V: Into<String>,
+    {
+        self.hudi_options = options
+            .into_iter()
+            .map(|(k, v)| (k.as_ref().to_string(), v.into()))
+            .collect();
+        self
+    }
+
+    /// Set the options used to construct a storage backend.
+    pub fn with_storage_options<I, K, V>(mut self, options: I) -> Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: AsRef<str>,
+        V: Into<String>,
+    {
+        self.storage_options = options
+            .into_iter()
+            .map(|(k, v)| (k.as_ref().to_string(), v.into()))
+            .collect();
+        self
+    }
+
+    /// Use a caller-supplied store for all reads.
+    ///
+    /// The absolute base URI may use any scheme. The store receives the full URL
+    /// path without the leading slash, as with
+    /// [`TableBuilder::with_object_store`](crate::table::builder::TableBuilder::with_object_store).
+    pub fn with_object_store(mut self, store: Arc<dyn ObjectStore>) -> Self {
+        self.object_store = Some(store);
+        self
+    }
+
+    /// Set the table's resolved physical schema for file slices.
+    pub fn with_data_schema(mut self, schema: arrow_schema::SchemaRef) -> Self {
+        self.data_schema = Some(schema);
+        self
+    }
+
+    /// Creates the reader without opening a table or fetching its timeline.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the base URI or resolved options are invalid.
+    pub fn build(self) -> Result<FileGroupReader> {
+        let configs = FileGroupReader::resolved_hudi_configs(&self.base_uri, self.hudi_options)?;
+        let storage = if let Some(store) = self.object_store {
+            let base_url = Url::parse(&self.base_uri).map_err(|e| {
+                CoreError::InvalidValue(format!("invalid table base URI '{}': {e}", self.base_uri))
+            })?;
+            Storage::new_with_object_store(base_url, store, configs.clone())
+        } else {
+            Storage::new(Arc::new(self.storage_options), configs.clone())?
+        };
+        let mut reader = FileGroupReader::from_storage(configs, storage)?;
+        reader.data_schema_override = self.data_schema;
+        Ok(reader)
+    }
+}
+
 impl FileGroupReader {
+    /// Start building a reader for an externally planned file slice.
+    pub fn builder(base_uri: impl Into<String>) -> FileGroupReaderBuilder {
+        FileGroupReaderBuilder {
+            base_uri: base_uri.into(),
+            hudi_options: HashMap::new(),
+            storage_options: HashMap::new(),
+            object_store: None,
+            data_schema: None,
+        }
+    }
+
     /// Configure typed Variant expressions for slices read by this reader.
     pub fn with_variant_scan(mut self, scan: VariantScan) -> Self {
         self.variant_scan = scan;
@@ -244,9 +334,9 @@ impl FileGroupReader {
     /// layout v1. On layout v2 a [`Table`](crate::table::Table) takes them as
     /// completion times, and no requested-time range is exact for such a
     /// window: a commit requested inside the range can complete after the
-    /// window ends, and its rows pass both bounds. So a caller reading a v2
-    /// incremental window here must itself restrict `_hoodie_commit_time` to
-    /// the instants the window admits; this path does not do it. A read pinned
+    /// window ends, and its rows pass both bounds. Use
+    /// [`Self::with_incremental_instants`] to apply the window's exact set to
+    /// log blocks and result rows. A read pinned
     /// to an instant passes the instant's requested time as
     /// `hoodie.read.end.timestamp`: `hoodie.read.as.of.timestamp` is resolved
     /// against the timeline by [`Table`](crate::table::Table) and is rejected
@@ -282,53 +372,16 @@ impl FileGroupReader {
         SK: AsRef<str>,
         SV: Into<String>,
     {
-        let hudi_configs = Self::resolved_hudi_configs(base_uri, hudi_options)?;
-        let storage_options = storage_options
-            .into_iter()
-            .map(|(k, v)| (k.as_ref().to_string(), v.into()))
-            .collect();
-        Self::new_with_overrides(None, hudi_configs, HashMap::new(), storage_options)
+        Self::builder(base_uri)
+            .with_resolved_options(hudi_options)
+            .with_storage_options(storage_options)
+            .build()
     }
 
-    /// Creates a reader from resolved Hudi options and a caller-supplied object store.
-    ///
-    /// This has the same configuration and commit visibility contract as
-    /// [`Self::new_with_resolved_options`]. The caller supplies the visible file slices
-    /// and may set their read schema with [`Self::with_data_schema`].
-    /// The absolute base URI may use a scheme unknown to
-    /// `object_store`. The store receives full URL paths without the leading slash.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error for an invalid base URI or invalid Hudi read options.
-    pub fn new_with_resolved_options_and_object_store<I, K, V>(
+    fn resolved_hudi_configs(
         base_uri: &str,
-        hudi_options: I,
-        object_store: Arc<dyn ObjectStore>,
-    ) -> Result<Self>
-    where
-        I: IntoIterator<Item = (K, V)>,
-        K: AsRef<str>,
-        V: Into<String>,
-    {
-        let hudi_configs = Self::resolved_hudi_configs(base_uri, hudi_options)?;
-        let base_url = Url::parse(base_uri).map_err(|e| {
-            CoreError::InvalidValue(format!("invalid table base URI '{base_uri}': {e}"))
-        })?;
-        let storage = Storage::new_with_object_store(base_url, object_store, hudi_configs.clone());
-        Self::from_storage(hudi_configs, storage)
-    }
-
-    fn resolved_hudi_configs<I, K, V>(base_uri: &str, hudi_options: I) -> Result<Arc<HudiConfigs>>
-    where
-        I: IntoIterator<Item = (K, V)>,
-        K: AsRef<str>,
-        V: Into<String>,
-    {
-        let mut hudi_options: HashMap<String, String> = hudi_options
-            .into_iter()
-            .map(|(k, v)| (k.as_ref().to_string(), v.into()))
-            .collect();
+        mut hudi_options: HashMap<String, String>,
+    ) -> Result<Arc<HudiConfigs>> {
         hudi_options.insert(
             HudiTableConfig::BasePath.as_ref().to_string(),
             base_uri.to_string(),
@@ -360,10 +413,10 @@ impl FileGroupReader {
 
     /// Returns only rows whose stored commit time matches a requested instant in `instants`.
     ///
-    /// Use this when the caller has already resolved an incremental window. This filters
-    /// the rows after merging a file slice. The caller supplies slices visible at the
-    /// window end and sets [`HudiReadConfig::EndTimestamp`] when the log scan needs a
-    /// bound. An empty set emits no rows.
+    /// Use this when the caller has already resolved an incremental window and selected
+    /// the file slices visible at its end. The instants select data and delete log
+    /// blocks before merging, then filter the merged rows by commit time.
+    /// An empty set emits no rows.
     ///
     /// # Errors
     ///
@@ -373,14 +426,6 @@ impl FileGroupReader {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        if !bool::from(
-            self.hudi_configs
-                .get_or_default(HudiTableConfig::PopulatesMetaFields),
-        ) {
-            return Err(CoreError::Unsupported(
-                "an exact incremental read requires stored Hudi metadata fields".to_string(),
-            ));
-        }
         let timezone: String = self
             .hudi_configs
             .get_or_default(HudiTableConfig::TimelineTimezone)
@@ -390,12 +435,11 @@ impl FileGroupReader {
             .map(|instant| format_timestamp(instant.as_ref(), &timezone))
             .collect::<Result<Vec<_>>>()?;
         let mut options = self.hudi_configs.as_options();
-        options.insert(
-            HudiInternalConfig::IncrementalInstantTimes
-                .as_ref()
-                .to_string(),
-            instants.join(","),
-        );
+        set_instants(
+            &self.hudi_configs,
+            &mut options,
+            instants.iter().map(String::as_str),
+        )?;
         self.hudi_configs = Arc::new(HudiConfigs::new(options));
         Ok(self)
     }
@@ -448,9 +492,10 @@ impl FileGroupReader {
         apply_commit_time_filter(&self.hudi_configs, records)
     }
 
-    /// Visible to the crate so the merge-on-read context resolver can assert it
-    /// derives the same range; see `reader_v2::resolver`.
     pub(crate) fn create_instant_range_for_log_file_scan(&self) -> Result<InstantRange> {
+        if let Some(range) = exact_instant_range(&self.hudi_configs)? {
+            return Ok(range);
+        }
         let timezone = self
             .hudi_configs
             .get_or_default(HudiTableConfig::TimelineTimezone)
@@ -663,18 +708,7 @@ impl FileGroupReader {
         } else {
             Vec::new()
         };
-        let populates_meta_fields: bool = self
-            .hudi_configs
-            .get_or_default(HudiTableConfig::PopulatesMetaFields)
-            .into();
-        let needs_commit_time_col = populates_meta_fields
-            && (self
-                .hudi_configs
-                .try_get(HudiReadConfig::StartTimestamp)?
-                .is_some()
-                || self
-                    .hudi_configs
-                    .contains(HudiInternalConfig::IncrementalInstantTimes.as_ref()));
+        let needs_commit_time_col = commit_time_filter_applies(&self.hudi_configs)?;
         let mut combined: Vec<String> = projection.clone();
         for filter in &options.filters {
             let field = filter.field.as_str();
@@ -1623,21 +1657,18 @@ impl FileGroupReader {
     }
 }
 
-/// Creates a commit time filtering mask based on the provided configs.
-///
-/// Returns `None` if no filtering is needed (meta fields disabled or no start timestamp).
-/// A mask keeping rows whose `_hoodie_commit_time` is one of `instant_times`
-/// (comma-separated).
-///
-/// An empty list admits nothing, which is correct: it means the window resolved
-/// to no commits, so the read has no changes to report.
-fn commit_time_membership_mask(instant_times: &str, batch: &RecordBatch) -> Result<BooleanArray> {
-    let admitted: std::collections::HashSet<&str> = instant_times
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
+fn commit_time_filter_applies(configs: &HudiConfigs) -> Result<bool> {
+    Ok(
+        bool::from(configs.get_or_default(HudiTableConfig::PopulatesMetaFields))
+            && (configs.contains(HudiInternalConfig::IncrementalInstantTimes.as_ref())
+                || configs.try_get(HudiReadConfig::StartTimestamp)?.is_some()),
+    )
+}
 
+fn commit_time_membership_mask(
+    admitted: &InstantRange,
+    batch: &RecordBatch,
+) -> Result<BooleanArray> {
     let col_name = MetaField::CommitTime.as_ref();
     let column = batch
         .column_by_name(col_name)
@@ -1649,7 +1680,9 @@ fn commit_time_membership_mask(instant_times: &str, batch: &RecordBatch) -> Resu
 
     use arrow_array::Array;
     Ok((0..batch.num_rows())
-        .map(|i| !commit_times.is_null(i) && admitted.contains(commit_times.value(i)))
+        .map(|i| {
+            !commit_times.is_null(i) && admitted.is_in_range_lexicographic(commit_times.value(i))
+        })
         .collect::<BooleanArray>())
 }
 
@@ -1657,22 +1690,12 @@ fn create_commit_time_filter_mask(
     hudi_configs: &HudiConfigs,
     batch: &RecordBatch,
 ) -> Result<Option<BooleanArray>> {
-    let populates_meta_fields: bool = hudi_configs
-        .get_or_default(HudiTableConfig::PopulatesMetaFields)
-        .into();
-    if !populates_meta_fields {
+    if !commit_time_filter_applies(hudi_configs)? {
         return Ok(None);
     }
 
-    // An incremental read that resolved its window against completion times hands
-    // the admitted instant times down explicitly, because `_hoodie_commit_time`
-    // holds the REQUESTED time and comparing that against completion-time bounds
-    // asks a different question. Match by membership instead.
-    if let Some(instant_times) =
-        hudi_configs.try_get(HudiInternalConfig::IncrementalInstantTimes)?
-    {
-        let instant_times: String = instant_times.into();
-        return commit_time_membership_mask(&instant_times, batch).map(Some);
+    if let Some(admitted) = exact_instant_range(hudi_configs)? {
+        return commit_time_membership_mask(&admitted, batch).map(Some);
     }
 
     let start_ts: Option<String> = hudi_configs
@@ -2407,12 +2430,11 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let reader = FileGroupReader::new_with_resolved_options_and_object_store(
-            "engine://bucket/warehouse",
-            props,
-            store,
-        )?
-        .with_incremental_instants(["20260807223526409", "20260807223530452"])?;
+        let reader = FileGroupReader::builder("engine://bucket/warehouse")
+            .with_resolved_options(props)
+            .with_object_store(store)
+            .build()?
+            .with_incremental_instants(["20260807223526409", "20260807223530452"])?;
         let options = ReadOptions::new()
             .with_projection(["uuid"])
             .with_batch_size(1)?;
@@ -2441,6 +2463,118 @@ mod tests {
         assert_eq!(keys(&[eager]), ["a", "c"]);
         assert_eq!(keys(&streamed), ["a", "c"]);
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_external_exact_window_excludes_competing_log_blocks_before_merge() -> Result<()> {
+        use arrow_array::{ArrayRef, Int64Array, StringArray};
+        use object_store::ObjectStoreExt;
+        use object_store::memory::InMemory;
+        use object_store::path::Path as ObjectPath;
+        use parquet::arrow::ArrowWriter;
+
+        use crate::file_group::log_file::writer::LogFileWriter;
+        use crate::file_group::log_file::{BlockMetadataKey, BlockType};
+        use crate::write::{append::arrow_schema_to_avro_json, build_delete_log_block};
+
+        let first = "20260807223510000";
+        let skipped = "20260807223520000";
+        let last = "20260807223530000";
+        let later = "20260807223540000";
+        let batch = |instant: &str, key: &str, ordering| {
+            RecordBatch::try_from_iter([
+                (
+                    MetaField::CommitTime.as_ref(),
+                    Arc::new(StringArray::from(vec![instant])) as ArrayRef,
+                ),
+                (
+                    MetaField::CommitSeqno.as_ref(),
+                    Arc::new(StringArray::from(vec![instant])) as ArrayRef,
+                ),
+                (
+                    MetaField::RecordKey.as_ref(),
+                    Arc::new(StringArray::from(vec![key])) as ArrayRef,
+                ),
+                (
+                    MetaField::PartitionPath.as_ref(),
+                    Arc::new(StringArray::from(vec![""])) as ArrayRef,
+                ),
+                ("uuid", Arc::new(StringArray::from(vec![key])) as ArrayRef),
+                ("ts", Arc::new(Int64Array::from(vec![ordering])) as ArrayRef),
+            ])
+        };
+        let schema = batch(first, "a", 10)?.schema();
+        let schema_json = arrow_schema_to_avro_json(schema.as_ref())?;
+        let mut contents = Vec::new();
+        for (instant, key, ordering) in [(first, "a", 10), (skipped, "a", 99), (last, "b", 30)] {
+            let mut parquet = ArrowWriter::try_new(Vec::new(), schema.clone(), None)?;
+            parquet.write(&batch(instant, key, ordering)?)?;
+            contents.extend(LogFileWriter::write_log_block(
+                BlockType::ParquetData,
+                HashMap::from([
+                    (BlockMetadataKey::InstantTime, instant.to_owned()),
+                    (BlockMetadataKey::Schema, schema_json.clone()),
+                ]),
+                &parquet.into_inner()?,
+            ));
+        }
+        contents.extend(build_delete_log_block(later, &[("b", "")], 100)?);
+        let base_path = format!("group_0-1-1_{first}.parquet");
+        let log_path = format!(".group_{first}.log.1_0-1-1");
+        let mut parquet = ArrowWriter::try_new(Vec::new(), schema.clone(), None)?;
+        parquet.write(&batch(skipped, "excluded-base-row", 50)?)?;
+        let store = Arc::new(InMemory::new());
+        for (path, bytes) in [(&base_path, parquet.into_inner()?), (&log_path, contents)] {
+            store
+                .put(&ObjectPath::from(format!("warehouse/{path}")), bytes.into())
+                .await
+                .unwrap();
+        }
+        let mut props = table_properties_of(&get_base_uri_with_valid_props_minimum());
+        props.insert(
+            HudiTableConfig::TableType.as_ref().into(),
+            "MERGE_ON_READ".into(),
+        );
+        props.insert(HudiTableConfig::OrderingFields.as_ref().into(), "ts".into());
+
+        let options = ReadOptions::new().with_projection(["uuid", "ts"]);
+        for version in ["1", "2"] {
+            let mut props = props.clone();
+            props.insert(
+                HudiReadConfig::FileGroupReaderVersion.as_ref().into(),
+                version.into(),
+            );
+            let reader = FileGroupReader::builder("engine://bucket/warehouse")
+                .with_resolved_options(props)
+                .with_object_store(store.clone())
+                .with_data_schema(schema.clone())
+                .build()?
+                .with_incremental_instants([first, last])?;
+            let result = reader
+                .read_file_slice_from_paths(&base_path, [&log_path], &options)
+                .await?;
+            let values = result
+                .column_by_name("ts")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            let mut values = values.iter().flatten().collect::<Vec<_>>();
+            values.sort_unstable();
+            assert_eq!(values, [10, 30], "reader version {version}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_file_group_builder_rejects_invalid_object_store_uri() {
+        let props = table_properties_of(&get_base_uri_with_valid_props_minimum());
+        let error = FileGroupReader::builder("missing-scheme")
+            .with_resolved_options(props)
+            .with_object_store(Arc::new(object_store::memory::InMemory::new()))
+            .build()
+            .unwrap_err();
+        assert!(error.to_string().contains("base URI"), "{error}");
     }
 
     #[test]

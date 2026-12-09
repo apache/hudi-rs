@@ -1920,18 +1920,8 @@ impl Table {
                 // `_hoodie_commit_time` is the only record of which rows of a
                 // rewritten file a commit changed. Java's `IncrementalRelationV1/V2`
                 // and the MOR relations refuse it for the same reason.
-                let populates_meta_fields: bool = self
-                    .hudi_configs
-                    .get_or_default(HudiTableConfig::PopulatesMetaFields)
-                    .into();
-                if !populates_meta_fields {
-                    return Err(CoreError::Unsupported(
-                        "Incremental queries are not supported when meta fields are disabled \
-                         (hoodie.populate.meta.fields=false)"
-                            .to_string(),
-                    ));
-                }
                 let Some((start, end)) = self.resolve_incremental_range(&options)? else {
+                    crate::file_group::incremental::require_commit_metadata(&self.hudi_configs)?;
                     return Ok(options);
                 };
                 self.resolve_incremental_window(options, &start, &end)
@@ -1956,9 +1946,8 @@ impl Table {
     /// 2. Start/end bounds re-expressed over those commits' *requested* times.
     ///    Everything below the mask — which base file to open, which log blocks to
     ///    admit — is a requested-time decision, because that is what a file name
-    ///    and a block header carry. Left as completion-time bounds they discard the
-    ///    very files the window admits. So the range becomes pruning only and the
-    ///    mask stays the exact filter, which is how Hudi 1.x divides the same work.
+    ///    and a block header carry. The bounds prune base files and the exact
+    ///    set filters log blocks before merging and rows after merging.
     /// 3. The window's end as given, for slice planning. See
     ///    [`HudiInternalConfig::IncrementalWindowEnd`].
     fn resolve_incremental_window(
@@ -1975,16 +1964,11 @@ impl Table {
             .clone()
             .with_start_timestamp(start)
             .with_end_timestamp(end);
-        prepared.hudi_options.insert(
-            HudiInternalConfig::IncrementalInstantTimes
-                .as_ref()
-                .to_string(),
-            admitted
-                .iter()
-                .map(|instant| instant.timestamp.as_str())
-                .collect::<Vec<_>>()
-                .join(","),
-        );
+        crate::file_group::incremental::set_instants(
+            &self.hudi_configs,
+            &mut prepared.hudi_options,
+            admitted.iter().map(|instant| instant.timestamp.as_str()),
+        )?;
         prepared.hudi_options.insert(
             HudiInternalConfig::IncrementalWindowEnd
                 .as_ref()

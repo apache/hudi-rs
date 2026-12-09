@@ -104,6 +104,9 @@ pub struct ReaderContext {
     pub merge_mode: String,
     pub merge_strategy_id: String,
     pub instant_range: Option<InstantRange>,
+    /// Exact selection for log blocks. Base files keep their separate bounds
+    /// because a compacted file can contain records from earlier instants.
+    pub log_instant_range: Option<InstantRange>,
     /// The engine-specific record context for record-level operations.
     ///
     /// Mirrors Java's `HoodieReaderContext.recordContext` field.
@@ -383,6 +386,7 @@ impl ReaderContext {
             merge_mode: String::new(),
             merge_strategy_id: String::new(),
             instant_range: None,
+            log_instant_range: None,
             record_context: RecordContext::default(),
             schema_handler: FileGroupReaderSchemaHandler::new(),
             table_config: HashMap::new(),

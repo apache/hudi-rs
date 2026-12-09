@@ -25,6 +25,7 @@ pub mod base_file;
 pub mod builder;
 #[warn(missing_docs)]
 pub mod file_slice;
+pub(crate) mod incremental;
 pub mod log_file;
 pub(crate) mod pushdown;
 #[warn(missing_docs)]

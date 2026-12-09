@@ -61,8 +61,9 @@ pub enum HudiInternalConfig {
     TimelineArchivedReadEnabled,
     /// The instant times an incremental read admits, comma-separated.
     ///
-    /// Set by [`Table::read`](crate::table::Table::read) on the incremental path
-    /// and consumed by the file-group reader's commit-time mask. It exists because
+    /// Set by table-level incremental reads and externally planned file-group
+    /// reads. It filters log blocks before merging and result rows after merging.
+    /// It exists because
     /// the window and the row filter key off *different* timestamps: a layout-v2
     /// window bounds **completion** times, while `_hoodie_commit_time` on a row
     /// holds the **requested** time. Comparing the row's requested time against

@@ -83,6 +83,7 @@ pub(crate) fn resolve_reader_context(
         base_file_format: base_file_format.as_ref().to_string(),
         has_log_files,
         instant_range: Some(instant_range),
+        log_instant_range: crate::file_group::incremental::exact_instant_range(hudi_configs)?,
         table_config,
         hoodie_reader_config,
         should_merge_use_record_position: resolve_use_record_position(hudi_configs)?,
