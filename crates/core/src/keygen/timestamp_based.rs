@@ -485,7 +485,7 @@ impl KeyGeneratorFilterTransformer for TimestampBasedKeyGenerator {
             // Many timestamps share one partition, so excluding a timestamp cannot exclude it.
             ExprOperator::Ne | ExprOperator::NotIn => Ok(vec![]),
             ExprOperator::Eq => {
-                let dt = self.parse_timestamp(&filter.values[0])?;
+                let dt = self.parse_timestamp(filter.single_value()?)?;
                 let path = self.format_partition_path(&dt);
                 Ok(vec![Filter {
                     field,
@@ -513,7 +513,7 @@ impl KeyGeneratorFilterTransformer for TimestampBasedKeyGenerator {
                     // Not safe for string comparison; skip pruning
                     return Ok(vec![]);
                 }
-                let dt = self.parse_timestamp(&filter.values[0])?;
+                let dt = self.parse_timestamp(filter.single_value()?)?;
                 let path = self.format_partition_path(&dt);
                 // Widen Gt→Gte and Lt→Lte for safe partition boundary approximation
                 let op = match filter.operator {
@@ -1072,6 +1072,24 @@ mod tests {
             values: vec!["not_a_number".to_string()],
         };
         assert!(unix_keygen.transform_filter(&filter).is_err());
+    }
+
+    #[test]
+    fn test_transform_filter_rejects_struct_literal_without_value() {
+        let keygen =
+            TimestampBasedKeyGenerator::from_configs(&create_test_configs_date_string()).unwrap();
+        for operator in [ExprOperator::Eq, ExprOperator::Gte] {
+            let filter = Filter {
+                field: "ts_str".to_string(),
+                operator,
+                values: vec![],
+            };
+            let err = keygen.transform_filter(&filter).unwrap_err();
+            assert!(
+                err.to_string().contains("requires exactly one value"),
+                "unexpected error for {operator}: {err}"
+            );
+        }
     }
 
     #[test]

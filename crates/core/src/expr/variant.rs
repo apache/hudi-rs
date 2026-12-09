@@ -240,11 +240,6 @@ impl VariantPredicate {
     pub fn new(filter: Filter, path: &str, as_type: DataType) -> Result<Self> {
         let path = TypedVariantPath::new(path, as_type.clone())?;
         let schema = Schema::new(vec![Field::new(&filter.field, as_type, true)]);
-        if !filter.operator.is_multi_value() && filter.values.len() != 1 {
-            return Err(CoreError::Schema(
-                "Variant comparison requires one literal".into(),
-            ));
-        }
         let comparison = SchemableFilter::try_from((filter, &schema))?;
         Ok(Self { path, comparison })
     }
@@ -304,6 +299,22 @@ mod tests {
     use super::*;
     use arrow_array::{StringArray, cast::AsArray, types::Int64Type};
     use parquet::variant::json_to_variant;
+
+    #[test]
+    fn predicate_requires_exactly_one_value_for_single_value_operator() {
+        for values in [vec![], vec!["1".to_string(), "2".to_string()]] {
+            let filter = Filter {
+                field: "v".to_string(),
+                operator: crate::expr::ExprOperator::Eq,
+                values,
+            };
+            let err = VariantPredicate::new(filter, "k", DataType::Int64).unwrap_err();
+            assert!(
+                err.to_string().contains("requires exactly one value"),
+                "unexpected error: {err}"
+            );
+        }
+    }
 
     #[test]
     fn dense_projection_reuses_the_typed_leaf() {

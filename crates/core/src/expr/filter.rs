@@ -78,6 +78,26 @@ impl Filter {
 }
 
 impl Filter {
+    /// The single value of a filter whose operator takes exactly one.
+    ///
+    /// The fields are public, so a filter built without [`Filter::new`] can hold any
+    /// number of values; this checks the count instead of indexing `values[0]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::Schema`] when `values` does not hold exactly one value.
+    pub(crate) fn single_value(&self) -> Result<&str> {
+        match self.values.as_slice() {
+            [value] => Ok(value),
+            _ => Err(CoreError::Schema(format!(
+                "Operator {} requires exactly one value for field '{}', got {}",
+                self.operator,
+                self.field,
+                self.values.len()
+            ))),
+        }
+    }
+
     /// The filter with its operator negated (see [`ExprOperator::negate`]).
     pub fn negate(&self) -> Option<Self> {
         self.operator.negate().map(|op| Self {
@@ -392,6 +412,9 @@ impl TryFrom<(Filter, &Schema)> for SchemableFilter {
                 "Filtering on Variant column '{field_name}' is not supported"
             )));
         }
+        if !filter.operator.is_multi_value() {
+            filter.single_value()?;
+        }
 
         let values: Result<Vec<_>> = filter
             .values
@@ -431,7 +454,8 @@ impl SchemableFilter {
     ///
     /// # Panics
     ///
-    /// Panics if [`values`](Self::values) is empty for any other operator.
+    /// Panics if [`values`](Self::values) is empty for any other operator, which
+    /// `SchemableFilter::try_from` rules out.
     pub fn apply_comparison(&self, value: &dyn Datum) -> Result<BooleanArray> {
         match self.operator {
             ExprOperator::Eq => eq(value, &self.values[0]),
@@ -895,6 +919,37 @@ mod tests {
                 .contains("at least one value")
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_schemable_filter_rejects_wrong_value_count_for_single_value_operator() {
+        let schema = create_test_schema();
+        for values in [vec![], vec!["1".to_string(), "2".to_string()]] {
+            let filter = Filter {
+                field: "int_col".to_string(),
+                operator: ExprOperator::Eq,
+                values,
+            };
+            let err = SchemableFilter::try_from((filter, &schema)).unwrap_err();
+            assert!(
+                err.to_string().contains("requires exactly one value"),
+                "unexpected error: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_schemable_filter_accepts_struct_literal_empty_in() -> Result<()> {
+        let schema = create_test_schema();
+        let filter = Filter {
+            field: "int_col".to_string(),
+            operator: ExprOperator::In,
+            values: vec![],
+        };
+        let schemable = SchemableFilter::try_from((filter, &schema))?;
+        let mask = schemable.apply_comparison(&Int64Array::from(vec![1, 2]))?;
+        assert_eq!(mask, BooleanArray::from(vec![false, false]));
         Ok(())
     }
 
