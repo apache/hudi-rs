@@ -2610,6 +2610,31 @@ impl Table {
         ))
     }
 
+    /// Returns whether the table is configured to provide Parquet base file column statistics.
+    ///
+    /// This checks the table's configuration. A statistics read can still find the
+    /// metadata table has moved past the snapshot or has no record for a base file.
+    ///
+    /// # Errors
+    /// Returns an error if the base file format is invalid and the table maintains
+    /// the metadata table's `column_stats` partition.
+    pub fn base_file_column_stats_configured(&self) -> Result<bool> {
+        use crate::metadata::table::records::MetadataPartitionType;
+
+        if !self.is_metadata_table_enabled()
+            || !self
+                .get_metadata_table_partitions()
+                .iter()
+                .any(|partition| partition == MetadataPartitionType::ColumnStats.partition_name())
+        {
+            return Ok(false);
+        }
+        Ok(matches!(
+            self.file_system_view.configured_base_file_format()?,
+            None | Some(BaseFileFormatValue::Parquet)
+        ))
+    }
+
     /// Column statistics of each file slice's base file, read from the metadata table's
     /// `column_stats` partition: one map per slice, in slice order, keyed by top-level
     /// column name.
@@ -2633,26 +2658,7 @@ impl Table {
         &self,
         file_slices: &[FileSlice],
     ) -> Result<Option<Vec<HashMap<String, BaseFileColumnStats>>>> {
-        use crate::metadata::table::records::MetadataPartitionType;
-
-        if !self.is_metadata_table_enabled() {
-            return Ok(None);
-        }
-        let metadata_partitions: Vec<String> = self
-            .hudi_configs
-            .get_or_default(HudiTableConfig::MetadataTablePartitions)
-            .into();
-        if !metadata_partitions
-            .iter()
-            .any(|p| p == MetadataPartitionType::ColumnStats.partition_name())
-        {
-            return Ok(None);
-        }
-        if self
-            .file_system_view
-            .configured_base_file_format()?
-            .is_some_and(|format| !matches!(format, BaseFileFormatValue::Parquet))
-        {
+        if !self.base_file_column_stats_configured()? {
             return Ok(None);
         }
 
@@ -5124,6 +5130,7 @@ mod tests {
 
         let base_url = SampleTable::V9TxnsSimpleMeta.url_to_cow();
         let table = Table::new(base_url.path()).await.unwrap();
+        assert!(table.base_file_column_stats_configured().unwrap());
         let schema = table.get_schema_with_meta_fields().await.unwrap();
         let slices = table.get_file_slices(&ReadOptions::new()).await.unwrap();
         assert!(slices.len() > 1);
