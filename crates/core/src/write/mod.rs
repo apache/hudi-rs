@@ -452,9 +452,11 @@ pub(crate) fn log_file_task(
         let prepared = tokio::task::spawn_blocking(prepare)
             .await
             .map_err(|e| CoreError::Write(format!("write task panicked: {e}")))??;
+        let encoded = file::encode_parquet(props, None, prepared, collect_ranges).await?;
         let encoded =
-            file::encode_parquet_log_block(prepared, props, instant, schema_json, collect_ranges)
-                .await?;
+            tokio::task::spawn_blocking(move || encoded.into_log_block(&instant, &schema_json))
+                .await
+                .map_err(|e| CoreError::Write(format!("log block task panicked: {e}")))?;
         let output = FileTaskOutput {
             size: encoded.bytes.len() as i64,
             ranges: encoded.column_ranges,
