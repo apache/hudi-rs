@@ -64,7 +64,7 @@ impl SizingConfig {
             small_file_limit: get_i64("hoodie.parquet.small.file.limit", DEFAULT_SMALL_FILE_LIMIT),
             max_file_size: get_i64(
                 "hoodie.parquet.max.file.size",
-                crate::write::append::DEFAULT_MAX_FILE_SIZE_BYTES,
+                crate::write::file::DEFAULT_MAX_FILE_SIZE_BYTES,
             ),
             insert_split_size: options
                 .get("hoodie.copyonwrite.insert.split.size")
@@ -76,7 +76,7 @@ impl SizingConfig {
                 .unwrap_or(true),
             record_size_estimate: get_i64(
                 "hoodie.copyonwrite.record.size.estimate",
-                crate::write::append::DEFAULT_RECORD_SIZE_ESTIMATE,
+                crate::write::file::DEFAULT_RECORD_SIZE_ESTIMATE,
             ),
         }
     }

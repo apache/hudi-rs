@@ -373,8 +373,8 @@ pub(super) async fn mor_upsert_batches(
             ..Default::default()
         });
     }
-    let props = crate::write::append::parquet_writer_props(table);
-    let bloom = crate::write::append::base_file_bloom_filter_config(table);
+    let props = crate::write::file::parquet_writer_props(&table.hudi_configs);
+    let bloom = crate::write::file::base_file_bloom_filter_config(&table.hudi_configs);
     let collect_ranges = is_column_stats_enabled(table);
     let parallelism = crate::write::write_task_parallelism(table);
 

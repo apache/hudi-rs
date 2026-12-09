@@ -402,8 +402,8 @@ async fn execute_compaction(
                 .await?,
         )),
         instant: instant.to_string(),
-        props: crate::write::append::parquet_writer_props(table),
-        bloom: crate::write::append::base_file_bloom_filter_config(table),
+        props: crate::write::file::parquet_writer_props(&table.hudi_configs),
+        bloom: crate::write::file::base_file_bloom_filter_config(&table.hudi_configs),
         collect_ranges: is_column_stats_enabled(table),
         event_time: uses_event_time_merge(&table.hudi_configs)?,
         collect_rli_deletes: false,
@@ -1006,7 +1006,7 @@ mod tests {
         let schema = prepared[0].schema();
         crate::write::log_file_task(
             storage.clone(),
-            crate::write::append::parquet_writer_props(table),
+            crate::write::file::parquet_writer_props(&table.hudi_configs),
             move || Ok(prepared),
             path.clone(),
             instant.clone(),

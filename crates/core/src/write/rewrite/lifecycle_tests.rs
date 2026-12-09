@@ -50,7 +50,7 @@ async fn fabricate_log_only_slice(table: &mut Table, partition: &str, rows: Reco
     let schema_json = crate::write::append::arrow_schema_to_avro_json(schema.as_ref()).unwrap();
     let log_size = crate::write::log_file_task(
         storage.clone(),
-        crate::write::append::parquet_writer_props(table),
+        crate::write::file::parquet_writer_props(&table.hudi_configs),
         move || Ok(prepared),
         rel.clone(),
         instant.clone(),

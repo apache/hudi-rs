@@ -146,8 +146,8 @@ pub(super) async fn rewrite(
     }
 
     // Phase 2 (parallel): encode + put on the write task pool.
-    let props = crate::write::append::parquet_writer_props(table);
-    let bloom = crate::write::append::base_file_bloom_filter_config(table);
+    let props = crate::write::file::parquet_writer_props(&table.hudi_configs);
+    let bloom = crate::write::file::base_file_bloom_filter_config(&table.hudi_configs);
     let collect_ranges = is_column_stats_enabled(table);
     let tasks = group_prepared
         .iter()
@@ -491,19 +491,14 @@ pub(super) fn merge_file_group_task(
             .await
             .map_err(|e| CoreError::Write(format!("merge task panicked: {e}")))??;
         if let Some(merged) = merged {
-            let (bytes, ranges) = crate::write::append::write_parquet_bytes_with_props(
-                props,
-                bloom,
-                merged,
-                collect_ranges,
-            )
-            .await?;
-            output.size = bytes.len() as i64;
-            output.ranges = ranges;
+            let encoded =
+                crate::write::file::encode_parquet(props, bloom, merged, collect_ranges).await?;
+            output.size = encoded.bytes.len() as i64;
+            output.ranges = encoded.column_ranges;
             if let Some(markers) = markers {
                 markers.stored().await?;
             }
-            storage.put_file(&path, bytes).await?;
+            storage.put_file(&path, encoded.bytes).await?;
         }
         Ok(output)
     })
@@ -847,8 +842,8 @@ pub(super) async fn commit_merge_plans(
         variant_shredding,
     } = options;
     let storage = table.file_system_view.storage.clone();
-    let props = crate::write::append::parquet_writer_props(table);
-    let bloom = crate::write::append::base_file_bloom_filter_config(table);
+    let props = crate::write::file::parquet_writer_props(&table.hudi_configs);
+    let bloom = crate::write::file::base_file_bloom_filter_config(&table.hudi_configs);
     let collect_ranges = is_column_stats_enabled(table);
     let rli_enabled = table.is_metadata_table_enabled() && is_record_index_enabled(table);
     let ctx = MergeCtx {
