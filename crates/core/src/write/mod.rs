@@ -30,6 +30,7 @@
 pub(crate) mod append;
 pub(crate) mod archival;
 mod create;
+pub mod file;
 mod keygen;
 pub mod lock;
 pub(crate) mod markers;
@@ -421,21 +422,15 @@ pub(crate) fn parquet_file_task(
         let prepared = tokio::task::spawn_blocking(prepare)
             .await
             .map_err(|e| CoreError::Write(format!("write task panicked: {e}")))??;
-        let (bytes, ranges) = crate::write::append::write_parquet_bytes_with_props(
-            props,
-            bloom,
-            prepared,
-            collect_ranges,
-        )
-        .await?;
+        let encoded = file::encode_parquet(props, bloom, prepared, collect_ranges).await?;
         let output = FileTaskOutput {
-            size: bytes.len() as i64,
-            ranges,
+            size: encoded.bytes.len() as i64,
+            ranges: encoded.column_ranges,
         };
         if let Some(before_put) = before_put {
             before_put.ready(&output).await?;
         }
-        storage.put_file(&relative_path, bytes).await?;
+        storage.put_file(&relative_path, encoded.bytes).await?;
         Ok(output)
     })
 }
@@ -457,33 +452,17 @@ pub(crate) fn log_file_task(
         let prepared = tokio::task::spawn_blocking(prepare)
             .await
             .map_err(|e| CoreError::Write(format!("write task panicked: {e}")))??;
-        let (parquet, ranges) = crate::write::append::write_parquet_bytes_with_props(
-            props,
-            None,
-            prepared,
-            collect_ranges,
-        )
-        .await?;
-        let block = tokio::task::spawn_blocking(move || {
-            LogFileWriter::write_log_block(
-                BlockType::ParquetData,
-                HashMap::from([
-                    (BlockMetadataKey::InstantTime, instant),
-                    (BlockMetadataKey::Schema, schema_json),
-                ]),
-                &parquet,
-            )
-        })
-        .await
-        .map_err(|e| CoreError::Write(format!("write task panicked: {e}")))?;
+        let encoded =
+            file::encode_parquet_log_block(prepared, props, instant, schema_json, collect_ranges)
+                .await?;
         let output = FileTaskOutput {
-            size: block.len() as i64,
-            ranges,
+            size: encoded.bytes.len() as i64,
+            ranges: encoded.column_ranges,
         };
         if let Some(before_put) = before_put {
             before_put.ready(&output).await?;
         }
-        storage.put_file(&relative_path, block).await?;
+        storage.put_file(&relative_path, encoded.bytes).await?;
         Ok(output)
     })
 }
