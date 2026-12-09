@@ -63,14 +63,14 @@ pub fn format_timestamp(ts_str: &str, timezone: &str) -> Result<String> {
     )))
 }
 
-fn parse_timeline_format(ts_str: &str) -> Result<String> {
+pub(crate) fn parse_timeline_format(ts_str: &str) -> Result<String> {
     if matches!(ts_str.len(), 14 | 17) && ts_str.chars().all(|c| c.is_ascii_digit()) {
         return Ok(ts_str.to_string());
     }
 
-    Err(TimestampParsingError(
-        "Not a Hudi timeline format".to_string(),
-    ))
+    Err(TimestampParsingError(format!(
+        "Expected a 14- or 17-digit Hudi instant time, got '{ts_str}'"
+    )))
 }
 
 fn parse_epoch_time(ts_str: &str, timezone: &TimelineTimezoneValue) -> Result<String> {

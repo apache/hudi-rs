@@ -47,7 +47,7 @@ use crate::table::builder::OptionResolver;
 use crate::table::validation::validate_configs;
 use crate::table::{BOOTSTRAP_BASE_PATH, ReadOptions, is_bootstrap_skeleton};
 use crate::timeline::selector::InstantRange;
-use crate::timeline::util::format_timestamp;
+use crate::timeline::util::{format_timestamp, parse_timeline_format};
 use crate::util::arrow::project_batch_by_names;
 use arrow::compute::and;
 use arrow::compute::filter_record_batch;
@@ -335,7 +335,7 @@ impl FileGroupReader {
     /// completion times, and no requested-time range is exact for such a
     /// window: a commit requested inside the range can complete after the
     /// window ends, and its rows pass both bounds. Use
-    /// [`Self::with_incremental_instants`] to apply the window's exact set to
+    /// [`Self::with_incremental_instant_times`] to apply the window's exact set to
     /// log blocks and result rows. A read pinned
     /// to an instant passes the instant's requested time as
     /// `hoodie.read.end.timestamp`: `hoodie.read.as.of.timestamp` is resolved
@@ -416,23 +416,19 @@ impl FileGroupReader {
     /// Use this when the caller has already resolved an incremental window and selected
     /// the file slices visible at its end. The instants select data and delete log
     /// blocks before merging, then filter the merged rows by commit time.
-    /// An empty set emits no rows.
+    /// Pass the 14- or 17-digit instant time exactly as stored. An empty set emits no rows.
     ///
     /// # Errors
     ///
-    /// Returns an error if metadata fields are disabled or an instant cannot be parsed.
-    pub fn with_incremental_instants<I, S>(mut self, instants: I) -> Result<Self>
+    /// Returns an error if metadata fields are disabled or a value is not a Hudi instant time.
+    pub fn with_incremental_instant_times<I, S>(mut self, instants: I) -> Result<Self>
     where
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        let timezone: String = self
-            .hudi_configs
-            .get_or_default(HudiTableConfig::TimelineTimezone)
-            .into();
         let instants = instants
             .into_iter()
-            .map(|instant| format_timestamp(instant.as_ref(), &timezone))
+            .map(|instant| parse_timeline_format(instant.as_ref()))
             .collect::<Result<Vec<_>>>()?;
         let mut options = self.hudi_configs.as_options();
         set_instants(
@@ -2434,7 +2430,7 @@ mod tests {
             .with_resolved_options(props)
             .with_object_store(store)
             .build()?
-            .with_incremental_instants(["20260807223526409", "20260807223530452"])?;
+            .with_incremental_instant_times(["20260807223526409", "20260807223530452"])?;
         let options = ReadOptions::new()
             .with_projection(["uuid"])
             .with_batch_size(1)?;
@@ -2549,7 +2545,7 @@ mod tests {
                 .with_object_store(store.clone())
                 .with_data_schema(schema.clone())
                 .build()?
-                .with_incremental_instants([first, last])?;
+                .with_incremental_instant_times([first, last])?;
             let result = reader
                 .read_file_slice_from_paths(&base_path, [&log_path], &options)
                 .await?;
@@ -2578,7 +2574,7 @@ mod tests {
     }
 
     #[test]
-    fn test_with_incremental_instants_rejects_tables_without_commit_metadata() {
+    fn test_with_incremental_instant_times_rejects_tables_without_commit_metadata() {
         let mut props = table_properties_of(&get_base_uri_with_valid_props_minimum());
         props.insert(
             HudiTableConfig::PopulatesMetaFields.as_ref().to_string(),
@@ -2591,9 +2587,28 @@ mod tests {
         )
         .unwrap();
         let error = reader
-            .with_incremental_instants(["20260807223526409"])
+            .with_incremental_instant_times(["20260807223526409"])
             .unwrap_err();
         assert!(matches!(error, CoreError::Unsupported(_)), "{error}");
+    }
+
+    #[test]
+    fn test_with_incremental_instant_times_requires_exact_hudi_format() -> Result<()> {
+        let props = table_properties_of(&get_base_uri_with_valid_props_minimum());
+        let reader = FileGroupReader::new_with_resolved_options(
+            &get_non_existent_base_uri(),
+            props,
+            empty_options(),
+        )?;
+        for invalid in ["2024-03-15T14:25:30Z", "1710512730123", "2024031514253x"] {
+            let error = reader
+                .clone()
+                .with_incremental_instant_times([invalid])
+                .unwrap_err();
+            assert!(error.to_string().contains(invalid), "{error}");
+        }
+        reader.with_incremental_instant_times(["20240315142530", "20240315142530001"])?;
+        Ok(())
     }
 
     #[test]
