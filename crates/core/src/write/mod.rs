@@ -30,7 +30,7 @@
 pub(crate) mod append;
 pub(crate) mod archival;
 mod create;
-pub mod file;
+mod file;
 mod keygen;
 pub mod lock;
 pub(crate) mod markers;
@@ -47,6 +47,7 @@ pub(crate) mod sizing;
 pub(crate) use append::append_batches;
 pub(crate) use append::set_commit_timezone;
 pub use create::TableCreateBuilder;
+pub use file::{EncodedFile, ParquetFileWriter, ParquetFileWriterBuilder};
 pub(crate) use keygen::{
     complex_keygen_validation_enabled, ensure_complex_keygen_validated,
     ensure_supported_key_generator,
