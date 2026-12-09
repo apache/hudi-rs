@@ -339,12 +339,11 @@ impl FileSliceCache {
 /// earlier scan has seen. The provider is a snapshot, so a base file's
 /// statistics never change and the cache holds at most one entry per base
 /// file of the snapshot. A failed read is not cached: the next scan retries.
-#[derive(Default)]
 struct BaseFileStatisticsCache {
-    /// `Some(false)` once the table is known not to give base file statistics
-    /// at all, which follows from its configuration and so holds for the
-    /// snapshot.
-    available: Option<bool>,
+    /// Whether the provider's snapshot is configured to supply Parquet statistics.
+    configured: bool,
+    /// Once a scan finds statistics unavailable for this snapshot, skip later lookups.
+    unavailable: bool,
     /// `None` for a base file the metadata table gives no row count for.
     files: HashMap<String, Option<Arc<Statistics>>>,
 }
@@ -511,6 +510,12 @@ impl HudiDataSource {
             }
             None => None,
         };
+        let column_stats_configured = table.base_file_column_stats_configured().map_err(|e| {
+            external_error(
+                "Failed to check base file column statistics configuration",
+                e,
+            )
+        })?;
 
         Ok(Self {
             table: Arc::new(table),
@@ -523,7 +528,11 @@ impl HudiDataSource {
             file_slice_read_concurrency,
             base_file_format,
             file_slice_cache: Arc::default(),
-            base_file_statistics: Arc::default(),
+            base_file_statistics: Arc::new(tokio::sync::Mutex::new(BaseFileStatisticsCache {
+                configured: column_stats_configured,
+                unavailable: false,
+                files: HashMap::new(),
+            })),
         })
     }
 
@@ -581,55 +590,56 @@ impl HudiDataSource {
         &self,
         slices: &[FileSlice],
     ) -> Option<Vec<Option<Arc<Statistics>>>> {
+        let mut cache = self.base_file_statistics.lock().await;
+        if cache.unavailable {
+            return None;
+        }
+        if !cache.configured {
+            // A scan with no base files needs no lookup and must not inherit
+            // the table-wide estimate on an empty cache.
+            if slices.iter().all(|slice| slice.base_file.is_none()) {
+                return Some(vec![None; slices.len()]);
+            }
+            cache.unavailable = true;
+            return None;
+        }
+
         let keys = slices
             .iter()
             .map(|slice| slice.base_file_relative_path().ok())
             .collect::<Option<Vec<Option<String>>>>()?;
-        // Not held across the read, so a scan of cached files never waits on
-        // another scan's read; concurrent scans of the same new files may each
-        // read them.
-        let missing: Vec<(FileSlice, String)> = {
-            let cache = self.base_file_statistics.lock().await;
-            if cache.available == Some(false) {
-                return None;
-            }
-            slices
-                .iter()
-                .zip(&keys)
-                .filter_map(|(slice, key)| {
-                    let key = key.as_ref()?;
-                    (!cache.files.contains_key(key)).then(|| (slice.clone(), key.clone()))
-                })
-                .collect()
-        };
-        let read = if missing.is_empty() {
-            None
-        } else {
+        let missing: Vec<(FileSlice, String)> = slices
+            .iter()
+            .zip(&keys)
+            .filter_map(|(slice, key)| {
+                let key = key.as_ref()?;
+                (!cache.files.contains_key(key)).then(|| (slice.clone(), key.clone()))
+            })
+            .collect();
+        if !missing.is_empty() {
+            // A scan of cached files can continue while another scan reads metadata.
+            drop(cache);
             let missing_slices: Vec<FileSlice> =
                 missing.iter().map(|(slice, _)| slice.clone()).collect();
-            match self.table.base_file_column_stats(&missing_slices).await {
-                Ok(column_stats) => Some(column_stats),
+            let column_stats = match self.table.base_file_column_stats(&missing_slices).await {
+                Ok(column_stats) => column_stats,
                 Err(e) => {
                     warn!("Failed to read base file column statistics: {e}");
                     return None;
                 }
-            }
-        };
-        let mut cache = self.base_file_statistics.lock().await;
-        match read {
-            Some(Some(column_stats)) => {
-                cache.available = Some(true);
-                for ((_, key), columns) in missing.into_iter().zip(&column_stats) {
-                    let statistics = base_file_statistics(&self.schema, columns).map(Arc::new);
-                    cache.files.insert(key, statistics);
-                }
-            }
-            Some(None) => {
-                cache.available = Some(false);
+            };
+            cache = self.base_file_statistics.lock().await;
+            if cache.unavailable {
                 return None;
             }
-            None if cache.available == Some(false) => return None,
-            None => {}
+            let Some(column_stats) = column_stats else {
+                cache.unavailable = true;
+                return None;
+            };
+            for ((_, key), columns) in missing.into_iter().zip(&column_stats) {
+                let statistics = base_file_statistics(&self.schema, columns).map(Arc::new);
+                cache.files.insert(key, statistics);
+            }
         }
         keys.iter()
             .map(|key| match key {
@@ -2286,7 +2296,6 @@ mod tests {
         let slices = hudi.get_file_slices_cached(&[]).await.unwrap();
         {
             let mut cache = hudi.base_file_statistics.lock().await;
-            cache.available = Some(true);
             for slice in slices.iter() {
                 let mut statistics = Statistics::new_unknown(&schema);
                 statistics.num_rows = Precision::Inexact(1);
@@ -2508,7 +2517,11 @@ mod tests {
                 .nth(3),
             Some("| 2 |")
         );
-        assert!(hudi.base_file_statistics.lock().await.files.is_empty());
+        {
+            let cache = hudi.base_file_statistics.lock().await;
+            assert!(!cache.unavailable);
+            assert!(cache.files.is_empty());
+        }
 
         for (path, original) in originals {
             std::fs::write(path, original).unwrap();
@@ -2530,7 +2543,7 @@ mod tests {
         let ctx = SessionContext::new();
         let hudi = Arc::new(HudiDataSource::new(base_uri).await.unwrap());
         // Listed before the metadata table moves, as by an earlier query.
-        hudi.get_file_slices_cached(&[]).await.unwrap();
+        let slices = hudi.get_file_slices_cached(&[]).await.unwrap();
         ctx.register_table("t", hudi.clone()).unwrap();
 
         let mut writer = hudi_core::table::Table::new_with_options(
@@ -2551,11 +2564,9 @@ mod tests {
         assert!(has_no_bounds(&scan_statistics(
             &scan_plan(&ctx, None).await
         )));
-        assert_eq!(
-            hudi.base_file_statistics.lock().await.available,
-            Some(false),
-            "a metadata table past the snapshot never comes back, so it is not read again"
-        );
+        assert!(hudi.table.base_file_column_stats_configured().unwrap());
+        assert!(hudi.base_file_statistics.lock().await.unavailable);
+        assert!(hudi.base_file_statistics_cached(&slices).await.is_none());
         assert_eq!(
             query_rows(&ctx, "SELECT id FROM t").await,
             query_rows(&session_with_rows(&[("a", "sf", "x")]), "SELECT id FROM t").await
@@ -2750,6 +2761,49 @@ mod tests {
         let ctx = SessionContext::new();
         let statistics = cow_scan_statistics(&ctx, &V6Nonpartitioned.url_to_cow()).await;
         assert!(has_no_bounds(&statistics));
+    }
+
+    #[tokio::test]
+    async fn test_scan_parquet_with_column_stats_disabled_uses_the_table_estimate() {
+        let dir = tempfile::tempdir().unwrap();
+        let base_uri = dir.path().to_str().unwrap();
+        let mut table = HudiTable::create(base_uri)
+            .with_table_name("t")
+            .with_record_key_fields(["id"])
+            .with_partition_fields(["city"])
+            .with_column_stats_enabled(false)
+            .create()
+            .await
+            .unwrap();
+        table
+            .append([city_batch(&[("a", "sf", "x")])])
+            .await
+            .unwrap();
+
+        let hudi = HudiDataSource::new(base_uri).await.unwrap();
+        assert!(hudi.table.is_metadata_table_enabled());
+        assert!(!hudi.table.base_file_column_stats_configured().unwrap());
+        let estimate = hudi.cached_stats.as_ref().unwrap();
+        let slices = hudi.get_file_slices_cached(&[]).await.unwrap();
+        let state = SessionContext::new().state();
+        hudi.table.register_storage(state.runtime_env().clone());
+        // An empty first scan does not need a lookup or a table-wide estimate.
+        assert!(matches!(
+            hudi.base_file_statistics_cached(&[]).await,
+            Some(stats) if stats.is_empty()
+        ));
+        for _ in 0..2 {
+            let plan = hudi
+                .scan_parquet(&state, None, None, &slices)
+                .await
+                .unwrap();
+            let statistics = scan_statistics(&plan);
+            assert_eq!(statistics.num_rows, estimate.num_rows);
+            assert!(has_no_bounds(&statistics));
+        }
+        let cache = hudi.base_file_statistics.lock().await;
+        assert!(cache.unavailable);
+        assert!(cache.files.is_empty());
     }
 
     #[tokio::test]
