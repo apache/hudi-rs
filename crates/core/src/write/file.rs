@@ -87,6 +87,29 @@ impl EncodedFile {
 /// Supply the Hudi metadata columns required by the table. The writer buffers
 /// the output bytes and the current row group. The caller owns the destination
 /// and commit publication.
+///
+/// # Example
+/// ```
+/// use std::sync::Arc;
+///
+/// use arrow_array::{Int32Array, RecordBatch};
+/// use hudi_core::write::ParquetFileWriter;
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let batch = RecordBatch::try_from_iter([(
+///     "id",
+///     Arc::new(Int32Array::from(vec![1, 2])) as arrow_array::ArrayRef,
+/// )])?;
+/// let mut writer = ParquetFileWriter::for_base_file(batch.schema())
+///     .with_resolved_options([("hoodie.populate.meta.fields", "false")])
+///     .build()?;
+/// writer.write(&batch)?;
+/// let file = writer.finish()?;
+/// let destination = tempfile::NamedTempFile::new()?;
+/// std::fs::write(destination.path(), file.bytes())?;
+/// # Ok(())
+/// # }
+/// ```
 pub struct ParquetFileWriter {
     writer: Option<ArrowWriter<Vec<u8>>>,
     schema: SchemaRef,
@@ -99,9 +122,24 @@ pub struct ParquetFileWriterBuilder {
     schema: SchemaRef,
     configs: HudiConfigs,
     collect_column_ranges: bool,
+    kind: ParquetFileKind,
+}
+
+enum ParquetFileKind {
+    BaseFile,
+    LogBlock,
 }
 
 impl ParquetFileWriterBuilder {
+    fn new(schema: SchemaRef, kind: ParquetFileKind) -> Self {
+        Self {
+            schema,
+            configs: HudiConfigs::new(crate::config::util::empty_options()),
+            collect_column_ranges: false,
+            kind,
+        }
+    }
+
     /// Set the resolved table and write options. Defaults are used for absent options.
     pub fn with_resolved_options<I, K, V>(mut self, options: I) -> Self
     where
@@ -119,54 +157,48 @@ impl ParquetFileWriterBuilder {
         self
     }
 
-    /// Create a writer for a base file, including a record-key Bloom filter when configured.
+    /// Build the Parquet writer with the selected kind and options.
     ///
     /// # Errors
-    /// Returns an error if the physical schema cannot be encoded as Parquet or is missing
-    /// required metadata columns when `hoodie.populate.meta.fields` is enabled.
-    pub fn for_base_file(self) -> Result<ParquetFileWriter> {
-        if self.configs.get_or_default(PopulatesMetaFields).into() {
-            for name in MetaField::field_names() {
-                if self.schema.column_with_name(name).is_none() {
-                    return Err(CoreError::Write(format!(
-                        "Parquet base file schema is missing required metadata column '{name}'"
-                    )));
+    /// Returns an error if the physical schema cannot be encoded as Parquet or if a base
+    /// file schema is missing required columns when `hoodie.populate.meta.fields` is enabled.
+    pub fn build(self) -> Result<ParquetFileWriter> {
+        let bloom = match self.kind {
+            ParquetFileKind::BaseFile => {
+                if self.configs.get_or_default(PopulatesMetaFields).into() {
+                    for name in MetaField::field_names() {
+                        if self.schema.column_with_name(name).is_none() {
+                            return Err(CoreError::Write(format!(
+                                "Parquet base file schema is missing required metadata column '{name}'"
+                            )));
+                        }
+                    }
                 }
+                base_file_bloom_filter_config(&self.configs)
             }
-        }
+            ParquetFileKind::LogBlock => None,
+        };
         ParquetFileWriter::with_bloom(
             self.schema,
             parquet_writer_props(&self.configs),
-            base_file_bloom_filter_config(&self.configs),
-            self.collect_column_ranges,
-        )
-    }
-
-    /// Create a writer for the Parquet data in a log block using the table's Parquet options.
-    ///
-    /// Pass the finished bytes and the block header to
-    /// [`LogFileWriter::write_log_block`] to frame the block.
-    ///
-    /// # Errors
-    /// Returns an error if the physical schema cannot be encoded as Parquet.
-    pub fn for_log_block(self) -> Result<ParquetFileWriter> {
-        ParquetFileWriter::with_bloom(
-            self.schema,
-            parquet_writer_props(&self.configs),
-            None,
+            bloom,
             self.collect_column_ranges,
         )
     }
 }
 
 impl ParquetFileWriter {
-    /// Configure a writer for batches using the given physical Arrow schema.
-    pub fn builder(schema: SchemaRef) -> ParquetFileWriterBuilder {
-        ParquetFileWriterBuilder {
-            schema,
-            configs: HudiConfigs::new(crate::config::util::empty_options()),
-            collect_column_ranges: false,
-        }
+    /// Configure a base-file writer, including a record-key Bloom filter when enabled.
+    pub fn for_base_file(schema: SchemaRef) -> ParquetFileWriterBuilder {
+        ParquetFileWriterBuilder::new(schema, ParquetFileKind::BaseFile)
+    }
+
+    /// Configure a writer for the Parquet data in a log block.
+    ///
+    /// Pass the finished bytes and the block header to
+    /// [`LogFileWriter::write_log_block`] to frame the block.
+    pub fn for_log_block(schema: SchemaRef) -> ParquetFileWriterBuilder {
+        ParquetFileWriterBuilder::new(schema, ParquetFileKind::LogBlock)
     }
 
     fn with_bloom(
@@ -645,15 +677,21 @@ mod tests {
     }
 
     #[test]
+    fn test_parquet_file_writer_is_send() {
+        fn assert_send<T: Send>() {}
+        assert_send::<ParquetFileWriter>();
+    }
+
+    #[test]
     fn test_encode_parquet_base_file_returns_rows_and_footer_statistics() -> Result<()> {
         let batch = batch();
-        let mut writer = ParquetFileWriter::builder(batch.schema())
+        let mut writer = ParquetFileWriter::for_base_file(batch.schema())
             .with_resolved_options([
                 ("hoodie.populate.meta.fields", "false"),
                 ("hoodie.parquet.compression.codec", "uncompressed"),
             ])
             .with_column_ranges(true)
-            .for_base_file()?;
+            .build()?;
         let initial_size = writer.estimated_size();
         writer.write(&batch.slice(0, 1))?;
         assert!(writer.estimated_size() > initial_size);
@@ -678,9 +716,9 @@ mod tests {
                 .into_iter()
                 .map(|name| (name, keys.clone())),
         )?;
-        let mut writer = ParquetFileWriter::builder(batch.schema())
+        let mut writer = ParquetFileWriter::for_base_file(batch.schema())
             .with_resolved_options([("hoodie.index.type", "GLOBAL_BLOOM")])
-            .for_base_file()?;
+            .build()?;
         writer.write(&batch.slice(0, 2))?;
         writer.write(&batch.slice(2, 1))?;
         let encoded = writer.finish()?;
@@ -704,9 +742,9 @@ mod tests {
 
     #[test]
     fn test_base_file_writer_refuses_to_finish_after_a_write_error() -> Result<()> {
-        let mut writer = ParquetFileWriter::builder(MetaField::schema())
+        let mut writer = ParquetFileWriter::for_base_file(MetaField::schema())
             .with_resolved_options([("hoodie.index.type", "BLOOM")])
-            .for_base_file()?;
+            .build()?;
         assert!(
             writer
                 .write(&batch())
@@ -720,8 +758,8 @@ mod tests {
 
     #[test]
     fn test_base_file_writer_requires_metadata_when_enabled_without_bloom() {
-        let error = ParquetFileWriter::builder(batch().schema())
-            .for_base_file()
+        let error = ParquetFileWriter::for_base_file(batch().schema())
+            .build()
             .err()
             .unwrap();
         assert!(error.to_string().contains("_hoodie_commit_time"), "{error}");
@@ -730,13 +768,12 @@ mod tests {
     #[test]
     fn test_file_writer_rejects_empty_output() -> Result<()> {
         let batch = batch();
-        let builder = || {
-            ParquetFileWriter::builder(batch.schema())
-                .with_resolved_options([("hoodie.populate.meta.fields", "false")])
-        };
-        let mut base = builder().for_base_file()?;
+        let mut base = ParquetFileWriter::for_base_file(batch.schema())
+            .with_resolved_options([("hoodie.populate.meta.fields", "false")])
+            .build()?;
         base.write(&batch.slice(0, 0))?;
-        for writer in [base, builder().for_log_block()?] {
+        let log = ParquetFileWriter::for_log_block(batch.schema()).build()?;
+        for writer in [base, log] {
             let error = writer.finish().unwrap_err();
             assert!(error.to_string().contains("empty Parquet file"), "{error}");
         }
@@ -747,9 +784,9 @@ mod tests {
     async fn test_encode_parquet_log_block_uses_caller_instant() -> Result<()> {
         let instant = "20260807223530452";
         let batch = batch();
-        let mut writer = ParquetFileWriter::builder(batch.schema())
+        let mut writer = ParquetFileWriter::for_log_block(batch.schema())
             .with_resolved_options([("hoodie.parquet.compression.codec", "snappy")])
-            .for_log_block()?;
+            .build()?;
         writer.write(&batch)?;
         let encoded = writer.finish()?;
         assert_eq!(encoded.num_records(), 3);
