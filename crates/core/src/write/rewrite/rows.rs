@@ -47,20 +47,22 @@ pub(super) fn selected_indices_for_merged(
     combined: &RecordBatch,
     merged: &RecordBatch,
 ) -> Result<Vec<u32>> {
-    let combined_keys = keys(combined, MetaField::RecordKey.as_ref())?;
-    let combined_seqnos = string_values(combined, MetaField::CommitSeqno.as_ref())?;
+    let combined_keys = string_column(combined, MetaField::RecordKey.as_ref())?;
+    let combined_seqnos = string_column(combined, MetaField::CommitSeqno.as_ref())?;
     let mut source_indices = HashMap::with_capacity(combined.num_rows());
-    for (index, (key, seqno)) in combined_keys.iter().zip(combined_seqnos.iter()).enumerate() {
-        source_indices.insert((key.clone(), seqno.clone()), index as u32);
+    for index in 0..combined.num_rows() {
+        let key = combined_keys.value(index);
+        let seqno = combined_seqnos.value(index);
+        source_indices.insert((key, seqno), index as u32);
     }
 
-    let merged_keys = keys(merged, MetaField::RecordKey.as_ref())?;
-    let merged_seqnos = string_values(merged, MetaField::CommitSeqno.as_ref())?;
-    merged_keys
-        .iter()
-        .zip(merged_seqnos.iter())
-        .map(|(key, seqno)| {
-            source_indices.get(&(key.clone(), seqno.clone())).copied().ok_or_else(|| {
+    let merged_keys = string_column(merged, MetaField::RecordKey.as_ref())?;
+    let merged_seqnos = string_column(merged, MetaField::CommitSeqno.as_ref())?;
+    (0..merged.num_rows())
+        .map(|index| {
+            let key = merged_keys.value(index);
+            let seqno = merged_seqnos.value(index);
+            source_indices.get(&(key, seqno)).copied().ok_or_else(|| {
                 CoreError::Write(format!(
                     "event-time merger returned unknown record '{key}' with commit sequence '{seqno}'"
                 ))
@@ -706,6 +708,29 @@ mod tests {
         let mut selected = selected_indices_for_merged(combined, &merged).unwrap();
         selected.sort_unstable();
         selected
+    }
+
+    #[test]
+    fn test_selected_indices_for_merged_uses_both_columns_and_last_duplicate() -> Result<()> {
+        // Each column alone is ambiguous: both the key and the sequence number repeat.
+        let record_keys: ArrayRef = Arc::new(StringArray::from(vec!["a", "a", "b"]));
+        let commit_seqnos: ArrayRef = Arc::new(StringArray::from(vec![
+            "001_0-0-0",
+            "002_0-1-0",
+            "001_0-0-0",
+        ]));
+        let rows = RecordBatch::try_from_iter([
+            (MetaField::RecordKey.as_ref(), record_keys),
+            (MetaField::CommitSeqno.as_ref(), commit_seqnos),
+        ])?;
+        let candidates = take_batch(&rows, &[0, 1, 0, 2])?;
+        let merged = take_batch(&rows, &[2, 0, 1])?;
+
+        assert_eq!(
+            selected_indices_for_merged(&candidates, &merged)?,
+            vec![3, 2, 1]
+        );
+        Ok(())
     }
 
     #[test]
