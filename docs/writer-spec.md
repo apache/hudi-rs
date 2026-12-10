@@ -36,16 +36,19 @@ and later upserts without targets write the affected file groups unshredded.
 
 # Staged file-group write handles
 
+**Not yet implemented.** The proposed API is tracked in
+[#1204](https://github.com/apache/hudi-rs/issues/1204).
+
 This proposal defines file writers for engines that already plan Hudi writes
-and commit them. Each handle stages one file at an externally managed instant.
-Create uses the Parquet writer, merge reuses the COW rewrite, and append
+and commit them. Each handle stages at most one file at an externally managed
+instant. Create uses the Parquet writer, merge reuses the COW rewrite, and append
 uses the existing data and delete block encoders.
 
 | Handle | Output | Flink operations |
 |---|---|---|
 | `CreateHandle` | New Parquet base file | Plain inserts, inserts into new groups during upsert, and partition or table overwrite |
 | `MergeHandle` | A base file rewritten from a caller-selected slice | COW upsert, `UPDATE`, and `DELETE` |
-| `AppendHandle` | New log file with data and delete blocks | MOR `UPDATE` and `DELETE` |
+| `AppendHandle` | New log file with data and delete blocks | MOR inserts into log files, `UPDATE`, and `DELETE` |
 
 ## Shared contract
 
@@ -59,24 +62,27 @@ uses the existing data and delete block encoders.
 - `build()` validates the inputs and derives the table-relative `path()` using
   Java Hudi naming rules. It does not create the output. The caller creates
   the appropriate marker and partition metafile before calling `write` or
-  `close`. For append, the caller also supplies the base slice context and log
-  version, which it advances when rolling over within the same instant.
-- The first base-file flush uses the attempt's write token. Subsequent
-  base-file flushes for the same group, instant, and attempt use
-  `writeToken-rollNumber`, with `with_roll_number(0)` for the first rollover
-  and each later rollover incrementing it. `build()` rejects an output path
-  that matches any path in the supplied slice.
+  `close`. `build()` rejects an output path that matches any path in the
+  supplied slice.
+- The merge and append builders accept
+  `with_file_slice(base_file_path: Option<&str>, log_file_paths: &[&str])`.
+  All paths are relative to the table root. An earlier handle's `path()`
+  can be passed directly as a base-file or log-file path.
 - The initial builders support table versions 8 and 9 and require
-  `hoodie.populate.meta.fields=true`. They reject stored changelog mode
-  (`changelog.enabled=true` or `hoodie.allow.operation.metadata.field=true`).
+  `hoodie.populate.meta.fields=true`. They reject
+  `hoodie.allow.operation.metadata.field=true`, custom merge modes
+  (`hoodie.record.merge.mode=CUSTOM` or a nonempty `hoodie.record.merger.impls`),
+  and tables with `hoodie.table.partial.update.mode` set.
 - `write(&RecordBatch).await` accepts rows already routed to the file group.
-  The caller supplies UTF-8 `_hoodie_record_key` and `_hoodie_partition_path`
-  columns. The handles populate the remaining Hudi metadata fields. For a COW
-  merge, untouched rows keep their original commit time and sequence number.
+  The caller supplies a UTF-8 `_hoodie_record_key` column. The handle fills
+  `_hoodie_partition_path` from `with_partition_path` and rejects a supplied
+  partition column if any value disagrees. The handles populate the remaining
+  Hudi metadata fields. For a COW merge, untouched rows keep their original
+  commit time and sequence number.
 - For merge and append, a Boolean `_hoodie_is_deleted` column marks deletes
   in the same batch as upserts. Missing, null, or false means upsert. Delete
-  rows carry the key, partition, and any fields needed for ordering. If the
-  table data schema declares this column, it remains part of the data schema.
+  rows carry the key and any fields needed for ordering. If the table data
+  schema declares this column, it remains part of the data schema.
   Otherwise it is a control column and is removed from rows written to base
   files and data log blocks. Table merge settings govern which operation wins.
 - `can_write()` on create and append uses the configured size limit and a
@@ -96,8 +102,8 @@ uses the existing data and delete block encoders.
 ## Create
 
 A create handle takes inserts for a new file group and writes a base file with
-the table's Parquet options and Bloom footer settings. An overwrite with no
-replacement rows needs no create handle.
+the table's Parquet options and Bloom footer settings. It uses the supplied
+write token as-is. An overwrite with no replacement rows needs no create handle.
 
 ```rust,ignore
 use hudi_core::write::{CreateHandle, WriteStatus};
@@ -120,12 +126,26 @@ let stat = status.stat();
 
 ## Merge
 
-A merge handle reads the supplied slice, including a base file staged by an
-earlier flush of the same instant. The caller replaces the earlier write
-status when the merge writes a new file. `close().await` returns
-`Option<WriteStatus>`, with `None` for a no-op. Deleting the last row is
-a rewrite and produces a status. This example rewrites the base file
-from the first flush in the same instant and task attempt.
+A merge handle requires a base-file path and rejects a slice with log files.
+The base may come from an earlier committed instant or from an earlier flush
+in the same instant. For a same-instant rewrite, `build()` derives the
+next output token from the base filename. A matching bare token becomes
+`writeToken-0`. A matching `writeToken-N` becomes `writeToken-(N+1)`.
+Any other same-instant token is rejected. A rewrite of an older base file
+uses the supplied token as-is.
+
+Each status describes a single flush against its supplied base file. It
+reports the new path, the input filename as `prevBaseFile`, and that flush's
+counts.
+The caller sends all statuses in flush order to the Flink coordinator.
+`WriteMetadataEvent#mergeWith` merges base-file statuses by partition and
+file ID. It keeps the latest output path and the earliest `prevBaseFile`
+and sums the insert, update, and delete counts.
+
+`close().await` returns `Option<WriteStatus>`, with `None` for a no-op.
+Deleting the last row is a rewrite and produces a status. This example
+rewrites the base file from the first flush in the same instant and task
+attempt.
 
 ```rust,ignore
 use hudi_core::write::{MergeHandle, WriteStatus};
@@ -138,9 +158,8 @@ let mut handle = MergeHandle::builder(base_uri)
     .with_partition_path(partition)
     .with_file_id(file_id)
     .with_write_token(token)
-    .with_roll_number(0)
     .with_task_partition_id(task_partition_id)
-    .with_file_slice(slice)
+    .with_file_slice(Some(previous_base_path), &[])
     .build()?;
 mark_merge(handle.path())?;
 handle.write(&mutations).await?;
@@ -149,9 +168,16 @@ let status: Option<WriteStatus> = handle.close().await?;
 
 ## Append
 
-An append handle writes Java-compatible data and delete blocks to a new log
-file. It retains the order of incoming operations when framing the blocks.
+An append handle can open a new log file from a base-and-log slice, a
+log-only slice, or without a slice for a new file group. The caller supplies
+the log version and advances it when rolling over within the same instant.
 The caller chooses a create handle for inserts that must land in a base file.
+
+Across all batches in one handle, append reduces each key to its winning
+operation using the table's merge mode and ordering rules, including
+tie-breaking. It then emits at most one data block followed by at most one
+delete block for the flush. Alternating operations on different keys go
+into the same data and delete blocks.
 
 ```rust,ignore
 use hudi_core::write::{AppendHandle, WriteStatus};
@@ -165,8 +191,7 @@ let mut handle = AppendHandle::builder(base_uri)
     .with_file_id(file_id)
     .with_write_token(token)
     .with_task_partition_id(task_partition_id)
-    .with_file_slice(slice)
-    .with_log_version(log_version)
+    .with_log_version(1)
     .build()?;
 mark_create(handle.path())?;
 handle.write(&mutations).await?;
@@ -174,8 +199,4 @@ let status: WriteStatus = handle.close().await?;
 let stat = status.stat();
 ```
 
-The Rust snippets describe proposed APIs. Turn them into runnable doctests as
-each handle lands. Verify compatibility by committing the resulting stats in
-Java Flink and reading the files in Java Hudi. Cover a second flush and
-retry in the same instant, rejection of an output path that aliases an
-input file, deletes with ordering fields, and an overwrite with no new files.
+Add runnable doctests to the public handle types as each handle lands.
