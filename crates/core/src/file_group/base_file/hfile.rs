@@ -324,27 +324,23 @@ async fn decode_window(
     decoder: Option<AvroBlockDecoder>,
     registered: &RegisteredWriterSchema,
 ) -> Result<RecordBatch> {
-    let mut records = reader
-        .read_records_batched(window)
-        .await
-        .map_err(|e| StorageError::Creation(format!("Failed to read HFile data blocks: {e:?}")))?;
-
     // A block is the smallest thing that can be read, so a selected block holds
     // keys nobody asked for. Dropping them here rather than after decoding keeps
     // the entry-key fill below aligned with the rows it fills, since that fill is
-    // positional over `records`.
-    if let Some(predicate) = key_predicate {
-        // Built once per window, not per record: a record-index lookup names
-        // thousands of keys and this runs on every record the window holds.
-        let matcher = predicate.matcher();
-        records.retain(|record| match std::str::from_utf8(&record.key) {
-            Ok(key) => matcher.admits(key),
-            // A key that is not UTF-8 cannot match a predicate expressed as
-            // strings. Keeping it would put a row through that the caller asked
-            // not to see.
-            Err(_) => false,
-        });
+    // positional over `records`. With a predicate, keys are compared in place and
+    // only admitted records are copied out; a key that is not UTF-8 is not admitted.
+    let records = match key_predicate {
+        Some(predicate) => {
+            // Built once per window, not per record: a record-index lookup names
+            // thousands of keys and this runs on every record the window holds.
+            let matcher = predicate.matcher();
+            reader
+                .read_admitted_records_batched(window, |key| matcher.admits(key))
+                .await
+        }
+        None => reader.read_records_batched(window).await,
     }
+    .map_err(|e| StorageError::Creation(format!("Failed to read HFile data blocks: {e:?}")))?;
 
     // A later window builds its own decoder, since the previous one was flushed and
     // `arrow_avro` does not fully reset a union's state on flush (arrow-rs#10876).
