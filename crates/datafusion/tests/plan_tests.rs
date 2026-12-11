@@ -623,6 +623,7 @@ mod dispatch_tests {
         );
     }
 
+    #[cfg(feature = "lance")]
     #[tokio::test]
     async fn test_lance_mor_snapshot_uses_hudi_scan_exec() {
         let base_url = QuickstartTripsTable::V9TripsLance.url_to_mor_avro();
@@ -691,6 +692,7 @@ mod dispatch_tests {
 // Lance Table Tests
 // ============================================================================
 
+#[cfg(feature = "lance")]
 mod lance_tests {
     use super::*;
     use arrow_array::{Float64Array, Int32Array, Int64Array};

@@ -27,7 +27,9 @@
 //! with one writer there is nothing to interleave between them.
 
 use super::*;
+use crate::config::table::BaseFileFormatValue;
 use crate::file_group::base_file::BaseFile;
+use crate::file_group::base_file::reader::create_base_file_reader;
 use crate::file_group::file_slice::FileSlice;
 use crate::file_group::log_file::LogFile;
 use crate::metadata::compaction::{CompactionOperation, CompactionPlan, CompactionStrategy};
@@ -358,6 +360,14 @@ async fn request_compaction(table: &mut Table) -> Result<Option<(String, Vec<Fil
     slices.sort_by(|a, b| {
         (a.partition_path.as_str(), a.file_id()).cmp(&(b.partition_path.as_str(), b.file_id()))
     });
+    // Refused before the instant is written, or a failed compaction leaves it pending.
+    for slice in &slices {
+        if let Some(path) = slice.base_file_relative_path()? {
+            let format =
+                BaseFileFormatValue::resolve_from_configs(&table.hudi_configs, Some(&path))?;
+            create_base_file_reader(&storage, &format)?;
+        }
+    }
     let instant = generate_instant_time().await;
     crate::write::fence_timeline_instant(
         storage.as_ref(),
@@ -1367,5 +1377,34 @@ mod tests {
             before,
             "a table with an injected store builds no store of its own"
         );
+    }
+
+    /// Without the `lance` feature compaction of a Lance table is refused before
+    /// it schedules anything, so no pending compaction instant is left behind.
+    #[cfg(not(feature = "lance"))]
+    #[tokio::test]
+    async fn lance_compaction_is_refused_before_scheduling_without_the_lance_feature() {
+        use hudi_test::{SampleTable, TableFormat};
+
+        let path = SampleTable::V9LanceNonhivestyle.path_fresh(TableFormat::MorAvro);
+        let mut table = Table::new(&path).await.unwrap();
+        let err = table
+            .compact()
+            .await
+            .expect_err("compacting Lance base files needs the feature");
+        assert!(
+            err.to_string().contains("Unsupported base file format: lance (hudi-core was built without its `lance` feature"),
+            "{err}"
+        );
+
+        let hoodie = Path::new(&path).join(".hoodie");
+        let pending: Vec<String> = [hoodie.clone(), hoodie.join("timeline")]
+            .iter()
+            .filter_map(|dir| std::fs::read_dir(dir).ok())
+            .flatten()
+            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+            .filter(|name| name.contains(".compaction."))
+            .collect();
+        assert!(pending.is_empty(), "left behind: {pending:?}");
     }
 }
