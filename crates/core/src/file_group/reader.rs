@@ -18,6 +18,10 @@
  */
 //! [`FileGroupReader`] reads and merges the records of one file slice.
 
+mod changelog;
+
+pub use changelog::{CdcFileSplit, ChangelogBatch, ChangelogFileSlice, ChangelogKind};
+
 use crate::Result;
 use crate::config::HudiConfigs;
 use crate::config::internal::HudiInternalConfig;

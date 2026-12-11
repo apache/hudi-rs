@@ -149,6 +149,27 @@ All public symbols are re-exported from the `hudi` crate.
 
 `new_with_resolved_options` takes `hoodie.read.start.timestamp` and `hoodie.read.end.timestamp` in `hudi_options` as *requested* instant times and does not translate them, while a `Table` read on timeline layout v2 takes them as completion times (§1). No requested-time range is exact for a completion-time window: a commit requested inside the range can complete after the window ends. So for a layout-v2 incremental read, the caller must also filter `_hoodie_commit_time` to the instants the completion-time window admits. `hoodie.read.as.of.timestamp` is rejected; pin a read to an instant by passing its requested time as `hoodie.read.end.timestamp`. Below table version 8, a reader built this way can return rows of a delta commit that never completed, since only the timeline knows which commits completed.
 
+### Changelog reads of caller-planned splits
+
+The caller selects completed instants and the files visible in its window.
+Both methods return Arrow row images in the supplied output schema and a
+parallel `UInt8Array` of Flink row kinds.
+
+- `read_intermediate_changelog` reads base rows and unmerged MOR data-log rows
+  in order, preserving `_hoodie_operation`. Compaction can discard intermediate
+  history. Select exact requested instants with `with_incremental_instant_times`
+  when reading successive windows.
+- `read_cdc_file_split` takes one requested instant and a `CdcFileSplit`.
+  It reads supplemental Avro CDC blocks and standalone Parquet CDC files.
+  Supply the before and after slices required by `OP_KEY_ONLY`, or the after
+  slice required by `DATA_BEFORE`. It also handles insert-only base files,
+  removed slices, and CDC inferred from a MOR delta and its preceding slice.
+  Supply the physical table schema with `with_data_schema` when a referenced
+  slice is log-only.
+
+The split contract works for a bounded set of commits or repeated polling.
+Use a planner that tracks completion-time windows for timeline layout v2.
+
 ### `ReadOptions` builder
 
 `with_filters` and `with_batch_size` validate eagerly and return `Result<Self>`; the others are infallible. Chains intermix with `?` propagation:
