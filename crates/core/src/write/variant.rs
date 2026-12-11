@@ -146,6 +146,10 @@ pub(super) fn validate(field: &Field, column: &ArrayRef) -> Result<()> {
         DataType::List(child) => validate(child, column.as_list::<i32>().values())?,
         DataType::LargeList(child) => validate(child, column.as_list::<i64>().values())?,
         DataType::FixedSizeList(child, _) => validate(child, column.as_fixed_size_list().values())?,
+        DataType::Map(entries, _) => {
+            let values: ArrayRef = Arc::new(column.as_map().entries().clone());
+            validate(entries, &values)?
+        }
         _ => {}
     }
     Ok(())
