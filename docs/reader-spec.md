@@ -164,7 +164,8 @@ Both accept `&ReadOptions` for projection, batch size, and row filtering.
   `with_incremental_instant_times` when reading successive windows.
 - `read_cdc_file_split_stream(instant, &CdcFileSplit, &ReadOptions)` handles
   supplemental CDC (`AsIs`), base-file inserts and deletes, replace commits, and
-  changes inferred from an ordinary MOR delta log. For supplemental CDC, supply
+  changes inferred from an ordinary MOR delta log. The delta merger selects one
+  record per key before the reader compares it to the before image. For supplemental CDC, supply
   both image slices for `OP_KEY_ONLY`, or the after slice for `DATA_BEFORE`.
   Supply the physical table schema with `with_data_schema` for log-only image
   slices.

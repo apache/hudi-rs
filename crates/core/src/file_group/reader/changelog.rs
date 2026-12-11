@@ -44,6 +44,7 @@ mod cdc;
 use crate::cdc::ChangelogBatch;
 use crate::file_group::file_slice::FileSlicePaths;
 use crate::metadata::meta_field::Operation;
+use crate::timeline::selector::InstantRange;
 
 impl FileGroupReader {
     /// Stream the stored intermediate row operations of a caller-planned MOR slice.
@@ -119,7 +120,8 @@ impl FileGroupReader {
                     "skip_merge changelog reads require a log-only file slice".into(),
                 ));
             }
-            let blocks = reader.changelog_log_blocks(&slice.log_files).await?;
+            let range = reader.create_instant_range_for_log_file_scan()?;
+            let blocks = reader.changelog_log_blocks(&slice.log_files, range).await?;
             reader
                 .decode_changelog_blocks(
                     blocks
@@ -257,8 +259,11 @@ impl FileGroupReader {
             .boxed())
     }
 
-    async fn changelog_log_blocks(&self, paths: &[String]) -> Result<Vec<LogBlock>> {
-        let range = self.create_instant_range_for_log_file_scan()?;
+    async fn changelog_log_blocks(
+        &self,
+        paths: &[String],
+        range: InstantRange,
+    ) -> Result<Vec<LogBlock>> {
         let latest: Option<String> = self
             .hudi_configs
             .try_get(HudiReadConfig::EndTimestamp)?

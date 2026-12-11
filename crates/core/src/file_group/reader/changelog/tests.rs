@@ -331,6 +331,7 @@ async fn test_cdc_infers_mor_images_in_delta_order_including_stale_delete() -> R
     delta.extend(intermediate_block(
         SECOND,
         &[
+            ("updated", "U", 12),
             ("updated", "U", 20),
             ("new", "I", 50),
             ("untouched", "U", 5),

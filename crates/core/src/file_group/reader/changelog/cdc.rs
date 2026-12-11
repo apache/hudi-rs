@@ -41,13 +41,14 @@ use crate::file_group::reader_v2::buffer::key_based::{
 };
 use crate::file_group::reader_v2::buffer::row_extraction::records_to_batch;
 use crate::file_group::reader_v2::buffer::spillable_map::{SpillConfig, SpillableRecordMap};
-use crate::file_group::reader_v2::buffered_record::{BufferedRecord, RecordPayload};
+use crate::file_group::reader_v2::buffered_record::{BufferedRecord, DeleteRecord, RecordPayload};
 use crate::file_group::reader_v2::delete_context::DeleteContext;
 use crate::file_group::reader_v2::reader_context::CONFIG_MERGE_TYPE;
 use crate::file_group::reader_v2::record_merger::BufferedRecordMergerFactory;
 use crate::file_group::reader_v2::resolver::resolve_reader_context;
 use crate::schema::batch_evolution::project_batch_to_schema;
 use crate::table::ReadOptions;
+use crate::timeline::selector::InstantRange;
 use crate::timeline::util::parse_timeline_format;
 
 impl FileGroupReader {
@@ -179,10 +180,12 @@ impl FileGroupReader {
         path: &str,
     ) -> Result<BoxStream<'static, Result<ChangelogBatch>>> {
         let previous = self.cdc_snapshot_reader(&previous_instant(instant)?);
-        let delta = self
-            .cdc_snapshot_reader(instant)
-            .with_incremental_instant_times([instant])?;
-        let blocks = delta.changelog_log_blocks(&[path.to_owned()]).await?;
+        let delta = self.cdc_snapshot_reader(instant);
+        let range = delta.create_instant_range_for_log_file_scan()?;
+        let range = InstantRange::exact_match([instant], range.timezone());
+        let blocks = delta
+            .changelog_log_blocks(&[path.to_owned()], range)
+            .await?;
         let mut context =
             resolve_reader_context(&delta.hudi_configs, true, before.base_file.as_deref())?;
         let partition = std::path::Path::new(path)
@@ -193,10 +196,9 @@ impl FileGroupReader {
         let merger =
             BufferedRecordMergerFactory::create_with(&context.merge_mode, &context.table_config)?;
         let record_context = context.get_record_context().clone();
-        let mut images = SpillableRecordMap::with_config(SpillConfig::from_config(
-            &context.hoodie_reader_config,
-        )?);
-        let schema = if before.base_file.is_some() || !before.log_files.is_empty() {
+        let spill = SpillConfig::from_config(&context.hoodie_reader_config)?;
+        let mut images = SpillableRecordMap::with_config(spill.clone());
+        let mut schema = if before.base_file.is_some() || !before.log_files.is_empty() {
             let mut batches = previous
                 .read_file_slice_from_paths_stream(
                     before.base_path(),
@@ -225,76 +227,111 @@ impl FileGroupReader {
         } else {
             delta.data_schema_override.clone()
         };
-        let batches = delta.decode_changelog_blocks(blocks.into_iter().filter(|block| {
+        let mut batches = delta.decode_changelog_blocks(blocks.into_iter().filter(|block| {
             is_data_block(&block.block_type) || block.block_type == BlockType::Delete
         }));
-        Ok(batches
-            .map(move |item| {
-                let (block_type, batch) = item?;
+        // Flink's CDC iterator consumes a merged log-only split. Precombine
+        // changes within the delta before comparing against the historical image.
+        // Keep a separate key order because spill-map iteration is unordered.
+        let mut records = SpillableRecordMap::with_config(spill);
+        let mut ordered_keys = Vec::new();
+        while let Some((block_type, batch)) = batches.try_next().await? {
+            if block_type == BlockType::Delete {
+                for (key, ordering_value) in
+                    record_context.delete_batch_to_keys_with_ordering(&batch)?
+                {
+                    let prior = records.get(&key)?;
+                    let delete = DeleteRecord {
+                        record_key: key.clone(),
+                        ordering_value,
+                    };
+                    if let Some(delete) = merger.delta_merge_delete(&delete, prior.as_ref())? {
+                        if prior.is_none() {
+                            ordered_keys.push(key.clone());
+                        }
+                        records.insert(
+                            key,
+                            BufferedRecord::new_delete(delete.record_key, delete.ordering_value),
+                        )?;
+                    }
+                }
+            } else {
+                let table_schema = schema.get_or_insert_with(|| batch.schema());
+                let deletes = DeleteContext::new(&context.table_config, table_schema)
+                    .with_reader_schema(batch.schema());
+                for (key, incoming) in
+                    record_context.batch_to_buffered_records(&Arc::new(batch), Some(&deletes))?
+                {
+                    let prior = records.get(&key)?;
+                    if let Some(mut merged) = merger.delta_merge(&incoming, prior.as_ref())? {
+                        if let Some(prior) = prior {
+                            if !same_image(&prior, &merged) {
+                                merged = overlay_cdc_record(merged, &prior, table_schema)?;
+                            }
+                        } else {
+                            ordered_keys.push(key.clone());
+                        }
+                        records.insert(key, merged)?;
+                    }
+                }
+            }
+        }
+        let Some(schema) = schema else {
+            // A log-only split with no data schema or data rows cannot have a
+            // before image to emit for its deletes.
+            return Ok(stream::empty().boxed());
+        };
+        let batch_size = delta
+            .hudi_configs
+            .get_or_default(HudiReadConfig::StreamBatchSize)
+            .into();
+        Ok(stream::iter(ordered_keys)
+            .chunks(batch_size)
+            .map(move |keys| {
                 let mut rows = Vec::new();
                 let mut operations = Vec::new();
-                if block_type == BlockType::Delete {
-                    for (key, _) in record_context.delete_batch_to_keys_with_ordering(&batch)? {
-                        if let Some(image) = images.remove(&key)? {
-                            rows.push(image);
+                for key in keys {
+                    let row = records.remove(&key)?.ok_or_else(|| {
+                        CoreError::ReadFileSliceError(format!(
+                            "missing buffered CDC delta record for key '{key}'"
+                        ))
+                    })?;
+                    let before = images.remove(&key)?;
+                    match (row.is_delete(), before) {
+                        (true, Some(before)) => {
+                            // A delta tombstone removes the old image regardless
+                            // of its ordering value relative to that image.
+                            rows.push(before);
                             operations.push(Operation::Delete as u8);
                         }
-                    }
-                } else {
-                    let schema = schema.clone().unwrap_or_else(|| batch.schema());
-                    let deletes = DeleteContext::new(&context.table_config, &schema)
-                        .with_reader_schema(batch.schema());
-                    let partial = schema_is_partial(batch.schema_ref(), &schema);
-                    for (key, row) in record_context
-                        .batch_to_buffered_records(&Arc::new(batch.clone()), Some(&deletes))?
-                    {
-                        let before = images.remove(&key)?;
-                        if row.is_delete() {
-                            if let Some(before) = before {
-                                rows.push(before);
-                                operations.push(Operation::Delete as u8);
-                            }
-                        } else if let Some(before) = before {
-                            let mut merged = merger.final_merge(&before, &row)?;
+                        (true, None) => {}
+                        (false, Some(before)) => {
+                            let merged = merger.final_merge(&before, &row)?;
                             if !same_image(&before, &merged) {
-                                if partial
-                                    && let (Some(record), Some(prior)) =
-                                        (merged.get_record(), before.get_record())
-                                {
-                                    let image =
-                                        overlay_partial_over_prior(&record, &prior, &schema)?;
-                                    merged = BufferedRecord::new_data(
-                                        key.clone(),
-                                        image,
-                                        merged.ordering_value,
-                                    );
-                                }
-                                rows.extend([before, merged.clone()]);
+                                let merged = overlay_cdc_record(merged, &before, &schema)?;
+                                rows.extend([before, merged]);
                                 operations.extend([
                                     Operation::UpdateBefore as u8,
                                     Operation::UpdateAfter as u8,
                                 ]);
                             }
-                            images.insert(key, merged)?;
-                        } else {
-                            let row = if partial && let Some(record) = row.get_record() {
+                        }
+                        (false, None) => {
+                            let row = if let Some(record) = row.get_record()
+                                && schema_is_partial(record.schema_ref(), &schema)
+                            {
                                 let image = pad_partial_to_target(&record, &schema)?;
-                                BufferedRecord::new_data(key.clone(), image, row.ordering_value)
+                                BufferedRecord::new_data(key, image, row.ordering_value)
                             } else {
                                 row
                             };
+                            rows.push(row);
                             operations.push(Operation::Insert as u8);
-                            rows.push(row.clone());
-                            images.insert(key, row)?;
                         }
                     }
                 }
-                let schema = schema
-                    .clone()
-                    .or_else(|| rows.first().and_then(BufferedRecord::schema))
-                    .unwrap_or_else(|| batch.schema());
                 Ok(ChangelogBatch {
-                    rows: records_to_batch(rows, schema)?,
+                    rows: records_to_batch(rows, schema.clone())?,
                     operations: UInt8Array::from(operations),
                 })
             })
@@ -558,6 +595,24 @@ fn embedded_image_schema(batch: &RecordBatch) -> Option<SchemaRef> {
             .downcast_ref::<StructArray>()?;
         Some(Arc::new(Schema::new(values.fields().clone())))
     })
+}
+
+fn overlay_cdc_record(
+    record: BufferedRecord,
+    prior: &BufferedRecord,
+    schema: &SchemaRef,
+) -> Result<BufferedRecord> {
+    if let (Some(row), Some(prior)) = (record.get_record(), prior.get_record())
+        && schema_is_partial(row.schema_ref(), schema)
+    {
+        let image = overlay_partial_over_prior(&row, &prior, schema)?;
+        return Ok(BufferedRecord::new_data(
+            record.record_key,
+            image,
+            record.ordering_value,
+        ));
+    }
+    Ok(record)
 }
 
 fn same_image(left: &BufferedRecord, right: &BufferedRecord) -> bool {
