@@ -501,6 +501,91 @@ pub struct BaseHoodieLogRecordReader {
     pub merge_insert_us: u64,
 }
 
+/// Fetch headers in parallel while preserving the caller's log file order.
+pub(crate) async fn walk_log_headers(
+    hudi_configs: Arc<crate::config::HudiConfigs>,
+    storage: Arc<crate::storage::Storage>,
+    paths: Vec<String>,
+) -> Result<Vec<Vec<LogBlock>>> {
+    // Content the walk already fetched may be kept across the whole scan, up to
+    // `LOG_FILE_WALK_CONCURRENCY` windows: whole blocks that fit in the window,
+    // and the start of a block that runs past it (its prefix), so Pass 3 reads
+    // only the rest. Kept bytes cost no second request, but they are memory
+    // that Pass 3's budget does not bound, so every walk reserves from this one
+    // budget. With a single window for the scan, only the first of a slice's
+    // large log files could keep its prefix.
+    let resident_budget = Arc::new(ResidentBudget::new(
+        crate::storage::reader::stream_window_size(&hudi_configs)
+            .unwrap_or(0)
+            .saturating_mul(LOG_FILE_WALK_CONCURRENCY as u64),
+    ));
+    // Walk headers only, out of a bounded fetch window. Passes 1 and 2
+    // read nothing but a block's header, so the gates below decide what is
+    // admitted before any content is fetched or decoded, and Pass 3 reads
+    // each admitted block's own content. A block the gates discard
+    // therefore costs no bytes and cannot fail the read by being
+    // undecodable. No instant range is applied here: the gates decide,
+    // rather than filtering twice with different rules.
+    //
+    // The files are walked concurrently, up to `concurrency` at a time, so
+    // a slice's log GETs overlap instead of queueing; `buffered` returns
+    // the walks in file order whatever order they finish in, so the gates
+    // see the blocks in log order. Each walk holds one fetch window while
+    // it runs, so the transient memory is up to that many windows; what
+    // is kept past the walk stays within the one shared budget.
+    let files_partition = crate::util::path::is_metadata_table_path(storage.base_url.path())
+        && paths.iter().all(|path| path.starts_with("files/"));
+    let concurrency = if files_partition {
+        FILES_PARTITION_LOG_FILE_WALK_CONCURRENCY
+    } else {
+        LOG_FILE_WALK_CONCURRENCY
+    };
+    let walks = paths.into_iter().map(|path: String| {
+        let hudi_configs = hudi_configs.clone();
+        let storage = storage.clone();
+        let resident_budget = resident_budget.clone();
+        async move {
+            let mut reader = LogFileReader::new_streaming(hudi_configs, storage, &path).await?;
+            let blocks = reader
+                .read_all_blocks_metadata_only_within(&resident_budget)
+                .await?;
+            // A file inside one fetch window costs a single request whose
+            // blocking read can complete before this task is ever
+            // suspended, and Pass 3 then decodes resident bytes with no
+            // I/O at all, so nothing in the scan is guaranteed to reach
+            // the scheduler. On a single-worker runtime that starves every
+            // task sharing it for the whole scan; one explicit yield per
+            // file keeps the walk cooperative whatever the I/O timing.
+            tokio::task::yield_now().await;
+            Ok::<_, crate::error::CoreError>(blocks)
+        }
+    });
+    futures::stream::iter(walks)
+        .buffered(concurrency)
+        .try_collect()
+        .await
+}
+
+/// Apply the same instant, rollback and compaction selection for merged and
+/// unmerged log readers.
+pub(crate) fn select_log_blocks(
+    blocks: Vec<LogBlock>,
+    latest_instant_time: &str,
+    instant_range: &Option<InstantRange>,
+    timezone: &str,
+    completion_gate: Option<&CompletionGate<'_>>,
+) -> Result<(Pass1Result, Pass2Result)> {
+    let mut pass1 = forward_scan_pass1(
+        blocks,
+        latest_instant_time,
+        instant_range,
+        timezone,
+        completion_gate,
+    )?;
+    let pass2 = reverse_scan_pass2(&mut pass1);
+    Ok((pass1, pass2))
+}
+
 impl BaseHoodieLogRecordReader {
     /// Mirrors Java's `scanInternal(Option<KeySpec> keySpecOpt, boolean skipProcessingBlocks)`.
     ///
@@ -520,78 +605,19 @@ impl BaseHoodieLogRecordReader {
 
         let timezone = self.reader_context.timezone();
 
-        // Collect every block from every log file for the Pass-1 gate sweep.
-        let mut all_blocks: Vec<LogBlock> = Vec::new();
         let hudi_configs = Arc::new(crate::config::HudiConfigs::new(
             self.reader_context.table_config.clone(),
         ));
-        // Content the walk already fetched may be kept across the whole scan, up to
-        // `LOG_FILE_WALK_CONCURRENCY` windows: whole blocks that fit in the window,
-        // and the start of a block that runs past it (its prefix), so Pass 3 reads
-        // only the rest. Kept bytes cost no second request, but they are memory
-        // that Pass 3's budget does not bound, so every walk reserves from this one
-        // budget. With a single window for the scan, only the first of a slice's
-        // large log files could keep its prefix.
-        let resident_budget = Arc::new(ResidentBudget::new(
-            crate::storage::reader::stream_window_size(&hudi_configs)
-                .unwrap_or(0)
-                .saturating_mul(LOG_FILE_WALK_CONCURRENCY as u64),
-        ));
-        profile_once!(self.log_block_read_us, {
-            // Walk headers only, out of a bounded fetch window. Passes 1 and 2
-            // read nothing but a block's header, so the gates below decide what is
-            // admitted before any content is fetched or decoded, and Pass 3 reads
-            // each admitted block's own content. A block the gates discard
-            // therefore costs no bytes and cannot fail the read by being
-            // undecodable. No instant range is applied here: the gates decide,
-            // rather than filtering twice with different rules.
-            //
-            // The files are walked concurrently, up to `concurrency` at a time, so
-            // a slice's log GETs overlap instead of queueing; `buffered` returns
-            // the walks in file order whatever order they finish in, so the gates
-            // see the blocks in log order. Each walk holds one fetch window while
-            // it runs, so the transient memory is up to that many windows; what
-            // is kept past the walk stays within the one shared budget.
-            let paths = self.log_file_paths.clone();
-            let storage = self.storage.clone();
-            let files_partition =
-                crate::util::path::is_metadata_table_path(storage.base_url.path())
-                    && paths.iter().all(|path| path.starts_with("files/"));
-            let concurrency = if files_partition {
-                FILES_PARTITION_LOG_FILE_WALK_CONCURRENCY
-            } else {
-                LOG_FILE_WALK_CONCURRENCY
-            };
-            let walks = paths.into_iter().map(|path: String| {
-                let hudi_configs = hudi_configs.clone();
-                let storage = storage.clone();
-                let resident_budget = resident_budget.clone();
-                async move {
-                    let mut reader =
-                        LogFileReader::new_streaming(hudi_configs, storage, &path).await?;
-                    let blocks = reader
-                        .read_all_blocks_metadata_only_within(&resident_budget)
-                        .await?;
-                    // A file inside one fetch window costs a single request whose
-                    // blocking read can complete before this task is ever
-                    // suspended, and Pass 3 then decodes resident bytes with no
-                    // I/O at all, so nothing in the scan is guaranteed to reach
-                    // the scheduler. On a single-worker runtime that starves every
-                    // task sharing it for the whole scan; one explicit yield per
-                    // file keeps the walk cooperative whatever the I/O timing.
-                    tokio::task::yield_now().await;
-                    Ok::<_, crate::error::CoreError>(blocks)
-                }
-            });
-            let walked: Vec<Vec<LogBlock>> = futures::stream::iter(walks)
-                .buffered(concurrency)
-                .try_collect()
-                .await?;
-            for blocks in walked {
-                self.total_log_files += 1;
-                all_blocks.extend(blocks);
-            }
+        let walked = profile_once!(self.log_block_read_us, {
+            walk_log_headers(
+                hudi_configs.clone(),
+                self.storage.clone(),
+                self.log_file_paths.clone(),
+            )
+            .await?
         });
+        self.total_log_files = walked.len() as u64;
+        let all_blocks = walked.into_iter().flatten().collect();
 
         // Pass 1: Forward scan with 5 gates. The completed/inflight gate (Gate 3)
         // is applied when the caller supplied the timeline sets — a `Table` read of a
@@ -600,7 +626,7 @@ impl BaseHoodieLogRecordReader {
             .completion_gate_inputs
             .as_deref()
             .map(CompletionGate::new);
-        let mut pass1 = forward_scan_pass1(
+        let (pass1, mut pass2) = select_log_blocks(
             all_blocks,
             &self.latest_instant_time,
             &self.instant_range,
@@ -611,9 +637,6 @@ impl BaseHoodieLogRecordReader {
         self.total_log_blocks = pass1.total_log_blocks;
         self.total_corrupt_blocks = pass1.total_corrupt_blocks;
         self.total_rollbacks = pass1.total_rollbacks;
-
-        // Pass 2: Reverse iteration with compaction resolution
-        let mut pass2 = reverse_scan_pass2(&mut pass1);
 
         self.valid_block_instants = pass2.valid_block_instants;
 

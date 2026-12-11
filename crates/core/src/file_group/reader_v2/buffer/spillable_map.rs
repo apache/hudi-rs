@@ -551,7 +551,9 @@ impl SpillableRecordMap {
     /// `Delete` charge nothing here.
     fn owned_payload_bytes(record: &BufferedRecord) -> u64 {
         match &record.payload {
-            RecordPayload::Owned(batch) => batch.get_array_memory_size() as u64,
+            RecordPayload::Owned(batch) | RecordPayload::DeleteWithImage(batch) => {
+                batch.get_array_memory_size() as u64
+            }
             RecordPayload::BatchRef { .. } | RecordPayload::Delete => 0,
         }
     }
@@ -1265,6 +1267,7 @@ enum DiskLoc {
     Data {
         batch_id: u64,
         row_idx: u32,
+        is_delete_image: bool,
     },
     /// A delete tombstone (no batch row). Carries the record's TRUE `record_key`
     /// so a spilled delete round-trips it faithfully: this map may be keyed by
@@ -1272,9 +1275,7 @@ enum DiskLoc {
     /// `record_from_entry` must NOT reconstruct a delete's key from the map key —
     /// doing so would land the tombstone under a position string and silently fail
     /// to suppress its target row after key-based fallback.
-    Delete {
-        record_key: String,
-    },
+    Delete { record_key: String },
 }
 
 /// Per-key index entry for a flushed (on-disk) record. The ordering value is held
@@ -1393,7 +1394,7 @@ mod rocksdb_disk_tier {
         /// straight to the index. Overwrites repoint the index (stale rows go dead).
         pub fn put(&mut self, key: &str, value: &BufferedRecord) -> Result<()> {
             let was_present = self.staging.contains_key(key) || self.index.contains_key(key);
-            if value.is_delete() {
+            if value.is_delete() && value.delete_image().is_none() {
                 // Delete tombstone: no batch row. Drop any staged data for the key so
                 // `get` sees the delete (the index Delete also shadows a flushed row).
                 self.staging.remove(key);
@@ -1443,26 +1444,29 @@ mod rocksdb_disk_tier {
             }
             let staged: Vec<(String, BufferedRecord)> = self.staging.drain().collect();
             // Group by interned schema id, preserving first-seen order.
-            #[allow(clippy::type_complexity)]
-            let mut groups: Vec<(
-                u32,
-                Vec<RecordBatch>,
-                Vec<(String, Option<OrderingValue>)>,
-            )> = Vec::new();
+            type StagedKey = (String, Option<OrderingValue>, bool);
+            let mut groups: Vec<(u32, Vec<RecordBatch>, Vec<StagedKey>)> = Vec::new();
             for (k, rec) in staged {
-                // Staging holds data only (deletes go to the index in `put`).
-                let batch = rec.get_record().ok_or_else(|| {
-                    CoreError::ReadFileSliceError(
-                        "spill flush: staged record had no data".to_string(),
-                    )
-                })?;
+                let is_delete_image = rec.is_delete();
+                let batch = rec
+                    .get_record()
+                    .or_else(|| rec.delete_image().cloned())
+                    .ok_or_else(|| {
+                        CoreError::ReadFileSliceError(
+                            "spill flush: staged record had no data".to_string(),
+                        )
+                    })?;
                 let sid = self.intern_schema(&batch.schema());
                 match groups.iter_mut().find(|(g, _, _)| *g == sid) {
                     Some((_, rows, keys)) => {
                         rows.push(batch);
-                        keys.push((k, rec.ordering_value.clone()));
+                        keys.push((k, rec.ordering_value, is_delete_image));
                     }
-                    None => groups.push((sid, vec![batch], vec![(k, rec.ordering_value.clone())])),
+                    None => groups.push((
+                        sid,
+                        vec![batch],
+                        vec![(k, rec.ordering_value, is_delete_image)],
+                    )),
                 }
             }
             for (sid, rows, keys) in groups {
@@ -1498,7 +1502,7 @@ mod rocksdb_disk_tier {
                 self.db.write_opt(wb, &Self::write_options()).map_err(|e| {
                     CoreError::ReadFileSliceError(format!("spill: RocksDB batch write failed: {e}"))
                 })?;
-                for (row_idx, (k, ov)) in keys.into_iter().enumerate() {
+                for (row_idx, (k, ov, is_delete_image)) in keys.into_iter().enumerate() {
                     self.index.insert(
                         k,
                         DiskEntry {
@@ -1506,6 +1510,7 @@ mod rocksdb_disk_tier {
                             loc: DiskLoc::Data {
                                 batch_id,
                                 row_idx: row_idx as u32,
+                                is_delete_image,
                             },
                         },
                     );
@@ -1577,14 +1582,21 @@ mod rocksdb_disk_tier {
                     record_key.clone(),
                     entry.ordering_value.clone(),
                 )),
-                DiskLoc::Data { batch_id, row_idx } => {
+                DiskLoc::Data {
+                    batch_id,
+                    row_idx,
+                    is_delete_image,
+                } => {
                     let batch = self.load_batch(*batch_id)?;
                     let row = batch.slice(*row_idx as usize, 1);
-                    Ok(BufferedRecord::new_data(
-                        key.to_string(),
-                        row,
-                        entry.ordering_value.clone(),
-                    ))
+                    // Images are only retained by the key-based changelog
+                    // reader, so the map key is also the original record key.
+                    Ok(if *is_delete_image {
+                        BufferedRecord::new_delete(key.to_owned(), entry.ordering_value.clone())
+                            .with_delete_image(row)
+                    } else {
+                        BufferedRecord::new_data(key.to_owned(), row, entry.ordering_value.clone())
+                    })
                 }
             }
         }
@@ -1647,7 +1659,9 @@ mod rocksdb_disk_tier {
             let flush_err = self.flush().err();
             let mut entries: Vec<(String, DiskEntry)> = self.index.drain().collect();
             entries.sort_by_key(|(_, e)| match e.loc {
-                DiskLoc::Data { batch_id, row_idx } => (batch_id, row_idx),
+                DiskLoc::Data {
+                    batch_id, row_idx, ..
+                } => (batch_id, row_idx),
                 DiskLoc::Delete { .. } => (u64::MAX, 0),
             });
             RocksDbDrainIter {
@@ -2192,6 +2206,27 @@ mod tests {
         assert_eq!(back.ordering_value, Some(OrderingValue::Long(3)));
     }
 
+    #[cfg(feature = "spill-rocksdb")]
+    #[test]
+    fn spilled_delete_preserves_original_image() -> Result<()> {
+        let mut map = SpillableRecordMap::with_config(tiny_budget_config(0));
+        let image = record("del", 3).get_record().unwrap();
+        map.insert(
+            "del".to_owned(),
+            BufferedRecord::new_delete("del".to_owned(), Some(OrderingValue::Long(3)))
+                .with_delete_image(image.clone()),
+        )?;
+        assert!(map.spill_fired());
+        let mut drained = map.drain_iter();
+        let row = drained.next().unwrap()?;
+        assert_eq!(row.record_key, "del");
+        assert!(row.is_delete());
+        assert_eq!(row.delete_image(), Some(&image));
+        assert_eq!(row.ordering_value, Some(OrderingValue::Long(3)));
+        assert!(drained.next().is_none());
+        Ok(())
+    }
+
     // ── Iteration order: memory first, then disk ──────────────────────────
 
     // Exercises the on-disk spill tier, which only exists with the backend.
@@ -2388,7 +2423,7 @@ mod tests {
                     }
                 }
                 RecordPayload::Owned(b) => owned_overhead += b.get_array_memory_size() as u64,
-                RecordPayload::Delete => {}
+                RecordPayload::Delete | RecordPayload::DeleteWithImage(_) => {}
             }
         }
         pinned + owned_overhead

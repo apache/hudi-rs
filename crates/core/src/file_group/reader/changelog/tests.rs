@@ -18,9 +18,10 @@
  */
 use std::collections::HashMap;
 
+use crate::cdc::CdcFileSplit;
+use crate::write::build_delete_log_block;
 use apache_avro::types::Value;
 use arrow_array::{ArrayRef, Int64Array};
-use arrow_schema::{DataType, Field, Schema};
 use parquet::arrow::ArrowWriter;
 
 use super::*;
@@ -36,12 +37,12 @@ const NEW_BASE: &str = "group-0_0-1-0_20261201000000003.parquet";
 const INLINE_CDC: &str = ".group-0_20261201000000003.log.1_0-1-0.cdc";
 const NATIVE_CDC: &str = ".group-0_20261201000000003.log.1_0-1-0.cdc.parquet";
 
-fn schema() -> SchemaRef {
-    Arc::new(Schema::new(vec![Field::new(
-        "value",
-        DataType::Int64,
-        false,
-    )]))
+fn projected() -> ReadOptions {
+    ReadOptions::new().with_projection(["value"])
+}
+
+fn unmerged() -> ReadOptions {
+    projected().with_hudi_option(CONFIG_MERGE_TYPE, "skip_merge")
 }
 
 fn value_rows(changes: &[ChangelogBatch]) -> Vec<(u8, i64)> {
@@ -55,7 +56,7 @@ fn value_rows(changes: &[ChangelogBatch]) -> Vec<(u8, i64)> {
                 .downcast_ref::<Int64Array>()
                 .unwrap();
             batch
-                .kinds
+                .operations
                 .values()
                 .iter()
                 .copied()
@@ -109,6 +110,7 @@ fn intermediate_block(instant: &str, records: &[(&str, &str, i64)]) -> Vec<u8> {
         {"name":"_hoodie_commit_time","type":"string"},
         {"name":"_hoodie_record_key","type":"string"},
         {"name":"_hoodie_operation","type":"string"},
+        {"name":"id","type":"string"},
         {"name":"value","type":"long"}]}"#;
     let records = records
         .iter()
@@ -117,6 +119,7 @@ fn intermediate_block(instant: &str, records: &[(&str, &str, i64)]) -> Vec<u8> {
                 ("_hoodie_commit_time".into(), string(instant)),
                 ("_hoodie_record_key".into(), string(key)),
                 ("_hoodie_operation".into(), string(kind)),
+                ("id".into(), string(key)),
                 ("value".into(), Value::Long(*value)),
             ])
         })
@@ -142,10 +145,7 @@ fn base_file(dir: &tempfile::TempDir, name: &str, instant: &str, keys: &[&str], 
             "_hoodie_record_key",
             Arc::new(StringArray::from(keys.to_vec())) as ArrayRef,
         ),
-        (
-            "_hoodie_operation",
-            Arc::new(StringArray::from(vec![None::<&str>; rows])) as ArrayRef,
-        ),
+        ("id", Arc::new(StringArray::from(keys.to_vec())) as ArrayRef),
         (
             "value",
             Arc::new(Int64Array::from(vals.to_vec())) as ArrayRef,
@@ -156,11 +156,22 @@ fn base_file(dir: &tempfile::TempDir, name: &str, instant: &str, keys: &[&str], 
 }
 
 #[tokio::test]
-async fn test_intermediate_changelog_keeps_all_kinds_and_admits_only_selected_instants()
+async fn test_intermediate_changelog_keeps_all_operations_and_admits_only_selected_instants()
 -> Result<()> {
     let dir = tempfile::tempdir().unwrap();
-    base_file(&dir, OLD_BASE, FIRST, &["base"], &[9]);
     let mut log = intermediate_block(FIRST, &[("a", "I", 10)]);
+    let flagged_record = Value::Record(vec![
+        ("_hoodie_is_deleted".into(), Value::Boolean(true)),
+        ("value".into(), Value::Long(9)),
+    ]);
+    log.extend(avro_block(
+        BlockType::AvroData,
+        FIRST,
+        r#"{"type":"record","name":"flagged","fields":[
+        {"name":"_hoodie_is_deleted","type":"boolean"},
+        {"name":"value","type":"long"}]}"#,
+        vec![flagged_record],
+    ));
     log.extend(intermediate_block(ROLLED_BACK, &[("a", "U", 999)]));
     std::fs::write(dir.path().join(FIRST_LOG), log).unwrap();
 
@@ -177,11 +188,12 @@ async fn test_intermediate_changelog_keeps_all_kinds_and_admits_only_selected_in
         SECOND,
         &[("a", "-U", 10), ("a", "U", 20), ("a", "D", 20)],
     ));
+    log.extend(build_delete_log_block(SECOND, &[("a", "")], 0)?);
     std::fs::write(dir.path().join(SECOND_LOG), log).unwrap();
 
     let cfg = test_reader(&dir, "MERGE_ON_READ")?;
-    let slice = ChangelogFileSlice {
-        base_file: Some(OLD_BASE.to_owned()),
+    let slice = FileSlicePaths {
+        base_file: None,
         log_files: vec![FIRST_LOG.to_owned(), SECOND_LOG.to_owned()],
     };
     let mut polled = Vec::new();
@@ -189,18 +201,18 @@ async fn test_intermediate_changelog_keeps_all_kinds_and_admits_only_selected_in
         let batch: Vec<_> = cfg
             .clone()
             .with_incremental_instant_times([instant])?
-            .read_intermediate_changelog(&slice, schema())
+            .read_changelog_stream(&slice, &unmerged())
             .await?
             .try_collect()
             .await?;
         polled.extend(value_rows(&batch));
     }
     let bounded: Vec<_> = cfg
-        .read_intermediate_changelog(&slice, schema())
+        .read_changelog_stream(&slice, &unmerged())
         .await?
         .try_collect()
         .await?;
-    let expected = [(0, 9), (0, 10), (1, 10), (2, 20), (3, 20)];
+    let expected = [(0, 10), (0, 9), (1, 10), (2, 20), (3, 20)];
     assert_eq!(value_rows(&bounded), expected);
     assert_eq!(polled, expected);
     Ok(())
@@ -243,14 +255,14 @@ async fn test_cdc_inline_before_after_expands_update_into_two_ordered_images() -
     .unwrap();
     let cfg = test_reader(&dir, "COPY_ON_WRITE")?;
     let changes: Vec<_> = cfg
-        .read_cdc_file_split(
+        .read_cdc_file_split_stream(
             SECOND,
-            CdcFileSplit::Supplemental {
-                files: vec![INLINE_CDC.to_owned()],
-                before: None,
-                after: None,
+            &CdcFileSplit::AsIs {
+                cdc_files: vec![INLINE_CDC.to_owned()],
+                before_file_slice: None,
+                after_file_slice: None,
             },
-            schema(),
+            &projected(),
         )
         .await?
         .try_collect()
@@ -283,20 +295,20 @@ async fn test_cdc_key_only_native_files_resolve_images_from_both_slices() -> Res
     parquet_file(&dir, NATIVE_CDC, &rows);
     let cfg = test_reader(&dir, "COPY_ON_WRITE")?.with_incremental_instant_times([SECOND])?;
     let changes: Vec<_> = cfg
-        .read_cdc_file_split(
+        .read_cdc_file_split_stream(
             SECOND,
-            CdcFileSplit::Supplemental {
-                files: vec![NATIVE_CDC.to_owned()],
-                before: Some(ChangelogFileSlice {
+            &CdcFileSplit::AsIs {
+                cdc_files: vec![NATIVE_CDC.to_owned()],
+                before_file_slice: Some(FileSlicePaths {
                     base_file: Some(OLD_BASE.to_owned()),
                     log_files: vec![],
                 }),
-                after: Some(ChangelogFileSlice {
+                after_file_slice: Some(FileSlicePaths {
                     base_file: Some(NEW_BASE.to_owned()),
                     log_files: vec![],
                 }),
             },
-            schema(),
+            &projected(),
         )
         .await?
         .try_collect()
@@ -306,7 +318,7 @@ async fn test_cdc_key_only_native_files_resolve_images_from_both_slices() -> Res
 }
 
 #[tokio::test]
-async fn test_cdc_infers_mor_images_and_keeps_untouched_records_out() -> Result<()> {
+async fn test_cdc_infers_mor_images_in_delta_order_including_stale_delete() -> Result<()> {
     let dir = tempfile::tempdir().unwrap();
     base_file(
         &dir,
@@ -315,32 +327,212 @@ async fn test_cdc_infers_mor_images_and_keeps_untouched_records_out() -> Result<
         &["updated", "untouched", "deleted"],
         &[10, 30, 40],
     );
-    let delta = intermediate_block(
+    let mut delta = build_delete_log_block(SECOND, &[("deleted", ""), ("missing", "")], 1)?;
+    delta.extend(intermediate_block(
         SECOND,
-        &[("updated", "U", 20), ("new", "I", 50), ("deleted", "D", 0)],
-    );
+        &[
+            ("updated", "U", 20),
+            ("new", "I", 50),
+            ("untouched", "U", 5),
+        ],
+    ));
     std::fs::write(dir.path().join(SECOND_LOG), delta).unwrap();
-    let reader = test_reader(&dir, "MERGE_ON_READ")?;
-    let slice = ChangelogFileSlice {
+    let mut reader = test_reader(&dir, "MERGE_ON_READ")?;
+    let mut config = reader.hudi_configs.as_options();
+    config.insert(
+        "hoodie.record.merge.mode".into(),
+        "EVENT_TIME_ORDERING".into(),
+    );
+    config.insert("hoodie.table.ordering.fields".into(), "value".into());
+    reader.hudi_configs = Arc::new(crate::config::HudiConfigs::new(config));
+    let slice = FileSlicePaths {
         base_file: Some(OLD_BASE.into()),
         log_files: vec![SECOND_LOG.into()],
     };
     let changes: Vec<_> = reader
-        .read_cdc_file_split(
+        .read_cdc_file_split_stream(
             SECOND,
-            CdcFileSplit::LogChanges {
-                before: slice.clone(),
+            &CdcFileSplit::LogFile {
+                before_file_slice: slice.clone(),
                 log_file: SECOND_LOG.into(),
             },
-            schema(),
+            &projected(),
         )
         .await?
         .try_collect()
         .await?;
-    let values = value_rows(&changes);
-    assert_eq!(values.len(), 4, "{values:?}");
-    assert!(values.windows(2).any(|pair| pair == [(1, 10), (2, 20)]));
-    assert!(values.contains(&(0, 50)));
-    assert!(values.contains(&(3, 40)));
+    assert_eq!(value_rows(&changes), [(3, 40), (1, 10), (2, 20), (0, 50)]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn merged_changelog_emits_key_only_deletes_and_preserves_update_before() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    base_file(
+        &dir,
+        OLD_BASE,
+        FIRST,
+        &["updated", "deleted", "before", "untouched"],
+        &[10, 30, 40, 50],
+    );
+    let mut delta = build_delete_log_block(SECOND, &[("deleted", ""), ("unmatched", "")], 0)?;
+    delta.extend(intermediate_block(
+        SECOND,
+        &[
+            ("updated", "U", 20),
+            ("before", "-U", 40),
+            ("inserted", "I", 60),
+        ],
+    ));
+    std::fs::write(dir.path().join(SECOND_LOG), delta).unwrap();
+    let reader = test_reader(&dir, "MERGE_ON_READ")?.with_incremental_instant_times([SECOND])?;
+    let paths = FileSlicePaths {
+        base_file: Some(OLD_BASE.into()),
+        log_files: vec![SECOND_LOG.into()],
+    };
+    let options = ReadOptions::new()
+        .with_emit_delete(true)
+        .with_projection(["_hoodie_record_key", "id", "value"])
+        .with_batch_size(1)?;
+    let changes: Vec<_> = reader
+        .read_changelog_stream(&paths, &options)
+        .await?
+        .try_collect()
+        .await?;
+    let mut actual = Vec::new();
+    for batch in &changes {
+        assert_eq!(batch.rows.num_rows(), 1);
+        let key = arrow_array::cast::as_string_array(batch.rows.column(0)).value(0);
+        assert_eq!(
+            arrow_array::cast::as_string_array(batch.rows.column(1)).value(0),
+            key
+        );
+        let values = arrow_array::cast::as_primitive_array::<arrow_array::types::Int64Type>(
+            batch.rows.column(2),
+        );
+        actual.push((
+            key,
+            Operation::try_from(batch.operations.value(0))?,
+            values.is_valid(0).then(|| values.value(0)),
+        ));
+    }
+    actual.sort_by_key(|row| row.0);
+    assert_eq!(
+        actual,
+        [
+            ("before", Operation::UpdateBefore, Some(40)),
+            ("deleted", Operation::Delete, None),
+            ("inserted", Operation::Insert, Some(60)),
+            ("unmatched", Operation::Delete, None),
+            ("updated", Operation::UpdateAfter, Some(20)),
+        ]
+    );
+    let without_deletes: Vec<_> = reader
+        .read_changelog_stream(&paths, &projected().with_emit_delete(false))
+        .await?
+        .try_collect()
+        .await?;
+    let mut values = value_rows(&without_deletes)
+        .into_iter()
+        .map(|(_, value)| value)
+        .collect::<Vec<_>>();
+    values.sort();
+    assert_eq!(values, [20, 60]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn cdc_reads_insert_delete_and_replace_variants_with_projection() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    base_file(&dir, OLD_BASE, FIRST, &["a", "b"], &[10, 20]);
+    base_file(&dir, NEW_BASE, SECOND, &["c", "d"], &[30, 40]);
+    let reader = test_reader(&dir, "COPY_ON_WRITE")?;
+    let before = FileSlicePaths {
+        base_file: Some(OLD_BASE.into()),
+        log_files: vec![],
+    };
+    let options = projected().with_batch_size(1)?;
+    let cases = [
+        (
+            CdcFileSplit::BaseFileInsert(NEW_BASE.into()),
+            [(0, 30), (0, 40)],
+        ),
+        (
+            CdcFileSplit::BaseFileDelete(before.clone()),
+            [(3, 10), (3, 20)],
+        ),
+        (CdcFileSplit::ReplaceCommit(before), [(3, 10), (3, 20)]),
+    ];
+    for (split, expected) in cases {
+        let changes: Vec<_> = reader
+            .read_cdc_file_split_stream(SECOND, &split, &options)
+            .await?
+            .try_collect()
+            .await?;
+        assert_eq!(value_rows(&changes), expected);
+        assert!(
+            changes
+                .iter()
+                .all(|batch| batch.rows.num_rows() == 1 && batch.rows.num_columns() == 1)
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn cdc_data_before_loads_after_image_and_rejects_missing_image() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    base_file(&dir, NEW_BASE, SECOND, &["present"], &[20]);
+    let json = r#"{"type":"record","name":"CDC","fields":[
+        {"name":"op","type":"string"},
+        {"name":"record_key","type":"string"},
+        {"name":"before","type":{"type":"record","name":"Row","fields":[{"name":"value","type":"long"}]}}
+    ]}"#;
+    let make_change = |key| {
+        Value::Record(vec![
+            ("op".into(), string("u")),
+            ("record_key".into(), string(key)),
+            (
+                "before".into(),
+                Value::Record(vec![("value".into(), Value::Long(10))]),
+            ),
+        ])
+    };
+    let write_split = |key| {
+        std::fs::write(
+            dir.path().join(INLINE_CDC),
+            avro_block(BlockType::CdcData, SECOND, json, vec![make_change(key)]),
+        )
+        .unwrap()
+    };
+    let split = CdcFileSplit::AsIs {
+        cdc_files: vec![INLINE_CDC.into()],
+        before_file_slice: None,
+        after_file_slice: Some(FileSlicePaths {
+            base_file: Some(NEW_BASE.into()),
+            log_files: vec![],
+        }),
+    };
+    write_split("present");
+    let reader = test_reader(&dir, "COPY_ON_WRITE")?;
+    let changes: Vec<_> = reader
+        .read_cdc_file_split_stream(SECOND, &split, &projected())
+        .await?
+        .try_collect()
+        .await?;
+    assert_eq!(value_rows(&changes), [(1, 10), (2, 20)]);
+    write_split("missing");
+    let error = reader
+        .read_cdc_file_split_stream(SECOND, &split, &projected())
+        .await?
+        .try_next()
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("has no image for key Some(\"missing\")"),
+        "{error}"
+    );
     Ok(())
 }

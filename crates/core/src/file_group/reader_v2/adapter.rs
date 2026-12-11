@@ -77,6 +77,7 @@ pub(crate) async fn read_file_slice(
         requested_schema,
         completion_gate_inputs,
         None,
+        false,
     )?;
 
     reader.read().await
@@ -100,6 +101,7 @@ pub(crate) async fn read_file_slice_stream(
     requested_schema: Option<SchemaRef>,
     completion_gate_inputs: Option<Arc<CompletionGateInputs>>,
     scalar: Option<Arc<VariantProjection>>,
+    emit_delete: bool,
 ) -> Result<(
     futures::stream::BoxStream<'static, Result<RecordBatch>>,
     bool,
@@ -116,6 +118,7 @@ pub(crate) async fn read_file_slice_stream(
         requested_schema,
         completion_gate_inputs,
         scalar,
+        emit_delete,
     )?;
 
     let projected = reader.projects_variant_before_merge();
@@ -137,6 +140,7 @@ fn build_reader(
     requested_schema: Option<SchemaRef>,
     completion_gate_inputs: Option<Arc<CompletionGateInputs>>,
     scalar: Option<Arc<VariantProjection>>,
+    emit_delete: bool,
 ) -> Result<HoodieFileGroupReader> {
     let has_log_files = !log_file_paths.is_empty();
     let hudi_configs = with_unbounded_end_timestamp(hudi_configs);
@@ -173,12 +177,12 @@ fn build_reader(
     )
     .with_base_file_size(base_file_size);
 
-    // Defaults chosen to match what the existing reader returns: deletes are
-    // applied but never emitted, output keeps merge order, and only completed
-    // instants are read. Position-based merge is the one flag a caller can turn
-    // on, through `hoodie.merge.use.record.positions`.
+    // Changelog reads opt into delete emission. All other reads retain the
+    // existing snapshot behavior. The engine uses key-based merge when emitting
+    // deletes so it can reconstruct the original primary-key fields.
     let reader_parameters = ReaderParameters {
         use_record_position: context.should_merge_use_record_position,
+        emit_delete,
         ..ReaderParameters::default()
     };
 

@@ -93,7 +93,15 @@ pub struct ReadOptions {
     pub hudi_options: HashMap<String, String>,
 }
 
+pub(crate) const EMIT_DELETE: &str = "hoodie.read.changelog.emit.delete";
+
 impl ReadOptions {
+    /// Emit deletes in merged file-group changelog reads. Key-only deletes
+    /// produce a row with the record key and null non-key fields.
+    pub fn with_emit_delete(self, emit_delete: bool) -> Self {
+        self.with_hudi_option(EMIT_DELETE, emit_delete.to_string())
+    }
+
     /// Creates a new ReadOptions with default values.
     pub fn new() -> Self {
         Self::default()

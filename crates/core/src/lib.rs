@@ -84,6 +84,7 @@
 mod avro_to_arrow;
 mod bloom;
 #[warn(missing_docs)]
+pub mod cdc;
 pub mod config;
 #[warn(missing_docs)]
 pub mod error;

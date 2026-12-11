@@ -21,95 +21,69 @@
 use std::sync::Arc;
 
 use arrow_array::{Array, BooleanArray, RecordBatch, StringArray, UInt8Array};
-use arrow_schema::SchemaRef;
+use arrow_schema::{DataType, Field, Schema};
 use futures::stream::{self, BoxStream};
 use futures::{StreamExt, TryStreamExt};
 
 use super::{
-    BaseFileReadOptions, CoreError, FileGroupReader, HudiReadConfig, MetaField, Result,
-    commit_time_membership_mask,
+    BaseFileReadOptions, CoreError, FileGroupReader, HudiReadConfig, MetaField, ReadOptions,
+    Result, commit_time_membership_mask, project_batch_by_names,
 };
+use crate::config::read_options::EMIT_DELETE;
 use crate::file_group::log_file::content::Decoder;
-use crate::file_group::log_file::log_block::{BlockMetadataKey, BlockType, LogBlock};
-use crate::file_group::log_file::reader::LogFileReader;
+#[cfg(test)]
+use crate::file_group::log_file::log_block::BlockMetadataKey;
+use crate::file_group::log_file::log_block::{BlockType, LogBlock};
 use crate::file_group::reader_v2::log_record_reader::{
-    CompletionGate, forward_scan_pass1, reverse_scan_pass2,
+    CompletionGate, select_log_blocks, walk_log_headers,
 };
-use crate::schema::batch_evolution::project_batch_to_schema;
+use crate::file_group::reader_v2::reader_context::CONFIG_MERGE_TYPE;
 
 mod cdc;
 
-pub use cdc::CdcFileSplit;
-
-/// One row's operation. The discriminants match Flink's `RowKind` byte values.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u8)]
-pub enum ChangelogKind {
-    /// A new record.
-    Insert = 0,
-    /// The old image of an update.
-    UpdateBefore = 1,
-    /// The new image of an update.
-    UpdateAfter = 2,
-    /// A removed record.
-    Delete = 3,
-}
-
-/// Arrow row images and one operation byte per row, in the same order.
-#[derive(Debug)]
-pub struct ChangelogBatch {
-    /// Row images in the requested schema.
-    pub rows: RecordBatch,
-    /// Values defined by [`ChangelogKind`].
-    pub kinds: UInt8Array,
-}
-
-/// Table-relative files in a caller-selected file slice.
-#[derive(Clone, Debug, Default)]
-pub struct ChangelogFileSlice {
-    /// The base file, if the slice has one.
-    pub base_file: Option<String>,
-    /// Delta logs in Hudi file-slice scan order.
-    pub log_files: Vec<String>,
-}
-
-impl ChangelogFileSlice {
-    fn base_path(&self) -> &str {
-        self.base_file.as_deref().unwrap_or_default()
-    }
-}
+use crate::cdc::ChangelogBatch;
+use crate::file_group::file_slice::FileSlicePaths;
+use crate::metadata::meta_field::Operation;
 
 impl FileGroupReader {
-    /// Stream the stored intermediate row kinds of a caller-planned MOR slice.
+    /// Stream the stored intermediate row operations of a caller-planned MOR slice.
     ///
-    /// Base rows are followed by data-log rows in scan order. The stored
-    /// `_hoodie_operation` yields all four kinds, including update-before.
-    /// Records without an operation are inserts, or deletes if marked as such.
+    /// Set `hoodie.datasource.merge.type=skip_merge` for an unmerged log-only
+    /// slice. In this mode, rows are read in log order. The stored
+    /// `_hoodie_operation` yields all four operations, including update-before.
+    /// Records without an operation are inserts.
     /// Key-only delete blocks carry no row image, so this path skips them like
     /// Flink's unmerged reader. Compaction can discard intermediate history.
     ///
     /// Use [`Self::with_incremental_instant_times`] to select the exact requested
     /// instants in a poll. Otherwise the reader's requested-time bounds apply.
-    /// The caller supplies files visible to that window and an output schema.
+    /// The caller supplies files visible to that window. With the default
+    /// `payload_combine` merge type, base and log records go through the
+    /// file-group merger. Set [`ReadOptions::with_emit_delete`] to receive deletes,
+    /// including key-only rows when the log carries only the key.
+    /// [`ReadOptions::with_projection`] and [`ReadOptions::with_batch_size`] apply
+    /// to both paths. Predicates on changelog rows are applied after the read.
+    /// Supply [`Self::with_data_schema`] for a log-only merged slice.
     ///
     /// # Example
     ///
     /// ```
-    /// use arrow_schema::SchemaRef;
     /// use futures::StreamExt;
-    /// use hudi_core::file_group::reader::{ChangelogFileSlice, FileGroupReader};
+    /// use hudi_core::file_group::file_slice::FileSlicePaths;
+    /// use hudi_core::file_group::reader::FileGroupReader;
+    /// use hudi_core::table::ReadOptions;
     ///
     /// # async fn read_split(
     /// #     reader: FileGroupReader,
-    /// #     slice: ChangelogFileSlice,
-    /// #     schema: SchemaRef,
+    /// #     slice: FileSlicePaths,
     /// #     instants: &[String],
     /// # ) -> Result<(), Box<dyn std::error::Error>> {
     /// let reader = reader.with_incremental_instant_times(instants)?;
-    /// let mut changes = reader.read_intermediate_changelog(&slice, schema).await?;
+    /// let options = ReadOptions::new().with_hudi_option("hoodie.datasource.merge.type", "skip_merge");
+    /// let mut changes = reader.read_changelog_stream(&slice, &options).await?;
     /// while let Some(batch) = changes.next().await {
     ///     let batch = batch?;
-    ///     assert_eq!(batch.rows.num_rows(), batch.kinds.len());
+    ///     assert_eq!(batch.rows.num_rows(), batch.operations.len());
     /// }
     /// # Ok(())
     /// # }
@@ -117,33 +91,174 @@ impl FileGroupReader {
     ///
     /// # Errors
     ///
-    /// Invalid operations, unreadable files, partial updates, and incompatible
+    /// Invalid operations, unreadable files, and incompatible
     /// schemas produce errors.
-    pub async fn read_intermediate_changelog(
+    pub async fn read_changelog_stream(
         &self,
-        slice: &ChangelogFileSlice,
-        output_schema: SchemaRef,
+        slice: &FileSlicePaths,
+        options: &ReadOptions,
     ) -> Result<BoxStream<'static, Result<ChangelogBatch>>> {
-        validate_output(&output_schema)?;
-        let range = self.create_instant_range_for_log_file_scan()?;
-        let base = if let Some(path) = &slice.base_file {
-            let range = range.clone();
-            let bounded = range.is_bounded_below() || range.end_timestamp()?.is_some();
-            self.changelog_base_stream(path)
-                .await?
-                .map(move |item| {
-                    let batch = item?;
-                    if bounded {
-                        let mask = commit_time_membership_mask(&range, &batch)?;
-                        Ok(arrow_select::filter::filter_record_batch(&batch, &mask)?)
-                    } else {
-                        Ok(batch)
-                    }
-                })
+        let mut reader = self.clone();
+        let mut configs = reader.hudi_configs.as_options();
+        for key in [HudiReadConfig::StartTimestamp, HudiReadConfig::EndTimestamp] {
+            if let Some(value) = options.hudi_options.get(key.as_ref()) {
+                configs.insert(key.as_ref().into(), value.clone());
+            }
+        }
+        reader.hudi_configs = Arc::new(crate::config::HudiConfigs::new(configs));
+        let merge_type = options
+            .hudi_options
+            .get(CONFIG_MERGE_TYPE)
+            .map(String::as_str)
+            .or_else(|| reader.hudi_configs.get_raw(CONFIG_MERGE_TYPE))
+            .unwrap_or("payload_combine");
+        let unmerged = merge_type.eq_ignore_ascii_case("skip_merge");
+        let batches = if unmerged {
+            if slice.base_file.is_some() {
+                return Err(CoreError::InvalidValue(
+                    "skip_merge changelog reads require a log-only file slice".into(),
+                ));
+            }
+            let blocks = reader.changelog_log_blocks(&slice.log_files).await?;
+            reader
+                .decode_changelog_blocks(
+                    blocks
+                        .into_iter()
+                        .filter(|block| is_data_block(&block.block_type)),
+                )
+                .map_ok(|(_, batch)| (batch, false))
                 .boxed()
+        } else if merge_type.eq_ignore_ascii_case("payload_combine") {
+            reader.read_merged_changelog(slice, options).await?
         } else {
-            stream::empty().boxed()
+            return Err(CoreError::InvalidValue(format!(
+                "unknown changelog merge type '{merge_type}'"
+            )));
         };
+        let target_schema = reader.data_schema_override.clone().filter(|_| unmerged);
+        let changes = batches.map(move |item| {
+            let (mut rows, synthetic_operation) = item?;
+            let operations = intermediate_operations(&rows)?;
+            if synthetic_operation {
+                let idx = rows.schema_ref().index_of(MetaField::Operation.as_ref())?;
+                rows.remove_column(idx);
+            }
+            if let Some(schema) = &target_schema {
+                rows = crate::schema::batch_evolution::project_batch_to_schema(&rows, schema)?;
+            }
+            Ok(ChangelogBatch { rows, operations })
+        });
+        self.finish_changelog(changes.boxed(), options)
+    }
+
+    async fn read_merged_changelog(
+        &self,
+        slice: &FileSlicePaths,
+        options: &ReadOptions,
+    ) -> Result<BoxStream<'static, Result<(RecordBatch, bool)>>> {
+        let range = self.create_instant_range_for_log_file_scan()?;
+        let bounded = bool::from(
+            self.hudi_configs
+                .get_or_default(super::HudiTableConfig::PopulatesMetaFields),
+        ) && (range.is_bounded_below() || range.end_timestamp()?.is_some());
+        let configs = self.v2_reader_configs(options)?;
+        let emit_delete = options
+            .hudi_options
+            .get(EMIT_DELETE)
+            .map(|raw| {
+                raw.parse::<bool>().map_err(|err| {
+                    CoreError::InvalidValue(format!("invalid {EMIT_DELETE} value '{raw}': {err}"))
+                })
+            })
+            .transpose()?
+            .unwrap_or(false);
+
+        let (batches, synthetic_operation) = if slice.log_files.is_empty() {
+            let batches = if let Some(path) = &slice.base_file {
+                self.changelog_base_stream(path, options).await?
+            } else {
+                stream::empty().boxed()
+            };
+            (batches, false)
+        } else {
+            if let Some(path) = &slice.base_file {
+                self.refuse_bootstrap_skeleton(path)?;
+            }
+            let data_schema = self.resolved_data_schema(slice.base_path()).await?;
+            let op_name = MetaField::Operation.as_ref();
+            let synthetic_operation = data_schema.column_with_name(op_name).is_none();
+            let schema = if emit_delete || synthetic_operation {
+                let mut fields = data_schema.fields().to_vec();
+                if emit_delete {
+                    for field in &mut fields {
+                        *field = Arc::new(field.as_ref().clone().with_nullable(true));
+                    }
+                }
+                if synthetic_operation {
+                    fields.push(Arc::new(Field::new(op_name, DataType::Utf8, true)));
+                }
+                Arc::new(Schema::new_with_metadata(
+                    fields,
+                    data_schema.metadata().clone(),
+                ))
+            } else {
+                data_schema
+            };
+            let mut configs = configs.as_options();
+            configs.remove(CONFIG_MERGE_TYPE);
+            let partition =
+                std::path::Path::new(slice.base_file.as_ref().unwrap_or(&slice.log_files[0]))
+                    .parent()
+                    .map(|parent| parent.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+            let (batches, _) = crate::file_group::reader_v2::adapter::read_file_slice_stream(
+                Arc::new(crate::config::HudiConfigs::new(configs)),
+                self.storage.clone(),
+                slice.base_path(),
+                None,
+                slice.log_files.clone(),
+                partition,
+                None,
+                Some(schema),
+                None,
+                self.completion_gate_inputs.clone(),
+                None,
+                emit_delete,
+            )
+            .await?;
+            (batches, synthetic_operation)
+        };
+        // Synthesized key-only delete rows have no commit time. Their log block
+        // has already passed the instant selection; keep them through row filtering.
+        Ok(batches
+            .map(move |item| {
+                let rows = item?;
+                let rows = if bounded {
+                    let mask = commit_time_membership_mask(&range, &rows)?;
+                    if emit_delete
+                        && let Some(ops) = string_column(&rows, MetaField::Operation.as_ref())?
+                    {
+                        let mask = BooleanArray::from_iter((0..rows.num_rows()).map(|row| {
+                            Some(
+                                mask.is_valid(row) && mask.value(row)
+                                    || ops.is_valid(row)
+                                        && ops.value(row) == Operation::Delete.as_name(),
+                            )
+                        }));
+                        arrow_select::filter::filter_record_batch(&rows, &mask)?
+                    } else {
+                        arrow_select::filter::filter_record_batch(&rows, &mask)?
+                    }
+                } else {
+                    rows
+                };
+                Ok((rows, synthetic_operation))
+            })
+            .boxed())
+    }
+
+    async fn changelog_log_blocks(&self, paths: &[String]) -> Result<Vec<LogBlock>> {
+        let range = self.create_instant_range_for_log_file_scan()?;
         let latest: Option<String> = self
             .hudi_configs
             .try_get(HudiReadConfig::EndTimestamp)?
@@ -152,38 +267,69 @@ impl FileGroupReader {
             .completion_gate_inputs
             .as_deref()
             .map(CompletionGate::new);
-        let mut scan = forward_scan_pass1(
-            self.changelog_log_headers(&slice.log_files).await?,
+        let timezone = range.timezone().to_owned();
+        let (_, scan) = select_log_blocks(
+            self.changelog_log_headers(paths).await?,
             latest.as_deref().unwrap_or("99999999999999999"),
-            &Some(range.clone()),
-            range.timezone(),
+            &Some(range),
+            &timezone,
             gate.as_ref(),
         )?;
-        let blocks = reverse_scan_pass2(&mut scan).current_instant_log_blocks;
-        let logs = self.decode_changelog_blocks(blocks.into_iter().rev(), false);
-        Ok(base
-            .chain(logs)
+        Ok(scan.current_instant_log_blocks.into_iter().rev().collect())
+    }
+
+    fn finish_changelog(
+        &self,
+        changes: BoxStream<'static, Result<ChangelogBatch>>,
+        options: &ReadOptions,
+    ) -> Result<BoxStream<'static, Result<ChangelogBatch>>> {
+        let options = options.clone();
+        let default_size = self
+            .hudi_configs
+            .get_or_default(HudiReadConfig::StreamBatchSize)
+            .into();
+        let batch_size = options.batch_size()?.unwrap_or(default_size);
+        Ok(changes
             .map(move |item| {
-                let rows = item?;
-                let kinds = intermediate_kinds(&rows)?;
-                Ok(ChangelogBatch {
-                    rows: project_batch_to_schema(&rows, &output_schema)?,
-                    kinds,
-                })
+                let ChangelogBatch {
+                    mut rows,
+                    mut operations,
+                } = item?;
+                if !options.filters.is_empty() {
+                    super::validate_fields_against_schemas(
+                        &options.filters,
+                        [rows.schema_ref().as_ref()],
+                    )?;
+                    let mask = super::filters_to_row_mask(&options.filters, &rows)?;
+                    rows = arrow_select::filter::filter_record_batch(&rows, &mask)?;
+                    let filtered = arrow_select::filter::filter(&operations, &mask)?;
+                    operations = arrow_array::cast::as_primitive_array(&filtered).clone();
+                }
+                let rows = project_batch_by_names(rows, options.projection.as_deref())?;
+                let parts = (0..rows.num_rows()).step_by(batch_size).map(move |start| {
+                    let len = batch_size.min(rows.num_rows() - start);
+                    Ok(ChangelogBatch {
+                        rows: rows.slice(start, len),
+                        operations: operations.slice(start, len),
+                    })
+                });
+                Ok::<_, CoreError>(stream::iter(parts))
             })
-            .try_filter(|batch| futures::future::ready(batch.rows.num_rows() != 0))
+            .try_flatten()
             .boxed())
     }
 
     async fn changelog_base_stream(
         &self,
         path: &str,
+        options: &ReadOptions,
     ) -> Result<BoxStream<'static, Result<RecordBatch>>> {
         self.refuse_bootstrap_skeleton(path)?;
-        let batch_size = self
+        let default_size = self
             .hudi_configs
             .get_or_default(HudiReadConfig::StreamBatchSize)
             .into();
+        let batch_size = options.batch_size()?.unwrap_or(default_size);
         Ok(self
             .reader_for_path(path)?
             .read_stream(
@@ -197,101 +343,61 @@ impl FileGroupReader {
     }
 
     async fn changelog_log_headers(&self, paths: &[String]) -> Result<Vec<LogBlock>> {
-        let mut blocks = Vec::new();
-        let mut resident_budget = crate::storage::reader::stream_window_size(&self.hudi_configs)?;
-        for path in paths {
-            let mut reader =
-                LogFileReader::new_streaming(self.hudi_configs.clone(), self.storage.clone(), path)
-                    .await?;
-            blocks.extend(
-                reader
-                    .read_all_blocks_metadata_only(&mut resident_budget)
-                    .await?,
-            );
-        }
-        Ok(blocks)
+        walk_log_headers(
+            self.hudi_configs.clone(),
+            self.storage.clone(),
+            paths.to_vec(),
+        )
+        .await
+        .map(|files| files.into_iter().flatten().collect())
     }
 
     fn decode_changelog_blocks(
         &self,
         blocks: impl Iterator<Item = LogBlock> + Send + 'static,
-        supplemental: bool,
-    ) -> BoxStream<'static, Result<RecordBatch>> {
+    ) -> BoxStream<'static, Result<(BlockType, RecordBatch)>> {
         let decoder = Arc::new(Decoder::new(self.hudi_configs.clone()));
-        stream::iter(blocks.filter(move |block| {
-            if supplemental {
-                block.block_type == BlockType::CdcData
-            } else {
-                matches!(
-                    block.block_type,
-                    BlockType::AvroData | BlockType::ParquetData | BlockType::HfileData
-                )
-            }
-        }))
-        .then(move |mut block| {
-            let decoder = decoder.clone();
-            async move {
-                if block
-                    .header
-                    .get(&BlockMetadataKey::IsPartial)
-                    .is_some_and(|value| value.eq_ignore_ascii_case("true"))
-                {
-                    return Err(CoreError::Unsupported(
-                        "partial updates in changelog data blocks".into(),
-                    ));
+        stream::iter(blocks)
+            .then(move |mut block| {
+                let decoder = decoder.clone();
+                async move {
+                    block.load_content(&decoder).await?;
+                    let block_type = block.block_type;
+                    let records = block.content.into_records().ok_or_else(|| {
+                        CoreError::LogBlockError("changelog block has no Arrow records".into())
+                    })?;
+                    Ok::<_, CoreError>(stream::iter(
+                        records
+                            .data_batches
+                            .into_iter()
+                            .chain(records.delete_batches.into_iter().map(|(batch, _)| batch))
+                            .map(move |batch| Ok((block_type.clone(), batch))),
+                    ))
                 }
-                block.load_content(&decoder).await?;
-                Ok(stream::iter(
-                    block
-                        .content
-                        .into_records()
-                        .ok_or_else(|| {
-                            CoreError::LogBlockError("changelog block has no Arrow records".into())
-                        })?
-                        .data_batches
-                        .into_iter()
-                        .map(Ok),
-                ))
-            }
-        })
-        .try_flatten()
-        .boxed()
+            })
+            .try_flatten()
+            .boxed()
     }
 }
 
-fn validate_output(schema: &SchemaRef) -> Result<()> {
-    if schema.fields().is_empty() {
-        return Err(CoreError::Schema(
-            "changelog output schema must have at least one column".into(),
-        ));
-    }
-    Ok(())
+fn is_data_block(block_type: &BlockType) -> bool {
+    matches!(
+        block_type,
+        BlockType::AvroData | BlockType::ParquetData | BlockType::HfileData
+    )
 }
 
-fn intermediate_kinds(batch: &RecordBatch) -> Result<UInt8Array> {
+fn intermediate_operations(batch: &RecordBatch) -> Result<UInt8Array> {
     let operations = string_column(batch, MetaField::Operation.as_ref())?;
-    let marker = batch
-        .column_by_name("_hoodie_is_deleted")
-        .and_then(|array| array.as_any().downcast_ref::<BooleanArray>());
-    let kinds = (0..batch.num_rows())
+    let operations = (0..batch.num_rows())
         .map(|row| {
-            match operations.and_then(|array| (!array.is_null(row)).then(|| array.value(row))) {
-                Some("I") => Ok(ChangelogKind::Insert),
-                Some("-U") => Ok(ChangelogKind::UpdateBefore),
-                Some("U") => Ok(ChangelogKind::UpdateAfter),
-                Some("D") => Ok(ChangelogKind::Delete),
-                None if marker.is_some_and(|array| !array.is_null(row) && array.value(row)) => {
-                    Ok(ChangelogKind::Delete)
-                }
-                None => Ok(ChangelogKind::Insert),
-                Some(other) => Err(CoreError::InvalidValue(format!(
-                    "unknown stored Hudi operation '{other}'"
-                ))),
-            }
-            .map(|kind| kind as u8)
+            operations
+                .and_then(|array| (!array.is_null(row)).then(|| array.value(row)))
+                .map_or(Ok(Operation::Insert), Operation::from_name)
+                .map(|operation| operation as u8)
         })
         .collect::<Result<Vec<_>>>()?;
-    Ok(UInt8Array::from(kinds))
+    Ok(UInt8Array::from(operations))
 }
 
 fn string_column<'a>(batch: &'a RecordBatch, name: &str) -> Result<Option<&'a StringArray>> {

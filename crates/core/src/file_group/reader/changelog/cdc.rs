@@ -29,75 +29,58 @@ use futures::stream::{self, BoxStream};
 use futures::{StreamExt, TryStreamExt};
 
 use super::{
-    ChangelogBatch, ChangelogFileSlice, ChangelogKind, CoreError, FileGroupReader, HudiReadConfig,
-    MetaField, Result, string_column, validate_output,
+    ChangelogBatch, CoreError, FileGroupReader, FileSlicePaths, HudiReadConfig, MetaField,
+    Operation, Result, is_data_block, string_column,
 };
+use crate::cdc::CdcFileSplit;
 use crate::config::HudiConfigs;
 use crate::config::internal::HudiInternalConfig;
 use crate::file_group::log_file::BlockType;
+use crate::file_group::reader_v2::buffer::key_based::{
+    overlay_partial_over_prior, pad_partial_to_target, schema_is_partial,
+};
+use crate::file_group::reader_v2::buffer::row_extraction::records_to_batch;
+use crate::file_group::reader_v2::buffer::spillable_map::{SpillConfig, SpillableRecordMap};
+use crate::file_group::reader_v2::buffered_record::{BufferedRecord, RecordPayload};
+use crate::file_group::reader_v2::delete_context::DeleteContext;
 use crate::file_group::reader_v2::reader_context::CONFIG_MERGE_TYPE;
+use crate::file_group::reader_v2::record_merger::BufferedRecordMergerFactory;
+use crate::file_group::reader_v2::resolver::resolve_reader_context;
 use crate::schema::batch_evolution::project_batch_to_schema;
 use crate::table::ReadOptions;
 use crate::timeline::util::parse_timeline_format;
-
-/// A CDC split for one completed instant, as selected from Hudi commit metadata.
-#[derive(Clone, Debug)]
-pub enum CdcFileSplit {
-    /// A base file consisting entirely of inserts.
-    BaseFileInsert(String),
-    /// A slice removed by a delete or replace commit.
-    FileSliceDelete(ChangelogFileSlice),
-    /// Supplemental CDC files. The caller supplies snapshots for omitted images.
-    Supplemental {
-        /// Inline `.cdc` logs or standalone `.cdc.parquet` files in scan order.
-        files: Vec<String>,
-        /// Image source for `OP_KEY_ONLY`.
-        before: Option<ChangelogFileSlice>,
-        /// Image source for `OP_KEY_ONLY` or `DATA_BEFORE`.
-        after: Option<ChangelogFileSlice>,
-    },
-    /// A MOR change inferred from a delta and its preceding slice.
-    LogChanges {
-        /// Slice immediately before the delta. Empty for a new log-only group.
-        before: ChangelogFileSlice,
-        /// The delta log for the selected instant, relative to the table.
-        log_file: String,
-    },
-}
 
 impl FileGroupReader {
     /// Read a caller-planned full CDC split for one completed requested instant.
     ///
     /// Supplemental files may contain both images, only the before image, or
-    /// only the key. The reader loads missing images from the supplied slices.
-    /// A MOR inference split reuses the ordinary merger on both sides of the
-    /// delta. Inferred and missing images are held for one file group at a time.
-    /// Supply the physical table schema via [`Self::with_data_schema`] when a
-    /// referenced slice is log-only.
-    /// An engine can consume this stream for each split in a bounded window or
-    /// repeat it as new committed splits arrive.
+    /// only the key. The reader loads omitted images from the supplied slices.
+    /// MOR inference walks the delta log against a spillable before-image map.
+    /// Supply the physical table schema via [`Self::with_data_schema`] for a
+    /// log-only image slice.
     ///
     /// # Example
     ///
     /// ```
-    /// use arrow_schema::SchemaRef;
     /// use futures::TryStreamExt;
-    /// use hudi_core::file_group::reader::{CdcFileSplit, FileGroupReader};
+    /// use hudi_core::cdc::CdcFileSplit;
+    /// use hudi_core::file_group::reader::FileGroupReader;
+    /// use hudi_core::table::ReadOptions;
     ///
     /// # async fn read_split(
     /// #     reader: &FileGroupReader,
     /// #     instant: &str,
-    /// #     files: Vec<String>,
-    /// #     schema: SchemaRef,
+    /// #     cdc_files: Vec<String>,
     /// # ) -> Result<(), Box<dyn std::error::Error>> {
-    /// let split = CdcFileSplit::Supplemental {
-    ///     files,    // DATA_BEFORE_AFTER files already contain both images.
-    ///     before: None,
-    ///     after: None,
+    /// let split = CdcFileSplit::AsIs {
+    ///     cdc_files,
+    ///     before_file_slice: None,
+    ///     after_file_slice: None,
     /// };
-    /// let mut changes = reader.read_cdc_file_split(instant, split, schema).await?;
+    /// let options = ReadOptions::new().with_batch_size(4096)?;
+    /// let mut changes = reader.read_cdc_file_split_stream(instant, &split, &options).await?;
     /// while let Some(batch) = changes.try_next().await? {
-    ///     assert_eq!(batch.rows.num_rows(), batch.kinds.len());
+    ///     assert_eq!(batch.rows.num_rows(), batch.operations.len());
     /// }
     /// # Ok(())
     /// # }
@@ -107,22 +90,23 @@ impl FileGroupReader {
     ///
     /// Invalid instants, unsupported CDC files, missing images, or incompatible
     /// schemas produce errors.
-    pub async fn read_cdc_file_split(
+    pub async fn read_cdc_file_split_stream(
         &self,
         instant: &str,
-        split: CdcFileSplit,
-        output_schema: SchemaRef,
+        split: &CdcFileSplit,
+        options: &ReadOptions,
     ) -> Result<BoxStream<'static, Result<ChangelogBatch>>> {
-        validate_output(&output_schema)?;
         let instant = parse_timeline_format(instant)?;
-        match split {
-            CdcFileSplit::BaseFileInsert(path) => Ok(with_kind(
-                self.changelog_base_stream(&path).await?,
-                output_schema,
-                ChangelogKind::Insert,
-            )),
-            CdcFileSplit::FileSliceDelete(slice) => {
-                let batches = self
+        let mut reader = self.clone();
+        reader.hudi_configs = self.v2_reader_configs(options)?;
+        let changes = match split {
+            CdcFileSplit::BaseFileInsert(path) => with_kind(
+                reader.changelog_base_stream(path, options).await?,
+                reader.data_schema_override.clone(),
+                Operation::Insert,
+            ),
+            CdcFileSplit::BaseFileDelete(slice) | CdcFileSplit::ReplaceCommit(slice) => {
+                let batches = reader
                     .cdc_snapshot_reader(&previous_instant(&instant)?)
                     .read_file_slice_from_paths_stream(
                         slice.base_path(),
@@ -130,68 +114,191 @@ impl FileGroupReader {
                         &ReadOptions::new(),
                     )
                     .await?;
-                Ok(with_kind(batches, output_schema, ChangelogKind::Delete))
+                with_kind(batches, None, Operation::Delete)
             }
-            CdcFileSplit::Supplemental {
-                files,
-                before,
-                after,
+            CdcFileSplit::AsIs {
+                cdc_files,
+                before_file_slice,
+                after_file_slice,
             } => {
-                let before = self
-                    .load_cdc_images(
-                        &previous_instant(&instant)?,
-                        before.as_ref(),
-                        &output_schema,
-                    )
+                let before = reader
+                    .load_cdc_images(&previous_instant(&instant)?, before_file_slice.as_ref())
                     .await?;
-                let after = self
-                    .load_cdc_images(&instant, after.as_ref(), &output_schema)
+                let after = reader
+                    .load_cdc_images(&instant, after_file_slice.as_ref())
                     .await?;
-                let reader = self.clone();
-                let input = stream::iter(files)
+                let schema = reader.data_schema_override.clone().or_else(|| {
+                    after
+                        .as_ref()
+                        .or(before.as_ref())
+                        .map(|image| image.rows.schema())
+                });
+                stream::iter(cdc_files.clone())
                     .then(move |path| {
                         let reader = reader.clone();
                         let instant = instant.clone();
                         async move { reader.read_supplemental_file(&path, &instant).await }
                     })
-                    .try_flatten();
-                Ok(input
+                    .try_flatten()
                     .map(move |batch| {
-                        supplemental_changes(
-                            &batch?,
-                            before.as_ref(),
-                            after.as_ref(),
-                            &output_schema,
-                        )
+                        let batch = batch?;
+                        let schema = schema
+                            .clone()
+                            .or_else(|| embedded_image_schema(&batch))
+                            .ok_or_else(|| {
+                                CoreError::Schema("CDC split has no row image schema".into())
+                            })?;
+                        // Embedded images can omit metadata carried by a snapshot.
+                        let fields = schema
+                            .fields()
+                            .iter()
+                            .map(|field| Arc::new(field.as_ref().clone().with_nullable(true)))
+                            .collect::<Vec<_>>();
+                        let schema =
+                            Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()));
+                        supplemental_changes(&batch, before.as_ref(), after.as_ref(), &schema)
                     })
-                    .boxed())
+                    .boxed()
             }
-            CdcFileSplit::LogChanges { before, log_file } => {
-                let mut after = before.clone();
-                if !after.log_files.contains(&log_file) {
-                    after.log_files.push(log_file);
+            CdcFileSplit::LogFile {
+                before_file_slice,
+                log_file,
+            } => {
+                reader
+                    .read_cdc_delta(&instant, before_file_slice, log_file)
+                    .await?
+            }
+        };
+        self.finish_changelog(changes, options)
+    }
+
+    async fn read_cdc_delta(
+        &self,
+        instant: &str,
+        before: &FileSlicePaths,
+        path: &str,
+    ) -> Result<BoxStream<'static, Result<ChangelogBatch>>> {
+        let previous = self.cdc_snapshot_reader(&previous_instant(instant)?);
+        let delta = self
+            .cdc_snapshot_reader(instant)
+            .with_incremental_instant_times([instant])?;
+        let blocks = delta.changelog_log_blocks(&[path.to_owned()]).await?;
+        let mut context =
+            resolve_reader_context(&delta.hudi_configs, true, before.base_file.as_deref())?;
+        let partition = std::path::Path::new(path)
+            .parent()
+            .map(|parent| parent.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        context.rebuild_record_context(partition);
+        let merger =
+            BufferedRecordMergerFactory::create_with(&context.merge_mode, &context.table_config)?;
+        let record_context = context.get_record_context().clone();
+        let mut images = SpillableRecordMap::with_config(SpillConfig::from_config(
+            &context.hoodie_reader_config,
+        )?);
+        let schema = if before.base_file.is_some() || !before.log_files.is_empty() {
+            let mut batches = previous
+                .read_file_slice_from_paths_stream(
+                    before.base_path(),
+                    &before.log_files,
+                    &ReadOptions::new(),
+                )
+                .await?;
+            while let Some(batch) = batches.try_next().await? {
+                let batch = Arc::new(batch);
+                let orderings = record_context.ordering_accessor(&batch)?;
+                for (index, key) in record_context
+                    .get_record_keys(&batch)?
+                    .into_iter()
+                    .enumerate()
+                {
+                    let record = BufferedRecord::new_batch_ref(
+                        key.clone(),
+                        batch.clone(),
+                        index,
+                        orderings.value_at(index),
+                    );
+                    images.insert(key, record)?;
                 }
-                let before = self
-                    .cdc_snapshot_reader(&previous_instant(&instant)?)
-                    .read_cdc_snapshot(&before)
-                    .await?;
-                let after = self
-                    .cdc_snapshot_reader(&instant)
-                    .read_cdc_snapshot(&after)
-                    .await?;
-                let batch_size: usize = self
-                    .hudi_configs
-                    .get_or_default(HudiReadConfig::StreamBatchSize)
-                    .into();
-                let (images, changes) = inferred_changes(before, after, &output_schema)?;
-                let batches =
-                    stream::iter((0..changes.len()).step_by(batch_size)).map(move |start| {
-                        let end = changes.len().min(start + batch_size);
-                        interleave_changes(&images, &changes[start..end])
-                    });
-                Ok(batches.boxed())
             }
-        }
+            Some(previous.resolved_data_schema(before.base_path()).await?)
+        } else {
+            delta.data_schema_override.clone()
+        };
+        let batches = delta.decode_changelog_blocks(blocks.into_iter().filter(|block| {
+            is_data_block(&block.block_type) || block.block_type == BlockType::Delete
+        }));
+        Ok(batches
+            .map(move |item| {
+                let (block_type, batch) = item?;
+                let mut rows = Vec::new();
+                let mut operations = Vec::new();
+                if block_type == BlockType::Delete {
+                    for (key, _) in record_context.delete_batch_to_keys_with_ordering(&batch)? {
+                        if let Some(image) = images.remove(&key)? {
+                            rows.push(image);
+                            operations.push(Operation::Delete as u8);
+                        }
+                    }
+                } else {
+                    let schema = schema.clone().unwrap_or_else(|| batch.schema());
+                    let deletes = DeleteContext::new(&context.table_config, &schema)
+                        .with_reader_schema(batch.schema());
+                    let partial = schema_is_partial(batch.schema_ref(), &schema);
+                    for (key, row) in record_context
+                        .batch_to_buffered_records(&Arc::new(batch.clone()), Some(&deletes))?
+                    {
+                        let before = images.remove(&key)?;
+                        if row.is_delete() {
+                            if let Some(before) = before {
+                                rows.push(before);
+                                operations.push(Operation::Delete as u8);
+                            }
+                        } else if let Some(before) = before {
+                            let mut merged = merger.final_merge(&before, &row)?;
+                            if !same_image(&before, &merged) {
+                                if partial
+                                    && let (Some(record), Some(prior)) =
+                                        (merged.get_record(), before.get_record())
+                                {
+                                    let image =
+                                        overlay_partial_over_prior(&record, &prior, &schema)?;
+                                    merged = BufferedRecord::new_data(
+                                        key.clone(),
+                                        image,
+                                        merged.ordering_value,
+                                    );
+                                }
+                                rows.extend([before, merged.clone()]);
+                                operations.extend([
+                                    Operation::UpdateBefore as u8,
+                                    Operation::UpdateAfter as u8,
+                                ]);
+                            }
+                            images.insert(key, merged)?;
+                        } else {
+                            let row = if partial && let Some(record) = row.get_record() {
+                                let image = pad_partial_to_target(&record, &schema)?;
+                                BufferedRecord::new_data(key.clone(), image, row.ordering_value)
+                            } else {
+                                row
+                            };
+                            operations.push(Operation::Insert as u8);
+                            rows.push(row.clone());
+                            images.insert(key, row)?;
+                        }
+                    }
+                }
+                let schema = schema
+                    .clone()
+                    .or_else(|| rows.first().and_then(BufferedRecord::schema))
+                    .unwrap_or_else(|| batch.schema());
+                Ok(ChangelogBatch {
+                    rows: records_to_batch(rows, schema)?,
+                    operations: UInt8Array::from(operations),
+                })
+            })
+            .boxed())
     }
 
     fn cdc_snapshot_reader(&self, instant: &str) -> Self {
@@ -207,7 +314,7 @@ impl FileGroupReader {
         reader
     }
 
-    async fn read_cdc_snapshot(&self, slice: &ChangelogFileSlice) -> Result<RecordBatch> {
+    async fn read_cdc_snapshot(&self, slice: &FileSlicePaths) -> Result<RecordBatch> {
         if slice.base_file.is_none() && slice.log_files.is_empty() {
             return Ok(RecordBatch::new_empty(MetaField::schema()));
         }
@@ -218,8 +325,7 @@ impl FileGroupReader {
     async fn load_cdc_images(
         &self,
         instant: &str,
-        slice: Option<&ChangelogFileSlice>,
-        output_schema: &SchemaRef,
+        slice: Option<&FileSlicePaths>,
     ) -> Result<Option<KeyedImage>> {
         let Some(slice) = slice else {
             return Ok(None);
@@ -228,7 +334,7 @@ impl FileGroupReader {
             .cdc_snapshot_reader(instant)
             .read_cdc_snapshot(slice)
             .await?;
-        Ok(Some(KeyedImage::new(rows, output_schema)?))
+        Ok(Some(KeyedImage::new(rows)?))
     }
 
     async fn read_supplemental_file(
@@ -237,7 +343,7 @@ impl FileGroupReader {
         instant: &str,
     ) -> Result<BoxStream<'static, Result<RecordBatch>>> {
         if path.ends_with(".cdc.parquet") {
-            return self.changelog_base_stream(path).await;
+            return self.changelog_base_stream(path, &ReadOptions::new()).await;
         }
         if !path.ends_with(".cdc") {
             return Err(CoreError::Unsupported(format!(
@@ -257,7 +363,10 @@ impl FileGroupReader {
                 selected.push(block);
             }
         }
-        Ok(self.decode_changelog_blocks(selected.into_iter(), true))
+        Ok(self
+            .decode_changelog_blocks(selected.into_iter())
+            .map_ok(|(_, batch)| batch)
+            .boxed())
     }
 }
 
@@ -282,15 +391,18 @@ fn previous_instant(instant: &str) -> Result<String> {
 
 fn with_kind(
     batches: BoxStream<'static, Result<RecordBatch>>,
-    schema: SchemaRef,
-    kind: ChangelogKind,
+    schema: Option<SchemaRef>,
+    kind: Operation,
 ) -> BoxStream<'static, Result<ChangelogBatch>> {
     batches
         .try_filter(|batch| futures::future::ready(batch.num_rows() != 0))
         .map(move |batch| {
-            let rows = project_batch_to_schema(&batch?, &schema)?;
-            let kinds = UInt8Array::from(vec![kind as u8; rows.num_rows()]);
-            Ok(ChangelogBatch { rows, kinds })
+            let mut rows = batch?;
+            if let Some(schema) = &schema {
+                rows = project_batch_to_schema(&rows, schema)?;
+            }
+            let operations = UInt8Array::from(vec![kind as u8; rows.num_rows()]);
+            Ok(ChangelogBatch { rows, operations })
         })
         .boxed()
 }
@@ -301,7 +413,7 @@ struct KeyedImage {
 }
 
 impl KeyedImage {
-    fn new(rows: RecordBatch, output_schema: &SchemaRef) -> Result<Self> {
+    fn new(rows: RecordBatch) -> Result<Self> {
         let mut indices = HashMap::with_capacity(rows.num_rows());
         if rows.num_rows() > 0 {
             let keys = required_strings(&rows, MetaField::RecordKey.as_ref())?;
@@ -312,11 +424,6 @@ impl KeyedImage {
                 indices.insert(key.to_owned(), index);
             }
         }
-        let rows = if rows.num_rows() == 0 {
-            RecordBatch::new_empty(output_schema.clone())
-        } else {
-            project_batch_to_schema(&rows, output_schema)?
-        };
         Ok(Self { rows, indices })
     }
 }
@@ -330,7 +437,7 @@ fn required_strings<'a>(batch: &'a RecordBatch, column: &str) -> Result<&'a Stri
 struct Change {
     side: usize,
     row: usize,
-    kind: ChangelogKind,
+    kind: Operation,
 }
 
 fn interleave_changes(images: &[RecordBatch; 2], changes: &[Change]) -> Result<ChangelogBatch> {
@@ -339,8 +446,8 @@ fn interleave_changes(images: &[RecordBatch; 2], changes: &[Change]) -> Result<C
         .map(|change| (change.side, change.row))
         .collect();
     let rows = interleave_record_batch(&[&images[0], &images[1]], &indices)?;
-    let kinds = UInt8Array::from_iter_values(changes.iter().map(|change| change.kind as u8));
-    Ok(ChangelogBatch { rows, kinds })
+    let operations = UInt8Array::from_iter_values(changes.iter().map(|change| change.kind as u8));
+    Ok(ChangelogBatch { rows, operations })
 }
 
 fn supplemental_changes(
@@ -349,7 +456,7 @@ fn supplemental_changes(
     after: Option<&KeyedImage>,
     output_schema: &SchemaRef,
 ) -> Result<ChangelogBatch> {
-    use ChangelogKind::{Delete, Insert, UpdateAfter, UpdateBefore};
+    use Operation::{Delete, Insert, UpdateAfter, UpdateBefore};
 
     let ops = required_strings(input, "op")?;
     let mut indices = [Vec::new(), Vec::new()];
@@ -426,7 +533,8 @@ fn supplemental_image(
                 })
         })
         .collect::<Result<Vec<_>>>()?;
-    Ok(take_record_batch(&snapshot.rows, &indices_array(indices)?)?)
+    let rows = take_record_batch(&snapshot.rows, &indices_array(indices)?)?;
+    project_batch_to_schema(&rows, output_schema)
 }
 
 fn indices_array(indices: impl IntoIterator<Item = usize>) -> Result<UInt32Array> {
@@ -442,67 +550,33 @@ fn indices_array(indices: impl IntoIterator<Item = usize>) -> Result<UInt32Array
     Ok(UInt32Array::from(indices))
 }
 
-fn inferred_changes(
-    before: RecordBatch,
-    after: RecordBatch,
-    output_schema: &SchemaRef,
-) -> Result<([RecordBatch; 2], Vec<Change>)> {
-    let before_image = KeyedImage::new(before.clone(), output_schema)?;
-    let after_image = KeyedImage::new(after.clone(), output_schema)?;
-    let mut changes = Vec::new();
-    if after.num_rows() > 0 {
-        let keys = required_strings(&after, MetaField::RecordKey.as_ref())?;
-        let commit = MetaField::CommitTime.as_ref();
-        let seqno = MetaField::CommitSeqno.as_ref();
-        let lineage = [
-            (before.column_by_name(commit), after.column_by_name(commit)),
-            (before.column_by_name(seqno), after.column_by_name(seqno)),
-        ];
-        for (row, key) in keys.iter().flatten().enumerate() {
-            if after_image.indices.get(key) != Some(&row) {
-                continue;
-            }
-            if let Some(&old) = before_image.indices.get(key) {
-                if before_image.rows.slice(old, 1) == after_image.rows.slice(row, 1)
-                    && lineage.iter().all(|(old_col, new_col)| {
-                        old_col
-                            .zip(*new_col)
-                            .is_none_or(|(a, b)| a.slice(old, 1) == b.slice(row, 1))
-                    })
-                {
-                    continue;
-                }
-                changes.push(Change {
-                    side: 0,
-                    row: old,
-                    kind: ChangelogKind::UpdateBefore,
-                });
-                changes.push(Change {
-                    side: 1,
-                    row,
-                    kind: ChangelogKind::UpdateAfter,
-                });
-            } else {
-                changes.push(Change {
-                    side: 1,
-                    row,
-                    kind: ChangelogKind::Insert,
-                });
-            }
-        }
+fn embedded_image_schema(batch: &RecordBatch) -> Option<SchemaRef> {
+    ["after", "before"].into_iter().find_map(|name| {
+        let values = batch
+            .column_by_name(name)?
+            .as_any()
+            .downcast_ref::<StructArray>()?;
+        Some(Arc::new(Schema::new(values.fields().clone())))
+    })
+}
+
+fn same_image(left: &BufferedRecord, right: &BufferedRecord) -> bool {
+    match (&left.payload, &right.payload) {
+        (
+            RecordPayload::BatchRef {
+                batch: a,
+                row_idx: x,
+            },
+            RecordPayload::BatchRef {
+                batch: b,
+                row_idx: y,
+            },
+        ) => Arc::ptr_eq(a, b) && x == y,
+        (RecordPayload::Owned(a), RecordPayload::Owned(b)) => a
+            .columns()
+            .iter()
+            .zip(b.columns())
+            .all(|(a, b)| Arc::ptr_eq(a, b)),
+        _ => false,
     }
-    if before.num_rows() > 0 {
-        let keys = required_strings(&before, MetaField::RecordKey.as_ref())?;
-        for (row, key) in keys.iter().flatten().enumerate() {
-            if before_image.indices.get(key) == Some(&row) && !after_image.indices.contains_key(key)
-            {
-                changes.push(Change {
-                    side: 0,
-                    row,
-                    kind: ChangelogKind::Delete,
-                });
-            }
-        }
-    }
-    Ok(([before_image.rows, after_image.rows], changes))
 }

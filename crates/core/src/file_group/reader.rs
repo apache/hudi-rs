@@ -20,8 +20,6 @@
 
 mod changelog;
 
-pub use changelog::{CdcFileSplit, ChangelogBatch, ChangelogFileSlice, ChangelogKind};
-
 use crate::Result;
 use crate::config::HudiConfigs;
 use crate::config::internal::HudiInternalConfig;
@@ -1452,6 +1450,7 @@ impl FileGroupReader {
                         .iter()
                         .any(|p| p.column() == s.column)
             }),
+            false,
         )
         .await?;
 

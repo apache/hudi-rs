@@ -152,20 +152,22 @@ All public symbols are re-exported from the `hudi` crate.
 ### Changelog reads of caller-planned splits
 
 The caller selects completed instants and the files visible in its window.
-Both methods return Arrow row images in the supplied output schema and a
-parallel `UInt8Array` of Flink row kinds.
+Both file-group methods return `hudi_core::cdc::ChangelogBatch`, with Arrow row
+images and a parallel array of `Operation` bytes in Flink row-kind order.
+Both accept `&ReadOptions` for projection, batch size, and row filtering.
 
-- `read_intermediate_changelog` reads base rows and unmerged MOR data-log rows
-  in order, preserving `_hoodie_operation`. Compaction can discard intermediate
-  history. Select exact requested instants with `with_incremental_instant_times`
-  when reading successive windows.
-- `read_cdc_file_split` takes one requested instant and a `CdcFileSplit`.
-  It reads supplemental Avro CDC blocks and standalone Parquet CDC files.
-  Supply the before and after slices required by `OP_KEY_ONLY`, or the after
-  slice required by `DATA_BEFORE`. It also handles insert-only base files,
-  removed slices, and CDC inferred from a MOR delta and its preceding slice.
-  Supply the physical table schema with `with_data_schema` when a referenced
-  slice is log-only.
+- `read_changelog_stream(&FileSlicePaths, &ReadOptions)` uses the file-group
+  merger for base and log files. `with_emit_delete(true)` includes key-only
+  deletes, with null non-key fields. Set `hoodie.datasource.merge.type=skip_merge`
+  for log-only Flink splits to preserve the stored `_hoodie_operation`. Compaction
+  can discard intermediate history. Select exact requested instants with
+  `with_incremental_instant_times` when reading successive windows.
+- `read_cdc_file_split_stream(instant, &CdcFileSplit, &ReadOptions)` handles
+  supplemental CDC (`AsIs`), base-file inserts and deletes, replace commits, and
+  changes inferred from an ordinary MOR delta log. For supplemental CDC, supply
+  both image slices for `OP_KEY_ONLY`, or the after slice for `DATA_BEFORE`.
+  Supply the physical table schema with `with_data_schema` for log-only image
+  slices.
 
 The split contract works for a bounded set of commits or repeated polling.
 Use a planner that tracks completion-time windows for timeline layout v2.

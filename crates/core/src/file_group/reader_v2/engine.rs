@@ -1044,7 +1044,7 @@ impl HoodieFileGroupReader {
     /// [`ROW_INDEX_TEMPORARY_COLUMN_NAME`]) so the position buffer can match
     /// base rows to log records by position.
     fn use_record_position(&self) -> bool {
-        if !self.reader_parameters.use_record_position {
+        if !self.reader_parameters.use_record_position || self.reader_parameters.emit_delete {
             return false;
         }
         if !self.input_split.has_log_files() || self.input_split.base_file_path.is_none() {

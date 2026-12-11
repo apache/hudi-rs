@@ -37,6 +37,7 @@ use crate::file_group::reader_v2::buffered_record::{BufferedRecord, OrderingValu
 use crate::file_group::reader_v2::delete_context::{DeleteContext, built_in_delete_column};
 use crate::keygen::record_key::{construct_record_key, render_key_field};
 use crate::metadata::meta_field::MetaField;
+use crate::metadata::meta_field::Operation;
 use crate::util::arrow::{borrowed_nested_column, nested_column};
 use arrow_array::{
     Array, BooleanArray, Int32Array, Int64Array, ListArray, RecordBatch, StringArray, StructArray,
@@ -54,19 +55,6 @@ use std::sync::Arc;
 /// is treated as an unsupported ordering type — silently on the read path,
 /// LOUDLY on the delete path (matching every other unsupported ordering type).
 const MAX_DECIMAL_ORDERING_SCALE: i8 = 38;
-
-/// `_hoodie_operation` meta-column value for a DELETE change. This is the
-/// `HoodieOperation` enum NAME (not the enum constant's Java identifier) as
-/// persisted by the writer — `HoodieOperation.DELETE.getName()` == `"D"`. Java's
-/// `RecordContext.isDeleteHoodieOperation` resolves it via
-/// `HoodieOperation.fromName`, which only accepts these short names.
-const HOODIE_OPERATION_DELETE: &str = "D";
-
-/// `_hoodie_operation` meta-column value for an UPDATE_BEFORE change
-/// (`HoodieOperation.UPDATE_BEFORE.getName()` == `"-U"`). A changelog
-/// UPDATE_BEFORE row is the pre-image of an update and is treated as a delete on
-/// read, matching Java `HoodieOperation.isUpdateBefore`.
-const HOODIE_OPERATION_UPDATE_BEFORE: &str = "-U";
 
 /// Resolve delete columns once per decoded log batch. The reader schema
 /// controls which built-in markers apply, but the arrays come from the batch
@@ -148,10 +136,7 @@ impl<'a> DeleteMarkers<'a> {
             .is_some_and(|array| array.is_valid(row) && array.value(row))
             || self.operation.is_some_and(|array| {
                 array.is_valid(row)
-                    && matches!(
-                        array.value(row),
-                        HOODIE_OPERATION_DELETE | HOODIE_OPERATION_UPDATE_BEFORE
-                    )
+                    && Operation::from_name(array.value(row)).is_ok_and(Operation::is_delete)
             })
             || self
                 .custom
@@ -449,17 +434,25 @@ impl RecordContext {
         if populate_meta_fields {
             return vec![MetaField::RecordKey.as_ref().to_string()];
         }
+        let fields = Self::configured_record_key_fields(table_config);
+        if fields.is_empty() {
+            vec![MetaField::RecordKey.as_ref().to_string()]
+        } else {
+            fields
+        }
+    }
+
+    pub(crate) fn configured_record_key_fields(
+        table_config: &HashMap<String, String>,
+    ) -> Vec<String> {
         table_config
             .get(HudiTableConfig::RecordKeyFields.as_ref())
-            .map(|fields| {
-                fields
-                    .split(',')
-                    .map(|f| f.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect::<Vec<_>>()
-            })
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| vec![MetaField::RecordKey.as_ref().to_string()])
+            .into_iter()
+            .flat_map(|fields| fields.split(','))
+            .map(str::trim)
+            .filter(|field| !field.is_empty())
+            .map(str::to_string)
+            .collect()
     }
 
     /// Create a new RecordContext from table configuration.
@@ -530,7 +523,7 @@ impl RecordContext {
     /// inference, plus `KeyGenUtils.encodeSingleKeyFieldNameForComplexKeyGen`).
     /// Only applies to virtual-key tables; meta-field tables read the
     /// already-encoded key from `_hoodie_record_key`.
-    fn should_encode_single_complex_key_field(
+    pub(crate) fn should_encode_single_complex_key_field(
         table_config: &HashMap<String, String>,
         populate_meta_fields: bool,
         num_record_key_fields: usize,
@@ -1023,6 +1016,15 @@ impl RecordContext {
         batch: &Arc<RecordBatch>,
         delete_context: Option<&DeleteContext>,
     ) -> Result<Vec<(String, BufferedRecord)>> {
+        self.batch_to_buffered_records_for_merge(batch, delete_context, false)
+    }
+
+    pub(crate) fn batch_to_buffered_records_for_merge(
+        &self,
+        batch: &Arc<RecordBatch>,
+        delete_context: Option<&DeleteContext>,
+        retain_delete_images: bool,
+    ) -> Result<Vec<(String, BufferedRecord)>> {
         if batch.num_rows() == 0 {
             return Ok(Vec::new());
         }
@@ -1038,7 +1040,12 @@ impl RecordContext {
                 .and_then(|vals| vals.get(row_idx).cloned())
                 .flatten();
             let record = if delete_markers.is_delete(row_idx) {
-                BufferedRecord::new_delete(key.clone(), ordering_value)
+                let delete = BufferedRecord::new_delete(key.clone(), ordering_value);
+                if retain_delete_images {
+                    delete.with_delete_image(batch.slice(row_idx, 1))
+                } else {
+                    delete
+                }
             } else {
                 // Zero-copy reference into the shared source batch; no slice
                 // or copy until the drain interleaves survivors.
