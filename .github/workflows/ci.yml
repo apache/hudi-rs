@@ -59,8 +59,21 @@ jobs:
     runs-on: ${{ matrix.os }}
     container:
       image: xd009642/tarpaulin:0.37.2
-      options: --security-opt seccomp=unconfined
+      # The host's preinstalled toolchains are bind-mounted in so the first step can delete
+      # them: the container shares the host's disk, and the instrumented test build outgrows
+      # what is left free otherwise.
+      options: >-
+        --security-opt seccomp=unconfined
+        -v /usr/share/dotnet:/host-free/dotnet
+        -v /usr/local/lib/android:/host-free/android
+        -v /opt/ghc:/host-free/ghc
+        -v /usr/local/.ghcup:/host-free/ghcup
     steps:
+      - name: Free host disk
+        run: |
+          find /host-free -mindepth 2 -maxdepth 2 -exec rm -rf {} + || true
+          rm -rf /__t/CodeQL || true
+          df -h /
       - uses: actions/checkout@v7
       - name: Install system dependencies
         # librocksdb-sys generates its bindings with bindgen at build time, which
