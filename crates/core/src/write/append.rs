@@ -1301,7 +1301,7 @@ fn prepare_batches_with_keys(
 
 /// `batch` with the `_hoodie_*` meta columns ahead of its own, given its
 /// record key and partition path columns.
-fn with_meta_columns(
+pub(super) fn with_meta_columns(
     batch: &RecordBatch,
     record_keys: ArrayRef,
     partition_paths: ArrayRef,

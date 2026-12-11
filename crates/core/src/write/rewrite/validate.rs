@@ -153,10 +153,13 @@ pub(super) fn ensure_mor_merge_supported(table: &Table) -> Result<()> {
 }
 
 pub(super) fn ensure_supported_merge_configs(table: &Table) -> Result<()> {
+    validate_merge_options(&table.hudi_configs.as_options())
+}
+
+pub(super) fn validate_merge_options(options: &HashMap<String, String>) -> Result<()> {
     // Payload classes are deprecated; writers only honor merge mode / strategy.
     // Reject CUSTOM merge and custom merger impls — support COMMIT_TIME, EVENT_TIME,
     // and append-only (derived strategy).
-    let options = table.hudi_configs.as_options();
     if let Some(mode) = options.get("hoodie.record.merge.mode") {
         let normalized = mode.to_ascii_uppercase();
         match normalized.as_str() {

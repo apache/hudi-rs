@@ -36,13 +36,10 @@ and later upserts without targets write the affected file groups unshredded.
 
 # Staged file-group write handles
 
-**Not yet implemented.** The proposed API is tracked in
-[#1204](https://github.com/apache/hudi-rs/issues/1204).
-
-This proposal defines file writers for engines that already plan Hudi writes
-and commit them. Each handle stages at most one file at an externally managed
+Write handles stage files for engines that plan and commit Hudi writes. Each handle stages at most one file at an externally managed
 instant. Create uses the Parquet writer, merge reuses the COW rewrite, and append
-uses the existing data and delete block encoders.
+uses the existing data and delete block encoders. Runnable examples are in
+[the Rust API documentation](../crates/core/src/write/rewrite/handles/mod.rs).
 
 | Handle | Output | Flink operations |
 |---|---|---|
@@ -72,7 +69,7 @@ uses the existing data and delete block encoders.
   `hoodie.populate.meta.fields=true`. They reject
   `hoodie.allow.operation.metadata.field=true`, custom merge modes
   (`hoodie.record.merge.mode=CUSTOM` or a nonempty `hoodie.record.merger.impls`),
-  and tables with `hoodie.table.partial.update.mode` set.
+  tables with `hoodie.table.partial.update.mode` set, and tables with supplemental CDC enabled.
 - `write(&RecordBatch).await` accepts rows already routed to the file group.
   The caller supplies a UTF-8 `_hoodie_record_key` column. The handle fills
   `_hoodie_partition_path` from `with_partition_path` and rejects a supplied
@@ -105,25 +102,6 @@ A create handle takes inserts for a new file group and writes a base file with
 the table's Parquet options and Bloom footer settings. It uses the supplied
 write token as-is. An overwrite with no replacement rows needs no create handle.
 
-```rust,ignore
-use hudi_core::write::{CreateHandle, WriteStatus};
-
-let mut handle = CreateHandle::builder(base_uri)
-    .with_resolved_options(options)
-    .with_object_store(store)
-    .with_data_schema(schema)
-    .with_instant_time(instant)
-    .with_partition_path(partition)
-    .with_file_id(file_id)
-    .with_write_token(token)
-    .with_task_partition_id(task_partition_id)
-    .build()?;
-mark_create(handle.path())?;
-handle.write(&inserts).await?;
-let status: WriteStatus = handle.close().await?;
-let stat = status.stat();
-```
-
 ## Merge
 
 A merge handle requires a base-file path and rejects a slice with log files.
@@ -143,60 +121,18 @@ file ID. It keeps the latest output path and the earliest `prevBaseFile`
 and sums the insert, update, and delete counts.
 
 `close().await` returns `Option<WriteStatus>`, with `None` for a no-op.
-Deleting the last row is a rewrite and produces a status. This example
-rewrites the base file from the first flush in the same instant and task
-attempt.
-
-```rust,ignore
-use hudi_core::write::{MergeHandle, WriteStatus};
-
-let mut handle = MergeHandle::builder(base_uri)
-    .with_resolved_options(options)
-    .with_object_store(store)
-    .with_data_schema(schema)
-    .with_instant_time(instant)
-    .with_partition_path(partition)
-    .with_file_id(file_id)
-    .with_write_token(token)
-    .with_task_partition_id(task_partition_id)
-    .with_file_slice(Some(previous_base_path), &[])
-    .build()?;
-mark_merge(handle.path())?;
-handle.write(&mutations).await?;
-let status: Option<WriteStatus> = handle.close().await?;
-```
+Deleting the last row is a rewrite and produces a status.
 
 ## Append
 
 An append handle can open a new log file from a base-and-log slice, a
 log-only slice, or without a slice for a new file group. The caller supplies
 the log version and advances it when rolling over within the same instant.
-The caller chooses a create handle for inserts that must land in a base file.
+Data blocks use Parquet. The caller chooses a create handle for inserts that
+must land in a base file.
 
 Across all batches in one handle, append reduces each key to its winning
 operation using the table's merge mode and ordering rules, including
 tie-breaking. It then emits at most one data block followed by at most one
 delete block for the flush. Alternating operations on different keys go
 into the same data and delete blocks.
-
-```rust,ignore
-use hudi_core::write::{AppendHandle, WriteStatus};
-
-let mut handle = AppendHandle::builder(base_uri)
-    .with_resolved_options(options)
-    .with_object_store(store)
-    .with_data_schema(schema)
-    .with_instant_time(instant)
-    .with_partition_path(partition)
-    .with_file_id(file_id)
-    .with_write_token(token)
-    .with_task_partition_id(task_partition_id)
-    .with_log_version(1)
-    .build()?;
-mark_create(handle.path())?;
-handle.write(&mutations).await?;
-let status: WriteStatus = handle.close().await?;
-let stat = status.stat();
-```
-
-Add runnable doctests to the public handle types as each handle lands.

@@ -230,7 +230,10 @@ impl FileGroupReader {
         Self::from_storage(hudi_configs, storage)
     }
 
-    fn from_storage(hudi_configs: Arc<HudiConfigs>, storage: Arc<Storage>) -> Result<Self> {
+    pub(crate) fn from_storage(
+        hudi_configs: Arc<HudiConfigs>,
+        storage: Arc<Storage>,
+    ) -> Result<Self> {
         let format = BaseFileFormatValue::resolve_from_configs(&hudi_configs, None)?;
         let base_file_reader = Self::create_optional_base_file_reader(&storage, &format)?;
 

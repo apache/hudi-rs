@@ -487,7 +487,7 @@ pub(super) fn merge_file_group_task(
         let path = relative_data_path(&plan.partition, &plan.out_name);
         // The merge is a long synchronous section; on the blocking pool it
         // cannot stall the async workers other tasks run on.
-        let (mut output, merged) = tokio::task::spawn_blocking(move || plan.merge(ctx, old))
+        let (mut output, merged) = tokio::task::spawn_blocking(move || plan.merge(ctx, old, None))
             .await
             .map_err(|e| CoreError::Write(format!("merge task panicked: {e}")))??;
         if let Some(merged) = merged {
@@ -505,6 +505,15 @@ pub(super) fn merge_file_group_task(
 }
 
 impl MergePlan {
+    pub(super) fn merge_staged(
+        self,
+        ctx: MergeCtx,
+        old: RecordBatch,
+        ordering_fields: &[String],
+    ) -> Result<(MergeOutput, Option<Vec<RecordBatch>>)> {
+        self.merge(ctx, old, Some(ordering_fields))
+    }
+
     /// Apply the op to the group's current rows `old` and stamp meta; the rows
     /// to write are `None` when the op matched nothing and no file is written.
     /// The output's size and ranges are for the caller to fill in once the
@@ -513,6 +522,7 @@ impl MergePlan {
         self,
         ctx: MergeCtx,
         old: RecordBatch,
+        staged_ordering: Option<&[String]>,
     ) -> Result<(MergeOutput, Option<Vec<RecordBatch>>)> {
         let key_field = MetaField::RecordKey.as_ref();
         let mut rli_deletes = Vec::new();
@@ -562,7 +572,7 @@ impl MergePlan {
                     .iter()
                     .map(|&index| old_keys.value(index as usize))
                     .collect();
-                let matched = incoming_keys
+                let mut matched = incoming_keys
                     .iter()
                     .flatten()
                     .filter(|key| matched_keys.contains(key))
@@ -571,17 +581,21 @@ impl MergePlan {
                 for &index in &matched_old {
                     keep_old[index as usize] = false;
                 }
-                let kept_incoming: Vec<u32> = if by_event_time && !matched_old.is_empty() {
+                let mut kept_incoming: Vec<u32> = if by_event_time && !matched_old.is_empty() {
                     // Only the touched stored rows and the incoming rows go
                     // through the merger; a stored row that wins stays in place.
                     let candidates = concat_batches(
                         &old.schema(),
                         [&take_batch(&old, &matched_old)?, &incoming],
                     )?;
-                    let all = (0..candidates.num_rows() as u32).collect();
                     let mut kept_incoming = Vec::with_capacity(incoming.num_rows());
-                    for winner in merge_with_event_time(ctx.hudi_configs.clone(), &candidates, all)?
-                    {
+                    let winners = if let Some(fields) = staged_ordering {
+                        super::handles::winning_rows(&candidates, fields)?
+                    } else {
+                        let all = (0..candidates.num_rows() as u32).collect();
+                        merge_with_event_time(ctx.hudi_configs.clone(), &candidates, all)?
+                    };
+                    for winner in winners {
                         match matched_old.get(winner as usize) {
                             Some(&index) => keep_old[index as usize] = true,
                             None => kept_incoming.push(winner - matched_old.len() as u32),
@@ -591,6 +605,31 @@ impl MergePlan {
                 } else {
                     (0..incoming.num_rows() as u32).collect()
                 };
+                if staged_ordering.is_some() {
+                    // A caller-managed flush reports changes it actually made.
+                    // A losing mutation or a delete of a missing key is a no-op.
+                    let markers = delete_marker_rows(&incoming);
+                    kept_incoming.retain(|&index| {
+                        let row = index as usize;
+                        !markers[row] || matched_keys.contains(incoming_keys.value(row))
+                    });
+                    if kept_incoming.is_empty() {
+                        return Ok((MergeOutput::unchanged(), None));
+                    }
+                    matched = 0;
+                    for &index in &kept_incoming {
+                        let row = index as usize;
+                        if !markers[row] {
+                            if matched_keys.contains(incoming_keys.value(row)) {
+                                matched += 1;
+                            } else {
+                                inserted += 1;
+                            }
+                        }
+                    }
+                } else {
+                    inserted = incoming.num_rows() - matched;
+                }
                 // Stored rows the upsert keeps, then the rows it writes.
                 let (stored, written) = if let Some(columns) = partial_columns {
                     let combined = if old.num_rows() == 0 {
@@ -666,7 +705,6 @@ impl MergePlan {
                 } else {
                     written
                 };
-                inserted = incoming.num_rows() - matched;
                 let merged = if old.num_rows() == 0 {
                     vec![written]
                 } else {

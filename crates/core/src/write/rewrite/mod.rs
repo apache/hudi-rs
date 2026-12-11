@@ -56,6 +56,7 @@ use crate::write::metadata::is_column_stats_enabled;
 
 mod compaction;
 mod cow;
+pub(crate) mod handles;
 #[cfg(test)]
 mod lifecycle_tests;
 mod mor;
