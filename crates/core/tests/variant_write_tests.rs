@@ -123,15 +123,30 @@ async fn native_variant_append_round_trip() {
     }
 }
 
+/// Data-table instant files under `.hoodie`; the metadata table keeps its own.
+fn instant_files(base: &std::path::Path) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut dirs = vec![base.join(".hoodie")];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if path.is_dir() && name != "metadata" {
+                dirs.push(path);
+            } else if [".commit", ".requested", ".inflight"]
+                .iter()
+                .any(|suffix| name.ends_with(suffix))
+            {
+                found.push(name);
+            }
+        }
+    }
+    found
+}
+
 #[tokio::test]
 async fn invalid_variant_is_rejected_before_fencing() {
-    let temp = tempfile::tempdir().unwrap();
-    let mut table = Table::create(temp.path().to_str().unwrap())
-        .with_table_name("variants")
-        .with_record_key_fields(["id"])
-        .create()
-        .await
-        .unwrap();
+    use arrow_array::{MapArray, StringArray};
     let invalid = StructArray::from(vec![
         (
             Arc::new(Field::new("metadata", DataType::Binary, false)),
@@ -142,17 +157,50 @@ async fn invalid_variant_is_rejected_before_fencing() {
             Arc::new(BinaryArray::from_vec(vec![&[0]])) as ArrayRef,
         ),
     ]);
-    let field =
+    let variant =
         Field::new("v", invalid.data_type().clone(), false).with_extension_type(VariantType);
-    let schema = arrow_schema::Schema::new(vec![Field::new("id", DataType::Int32, false), field]);
-    let batch = RecordBatch::try_new(
-        Arc::new(schema),
-        vec![Arc::new(Int32Array::from(vec![1])), Arc::new(invalid)],
+    let entries = StructArray::from(vec![
+        (
+            Arc::new(Field::new("keys", DataType::Utf8, false)),
+            Arc::new(StringArray::from(vec!["k"])) as ArrayRef,
+        ),
+        (
+            Arc::new(variant.clone().with_name("values")),
+            Arc::new(invalid.clone()) as ArrayRef,
+        ),
+    ]);
+    let entries_field = Arc::new(Field::new("entries", entries.data_type().clone(), false));
+    let map = MapArray::try_new(
+        entries_field,
+        arrow_buffer::OffsetBuffer::new(vec![0, 1].into()),
+        entries,
+        None,
+        false,
     )
     .unwrap();
-    let err = table.append([batch]).await.unwrap_err();
-    assert!(err.to_string().contains("invalid Variant 'v'"), "{err}");
-    assert!(table.get_timeline().completed_commits.is_empty());
+    let in_map = Field::new("m", map.data_type().clone(), false);
+    let cases: [(Field, ArrayRef); 2] = [(variant, Arc::new(invalid)), (in_map, Arc::new(map))];
+    for (field, column) in cases {
+        let temp = tempfile::tempdir().unwrap();
+        let mut table = Table::create(temp.path().to_str().unwrap())
+            .with_table_name("variants")
+            .with_record_key_fields(["id"])
+            .create()
+            .await
+            .unwrap();
+        let name = field.name().clone();
+        let schema =
+            arrow_schema::Schema::new(vec![Field::new("id", DataType::Int32, false), field]);
+        let batch = RecordBatch::try_new(
+            Arc::new(schema),
+            vec![Arc::new(Int32Array::from(vec![1])), column],
+        )
+        .unwrap();
+        let err = table.append([batch]).await.unwrap_err();
+        assert!(err.to_string().contains("invalid Variant"), "{name}: {err}");
+        assert_eq!(instant_files(temp.path()), Vec::<String>::new(), "{name}");
+        assert!(table.get_timeline().completed_commits.is_empty());
+    }
 }
 
 #[tokio::test]
