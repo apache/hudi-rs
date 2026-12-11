@@ -1549,6 +1549,69 @@ async fn test_cow_event_time_upsert_merges_only_touched_keys() {
 }
 
 #[tokio::test]
+async fn test_cow_upsert_natural_delete_applies_and_stale_upsert_skips_rewrite() {
+    let dir = tempdir().unwrap();
+    let mut table = Table::create(dir.path().to_str().unwrap())
+        .with_table_name("natural_delete")
+        .with_record_key_fields(["id"])
+        .with_ordering_fields(["event_time"])
+        .create()
+        .await
+        .unwrap();
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Utf8, false),
+        Field::new("value", DataType::Int64, false),
+        Field::new("event_time", DataType::Int64, true),
+        Field::new("_hoodie_is_deleted", DataType::Boolean, false),
+    ]));
+    let mutation =
+        |ids: Vec<&str>, values: Vec<i64>, times: Vec<Option<i64>>, deletes: Vec<bool>| {
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(StringArray::from(ids)),
+                    Arc::new(Int64Array::from(values)),
+                    Arc::new(Int64Array::from(times)),
+                    Arc::new(BooleanArray::from(deletes)),
+                ],
+            )
+            .unwrap()
+        };
+    table
+        .upsert([mutation(
+            vec!["a", "b"],
+            vec![10, 20],
+            vec![Some(100); 2],
+            vec![false; 2],
+        )])
+        .await
+        .unwrap();
+    let options = ReadOptions::new();
+    let original = table.get_file_slices(&options).await.unwrap();
+
+    let stale = table
+        .upsert([mutation(vec!["b"], vec![99], vec![Some(50)], vec![false])])
+        .await
+        .unwrap();
+    assert_eq!(stale.num_writes, 0);
+    let after_stale = table.get_file_slices(&options).await.unwrap();
+    assert_eq!(after_stale.len(), original.len());
+    assert_eq!(after_stale[0].base_file, original[0].base_file);
+
+    let deleted = table
+        .upsert([mutation(vec!["a"], vec![0], vec![None], vec![true])])
+        .await
+        .unwrap();
+    assert_eq!(deleted.num_deletes, 1);
+    let rows = table.read(&options).await.unwrap();
+    assert_eq!(
+        ordered_flagged_rows(&rows),
+        vec![("b".to_string(), 20, 100, false)]
+    );
+}
+
+#[tokio::test]
 async fn test_merge_on_read_writes_parquet_logs_and_merges_snapshot() {
     let dir = tempdir().unwrap();
     let base_uri = dir.path().to_str().unwrap();
