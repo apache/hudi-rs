@@ -27,6 +27,7 @@ use object_store::path::Path;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
 use super::*;
+use crate::file_group::log_file::BlockType;
 use crate::file_group::log_file::log_block::LogBlockContent;
 use crate::file_group::log_file::reader::LogFileReader;
 use crate::timeline::selector::InstantRange;
@@ -155,6 +156,40 @@ async fn test_create_stages_only_the_marked_file_and_never_overwrites() -> Resul
     let mut retry = create(&store, FIRST).build()?;
     retry.write(&rows).await?;
     assert!(retry.close().await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_create_counts_and_skips_deletes_for_new_groups() -> Result<()> {
+    let store = Arc::new(InMemory::new());
+    let key_only = batch(&["key-only"], &[None], &[None], &[true]).project(&[0, 3])?;
+    let mut handle = create(&store, FIRST).build()?;
+    let path = handle.path().to_owned();
+    handle.write(&key_only).await?;
+    handle
+        .write(&batch(
+            &["put", "skip"],
+            &[Some(42), None],
+            &[Some(2), None],
+            &[false, true],
+        ))
+        .await?;
+    let status = handle.close().await?;
+    assert_eq!(status.stat().num_writes, Some(1));
+    assert_eq!(status.stat().num_inserts, Some(1));
+    assert_eq!(status.stat().num_deletes, Some(2));
+    let rows = read_base(&store, &path).await?;
+    assert_eq!(rows.num_rows(), 1);
+    assert_eq!(string_column(&rows, "_hoodie_record_key")?.value(0), "put");
+
+    let mut handle = create(&store, SECOND).build()?;
+    let path = handle.path().to_owned();
+    handle.write(&key_only).await?;
+    let status = handle.close().await?;
+    assert_eq!(status.stat().num_writes, Some(0));
+    assert_eq!(status.stat().num_inserts, Some(0));
+    assert_eq!(status.stat().num_deletes, Some(1));
+    assert_eq!(read_base(&store, &path).await?.num_rows(), 0);
     Ok(())
 }
 
@@ -333,6 +368,99 @@ async fn test_append_coalesces_batches_and_preserves_ordered_tombstones() -> Res
 }
 
 #[tokio::test]
+async fn test_append_reads_back_against_mor_base() -> Result<()> {
+    let store = Arc::new(InMemory::new());
+    let mut base = create(&store, FIRST).with_resolved_options(MOR).build()?;
+    let base_path = base.path().to_owned();
+    let physical_schema = base.staged.physical_schema();
+    base.write(&batch(
+        &["natural", "stale-delete", "stale-upsert"],
+        &[Some(10), Some(20), Some(30)],
+        &[Some(5); 3],
+        &[false; 3],
+    ))
+    .await?;
+    base.close().await?;
+
+    let mut append = group(AppendHandle::builder(URI), &store)
+        .with_instant_time(SECOND)
+        .with_log_version(1)
+        .with_resolved_options(MOR)
+        .with_file_slice(Some(&base_path), &[])
+        .build()?;
+    let log_path = append.path().to_owned();
+    append
+        .write(&batch(
+            &["natural", "stale-delete", "stale-upsert", "fresh"],
+            &[None, None, Some(300), Some(40)],
+            &[None, Some(4), Some(4), Some(6)],
+            &[true, true, false, false],
+        ))
+        .await?;
+    let status = append.close().await?;
+    assert_eq!(status.stat().num_inserts, Some(0));
+    assert_eq!(status.stat().num_update_writes, Some(2));
+    assert_eq!(status.stat().num_deletes, Some(2));
+
+    let reader = FileGroupReader::builder(URI)
+        .with_object_store(store)
+        .with_resolved_options(
+            MOR.into_iter()
+                .chain([("hoodie.timeline.layout.version", "2")]),
+        )
+        .with_data_schema(physical_schema)
+        .build()?;
+    let rows = reader
+        .read_file_slice_from_paths(&base_path, [&log_path], &ReadOptions::new())
+        .await?;
+    let keys = string_column(&rows, "_hoodie_record_key")?;
+    let values = rows
+        .column_by_name("value")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+    let mut actual: Vec<_> = keys.iter().zip(values.iter()).collect();
+    actual.sort_unstable();
+    assert_eq!(
+        actual,
+        [
+            (Some("fresh"), Some(40)),
+            (Some("stale-delete"), Some(20)),
+            (Some("stale-upsert"), Some(30)),
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_append_accepts_a_slice_newer_than_its_delta_instant() -> Result<()> {
+    let store = Arc::new(InMemory::new());
+    let base_path = format!("p=1/group-0_0-1-0_{SECOND}.parquet");
+    let log_path = format!("p=1/.group-0_{SECOND}.log.1_0-1-0");
+    let mut append = group(AppendHandle::builder(URI), &store)
+        .with_instant_time(FIRST)
+        .with_log_version(1)
+        .with_resolved_options(MOR)
+        .with_file_slice(Some(&base_path), &[&log_path])
+        .build()?;
+    assert_eq!(append.path(), format!("p=1/.group-0_{FIRST}.log.1_0-1-0"));
+    append
+        .write(&batch(&["put"], &[Some(3)], &[Some(4)], &[false]))
+        .await?;
+    let status = append.close().await?;
+    assert_eq!(status.stat().num_inserts, Some(0));
+    assert_eq!(status.stat().num_update_writes, Some(1));
+    assert!(
+        merge(&store, &base_path)
+            .with_instant_time(FIRST)
+            .build()
+            .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_cow_event_time_stale_delete_is_a_noop() -> Result<()> {
     let store = Arc::new(InMemory::new());
     let mut original = create(&store, FIRST).build()?;
@@ -342,16 +470,42 @@ async fn test_cow_event_time_stale_delete_is_a_noop() -> Result<()> {
         .await?;
     original.close().await?;
 
+    let options = OPTIONS.into_iter().chain([
+        ("hoodie.record.merge.mode", "EVENT_TIME_ORDERING"),
+        ("hoodie.table.ordering.fields", "time"),
+    ]);
     let mut rewrite = merge(&store, &path)
-        .with_resolved_options(OPTIONS.into_iter().chain([
-            ("hoodie.record.merge.mode", "EVENT_TIME_ORDERING"),
-            ("hoodie.table.ordering.fields", "time"),
-        ]))
+        .with_resolved_options(options.clone())
         .build()?;
     rewrite
         .write(&batch(&["a"], &[None], &[Some(19)], &[true]))
         .await?;
     assert!(rewrite.close().await?.is_none());
+
+    let mut rewrite = merge(&store, &path)
+        .with_resolved_options(options)
+        .build()?;
+    let out = rewrite.path().to_owned();
+    rewrite
+        .write(&batch(
+            &["a", "missing", "new"],
+            &[Some(9), None, Some(5)],
+            &[Some(19), None, Some(1)],
+            &[false, true, false],
+        ))
+        .await?;
+    let status = rewrite.close().await?.unwrap();
+    assert_eq!(status.stat().num_update_writes, Some(0));
+    assert_eq!(status.stat().num_deletes, Some(0));
+    assert_eq!(status.stat().num_inserts, Some(1));
+    let rows = read_base(&store, &out).await?;
+    let values = rows
+        .column_by_name("value")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+    assert_eq!(values.values().as_ref(), &[3, 5]);
     Ok(())
 }
 
@@ -393,6 +547,9 @@ async fn test_invalid_input_cannot_publish_an_earlier_valid_batch() -> Result<()
     for option in [
         ("hoodie.populate.meta.fields", "false"),
         ("hoodie.allow.operation.metadata.field", "true"),
+        ("hoodie.metadata.streaming.write.enabled", "true"),
+        ("hoodie.schema.on.read.enable", "true"),
+        ("hoodie.table.cdc.enabled", "true"),
         ("hoodie.record.merge.mode", "CUSTOM"),
         ("hoodie.record.merger.impls", "EngineMerger"),
         ("hoodie.table.partial.update.mode", "KEEP_VALUES"),
@@ -405,6 +562,24 @@ async fn test_invalid_input_cannot_publish_an_earlier_valid_batch() -> Result<()
                 .is_err(),
             "{option:?}"
         );
+    }
+    for (field, marker) in [
+        (
+            "hoodie.payload.delete.field",
+            "hoodie.payload.delete.marker",
+        ),
+        (
+            "hoodie.record.merge.property.hoodie.payload.delete.field",
+            "hoodie.record.merge.property.hoodie.payload.delete.marker",
+        ),
+    ] {
+        let result = create(&store, FIRST)
+            .with_resolved_options(OPTIONS.into_iter().chain([(field, "op"), (marker, "D")]))
+            .build();
+        assert!(matches!(
+            result,
+            Err(CoreError::Unsupported(message)) if message.contains("custom delete marker")
+        ));
     }
     Ok(())
 }

@@ -17,8 +17,6 @@
  * under the License.
  */
 
-use std::collections::HashMap;
-
 use apache_avro::types::Value;
 use arrow_array::cast::AsArray;
 use arrow_array::types::*;
@@ -27,51 +25,11 @@ use arrow_schema::{DataType, TimeUnit};
 
 use super::{DELETE_FIELD, write_error};
 use crate::Result;
-use crate::file_group::reader_v2::record_context::RecordContext;
 use crate::metadata::meta_field::MetaField;
 use crate::schema::delete::avro_schema_for_delete_record_list;
 use crate::util::arrow::nested_column;
 use crate::write::frame_delete_log_block;
-use crate::write::rewrite::rows::{delete_marker_rows, string_column};
-
-/// Select winners in input order. Java takes the newer row on a tie, or
-/// whenever either version is a delete with natural (commit-time) ordering.
-pub(in crate::write::rewrite) fn winning_rows(
-    batch: &RecordBatch,
-    fields: &[String],
-) -> Result<Vec<u32>> {
-    u32::try_from(batch.num_rows())
-        .map_err(|_| write_error("too many rows for one file-group merge"))?;
-    let keys = string_column(batch, MetaField::RecordKey.as_ref())?;
-    let markers = delete_marker_rows(batch);
-    let ctx = RecordContext {
-        ordering_field_names: fields.to_vec(),
-        ..Default::default()
-    };
-    let orderings = ctx.get_ordering_values(batch)?;
-    if !fields.is_empty() && orderings.is_none() {
-        return Err(write_error(format!(
-            "invalid event-time ordering columns: {fields:?}"
-        )));
-    }
-    let mut winners = HashMap::with_capacity(batch.num_rows());
-    for (row, key) in keys.iter().flatten().enumerate() {
-        let winner = winners.entry(key).or_insert(row);
-        if let Some(orderings) = &orderings
-            && let (Some(new), Some(old)) = (&orderings[row], &orderings[*winner])
-        {
-            let natural_delete =
-                (markers[row] && new.is_default()) || (markers[*winner] && old.is_default());
-            if !natural_delete && new.is_same_class(old) && new < old {
-                continue;
-            }
-        }
-        *winner = row;
-    }
-    let mut rows: Vec<u32> = winners.into_values().map(|row| row as u32).collect();
-    rows.sort_unstable();
-    Ok(rows)
-}
+use crate::write::rewrite::rows::string_column;
 
 pub(super) fn delete_block(
     batch: &RecordBatch,

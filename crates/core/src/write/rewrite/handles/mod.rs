@@ -24,7 +24,7 @@ mod ordering;
 
 pub use builder::WriteHandleBuilder;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -32,25 +32,23 @@ use arrow_array::{
     Array, BooleanArray, RecordBatch, RecordBatchOptions, StringArray, new_null_array,
 };
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use arrow_select::filter::filter_record_batch;
 
 use self::ordering::delete_block;
-pub(super) use self::ordering::winning_rows;
 use super::cow::{GroupOp, MergeCtx, MergePlan};
-use super::rows::{delete_marker_rows, string_column, take_batch};
+use super::rows::{delete_marker_rows, string_column, take_batch, winning_rows};
 use crate::Result;
 use crate::config::HudiConfigs;
 use crate::error::CoreError;
 use crate::file_group::base_file::BaseFile;
 use crate::file_group::file_slice::FileSlice;
-use crate::file_group::log_file::writer::LogFileWriter;
-use crate::file_group::log_file::{BlockMetadataKey, BlockType};
 use crate::file_group::reader::FileGroupReader;
 use crate::metadata::commit::HoodieWriteStat;
 use crate::metadata::meta_field::MetaField;
 use crate::storage::Storage;
 use crate::table::ReadOptions;
 use crate::write::append::{arrow_schema_to_avro_json, with_meta_columns};
-use crate::write::file::{base_file_bloom_filter_config, encode_parquet, parquet_writer_props};
+use crate::write::file::{base_file_bloom_filter_config, parquet_writer_props};
 use crate::write::{ParquetFileWriter, align_batch_to_schema};
 
 const DELETE_FIELD: &str = "_hoodie_is_deleted";
@@ -90,6 +88,12 @@ struct StagedWrite {
 }
 
 impl StagedWrite {
+    fn base_writer(&self) -> Result<ParquetFileWriter> {
+        ParquetFileWriter::for_base_file(self.physical_schema())
+            .with_resolved_options(self.configs.as_options())
+            .build()
+    }
+
     fn physical_schema(&self) -> SchemaRef {
         let mut fields = MetaField::schema().fields().to_vec();
         fields.extend(self.schema.fields().iter().cloned());
@@ -144,11 +148,7 @@ impl StagedWrite {
             .transpose()?;
         let rows = batch.num_rows();
         let deleted = |row| marker.is_some_and(|a| !a.is_null(row) && a.value(row));
-        let has_deletes = (0..rows).any(deleted);
         let has_data = (0..rows).any(|row| !deleted(row));
-        if !mutations && has_deletes {
-            return Err(write_error("CreateHandle accepts inserts only"));
-        }
 
         let mut fields = Vec::with_capacity(self.schema.fields().len() + 1);
         let mut arrays = Vec::with_capacity(fields.capacity());
@@ -345,6 +345,7 @@ fn invalid_handle() -> CoreError {
 pub struct CreateHandle {
     staged: StagedWrite,
     writer: Option<ParquetFileWriter>,
+    deletes: i64,
 }
 
 impl CreateHandle {
@@ -354,12 +355,11 @@ impl CreateHandle {
     }
 
     fn new(staged: StagedWrite) -> Result<Self> {
-        let writer = ParquetFileWriter::for_base_file(staged.physical_schema())
-            .with_resolved_options(staged.configs.as_options())
-            .build()?;
+        let writer = staged.base_writer()?;
         Ok(Self {
             staged,
             writer: Some(writer),
+            deletes: 0,
         })
     }
 
@@ -375,20 +375,37 @@ impl CreateHandle {
             .is_some_and(|writer| writer.estimated_size() < self.staged.limit)
     }
 
-    /// Add a batch of inserts with precomputed UTF-8 record keys.
+    /// Add rows with precomputed UTF-8 record keys. Delete-marked rows are
+    /// counted and skipped.
     ///
     /// # Errors
     /// Invalid input or an encoding error invalidates the handle.
     pub async fn write(&mut self, batch: &RecordBatch) -> Result<()> {
         let mut writer = self.writer.take().ok_or_else(invalid_handle)?;
-        let batch = self.staged.prepare(batch, false, &self.staged.file_name)?;
+        let markers = batch
+            .column_by_name(DELETE_FIELD)
+            .and_then(|array| array.as_any().downcast_ref::<BooleanArray>());
+        let deletes = markers.map_or(0, BooleanArray::true_count);
+        let batch = self
+            .staged
+            .prepare(batch, deletes > 0, &self.staged.file_name)?;
+        let batch = if let Some(markers) = markers.filter(|_| deletes > 0) {
+            let keep = BooleanArray::from_iter(markers.iter().map(|value| value != Some(true)));
+            self.staged
+                .output_batch(&filter_record_batch(&batch, &keep)?)?
+        } else {
+            batch
+        };
         let writer = tokio::task::spawn_blocking(move || {
-            writer.write(&batch)?;
+            if batch.num_rows() > 0 {
+                writer.write(&batch)?;
+            }
             Ok::<_, CoreError>(writer)
         })
         .await
         .map_err(|e| write_error(format!("create encoding task failed: {e}")))??;
         self.writer = Some(writer);
+        self.deletes += deletes as i64;
         Ok(())
     }
 
@@ -398,7 +415,8 @@ impl CreateHandle {
     /// Returns an error for an empty or invalid handle, an existing output path, or an I/O failure.
     pub async fn close(self) -> Result<WriteStatus> {
         let writer = self.writer.ok_or_else(invalid_handle)?;
-        let encoded = tokio::task::spawn_blocking(move || writer.finish())
+        let deletes = self.deletes;
+        let encoded = tokio::task::spawn_blocking(move || writer.finish_parquet(deletes == 0))
             .await
             .map_err(|e| write_error(format!("create footer task failed: {e}")))??;
         let rows = encoded.num_records() as i64;
@@ -408,7 +426,7 @@ impl CreateHandle {
         stat.num_writes = Some(rows);
         stat.num_inserts = Some(rows);
         stat.num_update_writes = Some(0);
-        stat.num_deletes = Some(0);
+        stat.num_deletes = Some(deletes);
         Ok(WriteStatus { stat })
     }
 }
@@ -555,7 +573,7 @@ impl MergeHandle {
                 },
                 prev_commit: base.commit_timestamp.clone(),
             };
-            plan.merge_staged(ctx, old, &ordering)
+            plan.merge(ctx, old)
         })
         .await
         .map_err(|e| write_error(format!("staged merge task failed: {e}")))??;
@@ -566,13 +584,15 @@ impl MergeHandle {
             .iter()
             .map(|batch| staged.output_batch(batch))
             .collect::<Result<Vec<_>>>()?;
-        let encoded = encode_parquet(
-            parquet_writer_props(&staged.configs),
-            base_file_bloom_filter_config(&staged.configs),
-            batches,
-            false,
-        )
-        .await?;
+        let mut writer = staged.base_writer()?;
+        let encoded = tokio::task::spawn_blocking(move || {
+            for batch in batches {
+                writer.write(&batch)?;
+            }
+            writer.finish_parquet(false)
+        })
+        .await
+        .map_err(|e| write_error(format!("merge encoding task failed: {e}")))??;
         let mut stat = staged.put(encoded.into_bytes()).await?;
         if let Some(base) = staged.base {
             stat.prev_base_file = Some(base.file_name());
@@ -688,10 +708,10 @@ impl AppendHandle {
         let staged = self.staged;
         let ordering = staged.ordering.clone();
         let (batch, data, deletes) = tokio::task::spawn_blocking(move || {
-            let batch = take_batch(&batch, &winning_rows(&batch, &ordering)?)?;
             let markers = delete_marker_rows(&batch);
-            let (deletes, data): (Vec<_>, Vec<_>) =
-                (0..batch.num_rows() as u32).partition(|row| markers[*row as usize]);
+            let (deletes, data): (Vec<_>, Vec<_>) = winning_rows(&batch, &ordering)?
+                .into_iter()
+                .partition(|row| markers[*row as usize]);
             Ok::<_, CoreError>((batch, data, deletes))
         })
         .await
@@ -700,21 +720,18 @@ impl AppendHandle {
         if !data.is_empty() {
             let batch = staged.output_batch(&take_batch(&batch, &data)?)?;
             let schema = arrow_schema_to_avro_json(batch.schema().as_ref())?;
-            let encoded = encode_parquet(
-                parquet_writer_props(&staged.configs),
-                None,
-                vec![batch],
-                false,
-            )
-            .await?;
-            bytes = LogFileWriter::write_log_block(
-                BlockType::ParquetData,
-                HashMap::from([
-                    (BlockMetadataKey::InstantTime, staged.instant.clone()),
-                    (BlockMetadataKey::Schema, schema),
-                ]),
-                encoded.bytes(),
-            );
+            let mut writer = ParquetFileWriter::for_log_block(batch.schema())
+                .with_resolved_options(staged.configs.as_options())
+                .build()?;
+            let encoded = tokio::task::spawn_blocking(move || {
+                writer.write(&batch)?;
+                writer.finish()
+            })
+            .await
+            .map_err(|e| write_error(format!("append encoding task failed: {e}")))??;
+            bytes = encoded
+                .into_log_block(&staged.instant, &schema)
+                .into_bytes();
         }
         if !deletes.is_empty() {
             bytes.extend(delete_block(

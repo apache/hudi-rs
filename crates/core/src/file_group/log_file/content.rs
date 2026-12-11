@@ -1935,6 +1935,42 @@ mod tests {
         assert_eq!(out.value(1), 3000);
     }
 
+    #[test]
+    fn test_unwrap_ordering_values_mixes_default_int_with_longs() {
+        use arrow_array::{Int32Array, Int64Array, UnionArray};
+        use arrow_buffer::ScalarBuffer;
+        use arrow_schema::UnionFields;
+
+        let wrap = |value: ArrayRef| {
+            Arc::new(StructArray::new(
+                vec![Field::new("value", value.data_type().clone(), false)].into(),
+                vec![value],
+                None,
+            )) as ArrayRef
+        };
+        let ints = wrap(Arc::new(Int32Array::from(vec![0])));
+        let longs = wrap(Arc::new(Int64Array::from(vec![7, 0])));
+        let fields = UnionFields::try_new(
+            [2, 3],
+            [
+                Field::new("IntWrapper", ints.data_type().clone(), false),
+                Field::new("LongWrapper", longs.data_type().clone(), false),
+            ],
+        )
+        .unwrap();
+        let union = UnionArray::try_new(
+            fields,
+            ScalarBuffer::from(vec![3i8, 2, 3]),
+            Some(ScalarBuffer::from(vec![0i32, 0, 1])),
+            vec![ints, longs],
+        )
+        .unwrap();
+
+        let values = unwrap_ordering_values(&(Arc::new(union) as ArrayRef)).unwrap();
+        let values = values.as_any().downcast_ref::<Int64Array>().unwrap();
+        assert_eq!(values.iter().collect::<Vec<_>>(), [Some(7), None, Some(0)]);
+    }
+
     /// A block writes one ordering type. Two in the same block cannot both
     /// become one column, so it is rejected rather than silently reduced to
     /// whichever branch came first.

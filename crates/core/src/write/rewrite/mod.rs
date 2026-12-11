@@ -32,14 +32,12 @@ use crate::config::table::HudiTableConfig::{OrderingFields, RecordMergeStrategy}
 use crate::error::CoreError;
 use crate::expr::ExprOperator;
 use crate::expr::filter::{Filter, filters_to_row_mask, validate_fields_against_schemas};
-use crate::file_group::record_batches::RecordBatches;
 use crate::index::{HoodieIndex, HoodieKey, is_record_index_enabled};
 use crate::keygen::encodes_single_key_field_name;
 use crate::keygen::record_key::{
     configured_record_key_fields, record_keys_for_batch, render_key_field,
 };
 use crate::merge::RecordMergeStrategyValue;
-use crate::merge::record_merger::RecordMerger;
 use crate::metadata::commit::HoodieWriteStat;
 use crate::metadata::meta_field::MetaField;
 use crate::metadata::table::encode::RecordIndexEntry;

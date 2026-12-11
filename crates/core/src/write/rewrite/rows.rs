@@ -20,55 +20,43 @@
 //! Row and batch helpers shared by the copy-on-write and merge-on-read paths.
 
 use super::*;
+use crate::file_group::reader_v2::record_context::RecordContext;
+use crate::file_group::reader_v2::record_merger::should_keep_newer_ordering;
 
-/// The `candidates` of `combined` that survive an event-time merge, sorted.
-///
-/// Only the candidates go through the merger, since it collapses every repeated
-/// key; rows left out are the caller's to keep or drop.
-pub(super) fn merge_with_event_time(
-    hudi_configs: std::sync::Arc<crate::config::HudiConfigs>,
-    combined: &RecordBatch,
-    candidates: Vec<u32>,
-) -> Result<Vec<u32>> {
-    let candidate_rows = take_batch(combined, &candidates)?;
-    let merger = RecordMerger::new(combined.schema(), hudi_configs);
-    let merged = merger.merge_record_batches(RecordBatches::new_with_data_batches([
-        candidate_rows.clone(),
-    ]))?;
-    let mut selected: Vec<u32> = selected_indices_for_merged(&candidate_rows, &merged)?
-        .into_iter()
-        .map(|index| candidates[index as usize])
-        .collect();
-    selected.sort_unstable();
-    Ok(selected)
-}
-
-pub(super) fn selected_indices_for_merged(
-    combined: &RecordBatch,
-    merged: &RecordBatch,
-) -> Result<Vec<u32>> {
-    let combined_keys = string_column(combined, MetaField::RecordKey.as_ref())?;
-    let combined_seqnos = string_column(combined, MetaField::CommitSeqno.as_ref())?;
-    let mut source_indices = HashMap::with_capacity(combined.num_rows());
-    for index in 0..combined.num_rows() {
-        let key = combined_keys.value(index);
-        let seqno = combined_seqnos.value(index);
-        source_indices.insert((key, seqno), index as u32);
+/// Select winners in input order. Java takes the newer row on a tie, or
+/// whenever either version is a delete with natural (commit-time) ordering.
+pub(super) fn winning_rows(batch: &RecordBatch, fields: &[String]) -> Result<Vec<u32>> {
+    u32::try_from(batch.num_rows())
+        .map_err(|_| CoreError::Write("too many rows for one file-group merge".into()))?;
+    let keys = string_column(batch, MetaField::RecordKey.as_ref())?;
+    let markers = delete_marker_rows(batch);
+    let ctx = RecordContext {
+        ordering_field_names: fields.to_vec(),
+        ..Default::default()
+    };
+    let orderings = ctx.get_ordering_values(batch)?;
+    if !fields.is_empty() && orderings.is_none() {
+        return Err(CoreError::Write(format!(
+            "invalid event-time ordering columns: {fields:?}"
+        )));
     }
-
-    let merged_keys = string_column(merged, MetaField::RecordKey.as_ref())?;
-    let merged_seqnos = string_column(merged, MetaField::CommitSeqno.as_ref())?;
-    (0..merged.num_rows())
-        .map(|index| {
-            let key = merged_keys.value(index);
-            let seqno = merged_seqnos.value(index);
-            source_indices.get(&(key, seqno)).copied().ok_or_else(|| {
-                CoreError::Write(format!(
-                    "event-time merger returned unknown record '{key}' with commit sequence '{seqno}'"
-                ))
-            })
-        })
-        .collect()
+    let mut winners: HashMap<_, _, foldhash::fast::RandomState> =
+        HashMap::with_capacity_and_hasher(batch.num_rows(), Default::default());
+    for (row, key) in keys.iter().flatten().enumerate() {
+        let winner = winners.entry(key).or_insert(row);
+        if let Some(orderings) = &orderings
+            && !should_keep_newer_ordering(
+                (markers[*winner], orderings[*winner].as_ref()),
+                (markers[row], orderings[row].as_ref()),
+            )
+        {
+            continue;
+        }
+        *winner = row;
+    }
+    let mut rows: Vec<u32> = winners.into_values().map(|row| row as u32).collect();
+    rows.sort_unstable();
+    Ok(rows)
 }
 
 /// Load only the file groups holding rows that match `filter`, with per-row
@@ -670,7 +658,6 @@ pub(super) async fn resolve_partial_moves(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::HudiConfigs;
     use arrow::array::Int64Array;
     use arrow_schema::{DataType, Field, Schema};
     use std::sync::Arc;
@@ -700,45 +687,8 @@ mod tests {
         .unwrap()
     }
 
-    /// The selection over every row of the group, sorted into `combined` order.
-    fn full_merge(configs: Arc<HudiConfigs>, combined: &RecordBatch) -> Vec<u32> {
-        let merged = RecordMerger::new(combined.schema(), configs)
-            .merge_record_batches(RecordBatches::new_with_data_batches([combined.clone()]))
-            .unwrap();
-        let mut selected = selected_indices_for_merged(combined, &merged).unwrap();
-        selected.sort_unstable();
-        selected
-    }
-
-    #[test]
-    fn test_selected_indices_for_merged_uses_both_columns_and_last_duplicate() -> Result<()> {
-        // Each column alone is ambiguous: both the key and the sequence number repeat.
-        let record_keys: ArrayRef = Arc::new(StringArray::from(vec!["a", "a", "b"]));
-        let commit_seqnos: ArrayRef = Arc::new(StringArray::from(vec![
-            "001_0-0-0",
-            "002_0-1-0",
-            "001_0-0-0",
-        ]));
-        let rows = RecordBatch::try_from_iter([
-            (MetaField::RecordKey.as_ref(), record_keys),
-            (MetaField::CommitSeqno.as_ref(), commit_seqnos),
-        ])?;
-        let candidates = take_batch(&rows, &[0, 1, 0, 2])?;
-        let merged = take_batch(&rows, &[2, 0, 1])?;
-
-        assert_eq!(
-            selected_indices_for_merged(&candidates, &merged)?,
-            vec![3, 2, 1]
-        );
-        Ok(())
-    }
-
     #[test]
     fn test_merge_with_event_time_merges_only_the_candidates() {
-        let configs = Arc::new(HudiConfigs::new([
-            (RecordMergeStrategy, "OVERWRITE_WITH_LATEST".to_string()),
-            (OrderingFields, "ts".to_string()),
-        ]));
         // Incoming: lower (a), equal (b) and higher (c) ordering than stored,
         // two versions of d, and a new key f twice; e is untouched.
         let incoming = [
@@ -769,15 +719,18 @@ mod tests {
             let candidates = touched
                 .into_iter()
                 .chain(num_old..combined.num_rows() as u32)
-                .collect();
-            let mut selected =
-                merge_with_event_time(configs.clone(), &combined, candidates).unwrap();
+                .collect::<Vec<_>>();
+            let mut selected: Vec<_> =
+                winning_rows(&take_batch(&combined, &candidates).unwrap(), &["ts".into()])
+                    .unwrap()
+                    .into_iter()
+                    .map(|row| candidates[row as usize])
+                    .collect();
             selected.extend(untouched);
             selected.sort_unstable();
             if num_old == 5 {
                 // e and a stored; b, c, the later d and the later f incoming.
                 assert_eq!(selected, vec![0, 1, 6, 7, 9, 11]);
-                assert_eq!(selected, full_merge(configs.clone(), &combined));
             } else {
                 // Both stored e rows stay; the later stored a wins over both.
                 assert_eq!(selected, vec![0, 5, 6, 8, 9, 11, 13]);

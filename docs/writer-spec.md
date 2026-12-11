@@ -37,8 +37,8 @@ and later upserts without targets write the affected file groups unshredded.
 # Staged file-group write handles
 
 Write handles stage files for engines that plan and commit Hudi writes. Each handle stages at most one file at an externally managed
-instant. Create uses the Parquet writer, merge reuses the COW rewrite, and append
-uses the existing data and delete block encoders. Runnable examples are in
+instant. All three handles use the Parquet writer. Merge reuses the COW rewrite,
+and append uses the existing log block framing. Runnable examples are in
 [the Rust API documentation](../crates/core/src/write/rewrite/handles/mod.rs).
 
 | Handle | Output | Flink operations |
@@ -69,15 +69,17 @@ uses the existing data and delete block encoders. Runnable examples are in
   `hoodie.populate.meta.fields=true`. They reject
   `hoodie.allow.operation.metadata.field=true`, custom merge modes
   (`hoodie.record.merge.mode=CUSTOM` or a nonempty `hoodie.record.merger.impls`),
-  tables with `hoodie.table.partial.update.mode` set, and tables with supplemental CDC enabled.
+  custom delete markers, `hoodie.table.partial.update.mode`,
+  `hoodie.metadata.streaming.write.enabled=true`,
+  `hoodie.schema.on.read.enable=true`, and supplemental CDC.
 - `write(&RecordBatch).await` accepts rows already routed to the file group.
   The caller supplies a UTF-8 `_hoodie_record_key` column. The handle fills
   `_hoodie_partition_path` from `with_partition_path` and rejects a supplied
   partition column if any value disagrees. The handles populate the remaining
   Hudi metadata fields. For a COW merge, untouched rows keep their original
   commit time and sequence number.
-- For merge and append, a Boolean `_hoodie_is_deleted` column marks deletes
-  in the same batch as upserts. Missing, null, or false means upsert. Delete
+- A Boolean `_hoodie_is_deleted` column marks deletes in the same batch
+  as upserts. Missing, null, or false means upsert. Delete
   rows carry the key and any fields needed for ordering. If the table data
   schema declares this column, it remains part of the data schema.
   Otherwise it is a control column and is removed from rows written to base
@@ -100,7 +102,10 @@ uses the existing data and delete block encoders. Runnable examples are in
 
 A create handle takes inserts for a new file group and writes a base file with
 the table's Parquet options and Bloom footer settings. It uses the supplied
-write token as-is. An overwrite with no replacement rows needs no create handle.
+write token as-is. Delete-marked rows, including key-only deletes for fresh
+buckets, are skipped and counted in `numDeletes`. A delete-only flush produces
+an empty Parquet file with delete counts. An overwrite with no replacement
+rows needs no create handle.
 
 ## Merge
 
@@ -126,7 +131,9 @@ Deleting the last row is a rewrite and produces a status.
 ## Append
 
 An append handle can open a new log file from a base-and-log slice, a
-log-only slice, or without a slice for a new file group. The caller supplies
+log-only slice, or without a slice for a new file group. A supplied slice can
+have a base instant later than the delta instant, as with concurrent compaction.
+The caller supplies
 the log version and advances it when rolling over within the same instant.
 Data blocks use Parquet. The caller chooses a create handle for inserts that
 must land in a base file.

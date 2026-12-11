@@ -30,10 +30,12 @@ use crate::Result;
 use crate::config::HudiConfigs;
 use crate::config::table::{BaseFileFormatValue, HudiTableConfig, TableTypeValue};
 use crate::error::CoreError;
+use crate::file_group::reader_v2::delete_context::DeleteContext;
 use crate::file_group::{base_file::BaseFile, log_file::LogFile};
 use crate::metadata::meta_field::MetaField;
 use crate::storage::Storage;
 use crate::timeline::util::parse_timeline_format;
+use crate::write::file::max_parquet_file_size;
 use crate::write::keygen::relative_data_path;
 use crate::write::rewrite::validate::{event_time_ordering_fields, validate_merge_options};
 
@@ -194,21 +196,29 @@ impl<H> WriteHandleBuilder<H> {
             ));
         }
         validate_merge_options(&self.options)?;
-        if let Some(value) = self.options.get("hoodie.allow.operation.metadata.field") {
-            match value.to_ascii_lowercase().as_str() {
-                "false" => {}
-                "true" => {
-                    return Err(CoreError::Unsupported(
-                        "staged writes do not support hoodie.allow.operation.metadata.field=true"
-                            .into(),
-                    ));
-                }
-                _ => {
-                    return Err(CoreError::InvalidValue(format!(
-                        "invalid hoodie.allow.operation.metadata.field '{value}'"
-                    )));
+        for key in [
+            "hoodie.allow.operation.metadata.field",
+            "hoodie.metadata.streaming.write.enabled",
+            "hoodie.schema.on.read.enable",
+        ] {
+            if let Some(value) = self.options.get(key) {
+                match value.to_ascii_lowercase().as_str() {
+                    "false" => {}
+                    "true" => {
+                        return Err(CoreError::Unsupported(format!(
+                            "staged writes do not support {key}=true"
+                        )));
+                    }
+                    _ => {
+                        return Err(CoreError::InvalidValue(format!("invalid {key} '{value}'")));
+                    }
                 }
             }
+        }
+        if let Some((field, _)) = DeleteContext::get_custom_delete_marker(&self.options) {
+            return Err(CoreError::Unsupported(format!(
+                "staged writes do not support custom delete marker field '{field}'"
+            )));
         }
         if self
             .options
@@ -249,9 +259,7 @@ impl<H> WriteHandleBuilder<H> {
             }
         }
 
-        let (base, logs) = self
-            .slice
-            .parse(&self.partition, &self.file_id, &self.instant)?;
+        let (base, logs) = self.slice.parse(&self.partition, &self.file_id)?;
         let file_name = match kind {
             HandleKind::Create => {
                 format!("{}_{}_{}.parquet", self.file_id, self.token, self.instant)
@@ -265,6 +273,12 @@ impl<H> WriteHandleBuilder<H> {
                 let base = base
                     .as_ref()
                     .ok_or_else(|| write_error("MergeHandle requires a base file"))?;
+                if base.commit_timestamp > self.instant {
+                    return Err(write_error(format!(
+                        "base file from instant '{}' is newer than write instant '{}'",
+                        base.commit_timestamp, self.instant
+                    )));
+                }
                 let token = merge_token(base, &self.instant, &self.token)?;
                 format!("{}_{token}_{}.parquet", self.file_id, self.instant)
             }
@@ -312,7 +326,7 @@ impl<H> WriteHandleBuilder<H> {
         } else {
             event_time_ordering_fields(&configs)?
         };
-        let limit = kind.size_limit(&self.options)?;
+        let limit = kind.size_limit(&configs)?;
         Ok(StagedWrite {
             storage,
             configs,
@@ -400,35 +414,33 @@ enum HandleKind {
 }
 
 impl HandleKind {
-    fn size_limit(self, options: &HashMap<String, String>) -> Result<usize> {
-        let (key, default) = match self {
-            Self::Create => (
-                "hoodie.parquet.max.file.size",
-                crate::write::file::DEFAULT_MAX_FILE_SIZE_BYTES as usize,
-            ),
-            Self::Append(_) => ("hoodie.logfile.max.size", 1024 * 1024 * 1024),
-            Self::Merge => return Ok(usize::MAX),
-        };
-        match options.get(key) {
-            None => Ok(default),
-            Some(value) => value
-                .parse::<usize>()
-                .ok()
-                .filter(|size| *size > 0)
-                .ok_or_else(|| {
-                    CoreError::InvalidValue(format!("{key} must be a positive size, got '{value}'"))
-                }),
+    fn size_limit(self, configs: &HudiConfigs) -> Result<usize> {
+        match self {
+            Self::Create => {
+                Ok(usize::try_from(max_parquet_file_size(configs)).unwrap_or(usize::MAX))
+            }
+            Self::Merge => Ok(usize::MAX),
+            Self::Append(_) => {
+                let key = "hoodie.logfile.max.size";
+                match configs.get_raw(key) {
+                    None => Ok(1024 * 1024 * 1024),
+                    Some(value) => value
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|size| *size > 0)
+                        .ok_or_else(|| {
+                            CoreError::InvalidValue(format!(
+                                "{key} must be a positive size, got '{value}'"
+                            ))
+                        }),
+                }
+            }
         }
     }
 }
 
 impl InputSlice {
-    fn parse(
-        &self,
-        partition: &str,
-        file_id: &str,
-        instant: &str,
-    ) -> Result<(Option<BaseFile>, Vec<LogFile>)> {
+    fn parse(&self, partition: &str, file_id: &str) -> Result<(Option<BaseFile>, Vec<LogFile>)> {
         let base = self
             .base
             .as_deref()
@@ -443,7 +455,7 @@ impl InputSlice {
                         "invalid base file '{path}' for group '{file_id}'"
                     )));
                 }
-                validate_input_instant(&base.commit_timestamp, instant)?;
+                parse_timeline_format(&base.commit_timestamp)?;
                 Ok(base)
             })
             .transpose()?;
@@ -458,7 +470,7 @@ impl InputSlice {
                         "invalid log file '{path}' for group '{file_id}'"
                     )));
                 }
-                validate_input_instant(&log.timestamp, instant)?;
+                parse_timeline_format(&log.timestamp)?;
                 Ok(log)
             })
             .collect::<Result<_>>()?;
@@ -475,16 +487,6 @@ fn slice_name<'a>(path: &'a str, partition: &str) -> Result<&'a str> {
         )));
     }
     Ok(name)
-}
-
-fn validate_input_instant(input: &str, instant: &str) -> Result<()> {
-    parse_timeline_format(input)?;
-    if input > instant {
-        return Err(write_error(format!(
-            "file from instant '{input}' is newer than write instant '{instant}'"
-        )));
-    }
-    Ok(())
 }
 
 fn validate_component(kind: &str, value: &str) -> Result<()> {
