@@ -330,11 +330,13 @@ impl PartitionPruner {
     ///
     /// A filter the generator cannot rewrite — typically a literal it cannot parse — is
     /// kept as it was rather than turned into an error. Pruning is an optimization, and
-    /// being unable to compute it is no reason to refuse the query: the untransformed
+    /// being unable to compute it is no reason to refuse the query here: the untransformed
     /// filter still names the source data column, which is absent from the partition
     /// schema, so it fails to bind, prunes nothing, is reported through
-    /// [`PartitionPruner::unapplied_filters`], and is enforced per row like any other
-    /// data-column predicate.
+    /// [`PartitionPruner::unapplied_filters`], and is left to the caller's row-level
+    /// evaluation. Whether that accepts the literal is up to the caller: DataFusion
+    /// compares it against the column, while `Table::read` casts it to a typed column's
+    /// type and still fails on a literal it cannot cast.
     fn apply_transformer_to_filters(
         filters: &[Filter],
         transformer: &dyn KeyGeneratorFilterTransformer,
@@ -1480,10 +1482,9 @@ mod tests {
     }
 
     /// Pruning is an optimization. A literal the key generator cannot turn into a
-    /// partition path is no reason to refuse the query: the filter is left untransformed,
+    /// partition path is no reason to fail pruning: the filter is left untransformed,
     /// fails to bind to the partition schema, prunes nothing, and is reported — the same
-    /// route an unbuildable key generator takes — while the read goes ahead and enforces
-    /// the predicate per row.
+    /// route an unbuildable key generator takes — for the caller's row-level evaluation.
     #[test]
     fn unparseable_literal_is_reported_as_unapplied_instead_of_failing_the_read() {
         let pruner = PartitionPruner::new(
