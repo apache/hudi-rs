@@ -1307,6 +1307,26 @@ mod v9_tables {
             Ok(())
         }
 
+        /// For `DATE_STRING` the source column is a string the row filter compares
+        /// lexically, so a literal in another spelling must not prune by instant:
+        /// `"2024-01-15T10:30:00.000Z"` sorts after `"2024-01-15 11:00:00"` (`'T'` > `' '`),
+        /// so the TXN-001 debit matches although its instant is earlier. TXN-001 has two rows.
+        #[tokio::test]
+        async fn test_timebasedkeygen_nonhivestyle_other_spelling_does_not_prune() -> Result<()> {
+            let base_url = SampleTable::V9TimebasedkeygenNonhivestyle.url_to_cow();
+            let hudi_table = open_table(base_url.path()).await?;
+
+            let opts = ReadOptions::new().with_filters([("ts_str", ">", "2024-01-15 11:00:00")])?;
+            let records = hudi_table.read(&opts).await?;
+            let mut ids: Vec<String> = txn_rows(&records).into_iter().map(|r| r.0).collect();
+            ids.sort();
+            assert_eq!(
+                ids,
+                vec!["TXN-001", "TXN-001", "TXN-003", "TXN-004", "TXN-005"]
+            );
+            Ok(())
+        }
+
         #[tokio::test]
         async fn test_timebasedkeygen_unixtimestamp_cow_snapshot() -> Result<()> {
             let base_url = SampleTable::V9TimebasedkeygenUnixtimestamp.url_to_cow();

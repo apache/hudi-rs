@@ -221,6 +221,29 @@ pub fn is_timestamp_based_keygen(hudi_configs: &HudiConfigs) -> Result<bool> {
     Ok(declared_key_generator(hudi_configs) == Some(KeyGeneratorKind::TimestampBased))
 }
 
+/// The column whose predicates the table's timestamp-based key generator can rewrite into
+/// partition-path predicates that agree with how a query engine compares that column.
+///
+/// `None` unless the key generator is timestamp-based, can be built from the table's
+/// configuration, can reproduce its `output.dateformat`, and declares an epoch timestamp
+/// type. For `DATE_STRING`/`MIXED` the column is a string an engine compares lexically
+/// while the key generator compares instants, so pruning by a predicate on it could drop a
+/// partition that holds matching rows.
+pub fn timestamp_keygen_prunable_source_field(
+    hudi_configs: &HudiConfigs,
+) -> Result<Option<String>> {
+    if !is_timestamp_based_keygen(hudi_configs)? {
+        return Ok(None);
+    }
+    let Ok(keygen) = timestamp_based::TimestampBasedKeyGenerator::from_configs(hudi_configs) else {
+        return Ok(None);
+    };
+    Ok(
+        (keygen.column_holds_instant() && keygen.can_render_partition_path())
+            .then(|| keygen.source_field().to_string()),
+    )
+}
+
 /// Trait for key generators that can transform user filters on data columns
 /// to filters on partition path columns.
 pub trait KeyGeneratorFilterTransformer {

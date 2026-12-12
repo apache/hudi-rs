@@ -26,7 +26,7 @@ use crate::expr::ExprOperator;
 use crate::expr::filter::Filter;
 use crate::keygen::KeyGeneratorFilterTransformer;
 use crate::metadata::meta_field::MetaField;
-use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, TimeZone, Timelike, Utc};
+use chrono::{DateTime, Datelike, NaiveDateTime, TimeZone, Timelike, Utc};
 use chrono_tz::Tz;
 use std::collections::HashMap;
 
@@ -283,99 +283,55 @@ impl TimestampBasedKeyGenerator {
     ///
     /// The configured `timestamp.type` describes how the *source column* stores its value;
     /// a *literal* is spelled by whoever wrote the query, and the two need not agree. The
-    /// configured encoding is still tried first, so every input that works today keeps
-    /// working: an epoch integer for the epoch types, `input.dateformat` for
-    /// `DATE_STRING`/`MIXED`. That is also what a DataFusion timestamp literal arrives as,
-    /// because `ScalarValue`'s `Display` prints the raw epoch integer in the column's unit.
-    /// What the epoch types cannot take is a datetime spelled as text —
-    /// `2024-03-01T08:00:00Z`, `2024-03-01 08:00:00`, `2024-03-01` — which is how the
-    /// string filter API (Python, C++, `ReadOptions::with_filters`) hands one over, and a
-    /// table whose partition column really is a timestamp can only declare an epoch type
-    /// honestly. Such a literal is parsed by its own spelling instead.
+    /// configured encoding is tried first, so every input that works today keeps working:
+    /// an epoch integer for the epoch types, `input.dateformat` for `DATE_STRING`/`MIXED`.
+    /// That is also what a DataFusion timestamp literal arrives as, because `ScalarValue`'s
+    /// `Display` prints the raw epoch integer in the column's unit.
     ///
-    /// The two families are disjoint: an epoch integer never parses as a datetime and a
-    /// datetime never parses as an integer, so the fallback cannot reinterpret an input the
-    /// configured type already accepts. A literal spelled in `input.dateformat` whose local
-    /// time is ambiguous or missing in `input.timezone` keeps its source error: reading it
-    /// as UTC instead could name another day's partition. Otherwise `input.dateformat` is
-    /// not consulted here; it describes the source column, not the query.
+    /// For the epoch types the column holds an instant, so a datetime spelled as text —
+    /// `2024-03-01T08:00:00Z`, `2024-03-01 08:00:00`, `2024-03-01` — names the same instant
+    /// the row filter compares against, and is parsed by its own spelling. That is how the
+    /// string filter API (Python, C++, `ReadOptions::with_filters`) hands one over. The
+    /// spellings accepted are exactly those of Arrow's string-to-timestamp cast, which the
+    /// row filter applies to the same literal.
+    ///
+    /// For `DATE_STRING`/`MIXED` the column holds a string that the row filter compares
+    /// lexically, so no instant read from another spelling can stand in for that
+    /// comparison; such a literal keeps its source error and prunes nothing.
     fn parse_timestamp(&self, value: &str) -> Result<DateTime<Utc>> {
         let source_err = match self.parse_source_encoded(value) {
             Ok(dt) => return Ok(dt),
             Err(e) => e,
         };
-        if self.is_spelled_in_input_format(value) {
+        if !self.column_holds_instant() {
             return Err(source_err);
         }
         Self::parse_datetime_literal(value).ok_or_else(|| {
             CoreError::TimestampParsingError(format!(
                 "Failed to parse filter literal '{value}' either as the source column's \
-                 {:?} encoding ({source_err}) or as an ISO-8601 datetime or date",
+                 {:?} encoding ({source_err}) or as a datetime or date",
                 self.timestamp_type
             ))
         })
     }
 
-    /// Parses a datetime literal by its own spelling: RFC 3339 / ISO 8601 with an offset,
-    /// a naive datetime (`T` or space separated, optional fractional seconds), or a date.
-    /// Naive spellings are taken as UTC; see [`Self::has_ambiguous_naive_literal`] for the
-    /// case where that would be wrong.
+    /// Whether the source column holds an instant, so that a datetime literal compares
+    /// with it the way the row filter does.
+    pub(crate) fn column_holds_instant(&self) -> bool {
+        matches!(
+            self.timestamp_type,
+            TimestampType::UnixTimestamp
+                | TimestampType::EpochMilliseconds
+                | TimestampType::EpochMicroseconds
+        )
+    }
+
+    /// Parses a datetime literal the way Arrow's string-to-timestamp cast does, taking a
+    /// spelling without an offset as UTC.
     fn parse_datetime_literal(value: &str) -> Option<DateTime<Utc>> {
-        Self::parse_offset_literal(value)
-            .or_else(|| Self::parse_naive_literal(value).map(|naive| Utc.from_utc_datetime(&naive)))
-    }
-
-    /// Parses a datetime literal that carries its own UTC offset.
-    fn parse_offset_literal(value: &str) -> Option<DateTime<Utc>> {
-        if let Ok(dt) = DateTime::parse_from_rfc3339(value) {
-            return Some(dt.with_timezone(&Utc));
-        }
-        [
-            "%Y-%m-%d %H:%M:%S%.f%:z",
-            "%Y-%m-%dT%H:%M:%S%.f%z",
-            "%Y-%m-%d %H:%M:%S%.f%z",
-        ]
-        .into_iter()
-        .find_map(|format| DateTime::parse_from_str(value, format).ok())
-        .map(|dt| dt.with_timezone(&Utc))
-    }
-
-    /// Parses a datetime or date literal that names no offset.
-    fn parse_naive_literal(value: &str) -> Option<NaiveDateTime> {
-        ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%d %H:%M:%S%.f"]
-            .into_iter()
-            .find_map(|format| NaiveDateTime::parse_from_str(value, format).ok())
-            .or_else(|| {
-                NaiveDate::parse_from_str(value, "%Y-%m-%d")
-                    .ok()
-                    .and_then(|date| date.and_hms_opt(0, 0, 0))
-            })
-    }
-
-    /// Whether `value` is a naive literal that the fallback would have to read as UTC
-    /// although the source column holds local time in `input.timezone`. The literal's
-    /// wall-clock time then names a different instant than the same value in the column,
-    /// so the partition bound could be off and prune a partition that holds matching rows;
-    /// the filter must not prune.
-    fn has_ambiguous_naive_literal(&self, value: &str) -> bool {
-        matches!(
-            self.timestamp_type,
-            TimestampType::DateString | TimestampType::Mixed
-        ) && self.input_timezone.is_some()
-            && self.parse_source_encoded(value).is_err()
-            && !self.is_spelled_in_input_format(value)
-            && Self::parse_offset_literal(value).is_none()
-            && Self::parse_naive_literal(value).is_some()
-    }
-
-    /// Whether `value` is spelled in the configured `DATE_STRING`/`MIXED` input format.
-    fn is_spelled_in_input_format(&self, value: &str) -> bool {
-        matches!(
-            self.timestamp_type,
-            TimestampType::DateString | TimestampType::Mixed
-        ) && self.input_dateformat.as_ref().is_some_and(|format| {
-            NaiveDateTime::parse_from_str(value, &Self::java_to_chrono_format(format)).is_ok()
-        })
+        arrow_cast::parse::string_to_datetime(&Utc, value)
+            .ok()
+            .map(|dt| dt.with_timezone(&Utc))
     }
 
     /// Parses a value in the source column's configured encoding.
@@ -710,13 +666,6 @@ impl KeyGeneratorFilterTransformer for TimestampBasedKeyGenerator {
         match filter.operator {
             // Many timestamps share one partition, so excluding a timestamp cannot exclude it.
             ExprOperator::Ne | ExprOperator::NotIn => Ok(vec![]),
-            _ if filter
-                .values
-                .iter()
-                .any(|v| self.has_ambiguous_naive_literal(v)) =>
-            {
-                Ok(vec![])
-            }
             ExprOperator::Eq => {
                 let path = path_for(filter.single_value()?)?;
                 Ok(vec![Filter {
@@ -1612,11 +1561,12 @@ mod tests {
         }
     }
 
-    /// `DATE_STRING` keeps `input.dateformat` as the description of the source column and
-    /// still parses the literal by that format first; a literal in another spelling is
-    /// taken by its own. A bare date used to fail here because the format demands a time.
+    /// For `DATE_STRING` the source column is a string that the row filter compares
+    /// lexically, so only a literal in `input.dateformat` can name a partition; any other
+    /// spelling keeps its source error, and the pruner then leaves the filter to row-level
+    /// evaluation.
     #[test]
-    fn test_parse_timestamp_date_string_falls_back_for_other_spellings() {
+    fn test_parse_timestamp_date_string_takes_only_its_input_format() {
         let keygen =
             TimestampBasedKeyGenerator::from_configs(&create_test_configs_date_string()).unwrap();
         assert_eq!(
@@ -1624,41 +1574,46 @@ mod tests {
             "ts_str=2023/04/01/12",
             "the configured input format still applies"
         );
-        assert_eq!(
-            partition_path_for(&keygen, "2023-04-01 12:30:00"),
-            "ts_str=2023/04/01/12"
-        );
-        assert_eq!(
-            partition_path_for(&keygen, "2023-04-01"),
-            "ts_str=2023/04/01/00"
-        );
+        for literal in [
+            "2023-04-01 12:30:00",
+            "2023-04-01",
+            "2023-04-01 12:30:00+00:00",
+            "1680350400",
+        ] {
+            let filter = Filter {
+                field: keygen.source_field.clone(),
+                operator: ExprOperator::Gt,
+                values: vec![literal.to_string()],
+            };
+            assert!(keygen.transform_filter(&filter).is_err(), "{literal}");
+        }
     }
 
-    /// With `input.timezone` set, the column holds local time, so a naive literal spelled
-    /// differently from `input.dateformat` cannot be placed on the instant line without
-    /// guessing; the filter skips pruning rather than risk excluding a matching partition.
+    /// With `input.timezone` set the column holds local time as a string; a literal with
+    /// its own offset in another spelling still sorts against that string lexically, so it
+    /// must not be read as an instant either.
     #[test]
-    fn test_transform_filter_skips_pruning_for_naive_fallback_literal_with_input_timezone() {
+    fn test_parse_timestamp_date_string_with_input_timezone_rejects_other_spellings() {
         let mut configs = create_test_configs_date_string().as_options();
         configs.insert(
             "hoodie.keygen.timebased.timezone".into(),
             "Asia/Tokyo".into(),
         );
         let keygen = TimestampBasedKeyGenerator::from_configs(&HudiConfigs::new(configs)).unwrap();
-        for operator in [ExprOperator::Eq, ExprOperator::In, ExprOperator::Gte] {
-            for literal in ["2023-04-01T12:30:00", "2023-04-01 12:30:00", "2023-04-01"] {
-                let filter = Filter {
-                    field: keygen.source_field.clone(),
-                    operator,
-                    values: vec![literal.to_string()],
-                };
-                assert!(
-                    keygen.transform_filter(&filter).unwrap().is_empty(),
-                    "{operator:?} {literal}"
-                );
-            }
+        for literal in [
+            "2023-04-01T12:30:00",
+            "2023-04-01 12:30:00",
+            "2023-04-01",
+            "2023-04-01 12:30:00+00:00",
+        ] {
+            let filter = Filter {
+                field: keygen.source_field.clone(),
+                operator: ExprOperator::Gt,
+                values: vec![literal.to_string()],
+            };
+            assert!(keygen.transform_filter(&filter).is_err(), "{literal}");
         }
-        // A literal with its own offset or in input.dateformat still prunes.
+        // A literal in input.dateformat still prunes.
         assert_eq!(
             partition_path_for(&keygen, "2023-04-01T12:01:00.123+0900"),
             "ts_str=2023/04/01/12"
@@ -1678,6 +1633,6 @@ mod tests {
         let err = keygen.transform_filter(&filter).unwrap_err().to_string();
         assert!(err.contains("'yesterday'"), "{err}");
         assert!(err.contains("EpochMicroseconds"), "{err}");
-        assert!(err.contains("ISO-8601"), "{err}");
+        assert!(err.contains("datetime or date"), "{err}");
     }
 }
