@@ -636,4 +636,49 @@ async fn test_timestamp_keygen_typed_literal_prunes_partitions() {
         .flat_map(|batch| get_i32_column(batch, "id"))
         .collect();
     assert_eq!(ids, vec![1]);
+
+    // Excluding a timestamp can never exclude its partition, so these keep rows from all
+    // four partitions.
+    for sql in [
+        "SELECT id FROM events WHERE ts <> TIMESTAMP '2024-03-01 08:00:00' ORDER BY id",
+        "SELECT id FROM events \
+         WHERE ts NOT IN (TIMESTAMP '2024-03-01 08:00:00', TIMESTAMP '1999-01-01 00:00:00') \
+         ORDER BY id",
+    ] {
+        let batches = ctx.sql(sql).await.unwrap().collect().await.unwrap();
+        let ids: Vec<i32> = batches
+            .iter()
+            .flat_map(|batch| get_i32_column(batch, "id"))
+            .collect();
+        assert_eq!(ids, vec![2, 3, 4, 5], "{sql}");
+    }
+}
+
+/// A `DATE_STRING` source column is a string that DataFusion compares lexically, while the
+/// key generator compares instants, so its predicates must not reach file listing:
+/// `'2024-01-16T09:00:00.000Z'` sorts before the literal, so TXN-003 matches although its
+/// partition `2024/01/16/09` lies after the literal's instant.
+#[tokio::test]
+async fn test_timestamp_keygen_date_string_column_is_compared_as_a_string() {
+    let base_url = SampleTable::V9TimebasedkeygenNonhivestyle.url_to_cow();
+    let ctx = SessionContext::new();
+    let hudi = HudiDataSource::new(base_url.as_str()).await.unwrap();
+    ctx.register_table("txns", Arc::new(hudi)).unwrap();
+
+    let batches = ctx
+        .sql(
+            "SELECT txn_id FROM txns WHERE ts_str <= '2024-01-16T10:00:00.000+0200' \
+             ORDER BY txn_id",
+        )
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let ids: Vec<String> = batches
+        .iter()
+        .flat_map(|batch| get_str_column(batch, "txn_id"))
+        .map(|s| s.to_string())
+        .collect();
+    assert_eq!(ids, vec!["TXN-001", "TXN-001", "TXN-003"]);
 }
