@@ -33,7 +33,7 @@ use hudi_core::table::{ReadOptions, Table};
 use hudi_datafusion::HudiDataSource;
 use hudi_test::QuickstartTripsTable;
 use hudi_test::SampleTable;
-use hudi_test::util::{explain_physical_plan, get_str_column};
+use hudi_test::util::{explain_physical_plan, get_i32_column, get_str_column};
 use hudi_test::v9_verification::{
     verify_partitioned_records, verify_v9_txns_table, verify_v9_txns_table_snapshot,
 };
@@ -584,4 +584,101 @@ async fn test_cow_partition_equality_filter_excludes_null_rows_in_default_partit
         .flat_map(|batch| get_str_column(batch, "id"))
         .collect();
     assert_eq!(ids, ["a"]);
+}
+
+/// The partition column is a real TIMESTAMP declared as `EPOCHMICROSECONDS`. DataFusion
+/// pushes a typed timestamp literal down as the raw epoch integer in the column's unit,
+/// which is the declared encoding, so the key generator could always parse it. What kept
+/// this query from pruning was the provider: it classified partition predicates by the
+/// partition schema, which for a timestamp key generator holds only
+/// `_hoodie_partition_path`, so a predicate on `ts` never reached file listing and all
+/// four partitions were scanned.
+#[tokio::test]
+async fn test_timestamp_keygen_typed_literal_prunes_partitions() {
+    let base_url = SampleTable::V9TimebasedkeygenHivestyleEpochmicros.url_to_cow();
+    let ctx = SessionContext::new();
+    let hudi = HudiDataSource::new(base_url.as_str()).await.unwrap();
+    ctx.register_table("events", Arc::new(hudi)).unwrap();
+
+    let sql = "SELECT id FROM events \
+               WHERE ts >= TIMESTAMP '2024-03-01 00:00:00' AND ts < TIMESTAMP '2024-03-03 00:00:00' \
+               ORDER BY id";
+    let batches = ctx.sql(sql).await.unwrap().collect().await.unwrap();
+    let ids: Vec<i32> = batches
+        .iter()
+        .flat_map(|batch| get_i32_column(batch, "id"))
+        .collect();
+    assert_eq!(ids, vec![1, 2, 3]);
+
+    // Partition pruning widens the half-open upper bound to the boundary day, so
+    // `ts=2024-03-03` stays in the listing; DataFusion's Parquet statistics drop it at
+    // execution. What must not appear is the day before the range.
+    let plan = explain_physical_plan(&ctx, sql).await;
+    for kept in ["ts=2024-03-01/", "ts=2024-03-02/", "ts=2024-03-03/"] {
+        assert!(plan.contains(kept), "{kept} must be listed:\n{plan}");
+    }
+    assert!(
+        !plan.contains("ts=2024-02-29/"),
+        "2024-02-29 must be pruned:\n{plan}"
+    );
+
+    // A predicate on the source column is forwarded for listing but is never exact: the
+    // day partition also holds row 2 at 18:30, which DataFusion must still filter out.
+    let batches = ctx
+        .sql("SELECT id FROM events WHERE ts = TIMESTAMP '2024-03-01 08:00:00'")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let ids: Vec<i32> = batches
+        .iter()
+        .flat_map(|batch| get_i32_column(batch, "id"))
+        .collect();
+    assert_eq!(ids, vec![1]);
+
+    // Excluding a timestamp can never exclude its partition, so these keep rows from all
+    // four partitions.
+    for sql in [
+        "SELECT id FROM events WHERE ts <> TIMESTAMP '2024-03-01 08:00:00' ORDER BY id",
+        "SELECT id FROM events \
+         WHERE ts NOT IN (TIMESTAMP '2024-03-01 08:00:00', TIMESTAMP '1999-01-01 00:00:00') \
+         ORDER BY id",
+    ] {
+        let batches = ctx.sql(sql).await.unwrap().collect().await.unwrap();
+        let ids: Vec<i32> = batches
+            .iter()
+            .flat_map(|batch| get_i32_column(batch, "id"))
+            .collect();
+        assert_eq!(ids, vec![2, 3, 4, 5], "{sql}");
+    }
+}
+
+/// A `DATE_STRING` source column is a string that DataFusion compares lexically, while the
+/// key generator compares instants, so its predicates must not reach file listing:
+/// `'2024-01-16T09:00:00.000Z'` sorts before the literal, so TXN-003 matches although its
+/// partition `2024/01/16/09` lies after the literal's instant.
+#[tokio::test]
+async fn test_timestamp_keygen_date_string_column_is_compared_as_a_string() {
+    let base_url = SampleTable::V9TimebasedkeygenNonhivestyle.url_to_cow();
+    let ctx = SessionContext::new();
+    let hudi = HudiDataSource::new(base_url.as_str()).await.unwrap();
+    ctx.register_table("txns", Arc::new(hudi)).unwrap();
+
+    let batches = ctx
+        .sql(
+            "SELECT txn_id FROM txns WHERE ts_str <= '2024-01-16T10:00:00.000+0200' \
+             ORDER BY txn_id",
+        )
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let ids: Vec<String> = batches
+        .iter()
+        .flat_map(|batch| get_str_column(batch, "txn_id"))
+        .map(|s| s.to_string())
+        .collect();
+    assert_eq!(ids, vec!["TXN-001", "TXN-001", "TXN-003"]);
 }
