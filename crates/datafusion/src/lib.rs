@@ -261,8 +261,9 @@ pub struct HudiDataSource {
     /// and is needed synchronously in `supports_filters_pushdown`.
     partition_schema: Schema,
     /// Columns whose predicates are forwarded to Hudi file listing, so partition pruning
-    /// sees them: the partition schema's fields plus, for a timestamp-based key generator,
-    /// the source column it derives the partition path from. That column is absent from
+    /// sees them: the partition schema's fields plus, for a timestamp-based key generator
+    /// with an epoch timestamp type, the source column it derives the partition path from
+    /// (see [`hudi_core::keygen::timestamp_keygen_prunable_source_field`]). That column is absent from
     /// the partition schema — the generator rewrites predicates on it into
     /// `_hoodie_partition_path` predicates — so classifying by the partition schema alone
     /// never let such a predicate reach listing and every partition was scanned. These
@@ -908,18 +909,9 @@ impl HudiDataSource {
             .iter()
             .map(|f| f.name().clone())
             .collect();
-        match hudi_core::keygen::is_timestamp_based_keygen(hudi_configs) {
-            Ok(true) => {
-                let source_fields: Vec<String> = hudi_configs
-                    .get_or_default(HudiTableConfig::PartitionFields)
-                    .into();
-                for field in source_fields {
-                    if !columns.contains(&field) {
-                        columns.push(field);
-                    }
-                }
-            }
-            Ok(false) => {}
+        match hudi_core::keygen::timestamp_keygen_prunable_source_field(hudi_configs) {
+            Ok(Some(field)) if !columns.contains(&field) => columns.push(field),
+            Ok(_) => {}
             Err(e) => warn!("Failed to read key generator configuration: {e}"),
         }
         columns
