@@ -288,12 +288,19 @@ impl TimestampBasedKeyGenerator {
     /// That is also what a DataFusion timestamp literal arrives as, because `ScalarValue`'s
     /// `Display` prints the raw epoch integer in the column's unit.
     ///
-    /// For the epoch types the column holds an instant, so a datetime spelled as text —
-    /// `2024-03-01T08:00:00Z`, `2024-03-01 08:00:00`, `2024-03-01` — names the same instant
-    /// the row filter compares against, and is parsed by its own spelling. That is how the
-    /// string filter API (Python, C++, `ReadOptions::with_filters`) hands one over. The
-    /// spellings accepted are exactly those of Arrow's string-to-timestamp cast, which the
-    /// row filter applies to the same literal.
+    /// Under `EPOCHMICROSECONDS` a datetime spelled as text — `2024-03-01T08:00:00Z`,
+    /// `2024-03-01 08:00:00`, `2024-03-01` — is parsed by its own spelling. That is how the
+    /// string filter API (Python, C++, `ReadOptions::with_filters`) hands one over, and
+    /// microseconds are what Spark hands the key generator for a `TIMESTAMP` column, so
+    /// the instant names the partition the writer produced. The spellings accepted are
+    /// exactly those of Arrow's string-to-timestamp cast, which the row filter applies to
+    /// the same literal.
+    ///
+    /// The other epoch types keep the source error for such a literal. The reader cannot
+    /// see whether the declared unit is the one the column holds: Hudi 0.15 formats a
+    /// `TIMESTAMP` column's microseconds as milliseconds under `EPOCHMILLISECONDS`, so
+    /// the literal's real instant would name a partition the writer never produced and
+    /// prune the ones that hold the matching rows.
     ///
     /// For `DATE_STRING`/`MIXED` the column holds a string that the row filter compares
     /// lexically, so no instant read from another spelling can stand in for that
@@ -303,7 +310,7 @@ impl TimestampBasedKeyGenerator {
             Ok(dt) => return Ok(dt),
             Err(e) => e,
         };
-        if !self.column_holds_instant() {
+        if self.timestamp_type != TimestampType::EpochMicroseconds {
             return Err(source_err);
         }
         Self::parse_datetime_literal(value).ok_or_else(|| {
@@ -1489,32 +1496,52 @@ mod tests {
     /// honestly, but a query never spells a timestamp as an epoch integer. The literal is
     /// parsed by its own spelling when the configured encoding rejects it.
     #[test]
-    fn test_parse_timestamp_epoch_types_accept_datetime_literals() {
-        for timestamp_type in ["UNIX_TIMESTAMP", "EPOCHMILLISECONDS", "EPOCHMICROSECONDS"] {
+    fn test_parse_timestamp_epoch_micros_accepts_datetime_literals() {
+        let timestamp_type = "EPOCHMICROSECONDS";
+        let keygen = epoch_keygen(timestamp_type);
+        for literal in [
+            "2024-03-01T08:00:00Z",
+            "2024-03-01T08:00:00.123Z",
+            "2024-03-01T09:00:00+01:00",
+            "2024-03-01 09:00:00+01:00",
+            "2024-03-01T09:00:00.000+0100",
+            "2024-03-01T08:00:00",
+            "2024-03-01 08:00:00",
+            "2024-03-01 08:00:00.5",
+            "2024-03-01",
+        ] {
+            assert_eq!(
+                partition_path_for(&keygen, literal),
+                "ts=2024-03-01",
+                "{timestamp_type} with literal {literal}"
+            );
+        }
+        // An offset moves the instant across the day boundary in UTC.
+        assert_eq!(
+            partition_path_for(&keygen, "2024-03-01T00:30:00+01:00"),
+            "ts=2024-02-29",
+            "{timestamp_type}"
+        );
+    }
+
+    /// Only `EPOCHMICROSECONDS` is known to be the unit a `TIMESTAMP` column hands the key
+    /// generator; under the other epoch types the declared unit may not be the column's,
+    /// so a datetime literal keeps its source error and the pruner leaves it unapplied.
+    #[test]
+    fn test_parse_timestamp_other_epoch_types_reject_datetime_literals() {
+        for timestamp_type in ["UNIX_TIMESTAMP", "EPOCHMILLISECONDS"] {
             let keygen = epoch_keygen(timestamp_type);
-            for literal in [
-                "2024-03-01T08:00:00Z",
-                "2024-03-01T08:00:00.123Z",
-                "2024-03-01T09:00:00+01:00",
-                "2024-03-01 09:00:00+01:00",
-                "2024-03-01T09:00:00.000+0100",
-                "2024-03-01T08:00:00",
-                "2024-03-01 08:00:00",
-                "2024-03-01 08:00:00.5",
-                "2024-03-01",
-            ] {
-                assert_eq!(
-                    partition_path_for(&keygen, literal),
-                    "ts=2024-03-01",
+            for literal in ["2024-03-01T08:00:00Z", "2024-03-01 08:00:00", "2024-03-01"] {
+                let filter = Filter {
+                    field: keygen.source_field.clone(),
+                    operator: ExprOperator::Gte,
+                    values: vec![literal.to_string()],
+                };
+                assert!(
+                    keygen.transform_filter(&filter).is_err(),
                     "{timestamp_type} with literal {literal}"
                 );
             }
-            // An offset moves the instant across the day boundary in UTC.
-            assert_eq!(
-                partition_path_for(&keygen, "2024-03-01T00:30:00+01:00"),
-                "ts=2024-02-29",
-                "{timestamp_type}"
-            );
         }
     }
 
