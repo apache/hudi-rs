@@ -104,7 +104,10 @@ use crate::file_group::reader_v2::row_serde;
 // plain-smoke and ~9% on churn-smoke (merge-heavy) — and, unlike `ahash`, needs no
 // `target-feature=+aes` to do so. `fast` mode drops DoS protection, which is fine:
 // the keys are our own trusted data within a single read, not adversary-controlled.
-pub type MergeHasher = foldhash::fast::RandomState;
+// The seed is fixed rather than random per map: log-only records are emitted in
+// drain order, so a random seed would let two reads of the same file slice return
+// those rows in different orders.
+pub type MergeHasher = foldhash::fast::FixedState;
 /// Merge map: record key → buffered record, with the configurable [`MergeHasher`].
 pub type MergeMap = std::collections::HashMap<String, BufferedRecord, MergeHasher>;
 
@@ -1811,6 +1814,24 @@ mod tests {
             diskmap_type: DiskMapType::RocksDb,
             max_peak_in_memory_size: None,
         }
+    }
+
+    /// Two maps fed the same inserts drain in the same order. The merge map emits
+    /// log-only records in drain order, so a per-instance hash seed would make two
+    /// reads of the same file slice return those rows in different orders.
+    #[test]
+    fn test_drain_iter_same_inserts_same_order() {
+        let drain_keys = || {
+            let mut map = SpillableRecordMap::with_config(mem_only_config());
+            for i in 0..64 {
+                let key = format!("key-{i}");
+                map.insert(key.clone(), record(&key, i)).unwrap();
+            }
+            map.drain_iter()
+                .map(|r| tuple(&r.unwrap()).0)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(drain_keys(), drain_keys());
     }
 
     /// A config that forces spilling after a couple of entries.

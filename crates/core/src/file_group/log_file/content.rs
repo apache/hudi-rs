@@ -101,8 +101,9 @@ fn mark_partial_update(
 /// `ArrayWrapper` row (multiple ordering fields, HUDI-9569) keeps the union
 /// column as is: only the per-row union decode in
 /// `delete_batch_to_keys_with_ordering` can represent a composite ordering
-/// value. At most one scalar wrapper branch may appear otherwise: two would
-/// collapse different value types into one column, so that mix is rejected.
+/// value. At most one scalar ordering type may appear otherwise. Java's
+/// IntWrapper(0) sentinel can accompany any ordering type and is represented
+/// as a null cell when the other ordering values use a different wrapper.
 fn unwrap_ordering_values(ordering: &ArrayRef) -> Result<ArrayRef> {
     let union = ordering
         .as_any()
@@ -122,7 +123,9 @@ fn unwrap_ordering_values(ordering: &ArrayRef) -> Result<ArrayRef> {
                 && matches!(fields[0].data_type(), DataType::List(_) | DataType::LargeList(_)))
     };
 
+    const INT_WRAPPER: i8 = 2;
     let mut scalar: Option<i8> = None;
+    let mut has_natural_int = false;
     let mut composite_rows = 0usize;
     for i in 0..union.len() {
         let type_id = union.type_id(i);
@@ -132,6 +135,16 @@ fn unwrap_ordering_values(ordering: &ArrayRef) -> Result<ArrayRef> {
         }
         if is_composite(child) {
             composite_rows += 1;
+            continue;
+        }
+        if type_id == INT_WRAPPER
+            && let Some(wrapper) = child.as_any().downcast_ref::<StructArray>()
+            && let [value] = wrapper.columns()
+            && let Some(ints) = value.as_any().downcast_ref::<arrow_array::Int32Array>()
+            && ints.is_valid(union.value_offset(i))
+            && ints.value(union.value_offset(i)) == 0
+        {
+            has_natural_int = true;
             continue;
         }
         match scalar {
@@ -148,7 +161,7 @@ fn unwrap_ordering_values(ordering: &ArrayRef) -> Result<ArrayRef> {
         return Ok(ordering.clone());
     }
 
-    let Some(scalar) = scalar else {
+    let Some(scalar) = scalar.or(has_natural_int.then_some(INT_WRAPPER)) else {
         // Every row is a natural-order delete; the column type only has to be
         // one an ordering reader accepts, since every cell is null.
         return Ok(arrow_array::new_null_array(&DataType::Int64, union.len()));
@@ -1923,6 +1936,42 @@ mod tests {
         let out = out.as_any().downcast_ref::<Int64Array>().expect("i64");
         assert_eq!(out.value(0), 4000);
         assert_eq!(out.value(1), 3000);
+    }
+
+    #[test]
+    fn test_unwrap_ordering_values_mixes_default_int_with_longs() {
+        use arrow_array::{Int32Array, Int64Array, UnionArray};
+        use arrow_buffer::ScalarBuffer;
+        use arrow_schema::UnionFields;
+
+        let wrap = |value: ArrayRef| {
+            Arc::new(StructArray::new(
+                vec![Field::new("value", value.data_type().clone(), false)].into(),
+                vec![value],
+                None,
+            )) as ArrayRef
+        };
+        let ints = wrap(Arc::new(Int32Array::from(vec![0])));
+        let longs = wrap(Arc::new(Int64Array::from(vec![7, 0])));
+        let fields = UnionFields::try_new(
+            [2, 3],
+            [
+                Field::new("IntWrapper", ints.data_type().clone(), false),
+                Field::new("LongWrapper", longs.data_type().clone(), false),
+            ],
+        )
+        .unwrap();
+        let union = UnionArray::try_new(
+            fields,
+            ScalarBuffer::from(vec![3i8, 2, 3]),
+            Some(ScalarBuffer::from(vec![0i32, 0, 1])),
+            vec![ints, longs],
+        )
+        .unwrap();
+
+        let values = unwrap_ordering_values(&(Arc::new(union) as ArrayRef)).unwrap();
+        let values = values.as_any().downcast_ref::<Int64Array>().unwrap();
+        assert_eq!(values.iter().collect::<Vec<_>>(), [Some(7), None, Some(0)]);
     }
 
     /// A block writes one ordering type. Two in the same block cannot both
