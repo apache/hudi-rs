@@ -1481,6 +1481,50 @@ mod tests {
         assert!(!pruner.is_keygen_config_unavailable());
     }
 
+    /// Under `EPOCHMILLISECONDS` the declared unit may not be the one the column holds
+    /// (Hudi 0.15 formats a `TIMESTAMP` column's microseconds as milliseconds), so a
+    /// datetime literal must prune nothing, while an epoch integer in the declared unit
+    /// still prunes.
+    #[test]
+    fn epoch_millis_datetime_literal_prunes_nothing() {
+        let configs = HudiConfigs::new([
+            ("hoodie.table.partition.fields", "ts"),
+            (
+                "hoodie.table.keygenerator.class",
+                "org.apache.hudi.keygen.TimestampBasedKeyGenerator",
+            ),
+            (
+                "hoodie.keygen.timebased.timestamp.type",
+                "EPOCHMILLISECONDS",
+            ),
+            ("hoodie.keygen.timebased.output.dateformat", "yyyy-MM-dd"),
+            ("hoodie.keygen.timebased.timezone", "UTC"),
+            ("hoodie.datasource.write.hive_style_partitioning", "true"),
+        ]);
+
+        let pruner = PartitionPruner::new(
+            &[ts_filter(ExprOperator::Lte, "2024-03-01T00:00:00Z")],
+            &partition_path_schema(),
+            &configs,
+        )
+        .unwrap();
+        for path in ["ts=2024-03-01", "ts=56134-08-20", "ts=1970-01-01"] {
+            assert!(pruner.should_include(path), "{path} must be kept");
+        }
+        assert_eq!(pruner.unapplied_filters().len(), 1);
+        assert!(!pruner.is_keygen_config_unavailable());
+
+        // 2024-03-01T00:00:00Z in the declared unit still prunes.
+        let pruner = PartitionPruner::new(
+            &[ts_filter(ExprOperator::Lte, "1709251200000")],
+            &partition_path_schema(),
+            &configs,
+        )
+        .unwrap();
+        assert!(pruner.should_include("ts=2024-03-01"));
+        assert!(!pruner.should_include("ts=56134-08-20"));
+    }
+
     /// Pruning is an optimization. A literal the key generator cannot turn into a
     /// partition path is no reason to fail pruning: the filter is left untransformed,
     /// fails to bind to the partition schema, prunes nothing, and is reported — the same
