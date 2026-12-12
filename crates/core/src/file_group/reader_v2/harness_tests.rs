@@ -1455,29 +1455,6 @@ fg_case_test!(
     }
 );
 
-// emit_delete=true on a MOR fixture.
-// The supported read path drops deletes from the merged output;
-// emitting delete records (Java's emitDeletes / RecordContext.getDeleteRow) is not
-// implemented. The loader.rs guard rejects it with:
-// "emit_delete=true (emitting delete records into the output) is not yet
-// implemented; ..." — stable substring: "emit_delete".
-fg_case_test!(
-    harness_unsupported_emit_delete,
-    FgReaderCase {
-        name: "unsupported_emit_delete",
-        fixture: QuickstartTripsTable::V9Mor8I4UCommitTime,
-        partition: "city=sf",
-        base_file: "fee86b18-67b1-4479-b517-075683aeb2d1-0_0-13-33_20260408053032350.parquet",
-        log_files: &[".fee86b18-67b1-4479-b517-075683aeb2d1-0_20260408053037787.log.1_0-27-73"],
-        reader_parameters: Some(ReaderParameters {
-            emit_delete: true,
-            ..Default::default()
-        }),
-        expected: Expected::ErrContains("emit_delete"),
-        ..Default::default()
-    }
-);
-
 // =============================================================================
 // Filter-pushdown e2e coverage via
 //   HoodieFileGroupReaderBuilder::with_row_filter_builder + with_mor_pk_safe.

@@ -131,6 +131,7 @@ pub(super) enum BaseMatch {
 pub struct KeyBasedFileGroupRecordBuffer {
     /// Common buffer state.
     pub base: FileGroupRecordBuffer,
+    emit_delete: bool,
 
     /// Reader context (mirrors Java's readerContext).
     pub reader_context: Arc<ReaderContext>,
@@ -295,7 +296,6 @@ impl KeyBasedFileGroupRecordBuffer {
     ) -> crate::Result<Self> {
         let merger =
             BufferedRecordMergerFactory::create_with(&merge_mode, &reader_context.table_config)?;
-        let update_processor = create_update_processor(emit_delete);
         // Get the shared RecordContext from ReaderContext (mirrors Java's
         // readerContext.getRecordContext() returning the same instance).
         let record_context = reader_context.get_record_context().clone();
@@ -359,6 +359,35 @@ impl KeyBasedFileGroupRecordBuffer {
         );
         let records = SpillableRecordMap::with_config(spill_config);
 
+        let changelog_schema = if emit_delete {
+            let schema = reader_schema.clone().ok_or_else(|| {
+                crate::error::CoreError::Schema("emitting deletes requires a reader schema".into())
+            })?;
+            if schema
+                .field_with_name(crate::metadata::meta_field::MetaField::Operation.as_ref())
+                .is_err()
+            {
+                return Err(crate::error::CoreError::Schema(
+                    "emitting deletes requires the operation field in the reader schema".into(),
+                ));
+            }
+            Some(schema)
+        } else {
+            None
+        };
+        let key_fields = if emit_delete {
+            RecordContext::configured_record_key_fields(&reader_context.table_config)
+        } else {
+            Vec::new()
+        };
+        let encoded_single_key = emit_delete
+            && RecordContext::should_encode_single_complex_key_field(
+                &reader_context.table_config,
+                false,
+                key_fields.len(),
+            );
+        let update_processor =
+            create_update_processor(changelog_schema, key_fields, encoded_single_key);
         let mut base = FileGroupRecordBuffer::new(
             merge_mode,
             merger,
@@ -393,6 +422,7 @@ impl KeyBasedFileGroupRecordBuffer {
 
         Ok(Self {
             base,
+            emit_delete,
             reader_context,
             record_context,
             unavailable_value,
@@ -666,7 +696,7 @@ impl KeyBasedFileGroupRecordBuffer {
                             .base
                             .buffered_record_merger
                             .final_merge(&base_rec, &log_rec)?;
-                        self.base.update_processor.process_update(
+                        let emitted = self.base.update_processor.process_update(
                             key,
                             Some(&base_rec),
                             &merged,
@@ -674,11 +704,7 @@ impl KeyBasedFileGroupRecordBuffer {
                         )?;
                         keep.append(false);
                         any_dropped = true;
-                        // A merged delete drops both rows, matching `Winner::LogDelete`;
-                        // this kernel never emits tombstones.
-                        if !merged.is_delete() {
-                            replacements.push(merged);
-                        }
+                        replacements.extend(emitted);
                         continue;
                     }
 
@@ -688,12 +714,14 @@ impl KeyBasedFileGroupRecordBuffer {
                     // in both base and log is an update unless the merged result is
                     // a delete (`Winner::LogDelete`). Base-only rows (the `None`
                     // arm) are intentionally not counted, matching Java.
-                    self.base.update_processor.process_update(
-                        key,
-                        Some(&log_rec),
-                        &log_rec,
-                        matches!(winner, Winner::LogDelete),
-                    )?;
+                    if !self.emit_delete {
+                        self.base.update_processor.process_update(
+                            key,
+                            Some(&log_rec),
+                            &log_rec,
+                            matches!(winner, Winner::LogDelete),
+                        )?;
+                    }
                     match winner {
                         Winner::Base => {
                             // Base wins the ordering. For a partial-update table
@@ -766,6 +794,13 @@ impl KeyBasedFileGroupRecordBuffer {
                         Winner::LogDelete => {
                             keep.append(false);
                             any_dropped = true;
+                            if self.emit_delete {
+                                replacements.extend(
+                                    self.base
+                                        .update_processor
+                                        .process_update(key, None, &log_rec, true)?,
+                                );
+                            }
                         }
                         Winner::LogData => {
                             keep.append(false);
@@ -849,7 +884,17 @@ impl KeyBasedFileGroupRecordBuffer {
                                     None => log_rec,
                                 },
                             };
-                            replacements.push(rec);
+                            if self.emit_delete {
+                                // A log winner replaces the base row.
+                                replacements.extend(self.base.update_processor.process_update(
+                                    key,
+                                    Some(&rec),
+                                    &rec,
+                                    false,
+                                )?);
+                            } else {
+                                replacements.push(rec);
+                            }
                         }
                     }
                 }
@@ -1499,7 +1544,7 @@ fn field_is_integer(schema: &apache_avro::Schema) -> bool {
 /// `reconcile_batch_to_schema` with "column '<x>' missing". The sound check is
 /// simply "any target field absent from the record"; for full records every
 /// target field is present, so it returns false after a bounded name scan.
-fn schema_is_partial(record_schema: &Schema, target_schema: &Schema) -> bool {
+pub(crate) fn schema_is_partial(record_schema: &Schema, target_schema: &Schema) -> bool {
     record_schema
         .metadata()
         .get(PARTIAL_UPDATE_SCHEMA_KEY)
@@ -1519,7 +1564,7 @@ fn schema_is_partial(record_schema: &Schema, target_schema: &Schema) -> bool {
 ///
 /// `partial` and `prior_row` are single-row batches (`prior_row` is the caller's
 /// `prior.slice(idx, 1)`); the result is one row in `target_schema`.
-fn overlay_partial_over_prior(
+pub(crate) fn overlay_partial_over_prior(
     partial: &RecordBatch,
     prior_row: &RecordBatch,
     target_schema: &SchemaRef,
@@ -1645,7 +1690,10 @@ fn reconcile_one_column(
 /// insert touching only a subset of columns) up to the full `target_schema`,
 /// filling every absent field with a typed null. Equivalent to overlaying onto
 /// an all-null prior row.
-fn pad_partial_to_target(partial: &RecordBatch, target_schema: &SchemaRef) -> Result<RecordBatch> {
+pub(crate) fn pad_partial_to_target(
+    partial: &RecordBatch,
+    target_schema: &SchemaRef,
+) -> Result<RecordBatch> {
     let partial_schema = partial.schema();
     let mut cols: Vec<ArrayRef> = Vec::with_capacity(target_schema.fields().len());
     for field in target_schema.fields() {
@@ -1731,9 +1779,11 @@ impl HoodieFileGroupRecordBuffer for KeyBasedFileGroupRecordBuffer {
                     Some(target) => schema_is_partial(&batch.schema(), target),
                     None => false,
                 };
-                let records = self
-                    .record_context
-                    .batch_to_buffered_records(&batch, self.base.delete_context.as_ref())?;
+                let records = self.record_context.batch_to_buffered_records_for_merge(
+                    &batch,
+                    self.base.delete_context.as_ref(),
+                    self.emit_delete,
+                )?;
                 for (key, record) in records {
                     // A delete tombstone carries no columns, so it is never
                     // partial whatever its block's schema says.
@@ -1997,8 +2047,7 @@ impl HoodieFileGroupRecordBuffer for KeyBasedFileGroupRecordBuffer {
         let mut output_records: Vec<BufferedRecord> = Vec::new();
         while self.has_next()? {
             if let Some(record) = self.next() {
-                // Deletes are dropped by the update processor (emit_delete is
-                // gated off), so any record reaching here is a data record.
+                // Emitted deletes already carry a tagged Arrow row image.
                 output_records.push(record);
             }
         }
@@ -2041,8 +2090,8 @@ impl HoodieFileGroupRecordBuffer for KeyBasedFileGroupRecordBuffer {
     }
 
     /// Drain any log records that were never matched by a base row, as one
-    /// final batch of inserts. Deletes are filtered out (they contribute
-    /// no output rows). Idempotent: subsequent calls return `Ok(None)`.
+    /// final batches. The update processor tags or suppresses deletes according
+    /// to the read mode. Idempotent: subsequent calls return `Ok(None)`.
     fn drain_log_only_inserts(&mut self, target_schema: &SchemaRef) -> Result<Option<RecordBatch>> {
         // Lazily start the drain on the first call: move the (possibly-spilled) map
         // into a streaming `SpillDrainIter`. Chunking below bounds drain-time memory
@@ -2080,13 +2129,13 @@ impl HoodieFileGroupRecordBuffer for KeyBasedFileGroupRecordBuffer {
             match next {
                 Some(Ok(r)) => {
                     let is_delete = r.is_delete();
-                    self.base.update_processor.process_update(
+                    let emitted = self.base.update_processor.process_update(
                         &r.record_key,
                         None,
                         &r,
                         is_delete,
                     )?;
-                    if !is_delete {
+                    if let Some(r) = emitted {
                         // A log-only partial-update record (IS_PARTIAL insert with no base
                         // row and no full prior to overlay) is still narrow; pad its absent
                         // columns to typed nulls so it reconciles to the output schema (the

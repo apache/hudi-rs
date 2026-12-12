@@ -149,6 +149,30 @@ All public symbols are re-exported from the `hudi` crate.
 
 `new_with_resolved_options` takes `hoodie.read.start.timestamp` and `hoodie.read.end.timestamp` in `hudi_options` as *requested* instant times and does not translate them, while a `Table` read on timeline layout v2 takes them as completion times (§1). No requested-time range is exact for a completion-time window: a commit requested inside the range can complete after the window ends. So for a layout-v2 incremental read, the caller must also filter `_hoodie_commit_time` to the instants the completion-time window admits. `hoodie.read.as.of.timestamp` is rejected; pin a read to an instant by passing its requested time as `hoodie.read.end.timestamp`. Below table version 8, a reader built this way can return rows of a delta commit that never completed, since only the timeline knows which commits completed.
 
+### Changelog reads of caller-planned splits
+
+The caller selects completed instants and the files visible in its window.
+Both file-group methods return `hudi_core::cdc::ChangelogBatch`, with Arrow row
+images and a parallel array of `Operation` bytes in Flink row-kind order.
+Both accept `&ReadOptions` for projection, batch size, and row filtering.
+
+- `read_changelog_stream(&FileSlicePaths, &ReadOptions)` uses the file-group
+  merger for base and log files. `with_emit_delete(true)` includes key-only
+  deletes, with null non-key fields. Set `hoodie.datasource.merge.type=skip_merge`
+  for log-only Flink splits to preserve the stored `_hoodie_operation`. Compaction
+  can discard intermediate history. Select exact requested instants with
+  `with_incremental_instant_times` when reading successive windows.
+- `read_cdc_file_split_stream(instant, &CdcFileSplit, &ReadOptions)` handles
+  supplemental CDC (`AsIs`), base-file inserts and deletes, replace commits, and
+  changes inferred from an ordinary MOR delta log. The delta merger selects one
+  record per key before the reader compares it to the before image. For supplemental CDC, supply
+  both image slices for `OP_KEY_ONLY`, or the after slice for `DATA_BEFORE`.
+  Supply the physical table schema with `with_data_schema` for log-only image
+  slices.
+
+The split contract works for a bounded set of commits or repeated polling.
+Use a planner that tracks completion-time windows for timeline layout v2.
+
 ### `ReadOptions` builder
 
 `with_filters` and `with_batch_size` validate eagerly and return `Result<Self>`; the others are infallible. Chains intermix with `?` propagation:

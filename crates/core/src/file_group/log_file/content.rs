@@ -390,6 +390,9 @@ impl Decoder {
                 .decode_avro_record_content(reader, header)
                 .and_then(|batches| mark_partial_update(batches, header))
                 .map(LogBlockContent::Records),
+            BlockType::CdcData => self
+                .decode_avro_record_content(reader, header)
+                .map(LogBlockContent::Records),
             BlockType::ParquetData => self
                 .decode_parquet_record_content(reader)
                 .and_then(|batches| mark_partial_update(batches, header))

@@ -79,6 +79,8 @@ pub enum RecordPayload {
     Owned(RecordBatch),
     /// Tombstone — the record represents a deletion and carries no payload.
     Delete,
+    /// Delete with an original row image, retained for changelog reads.
+    DeleteWithImage(RecordBatch),
 }
 
 impl RecordPayload {
@@ -91,13 +93,16 @@ impl RecordPayload {
         match self {
             RecordPayload::BatchRef { batch, row_idx } => Some(batch.slice(*row_idx, 1)),
             RecordPayload::Owned(batch) => Some(batch.clone()),
-            RecordPayload::Delete => None,
+            RecordPayload::Delete | RecordPayload::DeleteWithImage(_) => None,
         }
     }
 
     /// Returns true if this payload is a delete tombstone.
     pub fn is_delete(&self) -> bool {
-        matches!(self, RecordPayload::Delete)
+        matches!(
+            self,
+            RecordPayload::Delete | RecordPayload::DeleteWithImage(_)
+        )
     }
 }
 
@@ -167,6 +172,18 @@ impl BufferedRecord {
         }
     }
 
+    pub(crate) fn with_delete_image(mut self, image: RecordBatch) -> Self {
+        self.payload = RecordPayload::DeleteWithImage(image);
+        self
+    }
+
+    pub(crate) fn delete_image(&self) -> Option<&RecordBatch> {
+        match &self.payload {
+            RecordPayload::DeleteWithImage(image) => Some(image),
+            _ => None,
+        }
+    }
+
     /// Returns true if this record represents a deletion.
     pub fn is_delete(&self) -> bool {
         self.payload.is_delete()
@@ -187,7 +204,7 @@ impl BufferedRecord {
         match &self.payload {
             RecordPayload::BatchRef { batch, .. } => Some(batch.schema()),
             RecordPayload::Owned(batch) => Some(batch.schema()),
-            RecordPayload::Delete => None,
+            RecordPayload::Delete | RecordPayload::DeleteWithImage(_) => None,
         }
     }
 }

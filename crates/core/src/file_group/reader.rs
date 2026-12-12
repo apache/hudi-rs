@@ -18,6 +18,8 @@
  */
 //! [`FileGroupReader`] reads and merges the records of one file slice.
 
+mod changelog;
+
 use crate::Result;
 use crate::config::HudiConfigs;
 use crate::config::internal::HudiInternalConfig;
@@ -1451,6 +1453,7 @@ impl FileGroupReader {
                         .iter()
                         .any(|p| p.column() == s.column)
             }),
+            false,
         )
         .await?;
 

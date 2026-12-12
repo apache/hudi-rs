@@ -59,7 +59,7 @@ pub fn records_to_batch(records: Vec<BufferedRecord>, schema: SchemaRef) -> Resu
 
     for record in records {
         match record.payload {
-            RecordPayload::Delete => continue,
+            RecordPayload::Delete | RecordPayload::DeleteWithImage(_) => continue,
             RecordPayload::BatchRef { batch, row_idx } => {
                 let ptr = Arc::as_ptr(&batch);
                 let slot = match slot_of_ptr.get(&ptr) {

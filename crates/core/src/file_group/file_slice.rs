@@ -27,6 +27,21 @@ use crate::storage::util::join_path_segments;
 use std::collections::BTreeSet;
 use std::fmt::Display;
 
+/// Table-relative paths in a caller-selected file slice.
+#[derive(Clone, Debug, Default)]
+pub struct FileSlicePaths {
+    /// The base file, when the slice has one.
+    pub base_file: Option<String>,
+    /// Delta logs in Hudi file-slice scan order.
+    pub log_files: Vec<String>,
+}
+
+impl FileSlicePaths {
+    pub(crate) fn base_path(&self) -> &str {
+        self.base_file.as_deref().unwrap_or_default()
+    }
+}
+
 /// Within a [crate::file_group::FileGroup],
 /// a [FileSlice] is a logical group of [BaseFile] and [LogFile]s.
 #[derive(Clone, Debug)]

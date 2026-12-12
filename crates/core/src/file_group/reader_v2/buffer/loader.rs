@@ -179,6 +179,7 @@ impl FileGroupRecordBufferLoader for DefaultFileGroupRecordBufferLoader {
                     .to_string(),
             ));
         } else if reader_parameters.use_record_position
+            && !reader_parameters.emit_delete
             && input_split.base_file_path.is_some()
             && input_split.base_file_commit_time.is_some()
             && base_file_is_parquet(&reader_context.base_file_format)
@@ -213,18 +214,6 @@ impl FileGroupRecordBufferLoader for DefaultFileGroupRecordBufferLoader {
                 reader_parameters.emit_delete,
                 base_file_instant_time,
             )?)
-        } else if reader_parameters.emit_delete {
-            // Java's emitDeletes path synthesizes a delete row
-            // (RecordContext.getDeleteRow) and tags HoodieOperation.DELETE so
-            // deletes flow into the output (UpdateProcessor.java:91-101). That
-            // delete-row synthesis + operation tagging is not implemented; gate
-            // it loudly here rather than silently dropping deletes (which is the
-            // only supported posture). Mirrors the use_record_position gate above.
-            return Err(crate::error::CoreError::Unsupported(
-                "emit_delete=true (emitting delete records into the output) is not yet \
-                 implemented; the supported read path drops deletes from the merged output"
-                    .to_string(),
-            ));
         } else {
             Box::new(KeyBasedFileGroupRecordBuffer::new(
                 reader_context.clone(),
@@ -483,27 +472,6 @@ mod tests {
         .await;
         assert!(
             matches!(&err, CoreError::Unsupported(m) if m.contains("sort_output")),
-            "got: {err}"
-        );
-    }
-
-    /// Emitting deletes needs delete-row synthesis that is not implemented.
-    /// Refused rather than served by the buffer that drops deletes, which would
-    /// answer with silence instead of an error.
-    #[tokio::test]
-    async fn test_get_record_buffer_emit_delete_is_refused() {
-        let params = ReaderParameters {
-            emit_delete: true,
-            ..Default::default()
-        };
-        let err = load_err(
-            context_with("COMMIT_TIME_ORDERING"),
-            params,
-            "emit_delete must be refused",
-        )
-        .await;
-        assert!(
-            matches!(&err, CoreError::Unsupported(m) if m.contains("emit_delete")),
             "got: {err}"
         );
     }
