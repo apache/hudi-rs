@@ -1088,6 +1088,25 @@ pub(crate) fn commit_seqnos(
     builder.finish()
 }
 
+/// A string column holding `value` in each of its `rows` rows.
+pub(crate) fn repeated_strings(value: &str, rows: usize) -> Result<StringArray> {
+    if value
+        .len()
+        .checked_mul(rows)
+        .is_none_or(|bytes| i32::try_from(bytes).is_err())
+    {
+        return Err(CoreError::Write(format!(
+            "{rows} copies of a {}-byte value overflow a string column",
+            value.len()
+        )));
+    }
+    Ok(StringArray::try_new(
+        arrow::buffer::OffsetBuffer::from_repeated_length(value.len(), rows),
+        arrow::buffer::Buffer::from_vec(value.repeat(rows).into_bytes()),
+        None,
+    )?)
+}
+
 pub(crate) fn prepare_batches_for_write(
     hudi_configs: &crate::config::HudiConfigs,
     batches: &[RecordBatch],
@@ -1280,10 +1299,7 @@ fn prepare_batches_with_keys(
             with_meta_columns(
                 batch,
                 Arc::new(StringArray::from_iter_values(keys)),
-                Arc::new(StringArray::from_iter_values(std::iter::repeat_n(
-                    partition_path,
-                    keys.len(),
-                ))),
+                Arc::new(repeated_strings(partition_path, keys.len())?),
                 instant,
                 file_name,
                 row_id_offset + rows.start,
@@ -1308,11 +1324,11 @@ pub(super) fn with_meta_columns(
     let mut fields = MetaField::schema().fields().to_vec();
     fields.extend(batch.schema().fields().iter().cloned());
     let mut columns: Vec<ArrayRef> = vec![
-        Arc::new(StringArray::from(vec![instant; rows])),
+        Arc::new(repeated_strings(instant, rows)?),
         Arc::new(commit_seqnos(instant, partition_id, row_id_offset, rows)),
         record_keys,
         partition_paths,
-        Arc::new(StringArray::from(vec![file_name; rows])),
+        Arc::new(repeated_strings(file_name, rows)?),
     ];
     columns.extend(batch.columns().iter().cloned());
     RecordBatch::try_new(Arc::new(arrow_schema::Schema::new(fields)), columns)
@@ -1364,6 +1380,20 @@ mod tests {
             ]
         );
         assert_eq!(commit_seqnos("20260101000000000", 0, 0, 0).len(), 0);
+    }
+
+    #[test]
+    fn test_repeated_strings_matches_a_column_of_copies() -> Result<()> {
+        for (value, rows) in [("p=1", 3), ("p=1", 1), ("p=1", 0), ("", 4)] {
+            assert_eq!(
+                repeated_strings(value, rows)?,
+                StringArray::from(vec![value; rows])
+            );
+        }
+        let wide = "x".repeat(1 << 16);
+        let error = repeated_strings(&wide, 1 << 15).unwrap_err();
+        assert!(error.to_string().contains("overflow"), "{error}");
+        Ok(())
     }
 
     #[test]

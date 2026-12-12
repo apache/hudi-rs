@@ -47,7 +47,7 @@ use crate::metadata::commit::HoodieWriteStat;
 use crate::metadata::meta_field::MetaField;
 use crate::storage::Storage;
 use crate::table::ReadOptions;
-use crate::write::append::{arrow_schema_to_avro_json, with_meta_columns};
+use crate::write::append::{arrow_schema_to_avro_json, repeated_strings, with_meta_columns};
 use crate::write::file::{base_file_bloom_filter_config, parquet_writer_props};
 use crate::write::{ParquetFileWriter, align_batch_to_schema};
 
@@ -232,7 +232,7 @@ impl StagedWrite {
         with_meta_columns(
             &data,
             Arc::new(keys.clone()),
-            Arc::new(StringArray::from(vec![self.partition.as_str(); rows])),
+            Arc::new(repeated_strings(&self.partition, rows)?),
             &self.instant,
             file_name,
             offset,

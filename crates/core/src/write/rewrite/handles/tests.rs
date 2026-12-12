@@ -160,6 +160,55 @@ async fn test_create_stages_only_the_marked_file_and_never_overwrites() -> Resul
 }
 
 #[tokio::test]
+async fn test_create_writes_meta_columns_as_utf8_with_per_file_values() -> Result<()> {
+    let store = Arc::new(InMemory::new());
+    let mut handle = create(&store, FIRST).build()?;
+    let path = handle.path().to_owned();
+    handle
+        .write(&batch(
+            &["a", "b"],
+            &[Some(1), Some(2)],
+            &[Some(1), Some(2)],
+            &[false, false],
+        ))
+        .await?;
+    handle
+        .write(&batch(&["c"], &[Some(3)], &[Some(3)], &[false]))
+        .await?;
+    handle.close().await?;
+
+    let saved = read_base(&store, &path).await?;
+    let meta: Vec<Field> = saved.schema().fields()[..5]
+        .iter()
+        .map(|field| field.as_ref().clone())
+        .collect();
+    let expected: Vec<Field> = MetaField::field_names()
+        .into_iter()
+        .map(|name| Field::new(name, DataType::Utf8, false))
+        .collect();
+    assert_eq!(meta, expected);
+    let values = |name| -> Result<Vec<String>> {
+        Ok(string_column(&saved, name)?
+            .iter()
+            .map(|value| value.unwrap_or_default().to_owned())
+            .collect())
+    };
+    let file_name = path.rsplit('/').next().unwrap_or_default();
+    assert_eq!(values("_hoodie_commit_time")?, [FIRST; 3]);
+    assert_eq!(values("_hoodie_partition_path")?, ["p=1"; 3]);
+    assert_eq!(values("_hoodie_file_name")?, [file_name; 3]);
+    assert_eq!(values("_hoodie_record_key")?, ["a", "b", "c"]);
+    let seqnos: Vec<usize> = values("_hoodie_commit_seqno")?
+        .iter()
+        .map(|seqno| seqno.strip_prefix(&format!("{FIRST}_5_"))?.parse().ok())
+        .collect::<Option<_>>()
+        .expect("sequence numbers carry the instant and task partition");
+    assert_eq!(seqnos[1], seqnos[0] + 1);
+    assert!(seqnos[2] > seqnos[1]);
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_create_counts_and_skips_deletes_for_new_groups() -> Result<()> {
     let store = Arc::new(InMemory::new());
     let key_only = batch(&["key-only"], &[None], &[None], &[true]).project(&[0, 3])?;
