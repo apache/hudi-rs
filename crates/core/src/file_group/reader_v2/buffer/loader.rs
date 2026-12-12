@@ -36,16 +36,24 @@
 //! ```
 
 use crate::Result;
+use crate::config::HudiConfigs;
+use crate::file_group::log_file::BlockType;
+use crate::file_group::log_file::content::Decoder;
 use crate::file_group::reader_v2::buffer::HoodieFileGroupRecordBuffer;
 use crate::file_group::reader_v2::buffer::key_based::KeyBasedFileGroupRecordBuffer;
 use crate::file_group::reader_v2::buffer::position_based::PositionBasedFileGroupRecordBuffer;
 use crate::file_group::reader_v2::input_split::InputSplit;
+use crate::file_group::reader_v2::log_record_reader::{
+    CompletionGate, decode_log_blocks, select_log_blocks, walk_log_headers,
+};
 use crate::file_group::reader_v2::merged_log_record_reader::HoodieMergedLogRecordReader;
 use crate::file_group::reader_v2::metadata_merger::resolve_custom_merger;
 use crate::file_group::reader_v2::read_stats::HoodieReadStats;
 use crate::file_group::reader_v2::reader_context::ReaderContext;
 use crate::file_group::reader_v2::reader_parameters::ReaderParameters;
 use crate::storage::Storage;
+use arrow_array::RecordBatch;
+use futures::{StreamExt, TryStreamExt, stream::BoxStream};
 use std::sync::Arc;
 
 /// Result of loading a record buffer.
@@ -81,7 +89,7 @@ pub trait FileGroupRecordBufferLoader: Send + Sync + std::fmt::Debug {
 ///
 /// ## Buffer strategy selection:
 /// ```text
-/// is_skip_merge?  → UnmergedFileGroupRecordBuffer (not implemented)
+/// is_skip_merge?  → unmerged log stream
 /// sort_outputs?   → SortedKeyBasedFileGroupRecordBuffer (not implemented)
 /// use_record_position && base_file?  → PositionBasedFileGroupRecordBuffer ★
 /// DEFAULT         → KeyBasedFileGroupRecordBuffer ★
@@ -92,6 +100,49 @@ pub struct DefaultFileGroupRecordBufferLoader;
 impl DefaultFileGroupRecordBufferLoader {
     pub fn new() -> Self {
         Self
+    }
+
+    /// Open the skip-merge log stream. Data blocks preserve physical row
+    /// order and stored operations. Delete blocks carry only keys, so the
+    /// unmerged reader skips them. Decode one block at a time.
+    pub(crate) async fn load_unmerged_logs(
+        context: &ReaderContext,
+        storage: Arc<Storage>,
+        paths: Vec<String>,
+    ) -> Result<BoxStream<'static, Result<RecordBatch>>> {
+        let configs = Arc::new(HudiConfigs::new(context.table_config.clone()));
+        let blocks = walk_log_headers(configs.clone(), storage, paths)
+            .await?
+            .into_iter()
+            .flatten()
+            .collect();
+        let gate = context
+            .completion_gate_inputs
+            .as_deref()
+            .map(CompletionGate::new);
+        let latest = if context.latest_commit_time.is_empty() {
+            crate::file_group::reader_v2::MAX_INSTANT_TIME
+        } else {
+            &context.latest_commit_time
+        };
+        let range = context
+            .log_instant_range
+            .clone()
+            .or_else(|| context.instant_range.clone());
+        let (_, scan) =
+            select_log_blocks(blocks, latest, &range, &context.timezone(), gate.as_ref())?;
+        let blocks = scan
+            .current_instant_log_blocks
+            .into_iter()
+            .rev()
+            .filter(|block| block.is_data_block() && block.block_type != BlockType::CdcData);
+        let decoder = Decoder::new(configs)
+            .with_hfile_as_records(true)
+            .with_key_predicate(context.key_predicate.clone())
+            .with_reader_schema(context.schema_handler.reader_schema_json.clone());
+        Ok(decode_log_blocks(decoder, blocks)
+            .map_ok(|(_, batch)| batch)
+            .boxed())
     }
 }
 
@@ -162,18 +213,7 @@ impl FileGroupRecordBufferLoader for DefaultFileGroupRecordBufferLoader {
 
         // STEP: Instantiate buffer (strategy selection)
         // Mirrors Java's DefaultFileGroupRecordBufferLoader.getRecordBuffer() lines 67-80.
-        let is_skip_merge = reader_context
-            .hoodie_reader_config
-            .get(crate::file_group::reader_v2::reader_context::CONFIG_MERGE_TYPE)
-            .map(|v| v.eq_ignore_ascii_case("skip_merge"))
-            .unwrap_or(false);
-
-        let record_buffer: Box<dyn HoodieFileGroupRecordBuffer> = if is_skip_merge {
-            return Err(crate::error::CoreError::Unsupported(
-                "UnmergedFileGroupRecordBuffer (skip_merge mode) is not yet implemented"
-                    .to_string(),
-            ));
-        } else if reader_parameters.sort_output {
+        let record_buffer: Box<dyn HoodieFileGroupRecordBuffer> = if reader_parameters.sort_output {
             return Err(crate::error::CoreError::Unsupported(
                 "SortedKeyBasedFileGroupRecordBuffer (sort_output mode) is not yet implemented"
                     .to_string(),
@@ -215,10 +255,11 @@ impl FileGroupRecordBufferLoader for DefaultFileGroupRecordBufferLoader {
                 base_file_instant_time,
             )?)
         } else {
-            Box::new(KeyBasedFileGroupRecordBuffer::new(
+            Box::new(KeyBasedFileGroupRecordBuffer::new_for_read(
                 reader_context.clone(),
                 merge_mode,
                 reader_parameters.emit_delete,
+                reader_parameters.suppress_key_only_deletes,
             )?)
         };
 
@@ -345,7 +386,6 @@ mod tests {
     use crate::config::HudiConfigs;
     use crate::error::CoreError;
     use crate::file_group::reader_v2::read_stats::HoodieReadStats;
-    use crate::file_group::reader_v2::reader_context::CONFIG_MERGE_TYPE;
     use crate::storage::util::parse_uri;
 
     /// A context and split that reach the strategy gate without needing storage:
@@ -433,26 +473,6 @@ mod tests {
         assert!(
             !err.to_string().contains("Unsupported merge mode"),
             "an unset mode must default rather than be refused, got: {err}"
-        );
-    }
-
-    /// `skip_merge` asks for unmerged output, which has no buffer here. Refused
-    /// loudly: served by the merging buffer instead, a caller would silently get
-    /// merged rows they explicitly asked not to have.
-    #[tokio::test]
-    async fn test_get_record_buffer_skip_merge_is_refused() {
-        let mut ctx = context_with("COMMIT_TIME_ORDERING");
-        ctx.hoodie_reader_config
-            .insert(CONFIG_MERGE_TYPE.to_string(), "skip_merge".to_string());
-        let err = load_err(
-            ctx,
-            ReaderParameters::default(),
-            "skip_merge must be refused",
-        )
-        .await;
-        assert!(
-            matches!(&err, CoreError::Unsupported(m) if m.contains("skip_merge")),
-            "got: {err}"
         );
     }
 

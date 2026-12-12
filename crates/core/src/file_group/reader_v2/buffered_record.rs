@@ -42,6 +42,7 @@
 
 use std::sync::Arc;
 
+use crate::metadata::meta_field::Operation;
 use arrow_array::RecordBatch;
 use arrow_buffer::i256;
 
@@ -122,6 +123,9 @@ pub struct BufferedRecord {
     /// The in-memory record payload (zero-copy batch ref, owned batch, or delete).
     pub payload: RecordPayload,
 
+    /// Output operation assigned by the update processor after merging.
+    pub(crate) operation: Option<Operation>,
+
     /// The ordering value used for merge conflict resolution.
     /// Higher ordering value wins during delta merge.
     pub ordering_value: Option<OrderingValue>,
@@ -142,6 +146,7 @@ impl BufferedRecord {
         Self {
             record_key,
             payload: RecordPayload::BatchRef { batch, row_idx },
+            operation: None,
             ordering_value,
         }
     }
@@ -159,6 +164,7 @@ impl BufferedRecord {
         Self {
             record_key,
             payload: RecordPayload::Owned(data),
+            operation: None,
             ordering_value,
         }
     }
@@ -168,6 +174,7 @@ impl BufferedRecord {
         Self {
             record_key,
             payload: RecordPayload::Delete,
+            operation: None,
             ordering_value,
         }
     }

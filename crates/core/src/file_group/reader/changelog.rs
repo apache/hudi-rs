@@ -27,9 +27,8 @@ use futures::{StreamExt, TryStreamExt};
 
 use super::{
     BaseFileReadOptions, CoreError, FileGroupReader, HudiReadConfig, MetaField, ReadOptions,
-    Result, commit_time_membership_mask, project_batch_by_names,
+    Result, commit_time_membership_mask, project_batch_by_names, skips_merge,
 };
-use crate::config::read_options::EMIT_DELETE;
 use crate::file_group::log_file::content::Decoder;
 #[cfg(test)]
 use crate::file_group::log_file::log_block::BlockMetadataKey;
@@ -37,7 +36,8 @@ use crate::file_group::log_file::log_block::{BlockType, LogBlock};
 use crate::file_group::reader_v2::log_record_reader::{
     CompletionGate, select_log_blocks, walk_log_headers,
 };
-use crate::file_group::reader_v2::reader_context::CONFIG_MERGE_TYPE;
+use crate::file_group::reader_v2::reader_parameters::ReaderParameters;
+use crate::file_group::reader_v2::record_context::RecordContext;
 
 mod cdc;
 
@@ -49,8 +49,8 @@ use crate::timeline::selector::InstantRange;
 impl FileGroupReader {
     /// Stream the stored intermediate row operations of a caller-planned MOR slice.
     ///
-    /// Set `hoodie.datasource.merge.type=skip_merge` for an unmerged log-only
-    /// slice. In this mode, rows are read in log order. The stored
+    /// Set `hoodie.datasource.merge.type=skip_merge` to read base rows followed
+    /// by unmerged log rows in log order. The stored
     /// `_hoodie_operation` yields all four operations, including update-before.
     /// Records without an operation are inserts.
     /// Key-only delete blocks carry no row image, so this path skips them like
@@ -60,7 +60,7 @@ impl FileGroupReader {
     /// instants in a poll. Otherwise the reader's requested-time bounds apply.
     /// The caller supplies files visible to that window. With the default
     /// `payload_combine` merge type, base and log records go through the
-    /// file-group merger. Set [`ReadOptions::with_emit_delete`] to receive deletes,
+    /// file-group merger. Set [`Self::with_emit_delete`] to receive deletes,
     /// including key-only rows when the log carries only the key.
     /// [`ReadOptions::with_projection`] and [`ReadOptions::with_batch_size`] apply
     /// to both paths. Predicates on changelog rows are applied after the read.
@@ -107,37 +107,16 @@ impl FileGroupReader {
             }
         }
         reader.hudi_configs = Arc::new(crate::config::HudiConfigs::new(configs));
-        let merge_type = options
-            .hudi_options
-            .get(CONFIG_MERGE_TYPE)
-            .map(String::as_str)
-            .or_else(|| reader.hudi_configs.get_raw(CONFIG_MERGE_TYPE))
-            .unwrap_or("payload_combine");
-        let unmerged = merge_type.eq_ignore_ascii_case("skip_merge");
-        let batches = if unmerged {
-            if slice.base_file.is_some() {
-                return Err(CoreError::InvalidValue(
-                    "skip_merge changelog reads require a log-only file slice".into(),
-                ));
-            }
-            let range = reader.create_instant_range_for_log_file_scan()?;
-            let blocks = reader.changelog_log_blocks(&slice.log_files, range).await?;
-            reader
-                .decode_changelog_blocks(
-                    blocks
-                        .into_iter()
-                        .filter(|block| is_data_block(&block.block_type)),
-                )
-                .map_ok(|(_, batch)| (batch, false))
-                .boxed()
-        } else if merge_type.eq_ignore_ascii_case("payload_combine") {
-            reader.read_merged_changelog(slice, options).await?
-        } else {
+        let merge_type = reader.merge_type(options).unwrap_or("payload_combine");
+        let unmerged = skips_merge(Some(merge_type));
+        if !unmerged && !merge_type.eq_ignore_ascii_case("payload_combine") {
             return Err(CoreError::InvalidValue(format!(
                 "unknown changelog merge type '{merge_type}'"
             )));
-        };
-        let target_schema = reader.data_schema_override.clone().filter(|_| unmerged);
+        }
+        let batches = reader
+            .read_changelog_batches(slice, options, unmerged)
+            .await?;
         let changes = batches.map(move |item| {
             let (mut rows, synthetic_operation) = item?;
             let operations = intermediate_operations(&rows)?;
@@ -145,35 +124,32 @@ impl FileGroupReader {
                 let idx = rows.schema_ref().index_of(MetaField::Operation.as_ref())?;
                 rows.remove_column(idx);
             }
-            if let Some(schema) = &target_schema {
-                rows = crate::schema::batch_evolution::project_batch_to_schema(&rows, schema)?;
-            }
             Ok(ChangelogBatch { rows, operations })
         });
         self.finish_changelog(changes.boxed(), options)
     }
 
-    async fn read_merged_changelog(
+    async fn read_changelog_batches(
         &self,
         slice: &FileSlicePaths,
         options: &ReadOptions,
+        unmerged: bool,
     ) -> Result<BoxStream<'static, Result<(RecordBatch, bool)>>> {
         let range = self.create_instant_range_for_log_file_scan()?;
-        let bounded = bool::from(
-            self.hudi_configs
-                .get_or_default(super::HudiTableConfig::PopulatesMetaFields),
-        ) && (range.is_bounded_below() || range.end_timestamp()?.is_some());
+        let bounded = (!unmerged || slice.log_files.is_empty())
+            && bool::from(
+                self.hudi_configs
+                    .get_or_default(super::HudiTableConfig::PopulatesMetaFields),
+            )
+            && (range.is_bounded_below() || range.end_timestamp()?.is_some());
         let configs = self.v2_reader_configs(options)?;
-        let emit_delete = options
-            .hudi_options
-            .get(EMIT_DELETE)
-            .map(|raw| {
-                raw.parse::<bool>().map_err(|err| {
-                    CoreError::InvalidValue(format!("invalid {EMIT_DELETE} value '{raw}': {err}"))
-                })
-            })
-            .transpose()?
-            .unwrap_or(false);
+        let emit_delete = self.emit_delete && !unmerged;
+        let suppress_key_only_deletes = emit_delete
+            && options.projection.as_ref().is_some_and(|projection| {
+                RecordContext::configured_record_key_fields(&configs.as_options())
+                    .iter()
+                    .any(|field| !projection.contains(field))
+            });
 
         let (batches, synthetic_operation) = if slice.log_files.is_empty() {
             let batches = if let Some(path) = &slice.base_file {
@@ -186,11 +162,16 @@ impl FileGroupReader {
             if let Some(path) = &slice.base_file {
                 self.refuse_bootstrap_skeleton(path)?;
             }
-            let data_schema = self.resolved_data_schema(slice.base_path()).await?;
+            let data_schema = self.v2_slice_schema(slice.base_path(), options).await?;
             let op_name = MetaField::Operation.as_ref();
-            let synthetic_operation = data_schema.column_with_name(op_name).is_none();
-            let schema = if emit_delete || synthetic_operation {
-                let mut fields = data_schema.fields().to_vec();
+            let synthetic_operation = data_schema
+                .as_ref()
+                .is_some_and(|schema| schema.column_with_name(op_name).is_none());
+            let schema = data_schema.map(|schema| {
+                if !emit_delete && !synthetic_operation {
+                    return schema;
+                }
+                let mut fields = schema.fields().to_vec();
                 if emit_delete {
                     for field in &mut fields {
                         *field = Arc::new(field.as_ref().clone().with_nullable(true));
@@ -199,33 +180,30 @@ impl FileGroupReader {
                 if synthetic_operation {
                     fields.push(Arc::new(Field::new(op_name, DataType::Utf8, true)));
                 }
-                Arc::new(Schema::new_with_metadata(
-                    fields,
-                    data_schema.metadata().clone(),
-                ))
-            } else {
-                data_schema
-            };
-            let mut configs = configs.as_options();
-            configs.remove(CONFIG_MERGE_TYPE);
+                Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()))
+            });
             let partition =
                 std::path::Path::new(slice.base_file.as_ref().unwrap_or(&slice.log_files[0]))
                     .parent()
                     .map(|parent| parent.to_string_lossy().into_owned())
                     .unwrap_or_default();
             let (batches, _) = crate::file_group::reader_v2::adapter::read_file_slice_stream(
-                Arc::new(crate::config::HudiConfigs::new(configs)),
+                configs,
                 self.storage.clone(),
                 slice.base_path(),
                 None,
                 slice.log_files.clone(),
                 partition,
                 None,
-                Some(schema),
+                schema,
                 None,
                 self.completion_gate_inputs.clone(),
                 None,
-                emit_delete,
+                ReaderParameters {
+                    emit_delete,
+                    suppress_key_only_deletes,
+                    ..Default::default()
+                },
             )
             .await?;
             (batches, synthetic_operation)
@@ -361,27 +339,10 @@ impl FileGroupReader {
         &self,
         blocks: impl Iterator<Item = LogBlock> + Send + 'static,
     ) -> BoxStream<'static, Result<(BlockType, RecordBatch)>> {
-        let decoder = Arc::new(Decoder::new(self.hudi_configs.clone()));
-        stream::iter(blocks)
-            .then(move |mut block| {
-                let decoder = decoder.clone();
-                async move {
-                    block.load_content(&decoder).await?;
-                    let block_type = block.block_type;
-                    let records = block.content.into_records().ok_or_else(|| {
-                        CoreError::LogBlockError("changelog block has no Arrow records".into())
-                    })?;
-                    Ok::<_, CoreError>(stream::iter(
-                        records
-                            .data_batches
-                            .into_iter()
-                            .chain(records.delete_batches.into_iter().map(|(batch, _)| batch))
-                            .map(move |batch| Ok((block_type.clone(), batch))),
-                    ))
-                }
-            })
-            .try_flatten()
-            .boxed()
+        crate::file_group::reader_v2::log_record_reader::decode_log_blocks(
+            Decoder::new(self.hudi_configs.clone()).with_hfile_as_records(true),
+            blocks,
+        )
     }
 }
 

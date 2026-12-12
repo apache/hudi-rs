@@ -27,9 +27,8 @@
 use super::buffered_record::BufferedRecord;
 use crate::Result;
 use crate::metadata::meta_field::{MetaField, Operation};
-use arrow_array::{Array, ArrayRef, RecordBatch, StringArray, new_null_array};
+use arrow_array::{Array, RecordBatch, StringArray, new_null_array};
 use arrow_schema::SchemaRef;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Per-merge counts of insert / update / delete operations.
@@ -124,7 +123,15 @@ impl UpdateProcessor for StandardUpdateProcessor {
                 .filter(|op| *op == Operation::UpdateBefore)
                 .unwrap_or(Operation::Delete);
             let row = match image {
-                Some(row) => row,
+                Some(row) => crate::schema::batch_evolution::project_batch_to_schema(&row, schema)?,
+                None if self.record_key_fields.is_empty()
+                    || self
+                        .record_key_fields
+                        .iter()
+                        .any(|field| schema.index_of(field).is_err()) =>
+                {
+                    return Ok(None);
+                }
                 None => delete_row(
                     schema,
                     record_key,
@@ -132,33 +139,23 @@ impl UpdateProcessor for StandardUpdateProcessor {
                     self.encoded_single_key,
                 )?,
             };
-            let tagged = tag_row(&row, schema, operation)?;
-            return Ok(Some(BufferedRecord::new_data(
-                record_key.to_owned(),
-                tagged,
-                None,
-            )));
+            let mut record = BufferedRecord::new_data(record_key.to_owned(), row, None);
+            record.operation = Some(operation);
+            return Ok(Some(record));
         }
         // handleNonDeletes: prev present → update; prev absent → insert.
-        if previous_record.is_some() {
+        let operation = if previous_record.is_some() {
             self.num_updates.fetch_add(1, Ordering::Relaxed);
+            Operation::UpdateAfter
         } else {
             self.num_inserts.fetch_add(1, Ordering::Relaxed);
+            Operation::Insert
+        };
+        let mut record = merged_record.clone();
+        if self.changelog_schema.is_some() {
+            record.operation = Some(operation);
         }
-        if let (Some(schema), Some(row)) = (&self.changelog_schema, merged_record.get_record()) {
-            let operation = if previous_record.is_some() {
-                Operation::UpdateAfter
-            } else {
-                Operation::Insert
-            };
-            let rows = tag_row(&row, schema, operation)?;
-            return Ok(Some(BufferedRecord::new_data(
-                merged_record.record_key.clone(),
-                rows,
-                merged_record.ordering_value.clone(),
-            )));
-        }
-        Ok(Some(merged_record.clone()))
+        Ok(Some(record))
     }
 
     fn read_stats_counts(&self) -> UpdateStats {
@@ -237,20 +234,6 @@ fn delete_row(
         })
         .collect::<Result<Vec<_>>>()?;
     Ok(RecordBatch::try_new(schema.clone(), arrays)?)
-}
-
-pub(crate) fn tag_row(
-    row: &RecordBatch,
-    schema: &SchemaRef,
-    operation: Operation,
-) -> Result<RecordBatch> {
-    let mut row = crate::schema::batch_evolution::project_batch_to_schema(row, schema)?;
-    let column = schema.index_of(MetaField::Operation.as_ref())?;
-    let mut columns = row.columns().to_vec();
-    columns[column] =
-        Arc::new(StringArray::from(vec![operation.as_name(); row.num_rows()])) as ArrayRef;
-    row = RecordBatch::try_new(schema.clone(), columns)?;
-    Ok(row)
 }
 
 pub fn create_update_processor(

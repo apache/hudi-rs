@@ -566,6 +566,36 @@ pub(crate) async fn walk_log_headers(
         .await
 }
 
+/// Decode the selected blocks lazily, preserving their data and delete batches.
+pub(crate) fn decode_log_blocks(
+    decoder: crate::file_group::log_file::content::Decoder,
+    blocks: impl Iterator<Item = LogBlock> + Send + 'static,
+) -> futures::stream::BoxStream<'static, Result<(BlockType, arrow_array::RecordBatch)>> {
+    let decoder = Arc::new(decoder);
+    futures::stream::iter(blocks)
+        .then(move |mut block| {
+            let decoder = decoder.clone();
+            async move {
+                block.load_content(&decoder).await?;
+                let block_type = block.block_type;
+                let records = block.content.into_records().ok_or_else(|| {
+                    crate::error::CoreError::LogBlockError(
+                        "changelog block has no Arrow records".into(),
+                    )
+                })?;
+                Ok::<_, crate::error::CoreError>(futures::stream::iter(
+                    records
+                        .data_batches
+                        .into_iter()
+                        .chain(records.delete_batches.into_iter().map(|(batch, _)| batch))
+                        .map(move |batch| Ok((block_type.clone(), batch))),
+                ))
+            }
+        })
+        .try_flatten()
+        .boxed()
+}
+
 /// Apply the same instant, rollback and compaction selection for merged and
 /// unmerged log readers.
 pub(crate) fn select_log_blocks(

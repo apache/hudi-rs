@@ -294,6 +294,15 @@ impl KeyBasedFileGroupRecordBuffer {
         merge_mode: String,
         emit_delete: bool,
     ) -> crate::Result<Self> {
+        Self::new_for_read(reader_context, merge_mode, emit_delete, false)
+    }
+
+    pub(super) fn new_for_read(
+        reader_context: Arc<ReaderContext>,
+        merge_mode: String,
+        emit_delete: bool,
+        suppress_key_only_deletes: bool,
+    ) -> Result<Self> {
         let merger =
             BufferedRecordMergerFactory::create_with(&merge_mode, &reader_context.table_config)?;
         // Get the shared RecordContext from ReaderContext (mirrors Java's
@@ -375,7 +384,7 @@ impl KeyBasedFileGroupRecordBuffer {
         } else {
             None
         };
-        let key_fields = if emit_delete {
+        let key_fields = if emit_delete && !suppress_key_only_deletes {
             RecordContext::configured_record_key_fields(&reader_context.table_config)
         } else {
             Vec::new()
@@ -2140,12 +2149,20 @@ impl HoodieFileGroupRecordBuffer for KeyBasedFileGroupRecordBuffer {
                         // row and no full prior to overlay) is still narrow; pad its absent
                         // columns to typed nulls so it reconciles to the output schema (the
                         // omitted columns have no prior value, so null is correct).
-                        let r = match r.get_record() {
-                            Some(b) if schema_is_partial(&b.schema(), target_schema) => {
-                                let padded = pad_partial_to_target(&b, target_schema)?;
-                                BufferedRecord::new_data(r.record_key, padded, r.ordering_value)
+                        let r = if r
+                            .schema()
+                            .is_some_and(|schema| schema_is_partial(&schema, target_schema))
+                            && let Some(batch) = r.get_record()
+                        {
+                            let padded = pad_partial_to_target(&batch, target_schema)?;
+                            BufferedRecord {
+                                payload: super::super::buffered_record::RecordPayload::Owned(
+                                    padded,
+                                ),
+                                ..r
                             }
-                            _ => r,
+                        } else {
+                            r
                         };
                         records.push(r);
                     }

@@ -26,6 +26,7 @@ use parquet::arrow::ArrowWriter;
 
 use super::*;
 use crate::file_group::log_file::writer::LogFileWriter;
+use crate::file_group::reader_v2::reader_context::CONFIG_MERGE_TYPE;
 
 const FIRST: &str = "20261201000000001";
 const ROLLED_BACK: &str = "20261201000000002";
@@ -219,6 +220,59 @@ async fn test_intermediate_changelog_keeps_all_operations_and_admits_only_select
 }
 
 #[tokio::test]
+async fn test_skip_merge_file_slice_reads_base_then_log_rows() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    base_file(&dir, OLD_BASE, FIRST, &["a", "b"], &[5, 6]);
+    let mut log = intermediate_block(SECOND, &[("a", "-U", 5), ("a", "U", 10), ("b", "D", 6)]);
+    log.extend(build_delete_log_block(SECOND, &[("missing", "")], 0)?);
+    std::fs::write(dir.path().join(SECOND_LOG), log).unwrap();
+
+    let slice = FileSlicePaths {
+        base_file: Some(OLD_BASE.into()),
+        log_files: vec![SECOND_LOG.into()],
+    };
+    let reader = test_reader(&dir, "MERGE_ON_READ")?;
+    let options = unmerged();
+    let eager = reader
+        .read_file_slice_from_paths(slice.base_path(), &slice.log_files, &options)
+        .await?;
+    let values = |batch: &RecordBatch| {
+        arrow_array::cast::as_primitive_array::<arrow_array::types::Int64Type>(batch.column(0))
+            .values()
+            .to_vec()
+    };
+    assert_eq!(values(&eager), [5, 6, 5, 10, 6]);
+
+    let streamed: Vec<_> = reader
+        .read_file_slice_from_paths_stream(slice.base_path(), &slice.log_files, &options)
+        .await?
+        .try_collect()
+        .await?;
+    assert_eq!(
+        streamed.iter().flat_map(values).collect::<Vec<_>>(),
+        [5, 6, 5, 10, 6]
+    );
+
+    let changes: Vec<_> = reader
+        .read_changelog_stream(&slice, &options)
+        .await?
+        .try_collect()
+        .await?;
+    assert_eq!(
+        value_rows(&changes),
+        [(0, 5), (0, 6), (1, 5), (2, 10), (3, 6)]
+    );
+    let changes: Vec<_> = reader
+        .with_incremental_instant_times([SECOND])?
+        .read_changelog_stream(&slice, &options)
+        .await?
+        .try_collect()
+        .await?;
+    assert_eq!(value_rows(&changes), [(1, 5), (2, 10), (3, 6)]);
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_cdc_inline_before_after_expands_update_into_two_ordered_images() -> Result<()> {
     let dir = tempfile::tempdir().unwrap();
     let json = r#"{"type":"record","name":"CDC","fields":[
@@ -392,10 +446,11 @@ async fn merged_changelog_emits_key_only_deletes_and_preserves_update_before() -
         log_files: vec![SECOND_LOG.into()],
     };
     let options = ReadOptions::new()
-        .with_emit_delete(true)
         .with_projection(["_hoodie_record_key", "id", "value"])
         .with_batch_size(1)?;
     let changes: Vec<_> = reader
+        .clone()
+        .with_emit_delete(true)
         .read_changelog_stream(&paths, &options)
         .await?
         .try_collect()
@@ -428,8 +483,35 @@ async fn merged_changelog_emits_key_only_deletes_and_preserves_update_before() -
             ("updated", Operation::UpdateAfter, Some(20)),
         ]
     );
+    let without_key: Vec<_> = reader
+        .clone()
+        .with_emit_delete(true)
+        .read_changelog_stream(&paths, &projected())
+        .await?
+        .try_collect()
+        .await?;
+    let mut values = value_rows(&without_key);
+    values.sort();
+    assert_eq!(values, [(0, 60), (1, 40), (2, 20)]);
+
+    let mut no_configured_key = reader.clone().with_emit_delete(true);
+    let mut configs = no_configured_key.hudi_configs.as_options();
+    configs.remove(super::super::HudiTableConfig::RecordKeyFields.as_ref());
+    no_configured_key.hudi_configs = Arc::new(crate::config::HudiConfigs::new(configs));
+    let changes: Vec<_> = no_configured_key
+        .read_changelog_stream(&paths, &options)
+        .await?
+        .try_collect()
+        .await?;
+    assert_eq!(changes.len(), 3);
+    assert!(
+        changes
+            .iter()
+            .all(|batch| batch.operations.value(0) != Operation::Delete as u8)
+    );
+
     let without_deletes: Vec<_> = reader
-        .read_changelog_stream(&paths, &projected().with_emit_delete(false))
+        .read_changelog_stream(&paths, &projected())
         .await?
         .try_collect()
         .await?;

@@ -157,9 +157,10 @@ images and a parallel array of `Operation` bytes in Flink row-kind order.
 Both accept `&ReadOptions` for projection, batch size, and row filtering.
 
 - `read_changelog_stream(&FileSlicePaths, &ReadOptions)` uses the file-group
-  merger for base and log files. `with_emit_delete(true)` includes key-only
-  deletes, with null non-key fields. Set `hoodie.datasource.merge.type=skip_merge`
-  for log-only Flink splits to preserve the stored `_hoodie_operation`. Compaction
+  merger for base and log files. `FileGroupReader::with_emit_delete(true)` emits
+  deletes. Key-only deletes require every configured primary-key field in the
+  projection. `hoodie.datasource.merge.type=skip_merge` reads unmerged base rows
+  followed by log rows and preserves the stored `_hoodie_operation`. Compaction
   can discard intermediate history. Select exact requested instants with
   `with_incremental_instant_times` when reading successive windows.
 - `read_cdc_file_split_stream(instant, &CdcFileSplit, &ReadOptions)` handles

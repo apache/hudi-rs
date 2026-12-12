@@ -50,7 +50,7 @@ use crate::file_group::reader_v2::schema_handler::FileGroupReaderSchemaHandler;
 use crate::storage::{RowFilterBuilder, RowGroupSelector, Storage};
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
-use futures::StreamExt;
+use futures::{StreamExt, TryStreamExt};
 use parquet::file::metadata::ParquetMetaData;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -413,7 +413,7 @@ impl HoodieFileGroupReader {
         // (single) to support composite record keys in virtual-key mode.
         // Mirrors Java's getMandatoryFieldsForMerging() lines 250-258.
         schema_handler.prepare_required_schema(
-            input_split.has_log_files(),
+            input_split.has_log_files() && !reader_context.skips_merge(),
             &reader_context.record_key_fields(),
             reader_context.ordering_field_names(),
             &reader_context.table_config,
@@ -575,6 +575,9 @@ impl HoodieFileGroupReader {
     pub(crate) async fn open_stream(
         &mut self,
     ) -> Result<futures::stream::BoxStream<'static, Result<RecordBatch>>> {
+        if self.reader_context.skips_merge() && self.input_split.has_log_files() {
+            return self.open_unmerged().await;
+        }
         // Stage timing (perf harness): opening the base file. Only the open —
         // the per-row-group decode is paid lazily, inside the merge.
         let base = if self.input_split.has_log_files() {
@@ -596,6 +599,18 @@ impl HoodieFileGroupReader {
     /// the same row sequence; this one just concatenates the chunks.
     /// Single-use, like [`Self::open_stream`].
     pub async fn read(&mut self) -> Result<RecordBatch> {
+        if self.reader_context.skips_merge() && self.input_split.has_log_files() {
+            let schema = self
+                .output_converter
+                .as_ref()
+                .map(|c| c.target_schema())
+                .or_else(|| self.schema_handler.required_schema.clone());
+            let batches: Vec<_> = self.open_unmerged().await?.try_collect().await?;
+            let schema = schema
+                .or_else(|| batches.first().map(RecordBatch::schema))
+                .unwrap_or_else(|| Arc::new(arrow_schema::Schema::empty()));
+            return Ok(arrow::compute::concat_batches(&schema, &batches)?);
+        }
         // Stage timing (perf harness): only the open, same as `open_stream` —
         // the decode happens lazily while `collect_into_one_batch` drives the
         // stream, so it lands in the merge loop rather than in `base_read_us`.
@@ -618,6 +633,54 @@ impl HoodieFileGroupReader {
         // `read_stats()`-based callers (fg-bench, tests, reader_v1) observe them.
         self.drain_stream_stats();
         Ok(batch)
+    }
+
+    async fn open_unmerged(
+        &mut self,
+    ) -> Result<futures::stream::BoxStream<'static, Result<RecordBatch>>> {
+        self.base_batch_rows = self.caller_batch_rows();
+        let base = self.base_file_source().await?;
+        let converter = self.output_converter.take();
+        let required = self.schema_handler.required_schema.clone();
+        let range = self.reader_context.log_instant_range.clone().or_else(|| {
+            self.reader_context
+                .instant_range
+                .clone()
+                .filter(crate::timeline::selector::InstantRange::is_bounded_below)
+        });
+        let base = base.batches.map(move |item| {
+            let batch = item?;
+            if let Some(range) = &range
+                && batch
+                    .column_by_name(crate::metadata::meta_field::MetaField::CommitTime.as_ref())
+                    .is_some()
+            {
+                let mask = crate::file_group::reader::commit_time_membership_mask(range, &batch)?;
+                return Ok(arrow_select::filter::filter_record_batch(&batch, &mask)?);
+            }
+            Ok(batch)
+        });
+        let context = self.reader_context.clone();
+        let storage = self.storage.clone();
+        let paths = self.input_split.log_file_paths.clone();
+        let logs = futures::stream::once(async move {
+            DefaultFileGroupRecordBufferLoader::load_unmerged_logs(&context, storage, paths).await
+        })
+        .try_flatten();
+        Ok(base
+            .chain(logs)
+            .map(move |item| {
+                let mut batch = item?;
+                if let Some(schema) = &required {
+                    batch =
+                        crate::schema::batch_evolution::project_batch_to_schema(&batch, schema)?;
+                }
+                match &converter {
+                    Some(converter) => converter.apply(batch),
+                    None => Ok(batch),
+                }
+            })
+            .boxed())
     }
 
     /// Copy the accumulated streaming stage-stats into [`Self::read_stats`].
@@ -1057,13 +1120,7 @@ impl HoodieFileGroupReader {
         if self.input_split.base_file_commit_time.is_none() {
             return false;
         }
-        let is_skip_merge = self
-            .reader_context
-            .hoodie_reader_config
-            .get(crate::file_group::reader_v2::reader_context::CONFIG_MERGE_TYPE)
-            .map(|v| v.eq_ignore_ascii_case("skip_merge"))
-            .unwrap_or(false);
-        if is_skip_merge {
+        if self.reader_context.skips_merge() {
             return false;
         }
         // hudi-rs only reads parquet base files; guard defensively when the
