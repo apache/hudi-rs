@@ -59,7 +59,7 @@ apache-avro-derive = { version = "0.21" }
 
 # datafusion
 datafusion = { version = "55.2" }
-datafusion-expr = { version = "55.2" }
+datafusion-expr = { version = "56.0" }
 datafusion-common = { version = "55.2" }
 datafusion-physical-expr = { version = "55.2" }
 datafusion-ffi = { version = "55.2" }
