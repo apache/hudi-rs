@@ -217,7 +217,8 @@ impl PartitionPruner {
     }
 
     /// Whether this table declares a key generator that needs filter rewriting but whose
-    /// configuration could not be loaded.
+    /// configuration could not be loaded, or whose `output.dateformat` this reader cannot
+    /// reproduce.
     ///
     /// The `hoodie.keygen.timebased.*` options are writer-side and are not guaranteed to be
     /// persisted into `hoodie.properties`, so a table can name `TimestampBasedKeyGenerator`
@@ -277,11 +278,24 @@ impl PartitionPruner {
     ) -> Result<(Vec<Filter>, bool)> {
         if is_timestamp_based_keygen(hudi_configs)? {
             match TimestampBasedKeyGenerator::from_configs(hudi_configs) {
-                Ok(transformer) => {
+                Ok(transformer) if transformer.can_render_partition_path() => {
                     return Ok((
                         Self::apply_transformer_to_filters(filters, &transformer)?,
                         false,
                     ));
+                }
+                Ok(transformer) => {
+                    // The output format cannot be reproduced, so no filter on the source
+                    // field can be rewritten: report it like a config that could not load.
+                    let source = transformer.source_field();
+                    if filters.iter().any(|f| f.field == source) {
+                        log::warn!(
+                            "Filters on `{source}` will not prune any partition: the table's \
+                             TimestampBasedKeyGenerator output.dateformat uses a pattern this \
+                             reader cannot reproduce."
+                        );
+                    }
+                    return Ok((filters.to_vec(), true));
                 }
                 Err(e) => {
                     // Only a filter on the source field loses pruning here, so a query that
@@ -1299,6 +1313,21 @@ mod tests {
                     "{path} must be kept for output.dateformat {output_dateformat}"
                 );
             }
+            // Pruning is off for the whole table, so say so rather than pass it off as a
+            // successful scan.
+            assert!(
+                pruner.is_keygen_config_unavailable(),
+                "output.dateformat {output_dateformat}"
+            );
+            assert_eq!(
+                pruner
+                    .unapplied_filters()
+                    .iter()
+                    .map(|f| f.field.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["ts", "ts"],
+                "output.dateformat {output_dateformat}"
+            );
         }
     }
 

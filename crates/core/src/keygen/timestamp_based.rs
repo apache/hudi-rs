@@ -579,6 +579,14 @@ fn parse_output_format(pattern: &str) -> Option<Vec<OutputToken>> {
     Some(tokens)
 }
 
+impl TimestampBasedKeyGenerator {
+    /// Whether this reader can reproduce the partition paths the writer produced from
+    /// `output.dateformat`. When it cannot, no filter on the source field can prune.
+    pub(crate) fn can_render_partition_path(&self) -> bool {
+        self.output_format.is_some()
+    }
+}
+
 impl KeyGeneratorFilterTransformer for TimestampBasedKeyGenerator {
     fn source_field(&self) -> &str {
         &self.source_field
