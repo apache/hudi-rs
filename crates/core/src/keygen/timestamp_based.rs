@@ -26,7 +26,8 @@ use crate::expr::ExprOperator;
 use crate::expr::filter::Filter;
 use crate::keygen::KeyGeneratorFilterTransformer;
 use crate::metadata::meta_field::MetaField;
-use chrono::{DateTime, Datelike, NaiveDateTime, TimeZone, Timelike, Utc};
+use chrono::format::{ParseError, Parsed, StrftimeItems};
+use chrono::{DateTime, Datelike, TimeZone, Timelike, Utc};
 use chrono_tz::Tz;
 use std::collections::HashMap;
 
@@ -42,8 +43,9 @@ pub struct TimestampBasedKeyGenerator {
     /// Type of timestamp in the source field
     timestamp_type: TimestampType,
 
-    /// Input date format (only for DATE_STRING/MIXED type)
-    input_dateformat: Option<String>,
+    /// `input.dateformat` as a chrono format string (only for DATE_STRING/MIXED type);
+    /// see [`parse_input_format`].
+    input_format: Option<String>,
 
     /// Input timezone for interpreting DATE_STRING values without embedded offset
     input_timezone: Option<Tz>,
@@ -180,13 +182,12 @@ impl TimestampBasedKeyGenerator {
             }
         };
 
-        let input_dateformat = if timestamp_type == TimestampType::DateString
+        let input_format = if timestamp_type == TimestampType::DateString
             || timestamp_type == TimestampType::Mixed
         {
-            Some(Self::get_config_value_with_alt(
-                hudi_configs,
-                "input.dateformat",
-            )?)
+            let input_dateformat =
+                Self::get_config_value_with_alt(hudi_configs, "input.dateformat")?;
+            Some(parse_input_format(&input_dateformat)?)
         } else {
             None
         };
@@ -246,7 +247,7 @@ impl TimestampBasedKeyGenerator {
         Ok(Self {
             source_field,
             timestamp_type,
-            input_dateformat,
+            input_format,
             input_timezone,
             scalar_time_unit,
             output_format,
@@ -340,26 +341,40 @@ impl TimestampBasedKeyGenerator {
                 })
             }
             TimestampType::DateString | TimestampType::Mixed => {
-                let input_format = self.input_dateformat.as_ref().ok_or_else(|| {
+                let chrono_format = self.input_format.as_deref().ok_or_else(|| {
                     CoreError::Config(ConfigError::NotFound(
                         "Input date format is required for DATE_STRING/MIXED type".to_string(),
                     ))
                 })?;
 
-                let chrono_format = Self::java_to_chrono_format(input_format);
+                let parse_error = |e: ParseError| {
+                    CoreError::TimestampParsingError(format!(
+                        "Failed to parse date string '{value}' with format '{chrono_format}': {e}"
+                    ))
+                };
+                let mut parsed = Parsed::new();
+                chrono::format::parse(&mut parsed, value, StrftimeItems::new(chrono_format))
+                    .map_err(parse_error)?;
 
-                // Try parsing with embedded timezone first
-                if let Ok(dt) = DateTime::parse_from_str(value, &chrono_format) {
-                    return Ok(dt.with_timezone(&Utc));
+                // Joda leaves a time field the pattern does not name at zero, so
+                // `yyyy-MM-dd` reads `2024-03-01` as midnight; chrono would reject it.
+                if parsed.hour_div_12().is_none() && parsed.hour_mod_12().is_none() {
+                    parsed.set_hour(0).map_err(parse_error)?;
+                }
+                if parsed.minute().is_none() {
+                    parsed.set_minute(0).map_err(parse_error)?;
                 }
 
-                // Try parsing as naive datetime, apply input timezone if configured
-                let naive_dt =
-                    NaiveDateTime::parse_from_str(value, &chrono_format).map_err(|e| {
-                        CoreError::TimestampParsingError(format!(
-                            "Failed to parse date string '{value}' with format '{chrono_format}': {e}"
-                        ))
-                    })?;
+                // An offset in the value wins over the configured input timezone
+                if parsed.offset().is_some() {
+                    return Ok(parsed
+                        .to_datetime()
+                        .map_err(parse_error)?
+                        .with_timezone(&Utc));
+                }
+                let naive_dt = parsed
+                    .to_naive_datetime_with_offset(0)
+                    .map_err(parse_error)?;
 
                 if let Some(input_tz) = &self.input_timezone {
                     // Apply input timezone: interpret naive datetime as being in input_tz
@@ -378,22 +393,6 @@ impl TimestampBasedKeyGenerator {
                 }
             }
         }
-    }
-
-    /// Converts Java SimpleDateFormat to chrono format string.
-    fn java_to_chrono_format(java_format: &str) -> String {
-        // Longer tokens must be replaced before their substrings
-        // (e.g., SSS before ss, to avoid partial replacement in formats like "HHmmssSSS")
-        java_format
-            .replace("yyyy", "%Y")
-            .replace("SSS", "%3f")
-            .replace("MM", "%m")
-            .replace("dd", "%d")
-            .replace("HH", "%H")
-            .replace("mm", "%M")
-            .replace("ss", "%S")
-            .replace("Z", "%#z")
-            .replace("'T'", "T")
     }
 
     /// Formats a datetime into the partition path Hudi's writer would produce for it.
@@ -511,16 +510,23 @@ impl DateField {
     }
 }
 
-/// Splits `output.dateformat` the way the Java writer reads it. Hudi formats partition
-/// values with Joda's `DateTimeFormat.forPattern`, where every unquoted ASCII letter is a
-/// pattern letter, text inside single quotes is literal, and `''` is a single quote. So
-/// `yyyy-MM-dd'T'HH` writes `2024-03-01T05`, with no quotes in the path.
+/// One piece of a Joda `DateTimeFormat.forPattern` pattern.
+#[derive(Debug, Clone, PartialEq)]
+enum PatternToken {
+    /// Literal text, with quoting already removed.
+    Literal(String),
+    /// A run of one repeated pattern letter, such as `yyyy`.
+    Letters(char, usize),
+}
+
+/// Splits a date pattern the way Joda's `DateTimeFormat.forPattern` reads it, which is
+/// how Hudi's writer reads both `input.dateformat` and `output.dateformat`: every unquoted
+/// ASCII letter is a pattern letter, text inside single quotes is literal, and `''` is a
+/// single quote. So `yyyy-MM-dd'T'HH` is a year, month, day and hour separated by `-`,
+/// `-` and `T`, with no quotes in the value.
 ///
-/// Returns `None` for any letter run other than `yyyy`, `MM`, `dd`, `HH`, `mm` and `ss`,
-/// and for an unterminated quote. Guessing at such a pattern would yield a path the
-/// writer never produced, and comparing against it would prune partitions that hold
-/// matching rows.
-fn parse_output_format(pattern: &str) -> Option<Vec<OutputToken>> {
+/// Returns `None` for an unterminated quote.
+fn tokenize_joda_pattern(pattern: &str) -> Option<Vec<PatternToken>> {
     let chars: Vec<char> = pattern.chars().collect();
     let mut tokens = Vec::new();
     let mut literal = String::new();
@@ -554,19 +560,10 @@ fn parse_output_format(pattern: &str) -> Option<Vec<OutputToken>> {
             }
         } else if c.is_ascii_alphabetic() {
             let run = chars[i..].iter().take_while(|&&ch| ch == c).count();
-            let field = match (c, run) {
-                ('y', 4) => DateField::Year,
-                ('M', 2) => DateField::Month,
-                ('d', 2) => DateField::Day,
-                ('H', 2) => DateField::Hour,
-                ('m', 2) => DateField::Minute,
-                ('s', 2) => DateField::Second,
-                _ => return None,
-            };
             if !literal.is_empty() {
-                tokens.push(OutputToken::Literal(std::mem::take(&mut literal)));
+                tokens.push(PatternToken::Literal(std::mem::take(&mut literal)));
             }
-            tokens.push(OutputToken::Field(field));
+            tokens.push(PatternToken::Letters(c, run));
             i += run;
         } else {
             literal.push(c);
@@ -574,9 +571,81 @@ fn parse_output_format(pattern: &str) -> Option<Vec<OutputToken>> {
         }
     }
     if !literal.is_empty() {
-        tokens.push(OutputToken::Literal(literal));
+        tokens.push(PatternToken::Literal(literal));
     }
     Some(tokens)
+}
+
+/// Splits `output.dateformat` the way the Java writer reads it; see
+/// [`tokenize_joda_pattern`]. So `yyyy-MM-dd'T'HH` writes `2024-03-01T05`.
+///
+/// Returns `None` for any letter run other than `yyyy`, `MM`, `dd`, `HH`, `mm` and `ss`,
+/// and for an unterminated quote. Guessing at such a pattern would yield a path the
+/// writer never produced, and comparing against it would prune partitions that hold
+/// matching rows.
+fn parse_output_format(pattern: &str) -> Option<Vec<OutputToken>> {
+    tokenize_joda_pattern(pattern)?
+        .into_iter()
+        .map(|token| match token {
+            PatternToken::Literal(text) => Some(OutputToken::Literal(text)),
+            PatternToken::Letters(c, run) => {
+                let field = match (c, run) {
+                    ('y', 4) => DateField::Year,
+                    ('M', 2) => DateField::Month,
+                    ('d', 2) => DateField::Day,
+                    ('H', 2) => DateField::Hour,
+                    ('m', 2) => DateField::Minute,
+                    ('s', 2) => DateField::Second,
+                    _ => return None,
+                };
+                Some(OutputToken::Field(field))
+            }
+        })
+        .collect()
+}
+
+/// Translates `input.dateformat` into a chrono format string, reading it the way the Java
+/// writer does; see [`tokenize_joda_pattern`]. So `yyyy-MM-dd'T'HH:mm:ss'Z'` parses
+/// `2024-03-01T05:06:07Z`, matching the `Z` as text.
+///
+/// Fails for any letter run other than `yyyy`, `MM`, `dd`, `HH`, `mm`, `ss`, `SSS`, `Z`
+/// and `ZZ`, and for an unterminated quote. Passing an unknown letter through would match
+/// it as text and reject every value the writer accepted.
+fn parse_input_format(pattern: &str) -> Result<String> {
+    let invalid = |reason: String| {
+        CoreError::Config(ConfigError::InvalidValue(format!(
+            "Unsupported input.dateformat `{pattern}`: {reason}"
+        )))
+    };
+    let tokens =
+        tokenize_joda_pattern(pattern).ok_or_else(|| invalid("unterminated quote".to_string()))?;
+
+    let mut chrono_format = String::new();
+    for token in tokens {
+        match token {
+            PatternToken::Literal(text) => chrono_format.push_str(&text.replace('%', "%%")),
+            PatternToken::Letters(c, run) => chrono_format.push_str(match (c, run) {
+                ('y', 4) => "%Y",
+                ('M', 2) => "%m",
+                ('d', 2) => "%d",
+                ('H', 2) => "%H",
+                ('m', 2) => "%M",
+                ('s', 2) => "%S",
+                ('S', 3) => "%3f",
+                // Joda prints `+0800` for `Z` and `+08:00` for `ZZ`, and parses `Z` as
+                // UTC for both; chrono's `%#z` accepts all three.
+                ('Z', 1 | 2) => "%#z",
+                _ => {
+                    return Err(invalid(format!(
+                        "pattern `{}` is not supported; use yyyy, MM, dd, HH, mm, ss, SSS, Z \
+                         or ZZ, and quote literal text",
+                        c.to_string().repeat(run)
+                    )));
+                }
+            }),
+        }
+    }
+    Ok(chrono_format)
 }
 
 impl TimestampBasedKeyGenerator {
@@ -685,12 +754,21 @@ mod tests {
     }
 
     #[test]
-    fn test_utility_functions() {
-        // Java SimpleDateFormat → chrono format conversion
-        assert_eq!(
-            TimestampBasedKeyGenerator::java_to_chrono_format("yyyy-MM-dd'T'HH:mm:ss.SSSZ"),
-            "%Y-%m-%dT%H:%M:%S.%3f%#z"
-        );
+    fn test_parse_input_format() {
+        for (pattern, chrono_format) in [
+            ("yyyy-MM-dd'T'HH:mm:ss.SSSZ", "%Y-%m-%dT%H:%M:%S.%3f%#z"),
+            ("yyyy-MM-dd'T'HH:mm:ssZZ", "%Y-%m-%dT%H:%M:%S%#z"),
+            ("yyyy-MM-dd'T'HH:mm:ss'Z'", "%Y-%m-%dT%H:%M:%SZ"),
+            ("yyyyMMdd''HH", "%Y%m%d'%H"),
+            ("HH'%'", "%H%%"),
+        ] {
+            assert_eq!(parse_input_format(pattern).unwrap(), chrono_format);
+        }
+
+        let err = parse_input_format("yyyy-MM-dd hh").unwrap_err().to_string();
+        assert!(err.contains("pattern `hh` is not supported"), "{err}");
+        let err = parse_input_format("yyyy'T").unwrap_err().to_string();
+        assert!(err.contains("unterminated quote"), "{err}");
     }
 
     #[test]
@@ -793,7 +871,7 @@ mod tests {
         // mis-assembled generator; they must fail as config errors, not panic.
         let mut missing_dateformat =
             TimestampBasedKeyGenerator::from_configs(&create_test_configs_date_string()).unwrap();
-        missing_dateformat.input_dateformat = None;
+        missing_dateformat.input_format = None;
         let err = missing_dateformat
             .parse_timestamp("not-a-date")
             .unwrap_err();
@@ -1372,6 +1450,102 @@ mod tests {
         ] {
             assert_eq!(parse_output_format(unsupported), None, "{unsupported}");
         }
+    }
+
+    #[test]
+    fn test_input_format_follows_joda_quoting() {
+        let keygen_for = |input_dateformat: &str| {
+            TimestampBasedKeyGenerator::from_configs(&HudiConfigs::new([
+                ("hoodie.table.partition.fields", "ts"),
+                ("hoodie.keygen.timebased.timestamp.type", "DATE_STRING"),
+                ("hoodie.keygen.timebased.input.dateformat", input_dateformat),
+                ("hoodie.keygen.timebased.output.dateformat", "yyyy/MM/dd/HH"),
+            ]))
+        };
+
+        for (input_dateformat, value) in [
+            ("yyyy-MM-dd'T'HH:mm:ss'Z'", "2024-03-01T05:06:07Z"),
+            ("yyyy-MM-dd' at 'HH:mm", "2024-03-01 at 05:06"),
+            ("yyyyMMdd''HHmm", "20240301'0506"),
+            ("'day 'yyyy-MM-dd' at 'HH:mm", "day 2024-03-01 at 05:06"),
+            ("yyyy-MM-dd HH:mm'%'", "2024-03-01 05:06%"),
+            ("yyyy-MM-dd'T'HH:mm:ssZZ", "2024-03-01T07:06:07+02:00"),
+            ("yyyy-MM-dd'T'HH:mm:ss.SSSZ", "2024-03-01T05:06:07.123Z"),
+        ] {
+            let dt = keygen_for(input_dateformat)
+                .unwrap()
+                .parse_timestamp(value)
+                .unwrap_or_else(|e| panic!("{input_dateformat} / {value}: {e}"));
+            assert_eq!(
+                (dt.year(), dt.month(), dt.day(), dt.hour()),
+                (2024, 3, 1, 5),
+                "{input_dateformat}"
+            );
+        }
+
+        for unsupported in [
+            "yyyy-MM-dd hh:mm a",
+            "EEE, dd MMM yyyy",
+            "yy-MM-dd",
+            "yyyy-MM-dd'T",
+        ] {
+            let err = keygen_for(unsupported).unwrap_err().to_string();
+            assert!(err.contains("input.dateformat"), "{unsupported}: {err}");
+        }
+    }
+
+    #[test]
+    fn test_input_format_defaults_missing_time_fields_to_zero() {
+        let keygen_for = |input_dateformat: &str, input_timezone: Option<&str>| {
+            let mut options = vec![
+                ("hoodie.table.partition.fields", "ts"),
+                ("hoodie.keygen.timebased.timestamp.type", "DATE_STRING"),
+                ("hoodie.keygen.timebased.input.dateformat", input_dateformat),
+                ("hoodie.keygen.timebased.output.dateformat", "yyyy/MM/dd/HH"),
+            ];
+            if let Some(tz) = input_timezone {
+                options.push(("hoodie.keygen.timebased.input.timezone", tz));
+            }
+            TimestampBasedKeyGenerator::from_configs(&HudiConfigs::new(options)).unwrap()
+        };
+
+        // Joda leaves an absent time field at zero, so a date-only value is midnight.
+        let mut failures = Vec::new();
+        for (input_dateformat, input_timezone, value, expected) in [
+            ("yyyy-MM-dd", None, "2024-03-01", "2024-03-01T00:00:00Z"),
+            ("yyyyMMdd", None, "20240301", "2024-03-01T00:00:00Z"),
+            (
+                "yyyy-MM-dd HH",
+                None,
+                "2024-03-01 05",
+                "2024-03-01T05:00:00Z",
+            ),
+            (
+                "yyyy-MM-dd'T'HH",
+                None,
+                "2024-03-01T05",
+                "2024-03-01T05:00:00Z",
+            ),
+            ("yyyyMMdd''HH", None, "20240301'05", "2024-03-01T05:00:00Z"),
+            (
+                "yyyy-MM-dd HHZ",
+                None,
+                "2024-03-01 07+0200",
+                "2024-03-01T05:00:00Z",
+            ),
+            (
+                "yyyy-MM-dd",
+                Some("Asia/Tokyo"),
+                "2024-03-01",
+                "2024-02-29T15:00:00Z",
+            ),
+        ] {
+            match keygen_for(input_dateformat, input_timezone).parse_timestamp(value) {
+                Ok(dt) if dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true) == expected => {}
+                other => failures.push(format!("{input_dateformat} / {value}: {other:?}")),
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
