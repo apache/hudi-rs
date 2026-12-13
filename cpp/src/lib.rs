@@ -22,7 +22,6 @@ use crate::util::create_raw_pointer_for_record_batches;
 use arrow_array::RecordBatch;
 use cxx::{CxxString, CxxVector};
 use hudi::config::read::HudiReadConfig;
-use hudi::file_group::FileGroup;
 use hudi::file_group::file_slice::FileSlice;
 use hudi::file_group::reader::FileGroupReader;
 use hudi::table::ReadOptions;
@@ -71,7 +70,8 @@ mod ffi {
         ) -> Result<Box<HudiFileGroupReader>>;
 
         type HudiFileSlice;
-        /// Builds a file slice from file names within `partition_path`.
+        /// Builds a file slice from file names within `partition_path`, with no
+        /// base file when `base_file_name` is empty.
         ///
         /// Throws `rust::Error` on failure, including a panic inside the library.
         fn new_file_slice_from_file_names(
@@ -306,20 +306,9 @@ pub fn new_file_slice_from_file_names(
         let base_file_name = cxx_str(base_file_name)?;
         let log_file_names = cxx_strs(log_file_names)?;
 
-        let mut file_group = FileGroup::new_with_base_file_name(base_file_name, partition_path)
-            .map_err(|e| format!("Failed to create FileGroup: {e}"))?;
-        file_group
-            .add_log_files_from_names(&log_file_names)
-            .map_err(|e| format!("Failed to add files to FileGroup: {e}"))?;
-
-        let (_, file_slice) =
-            file_group.file_slices.iter().next().ok_or_else(|| {
-                format!("Failed to get file slice from FileGroup: {file_group:?}")
-            })?;
-
-        Ok(Box::new(HudiFileSlice {
-            inner: file_slice.clone(),
-        }))
+        let inner = FileSlice::from_file_names(partition_path, base_file_name, log_file_names)
+            .map_err(|e| format!("Failed to create file slice: {e}"))?;
+        Ok(Box::new(HudiFileSlice { inner }))
     })
 }
 
@@ -329,6 +318,7 @@ mod tests {
     use arrow_array::ffi_stream::{ArrowArrayStreamReader, FFI_ArrowArrayStream};
     use arrow_array::{Array, Int32Array, RecordBatchReader};
     use cxx::let_cxx_string;
+    use hudi::file_group::FileGroup;
     use hudi_test::{QuickstartTripsTable, SampleTable};
     use std::path::Path;
 
@@ -492,7 +482,7 @@ mod tests {
         let err = new_file_slice_from_file_names(&partition_path, &base_file_name, &log_file_names)
             .unwrap_err();
         assert!(
-            err.starts_with("Failed to create FileGroup"),
+            err.starts_with("Failed to create file slice"),
             "unexpected error: {err}"
         );
     }

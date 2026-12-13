@@ -326,7 +326,8 @@ class HudiFileSlice:
         Returns the relative path of the base file for this file slice.
 
         Returns:
-            str: The relative path of the base file.
+            str: The relative path of the base file, or an empty string when the
+                slice has no base file.
         """
         ...
     def log_files_relative_paths(self) -> List[str]:
