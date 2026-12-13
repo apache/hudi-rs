@@ -259,7 +259,7 @@ impl FileGroupRecordBufferLoader for DefaultFileGroupRecordBufferLoader {
                 reader_context.clone(),
                 merge_mode,
                 reader_parameters.emit_delete,
-                reader_parameters.suppress_key_only_deletes,
+                reader_parameters.changelog_projection.as_deref(),
             )?)
         };
 

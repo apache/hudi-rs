@@ -124,14 +124,7 @@ impl UpdateProcessor for StandardUpdateProcessor {
                 .unwrap_or(Operation::Delete);
             let row = match image {
                 Some(row) => crate::schema::batch_evolution::project_batch_to_schema(&row, schema)?,
-                None if self.record_key_fields.is_empty()
-                    || self
-                        .record_key_fields
-                        .iter()
-                        .any(|field| schema.index_of(field).is_err()) =>
-                {
-                    return Ok(None);
-                }
+                None if self.record_key_fields.is_empty() => return Ok(None),
                 None => delete_row(
                     schema,
                     record_key,

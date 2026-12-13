@@ -294,14 +294,14 @@ impl KeyBasedFileGroupRecordBuffer {
         merge_mode: String,
         emit_delete: bool,
     ) -> crate::Result<Self> {
-        Self::new_for_read(reader_context, merge_mode, emit_delete, false)
+        Self::new_for_read(reader_context, merge_mode, emit_delete, None)
     }
 
     pub(super) fn new_for_read(
         reader_context: Arc<ReaderContext>,
         merge_mode: String,
         emit_delete: bool,
-        suppress_key_only_deletes: bool,
+        changelog_projection: Option<&[String]>,
     ) -> Result<Self> {
         let merger =
             BufferedRecordMergerFactory::create_with(&merge_mode, &reader_context.table_config)?;
@@ -384,11 +384,18 @@ impl KeyBasedFileGroupRecordBuffer {
         } else {
             None
         };
-        let key_fields = if emit_delete && !suppress_key_only_deletes {
-            RecordContext::configured_record_key_fields(&reader_context.table_config)
-        } else {
-            Vec::new()
-        };
+        let mut key_fields = Vec::new();
+        if let Some(schema) = &changelog_schema {
+            key_fields = RecordContext::configured_record_key_fields(&reader_context.table_config);
+            // The merge consumes the full schema. Synthesized deletes must
+            // be usable after the caller's output projection is applied.
+            if key_fields.iter().any(|field| {
+                schema.index_of(field).is_err()
+                    || changelog_projection.is_some_and(|projection| !projection.contains(field))
+            }) {
+                key_fields.clear();
+            }
+        }
         let encoded_single_key = emit_delete
             && RecordContext::should_encode_single_complex_key_field(
                 &reader_context.table_config,

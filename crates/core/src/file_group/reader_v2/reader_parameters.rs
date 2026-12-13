@@ -34,8 +34,8 @@ pub struct ReaderParameters {
     /// Whether to emit delete records in the output.
     pub emit_delete: bool,
 
-    /// Suppress synthesized deletes when the caller projects away a key field.
-    pub suppress_key_only_deletes: bool,
+    /// Requested changelog columns. When unset, the caller requests every column.
+    pub changelog_projection: Option<Vec<String>>,
 
     /// Whether to sort the output records.
     pub sort_output: bool,

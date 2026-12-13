@@ -37,7 +37,6 @@ use crate::file_group::reader_v2::log_record_reader::{
     CompletionGate, select_log_blocks, walk_log_headers,
 };
 use crate::file_group::reader_v2::reader_parameters::ReaderParameters;
-use crate::file_group::reader_v2::record_context::RecordContext;
 
 mod cdc;
 
@@ -144,12 +143,6 @@ impl FileGroupReader {
             && (range.is_bounded_below() || range.end_timestamp()?.is_some());
         let configs = self.v2_reader_configs(options)?;
         let emit_delete = self.emit_delete && !unmerged;
-        let suppress_key_only_deletes = emit_delete
-            && options.projection.as_ref().is_some_and(|projection| {
-                RecordContext::configured_record_key_fields(&configs.as_options())
-                    .iter()
-                    .any(|field| !projection.contains(field))
-            });
 
         let (batches, synthetic_operation) = if slice.log_files.is_empty() {
             let batches = if let Some(path) = &slice.base_file {
@@ -201,7 +194,11 @@ impl FileGroupReader {
                 None,
                 ReaderParameters {
                     emit_delete,
-                    suppress_key_only_deletes,
+                    changelog_projection: options
+                        .projection
+                        .as_ref()
+                        .filter(|_| emit_delete)
+                        .cloned(),
                     ..Default::default()
                 },
             )
