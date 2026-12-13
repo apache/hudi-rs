@@ -383,6 +383,19 @@ class HudiInstant:
             int: Milliseconds since the Unix epoch.
         """
         ...
+    @property
+    def completion_time(self) -> Optional[str]:
+        """
+        When the action completed, in the Hudi timeline format, or ``None`` when the table's
+        timeline records no completion times (table version 6).
+
+        On table version 8 and later, pass it to :meth:`HudiReadOptions.with_start_timestamp`
+        to read the commits that completed after this one.
+
+        Returns:
+            Optional[str]: The completion timestamp of the instant.
+        """
+        ...
 
 @dataclass(init=False)
 class HudiTable:
@@ -923,6 +936,20 @@ class HudiTimeline:
 
         Returns:
             str: The instant time in the Hudi timeline format.
+        """
+        ...
+    def get_latest_completion_time(self) -> str:
+        """
+        Returns the greatest completion time among the completed commits, delta commits and
+        replace commits. Raises ``HudiCoreError`` if the table has no completed commit.
+
+        Pass it to :meth:`HudiReadOptions.with_start_timestamp` to read only what is committed
+        after this timeline was loaded, which makes it the checkpoint for the next incremental
+        read. On table version 6, whose timeline records no completion times, returns the
+        latest requested time, which is what incremental reads bound there.
+
+        Returns:
+            str: The completion time in the Hudi timeline format.
         """
         ...
     def get_latest_avro_schema(self) -> str:

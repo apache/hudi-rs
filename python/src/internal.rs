@@ -747,6 +747,19 @@ impl HudiInstant {
     pub fn epoch_mills(&self) -> i64 {
         self.inner.epoch_millis
     }
+
+    /// When the action completed, in the Hudi timeline format, or ``None`` when the table's
+    /// timeline records no completion times (table version 6).
+    ///
+    /// On table version 8 and later, pass it to :meth:`HudiReadOptions.with_start_timestamp`
+    /// to read the commits that completed after this one.
+    ///
+    /// Returns:
+    ///     Optional[str]: The completion timestamp of the instant.
+    #[getter]
+    pub fn completion_time(&self) -> Option<String> {
+        self.inner.completion_timestamp.clone()
+    }
 }
 
 impl From<&Instant> for HudiInstant {
@@ -2082,6 +2095,26 @@ impl HudiTimeline {
                 .get_latest_commit_timestamp()
                 .map_err(PythonError::from)?;
             Ok(commit_timestamp)
+        })
+    }
+
+    /// Returns the greatest completion time among the completed commits, delta commits and
+    /// replace commits. Raises ``HudiCoreError`` if the table has no completed commit.
+    ///
+    /// Pass it to :meth:`HudiReadOptions.with_start_timestamp` to read only what is committed
+    /// after this timeline was loaded, which makes it the checkpoint for the next incremental
+    /// read. On table version 6, whose timeline records no completion times, returns the
+    /// latest requested time, which is what incremental reads bound there.
+    ///
+    /// Returns:
+    ///     str: The completion time in the Hudi timeline format.
+    pub fn get_latest_completion_time(&self, py: Python) -> PyResult<String> {
+        py.detach(|| {
+            let completion_time = self
+                .inner
+                .get_latest_completion_time()
+                .map_err(PythonError::from)?;
+            Ok(completion_time)
         })
     }
 
