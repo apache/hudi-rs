@@ -724,7 +724,8 @@ class HudiTable:
                 partitioning. A bare key is looked up in every partition.
 
         Returns:
-            HudiWriteResult: No commit is created when no key exists.
+            HudiWriteResult: No commit is created when no key exists, including when
+            ``keys`` is empty.
         """
         ...
     def delete_records(self, data: WriteData) -> "HudiWriteResult":
@@ -742,7 +743,8 @@ class HudiTable:
                 :meth:`append` for accepted types.
 
         Returns:
-            HudiWriteResult: No commit is created when no key exists.
+            HudiWriteResult: No commit is created when no key exists, including when
+            ``data`` holds no rows.
         """
         ...
     def overwrite(self, data: WriteData) -> "HudiWriteResult":

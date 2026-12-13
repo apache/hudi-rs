@@ -1267,7 +1267,8 @@ impl HudiTable {
     ///         partitioning. A bare key is looked up in every partition.
     ///
     /// Returns:
-    ///     HudiWriteResult: No commit is created when no key exists.
+    ///     HudiWriteResult: No commit is created when no key exists, including when
+    ///     ``keys`` is empty.
     fn delete_keys(&mut self, keys: &Bound<'_, PyAny>, py: Python) -> PyResult<HudiWriteResult> {
         let keys = to_hoodie_keys(keys)?;
         let result = py.detach(|| {
@@ -1290,7 +1291,8 @@ impl HudiTable {
     ///         :meth:`append` for accepted types.
     ///
     /// Returns:
-    ///     HudiWriteResult: No commit is created when no key exists.
+    ///     HudiWriteResult: No commit is created when no key exists, including when
+    ///     ``data`` holds no rows.
     fn delete_records(&mut self, data: &Bound<'_, PyAny>, py: Python) -> PyResult<HudiWriteResult> {
         let batches = to_batches(data)?;
         let result = py.detach(|| {
