@@ -58,9 +58,10 @@ and append uses the existing log block framing. Runnable examples are in
   feeds `_hoodie_commit_seqno`.
 - `build()` validates the inputs and derives the table-relative `path()` using
   Java Hudi naming rules. It does not create the output. The caller creates
-  the appropriate marker and partition metafile before calling `write` or
-  `close`. `build()` rejects an output path that matches any path in the
-  supplied slice.
+  the marker before calling `write` or `close`, with `create_marker()` on a
+  create or merge handle. `Table::commit` writes the partition metafile; a
+  caller that commits on its own writes it too. `build()` rejects an output
+  path that matches any path in the supplied slice.
 - The merge and append builders accept
   `with_file_slice(base_file_path: Option<&str>, log_file_paths: &[&str])`.
   All paths are relative to the table root. An earlier handle's `path()`
@@ -92,7 +93,9 @@ and append uses the existing log block framing. Runnable examples are in
   index changes later. A write failure invalidates the handle and fails the
   flush.
 - The caller owns checkpoint recovery, index updates, and commit publication.
-  It uses a new token on retry and reconciles abandoned files against markers.
+  A COW caller can publish through the `Table` commit API below, which
+  reconciles abandoned files against markers; a caller that commits on its
+  own reconciles them itself. A retried flush uses a new write token.
   For overwrite it sends the replacement scope to the coordinator separately
   from the stats, so a replace commit can retire file groups with zero new
   files. If the coordinator needs per-record index updates from the handle,
@@ -120,10 +123,10 @@ uses the supplied token as-is.
 Each status describes a single flush against its supplied base file. It
 reports the new path, the input filename as `prevBaseFile`, and that flush's
 counts.
-The caller sends all statuses in flush order to the Flink coordinator.
-`WriteMetadataEvent#mergeWith` merges base-file statuses by partition and
-file ID. It keeps the latest output path and the earliest `prevBaseFile`
-and sums the insert, update, and delete counts.
+The caller passes all statuses in flush order to `Table::commit`, which
+merges them by partition and file ID as Flink's `WriteMetadataEvent#mergeWith`
+does. It keeps the latest output path and the earliest `prevBaseFile` and
+sums the insert, update, and delete counts.
 
 `close().await` returns `Option<WriteStatus>`, with `None` for a no-op.
 Deleting the last row is a rewrite and produces a status.
@@ -143,3 +146,59 @@ operation using the table's merge mode and ordering rules, including
 tie-breaking. It then emits at most one data block followed by at most one
 delete block for the flush. Alternating operations on different keys go
 into the same data and delete blocks.
+
+## Commit
+
+A COW caller that stages files with create and merge handles publishes them
+through `Table`, following Java's write client:
+
+1. `start_commit()` mints an instant under the table lock and fences it as
+   requested, then inflight (`BaseHoodieWriteClient#startCommit`). It does
+   not roll back other pending instants, so the caller can start the next
+   instant before it commits the current one. If the inflight file cannot be
+   stored, the requested file is deleted.
+2. Each handle's `create_marker()` stores a direct marker for its `path()`
+   before the handle writes.
+3. `commit(instant, statuses, schema)` takes every flush's `WriteStatus` in
+   flush order and merges a file group's statuses as above. Before any side
+   effect it refuses a status of another instant, statuses of a file group
+   that do not chain (each later flush merged from the file the earlier one
+   wrote), and a merge from a base file that is not older than the instant.
+   Under the table lock it checks that the instant is inflight and, when the
+   metadata table is enabled, rolls back whatever an earlier attempt left on
+   the metadata table for the instant, fenced or completed, and fences its
+   deltacommit anew. It then deletes marked files that no merged status
+   names (`HoodieTable#reconcileAgainstMarkers`), writes partition metafiles,
+   and updates the metadata table `files` partition. Under the lock again it
+   checks that the instant is still inflight and that each file group's
+   latest completed base file is the status's `prevBaseFile`, or that a new
+   file group has no completed base file. On a refusal it rolls back what it
+   wrote to the metadata table and leaves the instant inflight. Then it
+   completes the metadata table deltacommit and the instant, and deletes the
+   instant's markers. The operation is `INSERT` when every file group is new
+   and `UPSERT` otherwise.
+4. `pending_commits()` lists inflight commit instants, including those other
+   writers left behind.
+5. `recommit(instant, statuses, schema)` completes an inflight instant from
+   the statuses the caller checkpointed (`WriteStatus` serializes), as
+   Flink's coordinator recommits an instant on restore. It fails if a
+   status's file is missing. On a completed instant, it only deletes the
+   markers.
+
+A caller that acknowledges files before the commit keeps their statuses
+durable and calls `recommit` for each instant it checkpointed after a
+restart. Committing an instant with no statuses abandons it. A failed commit
+leaves the staged files in place. Two open instants that write the same file
+group conflict: the second to commit fails and stays inflight, and the caller
+abandons it and merges again from the first one's output under a newer
+instant, since an instant may only merge from a base file older than itself.
+This check is narrower than Java's OCC conflict resolution: it compares base
+files only.
+
+Tables whose metadata table holds `record_index`, `column_stats`, or
+`partition_stats` are refused, since the commit does not derive keys or
+column ranges. Any other writer's eager rollback deletes the staged files of
+every open instant: the Rust write verbs such as `append` roll back every
+pending instant, and so does a Java writer with the EAGER failed-writes
+cleaning policy. Metadata table compaction is skipped while any instant is
+pending, so a caller that always keeps an instant open defers it.

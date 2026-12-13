@@ -75,6 +75,7 @@ use crate::table::partition::{PartitionPruner, is_table_partitioned, project_par
 use crate::timeline::util::format_timestamp;
 use crate::timeline::view::TimelineView;
 use crate::timeline::{EARLIEST_START_TIMESTAMP, Timeline};
+use crate::write::WriteStatus;
 use arrow::record_batch::RecordBatch;
 use arrow_schema::{DataType, Field, Schema};
 use std::borrow::Borrow;
@@ -2529,6 +2530,132 @@ impl Table {
         let _scope = self.begin_write_scope();
         let result = crate::write::append_batches(self, &batches, options).await;
         self.end_write(result)
+    }
+
+    /// Start a commit for files staged with [`CreateHandle`](crate::write::CreateHandle)
+    /// and [`MergeHandle`](crate::write::MergeHandle), and return its instant
+    /// time (Java `BaseHoodieWriteClient#startCommit`).
+    ///
+    /// Supports COW tables at version 8 or 9 whose metadata table, if any,
+    /// indexes only `files`. Earlier instants stay pending, so a caller may
+    /// start the next commit before completing the last. Any other writer's
+    /// eager rollback, such as that of [`Self::append`] and the other write
+    /// verbs, or of a Java writer with the EAGER failed-writes cleaning
+    /// policy, deletes the staged files of every open instant. Metadata table
+    /// compaction is skipped while any instant is pending.
+    ///
+    /// # Example
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use arrow_array::{Array, ArrayRef, Int64Array, RecordBatch, StringArray};
+    /// # use arrow_schema::{DataType, Field, Schema};
+    /// use hudi_core::table::{ReadOptions, Table};
+    /// use hudi_core::write::CreateHandle;
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # let dir = tempfile::tempdir()?;
+    /// # let base = dir.path().to_str().unwrap();
+    /// let schema = Arc::new(Schema::new(vec![
+    ///     Field::new("id", DataType::Utf8, false),
+    ///     Field::new("value", DataType::Int64, false),
+    /// ]));
+    /// let mut table = Table::create(base)
+    ///     .with_table_name("events")
+    ///     .with_record_key_fields(["id"])
+    ///     .with_record_index_enabled(false)
+    ///     .with_column_stats_enabled(false)
+    ///     .create()
+    ///     .await?;
+    ///
+    /// let instant = table.start_commit().await?;
+    /// let mut handle = CreateHandle::builder(table.base_url().as_str())
+    ///     .with_resolved_options(table.hudi_options())
+    ///     .with_data_schema(schema.clone())
+    ///     .with_instant_time(&instant)
+    ///     .with_partition_path("")
+    ///     .with_file_id("group-0")
+    ///     .with_write_token("0-1-0")
+    ///     .with_task_partition_id(0)
+    ///     .build()?;
+    /// handle.create_marker().await?;
+    /// let keys = Arc::new(StringArray::from(vec!["a", "b"])) as ArrayRef;
+    /// let batch = RecordBatch::try_from_iter([
+    ///     ("_hoodie_record_key", keys.clone()),
+    ///     ("id", keys),
+    ///     ("value", Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef),
+    /// ])?;
+    /// handle.write(&batch).await?;
+    /// // A caller that acks before the commit checkpoints this status.
+    /// let status = handle.close().await?;
+    /// table.commit(&instant, vec![status], &schema).await?;
+    ///
+    /// let mut values = Vec::new();
+    /// for batch in table.read(&ReadOptions::new()).await? {
+    ///     let column = batch.column_by_name("value").unwrap();
+    ///     let column = column.as_any().downcast_ref::<Int64Array>().unwrap();
+    ///     values.extend(column.values().iter().copied());
+    /// }
+    /// values.sort();
+    /// assert_eq!(values, [1, 2]);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn start_commit(&mut self) -> Result<String> {
+        self.validate_for_write(async { Ok(()) }).await?;
+        crate::write::transaction::start_commit(self).await
+    }
+
+    /// Complete the inflight `instant` with the status of every flush it
+    /// staged, in flush order, recording `schema`, the data schema the
+    /// handles were built with, as the commit schema.
+    ///
+    /// Statuses of one file group are merged as Flink's coordinator merges
+    /// them, and marked files the merged statuses do not name are deleted
+    /// first (Java `HoodieTable#reconcileAgainstMarkers`), then the instant's
+    /// markers after. The operation is `INSERT` when every file group is new,
+    /// and `UPSERT` otherwise. Fails, leaving the instant inflight, unless it
+    /// is inflight, if a status belongs to another instant, if a file group's
+    /// statuses do not chain in flush order, or if a file group was merged
+    /// from a base file other than its latest completed one.
+    ///
+    /// Call it once every handle of the instant has closed. A failure before
+    /// the commit is stored keeps the staged files; complete the instant with
+    /// [`Self::recommit`].
+    pub async fn commit(
+        &mut self,
+        instant: &str,
+        statuses: Vec<WriteStatus>,
+        schema: &Schema,
+    ) -> Result<WriteResult> {
+        self.validate_for_write(async { Ok(()) }).await?;
+        let _scope = self.begin_write_scope();
+        let result =
+            crate::write::transaction::commit(self, instant, statuses, schema, false).await;
+        self.end_write(result)
+    }
+
+    /// [`Self::commit`] after a restart, from the statuses the caller
+    /// checkpointed for `instant`. An instant that already completed keeps
+    /// its commit and has its markers deleted. Fails if a status's file does
+    /// not exist.
+    pub async fn recommit(
+        &mut self,
+        instant: &str,
+        statuses: Vec<WriteStatus>,
+        schema: &Schema,
+    ) -> Result<WriteResult> {
+        self.validate_for_write(async { Ok(()) }).await?;
+        let _scope = self.begin_write_scope();
+        let result = crate::write::transaction::commit(self, instant, statuses, schema, true).await;
+        self.end_write(result)
+    }
+
+    /// Inflight commit instants, oldest first. These include instants other
+    /// writers left behind, so a caller recommits only the instants it
+    /// checkpointed. Committing an instant with no statuses abandons it: its
+    /// marked files are deleted and an empty commit completes.
+    pub async fn pending_commits(&self) -> Result<Vec<String>> {
+        crate::write::transaction::pending_commits(self).await
     }
 
     /// Compute estimated table-level statistics for scan planning.
