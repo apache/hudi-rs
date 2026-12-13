@@ -259,3 +259,62 @@ mod tests {
         );
     }
 }
+
+/// A Hudi row operation. The byte values match Flink's row kinds.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum Operation {
+    /// A new record.
+    Insert = 0,
+    /// The previous image of an update.
+    UpdateBefore = 1,
+    /// The new image of an update.
+    UpdateAfter = 2,
+    /// A removed record.
+    Delete = 3,
+}
+
+impl Operation {
+    /// Parse the short name stored in Hudi's operation metadata column.
+    pub fn from_name(name: &str) -> crate::Result<Self> {
+        match name {
+            "I" => Ok(Self::Insert),
+            "-U" => Ok(Self::UpdateBefore),
+            "U" => Ok(Self::UpdateAfter),
+            "D" => Ok(Self::Delete),
+            _ => Err(crate::error::CoreError::InvalidValue(format!(
+                "unknown Hudi operation '{name}'"
+            ))),
+        }
+    }
+
+    /// The short name stored in Hudi's operation metadata column.
+    pub fn as_name(self) -> &'static str {
+        match self {
+            Self::Insert => "I",
+            Self::UpdateBefore => "-U",
+            Self::UpdateAfter => "U",
+            Self::Delete => "D",
+        }
+    }
+
+    pub(crate) fn is_delete(self) -> bool {
+        matches!(self, Self::Delete | Self::UpdateBefore)
+    }
+}
+
+impl TryFrom<u8> for Operation {
+    type Error = crate::error::CoreError;
+
+    fn try_from(value: u8) -> crate::Result<Self> {
+        match value {
+            0 => Ok(Self::Insert),
+            1 => Ok(Self::UpdateBefore),
+            2 => Ok(Self::UpdateAfter),
+            3 => Ok(Self::Delete),
+            _ => Err(crate::error::CoreError::InvalidValue(format!(
+                "unknown Hudi operation byte {value}"
+            ))),
+        }
+    }
+}
