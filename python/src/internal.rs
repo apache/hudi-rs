@@ -43,6 +43,8 @@ use hudi::config::read::HudiReadConfig;
 use hudi::config::table::{HudiTableConfig, TableTypeValue};
 use hudi::error::CoreError;
 use hudi::error::Result as HudiResult;
+use hudi::expr::ExprOperator;
+use hudi::expr::filter::Filter;
 use hudi::file_group::FileGroup;
 use hudi::file_group::file_slice::FileSlice;
 use hudi::file_group::reader::FileGroupReader;
@@ -147,7 +149,8 @@ impl HudiQueryType {
 /// from the bag.
 ///
 /// Attributes:
-///     filters (List[Tuple[str, str, str]]): Column filters as ``(field, op, value)`` tuples.
+///     filters (List[Tuple[str, str, Union[str, List[str]]]]): Column filters as ``(field, op, value)``
+///         tuples. ``IN`` and ``NOT IN`` values are returned as a list.
 ///     projection (Optional[List[str]]): Column names to read. If None, all columns are read.
 ///     hudi_options (Dict[str, str]): Per-read Hudi configs (``hoodie.*``).
 #[cfg(not(tarpaulin_include))]
@@ -176,14 +179,12 @@ impl HudiReadOptions {
     #[new]
     #[pyo3(signature = (filters=None, projection=None, hudi_options=None))]
     fn new(
-        filters: Option<Vec<(String, String, String)>>,
+        filters: Option<Vec<(String, String, FilterValue)>>,
         projection: Option<Vec<String>>,
         hudi_options: Option<HashMap<String, String>>,
     ) -> PyResult<Self> {
-        let mut inner = ReadOptions::new()
-            .with_filters(filters.unwrap_or_default())
-            .map_err(PythonError::from)?
-            .with_hudi_options(hudi_options.unwrap_or_default());
+        let mut inner = ReadOptions::new().with_hudi_options(hudi_options.unwrap_or_default());
+        inner.filters = to_filters(filters.unwrap_or_default())?;
         if let Some(projection) = projection {
             inner = inner.with_projection(projection);
         }
@@ -200,12 +201,18 @@ impl HudiReadOptions {
     }
 
     #[getter]
-    fn filters(&self) -> Vec<(String, String, String)> {
+    fn filters(&self) -> Vec<(String, String, FilterValue)> {
         self.inner
             .filters
             .iter()
-            .cloned()
-            .map(|f| f.into())
+            .map(|f| {
+                let value = if f.operator.is_multi_value() {
+                    FilterValue::Many(f.values.clone())
+                } else {
+                    FilterValue::One(f.values.first().cloned().unwrap_or_default())
+                };
+                (f.field.clone(), f.operator.to_string(), value)
+            })
             .collect()
     }
 
@@ -283,15 +290,19 @@ impl HudiReadOptions {
         })
     }
 
-    /// Set column filters as ``(field, op, value)`` tuples. Parses and cardinality-validates immediately; an unrecognized operator or empty ``IN`` / ``NOT IN`` value list raises ``HudiCoreError``.
-    fn with_filters(&self, filters: Vec<(String, String, String)>) -> PyResult<Self> {
-        Ok(Self {
-            inner: self
-                .inner
-                .clone()
-                .with_filters(filters)
-                .map_err(PythonError::from)?,
-        })
+    /// Set column filters as ``(field, op, value)`` tuples. Parses and cardinality-validates
+    /// immediately; an unrecognized operator or empty ``IN`` / ``NOT IN`` value list raises
+    /// ``HudiCoreError``.
+    ///
+    /// For ``IN`` and ``NOT IN``, each item of a list ``value`` is matched exactly:
+    /// ``("id", "IN", [" a", "c,d"])`` matches the keys ``" a"`` and ``"c,d"``. A string
+    /// ``value`` is split on commas and each item is trimmed of surrounding whitespace;
+    /// ``\,`` is a literal comma and ``\\`` a literal backslash. Other operators take a
+    /// string ``value``; a list raises ``HudiCoreError``.
+    fn with_filters(&self, filters: Vec<(String, String, FilterValue)>) -> PyResult<Self> {
+        let mut inner = self.inner.clone();
+        inner.filters = to_filters(filters)?;
+        Ok(Self { inner })
     }
 
     /// Set the column names to read, replacing any previous projection.
@@ -348,6 +359,46 @@ impl HudiReadOptions {
             .map_err(PythonError::from)
             .map_err(PyErr::from)
     }
+}
+
+/// The value of a `(field, op, value)` filter tuple: a string, or a list of values that
+/// `IN` / `NOT IN` match exactly, without the string form's splitting and trimming.
+#[derive(FromPyObject, IntoPyObject)]
+enum FilterValue {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl std::fmt::Debug for FilterValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FilterValue::One(value) => value.fmt(f),
+            FilterValue::Many(values) => values.fmt(f),
+        }
+    }
+}
+
+fn to_filters(filters: Vec<(String, String, FilterValue)>) -> PyResult<Vec<Filter>> {
+    filters
+        .into_iter()
+        .map(|(field, op, value)| {
+            let filter = match value {
+                FilterValue::One(value) => {
+                    Filter::try_from((field.as_str(), op.as_str(), value.as_str()))
+                }
+                FilterValue::Many(values) => ExprOperator::from_str(&op).and_then(|op| {
+                    if !op.is_multi_value() {
+                        return Err(CoreError::Schema(format!(
+                            "Operator {op} takes a single string value for field '{field}', \
+                             not a list; only IN and NOT IN take a list"
+                        )));
+                    }
+                    Filter::new(field, op, values)
+                }),
+            };
+            filter.map_err(|e| PythonError::from(e).into())
+        })
+        .collect()
 }
 
 impl HudiReadOptions {
