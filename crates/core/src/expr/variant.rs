@@ -73,6 +73,46 @@ pub(crate) struct VariantProjection {
 }
 
 impl VariantProjection {
+    /// Narrow just the Variant root. Keep metadata and the binary residual at
+    /// every ancestor, since any one of them may hold the requested path.
+    pub(crate) fn parquet_mask(
+        &self,
+        schema: &parquet::schema::types::SchemaDescriptor,
+    ) -> Option<parquet::arrow::ProjectionMask> {
+        let mut path = vec![self.column.clone()];
+        for part in self.path.elements.iter() {
+            let VariantPathElement::Field { name } = part else {
+                return None;
+            };
+            path.extend(["typed_value".to_owned(), name.to_string()]);
+        }
+        if path.len() == 1 {
+            return None;
+        }
+        let columns = schema.columns();
+        let index = columns
+            .iter()
+            .position(|c| c.path().parts().starts_with(&path))?;
+        if !matches!(
+            schema
+                .get_column_root(index)
+                .get_basic_info()
+                .logical_type_ref(),
+            Some(parquet::basic::LogicalType::Variant(_))
+        ) {
+            return None;
+        }
+        let keep = columns.iter().enumerate().filter_map(|(index, column)| {
+            let parts = column.path().parts();
+            let (leaf, parent) = parts.split_last()?;
+            let required = parts[0] != self.column
+                || parts.starts_with(&path)
+                || (matches!(leaf.as_str(), "value" | "metadata") && path.starts_with(parent));
+            required.then_some(index)
+        });
+        Some(parquet::arrow::ProjectionMask::leaves(schema, keep))
+    }
+
     pub fn scalar_schema(&self, schema: &SchemaRef, index: usize) -> SchemaRef {
         let mut fields = schema.fields().to_vec();
         fields[index] = Arc::new(Field::new(

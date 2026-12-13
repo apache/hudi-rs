@@ -860,6 +860,7 @@ type CountedBuilder = ParquetRecordBatchStreamBuilder<
 ///
 /// Reads Parquet files directly via `object_store` and the `parquet` crate.
 pub struct ParquetBaseFileReader {
+    variant: Option<Arc<crate::expr::variant::VariantProjection>>,
     storage: Arc<Storage>,
     /// Picks the rows of the surviving row groups to read from the page index.
     ///
@@ -875,8 +876,17 @@ impl ParquetBaseFileReader {
     pub fn new(storage: Arc<Storage>) -> Self {
         Self {
             storage,
+            variant: None,
             page_selector: None,
         }
+    }
+
+    pub(crate) fn with_variant_projection(
+        mut self,
+        variant: Arc<crate::expr::variant::VariantProjection>,
+    ) -> Self {
+        self.variant = Some(variant);
+        self
     }
 
     /// Prune the pages of the row groups a read keeps with `selector`. See
@@ -1396,6 +1406,10 @@ impl ParquetBaseFileReader {
         }
 
         // Handle projection: convert column names to indices using builder's schema.
+        let mut mask = self
+            .variant
+            .as_ref()
+            .and_then(|v| v.parquet_mask(builder.parquet_schema()));
         if let Some(ref column_names) = options.projection {
             let arrow_schema = builder.schema();
             let projection: Vec<usize> = column_names
@@ -1424,7 +1438,13 @@ impl ParquetBaseFileReader {
                 builder.parquet_schema(),
                 projection.iter().copied(),
             );
-            builder = builder.with_projection(projection_mask);
+            match &mut mask {
+                Some(leaves) => leaves.intersect(&projection_mask),
+                None => mask = Some(projection_mask),
+            }
+        }
+        if let Some(mask) = mask {
+            builder = builder.with_projection(mask);
         }
 
         let read_order: Vec<usize> = match row_groups {
