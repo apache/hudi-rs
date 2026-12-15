@@ -124,7 +124,6 @@ pub(super) async fn mor_upsert_batches(
     let mut insert_indices_by_partition: HashMap<String, Vec<u32>> = HashMap::new();
     let mut updates = 0;
     let mut inserts = 0;
-    let mut moved_delete_counts: HashMap<(String, String), usize> = HashMap::new();
     // Update-partition-path (global index): a key whose incoming partition
     // differs from its located one moves — tombstoned in the old group via a
     // delete log block, inserted into its new partition.
@@ -181,7 +180,9 @@ pub(super) async fn mor_upsert_batches(
                     .entry((location.partition_path.clone(), location.file_id.clone()))
                     .or_default()
                     .push(index as u32);
-                updates += 1;
+                if !delete_markers[index] {
+                    updates += 1;
+                }
                 if delete_markers[index] {
                     in_place_deletes
                         .entry(location.file_id.clone())
@@ -196,9 +197,6 @@ pub(super) async fn mor_upsert_batches(
                 };
                 if delete_markers[index] {
                     index_deletes.push(doomed.clone());
-                    *moved_delete_counts
-                        .entry((location.partition_path.clone(), location.file_id.clone()))
-                        .or_default() += 1;
                 } else {
                     insert_indices_by_partition
                         .entry(incoming_partition)
@@ -209,7 +207,9 @@ pub(super) async fn mor_upsert_batches(
                     .entry((location.partition_path.clone(), location.file_id.clone()))
                     .or_default()
                     .push(doomed);
-                updates += 1;
+                if !delete_markers[index] {
+                    updates += 1;
+                }
             }
             None if delete_markers[index] => {}
             None => {
@@ -364,12 +364,7 @@ pub(super) async fn mor_upsert_batches(
             base_file: Some(String::new()),
             log_files: Some(vec![log_name]),
             num_writes: Some(moved.len() as i64),
-            num_deletes: Some(
-                moved_delete_counts
-                    .get(&(partition_path.clone(), file_id.clone()))
-                    .copied()
-                    .unwrap_or(0) as i64,
-            ),
+            num_deletes: Some(moved.len() as i64),
             total_write_bytes: Some(size),
             file_size_in_bytes: Some(size),
             total_log_records: Some(moved.len() as i64),
@@ -476,7 +471,7 @@ pub(super) async fn mor_upsert_batches(
         base_basename: String,
         base_instant: String,
         update_count: usize,
-        delete_count: usize,
+        in_place_delete_count: usize,
         prepared: Vec<RecordBatch>,
     }
     let mut log_plans: Vec<LogTaskPlan> = Vec::new();
@@ -499,7 +494,7 @@ pub(super) async fn mor_upsert_batches(
         crate::write::ensure_partition_metadata(storage.as_ref(), &partition_path, &instant)
             .await?;
         let update_batch = take_batch(&incoming, &update_rows)?;
-        let delete_count = update_rows
+        let in_place_delete_count = update_rows
             .iter()
             .filter(|row| {
                 winning_in_place_delete_keys.contains(&tagged_keys[**row as usize].record_key)
@@ -516,7 +511,7 @@ pub(super) async fn mor_upsert_batches(
             base_basename,
             base_instant,
             update_count: update_rows.len(),
-            delete_count,
+            in_place_delete_count,
             prepared,
         });
     }
@@ -566,9 +561,11 @@ pub(super) async fn mor_upsert_batches(
                     log_files: Some(vec![plan.log_name.clone()]),
                     prev_commit: Some(plan.base_instant.clone()),
                     num_writes: Some(total),
-                    num_update_writes: Some(plan.update_count as i64),
+                    num_update_writes: Some(
+                        (plan.update_count as i64 - plan.in_place_delete_count as i64).max(0),
+                    ),
                     num_inserts: Some(0),
-                    num_deletes: Some(plan.delete_count as i64),
+                    num_deletes: Some(plan.in_place_delete_count as i64),
                     total_write_bytes: Some(output.size),
                     file_size_in_bytes: Some(output.size),
                     total_log_records: Some(total),
