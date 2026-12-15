@@ -189,6 +189,7 @@ impl BufferedRecordMerger for MetadataPayloadMerger {
                 Ok(BufferedRecord {
                     record_key: newer_record.record_key.clone(),
                     payload: RecordPayload::Owned(folded),
+                    operation: None,
                     ordering_value: newer_record.ordering_value.clone(),
                 })
             }
@@ -197,6 +198,7 @@ impl BufferedRecordMerger for MetadataPayloadMerger {
                 Ok(BufferedRecord {
                     record_key: newer_record.record_key.clone(),
                     payload: RecordPayload::Owned(folded),
+                    operation: None,
                     ordering_value: newer_record.ordering_value.clone(),
                 })
             }

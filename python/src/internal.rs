@@ -937,7 +937,10 @@ impl HudiTable {
         py: Python,
     ) -> PyResult<HudiWriteResult> {
         let batches = to_batches(data)?;
-        let options = UpsertOptions { update_columns };
+        let options = UpsertOptions {
+            update_columns,
+            ..Default::default()
+        };
         let result = py.detach(|| {
             rt().block_on(self.inner.upsert_with(batches, options))
                 .map_err(PythonError::from)
@@ -987,6 +990,15 @@ impl HudiTable {
         let keys = to_hoodie_keys(keys)?;
         let result = py.detach(|| {
             rt().block_on(self.inner.delete_keys(keys))
+                .map_err(PythonError::from)
+        })?;
+        Ok(HudiWriteResult::from(result))
+    }
+
+    fn delete_records(&mut self, data: &Bound<'_, PyAny>, py: Python) -> PyResult<HudiWriteResult> {
+        let batches = to_batches(data)?;
+        let result = py.detach(|| {
+            rt().block_on(self.inner.delete_records(batches))
                 .map_err(PythonError::from)
         })?;
         Ok(HudiWriteResult::from(result))

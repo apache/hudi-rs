@@ -213,7 +213,11 @@ class HudiCase(Case):
             "ordering_fields": plan["ordering"],
             "target_file_size": "library default",
             "upsert": "HudiTable.upsert(arrow_table)",
-            "delete": "HudiTable.delete_keys(keys)",
+            "delete": (
+                "HudiTable.delete_records(key_columns)"
+                if hasattr(self._hudi().HudiTable, "delete_records")
+                else "HudiTable.delete_keys(keys)"
+            ),
             "read": "HudiTable.read(); every read projects the data columns (get_schema)",
             "incremental_read": (
                 "HudiTable.read(HudiReadOptions().with_query_type(Incremental)"
@@ -285,7 +289,12 @@ class HudiCase(Case):
         return [",".join(f"{c}:{v}" for c, v in zip(cols, row)) for row in zip(*values)]
 
     def delete(self, keys):
-        r = self.t.delete_keys(self.record_keys(keys))
+        # The key columns render the same record keys as `record_keys`, in
+        # Rust; builds without `delete_records` take the key strings.
+        if hasattr(self.t, "delete_records"):
+            r = self.t.delete_records(keys)
+        else:
+            r = self.t.delete_keys(self.record_keys(keys))
         self.last = self._marker(r)
         return {"num_deleted": r.num_deletes, "instant": r.requested_time}
 

@@ -125,6 +125,11 @@ class HudiReadOptions:
         milliseconds, microseconds or nanoseconds, and RFC 3339 (``2024-03-15T14:25:30Z``).
         Epoch and RFC 3339 values are converted to the table's timeline timezone
         (``hoodie.table.timeline.timezone``).
+
+        A read fails when the timestamp is older than the latest clean allows, since the
+        cleaner may have deleted files the snapshot needs. With ``KEEP_LATEST_FILE_VERSIONS``
+        only timestamps before the first active commit are refused; a later as-of may still
+        miss file versions the cleaner removed.
         """
         ...
     def with_start_timestamp(self, timestamp: str) -> "HudiReadOptions":
@@ -478,6 +483,10 @@ class HudiTable:
         """
         Returns the schema of the Hudi table, without meta fields.
 
+        A Variant column is a struct of binary ``metadata`` and ``value``
+        fields whose field metadata names the ``arrow.parquet.variant``
+        extension type; reads return the encoded bytes undecoded.
+
         Returns:
             pyarrow.Schema: The schema of the table.
         """
@@ -614,7 +623,9 @@ class HudiTable:
             partition_stats_enabled (Optional[bool]): Partition stats index in the metadata table.
             hive_style_partitioning (Optional[bool]): Use ``field=value`` partition paths.
             hudi_options (Optional[Dict[str, str]]): Extra ``hoodie.*`` table configs, written into
-                ``hoodie.properties``. Read options belong on the reader, not here.
+                ``hoodie.properties``. Read options belong on the reader, not here. The write
+                option ``hoodie.hfile.compression.algorithm`` is not stored; it applies to the
+                metadata table's initial files and to writes through the returned table.
             storage_options (Optional[Dict[str, str]]): Storage options such as cloud credentials.
 
         Returns:
@@ -711,6 +722,24 @@ class HudiTable:
                 ``(record_key, partition_path)`` tuples. ``partition_path`` is the
                 table-relative path as stored, e.g. ``city=nyc`` with hive-style
                 partitioning. A bare key is looked up in every partition.
+
+        Returns:
+            HudiWriteResult: No commit is created when no key exists.
+        """
+        ...
+    def delete_records(self, data: WriteData) -> "HudiWriteResult":
+        """
+        Delete the records named by the rows of ``data``.
+
+        Each row's record key columns form its record key the way :meth:`upsert`
+        stores it, so a pyarrow table of just the key columns (or whole rows)
+        deletes without building key strings in Python. When the rows also carry
+        every partition column, each key is deleted only in its row's partition;
+        without partition columns, in any partition. Other columns are ignored.
+
+        Parameters:
+            data (WriteData): Rows holding the record key columns; see
+                :meth:`append` for accepted types.
 
         Returns:
             HudiWriteResult: No commit is created when no key exists.
@@ -958,6 +987,9 @@ class HudiDataFusionDataSource:
     ):
         """
         Initializes the HudiDataFusionDataSource.
+
+        String and binary columns are read as ``Utf8``/``Binary`` unless ``options`` sets
+        ``datafusion.execution.parquet.schema_force_view_types`` to ``true``.
 
         Parameters:
             base_uri (str): The base URI of the Hudi table.

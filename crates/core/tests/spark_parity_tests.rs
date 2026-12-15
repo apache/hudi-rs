@@ -1549,3 +1549,22 @@ fn metadata_compactions(path: &Path) -> usize {
         })
         .count()
 }
+
+#[path = "common/variant_write.rs"]
+mod variant_write;
+
+#[tokio::test]
+#[ignore = "requires Spark 4.1+ and a matching Hudi bundle"]
+async fn rs_writes_spark_reads_variant() {
+    if !enabled() {
+        return;
+    }
+    let env = spark_env();
+    let temp = tempdir().unwrap();
+    variant_write::write_table(temp.path(), TableTypeValue::CopyOnWrite, false).await;
+    run_spark(
+        &env,
+        "spark_read_variant.py",
+        &[temp.path().to_str().unwrap()],
+    );
+}

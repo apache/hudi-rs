@@ -36,7 +36,7 @@ default = ["spill-rocksdb"]
 spill-rocksdb = ["hudi-core/spill-rocksdb"]
 
 [dependencies]
-hudi-core = { version = "0.7.0-dev", path = "../core", default-features = false, features = [
+hudi-core = { version = "0.8.0-dev", path = "../core", default-features = false, features = [
     "datafusion",
 ] }
 # arrow
@@ -60,6 +60,7 @@ datafusion-physical-expr = { workspace = true }
 
 # runtime / async
 async-trait = { workspace = true }
+bytes = { workspace = true }
 futures = { workspace = true }
 tokio = { workspace = true }
 url = { workspace = true }
@@ -70,3 +71,5 @@ log = { workspace = true }
 [dev-dependencies]
 hudi-test = { path = "../test", features = ["datafusion"] }
 parquet = { workspace = true }
+serde_json = { workspace = true }
+tempfile = { workspace = true }

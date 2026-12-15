@@ -20,53 +20,43 @@
 //! Row and batch helpers shared by the copy-on-write and merge-on-read paths.
 
 use super::*;
+use crate::file_group::reader_v2::record_context::RecordContext;
+use crate::file_group::reader_v2::record_merger::should_keep_newer_ordering;
 
-/// The `candidates` of `combined` that survive an event-time merge, sorted.
-///
-/// Only the candidates go through the merger, since it collapses every repeated
-/// key; rows left out are the caller's to keep or drop.
-pub(super) fn merge_with_event_time(
-    hudi_configs: std::sync::Arc<crate::config::HudiConfigs>,
-    combined: &RecordBatch,
-    candidates: Vec<u32>,
-) -> Result<Vec<u32>> {
-    let candidate_rows = take_batch(combined, &candidates)?;
-    let merger = RecordMerger::new(combined.schema(), hudi_configs);
-    let merged = merger.merge_record_batches(RecordBatches::new_with_data_batches([
-        candidate_rows.clone(),
-    ]))?;
-    let mut selected: Vec<u32> = selected_indices_for_merged(&candidate_rows, &merged)?
-        .into_iter()
-        .map(|index| candidates[index as usize])
-        .collect();
-    selected.sort_unstable();
-    Ok(selected)
-}
-
-pub(super) fn selected_indices_for_merged(
-    combined: &RecordBatch,
-    merged: &RecordBatch,
-) -> Result<Vec<u32>> {
-    let combined_keys = keys(combined, MetaField::RecordKey.as_ref())?;
-    let combined_seqnos = string_values(combined, MetaField::CommitSeqno.as_ref())?;
-    let mut source_indices = HashMap::with_capacity(combined.num_rows());
-    for (index, (key, seqno)) in combined_keys.iter().zip(combined_seqnos.iter()).enumerate() {
-        source_indices.insert((key.clone(), seqno.clone()), index as u32);
+/// Select winners in input order. Java takes the newer row on a tie, or
+/// whenever either version is a delete with natural (commit-time) ordering.
+pub(super) fn winning_rows(batch: &RecordBatch, fields: &[String]) -> Result<Vec<u32>> {
+    u32::try_from(batch.num_rows())
+        .map_err(|_| CoreError::Write("too many rows for one file-group merge".into()))?;
+    let keys = string_column(batch, MetaField::RecordKey.as_ref())?;
+    let markers = delete_marker_rows(batch);
+    let ctx = RecordContext {
+        ordering_field_names: fields.to_vec(),
+        ..Default::default()
+    };
+    let orderings = ctx.get_ordering_values(batch)?;
+    if !fields.is_empty() && orderings.is_none() {
+        return Err(CoreError::Write(format!(
+            "invalid event-time ordering columns: {fields:?}"
+        )));
     }
-
-    let merged_keys = keys(merged, MetaField::RecordKey.as_ref())?;
-    let merged_seqnos = string_values(merged, MetaField::CommitSeqno.as_ref())?;
-    merged_keys
-        .iter()
-        .zip(merged_seqnos.iter())
-        .map(|(key, seqno)| {
-            source_indices.get(&(key.clone(), seqno.clone())).copied().ok_or_else(|| {
-                CoreError::Write(format!(
-                    "event-time merger returned unknown record '{key}' with commit sequence '{seqno}'"
-                ))
-            })
-        })
-        .collect()
+    let mut winners: HashMap<_, _, foldhash::fast::RandomState> =
+        HashMap::with_capacity_and_hasher(batch.num_rows(), Default::default());
+    for (row, key) in keys.iter().flatten().enumerate() {
+        let winner = winners.entry(key).or_insert(row);
+        if let Some(orderings) = &orderings
+            && !should_keep_newer_ordering(
+                (markers[*winner], orderings[*winner].as_ref()),
+                (markers[row], orderings[row].as_ref()),
+            )
+        {
+            continue;
+        }
+        *winner = row;
+    }
+    let mut rows: Vec<u32> = winners.into_values().map(|row| row as u32).collect();
+    rows.sort_unstable();
+    Ok(rows)
 }
 
 /// Load only the file groups holding rows that match `filter`, with per-row
@@ -82,7 +72,7 @@ pub(super) async fn data_for_filter_matches(
     table: &Table,
     filter: &Filter,
 ) -> Result<Option<(RecordBatch, Vec<String>, Vec<Option<String>>, Vec<String>)>> {
-    let slices = table.get_file_slices(&ReadOptions::new()).await?;
+    let slices = table.plan_file_slices(&ReadOptions::new()).await?;
     let reader = table
         .create_file_group_reader_with_options(
             Some(&ReadOptions::new()),
@@ -134,6 +124,75 @@ pub(super) fn concat(batches: &[RecordBatch]) -> Result<RecordBatch> {
         .first()
         .ok_or_else(|| CoreError::Write("no batches to concatenate".to_string()))?;
     concat_batches(&first.schema(), batches).map_err(Into::into)
+}
+
+/// `batch` without its duplicate keys, as [`deduplicate_last_by_key`] leaves
+/// it. A key is the batch's `_hoodie_record_key` when it carries one,
+/// otherwise the record key of `keys`, the keys derived for its rows.
+pub(super) fn deduplicate_input(
+    batch: &RecordBatch,
+    keys: &[HoodieKey],
+    ordering_fields: &[String],
+) -> Result<RecordBatch> {
+    match batch.column_by_name(MetaField::RecordKey.as_ref()) {
+        Some(_) => deduplicate_last_by_key(
+            batch,
+            string_column(batch, MetaField::RecordKey.as_ref())?
+                .iter()
+                .flatten(),
+            ordering_fields,
+        ),
+        None => deduplicate_last_by_key(
+            batch,
+            keys.iter().map(|key| key.record_key.as_str()),
+            ordering_fields,
+        ),
+    }
+}
+
+/// `batch` without its duplicate keys, as [`deduplicate_input`] leaves it, and
+/// the keys of the rows it keeps. Partition paths are derived for the kept rows
+/// only: a replaced row is never written, so a partition value the key
+/// generator refuses on it does not fail the write.
+pub(super) fn deduplicate_and_key(
+    table: &Table,
+    batch: &RecordBatch,
+    ordering_fields: &[String],
+) -> Result<(RecordBatch, Vec<HoodieKey>)> {
+    if batch
+        .column_by_name(MetaField::RecordKey.as_ref())
+        .is_some()
+    {
+        let deduplicated = deduplicate_last_by_key(
+            batch,
+            string_column(batch, MetaField::RecordKey.as_ref())?
+                .iter()
+                .flatten(),
+            ordering_fields,
+        )?;
+        let keys = hoodie_keys_for_batch(&table.hudi_configs, &deduplicated, None)?;
+        return Ok((deduplicated, keys));
+    }
+    let mut record_keys = batch_record_keys(table, batch)?;
+    let (deduplicated, record_keys) = match winner_rows(
+        batch,
+        record_keys.iter().map(String::as_str),
+        ordering_fields,
+    )? {
+        None => (batch.clone(), record_keys),
+        Some(rows) => (
+            take_batch(batch, &rows)?,
+            rows.iter()
+                .map(|row| std::mem::take(&mut record_keys[*row as usize]))
+                .collect(),
+        ),
+    };
+    let keys = crate::write::keygen::keys_with_partition_paths(
+        &table.hudi_configs,
+        &deduplicated,
+        record_keys,
+    )?;
+    Ok((deduplicated, keys))
 }
 
 /// Record keys of `batch`: `_hoodie_record_key` when the batch carries it,
@@ -342,16 +401,33 @@ pub(super) fn keys(batch: &RecordBatch, field: &str) -> Result<Vec<String>> {
 /// The row with the highest value across `ordering_fields` wins (ties: later
 /// occurrence), matching Java precombine; with no ordering fields the last
 /// occurrence wins.
-pub(super) fn deduplicate_last_by_key(
+pub(super) fn deduplicate_last_by_key<'a>(
     batch: &RecordBatch,
-    keys: &[String],
+    keys: impl Iterator<Item = &'a str>,
     ordering_fields: &[String],
 ) -> Result<RecordBatch> {
+    match winner_rows(batch, keys, ordering_fields)? {
+        None => Ok(batch.clone()),
+        Some(rows) => take_batch(batch, &rows),
+    }
+}
+
+/// The rows of `batch` that [`deduplicate_last_by_key`] keeps, in input order,
+/// or `None` when it keeps every row.
+fn winner_rows<'a>(
+    batch: &RecordBatch,
+    keys: impl Iterator<Item = &'a str>,
+    ordering_fields: &[String],
+) -> Result<Option<Vec<u32>>> {
     // One comparator per ordering field, hoisted out of the duplicate loop;
     // fields compare lexicographically (first field breaks ties via the next).
-    let comparators = ordering_fields
+    let columns = ordering_fields
         .iter()
-        .filter_map(|name| batch.column_by_name(name))
+        .map(|name| nested_column(batch, name))
+        .collect::<Result<Vec<_>>>()?;
+    let comparators = columns
+        .iter()
+        .flatten()
         .map(|column| {
             arrow_ord::ord::make_comparator(
                 column.as_ref(),
@@ -360,14 +436,15 @@ pub(super) fn deduplicate_last_by_key(
             )
         })
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    let mut winners: HashMap<String, u32> = HashMap::with_capacity(batch.num_rows());
-    for (index, key) in keys.iter().enumerate() {
+    let mut winners: HashMap<&str, u32> = HashMap::with_capacity(batch.num_rows());
+    for (index, key) in keys.enumerate() {
         let index = index as u32;
-        match winners.get(key) {
-            None => {
-                winners.insert(key.clone(), index);
+        match winners.entry(key) {
+            std::collections::hash_map::Entry::Vacant(winner) => {
+                winner.insert(index);
             }
-            Some(&existing) => {
+            std::collections::hash_map::Entry::Occupied(mut winner) => {
+                let existing = *winner.get();
                 let keep_new = comparators
                     .iter()
                     .map(|cmp| cmp(index as usize, existing as usize))
@@ -375,17 +452,29 @@ pub(super) fn deduplicate_last_by_key(
                     .unwrap_or(std::cmp::Ordering::Greater)
                     != std::cmp::Ordering::Less;
                 if keep_new {
-                    winners.insert(key.clone(), index);
+                    winner.insert(index);
                 }
             }
         }
     }
+    if winners.len() == batch.num_rows() {
+        return Ok(None);
+    }
     let mut indices = winners.into_values().collect::<Vec<_>>();
     indices.sort_unstable();
-    take_batch(batch, &indices)
+    Ok(Some(indices))
 }
 
 pub(super) fn string_values(batch: &RecordBatch, field: &str) -> Result<Vec<String>> {
+    Ok(string_column(batch, field)?
+        .iter()
+        .flatten()
+        .map(str::to_string)
+        .collect())
+}
+
+/// The Utf8 column `field` of `batch`, which must hold no null.
+pub(super) fn string_column<'a>(batch: &'a RecordBatch, field: &str) -> Result<&'a StringArray> {
     let array = batch
         .column_by_name(field)
         .ok_or_else(|| CoreError::Schema(format!("field '{field}' is missing")))?;
@@ -393,14 +482,10 @@ pub(super) fn string_values(batch: &RecordBatch, field: &str) -> Result<Vec<Stri
         .as_any()
         .downcast_ref::<StringArray>()
         .ok_or_else(|| CoreError::Unsupported(format!("field '{field}' must be Utf8")))?;
-    array
-        .iter()
-        .map(|value| {
-            value
-                .map(str::to_string)
-                .ok_or_else(|| CoreError::Write(format!("field '{field}' cannot be null")))
-        })
-        .collect()
+    if array.null_count() > 0 {
+        return Err(CoreError::Write(format!("field '{field}' cannot be null")));
+    }
+    Ok(array)
 }
 
 pub(super) fn take_batch(batch: &RecordBatch, indices: &[u32]) -> Result<RecordBatch> {
@@ -507,7 +592,9 @@ pub(super) async fn resolve_partial_moves(
     let stored = concat(&stored)?;
     let stored = deduplicate_last_by_key(
         &stored,
-        &keys(&stored, MetaField::RecordKey.as_ref())?,
+        string_column(&stored, MetaField::RecordKey.as_ref())?
+            .iter()
+            .flatten(),
         &event_time_ordering_fields(&table.hudi_configs)?,
     )?;
     let stored_keys = keys(&stored, MetaField::RecordKey.as_ref())?;
@@ -571,7 +658,6 @@ pub(super) async fn resolve_partial_moves(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::HudiConfigs;
     use arrow::array::Int64Array;
     use arrow_schema::{DataType, Field, Schema};
     use std::sync::Arc;
@@ -601,22 +687,8 @@ mod tests {
         .unwrap()
     }
 
-    /// The selection over every row of the group, sorted into `combined` order.
-    fn full_merge(configs: Arc<HudiConfigs>, combined: &RecordBatch) -> Vec<u32> {
-        let merged = RecordMerger::new(combined.schema(), configs)
-            .merge_record_batches(RecordBatches::new_with_data_batches([combined.clone()]))
-            .unwrap();
-        let mut selected = selected_indices_for_merged(combined, &merged).unwrap();
-        selected.sort_unstable();
-        selected
-    }
-
     #[test]
     fn test_merge_with_event_time_merges_only_the_candidates() {
-        let configs = Arc::new(HudiConfigs::new([
-            (RecordMergeStrategy, "OVERWRITE_WITH_LATEST".to_string()),
-            (OrderingFields, "ts".to_string()),
-        ]));
         // Incoming: lower (a), equal (b) and higher (c) ordering than stored,
         // two versions of d, and a new key f twice; e is untouched.
         let incoming = [
@@ -647,15 +719,18 @@ mod tests {
             let candidates = touched
                 .into_iter()
                 .chain(num_old..combined.num_rows() as u32)
-                .collect();
-            let mut selected =
-                merge_with_event_time(configs.clone(), &combined, candidates).unwrap();
+                .collect::<Vec<_>>();
+            let mut selected: Vec<_> =
+                winning_rows(&take_batch(&combined, &candidates).unwrap(), &["ts".into()])
+                    .unwrap()
+                    .into_iter()
+                    .map(|row| candidates[row as usize])
+                    .collect();
             selected.extend(untouched);
             selected.sort_unstable();
             if num_old == 5 {
                 // e and a stored; b, c, the later d and the later f incoming.
                 assert_eq!(selected, vec![0, 1, 6, 7, 9, 11]);
-                assert_eq!(selected, full_merge(configs.clone(), &combined));
             } else {
                 // Both stored e rows stay; the later stored a wins over both.
                 assert_eq!(selected, vec![0, 5, 6, 8, 9, 11, 13]);

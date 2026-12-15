@@ -48,15 +48,7 @@ pub(super) fn ensure_set_columns_updatable(table: &Table, updates: &RecordBatch)
         .hudi_configs
         .get_or_default(crate::config::table::HudiTableConfig::PartitionFields)
         .into();
-    // A custom key generator records each field as `<name>:<type>`.
-    identity.extend(
-        partition_fields
-            .into_iter()
-            .map(|field| match field.split_once(':') {
-                Some((name, _)) => name.to_string(),
-                None => field,
-            }),
-    );
+    identity.extend(partition_fields);
     for field in updates.schema().fields() {
         if identity.iter().any(|name| name == field.name()) {
             return Err(CoreError::Write(format!(
@@ -104,14 +96,28 @@ pub(super) async fn validate_write_input(
         .is_some()
     {
         let table_schema = std::sync::Arc::new(table.get_schema().await?);
-        for batch in batches {
-            if crate::write::align_batch_to_schema(batch, &table_schema).is_none() {
-                return Err(CoreError::Schema(format!(
-                    "{verb} batch schema does not match the current table schema"
-                )));
-            }
-        }
-        return crate::write::widen_to_table_nullability(batches, &table_schema);
+        return crate::write::widen_to_table_nullability(batches, &table_schema)?
+            .into_iter()
+            .map(|batch| {
+                let aligned = crate::write::align_batch_to_schema(&batch, &table_schema)
+                    .ok_or_else(|| {
+                        CoreError::Schema(format!(
+                            "{verb} batch schema does not match the current table schema"
+                        ))
+                    })?;
+                if batch
+                    .schema()
+                    .fields()
+                    .iter()
+                    .zip(table_schema.fields())
+                    .all(|(input, target)| input.data_type() == target.data_type())
+                {
+                    Ok(batch)
+                } else {
+                    Ok(aligned)
+                }
+            })
+            .collect();
     }
     Ok(batches.to_vec())
 }
@@ -147,10 +153,13 @@ pub(super) fn ensure_mor_merge_supported(table: &Table) -> Result<()> {
 }
 
 pub(super) fn ensure_supported_merge_configs(table: &Table) -> Result<()> {
+    validate_merge_options(&table.hudi_configs.as_options())
+}
+
+pub(super) fn validate_merge_options(options: &HashMap<String, String>) -> Result<()> {
     // Payload classes are deprecated; writers only honor merge mode / strategy.
     // Reject CUSTOM merge and custom merger impls — support COMMIT_TIME, EVENT_TIME,
     // and append-only (derived strategy).
-    let options = table.hudi_configs.as_options();
     if let Some(mode) = options.get("hoodie.record.merge.mode") {
         let normalized = mode.to_ascii_uppercase();
         match normalized.as_str() {
@@ -219,13 +228,19 @@ pub(super) fn event_time_ordering_fields(
 
 /// The ordering fields an upsert compares. A partial update that does not set
 /// every ordering field merges by commit time, since the merged row takes its
-/// ordering value from the stored row, not the update.
+/// ordering value from the stored row, not the update. Updating a struct column
+/// sets every field nested in it.
 pub(super) fn upsert_ordering_fields(
     hudi_configs: &crate::config::HudiConfigs,
     update_columns: Option<&[String]>,
 ) -> Result<Vec<String>> {
     let fields = event_time_ordering_fields(hudi_configs)?;
-    if update_columns.is_some_and(|columns| fields.iter().any(|field| !columns.contains(field))) {
+    let sets = |columns: &[String], field: &str| {
+        columns
+            .iter()
+            .any(|column| column == field || field.split('.').next() == Some(column.as_str()))
+    };
+    if update_columns.is_some_and(|columns| fields.iter().any(|field| !sets(columns, field))) {
         return Ok(Vec::new());
     }
     Ok(fields)

@@ -43,7 +43,6 @@ use std::collections::HashMap;
 /// hands to `resolve_from_configs`, so the gate that admits a slice and the
 /// reader that opens it cannot disagree about its format. `None` for a caller
 /// with no base file — a log-only slice resolves no base file format.
-#[allow(dead_code)]
 pub(crate) fn resolve_reader_context(
     hudi_configs: &HudiConfigs,
     has_log_files: bool,
@@ -59,13 +58,20 @@ pub(crate) fn resolve_reader_context(
         .ok_or_else(|| ConfigError::NotFound(HudiReadConfig::EndTimestamp.as_ref().to_string()))?
         .into();
 
-    // A slice with no log files consults no merger, so an unsupported merge
+    // A slice with no log files or with skip_merge consults no merger, so an unsupported merge
     // mode (CUSTOM, or one inferred from a custom payload class) must not
     // refuse it: `version_two_unsupported_reason` deliberately serves such
     // reads. Commit-time ordering stands in as the mode nothing reads.
     let merge_mode = match resolve_merge_mode(hudi_configs) {
         Ok(mode) => mode,
-        Err(CoreError::Unsupported(_)) if !has_log_files => MergeMode::CommitTimeOrdering,
+        Err(CoreError::Unsupported(_))
+            if !has_log_files
+                || crate::file_group::reader_v2::reader_context::skips_merge(
+                    hudi_configs.get_raw(CONFIG_MERGE_TYPE),
+                ) =>
+        {
+            MergeMode::CommitTimeOrdering
+        }
         Err(e) => return Err(e),
     };
     let base_file_format = BaseFileFormatValue::resolve_from_configs(hudi_configs, base_file_path)?;
@@ -84,6 +90,7 @@ pub(crate) fn resolve_reader_context(
         base_file_format: base_file_format.as_ref().to_string(),
         has_log_files,
         instant_range: Some(instant_range),
+        log_instant_range: crate::file_group::incremental::exact_instant_range(hudi_configs)?,
         table_config,
         hoodie_reader_config,
         should_merge_use_record_position: resolve_use_record_position(hudi_configs)?,
@@ -101,6 +108,7 @@ pub(crate) fn resolve_reader_context(
         // primary-key-safety gate is irrelevant.
         row_filter_builder: None,
         row_group_selector: None,
+        page_selector: None,
         key_predicate: None,
         mor_pk_safe: false,
         // No pushed predicate, so no column can be misread by one and the
@@ -117,17 +125,14 @@ pub(crate) fn resolve_reader_context(
 /// How a v9 table states its merge semantics. Not modelled as a
 /// [`HudiTableConfig`] yet — this crate does not otherwise read it — so it is
 /// looked up by name.
-#[allow(dead_code)]
 const RECORD_MERGE_MODE: &str = "hoodie.record.merge.mode";
 
 /// Prefix identifying a per-read config.
-#[allow(dead_code)]
 const READ_CONFIG_PREFIX: &str = "hoodie.read.";
 
 /// Prefixes identifying configs that steer this crate's own behavior. They are
 /// neither something the table declares about itself nor a per-read override,
 /// so they reach the reader through neither map.
-#[allow(dead_code)]
 const CRATE_CONFIG_PREFIXES: [&str; 2] = ["hoodie.internal.", "hoodie.plan."];
 
 /// Per-read configs Hudi does *not* spell `hoodie.read.*`.
@@ -136,12 +141,10 @@ const CRATE_CONFIG_PREFIXES: [&str; 2] = ["hoodie.internal.", "hoodie.plan."];
 /// prefix rule alone would route them to the table properties instead and every
 /// one of them would read as unset — the merge budget silently back at its 1 GiB
 /// default, the spill directory back at `/tmp`, the hard memory cap off, and
-/// `skip_merge` undetected (so a read asking for unmerged output would quietly
-/// get merged output rather than the unsupported-mode error).
+/// `skip_merge` undetected (so a read asking for unmerged output would get merged rows).
 ///
 /// Listed by reference to the constants that consume them so a rename cannot
 /// leave this behind.
-#[allow(dead_code)]
 const READER_CONFIG_KEYS: [&str; 5] = [
     spillable_map::CONFIG_MERGE_MAX_SIZE,
     spillable_map::CONFIG_MAX_PEAK_MEMORY,
@@ -156,7 +159,6 @@ const READER_CONFIG_KEYS: [&str; 5] = [
 /// Anything belonging to neither is dropped rather than swept into the table
 /// properties: a reader has no way to tell a swept-in crate config from
 /// something the table actually declared.
-#[allow(dead_code)]
 fn partition_configs(
     hudi_configs: &HudiConfigs,
 ) -> (HashMap<String, String>, HashMap<String, String>) {
@@ -182,7 +184,6 @@ fn partition_configs(
 /// Mirrors the bounds file group reader version 1 applies, so a version 2 read
 /// sees the same log blocks: exclusive at the start, inclusive at the pinned
 /// commit.
-#[allow(dead_code)]
 fn resolve_instant_range(hudi_configs: &HudiConfigs) -> Result<InstantRange> {
     let timezone: String = hudi_configs
         .get_or_default(HudiTableConfig::TimelineTimezone)
@@ -209,7 +210,6 @@ fn resolve_instant_range(hudi_configs: &HudiConfigs) -> Result<InstantRange> {
 /// default when a value fails to parse: a typo would silently merge by key and
 /// return rows that look ordinary, which is exactly what this setting exists to
 /// change.
-#[allow(dead_code)]
 fn resolve_use_record_position(hudi_configs: &HudiConfigs) -> Result<bool> {
     Ok(hudi_configs
         .try_get(HudiReadConfig::MergeUseRecordPositions)?
@@ -481,6 +481,7 @@ mod tests {
         let configs = HudiConfigs::new(options);
 
         let version_one = FileGroupReader::new_with_overrides(
+            None,
             Arc::new(configs.clone()),
             HashMap::new(),
             HashMap::new(),
