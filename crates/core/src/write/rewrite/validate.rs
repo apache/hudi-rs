@@ -23,9 +23,10 @@
 
 use super::*;
 
-/// Writes support table versions 8 (1.0.x) and 9 (1.1.x/1.2) with timeline
-/// layout version 2 only. tv6 has divergent log naming, rollback markers, and
-/// archival; refuse rather than write a layout 0.x readers half-understand.
+/// Writes other than a table version 6 append support table versions 8 (1.0.x)
+/// and 9 (1.1.x/1.2) with timeline layout version 2 only. tv6 has divergent log
+/// naming, rollback markers, and archival; refuse rather than write a layout
+/// 0.x readers half-understand.
 pub(crate) fn ensure_writable_table_version(table: &Table) -> Result<()> {
     use crate::config::table::HudiTableConfig::{TableVersion, TimelineLayoutVersion};
 
