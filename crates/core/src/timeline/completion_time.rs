@@ -47,7 +47,7 @@
 pub trait CompletionTimeView {
     /// Get the completion timestamp for a given request timestamp.
     ///
-    /// Returns `Some(completion_timestamp)` if the request timestamp corresponds
+    /// Returns `Some(completion_time)` if the request timestamp corresponds
     /// to a completed commit, `None` if the commit is pending/unknown or if
     /// completion time is not tracked.
     fn get_completion_time(&self, request_timestamp: &str) -> Option<&str>;

@@ -718,13 +718,13 @@ impl Table {
             .completed_commits
             .iter()
             .filter(|instant| instant.action == crate::timeline::instant::Action::DeltaCommit)
-            .map(|instant| instant.timestamp.as_str())
+            .map(|instant| instant.requested_time.as_str())
             .max();
         let latest_data = self
             .timeline
             .completed_commits
             .iter()
-            .map(|instant| instant.timestamp.as_str())
+            .map(|instant| instant.requested_time.as_str())
             .max();
         if latest_data > latest_metadata {
             self.clear_read_caches_for_write();
@@ -1967,7 +1967,9 @@ impl Table {
         crate::file_group::incremental::set_instants(
             &self.hudi_configs,
             &mut prepared.hudi_options,
-            admitted.iter().map(|instant| instant.timestamp.as_str()),
+            admitted
+                .iter()
+                .map(|instant| instant.requested_time.as_str()),
         )?;
         prepared.hudi_options.insert(
             HudiInternalConfig::IncrementalWindowEnd
@@ -1982,11 +1984,11 @@ impl Table {
             // least one of them parses it as a date.
             prepared.hudi_options.insert(
                 HudiReadConfig::StartTimestamp.as_ref().to_string(),
-                instant_time_minus_one(&first.timestamp),
+                instant_time_minus_one(&first.requested_time),
             );
             prepared.hudi_options.insert(
                 HudiReadConfig::EndTimestamp.as_ref().to_string(),
-                last.timestamp.clone(),
+                last.requested_time.clone(),
             );
         }
         Ok(prepared)
@@ -4333,7 +4335,7 @@ mod tests {
             mdt.timeline
                 .completed_commits
                 .iter()
-                .any(|instant| instant.timestamp == latest),
+                .any(|instant| instant.requested_time == latest),
             "{latest}"
         );
     }

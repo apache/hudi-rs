@@ -98,7 +98,7 @@ impl FileSlice {
     pub fn new(base_file: BaseFile, partition_path: String) -> Self {
         Self {
             file_id: base_file.file_id.clone(),
-            creation_instant_time: base_file.commit_timestamp.clone(),
+            creation_instant_time: base_file.commit_time.clone(),
             base_file: Some(base_file),
             log_files: BTreeSet::new(),
             partition_path,
