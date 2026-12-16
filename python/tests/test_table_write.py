@@ -583,6 +583,37 @@ def test_delete_keys_rejects_bad_input(tmp_path):
 
 
 @pytest.mark.parametrize("table_type", ["cow", "mor"])
+def test_delete_records(tmp_path, table_type):
+    table = new_table(tmp_path, table_type)
+    # t2 is stored in sf, so naming it in nyc deletes nothing.
+    res = table.delete_records(pa.table({"city": ["nyc", "nyc"], "id": ["t2", "t3"]}))
+    assert res.num_deletes == 1
+    assert set(snapshot(table)) == {"t1", "t2"}
+    # Without the partition column a key goes from any partition.
+    res = table.delete_records(pa.record_batch({"id": ["t1", "missing"]}))
+    assert res.num_deletes == 1
+    res = table.delete_records(pa.table({"id": ["missing"]}))
+    assert (res.requested_time, res.num_deletes) == (None, 0)
+    # Whole rows from a reader: the other columns are ignored.
+    rows = trips(("t2", "sf", 0, 0.0))
+    reader = pa.RecordBatchReader.from_batches(rows.schema, rows.to_batches())
+    res = table.delete_records(reader)
+    assert res.num_deletes == 1
+    assert snapshot(table) == {}
+
+
+def test_delete_records_rejects_bad_input(tmp_path):
+    table = new_table(tmp_path)
+    with pytest.raises(HudiCoreError, match="record key field 'id' is missing"):
+        table.delete_records(pa.table({"city": ["sf"]}))
+    with pytest.raises(HudiCoreError, match="at least one record key"):
+        table.delete_records(pa.table({"id": pa.array([], pa.string())}))
+    with pytest.raises(HudiCoreError, match="non-null"):
+        table.delete_records(pa.table({"id": pa.array([None], pa.string())}))
+    assert len(snapshot(table)) == 3
+
+
+@pytest.mark.parametrize("table_type", ["cow", "mor"])
 def test_overwrite(tmp_path, table_type):
     table = new_table(tmp_path, table_type)
     res = table.overwrite(trips(("t9", "sf", 9, 10.0)))
@@ -856,6 +887,31 @@ def test_compact_folds_logs_and_keeps_rows(tmp_path):
     nothing = table.compact()
     assert nothing.requested_time is None and nothing.num_file_groups == 0
     assert table.await_compaction() is None
+
+
+@pytest.mark.parametrize("codec", [None, "NONE"])
+def test_metadata_hfile_compression_survives_reopen_and_compaction(tmp_path, codec):
+    path = str(tmp_path / "trips")
+    key = "hoodie.hfile.compression.algorithm"
+    options = {} if codec is None else {key: codec}
+    table = HudiTable.create(
+        path,
+        record_key="id",
+        partition_by="city",
+        ordering_fields="ts",
+        table_type="mor",
+        hudi_options={"hoodie.metadata.compact.max.delta.commits": "2", **options},
+    )
+    table.append(trips(("t1", "sf", 1, 30.0), ("t2", "nyc", 1, 10.0)))
+    with pytest.raises(HudiCoreError, match="only NONE and GZ"):
+        HudiTable(path, options={key: "SNAPPY"}).upsert(trips(("t1", "sf", 2, 31.0)))
+    table = HudiTable(path, options=options)
+    table.upsert(trips(("t1", "sf", 2, 31.0)))
+    table.compact()
+    assert snapshot(HudiTable(path)) == {
+        "t1": ("sf", 2, 31.0),
+        "t2": ("nyc", 1, 10.0),
+    }
 
 
 def test_compaction_in_the_background(tmp_path):

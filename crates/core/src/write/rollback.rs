@@ -35,6 +35,7 @@ use crate::metadata::rollback::{
     HoodieRollbackRequest,
 };
 use crate::storage::Storage;
+use crate::storage::file_metadata::FileMetadata;
 use crate::table::Table;
 use crate::write::append::{generate_instant_time, is_layout_two, timeline_dir};
 use crate::write::markers::{delete_marker_dir, parse_marker_name, read_markers};
@@ -52,7 +53,7 @@ pub(crate) struct PendingInstant {
 }
 
 /// A timeline directory's instants by state, from one listing.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct TimelineListing {
     /// Instants of every action with fencing files and no completed file,
     /// in timestamp order.
@@ -95,8 +96,19 @@ impl PendingKind {
 /// A rollback left pending by a crash is resumed on its own instant and plan
 /// (Java `getPendingRollbackInfos`), whether its target is still pending or
 /// already gone; MDT-internal instants are never targets.
-pub(crate) async fn rollback_failed_writes(table: &Table) -> Result<()> {
-    rollback_pending_instants(table, PendingKind::DataWrite).await
+///
+/// `active_files` is a listing of the active timeline. Returns whether any
+/// instant was rolled back, which leaves that listing out of date.
+pub(crate) async fn rollback_failed_writes(
+    table: &Table,
+    active_files: &[FileMetadata],
+) -> Result<bool> {
+    rollback_pending_instants(
+        table,
+        PendingKind::DataWrite,
+        timeline_listing(active_files),
+    )
+    .await
 }
 
 /// Roll back a compaction a crash left pending, deleting the base files its
@@ -110,7 +122,8 @@ pub(crate) async fn rollback_failed_writes(table: &Table) -> Result<()> {
 pub(crate) async fn rollback_pending_compactions(table: &Table) -> Result<()> {
     let storage = table.file_system_view.storage.clone();
     let timeline = timeline_dir(table);
-    let (pending, _, _) = find_pending_instants(storage.as_ref(), &timeline).await?;
+    let listing = list_timeline(storage.as_ref(), &timeline).await?;
+    let (pending, _, _) = find_pending_instants(listing.clone());
     for instant in pending.iter().filter(|i| i.action == "compaction") {
         let requested = format!("{timeline}/{}.compaction.requested", instant.timestamp);
         let ours = match storage.get_file_data(&requested).await {
@@ -126,14 +139,20 @@ pub(crate) async fn rollback_pending_compactions(table: &Table) -> Result<()> {
             )));
         }
     }
-    rollback_pending_instants(table, PendingKind::Compaction).await
+    rollback_pending_instants(table, PendingKind::Compaction, listing).await?;
+    Ok(())
 }
 
-async fn rollback_pending_instants(table: &Table, kind: PendingKind) -> Result<()> {
+/// Roll back the pending instants of `kind` in `listing`, and resume the
+/// pending rollbacks that target one. Returns whether there was any.
+async fn rollback_pending_instants(
+    table: &Table,
+    kind: PendingKind,
+    listing: TimelineListing,
+) -> Result<bool> {
     let storage = table.file_system_view.storage.clone();
     let timeline = timeline_dir(table);
-    let (mut pending, pending_rollbacks, completed) =
-        find_pending_instants(storage.as_ref(), &timeline).await?;
+    let (mut pending, pending_rollbacks, completed) = find_pending_instants(listing);
     pending.retain(|instant| kind.matches(&instant.action));
     let mut resumable = HashMap::new();
     for rollback in pending_rollbacks {
@@ -172,6 +191,7 @@ async fn rollback_pending_instants(table: &Table, kind: PendingKind) -> Result<(
             .collect::<Vec<_>>(),
     );
     targets.sort_by(|a, b| a.0.cmp(&b.0));
+    let rolled_back = !targets.is_empty();
     for (failed_ts, instant) in targets {
         let rollback = resumable.remove(&failed_ts);
         rollback_instant(
@@ -184,7 +204,7 @@ async fn rollback_pending_instants(table: &Table, kind: PendingKind) -> Result<(
         )
         .await?;
     }
-    Ok(())
+    Ok(rolled_back)
 }
 
 /// Reads a pending rollback's plan. An unreadable plan on a rollback that
@@ -243,15 +263,13 @@ pub(crate) fn action_from_fencing_name(name: &str, timestamp: &str) -> String {
 
 /// Pending data and compaction instants, pending rollback instants, and the
 /// timestamps of completed instants.
-async fn find_pending_instants(
-    storage: &Storage,
-    timeline_dir: &str,
-) -> Result<(
+fn find_pending_instants(
+    listing: TimelineListing,
+) -> (
     Vec<PendingInstant>,
     Vec<PendingInstant>,
     std::collections::HashSet<String>,
-)> {
-    let listing = list_timeline(storage, timeline_dir).await?;
+) {
     let mut pending = Vec::new();
     let mut rollbacks = Vec::new();
     for instant in listing.pending {
@@ -268,7 +286,7 @@ async fn find_pending_instants(
         .into_iter()
         .map(|(timestamp, _)| timestamp)
         .collect();
-    Ok((pending, rollbacks, completed))
+    (pending, rollbacks, completed)
 }
 
 /// List a timeline directory's pending and completed instants. A missing
@@ -284,9 +302,14 @@ pub(crate) async fn list_timeline(
         )) => return Ok(TimelineListing::default()),
         Err(error) => return Err(error.into()),
     };
+    Ok(timeline_listing(&files))
+}
+
+/// The pending and completed instants among a timeline directory's `files`.
+pub(crate) fn timeline_listing(files: &[FileMetadata]) -> TimelineListing {
     let mut completed = Vec::new();
     let mut fenced: HashMap<String, (String, Vec<String>)> = HashMap::new();
-    for file in &files {
+    for file in files {
         let name = &file.name;
         let Some(first) = name.chars().next() else {
             continue;
@@ -327,7 +350,7 @@ pub(crate) async fn list_timeline(
         })
         .collect();
     pending.sort_by(|a, b| a.timestamp.cmp(&b.timestamp));
-    Ok(TimelineListing { pending, completed })
+    TimelineListing { pending, completed }
 }
 
 /// Java `MarkerBasedRollbackStrategy` at table version 8+: one request per
@@ -573,11 +596,12 @@ async fn rollback_instant(
 }
 
 /// Delete what a failed data instant wrote to the MDT: its instant-named log
-/// files in every MDT partition, then its MDT timeline files. Log files are
-/// written before the MDT instant is fenced, so they are deleted whether or
-/// not any MDT timeline file exists. (Java rolls the MDT deltacommit back via
-/// the MDT write client; deletion is the single-writer equivalent, since the
-/// log files are per-instant and never shared.)
+/// files in every MDT partition, then its MDT timeline files. The log files
+/// are written while the MDT instant is fenced, and a write can fail with
+/// either done first, so each is deleted whether or not the other exists.
+/// (Java rolls the MDT deltacommit back via the MDT write client; deletion is
+/// the single-writer equivalent, since the log files are per-instant and never
+/// shared.)
 async fn rollback_orphan_mdt_writes(storage: &Storage, failed_ts: &str) -> Result<()> {
     let mdt_timeline = format!("{METADATA_BASE}/.hoodie/timeline");
     let timeline_files = match storage.list_files(Some(&mdt_timeline)).await {

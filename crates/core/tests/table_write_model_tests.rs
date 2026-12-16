@@ -333,6 +333,7 @@ async fn run_sequence(table_type: TableTypeValue, metadata: bool, seed: u64, ops
                         [batch_of(&rows)],
                         UpsertOptions {
                             update_columns: Some(columns.iter().map(|c| c.to_string()).collect()),
+                            ..Default::default()
                         },
                     )
                     .await

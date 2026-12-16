@@ -22,6 +22,7 @@ use crate::Result;
 use crate::config::HudiConfigs;
 use crate::config::table::HudiTableConfig;
 use crate::error::CoreError::{self, InvalidPartitionPath};
+use crate::expr::ExprOperator;
 use crate::expr::filter::{Filter, SchemableFilter};
 use crate::keygen::timestamp_based::TimestampBasedKeyGenerator;
 use crate::keygen::{DEFAULT_PARTITION_PATH, KeyGeneratorFilterTransformer};
@@ -30,7 +31,7 @@ use arrow_array::{ArrayRef, Scalar};
 use arrow_schema::{DataType, Field, Schema};
 
 use crate::config::table::HudiTableConfig::{KeyGeneratorClass, KeyGeneratorType, PartitionFields};
-use crate::keygen::is_timestamp_based_keygen;
+use crate::keygen::{is_timestamp_based_keygen, partition_field_specs};
 use crate::metadata::meta_field::MetaField;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -104,6 +105,14 @@ pub struct PartitionPruner {
     is_url_encoded: bool,
     is_partitioned: bool,
     and_filters: Vec<SchemableFilter>,
+    /// Filters that reached the pruner but could not be bound to the partition schema, and
+    /// so prune nothing. Retained so a caller can tell "no partition matches your
+    /// predicate" apart from "your predicate was discarded and every partition was
+    /// scanned" — otherwise indistinguishable, since neither returns an error.
+    unapplied_filters: Vec<Filter>,
+    /// True when the table declares a key generator that needs filter rewriting but whose
+    /// configuration could not be loaded, so no rewriting happened.
+    keygen_unavailable: bool,
 }
 
 impl PartitionPruner {
@@ -114,14 +123,54 @@ impl PartitionPruner {
         partition_schema: &Schema,
         hudi_configs: &HudiConfigs,
     ) -> Result<Self> {
-        // Transform filters based on key generator configuration
-        let transformed_filters =
-            Self::transform_filters_for_keygen(and_filters, partition_schema, hudi_configs)?;
-
-        let and_filters: Vec<SchemableFilter> = transformed_filters
+        // CustomKeyGenerator writes a `TIMESTAMP` field as its formatted timestamp
+        // (`ts_str=2024-03-01`), and nothing here reproduces that formatting, so comparing a
+        // filter's raw literal with the segment would prune partitions that hold matching
+        // rows. Such filters prune nothing and are left to row-level evaluation.
+        let deferred_fields: Vec<&str> = if is_timestamp_based_keygen(hudi_configs)? {
+            Vec::new()
+        } else {
+            partition_field_specs(hudi_configs)
+                .into_iter()
+                .filter(|spec| spec.is_timestamp())
+                .map(|spec| spec.name)
+                .collect()
+        };
+        let (deferred, prunable): (Vec<Filter>, Vec<Filter>) = and_filters
             .iter()
-            .filter_map(|filter| SchemableFilter::try_from((filter.clone(), partition_schema)).ok())
-            .collect();
+            .cloned()
+            .partition(|filter| deferred_fields.contains(&filter.field.as_str()));
+        for filter in &deferred {
+            log::debug!(
+                "Filter on `{}` will not prune any partition: the field is a CustomKeyGenerator \
+                 TIMESTAMP field, whose partition value is a formatted timestamp.",
+                filter.field
+            );
+        }
+
+        // Transform filters based on key generator configuration
+        let (transformed_filters, keygen_unavailable) =
+            Self::transform_filters_for_keygen(&prunable, partition_schema, hudi_configs)?;
+
+        // A filter that does not bind to the partition schema is dropped here, which is
+        // correct for a genuine data-column predicate but is also how a partition predicate
+        // silently disappears when its key generator could not rewrite it. Dropping it
+        // quietly then reads as a successful unfiltered scan, so record every drop.
+        let mut unapplied_filters = deferred;
+        let mut and_filters: Vec<SchemableFilter> = Vec::new();
+        for filter in &transformed_filters {
+            match SchemableFilter::try_from((filter.clone(), partition_schema)) {
+                Ok(bound) => and_filters.push(bound),
+                Err(e) => {
+                    log::debug!(
+                        "Filter on `{}` does not apply to the partition schema ({e}); \
+                         it will not prune any partition.",
+                        filter.field
+                    );
+                    unapplied_filters.push(filter.clone());
+                }
+            }
+        }
 
         let schema = Arc::new(partition_schema.clone());
         let is_hive_style: bool = hudi_configs
@@ -137,6 +186,8 @@ impl PartitionPruner {
             is_url_encoded,
             is_partitioned,
             and_filters,
+            unapplied_filters,
+            keygen_unavailable,
         })
     }
 
@@ -148,7 +199,34 @@ impl PartitionPruner {
             is_url_encoded: false,
             is_partitioned: false,
             and_filters: Vec::new(),
+            unapplied_filters: Vec::new(),
+            keygen_unavailable: false,
         }
+    }
+
+    /// Filters that reached the pruner but prune nothing, because they could not be bound
+    /// to the partition schema.
+    ///
+    /// A non-empty result means the returned partitions are wider than the caller's
+    /// predicate asked for. That is not in itself an error — a predicate on a non-partition
+    /// data column belongs here and is enforced when rows are read — but a caller that
+    /// requires partition pruning to happen, rather than degrade to a full scan, should
+    /// check this and treat a partition-column entry as a failure.
+    pub fn unapplied_filters(&self) -> &[Filter] {
+        &self.unapplied_filters
+    }
+
+    /// Whether this table declares a key generator that needs filter rewriting but whose
+    /// configuration could not be loaded.
+    ///
+    /// The `hoodie.keygen.timebased.*` options are writer-side and are not guaranteed to be
+    /// persisted into `hoodie.properties`, so a table can name `TimestampBasedKeyGenerator`
+    /// while carrying nothing that says which timestamp type, timezone or output format it
+    /// used. There is no safe way to guess a granularity from the class name alone, so
+    /// pruning is skipped rather than approximated — and reported here rather than passed
+    /// off as a successful scan.
+    pub fn is_keygen_config_unavailable(&self) -> bool {
+        self.keygen_unavailable
     }
 
     /// Returns `true` if the partition pruner does not have any filters.
@@ -176,8 +254,9 @@ impl PartitionPruner {
                         Err(_) => true, // Include the partition when comparison error occurs
                     }
                 }
-                // A null partition value satisfies no comparison.
-                Some(None) => false,
+                // A null partition value satisfies no comparison, except that an empty
+                // `NOT IN` list excludes nothing.
+                Some(None) => filter.operator == ExprOperator::NotIn && filter.values.is_empty(),
                 None => true, // Include the partition when filtering field does not match any field in the partition
             }
         })
@@ -185,26 +264,52 @@ impl PartitionPruner {
 
     /// Transforms user filters on data columns to filters on partition path columns
     /// based on the configured key generator.
+    ///
+    /// Returns the (possibly rewritten) filters and whether a key generator was declared but
+    /// could not be built. The second value matters because failing to build one is not
+    /// benign: the untransformed filter still names the source data column, which is absent
+    /// from the partition schema, so it is dropped when bound and the table is scanned in
+    /// full. Reporting it lets the caller say so instead of returning a silent full scan.
     fn transform_filters_for_keygen(
         filters: &[Filter],
         _partition_schema: &Schema,
         hudi_configs: &HudiConfigs,
-    ) -> Result<Vec<Filter>> {
+    ) -> Result<(Vec<Filter>, bool)> {
         if is_timestamp_based_keygen(hudi_configs)? {
             match TimestampBasedKeyGenerator::from_configs(hudi_configs) {
                 Ok(transformer) => {
-                    return Self::apply_transformer_to_filters(filters, &transformer);
+                    return Ok((
+                        Self::apply_transformer_to_filters(filters, &transformer)?,
+                        false,
+                    ));
                 }
                 Err(e) => {
-                    log::warn!(
-                        "Failed to create TimestampBasedKeyGenerator: {e}. \
-                         Filters will not be transformed."
-                    );
+                    // Only a filter on the source field loses pruning here, so a query that
+                    // does not filter on it is not warned about.
+                    let partition_fields: Vec<String> = hudi_configs
+                        .get_or_default(HudiTableConfig::PartitionFields)
+                        .into();
+                    match partition_fields.first() {
+                        Some(source) if filters.iter().any(|f| &f.field == source) => {
+                            log::warn!(
+                                "Filters on `{source}` will not prune any partition: the table \
+                                 declares TimestampBasedKeyGenerator but one could not be built \
+                                 ({e}); the hoodie.keygen.timebased.* options are writer-side \
+                                 and may not be present in hoodie.properties."
+                            );
+                        }
+                        _ => log::debug!(
+                            "Table declares TimestampBasedKeyGenerator but one could not be \
+                             built ({e}); the hoodie.keygen.timebased.* options are writer-side \
+                             and may not be present in hoodie.properties."
+                        ),
+                    }
+                    return Ok((filters.to_vec(), true));
                 }
             }
         }
 
-        Ok(filters.to_vec())
+        Ok((filters.to_vec(), false))
     }
 
     fn apply_transformer_to_filters(
@@ -430,6 +535,68 @@ mod tests {
     }
 
     #[test]
+    fn test_is_table_partitioned_keygen_declarations() {
+        // Declaring partition fields alone keeps the table partitioned.
+        let configs = HudiConfigs::new([("hoodie.table.partition.fields", "ts")]);
+        assert!(is_table_partitioned(&configs).unwrap());
+
+        // The non-partitioned key generator class cancels the partition fields.
+        let configs = HudiConfigs::new([
+            ("hoodie.table.partition.fields", "ts"),
+            (
+                "hoodie.table.keygenerator.class",
+                "org.apache.hudi.keygen.NonpartitionedKeyGenerator",
+            ),
+        ]);
+        assert!(!is_table_partitioned(&configs).unwrap());
+
+        // So does the short key-generator type, in either accepted spelling.
+        for keygen_type in ["non_partition", "NON_PARTITION_AVRO"] {
+            let configs = HudiConfigs::new([
+                ("hoodie.table.partition.fields", "ts"),
+                ("hoodie.table.keygenerator.type", keygen_type),
+            ]);
+            assert!(!is_table_partitioned(&configs).unwrap(), "{keygen_type}");
+        }
+    }
+
+    #[test]
+    fn test_should_include_tolerates_foreign_field_and_comparison_error() {
+        // Fail-open arms of should_include: a filter whose field is not among the path
+        // segments, and a comparison that fails on a type mismatch, must both keep the
+        // partition rather than silently dropping data.
+        let new_pruner = || {
+            let pruner = PartitionPruner::new(
+                &[Filter::try_from(("count", ">", "5")).unwrap()],
+                &create_test_schema(),
+                &create_hudi_configs(false, false),
+            )
+            .unwrap();
+            assert!(!pruner.is_empty());
+            pruner
+        };
+
+        // The bound field `count` is not part of this path's segment map.
+        let mut foreign_field = new_pruner();
+        foreign_field.schema = Arc::new(Schema::new(vec![Field::new(
+            "date",
+            DataType::Date32,
+            false,
+        )]));
+        assert!(foreign_field.should_include("2023-02-01"));
+
+        // The same Int32-bound filter meets a Utf8 segment value: the arrow kernel
+        // rejects the comparison and the partition is kept.
+        let mut mismatched = new_pruner();
+        mismatched.schema = Arc::new(Schema::new(vec![Field::new(
+            "count",
+            DataType::Utf8,
+            false,
+        )]));
+        assert!(mismatched.should_include("not_a_number"));
+    }
+
+    #[test]
     fn test_hoodie_partition_path_whole_path_pruning() {
         // A timestamp key generator rewrites a source-column predicate into a predicate on
         // the opaque whole-path meta field, so the pruner holds a single-field schema and
@@ -557,6 +724,53 @@ mod tests {
     }
 
     #[test]
+    fn test_partition_pruner_empty_in_list() {
+        use crate::expr::filter::col;
+        let schema = create_test_schema();
+        let configs = create_hudi_configs(true, false);
+        let includes = |filter: Filter, path: &str| {
+            PartitionPruner::new(&[filter], &schema, &configs)
+                .unwrap()
+                .should_include(path)
+        };
+        let none = Vec::<String>::new();
+        let path = "date=2023-02-01/category=A/count=10";
+        let null_count = "date=2023-02-01/category=A/count=__HIVE_DEFAULT_PARTITION__";
+        for field in ["category", "count"] {
+            assert!(!includes(col(field).in_list(none.clone()), path));
+            assert!(includes(col(field).not_in_list(none.clone()), path));
+        }
+        // A null partition behaves like a null row: IN () is false, NOT IN () is true.
+        assert!(!includes(col("count").in_list(none.clone()), null_count));
+        assert!(includes(col("count").not_in_list(none), null_count));
+    }
+
+    /// Each value is decoded exactly once, and only when url-encoding is on: a literal `%2F`
+    /// is written as `%252F` and must read back as `%2F`, not `/`.
+    #[test]
+    fn test_partition_pruner_url_decodes_values_once() {
+        let schema = Schema::new(vec![Field::new("category", DataType::Utf8, false)]);
+        for (path, url_encoded, decoded) in [
+            ("category=a%25b", true, "a%b"),
+            ("category=a%252Fb", true, "a%2Fb"),
+            ("category=a%2Fb", false, "a%2Fb"),
+        ] {
+            let configs = create_hudi_configs(true, url_encoded);
+            let includes = |value: &str| {
+                let filter = Filter::try_from(("category", "=", value)).unwrap();
+                PartitionPruner::new(&[filter], &schema, &configs)
+                    .unwrap()
+                    .should_include(path)
+            };
+            assert!(
+                includes(decoded),
+                "{path} (urlencode={url_encoded}) reads as {decoded}"
+            );
+            assert!(!includes("other"), "{path} (urlencode={url_encoded})");
+        }
+    }
+
+    #[test]
     fn test_partition_pruner_invalid_path() {
         let schema = create_test_schema();
         let configs = create_hudi_configs(true, false);
@@ -665,7 +879,7 @@ mod tests {
             values: vec!["2023-04-15T12:00:00.000Z".to_string()],
         };
 
-        let transformed = PartitionPruner::transform_filters_for_keygen(
+        let (transformed, _) = PartitionPruner::transform_filters_for_keygen(
             &[user_filter],
             &partition_schema,
             &configs,
@@ -696,7 +910,7 @@ mod tests {
             values: vec!["1706140800".to_string()],
         };
 
-        let transformed = PartitionPruner::transform_filters_for_keygen(
+        let (transformed, _) = PartitionPruner::transform_filters_for_keygen(
             &[user_filter],
             &partition_schema,
             &configs,
@@ -726,7 +940,7 @@ mod tests {
             values: vec!["2023-04-15T12:00:00.000Z".to_string()],
         };
 
-        let transformed = PartitionPruner::transform_filters_for_keygen(
+        let (transformed, _) = PartitionPruner::transform_filters_for_keygen(
             &[user_filter],
             &partition_schema,
             &configs,
@@ -756,7 +970,7 @@ mod tests {
             values: vec!["us-west".to_string()],
         };
 
-        let transformed = PartitionPruner::transform_filters_for_keygen(
+        let (transformed, _) = PartitionPruner::transform_filters_for_keygen(
             std::slice::from_ref(&user_filter),
             &partition_schema,
             &configs,
@@ -1078,5 +1292,77 @@ mod tests {
         assert!(pruner.should_include("ts=2025-01-01"));
         assert!(!pruner.should_include("ts=2024-12-30"));
         assert!(!pruner.should_include("ts=2025-01-02"));
+    }
+
+    /// A table can name TimestampBasedKeyGenerator while carrying none of the writer-side
+    /// `hoodie.keygen.timebased.*` options that say which granularity, timezone or format
+    /// it used. Guessing is unsafe, so pruning is skipped — but the caller must be able to
+    /// see that. Previously the filter was discarded without a trace and the resulting full
+    /// scan was indistinguishable from a successful one.
+    #[test]
+    fn missing_timebased_config_is_reported_rather_than_silently_ignored() {
+        let configs = HudiConfigs::new([
+            ("hoodie.table.partition.fields", "ts"),
+            (
+                "hoodie.table.keygenerator.class",
+                "org.apache.hudi.keygen.TimestampBasedKeyGenerator",
+            ),
+            ("hoodie.datasource.write.hive_style_partitioning", "true"),
+        ]);
+        let pruner = PartitionPruner::new(
+            &[ts_filter(ExprOperator::Eq, "1900-01-01T00:00:00Z")],
+            &partition_path_schema(),
+            &configs,
+        )
+        .unwrap();
+
+        assert!(
+            pruner.is_keygen_config_unavailable(),
+            "the reader must report that it could not load the key-generator config"
+        );
+        assert_eq!(
+            pruner.unapplied_filters().len(),
+            1,
+            "the discarded predicate must be reported, not dropped in silence"
+        );
+        assert_eq!(pruner.unapplied_filters()[0].field, "ts");
+
+        // Pruning is deliberately skipped rather than approximated, so every partition is
+        // still returned; the point is that the accessors above make that visible.
+        assert!(pruner.should_include("ts=2024-03-01"));
+    }
+
+    /// A predicate on a plain data column legitimately prunes nothing and is reported as
+    /// unapplied, but it must not be mistaken for a broken key generator.
+    #[test]
+    fn data_column_filter_is_unapplied_without_blaming_the_keygen() {
+        let pruner = PartitionPruner::new(
+            &[Filter {
+                field: "amount".to_string(),
+                operator: ExprOperator::Gt,
+                values: vec!["100".to_string()],
+            }],
+            &partition_path_schema(),
+            &hive_style_ts_configs("yyyy-MM-dd"),
+        )
+        .unwrap();
+
+        assert_eq!(pruner.unapplied_filters().len(), 1);
+        assert!(!pruner.is_keygen_config_unavailable());
+        assert!(pruner.should_include("ts=2024-03-01"));
+    }
+
+    /// When the key generator is usable, nothing is left unapplied.
+    #[test]
+    fn a_usable_keygen_leaves_no_unapplied_filter() {
+        let pruner = PartitionPruner::new(
+            &[ts_filter(ExprOperator::Eq, "2024-03-01T00:00:00Z")],
+            &partition_path_schema(),
+            &hive_style_ts_configs("yyyy-MM-dd"),
+        )
+        .unwrap();
+
+        assert!(pruner.unapplied_filters().is_empty());
+        assert!(!pruner.is_keygen_config_unavailable());
     }
 }

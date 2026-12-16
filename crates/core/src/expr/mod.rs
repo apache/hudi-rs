@@ -23,6 +23,7 @@
 //! Values are cast to the column's Arrow type when the filter is evaluated.
 
 pub mod filter;
+pub mod variant;
 
 use crate::error::CoreError;
 use crate::error::CoreError::Unsupported;

@@ -81,13 +81,10 @@
 //! # }
 //! ```
 
-// The write-path async fns (e.g. `Table::delete_keys`) nest deeply enough that computing their
-// layout exceeds the default limit of 128 on Linux targets.
-#![recursion_limit = "256"]
-
 mod avro_to_arrow;
 mod bloom;
 #[warn(missing_docs)]
+pub mod cdc;
 pub mod config;
 #[warn(missing_docs)]
 pub mod error;
@@ -111,6 +108,9 @@ pub mod util;
 pub mod write;
 
 pub use index::{HoodieKey, SimpleIndex};
+/// The `object_store` crate this one is built against, for implementing a store
+/// to pass to [`table::builder::TableBuilder::with_object_store`].
+pub use object_store;
 pub use write::{UpsertOptions, WriteResult};
 
 use error::Result;

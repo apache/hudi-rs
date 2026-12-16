@@ -142,6 +142,10 @@ pub struct LogFileScanner {
     storage: Arc<Storage>,
     /// Keys to narrow HFile log blocks to; see [`LogFileReader::with_key_predicate`].
     key_predicate: Option<KeyPredicate>,
+    /// How many log files to read at once. One by default.
+    read_concurrency: usize,
+    /// Permits shared with other scanners, one held per log file read.
+    read_permits: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 impl LogFileScanner {
@@ -150,6 +154,8 @@ impl LogFileScanner {
             hudi_configs,
             storage,
             key_predicate: None,
+            read_concurrency: 1,
+            read_permits: None,
         }
     }
 
@@ -159,30 +165,53 @@ impl LogFileScanner {
         self
     }
 
+    /// Read up to `read_concurrency` log files at once. Each file is still read
+    /// whole, and blocks come back in path order whatever the read order.
+    pub(crate) fn with_read_concurrency(mut self, read_concurrency: usize) -> Self {
+        self.read_concurrency = read_concurrency;
+        self
+    }
+
+    /// Hold one of `read_permits` for each log file read, so that scanners
+    /// sharing them read no more files at once than it has permits.
+    pub(crate) fn with_read_permits(mut self, read_permits: Arc<tokio::sync::Semaphore>) -> Self {
+        self.read_permits = Some(read_permits);
+        self
+    }
+
     /// Read all blocks from multiple log files and collect rollback targets.
     async fn collect_blocks(
         &self,
         relative_paths: Vec<String>,
         instant_range: &InstantRange,
     ) -> Result<CollectedBlocks> {
-        let mut all_blocks: Vec<Vec<LogBlock>> = Vec::with_capacity(relative_paths.len());
+        let all_blocks: Vec<Vec<LogBlock>> = crate::util::concurrency::bounded_in_order(
+            &relative_paths,
+            self.read_concurrency,
+            |path| async move {
+                let _permit = match &self.read_permits {
+                    Some(permits) => Some(permits.acquire().await.map_err(|e| {
+                        crate::error::CoreError::ReadFileSliceError(format!(
+                            "log file read permits closed: {e}"
+                        ))
+                    })?),
+                    None => None,
+                };
+                let mut reader =
+                    LogFileReader::new(self.hudi_configs.clone(), self.storage.clone(), path)
+                        .await?
+                        .with_key_predicate(self.key_predicate.clone());
+                reader.read_all_blocks(instant_range).await
+            },
+        )
+        .await?;
+
+        // Collect rollback targets from command blocks
         let mut rollback_targets: HashSet<String> = HashSet::new();
-
-        for path in relative_paths {
-            let mut reader =
-                LogFileReader::new(self.hudi_configs.clone(), self.storage.clone(), &path)
-                    .await?
-                    .with_key_predicate(self.key_predicate.clone());
-            let blocks = reader.read_all_blocks(instant_range).await?;
-
-            // Collect rollback targets from command blocks
-            for block in &blocks {
-                if block.is_rollback_block() {
-                    rollback_targets.insert(block.target_instant_time()?.to_string());
-                }
+        for block in all_blocks.iter().flatten() {
+            if block.is_rollback_block() {
+                rollback_targets.insert(block.target_instant_time()?.to_string());
             }
-
-            all_blocks.push(blocks);
         }
 
         Ok(CollectedBlocks {
@@ -203,7 +232,7 @@ impl LogFileScanner {
         for blocks in &collected.all_blocks {
             for block in blocks {
                 match block.block_type {
-                    BlockType::AvroData | BlockType::ParquetData | BlockType::CdcData => {
+                    BlockType::AvroData | BlockType::ParquetData => {
                         has_record_blocks = true;
                     }
                     BlockType::HfileData => {
@@ -212,8 +241,8 @@ impl LogFileScanner {
                     BlockType::Delete => {
                         has_delete_blocks = true;
                     }
-                    BlockType::Command | BlockType::Corrupted => {
-                        // Command and corrupted blocks don't affect content type
+                    BlockType::Command | BlockType::Corrupted | BlockType::CdcData => {
+                        // Supplemental CDC is consumed by the changelog reader.
                     }
                 }
 
@@ -244,7 +273,7 @@ impl LogFileScanner {
         for blocks in &collected.all_blocks {
             for block in blocks {
                 match block.block_type {
-                    BlockType::AvroData | BlockType::ParquetData | BlockType::CdcData => {
+                    BlockType::AvroData | BlockType::ParquetData => {
                         if let Some(records) = block.content.as_records() {
                             num_data_batches += records.num_data_batches();
                         }
@@ -262,7 +291,9 @@ impl LogFileScanner {
         // Collect valid record batches
         let mut batches = RecordBatches::new_with_capacity(num_data_batches, num_delete_batches);
         for block in collected.iter_valid_blocks() {
-            if let LogBlockContent::Records(records) = block.content {
+            if block.block_type != BlockType::CdcData
+                && let LogBlockContent::Records(records) = block.content
+            {
                 batches.extend(records);
             }
         }
@@ -303,29 +334,27 @@ impl LogFileScanner {
                         records: hfile_records,
                     });
                 }
-                LogBlockContent::Records(batches) => {
-                    if block.block_type == BlockType::Delete {
-                        let mut records = Vec::new();
-                        for (batch, _) in &batches.delete_batches {
-                            if let Some(keys) = batch
-                                .column_by_name("recordKey")
-                                .and_then(|c| c.as_any().downcast_ref::<arrow_array::StringArray>())
-                            {
-                                for i in 0..keys.len() {
-                                    if !keys.is_null(i) {
-                                        records.push(crate::hfile::HFileRecord::from_str_key(
-                                            keys.value(i),
-                                            Vec::new(),
-                                        ));
-                                    }
+                LogBlockContent::Records(batches) if block.block_type == BlockType::Delete => {
+                    let mut records = Vec::new();
+                    for (batch, _) in &batches.delete_batches {
+                        if let Some(keys) = batch
+                            .column_by_name("recordKey")
+                            .and_then(|c| c.as_any().downcast_ref::<arrow_array::StringArray>())
+                        {
+                            for i in 0..keys.len() {
+                                if !keys.is_null(i) {
+                                    records.push(crate::hfile::HFileRecord::from_str_key(
+                                        keys.value(i),
+                                        Vec::new(),
+                                    ));
                                 }
                             }
                         }
-                        groups.push(HFileRecordGroup {
-                            schema: None,
-                            records,
-                        });
                     }
+                    groups.push(HFileRecordGroup {
+                        schema: None,
+                        records,
+                    });
                 }
                 _ => {}
             }

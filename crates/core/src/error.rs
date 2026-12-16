@@ -44,10 +44,6 @@ pub enum CoreError {
     #[error("Commit metadata error: {0}")]
     CommitMetadata(String),
 
-    /// Records could not be merged.
-    #[error("{0}")]
-    MergeRecordError(String),
-
     /// The merge map exceeded its configured peak-memory ceiling.
     #[error("{0}")]
     MemoryLimitExceeded(String),
