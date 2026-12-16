@@ -75,6 +75,7 @@ use crate::table::partition::{PartitionPruner, is_table_partitioned, project_par
 use crate::timeline::util::format_timestamp;
 use crate::timeline::view::TimelineView;
 use crate::timeline::{EARLIEST_START_TIMESTAMP, Timeline};
+use crate::util::arrow::project_batch_by_names;
 use arrow::record_batch::RecordBatch;
 use arrow_schema::{DataType, Field, Schema};
 use std::borrow::Borrow;
@@ -1236,6 +1237,37 @@ impl Table {
     /// prepended.
     pub async fn get_schema_with_meta_fields(&self) -> Result<Schema> {
         self.get_schema_inner(true).await
+    }
+
+    /// The schema of the batches [`Self::read`] and [`Self::read_stream`] return for
+    /// `options`, known before any row is read.
+    ///
+    /// It is the table's current schema, with the `_hoodie_*` meta fields in front when
+    /// the table populates them, narrowed to `options.projection` in its order. A read
+    /// that matches no rows returns no batches, so this is where its caller finds the
+    /// columns. A table with no completed commit and no create schema has no columns
+    /// yet, and its read schema is empty.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::Schema`] when `options.projection` names a column the
+    /// table does not have, as the read itself does.
+    pub async fn get_read_schema(&self, options: &ReadOptions) -> Result<Schema> {
+        let schema = match self.data_schema_for_read().await {
+            Ok(schema) => schema,
+            Err(CoreError::SchemaNotFound(_))
+                if self
+                    .timeline
+                    .get_latest_commit_timestamp_as_option()
+                    .is_none() =>
+            {
+                Schema::empty()
+            }
+            Err(e) => return Err(e),
+        };
+        let empty = RecordBatch::new_empty(Arc::new(schema));
+        let projected = project_batch_by_names(empty, options.projection.as_deref())?;
+        Ok(Arc::unwrap_or_clone(projected.schema()))
     }
 
     /// The schema a file slice's records actually carry.
@@ -3382,6 +3414,112 @@ mod tests {
         let hudi_table = Table::new(base_url.path()).await.unwrap();
         let schema = hudi_table.get_partition_schema().await.unwrap();
         assert_arrow_field_names_eq!(schema, ["byteField", "shortField"]);
+    }
+
+    /// Asserts that every batch `read` and `read_stream` return for `options`
+    /// has the fields `get_read_schema` declares, and returns the declared schema.
+    async fn assert_read_schema_matches_read(table: &Table, options: &ReadOptions) -> Schema {
+        use futures::TryStreamExt;
+        let declared = table.get_read_schema(options).await.unwrap();
+        let eager = table.read(options).await.unwrap();
+        let streamed: Vec<RecordBatch> = table
+            .read_stream(options)
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        for batches in [&eager, &streamed] {
+            assert!(!batches.is_empty(), "the read returned no batch to compare");
+            for batch in batches {
+                assert_eq!(batch.schema().fields(), declared.fields());
+            }
+        }
+        declared
+    }
+
+    #[tokio::test]
+    async fn hudi_table_get_read_schema_matches_read_batches() {
+        use hudi_test::QuickstartTripsTable;
+        let tables = [
+            SampleTable::V6Nonpartitioned.path_to_cow(),
+            SampleTable::V9TxnsNonpartMeta.path_to_mor_avro(),
+            SampleTable::V8SimplekeygenHivestyleNoMetafields.path_to_cow(),
+            SampleTable::V6SimplekeygenHivestyleNoMetafields.path_to_mor_parquet(),
+            SampleTable::V9TxnsSimpleMeta.path_to_mor_avro(),
+            QuickstartTripsTable::V8Trips8I3U1D.path_to_mor_avro(),
+            QuickstartTripsTable::MorLayoutAllDataTypes.path_to_mor_avro(),
+            QuickstartTripsTable::MorLayoutNullContainers.path_to_mor_avro(),
+            QuickstartTripsTable::MorEvoAddCol.path_to_mor_avro(),
+            QuickstartTripsTable::MorEvoPromotion.path_to_mor_avro(),
+        ];
+        for path in tables {
+            let table = Table::new(&path).await.unwrap();
+            let full = assert_read_schema_matches_read(&table, &ReadOptions::new()).await;
+            let populates_meta_fields: bool = table
+                .hudi_configs
+                .get_or_default(HudiTableConfig::PopulatesMetaFields)
+                .into();
+            let expected = if populates_meta_fields {
+                table.get_schema_with_meta_fields().await.unwrap()
+            } else {
+                table.get_schema().await.unwrap()
+            };
+            assert_eq!(full.fields(), expected.fields(), "{path}");
+
+            // A projection keeps its own order, not the table's.
+            let names = full.fields().iter().map(|f| f.name().clone());
+            let reversed: Vec<String> = names.rev().take(2).collect();
+            let options = ReadOptions::new().with_projection(reversed.clone());
+            let projected = assert_read_schema_matches_read(&table, &options).await;
+            let projected: Vec<&str> = projected
+                .fields()
+                .iter()
+                .map(|f| f.name().as_str())
+                .collect();
+            assert_eq!(projected, reversed, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn hudi_table_get_read_schema_without_matching_rows_or_commits() {
+        use futures::StreamExt;
+        let table = Table::new(&SampleTable::V6Nonpartitioned.path_to_cow())
+            .await
+            .unwrap();
+        let options = ReadOptions::new()
+            .with_filters([("id", "=", "-1")])
+            .unwrap()
+            .with_projection(["name", "id"]);
+        assert!(
+            table
+                .read_stream(&options)
+                .await
+                .unwrap()
+                .next()
+                .await
+                .is_none()
+        );
+        let schema = table.get_read_schema(&options).await.unwrap();
+        assert_arrow_field_names_eq!(schema, ["name", "id"]);
+
+        let err = table
+            .get_read_schema(&ReadOptions::new().with_projection(["no_such_column"]))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CoreError::Schema(_)), "{err}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let base_uri = dir.path().join("t").to_str().unwrap().to_string();
+        let created = Table::create(base_uri)
+            .with_table_name("t")
+            .with_record_key_fields(["id"])
+            .create()
+            .await
+            .unwrap();
+        assert!(created.read(&ReadOptions::new()).await.unwrap().is_empty());
+        let schema = created.get_read_schema(&ReadOptions::new()).await.unwrap();
+        assert!(schema.fields().is_empty());
     }
 
     #[tokio::test]
