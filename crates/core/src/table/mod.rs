@@ -1265,15 +1265,15 @@ impl Table {
     /// typed as [arrow_schema::DataType::Utf8], since metadata tables use a single partition
     /// column to identify partitions like "files", "column_stats", etc.
     ///
-    /// For regular tables, returns the partition fields with their actual data types
-    /// derived from the table schema.
+    /// For regular tables, returns partition fields with types derived from the table
+    /// schema, except TIMESTAMP-annotated fields whose path values are strings.
     pub async fn get_partition_schema(&self) -> Result<Schema> {
         if let Some(schema) = self.partition_path_schema()? {
             return Ok(schema);
         }
 
         let schema = self.get_schema().await?;
-        project_partition_schema(&schema, &self.partition_field_names()?)
+        project_partition_schema(&schema, &self.partition_field_names()?, &self.hudi_configs)
     }
 
     fn partition_path_schema(&self) -> Result<Option<Schema>> {
@@ -1480,9 +1480,11 @@ impl Table {
                     let data_schema = self.get_schema().await?;
                     let partition_schema = match path_schema {
                         Some(schema) => schema,
-                        None => {
-                            project_partition_schema(&data_schema, &self.partition_field_names()?)?
-                        }
+                        None => project_partition_schema(
+                            &data_schema,
+                            &self.partition_field_names()?,
+                            &self.hudi_configs,
+                        )?,
                     };
                     // Validate against the meta-inclusive schema so filters on Hudi
                     // meta fields (e.g. `_hoodie_record_key`) are accepted — those
