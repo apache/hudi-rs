@@ -166,6 +166,22 @@ pub(crate) struct PrelistedTimeline {
     pub(crate) files: Vec<FileMetadata>,
 }
 
+/// The layout-1 archived timeline directory: `hoodie.archivelog.folder` under
+/// `.hoodie/`, as Java's `HoodieTableMetaClient.getArchivePath` resolves it
+/// (HoodieTableMetaClient.java:287 at release-0.14.1). A value that already
+/// starts with `.hoodie/`, as this crate's default does, is taken as is.
+fn layout_one_archive_dir(hudi_configs: &HudiConfigs) -> String {
+    let folder: String = hudi_configs.get_or_default(ArchiveLogFolder).into();
+    let folder = folder.trim_matches('/');
+    if folder.is_empty() {
+        HUDI_METADATA_DIR.to_string()
+    } else if folder == HUDI_METADATA_DIR || folder.starts_with(&format!("{HUDI_METADATA_DIR}/")) {
+        folder.to_string()
+    } else {
+        format!("{HUDI_METADATA_DIR}/{folder}")
+    }
+}
+
 /// The layout-2 LSM history directory, shared by the reader and the archiver
 /// so both resolve the same folder.
 pub(crate) fn lsm_history_dir(hudi_configs: &HudiConfigs) -> String {
@@ -276,13 +292,12 @@ impl TimelineLoader {
 
     /// Returns the directory for archived timeline instants.
     ///
-    /// - Layout One (v6-v8): configurable via `hoodie.archivelog.folder` (default: `.hoodie/archived`)
+    /// - Layout One (v6-v8): `.hoodie/{hoodie.archivelog.folder}` (default: `.hoodie/archived`)
     /// - Layout Two (v8+): `.hoodie/{timeline_path}/{history_path}` (LSM history)
     fn get_archived_timeline_dir(&self) -> String {
         match self.layout {
             TimelineLayout::V1Active | TimelineLayout::V1Archived => {
-                // Layout 1 uses hoodie.archivelog.folder for archived timeline
-                self.hudi_configs.get_or_default(ArchiveLogFolder).into()
+                layout_one_archive_dir(&self.hudi_configs)
             }
             TimelineLayout::V2Active | TimelineLayout::V2Archived => {
                 lsm_history_dir(&self.hudi_configs)
@@ -476,8 +491,7 @@ impl TimelineLoader {
 
         match self.layout {
             TimelineLayout::V1Archived => {
-                // Resolve archive folder from configs or fallback
-                let archive_dir: String = self.hudi_configs.get_or_default(ArchiveLogFolder).into();
+                let archive_dir = self.get_archived_timeline_dir();
 
                 // List files and try creating instants through selector
                 let files = self.storage.list_files(Some(&archive_dir)).await?;
@@ -759,6 +773,24 @@ mod tests {
         let loader = TimelineLoader::new_layout_one_archived(configs, storage);
 
         assert_eq!(loader.get_archived_timeline_dir(), ".hoodie/custom_archive");
+    }
+
+    /// Java writes `hoodie.archivelog.folder` relative to `.hoodie/`
+    /// (`archived` in every version-6 `hoodie.properties`).
+    #[test]
+    fn test_layout_one_archive_folder_resolves_under_the_meta_folder() {
+        for (folder, expected) in [
+            ("archived", ".hoodie/archived"),
+            ("/archived/", ".hoodie/archived"),
+            (".hoodie/custom_archive", ".hoodie/custom_archive"),
+            ("", ".hoodie"),
+        ] {
+            let configs = HudiConfigs::new([(
+                HudiTableConfig::ArchiveLogFolder.as_ref().to_string(),
+                folder.to_string(),
+            )]);
+            assert_eq!(layout_one_archive_dir(&configs), expected, "{folder:?}");
+        }
     }
 
     #[test]
