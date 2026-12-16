@@ -288,6 +288,27 @@ impl Timeline {
         self.completed_commits = completed;
     }
 
+    /// Whether instants have been archived out of the active timeline, so the
+    /// completed commits it holds do not start at the table's first.
+    pub(crate) async fn has_archived_instants(&self) -> Result<bool> {
+        self.active_loader.has_archived_instants().await
+    }
+
+    /// Whether this timeline is on layout 2, which records completion times.
+    pub(crate) fn is_layout_two(&self) -> bool {
+        self.active_loader.is_layout_two()
+    }
+
+    /// The earliest requested time of an active commit or compaction that has
+    /// not completed.
+    pub(crate) fn earliest_pending_instant(&self) -> Option<&str> {
+        self.pending_instants
+            .iter()
+            .chain(&self.pending_compactions)
+            .map(String::as_str)
+            .min()
+    }
+
     /// The inputs the log-block scan needs to tell a committed instant from one
     /// that never finished.
     ///
@@ -770,6 +791,21 @@ impl Timeline {
             pending_compactions: self.pending_compactions.clone(),
             listed: self.listed.clone(),
         })
+    }
+
+    /// The requested time of the earliest commit this timeline holds completed
+    /// that `narrowed`, a timeline derived from it, does not.
+    pub(crate) fn earliest_commit_left_out_of(&self, narrowed: &Self) -> Option<&str> {
+        let kept: HashSet<&str> = narrowed
+            .completed_commits
+            .iter()
+            .map(|commit| commit.timestamp.as_str())
+            .collect();
+        self.completed_commits
+            .iter()
+            .map(|commit| commit.timestamp.as_str())
+            .filter(|timestamp| !kept.contains(timestamp))
+            .min()
     }
 
     pub(crate) async fn get_file_groups_between(

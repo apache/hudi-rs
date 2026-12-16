@@ -31,6 +31,7 @@
 pub mod builder;
 pub mod file_pruner;
 pub(crate) mod fs_view;
+pub mod history;
 mod listing;
 pub mod partition;
 pub(crate) mod validation;
@@ -39,6 +40,7 @@ pub use crate::config::read_options::{QueryType, ReadOptions};
 pub use crate::index::{HoodieKey, SimpleIndex};
 pub use crate::write::TableCreateBuilder;
 pub use crate::write::{AppendOptions, CompactionResult, UpsertOptions, WriteResult};
+pub use history::HistoryEntry;
 
 use crate::Result;
 use crate::config::ConfigParser;
@@ -72,9 +74,11 @@ use crate::table::builder::TableBuilder;
 use crate::table::file_pruner::FilePruner;
 use crate::table::fs_view::FileSystemView;
 use crate::table::partition::{PartitionPruner, is_table_partitioned, project_partition_schema};
+use crate::timeline::instant::Instant;
 use crate::timeline::util::format_timestamp;
 use crate::timeline::view::TimelineView;
 use crate::timeline::{EARLIEST_START_TIMESTAMP, Timeline};
+use crate::util::concurrency::{TIMELINE_READ_CONCURRENCY, bounded_in_order};
 use arrow::record_batch::RecordBatch;
 use arrow_schema::{DataType, Field, Schema};
 use std::borrow::Borrow;
@@ -249,10 +253,10 @@ fn instant_time_minus_one(instant_time: &str) -> String {
 enum KeyLookup {
     /// A snapshot of the latest commit, which the index reflects.
     UseIndex,
-    /// An incremental window. The index reflects every completed commit,
-    /// including one that completed after the window's end, so it can drop a
-    /// file group the window must read. Key-equality incremental reads on
-    /// indexed tables therefore plan every touched file group; this is a
+    /// An incremental window, or a snapshot that leaves out a commit that
+    /// completed after it. The index reflects every completed commit, so it can
+    /// drop a file group such a read must read. Key-equality incremental reads
+    /// on indexed tables therefore plan every touched file group; this is a
     /// deliberate correctness-over-speed trade.
     Skip,
 }
@@ -797,7 +801,14 @@ impl Table {
             return Ok(());
         };
         let file_slices = self
-            .get_file_slices_inner(&latest, &[], false, FileStats::Skip)
+            .get_file_slices_inner(
+                &self.timeline,
+                KeyLookup::UseIndex,
+                &latest,
+                &[],
+                false,
+                FileStats::Skip,
+            )
             .await?;
         refuse_bootstrap_skeletons(&self.hudi_configs, &file_slices)
     }
@@ -1312,6 +1323,76 @@ impl Table {
         &self.timeline
     }
 
+    /// The completed commits on the active timeline, newest version first, at
+    /// most `limit` of them, each with totals from its commit metadata.
+    ///
+    /// Every commit, deltacommit and replacecommit is listed, compactions and
+    /// clustering included, as Java's `show_commits` procedure lists the
+    /// commits timeline (`BaseTimelineV2.getCommitsTimeline`). Each is a
+    /// version a snapshot can be read as of
+    /// ([`ReadOptions::with_as_of_version`]), version 0 being the first commit;
+    /// see [`Self::commits_in_version_order`] for how they are numbered. A
+    /// table with archived commits has no count of the commits before its
+    /// active timeline, so its entries carry no version.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::CommitMetadata`] when a commit's metadata cannot be parsed.
+    pub async fn get_history(&self, limit: Option<usize>) -> Result<Vec<HistoryEntry>> {
+        let archived = self.timeline.has_archived_instants().await?;
+        let (commits, numbered) = self.commits_in_version_order();
+        let numbered = if archived { 0 } else { numbered };
+        let newest: Vec<(usize, &Instant)> = commits
+            .into_iter()
+            .enumerate()
+            .rev()
+            .take(limit.unwrap_or(usize::MAX))
+            .collect();
+        bounded_in_order(
+            &newest,
+            TIMELINE_READ_CONCURRENCY,
+            |(version, instant)| async move {
+                let metadata = self.timeline.get_instant_metadata(instant).await?;
+                let metadata = HoodieCommitMetadata::from_json_map(&metadata)?;
+                Ok(HistoryEntry::new(
+                    (*version < numbered).then_some(*version),
+                    instant,
+                    &metadata,
+                ))
+            },
+        )
+        .await
+    }
+
+    /// The completed commits on the active timeline in version order, and how
+    /// many of them, from the first, carry a version.
+    ///
+    /// Timeline layout 2 numbers commits by completion time, so a commit that
+    /// completes after a later-requested one, such as an async compaction,
+    /// takes the next version and no earlier version moves. Layout 1 records no
+    /// completion times, so it numbers commits by requested time, and only
+    /// those requested before the earliest pending instant: once that instant
+    /// completes it sorts below every commit requested after it.
+    fn commits_in_version_order(&self) -> (Vec<&Instant>, usize) {
+        let mut commits: Vec<&Instant> = self.timeline.completed_commits.iter().collect();
+        if self.timeline.is_layout_two() {
+            commits.sort_by_key(|&commit| {
+                let completed = commit.completion_timestamp.as_deref();
+                (
+                    completed.unwrap_or(&commit.timestamp),
+                    commit.timestamp.as_str(),
+                )
+            });
+            let count = commits.len();
+            return (commits, count);
+        }
+        let numbered = match self.timeline.earliest_pending_instant() {
+            Some(pending) => commits.partition_point(|c| c.timestamp.as_str() < pending),
+            None => commits.len(),
+        };
+        (commits, numbered)
+    }
+
     /// Get the [FileSlice]s the read targets, dispatching on `options.query_type`.
     ///
     /// - [`QueryType::Snapshot`]: returns slices visible at `options.as_of_timestamp`,
@@ -1353,7 +1434,7 @@ impl Table {
         options: &ReadOptions,
         file_stats: FileStats,
     ) -> Result<Vec<FileSlice>> {
-        let prepared = self.prepare_reader_options(options)?;
+        let prepared = self.prepare_reader_options(options).await?;
         let base_file_only = self.is_base_file_only(&prepared)?;
         match prepared.query_type()? {
             QueryType::Snapshot => {
@@ -1386,6 +1467,13 @@ impl Table {
     /// [`Timeline::validate_timestamp_as_of`]). A read with no `as_of_timestamp`
     /// targets the latest commit, which a clean always retains, so it skips
     /// reading the clean metadata.
+    ///
+    /// A read as of a version plans on the timeline as of that version's
+    /// completion, which can leave out a commit requested before `timestamp`.
+    /// Such a read needs the file slices from before that commit, which a clean
+    /// retaining from it on may have deleted, and the record-level index
+    /// already reflects it, so the clean bound moves below it and the index is
+    /// not used.
     async fn get_snapshot_file_slices(
         &self,
         prepared: &ReadOptions,
@@ -1393,15 +1481,53 @@ impl Table {
         base_file_only: bool,
         file_stats: FileStats,
     ) -> Result<Vec<FileSlice>> {
+        let completed_by = prepared
+            .hudi_options
+            .get(HudiInternalConfig::AsOfCompletionTime.as_ref());
+        let planning = match completed_by {
+            Some(completed_by) => Some(self.timeline.as_of_completion_time(completed_by)?),
+            None => None,
+        };
+        let left_out = planning
+            .as_ref()
+            .and_then(|planning| self.timeline.earliest_commit_left_out_of(planning));
         if prepared.as_of_timestamp().is_some() {
-            self.timeline.validate_timestamp_as_of(timestamp).await?;
+            let bound = match left_out {
+                Some(commit) if commit < timestamp => instant_time_minus_one(commit),
+                _ => timestamp.to_string(),
+            };
+            self.timeline
+                .validate_timestamp_as_of(&bound)
+                .await
+                .map_err(|e| match (e, left_out) {
+                    (CoreError::InvalidValue(message), Some(commit)) if bound != timestamp => {
+                        CoreError::InvalidValue(format!(
+                            "{message} The read leaves out commit {commit}, which completed \
+                             after it, so it needs the file slices from before that commit."
+                        ))
+                    }
+                    (e, _) => e,
+                })?;
         }
-        self.get_file_slices_inner(timestamp, &prepared.filters, base_file_only, file_stats)
-            .await
+        let key_lookup = match left_out {
+            Some(_) => KeyLookup::Skip,
+            None => KeyLookup::UseIndex,
+        };
+        self.get_file_slices_inner(
+            planning.as_ref().unwrap_or(&self.timeline),
+            key_lookup,
+            timestamp,
+            &prepared.filters,
+            base_file_only,
+            file_stats,
+        )
+        .await
     }
 
     async fn get_file_slices_inner(
         &self,
+        timeline: &Timeline,
+        key_lookup: KeyLookup,
         timestamp: &str,
         filters: &[Filter],
         base_file_only: bool,
@@ -1414,10 +1540,10 @@ impl Table {
         let ((), file_slices) = futures::try_join!(self.ensure_readable_schema_history(), async {
             Ok(Box::pin(self.get_file_slices_in_view(
                 timestamp,
-                self.timeline.create_view_as_of(timestamp),
+                timeline.create_view_as_of(timestamp),
                 filters,
                 base_file_only,
-                KeyLookup::UseIndex,
+                key_lookup,
                 file_stats,
             ))
             .await)
@@ -1818,7 +1944,7 @@ impl Table {
         V: Into<String>,
     {
         let hudi_opts: HashMap<String, String> = match read_options {
-            Some(opts) => self.prepare_reader_options(opts)?.hudi_options,
+            Some(opts) => self.prepare_reader_options(opts).await?.hudi_options,
             None => HashMap::new(),
         };
         let reader = self.build_file_group_reader(hudi_opts, extra_storage_overrides)?;
@@ -1906,10 +2032,15 @@ impl Table {
     /// [`FileGroupReader`] expects: `AsOfTimestamp` resolved to
     /// `EndTimestamp` for snapshots; `StartTimestamp` / `EndTimestamp`
     /// defaults filled for incremental queries.
-    fn prepare_reader_options(&self, options: &ReadOptions) -> Result<ReadOptions> {
-        let options = options.with_sanitized_timestamps();
+    async fn prepare_reader_options(&self, options: &ReadOptions) -> Result<ReadOptions> {
+        let mut options = options.with_sanitized_timestamps();
+        // Only `resolve_as_of_version` sets it.
+        options
+            .hudi_options
+            .remove(HudiInternalConfig::AsOfCompletionTime.as_ref());
         match options.query_type()? {
             QueryType::Snapshot => {
+                let options = self.resolve_as_of_version(options).await?;
                 if let Some(ts) = self.resolve_snapshot_timestamp(&options)? {
                     Ok(options.clone().with_end_timestamp(&ts))
                 } else {
@@ -2224,7 +2355,7 @@ impl Table {
         scan: VariantScan,
     ) -> Result<Vec<RecordBatch>> {
         self.validate_variant_fields(&scan).await?;
-        let prepared = self.prepare_reader_options(options)?;
+        let prepared = self.prepare_reader_options(options).await?;
         match prepared.query_type()? {
             QueryType::Snapshot => self.read_snapshot_inner(&prepared, scan).await,
             QueryType::Incremental => self.read_incremental_inner(&prepared, scan).await,
@@ -2321,6 +2452,61 @@ impl Table {
         applicable
     }
 
+    /// Replace `options.as_of_version` with an `as_of_timestamp` that reads the
+    /// table after that version's commit, numbering commits as
+    /// [`Self::get_history`] does.
+    ///
+    /// On layout 2 the timestamp is the latest requested time among the
+    /// versions up to it, and [`HudiInternalConfig::AsOfCompletionTime`] holds
+    /// the version's completion time, so a commit that completed after it is
+    /// left out even when it was requested before.
+    async fn resolve_as_of_version(&self, mut options: ReadOptions) -> Result<ReadOptions> {
+        let Some(version) = options.as_of_version.take() else {
+            return Ok(options);
+        };
+        if options.as_of_timestamp().is_some() {
+            return Err(CoreError::InvalidValue(format!(
+                "as of version {version} and as of timestamp are both set; set one"
+            )));
+        }
+        if self.timeline.has_archived_instants().await? {
+            return Err(CoreError::Unsupported(format!(
+                "cannot read as of version {version}: the table has archived commits, so \
+                 versions cannot be counted from its first commit; read as of a timestamp"
+            )));
+        }
+        let (commits, numbered) = self.commits_in_version_order();
+        let instant = commits.get(version).ok_or_else(|| {
+            CoreError::InvalidValue(format!(
+                "version {version} does not exist: the table has {} versions",
+                commits.len()
+            ))
+        })?;
+        if version >= numbered {
+            return Err(CoreError::Unsupported(format!(
+                "cannot read as of version {version}: instant {} is still pending and takes \
+                 a version at or below it when it completes; read as of a timestamp",
+                self.timeline.earliest_pending_instant().unwrap_or_default()
+            )));
+        }
+        if !self.timeline.is_layout_two() {
+            return Ok(options.with_as_of_timestamp(&instant.timestamp));
+        }
+        let as_of = commits[..=version]
+            .iter()
+            .map(|commit| commit.timestamp.as_str())
+            .max()
+            .unwrap_or(&instant.timestamp)
+            .to_string();
+        if let Some(completed) = &instant.completion_timestamp {
+            options.hudi_options.insert(
+                HudiInternalConfig::AsOfCompletionTime.as_ref().to_string(),
+                completed.clone(),
+            );
+        }
+        Ok(options.with_as_of_timestamp(as_of))
+    }
+
     /// Resolve the snapshot timestamp from `options`: explicit `as_of_timestamp` if set,
     /// otherwise the table's latest commit. Returns `None` only when the table has no
     /// commits and no explicit timestamp was given.
@@ -2409,7 +2595,7 @@ impl Table {
         scan: VariantScan,
     ) -> Result<futures::stream::BoxStream<'static, Result<RecordBatch>>> {
         self.validate_variant_fields(&scan).await?;
-        let prepared = self.prepare_reader_options(options)?;
+        let prepared = self.prepare_reader_options(options).await?;
         match prepared.query_type()? {
             QueryType::Snapshot => self.read_snapshot_stream_inner(&prepared, scan).await,
             QueryType::Incremental => Err(CoreError::Unsupported(
@@ -4699,6 +4885,7 @@ mod tests {
                     .with_start_timestamp("20260807223520000")
                     .with_end_timestamp("20260807223532000"),
             )
+            .await
             .unwrap();
 
         let start = prepared
@@ -4739,7 +4926,7 @@ mod tests {
             .with_start_timestamp("20260807223520000")
             .with_end_timestamp("20260807223532000");
 
-        let prepared = table.prepare_reader_options(&window).unwrap();
+        let prepared = table.prepare_reader_options(&window).await.unwrap();
         assert_eq!(
             Table::incremental_window_end(&prepared).unwrap(),
             "20260807223532000"

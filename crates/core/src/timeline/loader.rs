@@ -182,6 +182,10 @@ fn layout_one_archive_dir(hudi_configs: &HudiConfigs) -> String {
     }
 }
 
+/// Java's layout-1 archive log files are named `.commits_.archive.*`
+/// (HoodieArchivedTimeline.java:256 at release-0.14.1).
+const LAYOUT_ONE_ARCHIVE_FILE_PREFIX: &str = ".commits_.archive";
+
 /// The layout-2 LSM history directory, shared by the reader and the archiver
 /// so both resolve the same folder.
 pub(crate) fn lsm_history_dir(hudi_configs: &HudiConfigs) -> String {
@@ -263,6 +267,14 @@ impl TimelineLoader {
     #[cfg(test)]
     fn storage(&self) -> &Arc<Storage> {
         &self.storage
+    }
+
+    /// Whether this loader reads timeline layout 2, which records completion times.
+    pub(crate) fn is_layout_two(&self) -> bool {
+        matches!(
+            self.layout,
+            TimelineLayout::V2Active | TimelineLayout::V2Archived
+        )
     }
 
     /// Check if this is a Layout Two Active loader (for testing/assertions)
@@ -348,6 +360,29 @@ impl TimelineLoader {
         Ok(Self::pending_instant_times(
             &self.storage.list_files(Some(&dir)).await?,
         ))
+    }
+
+    /// Whether instants have been archived out of the active timeline: the
+    /// archived timeline's directory holds an archive file (on layout 1, a
+    /// `.commits_.archive.*` log; on layout 2, any file of the LSM history).
+    pub(crate) async fn has_archived_instants(&self) -> Result<bool> {
+        let layout_one = matches!(
+            self.layout,
+            TimelineLayout::V1Active | TimelineLayout::V1Archived
+        );
+        match self
+            .storage
+            .list_files(Some(&self.get_archived_timeline_dir()))
+            .await
+        {
+            Ok(files) => Ok(files
+                .iter()
+                .any(|file| !layout_one || file.name.starts_with(LAYOUT_ONE_ARCHIVE_FILE_PREFIX))),
+            Err(crate::storage::error::StorageError::ObjectStoreError(
+                object_store::Error::NotFound { .. },
+            )) => Ok(false),
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// [`Self::list_pending_instant_times`] over a listing already taken.

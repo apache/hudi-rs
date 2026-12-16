@@ -171,6 +171,200 @@ fn assert_batch_size_respected(
     assert_eq!(total_rows, expected_rows, "{context}: total rows");
 }
 
+fn sorted_uuid_fares(batches: &[RecordBatch]) -> Vec<(String, String)> {
+    let mut rows = Vec::new();
+    for batch in batches {
+        let uuids = arrow::compute::cast(
+            batch.column_by_name("uuid").unwrap(),
+            &arrow_schema::DataType::Utf8,
+        )
+        .unwrap();
+        let fares = arrow::compute::cast(
+            batch.column_by_name("fare").unwrap(),
+            &arrow_schema::DataType::Utf8,
+        )
+        .unwrap();
+        let uuids = uuids.as_any().downcast_ref::<StringArray>().unwrap();
+        let fares = fares.as_any().downcast_ref::<StringArray>().unwrap();
+        for i in 0..batch.num_rows() {
+            rows.push((uuids.value(i).to_string(), fares.value(i).to_string()));
+        }
+    }
+    rows.sort();
+    rows
+}
+
+/// Versions number the completed commits oldest first, the compaction among
+/// them, and a read as of a version reads what a read as of its requested
+/// time does.
+#[tokio::test]
+async fn history_versions_read_as_their_requested_times() -> Result<()> {
+    let table = Table::new(&QuickstartTripsTable::V8Trips8I3U1D.path_to_mor_avro()).await?;
+    let history = table.get_history(None).await?;
+    let count = history.len();
+    let versions: Vec<Option<usize>> = history.iter().map(|entry| entry.version).collect();
+    assert_eq!(versions, (0..count).rev().map(Some).collect::<Vec<_>>());
+    assert!(
+        history
+            .windows(2)
+            .all(|w| w[0].requested_time > w[1].requested_time)
+    );
+    assert!(
+        history
+            .iter()
+            .any(|entry| entry.action == "commit"
+                && entry.operation_type.as_deref() == Some("COMPACT")),
+        "{history:?}"
+    );
+    assert!(history.iter().all(|entry| entry.completion_time.is_some()));
+    assert_eq!(table.get_history(Some(2)).await?, history[..2]);
+
+    for entry in &history {
+        let version = entry.version.unwrap();
+        let by_version = table
+            .read(&ReadOptions::new().with_as_of_version(version))
+            .await?;
+        let by_time = table
+            .read(&ReadOptions::new().with_as_of_timestamp(&entry.requested_time))
+            .await?;
+        assert_eq!(
+            sorted_uuid_fares(&by_version),
+            sorted_uuid_fares(&by_time),
+            "{version}"
+        );
+    }
+
+    let err = table
+        .read(&ReadOptions::new().with_as_of_version(count))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CoreError::InvalidValue(_)), "{err}");
+
+    // The completion time a version read plans at is not a caller's option.
+    let first = history[count - 1].completion_time.clone().unwrap();
+    let with_key =
+        ReadOptions::new().with_hudi_option("hoodie.internal.read.as.of.completion.time", first);
+    assert_eq!(
+        sorted_uuid_fares(&table.read(&with_key).await?),
+        sorted_uuid_fares(&table.read(&ReadOptions::new()).await?)
+    );
+    Ok(())
+}
+
+/// `(_hoodie_record_key, _hoodie_commit_time)` of every row, sorted.
+fn sorted_keys_and_commit_times(batches: &[RecordBatch]) -> Vec<(String, String)> {
+    let column = |batch: &RecordBatch, name: &str| {
+        let array = arrow::compute::cast(
+            batch.column_by_name(name).unwrap(),
+            &arrow_schema::DataType::Utf8,
+        )
+        .unwrap();
+        array
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap()
+            .clone()
+    };
+    let mut rows = Vec::new();
+    for batch in batches {
+        let keys = column(batch, "_hoodie_record_key");
+        let commit_times = column(batch, "_hoodie_commit_time");
+        for i in 0..batch.num_rows() {
+            rows.push((keys.value(i).to_string(), commit_times.value(i).to_string()));
+        }
+    }
+    rows.sort();
+    rows
+}
+
+/// On timeline layout 1 (table version 6) versions follow requested time up to
+/// the earliest pending instant, and a version reads what its requested time
+/// reads. Versions from the pending instant on carry none and are refused.
+#[tokio::test]
+async fn v6_versions_follow_requested_time_up_to_a_pending_instant() -> Result<()> {
+    let path = SampleTable::V6Nonpartitioned.path_to_cow_fresh();
+    let table = Table::new(&path).await?;
+    let history = table.get_history(None).await?;
+    let count = history.len();
+    assert!(count >= 2, "{history:?}");
+    let versions: Vec<Option<usize>> = history.iter().map(|entry| entry.version).collect();
+    assert_eq!(versions, (0..count).rev().map(Some).collect::<Vec<_>>());
+    assert!(history.iter().all(|entry| entry.completion_time.is_none()));
+    for entry in &history {
+        let by_version = table
+            .read(&ReadOptions::new().with_as_of_version(entry.version.unwrap()))
+            .await?;
+        let by_time = table
+            .read(&ReadOptions::new().with_as_of_timestamp(&entry.requested_time))
+            .await?;
+        assert!(!by_version.is_empty());
+        assert_eq!(
+            sorted_keys_and_commit_times(&by_version),
+            sorted_keys_and_commit_times(&by_time)
+        );
+    }
+
+    // A commit requested between the first two and still pending.
+    let first = &history[count - 1].requested_time;
+    let pending = (first.parse::<u64>().unwrap() + 1).to_string();
+    assert!(pending.as_str() < history[count - 2].requested_time.as_str());
+    std::fs::write(
+        std::path::Path::new(&path).join(format!(".hoodie/{pending}.commit.requested")),
+        b"",
+    )
+    .unwrap();
+    let table = Table::new(&path).await?;
+    let versions: Vec<Option<usize>> = table
+        .get_history(None)
+        .await?
+        .iter()
+        .map(|entry| entry.version)
+        .collect();
+    let mut expected = vec![None; count - 1];
+    expected.push(Some(0));
+    assert_eq!(versions, expected);
+    table
+        .read(&ReadOptions::new().with_as_of_version(0))
+        .await?;
+    let err = table
+        .read(&ReadOptions::new().with_as_of_version(1))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, CoreError::Unsupported(_)) && err.to_string().contains(&pending),
+        "{err}"
+    );
+    Ok(())
+}
+
+/// Java archives a version-6 table's commits into `.commits_.archive.*` logs
+/// under `.hoodie/{hoodie.archivelog.folder}`; once one exists, versions are
+/// not counted and a version read is refused.
+#[tokio::test]
+async fn v6_archived_commits_leave_versions_uncounted() -> Result<()> {
+    let path = SampleTable::V6Nonpartitioned.path_to_cow_fresh();
+    let archive = std::path::Path::new(&path).join(".hoodie/archived");
+    std::fs::create_dir_all(&archive).unwrap();
+    std::fs::write(archive.join(".commits_.archive.1_1-0-1"), b"").unwrap();
+
+    let table = Table::new(&path).await?;
+    let history = table.get_history(None).await?;
+    assert!(!history.is_empty());
+    assert!(
+        history.iter().all(|entry| entry.version.is_none()),
+        "{history:?}"
+    );
+    let err = table
+        .read(&ReadOptions::new().with_as_of_version(0))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, CoreError::Unsupported(_)) && err.to_string().contains("archived commits"),
+        "{err}"
+    );
+    Ok(())
+}
+
 /// Test helper module for v6 tables (pre-1.0 spec)
 mod v6_tables {
     use super::*;
