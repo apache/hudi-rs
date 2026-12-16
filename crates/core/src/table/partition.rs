@@ -462,11 +462,7 @@ mod tests {
             ),
             ("hoodie.datasource.write.hive_style_partitioning", "true"),
         ]);
-        let names = vec![
-            "region".to_string(),
-            "ts".to_string(),
-            "bucket".to_string(),
-        ];
+        let names = vec!["region".to_string(), "ts".to_string(), "bucket".to_string()];
         let schema = project_partition_schema(&table_schema, &names, &configs).unwrap();
         let region = Filter::try_from(("region", "=", "eu")).unwrap();
         let ts = Filter::try_from(("ts", "=", "1709251200000")).unwrap();
