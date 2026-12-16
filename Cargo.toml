@@ -30,9 +30,9 @@ version = "0.8.0-dev"
 edition = "2024"
 license = "Apache-2.0"
 rust-version = "1.95.0"
-keywords = ["apachehudi", "hudi", "datalake", "arrow"]
+keywords = ["hudi", "lakehouse", "datalake", "arrow", "upsert"]
 readme = "README.md"
-description = "The native Rust implementation for Apache Hudi"
+description = "Reads and writes Apache Hudi tables from Python and Rust without a JVM: upserts, deletes, time travel and incremental reads, readable by Spark and DuckDB."
 homepage = "https://github.com/apache/hudi-rs"
 repository = "https://github.com/apache/hudi-rs"
 
