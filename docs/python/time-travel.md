@@ -115,7 +115,7 @@ completion time, reading by a version number, and reading by a named tag or save
 - The timeline lists only active instants. Once the timeline grows past
   `hoodie.keep.max.commits` (30 by default), the oldest commits are archived and no longer
   appear in `get_timeline()`, although their timestamps still work for time travel as long as
-  their files are on storage.
+  their files are on storage. See [timeline archival](maintenance.md#timeline-archival).
 - hudi-rs does not clean old file versions, so on a table only hudi-rs writes, every past
   commit's files stay on storage. A table that Spark cleans loses the file versions the cleaner
   removed; since 0.7.0 a time-travel read to a timestamp older than the latest clean retains

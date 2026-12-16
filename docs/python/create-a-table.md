@@ -44,8 +44,8 @@ trips COPY_ON_WRITE
 ```
 
 `base_uri` is an absolute local path, a `file://` URI, or a cloud URI (`s3://`, `gs://`,
-`az://`). A relative path such as `"trips"` is not accepted and fails with `relative URL
-without a base`.
+`az://`; see [Storage and credentials](storage-and-credentials.md)). A relative path such as
+`"trips"` is not accepted and fails with `relative URL without a base`.
 
 ## Record key
 
@@ -111,7 +111,7 @@ latest write wins (commit-time ordering). See [Keep the latest version](merge-by
 |---|---|---|
 | Update or delete | rewrites the affected Parquet files | appends the changes to log files beside them |
 | Read | reads Parquet files as they are | merges each file's log files on read |
-| Maintenance | none | compaction folds log files back into Parquet |
+| Maintenance | none | [compaction](maintenance.md#compact-a-merge-on-read-table) folds log files back into Parquet |
 
 Choose merge-on-read when updates and deletes are frequent and each touches a small part of
 large files, so rewriting those files on every write costs more than merging logs on read.
@@ -150,8 +150,10 @@ the latest file slices.
 ## Other table settings
 
 `hudi_options` takes `hoodie.*` table configs, which are written into
-`.hoodie/hoodie.properties` and apply whenever the table is opened, for example the compaction
-triggers or the archival bounds. `storage_options` takes cloud settings and credentials.
+`.hoodie/hoodie.properties` and apply whenever the table is opened, for example the
+[compaction triggers](maintenance.md#compact-automatically) or the
+[archival bounds](maintenance.md#timeline-archival). `storage_options` takes cloud settings and
+credentials; see [Storage and credentials](storage-and-credentials.md).
 
 ## Open an existing table
 

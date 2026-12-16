@@ -70,7 +70,8 @@ The bounds accept the same formats as [time travel](time-travel.md#timestamp-for
   updated three times in the window comes back once.
 - Rows deleted in the window are not returned, and nothing marks them as deleted.
 - Rows whose last change is outside the window are not returned.
-- A compaction keeps each row's commit time, so it adds nothing to incremental reads.
+- A [compaction](maintenance.md#compact-a-merge-on-read-table) keeps each row's commit time, so
+  it adds nothing to incremental reads.
 
 Incremental reads support `filters` (partition filters prune partitions) and `projection`;
 `read_stream` does not take the incremental query type yet.
@@ -117,6 +118,6 @@ end bound you choose, as above, or the `completion_time` of a write result.
 - The window covers commits on the active timeline only. Commits archived after the timeline
   passes `hoodie.keep.max.commits` (30 by default) are skipped even when they are inside the
   window, so a consumer must read at least once every `hoodie.keep.min.commits` (20) commits,
-  or raise both bounds.
+  or raise both bounds. See [timeline archival](maintenance.md#timeline-archival).
 - A table written without meta fields (`hoodie.populate.meta.fields=false`) refuses incremental
   reads, since its rows carry no commit time.
