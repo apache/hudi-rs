@@ -33,7 +33,9 @@ use crate::config::read::{HudiReadConfig, ReadConfigScope};
 use crate::config::table::HudiTableConfig;
 use crate::config::util::{parse_data_for_options, split_hudi_options_from_others};
 use crate::config::{ConfigParser, HUDI_CONF_DIR, HudiConfigs};
+use crate::error::CoreError;
 use crate::storage::Storage;
+use crate::storage::error::StorageError;
 use crate::table::Table;
 use crate::table::fs_view::FileSystemView;
 use crate::table::validation::validate_configs;
@@ -518,9 +520,23 @@ impl OptionResolver {
         storage: Arc<Storage>,
         conflict_check: ConflictCheck,
     ) -> Result<DateTime<Utc>> {
-        let (bytes, last_modified) = storage
+        let (bytes, last_modified) = match storage
             .get_file_data_and_last_modified(".hoodie/hoodie.properties")
-            .await?;
+            .await
+        {
+            Ok(found) => found,
+            // A backup without the file is a table-config update in progress,
+            // not a missing table.
+            Err(e @ StorageError::ObjectStoreError(object_store::Error::NotFound { .. }))
+                if !storage.exists(".hoodie/hoodie.properties.backup").await? =>
+            {
+                return Err(CoreError::TableNotFound(format!(
+                    "no Hudi table at '{}': {e}",
+                    storage.base_url
+                )));
+            }
+            Err(e) => return Err(e.into()),
+        };
         let table_properties = parse_properties(&bytes)?;
         Self::merge_table_properties(options, table_properties, conflict_check)?;
         Ok(last_modified)

@@ -54,7 +54,50 @@ WriteData = Union[
 def _config_keys() -> Dict[str, List[Tuple[str, str]]]: ...
 
 class HudiCoreError(Exception):
-    """Raised for errors from the Hudi core library."""
+    """
+    Raised for errors from the Hudi core library.
+
+    The failures callers most often handle raise a subclass, so ``except HudiCoreError``
+    catches every one of them. Errors raised through DataFusion keep this base class.
+    """
+
+class HudiTableNotFoundError(HudiCoreError):
+    """
+    No Hudi table exists at the base URI: it has neither ``.hoodie/hoodie.properties``
+    nor its backup.
+    """
+
+class HudiSchemaMismatchError(HudiCoreError):
+    """
+    Data, a filter or a projection does not match the table's schema, such as an append
+    or upsert whose columns differ from the table's or a filter on a column the table
+    lacks.
+    """
+
+class HudiUnsupportedError(HudiCoreError):
+    """
+    The table, config or operation is valid Hudi but not supported here, such as an
+    upsert with ``update_columns`` on a merge-on-read table.
+    """
+
+class HudiWriteConflictError(HudiCoreError):
+    """
+    Another writer holds the instant this write needs, so the write stopped before
+    committing. It changed no rows; a pending instant may remain for rollback. Retrying
+    writes on a new instant.
+    """
+
+class HudiInvalidConfigError(HudiCoreError):
+    """
+    A config value cannot be parsed or is not one the config accepts, or a user option
+    conflicts with the table's ``hoodie.properties``.
+    """
+
+class HudiStorageError(HudiCoreError):
+    """
+    A storage operation failed, such as denied access or a network error. A data file
+    that fails to open or decode during a read raises :class:`HudiCoreError` instead.
+    """
 
 class HudiQueryType:
     """Selects the read semantic on :class:`HudiReadOptions`."""
@@ -409,6 +452,11 @@ class HudiTable:
         Parameters:
             base_uri (str): The base URI of the Hudi table.
             options (Optional[Dict[str, str]]): Additional configuration options (optional).
+
+        Raises:
+            HudiTableNotFoundError: If no table exists at ``base_uri``.
+            HudiInvalidConfigError: If an option conflicts with the table's
+                ``hoodie.properties`` or has an invalid value.
         """
         ...
     def hudi_options(self) -> Dict[str, str]:
@@ -648,6 +696,9 @@ class HudiTable:
 
         Returns:
             HudiWriteResult: ``num_writes`` and ``num_inserts`` are the rows written.
+
+        Raises:
+            HudiSchemaMismatchError: If ``data`` does not match the table schema.
         """
         ...
     def upsert(
@@ -665,6 +716,10 @@ class HudiTable:
 
         Returns:
             HudiWriteResult: The commit and its update/insert counts.
+
+        Raises:
+            HudiSchemaMismatchError: If ``data`` does not match the table schema.
+            HudiUnsupportedError: If ``update_columns`` is set on a merge-on-read table.
         """
         ...
     def update(

@@ -74,6 +74,7 @@ use crate::file_group::log_file::{BlockMetadataKey, BlockType};
 use crate::metadata::meta_field::MetaField;
 use crate::schema::delete::delete_record_list_avro_schema_json;
 use crate::storage::Storage;
+use crate::storage::error::StorageError;
 use crate::table::partition::PARTITION_METAFIELD_PREFIX;
 use crate::timeline::instant::{Action, Instant};
 use crate::util::concurrency::AbortOnDrop;
@@ -330,7 +331,8 @@ pub(crate) async fn fence_timeline_instant_and(
             &requested.relative_path_with_base(timeline_dir)?,
             requested_bytes,
         )
-        .await?;
+        .await
+        .map_err(instant_conflict)?;
     let inflight_path = inflight.relative_path_with_base(timeline_dir)?;
     // Both are awaited before a failure is reported, so neither put is
     // dropped in flight to land behind a later rollback.
@@ -338,8 +340,17 @@ pub(crate) async fn fence_timeline_instant_and(
         storage.put_file_if_absent(&inflight_path, inflight_bytes),
         beside
     );
-    inflight?;
+    inflight.map_err(instant_conflict)?;
     beside
+}
+
+fn instant_conflict(error: StorageError) -> CoreError {
+    match error {
+        StorageError::AlreadyExists(path, _) => CoreError::WriteConflict(format!(
+            "'{path}' already exists, so another writer may have started the same instant"
+        )),
+        error => error.into(),
+    }
 }
 
 /// Concurrent file-write tasks per write (optional
