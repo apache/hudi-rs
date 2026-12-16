@@ -380,6 +380,11 @@ async fn test_commit_two_merge_flushes_keeps_last_file() {
             Some(file_name(&base)),
             "{ctx}"
         );
+        assert_eq!(
+            stats[0].prev_commit.as_deref(),
+            Some(instant.as_str()),
+            "{ctx}"
+        );
     }
 }
 
@@ -498,6 +503,95 @@ async fn test_commit_overlapping_merge_conflicts_stays_inflight() {
             "{ctx}"
         );
     }
+}
+
+/// A merge into a file group that a completed replacecommit retired, from a
+/// base file the replacecommit left on storage, conflicts and stays inflight,
+/// leaving nothing in the metadata table.
+#[tokio::test]
+async fn test_commit_merge_into_replaced_file_group_conflicts() {
+    for metadata in [false, true] {
+        let ctx = format!("metadata table enabled: {metadata}");
+        let dir = tempfile::tempdir().unwrap();
+        let mut table = create_table(dir.path(), metadata).await;
+        let base = commit_base(&mut table).await;
+        let ids = Arc::new(StringArray::from(vec!["a"])) as ArrayRef;
+        let overwrite = RecordBatch::try_from_iter([
+            ("id", ids),
+            ("city", Arc::new(StringArray::from(vec!["sf"])) as ArrayRef),
+            ("value", Arc::new(Int64Array::from(vec![100])) as ArrayRef),
+        ])
+        .unwrap();
+        table
+            .dynamic_partition_overwrite([overwrite])
+            .await
+            .unwrap();
+        assert!(dir.path().join(&base).exists(), "{ctx}");
+
+        let instant = table.start_commit().await.unwrap();
+        let status = merge(&table, &instant, "sf", &base, &[("b", 20)]).await;
+        let error = table
+            .commit(&instant, vec![status], &schema())
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("conflicts with a later commit"),
+            "{ctx}: {error}"
+        );
+        assert_eq!(
+            metadata_writes(dir.path(), &instant),
+            Vec::<String>::new(),
+            "{ctx}"
+        );
+        assert_eq!(
+            table.pending_commits().await.unwrap(),
+            [instant.as_str()],
+            "{ctx}"
+        );
+        assert_eq!(rows(dir.path()).await, expected(&[("a", 100)]), "{ctx}");
+    }
+}
+
+/// A checkpoint log that repeats statuses recommits them once each, while two
+/// different statuses of one file are refused.
+#[tokio::test]
+async fn test_recommit_repeated_status_counts_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut table = create_table(dir.path(), true).await;
+    let base = commit_base(&mut table).await;
+    let instant = table.start_commit().await.unwrap();
+    let created = stage(&table, &instant, "nyc", "group-1", &[("c", 3)]).await;
+    let first = merge(&table, &instant, "sf", &base, &[("a", 10)]).await;
+    let second = merge(&table, &instant, "sf", &path(&first), &[("b", 20)]).await;
+
+    let mut different = serde_json::to_value(&created).unwrap();
+    different["stat"]["numWrites"] = 2.into();
+    let different: WriteStatus = serde_json::from_value(different).unwrap();
+    let mut table = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+    let error = table
+        .recommit(&instant, vec![created.clone(), different], &schema())
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("two different write statuses"),
+        "{error}"
+    );
+
+    let statuses = vec![
+        created.clone(),
+        first.clone(),
+        created,
+        first.clone(),
+        second.clone(),
+        second,
+    ];
+    let result = table.recommit(&instant, statuses, &schema()).await.unwrap();
+    assert_eq!((result.num_inserts, result.num_updates), (1, 2));
+    assert_eq!(
+        rows(dir.path()).await,
+        expected(&[("a", 10), ("b", 20), ("c", 3)])
+    );
+    assert!(!dir.path().join(path(&first)).exists());
 }
 
 /// After a conflict with the metadata table on, abandoning the instant by
@@ -632,31 +726,47 @@ async fn test_recommit_inflight_instant_completes() {
     assert!(table.pending_commits().await.unwrap().is_empty());
 }
 
-/// A checkpointed status whose file is gone fails the recommit and leaves the
-/// instant inflight.
+/// A checkpointed status whose file is gone fails the recommit, leaving the
+/// instant inflight and nothing in the metadata table.
 #[tokio::test]
 async fn test_recommit_missing_file_fails_and_stays_inflight() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut table = create_table(dir.path(), false).await;
-    let instant = table.start_commit().await.unwrap();
-    let kept = stage(&table, &instant, "sf", "group-0", &[("a", 1)]).await;
-    let mut missing = serde_json::to_value(&kept).unwrap();
-    missing["stat"]["fileId"] = "group-3".into();
-    missing["stat"]["path"] = format!("city=sf/group-3_0-1-0_{instant}.parquet").into();
-    let missing: WriteStatus = serde_json::from_value(missing).unwrap();
+    for metadata in [false, true] {
+        let ctx = format!("metadata table enabled: {metadata}");
+        let dir = tempfile::tempdir().unwrap();
+        let mut table = create_table(dir.path(), metadata).await;
+        let instant = table.start_commit().await.unwrap();
+        let kept = stage(&table, &instant, "sf", "group-0", &[("a", 1)]).await;
+        let mut missing = serde_json::to_value(&kept).unwrap();
+        missing["stat"]["fileId"] = "group-3".into();
+        missing["stat"]["path"] = format!("city=sf/group-3_0-1-0_{instant}.parquet").into();
+        let missing: WriteStatus = serde_json::from_value(missing).unwrap();
 
-    let mut table = Table::new(dir.path().to_str().unwrap()).await.unwrap();
-    let error = table
-        .recommit(&instant, vec![kept, missing], &schema())
-        .await
-        .unwrap_err();
-    assert!(error.to_string().contains("does not exist"), "{error}");
-    assert_eq!(table.pending_commits().await.unwrap(), [instant.as_str()]);
+        let mut table = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+        let error = table
+            .recommit(&instant, vec![kept, missing], &schema())
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("does not exist"),
+            "{ctx}: {error}"
+        );
+        assert_eq!(
+            table.pending_commits().await.unwrap(),
+            [instant.as_str()],
+            "{ctx}"
+        );
+        assert_eq!(
+            metadata_writes(dir.path(), &instant),
+            Vec::<String>::new(),
+            "{ctx}"
+        );
+    }
 }
 
 /// A writer that stops after its commit is stored, before the markers are
 /// deleted, recommits the instant: the commit stays single, its files stay
-/// even when the recommit names none of them, and the markers go.
+/// even when the recommit names none of them and passes a schema a commit
+/// would refuse, and the markers go.
 #[tokio::test]
 async fn test_recommit_completed_instant_only_clears_markers() {
     let dir = tempfile::tempdir().unwrap();
@@ -675,8 +785,13 @@ async fn test_recommit_completed_instant_only_clears_markers() {
     assert_eq!(markers(&table, &instant).await.len(), 1);
 
     let mut table = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+    let unusable = arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+        "bad-name",
+        arrow_schema::DataType::Int32,
+        true,
+    )]);
     let result = table
-        .recommit(&instant, Vec::new(), &schema())
+        .recommit(&instant, Vec::new(), &unusable)
         .await
         .unwrap();
     assert!(result.completion_time.is_some());

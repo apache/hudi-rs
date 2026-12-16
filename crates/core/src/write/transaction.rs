@@ -34,7 +34,9 @@ use super::{
 };
 use crate::Result;
 use crate::error::CoreError;
+use crate::file_group::FileGroup;
 use crate::file_group::base_file::BaseFile;
+use crate::file_group::builder::replaced_file_groups_from_replace_commit;
 use crate::metadata::commit::HoodieWriteStat;
 use crate::storage::Storage;
 use crate::storage::file_metadata::FileMetadata;
@@ -172,6 +174,17 @@ pub(crate) async fn commit(
     ensure_supported(table)?;
     let storage = table.file_system_view.storage.clone();
     let stats = merge_statuses(instant, &statuses)?;
+    let paths: Vec<&str> = stats
+        .iter()
+        .filter_map(|stat| stat.path.as_deref())
+        .collect();
+    let parallelism = write_task_parallelism(table);
+    let operation = if stats.iter().all(|stat| stat.prev_base_file.is_none()) {
+        "INSERT"
+    } else {
+        "UPSERT"
+    };
+    let bytes;
     let metadata_commit_fenced = {
         let lock = super::lock::lock_provider_for(table);
         let locked = lock.lock().await?;
@@ -183,18 +196,20 @@ pub(crate) async fn commit(
             }
             state => ensure_inflight(&state, instant)?,
         }
-        let fenced = fence_metadata_commit(table, instant).await?;
+        bytes = commit_metadata_bytes(
+            table,
+            operation,
+            stats_by_partition(stats.clone()),
+            None,
+            schema,
+        )?;
+        if recommit {
+            ensure_files_exist(storage.as_ref(), &paths, parallelism).await?;
+        }
+        let fenced = rollback_and_fence_metadata_commit(table, instant).await?;
         drop(locked);
         fenced
     };
-    let paths: Vec<&str> = stats
-        .iter()
-        .filter_map(|stat| stat.path.as_deref())
-        .collect();
-    let parallelism = write_task_parallelism(table);
-    if recommit {
-        ensure_files_exist(storage.as_ref(), &paths, parallelism).await?;
-    }
     reconcile_against_markers(storage.as_ref(), instant, &paths, parallelism).await?;
     let partitions: BTreeSet<&str> = stats
         .iter()
@@ -216,19 +231,7 @@ pub(crate) async fn commit(
             )
         })
         .collect();
-    let operation = if stats.iter().all(|stat| stat.prev_base_file.is_none()) {
-        "INSERT"
-    } else {
-        "UPSERT"
-    };
     let result = write_result(instant, None, &stats);
-    let bytes = commit_metadata_bytes(
-        table,
-        operation,
-        stats_by_partition(stats.clone()),
-        None,
-        schema,
-    )?;
     // Not the listing a write starts with: archival lists the timeline itself.
     table.completed_writes_before_listing = None;
     let updates = MetadataTableUpdates {
@@ -260,7 +263,7 @@ pub(crate) async fn commit(
 /// completed, is rolled back, then the instant's deltacommit is fenced anew.
 /// Runs under the table lock, with `instant` inflight. Returns whether it
 /// fenced one.
-async fn fence_metadata_commit(table: &Table, instant: &str) -> Result<bool> {
+async fn rollback_and_fence_metadata_commit(table: &Table, instant: &str) -> Result<bool> {
     if !table.is_metadata_table_enabled() {
         return Ok(false);
     }
@@ -274,9 +277,10 @@ async fn fence_metadata_commit(table: &Table, instant: &str) -> Result<bool> {
 
 /// Checks run under the table lock before a staged commit completes: the
 /// instant is still inflight, and every file group it writes is still at the
-/// base file it was merged from, a narrower check than Java's OCC conflict
-/// resolution. On a refusal of an instant that has not completed, what this
-/// commit wrote to the metadata table is rolled back.
+/// base file it was merged from and not retired by a completed replacecommit,
+/// a narrower check than Java's OCC conflict resolution. On a refusal of an
+/// instant that has not completed, what this commit wrote to the metadata
+/// table is rolled back.
 pub(crate) async fn ensure_committable(
     table: &Table,
     instant: &str,
@@ -286,7 +290,7 @@ pub(crate) async fn ensure_committable(
     let files = timeline_files(table).await?;
     let state = commit_state(&files, instant);
     let checked = match ensure_inflight(&state, instant) {
-        Ok(()) => ensure_no_conflict(storage, &files, instant, stats).await,
+        Ok(()) => ensure_no_conflict(table, &files, instant, stats).await,
         error => error,
     };
     if checked.is_err()
@@ -299,15 +303,25 @@ pub(crate) async fn ensure_committable(
 }
 
 async fn ensure_no_conflict(
-    storage: &Storage,
+    table: &Table,
     timeline: &[FileMetadata],
     instant: &str,
     stats: &[HoodieWriteStat],
 ) -> Result<()> {
-    let latest = latest_completed_base_files(storage, timeline, stats).await?;
+    let storage = table.file_system_view.storage.as_ref();
+    let (latest, replaced) = futures::try_join!(
+        latest_completed_base_files(storage, timeline, stats),
+        replaced_file_groups(table, timeline)
+    )?;
     for stat in stats {
         let partition = stat.partition_path.as_deref().unwrap_or_default();
         let file_id = stat.file_id.as_deref().unwrap_or_default();
+        if replaced.contains(&FileGroup::new(file_id.to_string(), partition.to_string())) {
+            return Err(CoreError::Write(format!(
+                "cannot commit {instant}: it conflicts with a later commit: a replacecommit \
+                 retired file group '{file_id}' in partition '{partition}'"
+            )));
+        }
         let latest = latest.get(&(partition, file_id));
         if latest != stat.prev_base_file.as_ref() {
             return Err(CoreError::Write(format!(
@@ -319,6 +333,31 @@ async fn ensure_no_conflict(
         }
     }
     Ok(())
+}
+
+/// File groups the completed replacecommits in `timeline` retired.
+async fn replaced_file_groups(
+    table: &Table,
+    timeline: &[FileMetadata],
+) -> Result<HashSet<FileGroup>> {
+    let replacecommits: Vec<Instant> = timeline
+        .iter()
+        .filter_map(|file| file.name.parse::<Instant>().ok())
+        .filter(|parsed| parsed.action == Action::ReplaceCommit && parsed.state == State::Completed)
+        .collect();
+    let reads: Vec<_> = replacecommits
+        .iter()
+        .map(|instant| table.timeline.get_instant_metadata(instant))
+        .collect();
+    let metadata: Vec<_> = futures::stream::iter(reads)
+        .buffer_unordered(write_task_parallelism(table))
+        .try_collect()
+        .await?;
+    let mut replaced = HashSet::new();
+    for metadata in metadata {
+        replaced.extend(replaced_file_groups_from_replace_commit(&metadata)?);
+    }
+    Ok(replaced)
 }
 
 /// The latest base file of each file group `stats` writes, among those of
@@ -365,20 +404,34 @@ async fn latest_completed_base_files<'a>(
 }
 
 /// One stat per file group, merging a group's statuses in flush order as
-/// Flink's `WriteStatMerger` does: the last flush's file, the first flush's
-/// `prev_base_file`, and summed counts. The file size stays the last file's,
-/// which the metadata table's `files` partition records. Refused before any
-/// side effect: a status of another instant, statuses of a group that do not
-/// chain, and a merge from a base file that is not older than `instant`.
+/// Flink's `WriteStatMerger` does: the last flush's file and `prev_commit`,
+/// the first flush's `prev_base_file`, and summed counts. The file size stays
+/// the last file's, which the metadata table's `files` partition records. A
+/// repeated status is dropped. Refused before any side effect: a status of
+/// another instant, two different statuses of one file, statuses of a group
+/// that do not chain, and a merge from a base file that is not older than
+/// `instant`.
 fn merge_statuses(instant: &str, statuses: &[WriteStatus]) -> Result<Vec<HoodieWriteStat>> {
     let mut merged: Vec<HoodieWriteStat> = Vec::with_capacity(statuses.len());
     let mut groups: HashMap<(Option<String>, String), usize> = HashMap::new();
+    let mut seen: HashMap<&str, &HoodieWriteStat> = HashMap::new();
     for status in statuses {
-        let stat = status.stat().clone();
-        let path = stat
+        let path = status
+            .stat()
             .path
             .as_deref()
             .ok_or_else(|| CoreError::Write("a write status has no path".into()))?;
+        match seen.insert(path, status.stat()) {
+            Some(earlier) if earlier == status.stat() => continue,
+            Some(_) => {
+                return Err(CoreError::Write(format!(
+                    "cannot commit {instant}: two different write statuses name {path}"
+                )));
+            }
+            None => {}
+        }
+        let stat = status.stat().clone();
+        let path = stat.path.as_deref().unwrap_or_default();
         if base_file_instant(path).as_deref() != Some(instant) {
             return Err(CoreError::Write(format!(
                 "cannot commit {instant}: the write status of {path} is of another instant"

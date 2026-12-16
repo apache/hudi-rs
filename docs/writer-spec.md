@@ -125,8 +125,8 @@ reports the new path, the input filename as `prevBaseFile`, and that flush's
 counts.
 The caller passes all statuses in flush order to `Table::commit`, which
 merges them by partition and file ID as Flink's `WriteMetadataEvent#mergeWith`
-does. It keeps the latest output path and the earliest `prevBaseFile` and
-sums the insert, update, and delete counts.
+does. It keeps the latest output path and `prevCommit`, the earliest
+`prevBaseFile`, and sums the insert, update, and delete counts.
 
 `close().await` returns `Option<WriteStatus>`, with `None` for a no-op.
 Deleting the last row is a rewrite and produces a status.
@@ -161,7 +161,8 @@ through `Table`, following Java's write client:
    before the handle writes.
 3. `commit(instant, statuses, schema)` takes every flush's `WriteStatus` in
    flush order and merges a file group's statuses as above. Before any side
-   effect it refuses a status of another instant, statuses of a file group
+   effect it drops a repeated status and refuses a status of another
+   instant, two different statuses of one file, statuses of a file group
    that do not chain (each later flush merged from the file the earlier one
    wrote), and a merge from a base file that is not older than the instant.
    Under the table lock it checks that the instant is inflight and, when the
@@ -170,7 +171,8 @@ through `Table`, following Java's write client:
    deltacommit anew. It then deletes marked files that no merged status
    names (`HoodieTable#reconcileAgainstMarkers`), writes partition metafiles,
    and updates the metadata table `files` partition. Under the lock again it
-   checks that the instant is still inflight and that each file group's
+   checks that the instant is still inflight, that no completed replacecommit
+   retired a file group it writes, and that each file group's
    latest completed base file is the status's `prevBaseFile`, or that a new
    file group has no completed base file. On a refusal it rolls back what it
    wrote to the metadata table and leaves the instant inflight. Then it
@@ -182,8 +184,10 @@ through `Table`, following Java's write client:
 5. `recommit(instant, statuses, schema)` completes an inflight instant from
    the statuses the caller checkpointed (`WriteStatus` serializes), as
    Flink's coordinator recommits an instant on restore. It fails if a
-   status's file is missing. On a completed instant, it only deletes the
-   markers.
+   status's file is missing, before it touches the metadata table. On a
+   completed instant, it only deletes the markers. The table lock is
+   in-process, so `recommit` requires the writer that started the instant to
+   have stopped.
 
 A caller that acknowledges files before the commit keeps their statuses
 durable and calls `recommit` for each instant it checkpointed after a
@@ -193,7 +197,7 @@ group conflict: the second to commit fails and stays inflight, and the caller
 abandons it and merges again from the first one's output under a newer
 instant, since an instant may only merge from a base file older than itself.
 This check is narrower than Java's OCC conflict resolution: it compares base
-files only.
+files and replaced file groups only.
 
 Tables whose metadata table holds `record_index`, `column_stats`, or
 `partition_stats` are refused, since the commit does not derive keys or

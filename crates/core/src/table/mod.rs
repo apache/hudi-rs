@@ -2615,12 +2615,15 @@ impl Table {
     /// markers after. The operation is `INSERT` when every file group is new,
     /// and `UPSERT` otherwise. Fails, leaving the instant inflight, unless it
     /// is inflight, if a status belongs to another instant, if a file group's
-    /// statuses do not chain in flush order, or if a file group was merged
-    /// from a base file other than its latest completed one.
+    /// statuses do not chain in flush order, if two different statuses name
+    /// one file, or if a file group was merged from a base file other than
+    /// its latest completed one or was retired by a replacecommit. A repeated
+    /// status counts once.
     ///
     /// Call it once every handle of the instant has closed. A failure before
     /// the commit is stored keeps the staged files; complete the instant with
-    /// [`Self::recommit`].
+    /// [`Self::recommit`]. An empty commit also records `schema`, so pass the
+    /// table schema when abandoning an instant.
     pub async fn commit(
         &mut self,
         instant: &str,
@@ -2638,6 +2641,9 @@ impl Table {
     /// checkpointed for `instant`. An instant that already completed keeps
     /// its commit and has its markers deleted. Fails if a status's file does
     /// not exist.
+    ///
+    /// The table lock is in-process, so recommit an instant only once the
+    /// writer that started it has stopped.
     pub async fn recommit(
         &mut self,
         instant: &str,
