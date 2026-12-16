@@ -1307,6 +1307,26 @@ mod v9_tables {
             Ok(())
         }
 
+        /// For `DATE_STRING` the source column is a string the row filter compares
+        /// lexically, so a literal in another spelling must not prune by instant:
+        /// `"2024-01-15T10:30:00.000Z"` sorts after `"2024-01-15 11:00:00"` (`'T'` > `' '`),
+        /// so the TXN-001 debit matches although its instant is earlier. TXN-001 has two rows.
+        #[tokio::test]
+        async fn test_timebasedkeygen_nonhivestyle_other_spelling_does_not_prune() -> Result<()> {
+            let base_url = SampleTable::V9TimebasedkeygenNonhivestyle.url_to_cow();
+            let hudi_table = open_table(base_url.path()).await?;
+
+            let opts = ReadOptions::new().with_filters([("ts_str", ">", "2024-01-15 11:00:00")])?;
+            let records = hudi_table.read(&opts).await?;
+            let mut ids: Vec<String> = txn_rows(&records).into_iter().map(|r| r.0).collect();
+            ids.sort();
+            assert_eq!(
+                ids,
+                vec!["TXN-001", "TXN-001", "TXN-003", "TXN-004", "TXN-005"]
+            );
+            Ok(())
+        }
+
         #[tokio::test]
         async fn test_timebasedkeygen_unixtimestamp_cow_snapshot() -> Result<()> {
             let base_url = SampleTable::V9TimebasedkeygenUnixtimestamp.url_to_cow();
@@ -4017,9 +4037,8 @@ mod hive_style_keygen_partition_pruning {
     }
 
     /// `output.dateformat` of `yyyy/MM/dd/HH` produces ONE hive prefix followed by nested
-    /// directories, i.e. `ts_str=2024/03/01/08`. The reader previously invented a column
-    /// name per format token and produced `year=2024/month=03/day=01/hour=08`, which no
-    /// writer emits.
+    /// directories, i.e. `ts_str=2024/03/01/08`: the declared field once, over the whole
+    /// formatted value, and no column name derived from the format tokens.
     #[tokio::test]
     async fn hour_granularity_keeps_one_hive_prefix_over_nested_directories() -> Result<()> {
         let base_url = SampleTable::V6TimebasedkeygenHivestyleHour.url_to_cow();
@@ -4120,6 +4139,83 @@ mod hive_style_keygen_partition_pruning {
 
         // Rows 1 and 2 fall on 2024-03-01; row 3 is on 2024-03-02, whose partition is
         // retained by the widened bound but whose rows the row-level filter removes.
+        assert_eq!(got, vec![1, 2]);
+        Ok(())
+    }
+
+    /// The partition column here is a real TIMESTAMP, so the writer declared
+    /// `EPOCHMICROSECONDS`, which is what Spark hands its key generator. A filter literal
+    /// is never spelled that way by a query; before the reader parsed a literal by its own
+    /// spelling, this read failed outright with
+    /// "Failed to parse epoch microseconds '2024-03-01T00:00:00Z'".
+    #[tokio::test]
+    async fn timestamp_column_prunes_on_a_datetime_literal() -> Result<()> {
+        let base_url = SampleTable::V9TimebasedkeygenHivestyleEpochmicros.url_to_cow();
+        let hudi_table = Table::new(base_url.path()).await?;
+
+        let all = hudi_table.get_file_slices(&ReadOptions::new()).await?;
+        assert_eq!(
+            partitions_of(&all),
+            vec![
+                "ts=2024-02-29",
+                "ts=2024-03-01",
+                "ts=2024-03-02",
+                "ts=2024-03-03",
+            ]
+        );
+
+        let opts = ReadOptions::new().with_filters([
+            ("ts", ">=", "2024-03-01T00:00:00Z"),
+            ("ts", "<", "2024-03-03T00:00:00Z"),
+        ])?;
+        assert_eq!(
+            partitions_of(&hudi_table.get_file_slices(&opts).await?),
+            vec!["ts=2024-03-01", "ts=2024-03-02"],
+            "the boundary day is retained by the widened bound and dropped by column stats"
+        );
+
+        // A bare date is a datetime literal too, naming midnight UTC.
+        let opts = ReadOptions::new()
+            .with_filters([("ts", ">=", "2024-03-02"), ("ts", "<", "2024-03-03")])?;
+        assert_eq!(
+            partitions_of(&hudi_table.get_file_slices(&opts).await?),
+            vec!["ts=2024-03-02"]
+        );
+
+        // The declared encoding is still honoured first: this is 2024-03-01T08:00:00Z.
+        let opts = ReadOptions::new().with_filters([("ts", "=", "1709280000000000")])?;
+        assert_eq!(
+            partitions_of(&hudi_table.get_file_slices(&opts).await?),
+            vec!["ts=2024-03-01"]
+        );
+
+        let opts = ReadOptions::new().with_filters([("ts", "=", "1900-01-01T00:00:00Z")])?;
+        assert!(hudi_table.get_file_slices(&opts).await?.is_empty());
+        Ok(())
+    }
+
+    /// Rows returned must agree with the partitions selected: the row-level filter parses
+    /// the same literal against the timestamp column and keeps exactly the matching rows.
+    #[tokio::test]
+    async fn timestamp_column_pruned_read_returns_exactly_the_matching_rows() -> Result<()> {
+        let base_url = SampleTable::V9TimebasedkeygenHivestyleEpochmicros.url_to_cow();
+        let hudi_table = Table::new(base_url.path()).await?;
+
+        let opts = ReadOptions::new().with_filters([
+            ("ts", ">=", "2024-03-01T00:00:00Z"),
+            ("ts", "<", "2024-03-02T00:00:00Z"),
+        ])?;
+        let records = hudi_table.read(&opts).await?;
+        let schema = records[0].schema();
+        let records = concat_batches(&schema, &records)?;
+        let ids = records
+            .column_by_name("id")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<arrow_array::Int32Array>()
+            .unwrap();
+        let mut got: Vec<i32> = (0..ids.len()).map(|i| ids.value(i)).collect();
+        got.sort();
         assert_eq!(got, vec![1, 2]);
         Ok(())
     }
