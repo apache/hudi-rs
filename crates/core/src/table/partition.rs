@@ -431,6 +431,33 @@ mod tests {
     }
 
     #[test]
+    fn numeric_custom_timestamp_does_not_prevent_region_pruning() {
+        let table_schema = Schema::new(vec![
+            Field::new("region", DataType::Utf8, false),
+            Field::new("ts", DataType::Int64, false),
+            Field::new("bucket", DataType::Int32, false),
+        ]);
+        let configs = HudiConfigs::new([
+            ("hoodie.table.partition.fields", "region:SIMPLE,ts:TIMESTAMP,bucket:SIMPLE"),
+            ("hoodie.table.keygenerator.class", "org.apache.hudi.keygen.CustomKeyGenerator"),
+            ("hoodie.datasource.write.hive_style_partitioning", "true"),
+        ]);
+        let names = vec!["region".to_string(), "ts".to_string(), "bucket".to_string()];
+        let schema = project_partition_schema(&table_schema, &names).unwrap();
+        let region = Filter::try_from(("region", "=", "eu")).unwrap();
+        let ts = Filter::try_from(("ts", "=", "1709251200000")).unwrap();
+        let pruner = PartitionPruner::new(&[region, ts.clone()], &schema, &configs).unwrap();
+
+        assert!(pruner.should_include("region=eu/ts=2024-03-01/bucket=1"));
+        assert!(!pruner.should_include("region=us/ts=2024-03-01/bucket=1"));
+        assert_eq!(pruner.unapplied_filters().len(), 1);
+        assert_eq!(pruner.unapplied_filters()[0].field, ts.field);
+        assert_eq!(schema.field(1).data_type(), &DataType::Utf8);
+        assert_eq!(schema.field(2).data_type(), &DataType::Int32);
+        assert_eq!(table_schema.field(1).data_type(), &DataType::Int64);
+    }
+
+    #[test]
     fn project_partition_schema_preserves_config_order() {
         let table_schema = Schema::new(vec![
             Field::new("id", DataType::Int32, false),
