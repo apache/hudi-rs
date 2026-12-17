@@ -122,7 +122,7 @@ pub(crate) async fn count_records(block: &LogBlock) -> Result<Option<u64>> {
 
 /// A command block is all header. One with content is a data block whose type is
 /// damaged, so reading past it would hide its records.
-fn check_command_block_is_empty(block: &LogBlock) -> Result<()> {
+pub(crate) fn check_command_block_is_empty(block: &LogBlock) -> Result<()> {
     match payload_length(block)? {
         0 => Ok(()),
         length => Err(CoreError::LogBlockError(format!(

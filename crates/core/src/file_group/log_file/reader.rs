@@ -28,11 +28,15 @@ use crate::file_group::log_file::log_block::{
     LogBlockContentLocation,
 };
 use crate::file_group::log_file::log_format::{LogFormatVersion, MAGIC};
-use crate::file_group::log_file::summary::{LogBlockSummary, count_records};
+use crate::file_group::log_file::summary::{
+    LogBlockSummary, check_command_block_is_empty, count_records,
+};
 use crate::storage::reader::LogBlockFetcher;
 use crate::storage::reader::StorageReader;
 use crate::storage::{RowFilterBuilder, Storage};
 use crate::timeline::selector::InstantRange;
+use arrow_array::{RecordBatch, UInt64Array};
+use arrow_select::take::take_record_batch;
 use std::collections::HashMap;
 use std::io::{self, Cursor};
 use std::sync::Arc;
@@ -239,6 +243,60 @@ impl LogFileReader {
                 footer: block.footer,
             });
         }
+    }
+
+    /// Decode the records of every data block in the file, at most `limit` rows.
+    ///
+    /// As with [`Self::read_block_summaries`], no block is dropped for its
+    /// instant. Each batch has the schema its block was written with. Blocks past
+    /// the limit are not read.
+    pub(crate) async fn read_data_batches(&mut self, limit: usize) -> Result<Vec<RecordBatch>> {
+        let decoder = Decoder::new(self.hudi_configs.clone()).with_hfile_as_records(true);
+        let fetcher = self.reader.block_fetcher();
+        let mut batches = Vec::new();
+        let mut remaining = limit;
+        while remaining > 0 {
+            let offset = self.reader.position();
+            let budget = ResidentBudget::new(u64::MAX);
+            let Some(mut block) = self
+                .read_next_block_metadata_only(&fetcher, &budget)
+                .await
+                .map_err(|e| error_at(&format!("block at offset {offset}"), e))?
+            else {
+                break;
+            };
+            if block.block_type == BlockType::Command {
+                check_command_block_is_empty(&block)
+                    .map_err(|e| error_at(&format!("block at offset {offset}"), e))?;
+            }
+            if !block.is_data_block() {
+                continue;
+            }
+            block
+                .load_content(&decoder)
+                .await
+                .map_err(|e| error_at(&format!("block at offset {offset}"), e))?;
+            let Some(records) = block.content.into_records() else {
+                continue;
+            };
+            for batch in records.data_batches {
+                if remaining == 0 {
+                    break;
+                }
+                if batch.num_rows() > remaining {
+                    // Copied, not sliced: a slice would keep the whole batch in
+                    // memory for the few rows it shows.
+                    let rows = UInt64Array::from_iter_values(0..remaining as u64);
+                    batches.push(take_record_batch(&batch, &rows)?);
+                    return Ok(batches);
+                }
+                remaining -= batch.num_rows();
+                if batch.num_rows() > 0 {
+                    batches.push(batch);
+                }
+            }
+        }
+        Ok(batches)
     }
 
     pub async fn read_all_blocks(&mut self, instant_range: &InstantRange) -> Result<Vec<LogBlock>> {

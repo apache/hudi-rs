@@ -282,6 +282,35 @@ class HudiFileGroupReader:
         """
         ...
 
+    def read_log_records(
+        self, log_file_paths: List[str], limit: Optional[int] = None
+    ) -> List["pyarrow.RecordBatch"]:
+        """
+        Read the records stored in the given log files, without merging them.
+
+        This shows what the files hold, not what a query returns: a key that was written
+        twice appears twice, and records are returned even if they were later deleted or
+        rolled back, or their commit did not complete. Delete, rollback and corrupt blocks
+        hold no records and are passed over; :meth:`read_log_blocks` lists them.
+
+        Parameters:
+            log_file_paths (List[str]): The paths of the log files, relative to the table's
+                base path. They are read in the given order.
+            limit (Optional[int]): The most records to return. ``None`` returns all of them,
+                held in memory, so set a limit for large files.
+
+        Returns:
+            List[pyarrow.RecordBatch]: The records in file order. Each batch has the columns
+                its block was written with. Batches can differ in schema, for example when
+                the table's schema changed between writes, or for partial updates, which
+                hold only the updated columns.
+
+        Raises:
+            HudiCoreError: If a file cannot be read, or a block that is not corrupt cannot
+                be parsed.
+        """
+        ...
+
     @property
     def is_metadata_table(self) -> bool:
         """

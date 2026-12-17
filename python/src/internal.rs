@@ -501,6 +501,23 @@ impl HudiFileGroupReader {
         Ok(blocks.into_iter().map(HudiLogBlock::from).collect())
     }
 
+    /// Reads the records stored in the given log files, without merging them.
+    #[pyo3(signature = (log_file_paths, limit=None))]
+    fn read_log_records(
+        &self,
+        log_file_paths: Vec<String>,
+        limit: Option<usize>,
+        py: Python,
+    ) -> PyResult<Vec<Py<PyAny>>> {
+        py.detach(|| {
+            rt().block_on(self.inner.read_log_records(log_file_paths, limit))
+                .map_err(PythonError::from)
+        })?
+        .iter()
+        .map(|batch| batch.to_pyarrow(py).map(|b| b.unbind()))
+        .collect()
+    }
+
     /// Whether this reader targets a metadata table (its base path ends with `.hoodie/metadata`).
     #[getter]
     fn is_metadata_table(&self) -> bool {
