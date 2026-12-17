@@ -138,7 +138,7 @@ fn check_decoded_rows(decoded: usize, stored: usize) -> Result<()> {
 
 /// The rows a parquet footer declares, once for the file and once per row group.
 /// The reader returns no rows at all when only the file's count is zero.
-fn parquet_row_count(metadata: &ParquetMetaData) -> Result<u64> {
+pub(crate) fn parquet_row_count(metadata: &ParquetMetaData) -> Result<u64> {
     let rows = metadata.file_metadata().num_rows();
     let in_groups = metadata
         .row_groups()
@@ -842,7 +842,7 @@ impl Decoder {
     }
 
     /// The delete records of a delete block's content, one struct per deleted key.
-    fn decode_delete_list(mut reader: impl Read) -> Result<StructArray> {
+    pub(crate) fn decode_delete_list(mut reader: impl Read) -> Result<StructArray> {
         // A V2 delete block holds Kryo-serialized DeleteRecord objects rather than
         // the Avro HoodieDeleteRecordList of V3, which this reader cannot decode.
         Decoder::validate_log_block_version(&mut reader, &[LogBlockVersion::V3], "delete")?;
@@ -2752,6 +2752,25 @@ mod tests {
             err.to_string().contains("holds 2 records but 1"),
             "got: {err}"
         );
+        Ok(())
+    }
+
+    /// Listing deleted keys does not depend on how their ordering values compare.
+    #[test]
+    fn test_decode_delete_list_allows_mixed_ordering_types() -> Result<()> {
+        let int_wrapper = AvroValue::Union(
+            2,
+            Box::new(AvroValue::Record(vec![(
+                "value".to_string(),
+                AvroValue::Int(1),
+            )])),
+        );
+        let bytes = delete_block_bytes(vec![
+            delete_record_with_ordering("k0", int_wrapper),
+            delete_record_with_ordering("k1", long_wrapper(2)),
+        ])?;
+        let records = Decoder::decode_delete_list(Cursor::new(bytes))?;
+        assert_eq!(records.len(), 2);
         Ok(())
     }
 

@@ -28,6 +28,7 @@ use crate::file_group::log_file::log_block::{
     LogBlockContentLocation,
 };
 use crate::file_group::log_file::log_format::{LogFormatVersion, MAGIC};
+use crate::file_group::log_file::summary::{LogBlockSummary, count_records};
 use crate::storage::reader::LogBlockFetcher;
 use crate::storage::reader::StorageReader;
 use crate::storage::{RowFilterBuilder, Storage};
@@ -100,6 +101,17 @@ impl std::fmt::Debug for LogFileReader {
             .field("row_filter", &self.row_filter.is_some())
             .field("reader_schema_json", &self.reader_schema_json.is_some())
             .finish_non_exhaustive()
+    }
+}
+
+/// Say where in the log files `error` happened. An I/O error keeps its variant
+/// and kind, so that a caller can still tell a read it may retry.
+pub(crate) fn error_at(place: &str, error: CoreError) -> CoreError {
+    match error {
+        CoreError::ReadLogFileError(e) => {
+            CoreError::ReadLogFileError(io::Error::new(e.kind(), format!("{place}: {e}")))
+        }
+        e => CoreError::LogBlockError(format!("{place}: {e}")),
     }
 }
 
@@ -192,6 +204,41 @@ impl LogFileReader {
             blocks.push(block);
         }
         Ok(blocks)
+    }
+
+    /// Describe every block in the file, corrupt and command blocks included.
+    ///
+    /// Blocks come in file order and none is dropped for its instant: whether the
+    /// commit that wrote a block completed is for the caller to decide. Open the
+    /// reader with [`Self::new_streaming`], so that the data of a block past the
+    /// fetch window is skipped instead of read.
+    pub(crate) async fn read_block_summaries(&mut self) -> Result<Vec<LogBlockSummary>> {
+        let fetcher = self.reader.block_fetcher();
+        let mut summaries = Vec::new();
+        loop {
+            let offset = self.reader.position();
+            // Each block is dropped before the next is read, so the content kept
+            // from the walk is never more than one fetch window.
+            let budget = ResidentBudget::new(u64::MAX);
+            let Some(block) = self
+                .read_next_block_metadata_only(&fetcher, &budget)
+                .await
+                .map_err(|e| error_at(&format!("block at offset {offset}"), e))?
+            else {
+                return Ok(summaries);
+            };
+            let record_count = count_records(&block)
+                .await
+                .map_err(|e| error_at(&format!("block at offset {offset}"), e))?;
+            summaries.push(LogBlockSummary {
+                block_type: block.block_type,
+                offset,
+                size: self.reader.position() - offset,
+                record_count,
+                header: block.header,
+                footer: block.footer,
+            });
+        }
     }
 
     pub async fn read_all_blocks(&mut self, instant_range: &InstantRange) -> Result<Vec<LogBlock>> {
@@ -1099,6 +1146,18 @@ mod tests {
             "a length disagreeing with the trailing pointer must be reported corrupt"
         );
         Ok(())
+    }
+
+    #[test]
+    fn test_error_at_keeps_the_kind_of_an_io_error() {
+        let timed_out = io::Error::new(io::ErrorKind::TimedOut, "slow");
+        match error_at("a.log", CoreError::ReadLogFileError(timed_out)) {
+            CoreError::ReadLogFileError(e) => {
+                assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+                assert_eq!(e.to_string(), "a.log: slow");
+            }
+            e => panic!("unexpected error: {e:?}"),
+        }
     }
 
     /// A file that ends inside a block's length, as one whose writer failed
