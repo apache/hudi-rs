@@ -941,7 +941,7 @@ async fn mor_delete_copies(
                 base_file: Some(base_basename),
                 log_files: Some(vec![log_name]),
                 prev_commit: Some(location.base_instant.clone()),
-                num_writes: Some(keys.len() as i64),
+                num_writes: Some(0),
                 num_deletes: Some(keys.len() as i64),
                 total_write_bytes: Some(size),
                 file_size_in_bytes: Some(size),

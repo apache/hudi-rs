@@ -27,6 +27,7 @@ use hudi_core::config::read::HudiReadConfig;
 use hudi_core::config::table::{HudiTableConfig, TableTypeValue};
 use hudi_core::error::CoreError;
 use hudi_core::index::{HoodieIndex, HoodieKey, SimpleIndex};
+use hudi_core::metadata::commit::HoodieCommitMetadata;
 use hudi_core::table::partition::PartitionPruner;
 use hudi_core::table::{QueryType, ReadOptions, Table, UpsertOptions};
 use tempfile::tempdir;
@@ -5202,6 +5203,51 @@ async fn test_delete_keys_in_wrong_partition_is_noop() {
         assert!(result.requested_time.is_none(), "{table_type:?}");
         assert_eq!(timelines_and_markers(dir.path()), before, "{table_type:?}");
     }
+}
+
+#[tokio::test]
+async fn test_mor_delete_keys_write_stats_count_deletes_not_writes() {
+    let dir = tempdir().unwrap();
+    let mut table = Table::create(dir.path().to_str().unwrap())
+        .with_table_name("trips")
+        .with_table_type(TableTypeValue::MergeOnRead)
+        .with_record_key_fields(["id"])
+        .with_metadata_table_enabled(false)
+        .create()
+        .await
+        .unwrap();
+    table
+        .upsert([batch(vec![("a", 1), ("b", 2)])])
+        .await
+        .unwrap();
+
+    let deleted = table
+        .delete_keys([HoodieKey {
+            record_key: "a".to_string(),
+            partition_path: String::new(),
+        }])
+        .await
+        .unwrap();
+    assert_eq!((deleted.num_writes, deleted.num_deletes), (0, 1));
+
+    let instant = deleted.requested_time.as_deref().unwrap();
+    let completion = deleted.completion_time.as_deref().unwrap();
+    let commit = dir.path().join(format!(
+        ".hoodie/timeline/{instant}_{completion}.deltacommit"
+    ));
+    let bytes = std::fs::read(commit).unwrap();
+    let metadata = if bytes.starts_with(b"Obj\x01") {
+        HoodieCommitMetadata::from_avro_bytes(&bytes).unwrap()
+    } else {
+        HoodieCommitMetadata::from_json_bytes(&bytes).unwrap()
+    };
+    let (num_writes, num_deletes) = metadata
+        .iter_write_stats()
+        .map(|(_, stat)| (stat.num_writes.unwrap_or(0), stat.num_deletes.unwrap_or(0)))
+        .fold((0, 0), |(writes, deletes), (write, delete)| {
+            (writes + write, deletes + delete)
+        });
+    assert_eq!((num_writes, num_deletes), (0, 1));
 }
 
 /// A key a non-global index stored in two partitions is deleted from each
