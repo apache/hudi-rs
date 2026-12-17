@@ -4189,6 +4189,13 @@ mod schema_on_read_evolution {
                     .await,
                 "metadata table files partition",
             );
+            // A reader the table hands out reads the same files by name.
+            assert_rename_refused(
+                hudi_table
+                    .create_file_group_reader_with_options(None, std::iter::empty::<(&str, &str)>())
+                    .await,
+                "file group reader",
+            );
         }
         Ok(())
     }
