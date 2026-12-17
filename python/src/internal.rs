@@ -45,6 +45,8 @@ use hudi::error::CoreError;
 use hudi::error::Result as HudiResult;
 use hudi::file_group::FileGroup;
 use hudi::file_group::file_slice::FileSlice;
+use hudi::file_group::log_file::BlockMetadataKey;
+use hudi::file_group::log_file::summary::LogBlockSummary;
 use hudi::file_group::reader::FileGroupReader;
 use hudi::storage::util::join_path_segments;
 use hudi::table::CompactionResult;
@@ -490,10 +492,72 @@ impl HudiFileGroupReader {
         Ok(HudiRecordBatchStream::from_stream(stream))
     }
 
+    /// Describes the blocks of one log file, without decoding its data records.
+    fn read_log_blocks(&self, log_file_path: &str, py: Python) -> PyResult<Vec<HudiLogBlock>> {
+        let blocks = py.detach(|| {
+            rt().block_on(self.inner.read_log_blocks(log_file_path))
+                .map_err(PythonError::from)
+        })?;
+        Ok(blocks.into_iter().map(HudiLogBlock::from).collect())
+    }
+
     /// Whether this reader targets a metadata table (its base path ends with `.hoodie/metadata`).
     #[getter]
     fn is_metadata_table(&self) -> bool {
         self.inner.is_metadata_table()
+    }
+}
+
+/// One block of a log file, as returned by `HudiFileGroupReader.read_log_blocks`.
+#[cfg(not(tarpaulin_include))]
+#[derive(Clone, Debug)]
+#[pyclass(from_py_object, get_all)]
+pub struct HudiLogBlock {
+    block_type: String,
+    instant_time: Option<String>,
+    target_instant_time: Option<String>,
+    record_count: Option<u64>,
+    header: HashMap<String, String>,
+    footer: HashMap<String, String>,
+    offset: u64,
+    size: u64,
+}
+
+#[cfg(not(tarpaulin_include))]
+#[pymethods]
+impl HudiLogBlock {
+    fn __repr__(&self) -> String {
+        let or_none = |value: Option<String>| value.unwrap_or_else(|| "None".to_string());
+        format!(
+            "HudiLogBlock(block_type={}, instant_time={}, record_count={}, offset={}, size={})",
+            self.block_type,
+            or_none(self.instant_time.clone()),
+            or_none(self.record_count.map(|count| count.to_string())),
+            self.offset,
+            self.size,
+        )
+    }
+}
+
+#[cfg(not(tarpaulin_include))]
+impl From<LogBlockSummary> for HudiLogBlock {
+    fn from(block: LogBlockSummary) -> Self {
+        let named = |metadata: HashMap<BlockMetadataKey, String>| {
+            metadata
+                .into_iter()
+                .map(|(key, value)| (key.java_name().to_string(), value))
+                .collect()
+        };
+        HudiLogBlock {
+            block_type: block.block_type.java_name().to_string(),
+            instant_time: block.instant_time().map(String::from),
+            target_instant_time: block.target_instant_time().map(String::from),
+            record_count: block.record_count,
+            header: named(block.header),
+            footer: named(block.footer),
+            offset: block.offset,
+            size: block.size,
+        }
     }
 }
 

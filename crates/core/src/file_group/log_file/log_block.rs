@@ -98,6 +98,22 @@ impl AsRef<str> for BlockType {
     }
 }
 
+impl BlockType {
+    /// The name of this block type in Hudi's Java `HoodieLogBlockType`.
+    #[must_use]
+    pub fn java_name(&self) -> &'static str {
+        match self {
+            BlockType::Command => "COMMAND_BLOCK",
+            BlockType::Delete => "DELETE_BLOCK",
+            BlockType::Corrupted => "CORRUPT_BLOCK",
+            BlockType::AvroData => "AVRO_DATA_BLOCK",
+            BlockType::HfileData => "HFILE_DATA_BLOCK",
+            BlockType::ParquetData => "PARQUET_DATA_BLOCK",
+            BlockType::CdcData => "CDC_DATA_BLOCK",
+        }
+    }
+}
+
 impl FromStr for BlockType {
     type Err = CoreError;
 
@@ -161,6 +177,26 @@ pub enum BlockMetadataKey {
     IsPartial = 7,
     /// Requires table version >= 8.
     BaseFileInstantTimeOfRecordPositions = 8,
+}
+
+impl BlockMetadataKey {
+    /// The name of this key in Hudi's Java `HeaderMetadataType`.
+    #[must_use]
+    pub fn java_name(&self) -> &'static str {
+        match self {
+            Self::InstantTime => "INSTANT_TIME",
+            Self::TargetInstantTime => "TARGET_INSTANT_TIME",
+            Self::Schema => "SCHEMA",
+            Self::CommandBlockType => "COMMAND_BLOCK_TYPE",
+            Self::CompactedBlockTimes => "COMPACTED_BLOCK_TIMES",
+            Self::RecordPositions => "RECORD_POSITIONS",
+            Self::BlockIdentifier => "BLOCK_IDENTIFIER",
+            Self::IsPartial => "IS_PARTIAL",
+            Self::BaseFileInstantTimeOfRecordPositions => {
+                "BASE_FILE_INSTANT_TIME_OF_RECORD_POSITIONS"
+            }
+        }
+    }
 }
 
 impl TryFrom<[u8; 4]> for BlockMetadataKey {
