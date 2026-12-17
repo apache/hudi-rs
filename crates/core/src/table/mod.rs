@@ -1322,7 +1322,8 @@ impl Table {
     ///   and latest respectively. `options.filters` drive partition pruning only;
     ///   data-column filters do not prune files at planning time.
     ///
-    /// Returns an empty vector when the table has no commits.
+    /// Slices are returned in (partition path, file id) order. Returns an empty
+    /// vector when the table has no commits.
     ///
     /// To bucket the result for parallel reads, use
     /// [`crate::util::collection::split_into_chunks`] or your engine's preferred
