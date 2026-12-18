@@ -322,7 +322,7 @@ A single-use iterator returned by streaming APIs. `for batch in stream:` or `nex
 | `HudiTimeline.get_instant_metadata_in_json(instant)`                                             | `str`                                                  |
 | `HudiTimeline.get_latest_commit_time()`                                                          | `str`                                                  |
 | `HudiTimeline.get_latest_avro_schema()` / `get_latest_schema()`                                  | `str` / `pyarrow.Schema`                               |
-| `HudiInstant` properties: `timestamp`, `action`, `state`, `epoch_mills`                          | read-only                                              |
+| `HudiInstant` properties: `requested_time`, `completion_time`, `action`, `state`, `epoch_millis` | read-only                                              |
 | `HudiFileSlice` attributes: `file_id`, `partition_path`, `base_instant_time`, `base_file_name`, `base_file_size`, `base_file_byte_size`, `log_file_names`, `log_file_sizes`, `num_records` | read-only |
 | `HudiFileSlice.base_file_relative_path()` / `log_files_relative_paths()`                         | `str` / `List[str]`                                    |
 | `HudiFileSlice.total_size_bytes()` / `has_log_files()`                                           | `int` / `bool`                                         |

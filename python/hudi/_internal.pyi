@@ -355,13 +355,35 @@ class HudiInstant:
     """
 
     @property
-    def timestamp(self) -> str:
+    def requested_time(self) -> str:
         """
         The instant time, i.e. when the action was requested, in the Hudi timeline format
         (``yyyyMMddHHmmssSSS`` or ``yyyyMMddHHmmss``).
 
         Returns:
-            str: The requested timestamp of the instant.
+            str: The requested time of the instant.
+        """
+        ...
+    @property
+    def completion_time(self) -> Optional[str]:
+        """
+        When the action completed, in the Hudi timeline format.
+
+        Returns:
+            Optional[str]: The completion time, or ``None`` when the instant is not completed or
+                the table's timeline records no completion times (table version 6).
+        """
+        ...
+    @property
+    def timestamp(self) -> str:
+        """
+        Deprecated alias of :attr:`requested_time`.
+
+        .. deprecated:: 0.8.0
+            Use :attr:`requested_time` instead.
+
+        Returns:
+            str: The requested time of the instant.
         """
         ...
     @property
@@ -384,10 +406,22 @@ class HudiInstant:
         """
         ...
     @property
+    def epoch_millis(self) -> int:
+        """
+        The requested time (:attr:`requested_time`) as milliseconds since the Unix epoch, reading
+        it in the table's timeline timezone (``hoodie.table.timeline.timezone``, UTC when unset).
+
+        Returns:
+            int: Milliseconds since the Unix epoch.
+        """
+        ...
+    @property
     def epoch_mills(self) -> int:
         """
-        The instant time (:attr:`timestamp`) as milliseconds since the Unix epoch, reading it in
-        the table's timeline timezone (``hoodie.table.timeline.timezone``, UTC when unset).
+        Deprecated alias of :attr:`epoch_millis`.
+
+        .. deprecated:: 0.8.0
+            Use :attr:`epoch_millis` instead.
 
         Returns:
             int: Milliseconds since the Unix epoch.

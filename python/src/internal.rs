@@ -645,8 +645,23 @@ pub struct HudiInstant {
 #[pymethods]
 impl HudiInstant {
     #[getter]
-    pub fn timestamp(&self) -> String {
+    pub fn requested_time(&self) -> String {
         self.inner.requested_time.to_string()
+    }
+
+    #[getter]
+    pub fn completion_time(&self) -> Option<String> {
+        self.inner.completion_time.clone()
+    }
+
+    /// Deprecated alias of `requested_time`.
+    #[getter]
+    pub fn timestamp(&self, py: Python) -> PyResult<String> {
+        warn_deprecated(
+            py,
+            c"HudiInstant.timestamp is deprecated; use requested_time",
+        )?;
+        Ok(self.requested_time())
     }
 
     #[getter]
@@ -660,8 +675,18 @@ impl HudiInstant {
     }
 
     #[getter]
-    pub fn epoch_mills(&self) -> i64 {
+    pub fn epoch_millis(&self) -> i64 {
         self.inner.epoch_millis
+    }
+
+    /// Deprecated alias of `epoch_millis`.
+    #[getter]
+    pub fn epoch_mills(&self, py: Python) -> PyResult<i64> {
+        warn_deprecated(
+            py,
+            c"HudiInstant.epoch_mills is deprecated; use epoch_millis",
+        )?;
+        Ok(self.epoch_millis())
     }
 }
 
