@@ -171,6 +171,45 @@ fn assert_batch_size_respected(
     assert_eq!(total_rows, expected_rows, "{context}: total rows");
 }
 
+/// A path without `.hoodie/hoodie.properties` holds no table; that is told
+/// apart from other storage errors so callers can create the table instead.
+#[tokio::test]
+async fn open_without_table_properties_is_table_not_found() {
+    let dir = tempfile::tempdir().unwrap();
+    for path in [dir.path().join("missing"), dir.path().to_path_buf()] {
+        let err = Table::new(path.to_str().unwrap()).await.unwrap_err();
+        assert!(
+            matches!(err, CoreError::TableNotFound(_)) && err.to_string().contains("no Hudi table"),
+            "{err}"
+        );
+    }
+}
+
+/// A table whose `hoodie.properties` is missing while its backup is present is
+/// mid table-config update, so it is not reported as a missing table.
+#[tokio::test]
+async fn open_with_only_table_properties_backup_is_not_table_not_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("t");
+    Table::create(base.to_str().unwrap())
+        .with_table_name("t")
+        .with_record_key_fields(["id"])
+        .create()
+        .await
+        .unwrap();
+    let hoodie = base.join(".hoodie");
+    std::fs::rename(
+        hoodie.join("hoodie.properties"),
+        hoodie.join("hoodie.properties.backup"),
+    )
+    .unwrap();
+    let err = Table::new(base.to_str().unwrap()).await.unwrap_err();
+    assert!(
+        matches!(err, CoreError::Storage(_)) && err.to_string().contains("hoodie.properties"),
+        "{err}"
+    );
+}
+
 /// Test helper module for v6 tables (pre-1.0 spec)
 mod v6_tables {
     use super::*;

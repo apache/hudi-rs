@@ -46,6 +46,7 @@ use hudi::error::Result as HudiResult;
 use hudi::file_group::FileGroup;
 use hudi::file_group::file_slice::FileSlice;
 use hudi::file_group::reader::FileGroupReader;
+use hudi::storage::error::StorageError;
 use hudi::storage::util::join_path_segments;
 use hudi::table::CompactionResult;
 use hudi::table::builder::TableBuilder;
@@ -63,13 +64,41 @@ use std::error::Error;
 type RecordBatchBoxStream = BoxStream<'static, HudiResult<RecordBatch>>;
 
 create_exception!(hudi._internal, HudiCoreError, PyException);
+create_exception!(hudi._internal, HudiTableNotFoundError, HudiCoreError);
+create_exception!(hudi._internal, HudiSchemaMismatchError, HudiCoreError);
+create_exception!(hudi._internal, HudiUnsupportedError, HudiCoreError);
+create_exception!(hudi._internal, HudiWriteConflictError, HudiCoreError);
+create_exception!(hudi._internal, HudiInvalidConfigError, HudiCoreError);
+create_exception!(hudi._internal, HudiStorageError, HudiCoreError);
 
 fn convert_to_py_err<I>(err: I) -> PyErr
 where
     I: Error,
 {
-    // TODO(xushiyan): match and map all sub types
     HudiCoreError::new_err(err.to_string())
+}
+
+/// Raises the [`HudiCoreError`] subclass for the kind of failure `err` is.
+///
+/// [`StorageError`] also carries Arrow, Parquet and column errors from decoding a file;
+/// those are not storage failures and keep the base class.
+fn core_error_to_py_err(err: CoreError) -> PyErr {
+    let message = err.to_string();
+    match err {
+        CoreError::TableNotFound(_) => HudiTableNotFoundError::new_err(message),
+        CoreError::Schema(_) => HudiSchemaMismatchError::new_err(message),
+        CoreError::Unsupported(_) => HudiUnsupportedError::new_err(message),
+        CoreError::WriteConflict(_) => HudiWriteConflictError::new_err(message),
+        CoreError::Config(_) => HudiInvalidConfigError::new_err(message),
+        CoreError::Storage(
+            StorageError::ObjectStoreError(_)
+            | StorageError::ObjectStorePathError(_)
+            | StorageError::ReaderError(_)
+            | StorageError::Creation(_)
+            | StorageError::AlreadyExists(..),
+        ) => HudiStorageError::new_err(message),
+        _ => HudiCoreError::new_err(message),
+    }
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -85,7 +114,7 @@ pub enum PythonError {
 impl From<PythonError> for PyErr {
     fn from(err: PythonError) -> PyErr {
         match err {
-            PythonError::HudiCore(err) => convert_to_py_err(err),
+            PythonError::HudiCore(err) => core_error_to_py_err(err),
             #[cfg(feature = "datafusion")]
             PythonError::DataFusionCore(err) => convert_to_py_err(err),
         }

@@ -504,6 +504,68 @@ fn arm_completion_put_fault(
     store
 }
 
+/// A write whose requested or inflight instant file already exists, as when
+/// another writer started the same instant, stops with a write conflict and
+/// leaves the table's rows as they were.
+#[tokio::test]
+async fn test_existing_instant_file_is_a_write_conflict() {
+    use crate::storage::fault::{FaultyPutStore, PutFault};
+    for (table_type, suffix) in [
+        (TableTypeValue::CopyOnWrite, ".inflight"),
+        (TableTypeValue::MergeOnRead, ".inflight"),
+        (TableTypeValue::CopyOnWrite, ".requested"),
+        (TableTypeValue::MergeOnRead, ".requested"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let mut table = Table::create(uri)
+            .with_table_name("t")
+            .with_table_type(table_type.clone())
+            .with_record_key_fields(["id"])
+            .with_partition_fields(["city"])
+            .with_ordering_fields(["ts"])
+            .create()
+            .await
+            .unwrap();
+        table
+            .append([batch(&[("a", "sf", 1, 10), ("b", "ny", 1, 20)])])
+            .await
+            .unwrap();
+
+        let storage = table.file_system_view.storage.clone();
+        let store = FaultyPutStore::new(
+            storage.object_store.clone(),
+            PutFault::LandedThenAlreadyExists,
+            move |path| {
+                let path = path.as_ref();
+                !path.contains(".hoodie/metadata/") && path.ends_with(suffix)
+            },
+        );
+        table.file_system_view.storage = crate::storage::Storage::new_with_object_store(
+            storage.base_url.as_ref().clone(),
+            store.clone(),
+            storage.hudi_configs.clone(),
+        );
+        let err = table
+            .upsert([batch(&[("a", "sf", 2, 11), ("c", "ny", 2, 30)])])
+            .await
+            .unwrap_err();
+        assert!(
+            !store.is_armed(),
+            "{table_type:?}: the {suffix} PUT was not hit"
+        );
+        assert!(
+            matches!(err, crate::error::CoreError::WriteConflict(_)),
+            "{table_type:?} {suffix}: {err}"
+        );
+        assert_eq!(
+            rows(&Table::new(uri).await.unwrap()).await,
+            2,
+            "{table_type:?} {suffix}"
+        );
+    }
+}
+
 /// A completion PUT that errors may still have stored the completed
 /// instant, so the files it references must survive the error; the
 /// instant is either durable or left pending for the next write's

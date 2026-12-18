@@ -113,6 +113,11 @@ pub enum CoreError {
     #[error("{0}")]
     TimestampParsingError(String),
 
+    /// No Hudi table exists at the base path: it has neither
+    /// `.hoodie/hoodie.properties` nor its backup.
+    #[error("Table not found: {0}")]
+    TableNotFound(String),
+
     /// The table, config, or operation is not supported.
     #[error("{0}")]
     Unsupported(String),
@@ -120,6 +125,11 @@ pub enum CoreError {
     /// A write was rejected or failed.
     #[error("Write error: {0}")]
     Write(String),
+
+    /// Another writer holds the instant this write needs, so the write stops
+    /// before committing; retrying starts it on a new instant.
+    #[error("Write conflict: {0}")]
+    WriteConflict(String),
 
     /// Bytes expected to be UTF-8 were not.
     #[error(transparent)]
