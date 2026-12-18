@@ -180,3 +180,11 @@ def test_file_slice_creation_instant_time_is_deprecated_alias(v8_trips_table):
     assert fs.base_instant_time
     with pytest.deprecated_call():
         assert fs.creation_instant_time == fs.base_instant_time
+
+
+def test_timeline_get_latest_commit_timestamp_is_deprecated_alias(v8_trips_table):
+    timeline = HudiTable(v8_trips_table).get_timeline()
+    latest = timeline.get_latest_commit_time()
+    assert latest
+    with pytest.deprecated_call():
+        assert timeline.get_latest_commit_timestamp() == latest

@@ -1211,7 +1211,7 @@ mod tests {
         assert!(handle.timeline.listed.pending.contains(&pending));
         let as_of = handle
             .timeline
-            .get_latest_commit_timestamp_as_option()
+            .get_latest_commit_time_as_option()
             .unwrap()
             .to_string();
         assert!(completes_later < as_of && clean_completes_later < as_of);

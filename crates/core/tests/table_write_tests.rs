@@ -4672,7 +4672,7 @@ async fn test_empty_record_key_rejected() {
         "{err}"
     );
     assert!(
-        table.timeline.get_latest_commit_timestamp().is_err(),
+        table.timeline.get_latest_commit_time().is_err(),
         "a rejected key must not leave a commit"
     );
 }

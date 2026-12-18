@@ -472,7 +472,7 @@ impl Table {
             Vec<crate::file_group::file_slice::FileSlice>,
         )>,
     > {
-        let Some(timestamp) = self.timeline.get_latest_commit_timestamp_as_option() else {
+        let Some(timestamp) = self.timeline.get_latest_commit_time_as_option() else {
             return Ok(None);
         };
 
@@ -2074,7 +2074,7 @@ mod tests {
             let (partition, c5_base) = at_c5[0].clone();
 
             writer.upsert([rows("sf", &[("a", 2)])]).await.unwrap();
-            let c6 = writer.timeline.get_latest_commit_timestamp().unwrap();
+            let c6 = writer.timeline.get_latest_commit_time().unwrap();
             let fresh = planned(&Table::new(dir.path().to_str().unwrap()).await.unwrap()).await;
             assert_eq!(fresh.len(), 1);
             assert_ne!(fresh[0].1, c5_base, "c6 must rewrite the file group");
@@ -2478,7 +2478,7 @@ mod tests {
             // it archived.
             let mut writer = Table::new(path).await.unwrap();
             writer.append([rows("la", &[("d", 4)])]).await.unwrap();
-            let latest = writer.timeline.get_latest_commit_timestamp().unwrap();
+            let latest = writer.timeline.get_latest_commit_time().unwrap();
             archive_metadata_instants_before(dir.path(), &latest);
 
             assert_eq!(planned(&handle).await, at_c5);
@@ -2541,7 +2541,7 @@ mod tests {
                 let mut writer = Table::new_with_options(path, [(MAX_DELTA_COMMITS, "1")])
                     .await
                     .unwrap();
-                let c5 = writer.timeline.get_latest_commit_timestamp().unwrap();
+                let c5 = writer.timeline.get_latest_commit_time().unwrap();
                 // Compacts the metadata table after the commit completes.
                 writer.upsert([rows("sf", &[("a", 2)])]).await.unwrap();
                 archive_metadata_instants_before(dir.path(), &c5);

@@ -926,13 +926,28 @@ class HudiTimeline:
             str: The commit metadata as a JSON string.
         """
         ...
-    def get_latest_commit_timestamp(self) -> str:
+    def get_latest_commit_time(self) -> str:
         """
-        Returns the instant time of the latest completed commit, delta commit, or replace
+        Returns the requested time of the latest completed commit, delta commit, or replace
         commit. Raises ``HudiCoreError`` if the table has no completed commit.
 
+        The latest commit is the one with the greatest requested time. On table version 8 and
+        above, commits can complete out of requested order, so this can differ from the latest
+        completion time.
+
         Returns:
-            str: The instant time in the Hudi timeline format.
+            str: The requested time in the Hudi timeline format.
+        """
+        ...
+    def get_latest_commit_timestamp(self) -> str:
+        """
+        Deprecated alias of :meth:`get_latest_commit_time`.
+
+        .. deprecated:: 0.8.0
+            Use :meth:`get_latest_commit_time` instead.
+
+        Returns:
+            str: The requested time in the Hudi timeline format.
         """
         ...
     def get_latest_avro_schema(self) -> str:

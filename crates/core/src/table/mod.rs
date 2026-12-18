@@ -791,7 +791,7 @@ impl Table {
         self.cached_metadata_partition_files = listed;
         let Some(latest) = self
             .timeline
-            .get_latest_commit_timestamp_as_option()
+            .get_latest_commit_time_as_option()
             .map(str::to_string)
         else {
             return Ok(());
@@ -1641,7 +1641,7 @@ impl Table {
             || metadata_off
             || !self.is_metadata_table_enabled()
             || !is_record_index_enabled(self)
-            || self.timeline.get_latest_commit_timestamp_as_option() != Some(timestamp)
+            || self.timeline.get_latest_commit_time_as_option() != Some(timestamp)
         {
             return None;
         }
@@ -2332,7 +2332,7 @@ impl Table {
         }
         Ok(self
             .timeline
-            .get_latest_commit_timestamp_as_option()
+            .get_latest_commit_time_as_option()
             .map(|s| s.to_string()))
     }
 
@@ -2349,7 +2349,7 @@ impl Table {
         // completed strictly after the instant it was requested at.
         let Some(end) = options
             .end_timestamp()
-            .or_else(|| self.timeline.get_latest_completion_timestamp_as_option())
+            .or_else(|| self.timeline.get_latest_completion_time_as_option())
         else {
             return Ok(None);
         };
@@ -2582,7 +2582,7 @@ impl Table {
             return None;
         }
 
-        let latest_ts = self.timeline.get_latest_commit_timestamp().ok()?;
+        let latest_ts = self.timeline.get_latest_commit_time().ok()?;
         let estimator = self.get_or_init_estimator(&latest_ts).await?;
         let (estimated_total_byte_size, estimated_total_rows) = base_file_sizes
             .iter()
@@ -3625,7 +3625,7 @@ mod tests {
     async fn hudi_table_read_snapshot_and_as_of() {
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
         let hudi_table = Table::new(base_url.path()).await.unwrap();
-        let latest_timestamp = hudi_table.timeline.get_latest_commit_timestamp().unwrap();
+        let latest_timestamp = hudi_table.timeline.get_latest_commit_time().unwrap();
 
         let snapshot_batches = hudi_table.read(&ReadOptions::new()).await.unwrap();
         assert!(!snapshot_batches.is_empty());
@@ -4172,7 +4172,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let latest_ts = table.timeline.get_latest_commit_timestamp().unwrap();
+        let latest_ts = table.timeline.get_latest_commit_time().unwrap();
         assert!(table.get_or_init_estimator(&latest_ts).await.is_none());
     }
 
@@ -4187,7 +4187,7 @@ mod tests {
 
         // A later request should still be able to initialize and cache the estimator,
         // and the subsequent early-timestamp call must hit the same cached instance.
-        let latest_ts = table.timeline.get_latest_commit_timestamp().unwrap();
+        let latest_ts = table.timeline.get_latest_commit_time().unwrap();
         let initialized = table.get_or_init_estimator(&latest_ts).await.unwrap();
         let cached = table.get_or_init_estimator(early_ts).await.unwrap();
         assert!(std::ptr::eq(initialized, cached));
@@ -4244,7 +4244,7 @@ mod tests {
             .await
             .unwrap();
         table.append([batch("a")]).await.unwrap();
-        let latest_ts = table.timeline.get_latest_commit_timestamp().unwrap();
+        let latest_ts = table.timeline.get_latest_commit_time().unwrap();
         assert!(table.get_or_init_estimator(&latest_ts).await.is_some());
         let before = table.timeline.get_latest_commit_metadata().await.unwrap();
 
@@ -4325,7 +4325,7 @@ mod tests {
         other.append([id_value_batch("b")]).await.unwrap();
         table.completed_writes_before_listing = completed_writes();
         table.timeline.reload_completed_commits().await.unwrap();
-        let latest = table.timeline.get_latest_commit_timestamp().unwrap();
+        let latest = table.timeline.get_latest_commit_time().unwrap();
         table.reopen_metadata_table_if_behind();
         assert!(table.opened_metadata_table().is_none());
         assert!(table.write_in_progress());
@@ -4396,7 +4396,7 @@ mod tests {
 
         let mut table = starting.lock().await;
         table.timeline.reload_completed_commits().await.unwrap();
-        let latest = table.timeline.get_latest_commit_timestamp().unwrap();
+        let latest = table.timeline.get_latest_commit_time().unwrap();
         assert!(latest > compaction, "{latest} {compaction}");
         table.reopen_metadata_table_if_behind();
         assert!(table.opened_metadata_table().is_none());
@@ -4474,7 +4474,7 @@ mod tests {
     async fn test_sample_base_file_recorded_size() -> Result<()> {
         let base = SampleTable::V9TxnsNonpartMeta.path_to_cow();
         let table = Table::new(&base).await?;
-        let ts = table.timeline.get_latest_commit_timestamp()?;
+        let ts = table.timeline.get_latest_commit_time()?;
         let (path, size) = table.sample_base_file_path_at_or_before(&ts).await.unwrap();
         let on_disk = std::fs::metadata(std::path::Path::new(&base).join(&path))
             .unwrap()
@@ -6709,7 +6709,7 @@ mod tests {
             table: &Table,
             filters: &[Filter],
         ) -> Result<Vec<FileSlice>> {
-            let timestamp = table.timeline.get_latest_commit_timestamp()?;
+            let timestamp = table.timeline.get_latest_commit_time()?;
             let timeline_view = table.timeline.create_view_as_of(&timestamp).await?;
             let partition_schema = table.get_partition_schema().await?;
             let table_schema = table.get_schema_with_meta_fields().await?;

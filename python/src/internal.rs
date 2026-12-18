@@ -1686,14 +1686,23 @@ impl HudiTimeline {
         })
     }
 
-    pub fn get_latest_commit_timestamp(&self, py: Python) -> PyResult<String> {
+    pub fn get_latest_commit_time(&self, py: Python) -> PyResult<String> {
         py.detach(|| {
-            let commit_timestamp = self
+            let commit_time = self
                 .inner
-                .get_latest_commit_timestamp()
+                .get_latest_commit_time()
                 .map_err(PythonError::from)?;
-            Ok(commit_timestamp)
+            Ok(commit_time)
         })
+    }
+
+    /// Deprecated alias of `get_latest_commit_time`.
+    pub fn get_latest_commit_timestamp(&self, py: Python) -> PyResult<String> {
+        warn_deprecated(
+            py,
+            c"HudiTimeline.get_latest_commit_timestamp is deprecated; use get_latest_commit_time",
+        )?;
+        self.get_latest_commit_time(py)
     }
 
     pub fn get_latest_avro_schema(&self, py: Python) -> PyResult<String> {

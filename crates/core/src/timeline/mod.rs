@@ -544,34 +544,50 @@ impl Timeline {
         }
     }
 
-    pub(crate) fn get_latest_commit_timestamp_as_option(&self) -> Option<&str> {
+    pub(crate) fn get_latest_commit_time_as_option(&self) -> Option<&str> {
         self.completed_commits
             .iter()
             .next_back()
             .map(|instant| instant.requested_time.as_str())
     }
 
-    /// The greatest completion timestamp across completed commits — "everything
+    /// The greatest completion time across completed commits — "everything
     /// committed so far", expressed the way an incremental window is bounded.
     ///
     /// Not the completion time of the latest-*requested* commit: completion order
     /// need not follow requested order, so the maximum has to be taken over the
-    /// completion timestamps themselves. Falls back to the latest requested time
+    /// completion times themselves. Falls back to the latest requested time
     /// on timeline layout v1, which records no completion times.
-    pub(crate) fn get_latest_completion_timestamp_as_option(&self) -> Option<&str> {
+    pub(crate) fn get_latest_completion_time_as_option(&self) -> Option<&str> {
         self.completed_commits
             .iter()
             .filter_map(|instant| instant.completion_time.as_deref())
             .max()
-            .or_else(|| self.get_latest_commit_timestamp_as_option())
+            .or_else(|| self.get_latest_commit_time_as_option())
     }
 
-    /// Get the latest commit timestamp from the [Timeline].
+    /// Get the requested time of the latest completed commit on the [Timeline].
     ///
-    /// Only completed commits are considered.
-    pub fn get_latest_commit_timestamp(&self) -> Result<String> {
-        self.get_latest_commit_timestamp_as_option()
+    /// Only completed commits are considered, and the latest is the one with the
+    /// greatest requested time. On table version 8 and above, commits can complete
+    /// out of requested order, so this can differ from the latest completion time.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::TimelineNoCommit`] if the timeline has no completed commit.
+    pub fn get_latest_commit_time(&self) -> Result<String> {
+        self.get_latest_commit_time_as_option()
             .map_or_else(|| Err(CoreError::TimelineNoCommit), |t| Ok(t.to_string()))
+    }
+
+    /// Get the requested time of the latest completed commit on the [Timeline].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::TimelineNoCommit`] if the timeline has no completed commit.
+    #[deprecated(since = "0.8.0", note = "use `get_latest_commit_time` instead")]
+    pub fn get_latest_commit_timestamp(&self) -> Result<String> {
+        self.get_latest_commit_time()
     }
 
     /// Create a [TimelineView] as of the given timestamp.
@@ -1288,24 +1304,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_get_latest_commit_timestamp() {
+    async fn test_get_latest_commit_time() {
         let base_url = SampleTable::V8Nonpartitioned.url_to_cow();
         let timeline = create_test_timeline(base_url).await;
 
-        let timestamp = timeline.get_latest_commit_timestamp().unwrap();
+        let timestamp = timeline.get_latest_commit_time().unwrap();
         assert!(!timestamp.is_empty());
         // Should be in timeline timestamp format
         assert!(timestamp.len() >= 14);
     }
 
     #[tokio::test]
-    async fn test_get_latest_commit_timestamp_as_option() {
+    async fn test_get_latest_commit_time_as_option() {
         let base_url = SampleTable::V8Nonpartitioned.url_to_cow();
         let timeline = create_test_timeline(base_url).await;
 
-        let timestamp = timeline.get_latest_commit_timestamp_as_option();
+        let timestamp = timeline.get_latest_commit_time_as_option();
         assert!(timestamp.is_some());
         assert!(!timestamp.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    #[expect(deprecated)]
+    async fn test_get_latest_commit_timestamp_deprecated_alias_returns_latest_commit_time() {
+        let base_url = SampleTable::V8Nonpartitioned.url_to_cow();
+        let timeline = create_test_timeline(base_url).await;
+
+        assert_eq!(
+            timeline.get_latest_commit_timestamp().unwrap(),
+            timeline.get_latest_commit_time().unwrap()
+        );
     }
 
     /// On layout v2 a commit requested before the bound but completed after it
