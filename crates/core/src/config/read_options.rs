@@ -167,6 +167,10 @@ impl ReadOptions {
     /// operator or empty `IN`/`NOT IN` value list errors here rather than
     /// at read time. Schema-level validation (column existence, value
     /// castability) still happens at read time when the schema is known.
+    ///
+    /// An `IN`/`NOT IN` value is parsed as [`from_str_tuples`] describes, so its
+    /// items are trimmed; set [`Self::filters`] to filters built with
+    /// [`Filter::new`] to match values exactly.
     pub fn with_filters<I, S1, S2, S3>(mut self, filters: I) -> crate::Result<Self>
     where
         I: IntoIterator<Item = (S1, S2, S3)>,

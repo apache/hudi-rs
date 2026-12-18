@@ -23,8 +23,9 @@ Final state: 6 rows (riders A, C, D, E, G, I).
 """
 
 import pyarrow as pa
+import pytest
 
-from hudi import HudiReadOptions, HudiTable
+from hudi import HudiCoreError, HudiReadOptions, HudiTable
 
 
 def test_read_table_has_correct_schema(v8_trips_table):
@@ -214,3 +215,69 @@ def test_read_snapshot_stream_filters_apply_as_row_predicate(v8_trips_table):
     t = pa.Table.from_batches(batches)
     assert t.num_rows == 1
     assert t.column("rider").to_pylist() == ["rider-A"]
+
+
+KEYS = [" a", "a", "b ", "b", "c,d"]
+
+
+@pytest.fixture
+def spaced_keys_table(tmp_path) -> HudiTable:
+    table = HudiTable.create(str(tmp_path / "t"), record_key="id")
+    table.append(pa.table({"id": KEYS, "tag": KEYS}))
+    return table
+
+
+def _ids(table: HudiTable, filters) -> list:
+    batches = table.read(HudiReadOptions(filters=filters))
+    return sorted(id_ for batch in batches for id_ in batch.column("id").to_pylist())
+
+
+# "id" is the record key, so its IN filters also go through the record index;
+# "tag" holds the same values and is filtered by the row mask alone.
+@pytest.mark.parametrize("column", ["id", "tag"])
+@pytest.mark.parametrize(
+    "op, values, expected",
+    [
+        ("IN", [" a"], [" a"]),
+        ("IN", ["b "], ["b "]),
+        ("IN", ["c,d", "a"], ["a", "c,d"]),
+        ("IN", (" a", "b"), [" a", "b"]),
+        ("NOT IN", [" a", "c,d"], ["a", "b", "b "]),
+        ("NOT IN", ["b"], [" a", "a", "b ", "c,d"]),
+    ],
+)
+def test_in_filter_list_values_match_exactly(
+    spaced_keys_table, column, op, values, expected
+):
+    assert _ids(spaced_keys_table, [(column, op, values)]) == expected
+
+
+def test_in_filter_string_value_is_split_and_trimmed(spaced_keys_table):
+    assert _ids(spaced_keys_table, [("id", "IN", " a")]) == ["a"]
+    assert _ids(spaced_keys_table, [("id", "IN", "b , a")]) == ["a", "b"]
+    assert _ids(spaced_keys_table, [("id", "IN", "c\\,d")]) == ["c,d"]
+
+
+def test_in_filter_list_round_trips_through_options(spaced_keys_table):
+    options = HudiReadOptions(filters=[("id", "IN", [" a", "c,d"]), ("tag", "=", "x")])
+    assert options.filters == [("id", "IN", [" a", "c,d"]), ("tag", "=", "x")]
+    assert HudiReadOptions().with_filters(options.filters).filters == options.filters
+    assert '("id", "IN", [" a", "c,d"]), ("tag", "=", "x")' in repr(options)
+    # A string value reads back as the list it was parsed into.
+    assert HudiReadOptions(filters=[("id", "IN", " a,b ")]).filters == [
+        ("id", "IN", ["a", "b"])
+    ]
+
+
+def test_in_filter_list_rejects_bad_cardinality():
+    with pytest.raises(HudiCoreError, match="at least one value"):
+        HudiReadOptions(filters=[("id", "IN", [])])
+
+
+@pytest.mark.parametrize("op", ["=", "!=", "<", ">="])
+@pytest.mark.parametrize("value", [["a"], ["a", "b"]])
+def test_list_filter_value_is_rejected_for_single_value_operators(op, value):
+    with pytest.raises(HudiCoreError, match="only IN and NOT IN take a list"):
+        HudiReadOptions(filters=[("id", op, value)])
+    with pytest.raises(HudiCoreError, match="only IN and NOT IN take a list"):
+        HudiReadOptions().with_filters([("id", op, tuple(value))])
