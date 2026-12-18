@@ -76,7 +76,7 @@ class HudiReadOptions:
     """
     Options for all Hudi read APIs (snapshot, time-travel, incremental, eager and streaming).
 
-    Mirrors the Rust ``ReadOptions`` struct shape: only three stored attributes —
+    Mirrors the Rust ``ReadOptions`` struct shape, with only three stored attributes:
     ``filters``, ``projection``, ``hudi_options``. All other knobs (query type,
     timestamps, batch size) are set via the chainable ``with_*`` builders, which
     insert into ``hudi_options`` under the matching ``HudiReadConfig`` key.
@@ -326,7 +326,8 @@ class HudiFileSlice:
         Returns the relative path of the base file for this file slice.
 
         Returns:
-            str: The relative path of the base file.
+            str: The relative path of the base file, or an empty string when the
+                slice has no base file.
         """
         ...
     def log_files_relative_paths(self) -> List[str]:
