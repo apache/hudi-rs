@@ -31,7 +31,8 @@ use futures::stream::BoxStream;
 use std::collections::HashMap;
 use std::convert::From;
 use std::str::FromStr;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicPtr, Ordering};
 use tokio::runtime::Runtime;
 use tokio::sync::Mutex;
 
@@ -1773,15 +1774,50 @@ fn pascal_to_screaming_snake(input: &str) -> String {
 
 #[cfg(not(tarpaulin_include))]
 pub fn rt() -> &'static Runtime {
-    static TOKIO_RT: OnceLock<Runtime> = OnceLock::new();
-    TOKIO_RT.get_or_init(|| Runtime::new().expect("Failed to create a tokio runtime."))
+    static TOKIO_RT: AtomicPtr<ProcessRuntime> = AtomicPtr::new(std::ptr::null_mut());
+    runtime_for_process(&TOKIO_RT, std::process::id())
+}
+
+struct ProcessRuntime {
+    pid: u32,
+    runtime: Runtime,
+}
+
+/// The runtime in `slot` built by process `pid`. A runtime does not survive `fork`: the
+/// child has none of its worker threads (and on macOS none of its kqueue), so
+/// a forked child builds its own. The parent's runtime is leaked rather than
+/// dropped, since dropping it would join threads that do not exist in the child.
+/// A lock-free swap keeps a lock held by another parent thread at fork time from
+/// deadlocking the child.
+fn runtime_for_process(slot: &'static AtomicPtr<ProcessRuntime>, pid: u32) -> &'static Runtime {
+    loop {
+        let current = slot.load(Ordering::Acquire);
+        // SAFETY: a stored pointer comes from `Box::into_raw` and is never freed.
+        if let Some(existing) = unsafe { current.as_ref() }
+            && existing.pid == pid
+        {
+            return &existing.runtime;
+        }
+        let runtime = Runtime::new().expect("Failed to create a tokio runtime.");
+        let fresh = Box::into_raw(Box::new(ProcessRuntime { pid, runtime }));
+        match slot.compare_exchange(current, fresh, Ordering::AcqRel, Ordering::Acquire) {
+            // SAFETY: `fresh` is now stored, so it is never freed.
+            Ok(_) => return unsafe { &(*fresh).runtime },
+            Err(_) => {
+                // SAFETY: the swap failed, so `fresh` was never shared.
+                let lost = unsafe { Box::from_raw(fresh) };
+                lost.runtime.shutdown_background();
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        HudiWriteResult, has_sub_microsecond, is_unnamed_pandas_index, last_path_segment,
-        normalize_batch, pascal_to_screaming_snake, writable_field, writable_type,
+        HudiWriteResult, ProcessRuntime, has_sub_microsecond, is_unnamed_pandas_index,
+        last_path_segment, normalize_batch, pascal_to_screaming_snake, runtime_for_process,
+        writable_field, writable_type,
     };
     use arrow::array::{
         Array, ArrayRef, DictionaryArray, Int8Array, Int64Array, LargeListArray, LargeStringArray,
@@ -1793,6 +1829,21 @@ mod tests {
     use hudi::WriteResult;
     use std::collections::HashMap;
     use std::sync::Arc;
+    use std::sync::atomic::AtomicPtr;
+
+    #[test]
+    fn runtime_for_process_is_rebuilt_when_the_process_changes() {
+        // A slot of its own, so the binding's runtime and other tests cannot interfere.
+        static SLOT: AtomicPtr<ProcessRuntime> = AtomicPtr::new(std::ptr::null_mut());
+        let parent = runtime_for_process(&SLOT, 1);
+        assert!(std::ptr::eq(parent, runtime_for_process(&SLOT, 1)));
+
+        let child = runtime_for_process(&SLOT, 2);
+        assert!(!std::ptr::eq(parent, child));
+        assert!(std::ptr::eq(child, runtime_for_process(&SLOT, 2)));
+        let spawned = child.block_on(async { tokio::spawn(async { 7 }).await });
+        assert_eq!(spawned.unwrap(), 7);
+    }
 
     #[test]
     fn writable_field_rewrites_nested_types_and_keeps_names_and_metadata() {
