@@ -171,8 +171,12 @@ impl HudiReadOptions {
     }
 
     fn __repr__(&self) -> String {
+        let version = self
+            .inner
+            .as_of_version
+            .map_or_else(String::new, |v| format!(", as_of_version={v}"));
         format!(
-            "HudiReadOptions(filters={:?}, projection={:?}, hudi_options={:?})",
+            "HudiReadOptions(filters={:?}, projection={:?}, hudi_options={:?}{version})",
             self.filters(),
             self.inner.projection,
             self.inner.hudi_options,
@@ -212,6 +216,13 @@ impl HudiReadOptions {
     fn with_as_of_timestamp(&self, timestamp: &str) -> Self {
         Self {
             inner: self.inner.clone().with_as_of_timestamp(timestamp),
+        }
+    }
+
+    /// Sets the version a snapshot query reads as of.
+    fn with_as_of_version(&self, version: usize) -> Self {
+        Self {
+            inner: self.inner.clone().with_as_of_version(version),
         }
     }
 
@@ -289,6 +300,11 @@ impl HudiReadOptions {
     /// The as-of timestamp for snapshot/time-travel queries, if set.
     fn as_of_timestamp(&self) -> Option<String> {
         self.inner.as_of_timestamp().map(String::from)
+    }
+
+    /// The version a snapshot query reads as of, if set.
+    fn as_of_version(&self) -> Option<usize> {
+        self.inner.as_of_version
     }
 
     /// The start timestamp (exclusive) for incremental queries, if set.
@@ -761,6 +777,35 @@ impl HudiTable {
             let timeline = self.inner.get_timeline();
             HudiTimeline::from(timeline)
         })
+    }
+
+    #[pyo3(signature = (limit=None))]
+    fn history<'py>(&self, limit: Option<usize>, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        let entries = py.detach(|| {
+            rt().block_on(self.inner.get_history(limit))
+                .map_err(PythonError::from)
+        })?;
+        let dicts = entries
+            .into_iter()
+            .map(|entry| {
+                let dict = PyDict::new(py);
+                dict.set_item("version", entry.version)?;
+                dict.set_item("requested_time", entry.requested_time)?;
+                dict.set_item("completion_time", entry.completion_time)?;
+                dict.set_item("action", entry.action)?;
+                dict.set_item("operation_type", entry.operation_type)?;
+                dict.set_item("num_writes", entry.num_writes)?;
+                dict.set_item("num_inserts", entry.num_inserts)?;
+                dict.set_item("num_updates", entry.num_updates)?;
+                dict.set_item("num_deletes", entry.num_deletes)?;
+                dict.set_item("files_added", entry.files_added)?;
+                dict.set_item("files_updated", entry.files_updated)?;
+                dict.set_item("file_groups_replaced", entry.file_groups_replaced)?;
+                dict.set_item("bytes_written", entry.bytes_written)?;
+                Ok(dict)
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        PyList::new(py, dicts)
     }
 
     #[pyo3(signature = (options=None))]

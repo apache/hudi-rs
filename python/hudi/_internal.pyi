@@ -132,6 +132,32 @@ class HudiReadOptions:
         miss file versions the cleaner removed.
         """
         ...
+    def with_as_of_version(self, version: int) -> "HudiReadOptions":
+        """
+        Set the version a snapshot (time-travel) read reads as of.
+
+        Version ``n`` is the table after its ``n``-th completed commit, counting from 0 at
+        the first. Every commit counts, compactions and clustering included, as
+        :meth:`HudiTable.history` numbers them; each entry there carries its ``version``.
+        From table version 8, commits are numbered in the order they completed and the read
+        sees exactly the commits completed up to version ``n``'s, so a version keeps its
+        number and its rows until the table is restored or archived. On table version 6,
+        which records no completion times, commits are numbered in requested order and the
+        read is the one :meth:`with_as_of_timestamp` makes at the version's
+        ``requested_time``; a pending log compaction is not counted as pending there, and
+        renumbers the versions after it when it completes. The cleaner limits it as it
+        limits a read as of a timestamp; from table version 8 the read is also refused when
+        the cleaner may have removed the files from before a commit that was requested
+        before the version's commit and completed after it.
+
+        The read raises ``HudiCoreError`` when the version does not exist, when
+        ``as_of_timestamp`` is also set, when the table has archived commits (by default
+        once it has more than 30), since the commits before the active timeline then cannot
+        be counted, or, on table version 6, when the version's commit was requested after
+        an instant that is still pending; read as of a timestamp instead. Incremental
+        queries ignore it.
+        """
+        ...
     def with_start_timestamp(self, timestamp: str) -> "HudiReadOptions":
         """
         Set the exclusive start of an incremental read window. Stored under
@@ -175,6 +201,9 @@ class HudiReadOptions:
         ...
     def as_of_timestamp(self) -> Optional[str]:
         """The snapshot (time-travel) timestamp as stored, or ``None`` if unset."""
+        ...
+    def as_of_version(self) -> Optional[int]:
+        """The snapshot (time-travel) version, or ``None`` if unset."""
         ...
     def start_timestamp(self) -> Optional[str]:
         """The exclusive start of the incremental window as stored, or ``None`` if unset."""
@@ -505,6 +534,36 @@ class HudiTable:
 
         Returns:
             pyarrow.Schema: The schema used for partitioning the table.
+        """
+        ...
+    def history(self, limit: Optional[int] = None) -> List[Dict[str, Any]]:
+        """
+        The table's completed commits, newest version first, at most ``limit`` of them.
+
+        Every commit, deltacommit and replacecommit on the active timeline is listed,
+        compactions and clustering included, with totals over its commit metadata. Each
+        entry is a dict with these keys:
+
+        - ``version`` (Optional[int]): what :meth:`HudiReadOptions.with_as_of_version` takes
+          to read the table as of this commit; 0 is the first commit. ``None`` when the
+          table has archived commits, so versions cannot be counted, or, on table version
+          6, when the commit was requested after an instant that is still pending.
+        - ``requested_time`` (str): the commit's instant time; ``with_as_of_timestamp``
+          reads as of it.
+        - ``completion_time`` (Optional[str]): when it completed; ``None`` on tables whose
+          timeline records no completion times (before table version 8).
+        - ``action`` (str): ``commit``, ``deltacommit`` or ``replacecommit``.
+        - ``operation_type`` (Optional[str]): as Hudi records it, such as ``INSERT``,
+          ``UPSERT``, ``DELETE``, ``COMPACT`` or ``INSERT_OVERWRITE``.
+        - ``num_writes``, ``num_inserts``, ``num_updates``, ``num_deletes`` (int): rows
+          written, inserted, updated and deleted, from the write stats.
+        - ``files_added`` (int): files written for new file groups.
+        - ``files_updated`` (int): files written onto existing file groups.
+        - ``file_groups_replaced`` (int): file groups a replacecommit replaced.
+        - ``bytes_written`` (int): bytes written.
+
+        ``pyarrow.Table.from_pylist(table.history())`` turns it into a table.
+        Commits archived out of the active timeline are not listed.
         """
         ...
     def get_timeline(self) -> HudiTimeline:

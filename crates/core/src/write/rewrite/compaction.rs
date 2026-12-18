@@ -618,8 +618,15 @@ mod tests {
 
     /// `(id, city, ts, v, _hoodie_commit_time, _hoodie_file_name)` by id.
     async fn snapshot(table: &Table) -> Vec<(String, String, i64, i64, String, String)> {
+        snapshot_with(table, &ReadOptions::new()).await
+    }
+
+    async fn snapshot_with(
+        table: &Table,
+        options: &ReadOptions,
+    ) -> Vec<(String, String, i64, i64, String, String)> {
         let mut rows = Vec::new();
-        for batch in table.read(&ReadOptions::new()).await.unwrap() {
+        for batch in table.read(options).await.unwrap() {
             let strings = |name: &str| {
                 batch
                     .column_by_name(name)
@@ -1144,6 +1151,193 @@ mod tests {
         assert_eq!(slice.log_files.len(), 2);
         assert_eq!(
             data_only(&snapshot(&reader).await),
+            vec![
+                ("a".into(), "sf".into(), 3, 12),
+                ("b".into(), "sf".into(), 2, 21)
+            ]
+        );
+    }
+
+    /// `(id, city, ts, v)` of a read as of `version`, by id.
+    async fn as_of_version(table: &Table, version: usize) -> Vec<(String, String, i64, i64)> {
+        data_only(&snapshot_with(table, &ReadOptions::new().with_as_of_version(version)).await)
+    }
+
+    async fn history_times(table: &Table) -> Vec<(Option<usize>, String)> {
+        let history = table.get_history(None).await.unwrap();
+        history
+            .into_iter()
+            .map(|entry| (entry.version, entry.requested_time))
+            .collect()
+    }
+
+    /// Appends `a` and `b`, updates `a`, requests a compaction and updates `b`
+    /// while it is pending. Returns the compaction's requested time and plan,
+    /// and the second update's requested time.
+    async fn update_during_a_compaction(table: &mut Table) -> (String, Vec<FileSlice>, String) {
+        table
+            .append([batch(&[("a", "sf", 1, 10), ("b", "sf", 1, 20)])])
+            .await
+            .unwrap();
+        table.upsert([batch(&[("a", "sf", 2, 11)])]).await.unwrap();
+        let (compaction, slices) = request_compaction(table).await.unwrap().unwrap();
+        let during = table
+            .upsert([batch(&[("b", "sf", 2, 21)])])
+            .await
+            .unwrap()
+            .requested_time
+            .unwrap();
+        assert!(compaction < during);
+        (compaction, slices, during)
+    }
+
+    /// A compaction requested before a delta commit and completing after it,
+    /// as a background compaction does, takes the next version; the delta
+    /// commit's version keeps its number and its rows, read from the slice
+    /// before the compaction and the delta commit's log on the compaction's.
+    #[tokio::test]
+    async fn test_a_compaction_completing_late_takes_the_next_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut table = mor_table(dir.path(), &[]).await;
+        let (compaction, slices, during) = update_during_a_compaction(&mut table).await;
+        let rows = vec![
+            ("a".into(), "sf".into(), 2, 11),
+            ("b".into(), "sf".into(), 2, 21),
+        ];
+        assert_eq!(history_times(&table).await[0], (Some(2), during.clone()));
+        assert_eq!(as_of_version(&table, 2).await, rows);
+
+        execute_compaction(&mut table, &compaction, slices)
+            .await
+            .unwrap();
+        let reader = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+        assert_eq!(
+            history_times(&reader).await[..2],
+            [(Some(3), compaction), (Some(2), during)]
+        );
+        assert_eq!(as_of_version(&reader, 2).await, rows);
+        assert_eq!(as_of_version(&reader, 3).await, rows);
+    }
+
+    /// A clean that retains from the delta commit completed during a late
+    /// compaction keeps only the compaction's slice, so the delta commit's
+    /// version, which reads the slice before the compaction, is refused rather
+    /// than read without the rows the clean removed. hudi-rs writes no clean, so
+    /// the test writes the clean instant and deletes the slice as
+    /// `KEEP_LATEST_COMMITS` does.
+    #[tokio::test]
+    async fn test_a_version_whose_slice_a_clean_removed_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        // Listed from storage, a deleted file is left out of the plan.
+        let mut table = Table::create(dir.path().to_str().unwrap())
+            .with_table_name("t")
+            .with_table_type(TableTypeValue::MergeOnRead)
+            .with_record_key_fields(["id"])
+            .with_partition_fields(["city"])
+            .with_ordering_fields(["ts"])
+            .with_metadata_table_enabled(false)
+            .create()
+            .await
+            .unwrap();
+        let (compaction, slices, during) = update_during_a_compaction(&mut table).await;
+        execute_compaction(&mut table, &compaction, slices)
+            .await
+            .unwrap();
+
+        let latest = timeline_files(dir.path())
+            .iter()
+            .flat_map(|name| name.split(['_', '.']).next())
+            .max()
+            .unwrap()
+            .to_string();
+        let after = crate::timeline::instant::Instant::parse_datetime(&latest, "UTC").unwrap();
+        let at = |seconds| {
+            (after + chrono::TimeDelta::seconds(seconds))
+                .format("%Y%m%d%H%M%S%3f")
+                .to_string()
+        };
+        std::fs::write(
+            dir.path()
+                .join(".hoodie/timeline")
+                .join(format!("{}_{}.clean", at(1), at(2))),
+            crate::metadata::clean::tests::encode(&during),
+        )
+        .unwrap();
+        let partition = dir.path().join("city=sf");
+        for entry in std::fs::read_dir(&partition).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().to_string();
+            if !name.starts_with(".hoodie")
+                && !name.contains(&compaction)
+                && !name.contains(&during)
+            {
+                std::fs::remove_file(partition.join(name)).unwrap();
+            }
+        }
+
+        let reader = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+        match reader.read(&ReadOptions::new().with_as_of_version(2)).await {
+            Err(CoreError::InvalidValue(message)) => {
+                assert!(message.contains(&compaction), "{message}")
+            }
+            Ok(batches) => panic!(
+                "version 2 read {} of its 2 rows",
+                batches.iter().map(RecordBatch::num_rows).sum::<usize>()
+            ),
+            Err(e) => panic!("{e}"),
+        }
+        assert_eq!(
+            as_of_version(&reader, 3).await,
+            vec![
+                ("a".into(), "sf".into(), 2, 11),
+                ("b".into(), "sf".into(), 2, 21)
+            ]
+        );
+    }
+
+    /// A delta commit requested before another and completing after it takes
+    /// the later version, and the earlier version, read as of its completion,
+    /// does not see it.
+    #[tokio::test]
+    async fn test_a_version_leaves_out_a_commit_that_completed_after_it() {
+        let dir = tempfile::tempdir().unwrap();
+        // The unlocked delta commits write no metadata table entry, so file
+        // listing must come from storage.
+        let mut table = Table::create(dir.path().to_str().unwrap())
+            .with_table_name("t")
+            .with_table_type(TableTypeValue::MergeOnRead)
+            .with_record_key_fields(["id"])
+            .with_partition_fields(["city"])
+            .with_ordering_fields(["ts"])
+            .with_metadata_table_enabled(false)
+            .create()
+            .await
+            .unwrap();
+        table
+            .append([batch(&[("a", "sf", 1, 10), ("b", "sf", 1, 20)])])
+            .await
+            .unwrap();
+        let slice = latest_slices(&table).await.remove(0);
+        let late = start_delta_commit_unlocked(&table, &slice, batch(&[("a", "sf", 3, 12)])).await;
+        let early = start_delta_commit_unlocked(&table, &slice, batch(&[("b", "sf", 2, 21)])).await;
+        let (late_time, early_time) = (late.instant.clone(), early.instant.clone());
+        assert!(late_time < early_time);
+        finish_delta_commit_unlocked(&table, early).await;
+        let version_1 = vec![
+            ("a".into(), "sf".into(), 1, 10),
+            ("b".into(), "sf".into(), 2, 21),
+        ];
+        let reader = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+        assert_eq!(as_of_version(&reader, 1).await, version_1);
+
+        finish_delta_commit_unlocked(&table, late).await;
+        let reader = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+        assert_eq!(
+            history_times(&reader).await[..2],
+            [(Some(2), late_time), (Some(1), early_time)]
+        );
+        assert_eq!(as_of_version(&reader, 1).await, version_1);
+        assert_eq!(
+            as_of_version(&reader, 2).await,
             vec![
                 ("a".into(), "sf".into(), 3, 12),
                 ("b".into(), "sf".into(), 2, 21)
