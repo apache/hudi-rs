@@ -1320,18 +1320,17 @@ mod tests {
         let avro = std::fs::read(PathBuf::from(&avro_dir).join(&avro_name)).unwrap();
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().to_str().unwrap();
-        let rows = |bytes: Vec<u8>| {
+        let batches = |bytes: Vec<u8>| {
             std::fs::write(tmp.path().join(&avro_name), bytes).unwrap();
             async {
-                let batches = create_log_file_reader(dir, &avro_name)
+                create_log_file_reader(dir, &avro_name)
                     .await?
                     .read_data_batches(usize::MAX)
-                    .await?;
-                Ok::<_, CoreError>(batches.iter().map(RecordBatch::num_rows).sum::<usize>())
+                    .await
             }
         };
-        let expected = rows(avro.clone()).await?;
-        assert!(expected > 0);
+        let expected = batches(avro.clone()).await?;
+        assert!(expected.iter().map(RecordBatch::num_rows).sum::<usize>() > 0);
 
         // The delete block's content length sits right after its header.
         let mut reader = create_log_file_reader(&delete_dir, &delete_name).await?;
@@ -1343,7 +1342,7 @@ mod tests {
         let mut damaged = [delete, avro].concat();
         let length = u64::from_be_bytes(damaged[at..at + 8].try_into().unwrap());
         damaged[at..at + 8].copy_from_slice(&(length + 100).to_be_bytes());
-        assert_eq!(rows(damaged).await?, expected);
+        assert_eq!(batches(damaged).await?, expected);
         Ok(())
     }
 
