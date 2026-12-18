@@ -85,15 +85,14 @@ impl ResidentBudget {
     }
 }
 
-/// `None` for an error that damaged bytes cause, which a failed read of
-/// storage is not.
-fn damage_as_none<T>(result: Result<T>) -> Result<Option<T>> {
+/// `None` when the read ran out of file, as one that starts inside a block's
+/// content can. Any other error, a failed read of storage or a footer this
+/// reader cannot parse, is returned as it is.
+fn eof_as_none<T>(result: Result<T>) -> Result<Option<T>> {
     match result {
         Ok(value) => Ok(Some(value)),
-        Err(CoreError::ReadLogFileError(e)) if e.kind() != io::ErrorKind::UnexpectedEof => {
-            Err(CoreError::ReadLogFileError(e))
-        }
-        Err(_) => Ok(None),
+        Err(CoreError::ReadLogFileError(e)) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(None),
+        Err(e) => Err(e),
     }
 }
 
@@ -755,14 +754,13 @@ impl LogFileReader {
         };
         self.reader.seek_to(after_content);
         // A content length that ends short of the block puts the footer inside the
-        // content, so a footer that cannot be parsed is the same damage. A failed
-        // read of storage is still an error.
-        let footer = damage_as_none(
+        // content, where reading it can run out of file.
+        let footer = eof_as_none(
             self.read_block_metadata(BlockMetadataType::Footer, &format_version)
                 .await,
         )?;
         let ends_at_block_end = footer.is_some()
-            && damage_as_none(self.read_total_block_length(&format_version).await)?.is_some()
+            && eof_as_none(self.read_total_block_length(&format_version).await)?.is_some()
             && self.reader.position() == block_end;
         let Some(footer) = footer.filter(|_| ends_at_block_end) else {
             let kept = resident_content
@@ -1291,11 +1289,13 @@ mod tests {
         Ok(())
     }
 
-    /// A content length that disagrees with the block's own length makes the block
-    /// corrupt in the headers-only walk, which then goes on to the next block
-    /// instead of reading it as this one's content.
+    /// A content length that disagrees with the block's own length never lets the
+    /// headers-only walk read the next block as this one's content. Where the
+    /// footer it then points at still parses, the block is corrupt and the walk
+    /// goes on to the next one, giving back what the block had reserved of the
+    /// residency budget. Where that footer cannot be parsed, the walk fails.
     #[tokio::test]
-    async fn test_content_length_past_the_block_is_corrupt() -> Result<()> {
+    async fn test_content_length_that_disagrees_with_the_block_is_corrupt() -> Result<()> {
         let (avro_dir, avro_name) = get_valid_log_avro_data();
         let (rollback_dir, rollback_name) = get_valid_log_rollback();
         let avro = std::fs::read(PathBuf::from(&avro_dir).join(&avro_name)).unwrap();
@@ -1309,31 +1309,49 @@ mod tests {
             .collect();
         assert_eq!(at.len(), 1, "the fixture's content length is found once");
         let tmp = tempfile::tempdir().unwrap();
-        let walk = |bytes: &[u8]| {
-            std::fs::write(tmp.path().join(&avro_name), bytes).unwrap();
-            create_log_file_reader(tmp.path().to_str().unwrap(), &avro_name)
+        let file_budget = (avro.len() + rollback.len()) as u64;
+        let walk = |bytes: Vec<u8>| {
+            std::fs::write(tmp.path().join(&avro_name), &bytes).unwrap();
+            async {
+                let mut budget = file_budget;
+                let blocks = create_log_file_reader(tmp.path().to_str().unwrap(), &avro_name)
+                    .await?
+                    .read_all_blocks_metadata_only(&mut budget)
+                    .await?;
+                let kept: Vec<u64> = blocks
+                    .iter()
+                    .map(|b| b.resident_content.as_ref().map_or(0, |c| c.len() as u64))
+                    .collect();
+                let types: Vec<BlockType> = blocks.into_iter().map(|b| b.block_type).collect();
+                assert_eq!(budget, file_budget - kept.iter().sum::<u64>());
+                Ok::<_, CoreError>((types, kept))
+            }
         };
-        let types =
-            |blocks: Vec<LogBlock>| blocks.into_iter().map(|b| b.block_type).collect::<Vec<_>>();
 
         let intact = [avro.clone(), rollback].concat();
-        let blocks = walk(&intact)
-            .await?
-            .read_all_blocks_metadata_only_unbounded()
-            .await?;
-        assert_eq!(types(blocks), vec![BlockType::AvroData, BlockType::Command]);
-        for length in [0u64, 239, 241, 345] {
+        let (types, kept) = walk(intact.clone()).await?;
+        assert_eq!(types, vec![BlockType::AvroData, BlockType::Command]);
+        assert!(kept[0] > 0, "the intact data block is kept");
+        let damaged = |length: u64| {
             let mut damaged = intact.clone();
             damaged[at[0]..at[0] + 8].copy_from_slice(&length.to_be_bytes());
-            let blocks = walk(&damaged)
-                .await?
-                .read_all_blocks_metadata_only_unbounded()
-                .await?;
+            damaged
+        };
+        for length in [0u64, 239] {
+            assert!(
+                walk(damaged(length)).await.is_err(),
+                "content length {length}"
+            );
+        }
+        // 241 and 245 end inside the block, after the content was reserved.
+        for length in [241u64, 245, 345] {
+            let (types, kept_after) = walk(damaged(length)).await?;
             assert_eq!(
-                types(blocks),
+                types,
                 vec![BlockType::Corrupted, BlockType::Command],
                 "content length {length}"
             );
+            assert_eq!(kept_after, vec![0, kept[1]], "content length {length}");
         }
         Ok(())
     }
