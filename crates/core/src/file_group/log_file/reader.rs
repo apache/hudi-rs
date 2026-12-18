@@ -85,9 +85,9 @@ impl ResidentBudget {
     }
 }
 
-/// `None` when the read ran out of file, as one that starts inside a block's
-/// content can. Any other error, a failed read of storage or a footer this
-/// reader cannot parse, is returned as it is.
+/// `None` when the read ran out of file. Any other error, a failed read of
+/// storage or a footer this reader cannot parse, is returned as it is, so a
+/// footer key from a newer writer fails the read rather than dropping the block.
 fn eof_as_none<T>(result: Result<T>) -> Result<Option<T>> {
     match result {
         Ok(value) => Ok(Some(value)),
@@ -753,8 +753,9 @@ impl LogFileReader {
             None
         };
         self.reader.seek_to(after_content);
-        // A content length that ends short of the block puts the footer inside the
-        // content, where reading it can run out of file.
+        // A content length that disagrees with the block points the footer at other
+        // bytes. Where those parse, the block ends in the wrong place and is
+        // corrupt; where they do not, the read fails.
         let footer = eof_as_none(
             self.read_block_metadata(BlockMetadataType::Footer, &format_version)
                 .await,
@@ -1295,7 +1296,7 @@ mod tests {
     /// goes on to the next one, giving back what the block had reserved of the
     /// residency budget. Where that footer cannot be parsed, the walk fails.
     #[tokio::test]
-    async fn test_content_length_that_disagrees_with_the_block_is_corrupt() -> Result<()> {
+    async fn test_content_length_that_disagrees_with_the_block_is_not_read_through() -> Result<()> {
         let (avro_dir, avro_name) = get_valid_log_avro_data();
         let (rollback_dir, rollback_name) = get_valid_log_rollback();
         let avro = std::fs::read(PathBuf::from(&avro_dir).join(&avro_name)).unwrap();
@@ -1338,9 +1339,10 @@ mod tests {
             damaged
         };
         for length in [0u64, 239] {
+            let err = walk(damaged(length)).await.unwrap_err();
             assert!(
-                walk(damaged(length)).await.is_err(),
-                "content length {length}"
+                matches!(err, CoreError::Utf8Error(_) | CoreError::LogFormatError(_)),
+                "content length {length}: {err:?}"
             );
         }
         // 241 and 245 end inside the block, after the content was reserved.
