@@ -1388,7 +1388,16 @@ mod tests {
         let mut damaged = [delete, avro].concat();
         let length = u64::from_be_bytes(damaged[at..at + 8].try_into().unwrap());
         damaged[at..at + 8].copy_from_slice(&(length + 100).to_be_bytes());
-        assert_eq!(batches(damaged).await?, expected);
+        assert_eq!(batches(damaged.clone()).await?, expected);
+        std::fs::write(tmp.path().join(&avro_name), damaged).unwrap();
+        let types: Vec<BlockType> = create_log_file_reader(dir, &avro_name)
+            .await?
+            .read_block_summaries()
+            .await?
+            .into_iter()
+            .map(|summary| summary.block_type)
+            .collect();
+        assert_eq!(types, vec![BlockType::Corrupted, BlockType::AvroData]);
         Ok(())
     }
 
