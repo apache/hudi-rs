@@ -92,6 +92,12 @@ impl From<PythonError> for PyErr {
     }
 }
 
+/// Emits a `DeprecationWarning` attributed to the caller of the deprecated API.
+fn warn_deprecated(py: Python, message: &std::ffi::CStr) -> PyResult<()> {
+    let category = py.get_type::<pyo3::exceptions::PyDeprecationWarning>();
+    PyErr::warn(py, &category, message, 1)
+}
+
 /// Python wrapper around [`hudi::table::QueryType`].
 #[cfg(not(tarpaulin_include))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -506,7 +512,7 @@ pub struct HudiFileSlice {
     #[pyo3(get)]
     partition_path: String,
     #[pyo3(get)]
-    creation_instant_time: String,
+    base_instant_time: String,
     #[pyo3(get)]
     base_file_name: String,
     #[pyo3(get)]
@@ -525,6 +531,16 @@ pub struct HudiFileSlice {
 #[cfg(not(tarpaulin_include))]
 #[pymethods]
 impl HudiFileSlice {
+    /// Deprecated alias of `base_instant_time`.
+    #[getter]
+    fn creation_instant_time(&self, py: Python) -> PyResult<String> {
+        warn_deprecated(
+            py,
+            c"HudiFileSlice.creation_instant_time is deprecated; use base_instant_time",
+        )?;
+        Ok(self.base_instant_time.clone())
+    }
+
     fn base_file_relative_path(&self) -> String {
         join_path_segments(&self.partition_path, &self.base_file_name)
     }
@@ -580,7 +596,7 @@ impl From<&FileSlice> for HudiFileSlice {
     fn from(f: &FileSlice) -> Self {
         let file_id = f.file_id().to_string();
         let partition_path = f.partition_path.to_string();
-        let creation_instant_time = f.creation_instant_time().to_string();
+        let base_instant_time = f.base_instant_time().to_string();
         // A slice with no base file reports an empty name and zero sizes rather
         // than changing the shape of what Python already receives.
         let base_file_name = f
@@ -606,7 +622,7 @@ impl From<&FileSlice> for HudiFileSlice {
         HudiFileSlice {
             file_id,
             partition_path,
-            creation_instant_time,
+            base_instant_time,
             base_file_name,
             base_file_size,
             base_file_byte_size,
@@ -2089,7 +2105,7 @@ mod tests {
         super::HudiFileSlice {
             file_id: "fg-0".to_string(),
             partition_path: partition_path.to_string(),
-            creation_instant_time: "20240101000000000".to_string(),
+            base_instant_time: "20240101000000000".to_string(),
             base_file_name: "fg-0_0-1-1_20240101000000000.parquet".to_string(),
             base_file_size: 0,
             base_file_byte_size: 0,

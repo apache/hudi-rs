@@ -173,3 +173,10 @@ def test_read_options_hudi_options_plumbed_to_reader(v8_trips_table):
     # through without error.
     batches = table.read(options)
     assert isinstance(batches, list)
+
+
+def test_file_slice_creation_instant_time_is_deprecated_alias(v8_trips_table):
+    fs = HudiTable(v8_trips_table).get_file_slices()[0]
+    assert fs.base_instant_time
+    with pytest.deprecated_call():
+        assert fs.creation_instant_time == fs.base_instant_time

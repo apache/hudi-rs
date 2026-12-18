@@ -304,7 +304,7 @@ fn compaction_plan(slices: &[FileSlice]) -> CompactionPlan {
                 metrics.insert("TOTAL_LOG_FILES_SIZE".to_string(), size as f64);
             }
             CompactionOperation {
-                base_instant_time: Some(slice.creation_instant_time().to_string()),
+                base_instant_time: Some(slice.base_instant_time().to_string()),
                 delta_file_paths: Some(slice.log_files.iter().map(LogFile::file_name).collect()),
                 data_file_path: slice.base_file.as_ref().map(BaseFile::file_name),
                 file_id: Some(slice.file_id().to_string()),
@@ -422,7 +422,7 @@ async fn execute_compaction(
         let (marker, prev_commit) = match &base_path {
             Some(_) => (
                 Marker::merge(&slice.partition_path, &out_name),
-                slice.creation_instant_time().to_string(),
+                slice.base_instant_time().to_string(),
             ),
             None => (
                 Marker::create(&slice.partition_path, &out_name),
@@ -764,7 +764,7 @@ mod tests {
         assert_eq!(
             slices
                 .iter()
-                .filter(|s| s.creation_instant_time() == instant)
+                .filter(|s| s.base_instant_time() == instant)
                 .count(),
             2
         );
@@ -844,7 +844,7 @@ mod tests {
             .find(|s| s.partition_path == "city=sf")
             .unwrap();
         assert_eq!(
-            Some(sf.creation_instant_time()),
+            Some(sf.base_instant_time()),
             result.requested_time.as_deref()
         );
         assert_eq!(sf.log_files.len(), 1);
@@ -1021,7 +1021,7 @@ mod tests {
             path: Some(path),
             base_file: slice.base_file.as_ref().map(BaseFile::file_name),
             log_files: Some(vec![log_name]),
-            prev_commit: Some(slice.creation_instant_time().to_string()),
+            prev_commit: Some(slice.base_instant_time().to_string()),
             partition_path: Some(slice.partition_path.clone()),
             num_writes: Some(1),
             ..Default::default()
@@ -1140,7 +1140,7 @@ mod tests {
 
         let reader = Table::new(dir.path().to_str().unwrap()).await.unwrap();
         let slice = latest_slices(&reader).await.remove(0);
-        assert_eq!(slice.creation_instant_time(), instant);
+        assert_eq!(slice.base_instant_time(), instant);
         assert_eq!(slice.log_files.len(), 2);
         assert_eq!(
             data_only(&snapshot(&reader).await),

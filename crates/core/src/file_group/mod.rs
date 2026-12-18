@@ -256,7 +256,7 @@ impl FileGroup {
         }
 
         // No base file precedes this log file, so the slice it belongs to has
-        // none: inserts that went straight to a log file. Its creation instant
+        // none: inserts that went straight to a log file. Its base instant time
         // is the log file's own.
         self.file_slices.insert(
             log_timestamp.to_string(),
@@ -381,7 +381,7 @@ mod tests {
             "the slice must hold every log file"
         );
         assert_eq!(
-            slice.creation_instant_time(),
+            slice.base_instant_time(),
             instants[0].0,
             "the slice is created by the EARLIEST log file's instant"
         );
@@ -646,7 +646,7 @@ mod tests {
         let slice = fg2.get_file_slice_as_of("20250113230000010").unwrap();
         assert!(slice.base_file.is_none());
         assert_eq!(slice.file_id(), "file-id-0");
-        assert_eq!(slice.creation_instant_time(), "20250113230000010");
+        assert_eq!(slice.base_instant_time(), "20250113230000010");
         assert_eq!(slice.log_files.len(), 1);
     }
 
@@ -849,7 +849,7 @@ mod tests {
             "the log file precedes every base file"
         );
         assert_eq!(slice.file_id(), "file-id-0");
-        assert_eq!(slice.creation_instant_time(), "20240101120000000");
+        assert_eq!(slice.base_instant_time(), "20240101120000000");
         assert_eq!(slice.log_files.len(), 1);
     }
 }

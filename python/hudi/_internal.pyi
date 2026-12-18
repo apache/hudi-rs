@@ -278,7 +278,8 @@ class HudiFileSlice:
     Attributes:
         file_id (str): The id of the file group this file slice belongs to.
         partition_path (str): The path of the partition containing this file slice.
-        creation_instant_time (str): The creation instant time of this file slice.
+        base_instant_time (str): The base instant time of this file slice, the instant that
+            created it.
         base_file_name (str): The name of the base file.
         base_file_size (int): The on-disk size of the base file in bytes.
         base_file_byte_size (int): The in-memory size of the base file in bytes.
@@ -289,7 +290,7 @@ class HudiFileSlice:
 
     file_id: str
     partition_path: str
-    creation_instant_time: str
+    base_instant_time: str
     base_file_name: str
     base_file_size: int
     base_file_byte_size: int
@@ -297,6 +298,15 @@ class HudiFileSlice:
     log_file_sizes: List[int]
     num_records: int
 
+    @property
+    def creation_instant_time(self) -> str:
+        """
+        Deprecated alias of :attr:`base_instant_time`.
+
+        .. deprecated:: 0.8.0
+            Use :attr:`base_instant_time` instead.
+        """
+        ...
     def total_size_bytes(self) -> int:
         """Total on-disk size (base + log files) in bytes.
 
