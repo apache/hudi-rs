@@ -591,6 +591,7 @@ impl LogFileReader {
         if self.is_block_corrupted(magic_pos, block_length).await? {
             return Ok(Some(self.create_corrupted_block(magic_pos).await?));
         }
+        let block_end = Self::block_end(magic_pos, block_length)?;
 
         let format_version = self.read_log_format_version().await?;
         let block_type = self.read_block_type(&format_version).await?;
@@ -637,6 +638,11 @@ impl LogFileReader {
         let after_content = content_position
             .checked_add(content_length)
             .ok_or_else(|| CoreError::LogFormatError("Content length overflow".to_string()))?;
+        // The content length is not checked by `is_block_corrupted`, and one that
+        // runs past the block would read the next block as this one's content.
+        if after_content > block_end {
+            return Ok(Some(self.create_corrupted_block(magic_pos).await?));
+        }
         let resident_content = if self.reader.has_resident(content_position, after_content)
             && resident_budget.try_reserve(content_length)
         {
@@ -674,6 +680,9 @@ impl LogFileReader {
             .read_block_metadata(BlockMetadataType::Footer, &format_version)
             .await?;
         let _ = self.read_total_block_length(&format_version).await?;
+        if self.reader.position() != block_end {
+            return Ok(Some(self.create_corrupted_block(magic_pos).await?));
+        }
 
         let mut block = LogBlock::new(
             format_version,
@@ -1189,6 +1198,53 @@ mod tests {
                 .await?;
             let types: Vec<_> = headers_only.iter().map(|b| b.block_type.clone()).collect();
             assert_eq!(types, expected, "{bytes_after_magic} bytes after the magic");
+        }
+        Ok(())
+    }
+
+    /// A content length that disagrees with the block's own length makes the block
+    /// corrupt in the headers-only walk, which then goes on to the next block
+    /// instead of reading it as this one's content.
+    #[tokio::test]
+    async fn test_content_length_past_the_block_is_corrupt() -> Result<()> {
+        let (avro_dir, avro_name) = get_valid_log_avro_data();
+        let (rollback_dir, rollback_name) = get_valid_log_rollback();
+        let avro = std::fs::read(PathBuf::from(&avro_dir).join(&avro_name)).unwrap();
+        let rollback = std::fs::read(PathBuf::from(&rollback_dir).join(&rollback_name)).unwrap();
+        let content_length = 240u64.to_be_bytes();
+        let at: Vec<usize> = avro
+            .windows(8)
+            .enumerate()
+            .filter(|(_, window)| *window == content_length)
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(at.len(), 1, "the fixture's content length is found once");
+        let tmp = tempfile::tempdir().unwrap();
+        let walk = |bytes: &[u8]| {
+            std::fs::write(tmp.path().join(&avro_name), bytes).unwrap();
+            create_log_file_reader(tmp.path().to_str().unwrap(), &avro_name)
+        };
+        let types =
+            |blocks: Vec<LogBlock>| blocks.into_iter().map(|b| b.block_type).collect::<Vec<_>>();
+
+        let intact = [avro.clone(), rollback].concat();
+        let blocks = walk(&intact)
+            .await?
+            .read_all_blocks_metadata_only_unbounded()
+            .await?;
+        assert_eq!(types(blocks), vec![BlockType::AvroData, BlockType::Command]);
+        for length in [241u64, 345] {
+            let mut damaged = intact.clone();
+            damaged[at[0]..at[0] + 8].copy_from_slice(&length.to_be_bytes());
+            let blocks = walk(&damaged)
+                .await?
+                .read_all_blocks_metadata_only_unbounded()
+                .await?;
+            assert_eq!(
+                types(blocks),
+                vec![BlockType::Corrupted, BlockType::Command],
+                "content length {length}"
+            );
         }
         Ok(())
     }
