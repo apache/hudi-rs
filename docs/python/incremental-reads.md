@@ -1,0 +1,123 @@
+<!--
+  ~ Licensed to the Apache Software Foundation (ASF) under one
+  ~ or more contributor license agreements.  See the NOTICE file
+  ~ distributed with this work for additional information
+  ~ regarding copyright ownership.  The ASF licenses this file
+  ~ to you under the Apache License, Version 2.0 (the
+  ~ "License"); you may not use this file except in compliance
+  ~ with the License.  You may obtain a copy of the License at
+  ~
+  ~   http://www.apache.org/licenses/LICENSE-2.0
+  ~
+  ~ Unless required by applicable law or agreed to in writing,
+  ~ software distributed under the License is distributed on an
+  ~ "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+  ~ KIND, either express or implied.  See the License for the
+  ~ specific language governing permissions and limitations
+  ~ under the License.
+-->
+
+# Incremental reads
+
+An incremental read returns the rows written by the commits in a window
+`(start, end]`: the start is exclusive, the end inclusive, and the end defaults to everything
+committed so far. Use it to process only what changed since the last run.
+
+```python
+import tempfile
+
+import pyarrow as pa
+from hudi import HudiQueryType, HudiReadOptions, HudiTable
+
+def changes(table, start, end=None):
+    options = HudiReadOptions().with_query_type(HudiQueryType.Incremental).with_start_timestamp(start)
+    if end is not None:
+        options = options.with_end_timestamp(end)
+    batches = table.read(options)
+    if not batches:
+        return []
+    return sorted(pa.Table.from_batches(batches).select(["id", "v"]).to_pylist(), key=lambda r: r["id"])
+
+table = HudiTable.create(f"{tempfile.mkdtemp()}/t", record_key="id", ordering_fields="v")
+first = table.append(pa.table({"id": ["a", "b"], "v": [1, 1]}))
+second = table.upsert(pa.table({"id": ["a", "c"], "v": [2, 2]}))
+third = table.upsert(pa.table({"id": ["d"], "v": [3]}))
+
+print(changes(table, first.completion_time))
+print(changes(table, first.completion_time, second.completion_time))
+print(changes(table, third.completion_time))
+```
+
+```text
+[{'id': 'a', 'v': 2}, {'id': 'c', 'v': 2}, {'id': 'd', 'v': 3}]
+[{'id': 'a', 'v': 2}, {'id': 'c', 'v': 2}]
+[]
+```
+
+## Completion time, not requested time
+
+On table version 8 and later (every table hudi-rs creates), the window bounds each commit's
+**completion** time. Start from a write result's `completion_time` to read the commits after
+that write. Passing its `requested_time` instead also returns the write itself, since the write
+completed after it was requested. On version 6 tables, which record no completion times, the
+window bounds requested times and `completion_time` is `None`.
+
+The bounds accept the same formats as [time travel](time-travel.md#timestamp-formats).
+
+## What a window returns
+
+- Each row changed in the window, once, in its latest state as of the end of the window. A key
+  updated three times in the window comes back once.
+- Rows deleted in the window are not returned, and nothing marks them as deleted.
+- Rows whose last change is outside the window are not returned.
+- A [compaction](maintenance.md#compact-a-merge-on-read-table) keeps each row's commit time, so
+  it adds nothing to incremental reads.
+
+Incremental reads support `filters` (partition filters prune partitions) and `projection`;
+`read_stream` does not take the incremental query type yet.
+
+## Checkpoint a consumer
+
+A consumer stores the end of the window it processed and starts the next read there. Fix the
+end before reading, so the stored checkpoint is exactly the window that was read:
+
+```python
+import time
+from datetime import datetime, timedelta
+
+def consume(base_uri, checkpoint, lag=timedelta(seconds=5)):
+    table = HudiTable(base_uri)  # a new handle sees the commits made since the last run
+    # A commit's completion time is minted just before its completed instant is stored, so end
+    # the window a little in the past rather than at the current time.
+    end = (datetime.now() - lag).strftime("%Y%m%d%H%M%S%f")[:17]
+    return changes(table, checkpoint, end), end
+
+time.sleep(1.5)
+rows, checkpoint = consume(table.base_url, first.completion_time, lag=timedelta(seconds=1))
+print(rows)
+rows, checkpoint = consume(table.base_url, checkpoint, lag=timedelta(seconds=1))
+print(rows)
+```
+
+```text
+[{'id': 'a', 'v': 2}, {'id': 'c', 'v': 2}, {'id': 'd', 'v': 3}]
+[]
+```
+
+The end above is in local time, matching the `LOCAL` timeline time zone hudi-rs gives new
+tables; for a table whose `HudiTable.timezone` is `utc` (`hoodie.table.timeline.timezone`),
+take the time in UTC. The first checkpoint can be the `completion_time` of the write the
+consumer starts after, or `"0"` to start from the beginning of the active timeline.
+
+The Python timeline exposes each instant's requested time only (`HudiInstant.timestamp`),
+not its completion time, so a consumer cannot take its checkpoint from the timeline; use an
+end bound you choose, as above, or the `completion_time` of a write result.
+
+## Limits
+
+- The window covers commits on the active timeline only. Commits archived after the timeline
+  passes `hoodie.keep.max.commits` (30 by default) are skipped even when they are inside the
+  window, so a consumer must read at least once every `hoodie.keep.min.commits` (20) commits,
+  or raise both bounds. See [timeline archival](maintenance.md#timeline-archival).
+- A table written without meta fields (`hoodie.populate.meta.fields=false`) refuses incremental
+  reads, since its rows carry no commit time.
