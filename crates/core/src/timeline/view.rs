@@ -176,26 +176,26 @@ impl TimelineView {
 }
 
 impl CompletionTimeView for TimelineView {
-    fn get_completion_time(&self, request_timestamp: &str) -> Option<&str> {
+    fn get_completion_time(&self, requested_time: &str) -> Option<&str> {
         self.request_to_completion
-            .get(request_timestamp)
+            .get(requested_time)
             .map(|s| s.as_str())
     }
 
-    fn is_committed(&self, request_timestamp: &str) -> bool {
-        if self.completed_requests.contains(request_timestamp) {
+    fn is_committed(&self, requested_time: &str) -> bool {
+        if self.completed_requests.contains(requested_time) {
             return true;
         }
         // Below where the active timeline starts, so archived — and archival only
         // moves completed instants, and never past the oldest pending one.
         match &self.earliest_active_instant {
-            Some(boundary) => request_timestamp < boundary.as_str(),
+            Some(boundary) => requested_time < boundary.as_str(),
             None => false,
         }
     }
 
-    fn is_pending_compaction(&self, request_timestamp: &str) -> bool {
-        self.pending_compactions.contains(request_timestamp)
+    fn is_pending_compaction(&self, requested_time: &str) -> bool {
+        self.pending_compactions.contains(requested_time)
     }
 }
 

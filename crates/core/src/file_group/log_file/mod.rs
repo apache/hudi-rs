@@ -44,7 +44,7 @@ pub use log_block::{BlockMetadataKey, BlockType};
 ///
 /// The `completion_time` field is used to determine the correct ordering and
 /// file slice association:
-/// - For v6 tables: This is always `None` (v6 does not track completion timestamps).
+/// - For v6 tables: This is always `None` (v6 does not track completion time).
 /// - For v8+ tables: Set from the timeline when the commit is completed.
 ///   If `None`, the commit is still pending and the file should not be included in queries.
 ///
@@ -55,9 +55,9 @@ pub struct LogFile {
     pub file_id: String,
     /// The instant time embedded in the log file name.
     pub delta_commit_time: String,
-    /// The completion timestamp of the commit that wrote this log file.
+    /// The completion time of the commit that wrote this log file.
     ///
-    /// For v6 tables: This is always `None` (v6 does not track completion timestamps).
+    /// For v6 tables: This is always `None` (v6 does not track completion time).
     /// For v8+ tables: Set from the timeline; `None` if commit is pending.
     pub completion_time: Option<String>,
     pub extension: String,
@@ -87,7 +87,7 @@ impl LogFile {
     /// File name format:
     ///
     /// ```text
-    /// .[File Id]_[Base commit or deltacommit's timestamp].[Log File Extension].[Log File Version]_[File Write Token]
+    /// .[File Id]_[Delta Commit Time].[Log File Extension].[Log File Version]_[File Write Token]
     /// ```
     /// TODO support `.cdc` suffix
     fn parse_file_name(file_name: &str) -> Result<(String, String, String, u32, String)> {
@@ -157,13 +157,13 @@ impl LogFile {
         self.completion_time.is_some()
     }
 
-    /// Set the completion timestamp from a completion time view.
+    /// Set the completion time from a completion time view.
     ///
-    /// Looks up the completion timestamp using this file's `delta_commit_time`
-    /// (request time) and sets `completion_time` if found.
+    /// Looks up the completion time using this file's `delta_commit_time`
+    /// (requested time on v8+) and sets `completion_time` if found.
     ///
     /// For v6 tables, the view returns `None` and this is a no-op.
-    /// For v8+ tables, this sets the completion timestamp for completed commits.
+    /// For v8+ tables, this sets the completion time for completed commits.
     pub fn set_completion_time<V: CompletionTimeView>(&mut self, view: &V) {
         self.completion_time = view
             .get_completion_time(&self.delta_commit_time)

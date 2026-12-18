@@ -39,15 +39,15 @@ pub struct BaseFile {
     /// Monotonically increasing token for every attempt to write the [BaseFile].
     pub write_token: String,
 
-    /// The timestamp of the commit instant in the Timeline that created the [BaseFile].
+    /// The instant time of the commit in the Timeline that created the [BaseFile].
     ///
-    /// For v6 tables: This is the commit timestamp (v6 does not track completion time separately).
-    /// For v8+ tables: This is the request instant timestamp.
+    /// For v6 tables: This is the commit's instant time (v6 does not track completion time separately).
+    /// For v8+ tables: This is the commit's requested time.
     pub commit_time: String,
 
-    /// The completion timestamp of the commit that created this [BaseFile].
+    /// The completion time of the commit that created this [BaseFile].
     ///
-    /// For v6 tables: This is always `None` (v6 does not track completion timestamps).
+    /// For v6 tables: This is always `None` (v6 does not track completion time).
     /// For v8+ tables: This is set from the timeline when the commit is completed.
     ///   If `None`, the commit is still pending and the file should not be included in queries.
     pub completion_time: Option<String>,
@@ -67,7 +67,7 @@ impl BaseFile {
     /// File name format:
     ///
     /// ```text
-    /// [File Id]_[File Write Token]_[Commit timestamp].[File Extension]
+    /// [File Id]_[File Write Token]_[Commit Time].[File Extension]
     /// ```
     fn parse_file_name(file_name: &str) -> Result<(String, String, String, String)> {
         let err_msg = format!("Failed to parse file name '{file_name}' for base file.");
@@ -110,13 +110,13 @@ impl BaseFile {
         self.commit_time == METADATA_BOOTSTRAP_INSTANT_TS
     }
 
-    /// Set the completion timestamp from a completion time view.
+    /// Set the completion time from a completion time view.
     ///
-    /// Looks up the completion timestamp using this file's `commit_time`
-    /// (request time) and sets `completion_time` if found.
+    /// Looks up the completion time using this file's `commit_time`
+    /// (requested time) and sets `completion_time` if found.
     ///
     /// For v6 tables, the view returns `None` and this is a no-op.
-    /// For v8+ tables, this sets the completion timestamp for completed commits.
+    /// For v8+ tables, this sets the completion time for completed commits.
     pub fn set_completion_time<V: CompletionTimeView>(&mut self, view: &V) {
         self.completion_time = view
             .get_completion_time(&self.commit_time)

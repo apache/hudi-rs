@@ -17,18 +17,18 @@
  * under the License.
  */
 
-//! Completion time query view for looking up completion timestamps from request timestamps.
+//! Completion time query view for looking up completion times from requested times.
 //!
-//! This module provides the [`CompletionTimeView`] trait for mapping request timestamps
-//! to completion timestamps. This is essential for timeline layout v2 where file names contain
-//! request timestamps but file ordering and association must be based on completion timestamps.
+//! This module provides the [`CompletionTimeView`] trait for mapping requested times
+//! to completion times. This is essential for timeline layout v2 where file names contain
+//! requested times but file ordering and association must be based on completion times.
 //!
 //! # Timeline Layout Differences
 //!
-//! - **Timeline layout v1**: Completion timestamps are not tracked. The completion time map is empty
+//! - **Timeline layout v1**: Completion times are not tracked. The completion time map is empty
 //!   and `get_completion_time()` always returns `None`.
 //!
-//! - **Timeline layout v2**: Completion timestamps are tracked in completed instants. The completion timestamp
+//! - **Timeline layout v2**: Completion times are tracked in completed instants. The completion time
 //!   is stored in the timeline instant filename as `{request}_{completion}.{action}`.
 //!   The completion time map is populated from timeline instants.
 //!
@@ -40,19 +40,19 @@
 //! [`TimelineView`]: crate::timeline::view::TimelineView
 //! [`HudiTableConfig::TimelineLayoutVersion`]: crate::config::table::HudiTableConfig::TimelineLayoutVersion
 
-/// A view for querying completion timestamps from request timestamps.
+/// A view for querying completion times from requested times.
 ///
 /// This trait abstracts the completion time lookup logic to support both
 /// V1 and V2 timeline layouts.
 pub trait CompletionTimeView {
-    /// Get the completion timestamp for a given request timestamp.
+    /// Get the completion time for a given requested time.
     ///
-    /// Returns `Some(completion_time)` if the request timestamp corresponds
+    /// Returns `Some(completion_time)` if the requested time corresponds
     /// to a completed commit, `None` if the commit is pending/unknown or if
     /// completion time is not tracked.
-    fn get_completion_time(&self, request_timestamp: &str) -> Option<&str>;
+    fn get_completion_time(&self, requested_time: &str) -> Option<&str>;
 
-    /// Whether the commit that wrote `request_timestamp` has committed, and so
+    /// Whether the commit that wrote `requested_time` has committed, and so
     /// whether the files it wrote may be read.
     ///
     /// Mirrors Java's `containsInstant(ts) || isBeforeTimelineStarts(ts)`
@@ -61,17 +61,17 @@ pub trait CompletionTimeView {
     /// active timeline starts, which means it was archived and archived instants
     /// are completed by definition.
     ///
-    /// This deliberately does not key off whether a completion timestamp is
+    /// This deliberately does not key off whether a completion time is
     /// available. Timeline layout v1 records none at all, so a
-    /// completion-timestamp test can only ever be applied to layout v2 — which
+    /// completion-time test can only ever be applied to layout v2 — which
     /// left v1 tables reading files from commits that never completed. And on
     /// layout v2 the completion map is built from the *active* timeline, so the
     /// same test discarded files from commits that had merely been archived.
-    fn is_committed(&self, request_timestamp: &str) -> bool;
+    fn is_committed(&self, requested_time: &str) -> bool;
 
-    /// Whether `request_timestamp` is a compaction that is scheduled and has
+    /// Whether `requested_time` is a compaction that is scheduled and has
     /// not completed. The default reports none.
-    fn is_pending_compaction(&self, _request_timestamp: &str) -> bool {
+    fn is_pending_compaction(&self, _requested_time: &str) -> bool {
         false
     }
 }
