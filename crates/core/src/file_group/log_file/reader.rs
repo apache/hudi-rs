@@ -220,15 +220,7 @@ impl LogFileReader {
         let fetcher = self.reader.block_fetcher();
         let mut summaries = Vec::new();
         loop {
-            let offset = self.reader.position();
-            // Each block is dropped before the next is read, so the content kept
-            // from the walk is never more than one fetch window.
-            let budget = ResidentBudget::new(u64::MAX);
-            let Some(block) = self
-                .read_next_block_metadata_only(&fetcher, &budget)
-                .await
-                .map_err(|e| error_at(&format!("block at offset {offset}"), e))?
-            else {
+            let Some((offset, block)) = self.read_next_block_to_inspect(&fetcher).await? else {
                 return Ok(summaries);
             };
             let record_count = count_records(&block)
@@ -256,13 +248,7 @@ impl LogFileReader {
         let mut batches = Vec::new();
         let mut remaining = limit;
         while remaining > 0 {
-            let offset = self.reader.position();
-            let budget = ResidentBudget::new(u64::MAX);
-            let Some(mut block) = self
-                .read_next_block_metadata_only(&fetcher, &budget)
-                .await
-                .map_err(|e| error_at(&format!("block at offset {offset}"), e))?
-            else {
+            let Some((offset, mut block)) = self.read_next_block_to_inspect(&fetcher).await? else {
                 break;
             };
             if block.block_type == BlockType::Command {
@@ -297,6 +283,23 @@ impl LogFileReader {
             }
         }
         Ok(batches)
+    }
+
+    /// The next block, read headers-only, and the offset it starts at. An error
+    /// names that offset.
+    async fn read_next_block_to_inspect(
+        &mut self,
+        fetcher: &LogBlockFetcher,
+    ) -> Result<Option<(u64, LogBlock)>> {
+        let offset = self.reader.position();
+        // Each block is dropped before the next is read, so the content kept
+        // from the walk is never more than one fetch window.
+        let budget = ResidentBudget::new(u64::MAX);
+        let block = self
+            .read_next_block_metadata_only(fetcher, &budget)
+            .await
+            .map_err(|e| error_at(&format!("block at offset {offset}"), e))?;
+        Ok(block.map(|block| (offset, block)))
     }
 
     pub async fn read_all_blocks(&mut self, instant_range: &InstantRange) -> Result<Vec<LogBlock>> {
@@ -1304,6 +1307,43 @@ mod tests {
                 "content length {length}"
             );
         }
+        Ok(())
+    }
+
+    /// A delete block whose content length runs through the data block after it
+    /// does not hide that block's records.
+    #[tokio::test]
+    async fn test_records_after_a_block_whose_content_runs_past_it_are_read() -> Result<()> {
+        let (delete_dir, delete_name) = get_valid_log_delete();
+        let (avro_dir, avro_name) = get_valid_log_avro_data();
+        let delete = std::fs::read(PathBuf::from(&delete_dir).join(&delete_name)).unwrap();
+        let avro = std::fs::read(PathBuf::from(&avro_dir).join(&avro_name)).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let rows = |bytes: Vec<u8>| {
+            std::fs::write(tmp.path().join(&avro_name), bytes).unwrap();
+            async {
+                let batches = create_log_file_reader(dir, &avro_name)
+                    .await?
+                    .read_data_batches(usize::MAX)
+                    .await?;
+                Ok::<_, CoreError>(batches.iter().map(RecordBatch::num_rows).sum::<usize>())
+            }
+        };
+        let expected = rows(avro.clone()).await?;
+        assert!(expected > 0);
+
+        // The delete block's content length sits right after its header.
+        let mut reader = create_log_file_reader(&delete_dir, &delete_name).await?;
+        let block = reader
+            .read_all_blocks_metadata_only_unbounded()
+            .await?
+            .remove(0);
+        let at = block.deferred_content.unwrap().location.content_position as usize;
+        let mut damaged = [delete, avro].concat();
+        let length = u64::from_be_bytes(damaged[at..at + 8].try_into().unwrap());
+        damaged[at..at + 8].copy_from_slice(&(length + 100).to_be_bytes());
+        assert_eq!(rows(damaged).await?, expected);
         Ok(())
     }
 

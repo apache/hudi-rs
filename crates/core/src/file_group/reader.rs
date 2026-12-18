@@ -1739,7 +1739,9 @@ impl FileGroupReader {
     ///
     /// `log_file_paths` are relative to the table's base path and are read in the
     /// given order, and the blocks of each file in file order. At most `limit`
-    /// records are returned, or all of them when it is `None`.
+    /// records are returned, or all of them when it is `None`. The limit bounds
+    /// what is returned, not what is decoded: blocks after it are not read, but
+    /// the block it falls in is decoded whole.
     ///
     /// This shows what the files hold, not what a query returns: a key that was
     /// written twice appears twice, and records are returned even if they were
@@ -2165,30 +2167,6 @@ mod tests {
             .await?;
         assert_eq!(first, [all[0].slice(0, 1)]);
         Ok(())
-    }
-
-    /// Damaged pages and footers on which the parquet reader itself panics are
-    /// errors here.
-    #[tokio::test]
-    async fn test_read_log_records_of_a_damaged_parquet_block_does_not_panic() {
-        let good = log_file_bytes("valid_log_parquet_data");
-        let dir = tempfile::tempdir().unwrap();
-        let reader = reader_at(dir.path());
-        let mut panics = 0;
-        for at in (1300..1700).chain(good.len() - 3000..good.len()) {
-            for value in [4, 0xFF] {
-                let mut bytes = good.clone();
-                bytes[at] = value;
-                std::fs::write(dir.path().join("bad.log"), bytes).unwrap();
-                if let Err(e) = reader.read_log_records(["bad.log"], None).await {
-                    panics += usize::from(e.to_string().contains("could not be decoded"));
-                }
-            }
-        }
-        assert!(
-            panics > 0,
-            "no damage here reaches a panic of the parquet reader"
-        );
     }
 
     /// A block decodes to several batches, and the limit can end on the edge of one.

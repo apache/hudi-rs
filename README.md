@@ -771,6 +771,7 @@ Create a Hudi file group reader instance using its constructor or the Hudi table
 |                 | `read_file_slice_stream()`              | Streaming version of `read_file_slice()`. A base-file-only or read-optimized slice streams straight from the base file. A MOR slice with log files streams merged chunks under file group reader version 2 (the default), and collapses to a single merged batch under version 1, whose merge has no incremental form. |
 |                 | `read_file_slice_from_paths_stream()`   | Streaming version of `read_file_slice_from_paths()`.                                                                                                                               |
 | Inspection      | `read_log_blocks()`                     | Describe the blocks of one log file in file order, corrupt and rollback blocks included, without decoding their records.                                                          |
+|                 | `read_log_records()`                    | Read the records stored in log files as written, without merging them, up to an optional limit.                                                                                  |
 
 
 ### Apache DataFusion
