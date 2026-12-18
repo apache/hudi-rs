@@ -76,7 +76,7 @@ class HudiReadOptions:
     """
     Options for all Hudi read APIs (snapshot, time-travel, incremental, eager and streaming).
 
-    Mirrors the Rust ``ReadOptions`` struct shape: only three stored attributes —
+    Mirrors the Rust ``ReadOptions`` struct shape, with only three stored attributes:
     ``filters``, ``projection``, ``hudi_options``. All other knobs (query type,
     timestamps, batch size) are set via the chainable ``with_*`` builders, which
     insert into ``hudi_options`` under the matching ``HudiReadConfig`` key.
@@ -724,7 +724,8 @@ class HudiTable:
                 partitioning. A bare key is looked up in every partition.
 
         Returns:
-            HudiWriteResult: No commit is created when no key exists.
+            HudiWriteResult: No commit is created when no key exists, including when
+            ``keys`` is empty.
         """
         ...
     def delete_records(self, data: WriteData) -> "HudiWriteResult":
@@ -742,7 +743,8 @@ class HudiTable:
                 :meth:`append` for accepted types.
 
         Returns:
-            HudiWriteResult: No commit is created when no key exists.
+            HudiWriteResult: No commit is created when no key exists, including when
+            ``data`` holds no rows.
         """
         ...
     def overwrite(self, data: WriteData) -> "HudiWriteResult":

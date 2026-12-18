@@ -788,13 +788,11 @@ pub async fn delete_records(table: &mut Table, batches: &[RecordBatch]) -> Resul
 }
 
 pub async fn delete_keys(table: &mut Table, delete_keys: &[HoodieKey]) -> Result<WriteResult> {
+    ensure_configured_record_key(table)?;
     if delete_keys.is_empty() {
-        return Err(CoreError::Write(
-            "delete requires at least one record key".to_string(),
-        ));
+        return Ok(WriteResult::default());
     }
     table.reload_timeline_for_write().await?;
-    ensure_configured_record_key(table)?;
     if table.is_mor() {
         return mor_delete_keys(table, delete_keys).await;
     }

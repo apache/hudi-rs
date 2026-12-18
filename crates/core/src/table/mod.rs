@@ -1030,8 +1030,8 @@ impl Table {
     /// Delete records identified by record key.
     ///
     /// Uses the table index (RLI when enabled, otherwise SimpleIndex) to locate
-    /// affected file groups. The input must contain at least one key. Unknown keys
-    /// succeed without creating a commit and report zero deletes.
+    /// affected file groups. Unknown keys, and an empty input, succeed without creating a
+    /// commit and report zero deletes.
     pub async fn delete_keys(
         &mut self,
         keys: impl IntoIterator<Item = crate::index::HoodieKey>,
@@ -1052,11 +1052,11 @@ impl Table {
     ///
     /// # Errors
     ///
-    /// Fails when `batches` hold no rows, when a record key field is missing, when a row's record
-    /// key is null or empty (for a composite key, when every component is; a single null or empty
-    /// component is kept as an upsert keeps it), when only some partition fields are present, and
-    /// with [`CoreError::Unsupported`] on a table without configured record key fields. Unknown
-    /// keys succeed without creating a commit and report zero deletes.
+    /// Fails when a record key field is missing, when a row's record key is null or empty (for a
+    /// composite key, when every component is; a single null or empty component is kept as an
+    /// upsert keeps it), when only some partition fields are present, and with
+    /// [`CoreError::Unsupported`] on a table without configured record key fields. Unknown keys,
+    /// and `batches` that hold no rows, succeed without creating a commit and report zero deletes.
     pub async fn delete_records(
         &mut self,
         batches: impl IntoIterator<Item = RecordBatch>,
