@@ -22,10 +22,11 @@ use arrow::array::{
 };
 use arrow::compute::{cast, concat_batches};
 use arrow::datatypes::TimestampNanosecondType;
-use arrow::datatypes::{DataType, FieldRef, Schema, TimeUnit};
-use arrow::ffi_stream::ArrowArrayStreamReader;
-use arrow::pyarrow::{FromPyArrow, ToPyArrow};
-use arrow::record_batch::{RecordBatch, RecordBatchOptions};
+use arrow::datatypes::{DataType, FieldRef, Schema, SchemaRef, TimeUnit};
+use arrow::error::ArrowError;
+use arrow::ffi_stream::{ArrowArrayStreamReader, FFI_ArrowArrayStream};
+use arrow::pyarrow::{FromPyArrow, IntoPyArrow, Table as ArrowTable, ToPyArrow};
+use arrow::record_batch::{RecordBatch, RecordBatchOptions, RecordBatchReader};
 use futures::StreamExt;
 use futures::stream::BoxStream;
 use std::collections::HashMap;
@@ -56,7 +57,7 @@ use hudi::{HoodieKey, UpsertOptions, WriteResult};
 use pyo3::exceptions::PyException;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyDict, PyList, PyString, PyTuple};
+use pyo3::types::{PyBool, PyCapsule, PyDict, PyList, PyString, PyTuple};
 use pyo3::{PyErr, PyResult, Python, create_exception, intern, pyclass, pyfunction, pymethods};
 use std::error::Error;
 
@@ -322,6 +323,8 @@ impl HudiReadOptions {
 #[pyclass]
 pub struct HudiRecordBatchStream {
     inner: Arc<Mutex<RecordBatchBoxStream>>,
+    /// The schema the read declares up front, when the stream comes from a table.
+    schema: Option<SchemaRef>,
 }
 
 #[cfg(not(tarpaulin_include))]
@@ -346,14 +349,115 @@ impl HudiRecordBatchStream {
             None => Ok(None),
         }
     }
+
+    #[pyo3(signature = (requested_schema=None))]
+    fn __arrow_c_stream__<'py>(
+        &self,
+        py: Python<'py>,
+        requested_schema: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let stream = self.inner.clone();
+        let (schema, first) = match &self.schema {
+            Some(schema) => (schema.clone(), None),
+            None => {
+                // A file group reader's stream has no schema until its first batch.
+                let first = py
+                    .detach(|| next_batch(&stream))
+                    .transpose()
+                    .map_err(|e| PyErr::from(PythonError::from(e)))?;
+                let schema = first
+                    .as_ref()
+                    .map_or_else(|| Arc::new(Schema::empty()), RecordBatch::schema);
+                (schema, first)
+            }
+        };
+        let reader: Box<dyn RecordBatchReader + Send> = Box::new(StreamReader {
+            stream,
+            schema,
+            first,
+        });
+        match requested_schema {
+            None => {
+                let stream = FFI_ArrowArrayStream::new(reader);
+                Ok(PyCapsule::new_with_value(py, stream, c"arrow_array_stream")?.into_any())
+            }
+            // pyarrow's reader casts to the requested schema.
+            Some(requested) => reader
+                .into_pyarrow(py)?
+                .call_method1(intern!(py, "__arrow_c_stream__"), (requested,)),
+        }
+    }
 }
 
 impl HudiRecordBatchStream {
-    fn from_stream(stream: RecordBatchBoxStream) -> Self {
+    fn from_stream(stream: RecordBatchBoxStream, schema: Option<SchemaRef>) -> Self {
         Self {
-            inner: Arc::new(Mutex::new(stream)),
+            // Fused: an Arrow stream consumer may ask for a batch after the end.
+            inner: Arc::new(Mutex::new(Box::pin(stream.fuse()))),
+            schema,
         }
     }
+}
+
+/// Pulls the next batch on the binding's runtime from whichever thread asks.
+///
+/// An Arrow stream consumer calls in from its own threads, which may belong to
+/// another Tokio runtime where blocking on this one would panic across the C
+/// boundary, so the pull runs as a task and this thread only waits for it.
+fn next_batch(stream: &Arc<Mutex<RecordBatchBoxStream>>) -> Option<HudiResult<RecordBatch>> {
+    let stream = stream.clone();
+    let pull = rt().spawn(async move { stream.lock().await.next().await });
+    futures::executor::block_on(pull).unwrap_or_else(|e| {
+        Some(Err(CoreError::ReadFileSliceError(format!(
+            "reading the next batch failed: {e}"
+        ))))
+    })
+}
+
+/// The Arrow C stream a [`HudiRecordBatchStream`] exports.
+struct StreamReader {
+    stream: Arc<Mutex<RecordBatchBoxStream>>,
+    schema: SchemaRef,
+    /// The batch read to learn the schema, handed out before the rest.
+    first: Option<RecordBatch>,
+}
+
+impl Iterator for StreamReader {
+    type Item = Result<RecordBatch, ArrowError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let batch = match self.first.take() {
+            Some(batch) => Ok(batch),
+            None => next_batch(&self.stream)?.map_err(|e| ArrowError::ExternalError(Box::new(e))),
+        };
+        Some(batch.and_then(|batch| conform_batch(batch, &self.schema)))
+    }
+}
+
+impl RecordBatchReader for StreamReader {
+    fn schema(&self) -> SchemaRef {
+        self.schema.clone()
+    }
+}
+
+/// Relabels `batch` with `schema`, which a consumer of an Arrow stream or table
+/// trusts for every batch. Fails rather than exporting a column whose name or type
+/// differs.
+fn conform_batch(batch: RecordBatch, schema: &SchemaRef) -> Result<RecordBatch, ArrowError> {
+    if batch.schema_ref() == schema {
+        return Ok(batch);
+    }
+    let names = |fields: &arrow::datatypes::Fields| -> Vec<String> {
+        fields.iter().map(|field| field.name().clone()).collect()
+    };
+    let (returned, declared) = (names(batch.schema_ref().fields()), names(schema.fields()));
+    if returned != declared {
+        return Err(ArrowError::SchemaError(format!(
+            "the read returned columns {returned:?}, not the read schema's {declared:?}"
+        )));
+    }
+    let options = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
+    RecordBatch::try_new_with_options(schema.clone(), batch.columns().to_vec(), &options)
 }
 
 #[cfg(not(tarpaulin_include))]
@@ -467,7 +571,7 @@ impl HudiFileGroupReader {
             })
             .map_err(PythonError::from)
         })?;
-        Ok(HudiRecordBatchStream::from_stream(stream))
+        Ok(HudiRecordBatchStream::from_stream(stream, None))
     }
 
     #[pyo3(signature = (base_file_path, log_file_paths, options=None))]
@@ -487,7 +591,7 @@ impl HudiFileGroupReader {
             ))
             .map_err(PythonError::from)
         })?;
-        Ok(HudiRecordBatchStream::from_stream(stream))
+        Ok(HudiRecordBatchStream::from_stream(stream, None))
     }
 
     /// Whether this reader targets a metadata table (its base path ends with `.hoodie/metadata`).
@@ -831,11 +935,71 @@ impl HudiTable {
         py: Python,
     ) -> PyResult<HudiRecordBatchStream> {
         let read_options = options.unwrap_or_default().to_inner();
-        let stream = py.detach(|| {
-            rt().block_on(self.inner.read_stream(&read_options))
-                .map_err(PythonError::from)
+        let (stream, schema) = py.detach(|| {
+            rt().block_on(async {
+                let stream = self.inner.read_stream(&read_options).await?;
+                let schema = self.inner.get_read_schema(&read_options).await?;
+                Ok::<_, CoreError>((stream, schema))
+            })
+            .map_err(PythonError::from)
         })?;
-        Ok(HudiRecordBatchStream::from_stream(stream))
+        Ok(HudiRecordBatchStream::from_stream(
+            stream,
+            Some(Arc::new(schema)),
+        ))
+    }
+
+    #[pyo3(signature = (options=None))]
+    fn get_read_schema(&self, options: Option<HudiReadOptions>, py: Python) -> PyResult<Py<PyAny>> {
+        let read_options = options.unwrap_or_default().to_inner();
+        py.detach(|| {
+            rt().block_on(self.inner.get_read_schema(&read_options))
+                .map_err(PythonError::from)
+        })?
+        .to_pyarrow(py)
+        .map(|b| b.unbind())
+    }
+
+    #[pyo3(signature = (options=None))]
+    fn to_pyarrow_table(
+        &self,
+        options: Option<HudiReadOptions>,
+        py: Python,
+    ) -> PyResult<Py<PyAny>> {
+        let read_options = options.unwrap_or_default().to_inner();
+        let (batches, schema) = py.detach(|| {
+            rt().block_on(async {
+                let batches = self.inner.read(&read_options).await?;
+                let schema = self.inner.get_read_schema(&read_options).await?;
+                Ok::<_, CoreError>((batches, Arc::new(schema)))
+            })
+            .map_err(PythonError::from)
+        })?;
+        let batches = batches
+            .into_iter()
+            .map(|batch| conform_batch(batch, &schema))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| PyErr::from(PythonError::from(CoreError::from(e))))?;
+        let table = ArrowTable::try_new(batches, schema)
+            .map_err(|e| PyErr::from(PythonError::from(CoreError::from(e))))?;
+        table.into_pyarrow(py).map(|t| t.unbind())
+    }
+
+    #[pyo3(signature = (options=None))]
+    fn to_pandas(&self, options: Option<HudiReadOptions>, py: Python) -> PyResult<Py<PyAny>> {
+        self.to_pyarrow_table(options, py)?
+            .call_method0(py, intern!(py, "to_pandas"))
+    }
+
+    #[pyo3(signature = (options=None))]
+    fn to_dataset(
+        slf: Bound<'_, Self>,
+        options: Option<HudiReadOptions>,
+    ) -> PyResult<Bound<'_, PyAny>> {
+        let py = slf.py();
+        py.import(intern!(py, "hudi._dataset"))?
+            .getattr(intern!(py, "HudiDataset"))?
+            .call1((slf, options))
     }
 
     #[staticmethod]
@@ -1780,8 +1944,9 @@ pub fn rt() -> &'static Runtime {
 #[cfg(test)]
 mod tests {
     use super::{
-        HudiWriteResult, has_sub_microsecond, is_unnamed_pandas_index, last_path_segment,
-        normalize_batch, pascal_to_screaming_snake, writable_field, writable_type,
+        HudiWriteResult, conform_batch, has_sub_microsecond, is_unnamed_pandas_index,
+        last_path_segment, normalize_batch, pascal_to_screaming_snake, writable_field,
+        writable_type,
     };
     use arrow::array::{
         Array, ArrayRef, DictionaryArray, Int8Array, Int64Array, LargeListArray, LargeStringArray,
@@ -1793,6 +1958,31 @@ mod tests {
     use hudi::WriteResult;
     use std::collections::HashMap;
     use std::sync::Arc;
+
+    /// Columns are relabelled by position, so a batch whose columns are the read
+    /// schema's in another order is refused even when their types agree.
+    #[test]
+    fn conform_batch_refuses_columns_in_another_order() {
+        let field = |name: &str| Field::new(name, DataType::Utf8, true);
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![field("id"), field("city")])),
+            vec![
+                Arc::new(StringArray::from(vec!["t1"])) as ArrayRef,
+                Arc::new(StringArray::from(vec!["sf"])),
+            ],
+        )
+        .unwrap();
+        let swapped = Arc::new(Schema::new(vec![field("city"), field("id")]));
+        let err = conform_batch(batch.clone(), &swapped).unwrap_err();
+        assert!(err.to_string().contains("not the read schema's"), "{err}");
+
+        let relabelled = Arc::new(Schema::new(vec![
+            field("id").with_metadata(HashMap::from([("k".into(), "v".into())])),
+            field("city"),
+        ]));
+        let conformed = conform_batch(batch, &relabelled).unwrap();
+        assert_eq!(conformed.schema_ref(), &relabelled);
+    }
 
     #[test]
     fn writable_field_rewrites_nested_types_and_keeps_names_and_metadata() {

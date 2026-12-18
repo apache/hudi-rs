@@ -662,7 +662,17 @@ impl FileGroupReader {
                             || base.extension_type_name() == field.extension_type_name())
                 })
         });
-        if unchanged { None } else { Some(target) }
+        // An unprojected read returns every column the base file has, so a file
+        // with columns the table schema lacks needs the pass too: a table with
+        // `hoodie.populate.meta.fields=false` can still have the meta fields in
+        // its base files.
+        let base_has_other_columns =
+            read_projection.is_none() && base_file_schema.fields().len() != target.fields().len();
+        if unchanged && !base_has_other_columns {
+            None
+        } else {
+            Some(target)
+        }
     }
 
     /// The caller's filters, compiled for the parquet reader: all of them for
