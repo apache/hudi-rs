@@ -45,6 +45,7 @@ use crate::file_group::record_batches::RecordBatches;
 use crate::merge::record_merger::RecordMerger;
 use crate::metadata::meta_field::MetaField;
 use crate::storage::Storage;
+use crate::storage::util::absolute_base_uri;
 
 use crate::file_group::base_file::BaseFile;
 use crate::table::builder::OptionResolver;
@@ -167,10 +168,15 @@ impl FileGroupReaderBuilder {
     ///
     /// Returns an error if the base URI or resolved options are invalid.
     pub fn build(self) -> Result<FileGroupReader> {
-        let configs = FileGroupReader::resolved_hudi_configs(&self.base_uri, self.hudi_options)?;
+        // An injected store takes the base URI as a URL; a local path is resolved once, here.
+        let base_uri = match self.object_store {
+            Some(_) => self.base_uri,
+            None => absolute_base_uri(&self.base_uri),
+        };
+        let configs = FileGroupReader::resolved_hudi_configs(&base_uri, self.hudi_options)?;
         let storage = if let Some(store) = self.object_store {
-            let base_url = Url::parse(&self.base_uri).map_err(|e| {
-                CoreError::InvalidValue(format!("invalid table base URI '{}': {e}", self.base_uri))
+            let base_url = Url::parse(&base_uri).map_err(|e| {
+                CoreError::InvalidValue(format!("invalid table base URI '{base_uri}': {e}"))
             })?;
             Storage::new_with_object_store(base_url, store, configs.clone())
         } else {

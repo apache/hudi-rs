@@ -127,6 +127,44 @@ def test_create_with_explicit_options(tmp_path):
     assert (base / "sf").is_dir()
 
 
+def test_create_and_open_with_parent_relative_path(tmp_path, monkeypatch):
+    work = tmp_path / "work"
+    work.mkdir()
+    monkeypatch.chdir(work)
+    table = HudiTable.create("../lake/t", record_key="id")
+    table.append(trips(("t1", "sf", 1, 30.0)))
+    assert (tmp_path / "lake" / "t" / ".hoodie" / "hoodie.properties").is_file()
+    assert snapshot(HudiTable("../lake/t")) == {"t1": ("sf", 1, 30.0)}
+
+
+@pytest.mark.parametrize("table_type", ["cow", "mor"])
+def test_relative_path_table_keeps_its_location_after_chdir(
+    tmp_path, monkeypatch, table_type
+):
+    monkeypatch.chdir(tmp_path)
+    created = HudiTable.create(
+        "lake/t",
+        record_key="id",
+        partition_by="city",
+        ordering_fields="ts",
+        table_type=table_type,
+    )
+    created.append(trips(("t1", "sf", 1, 30.0)))
+    opened = HudiTable("lake/t")
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+
+    created.upsert(trips(("t1", "sf", 2, 31.0), ("t2", "nyc", 1, 20.0)))
+    expected = {"t1": ("sf", 2, 31.0), "t2": ("nyc", 1, 20.0)}
+    assert snapshot(created) == expected
+    opened.upsert(trips(("t3", "sf", 1, 45.0)))
+    expected["t3"] = ("sf", 1, 45.0)
+    assert snapshot(opened) == expected
+    assert snapshot(HudiTable(str(tmp_path / "lake" / "t"))) == expected
+    assert list(elsewhere.iterdir()) == []
+
+
 def test_create_rejects_bad_table_type(tmp_path):
     with pytest.raises(ValueError, match="invalid table_type 'parquet'"):
         HudiTable.create(str(tmp_path / "t"), record_key="id", table_type="parquet")
