@@ -747,6 +747,7 @@ impl HFileReader {
         if self.trailer.num_data_index_levels > 1 {
             self.load_multi_level_index()?;
         }
+        self.check_index_level(&self.data_block_index)?;
         self.read_meta_and_file_info(offset)
     }
 
@@ -759,6 +760,7 @@ impl HFileReader {
         if self.trailer.num_data_index_levels > 1 {
             self.load_multi_level_index_batched().await?;
         }
+        self.check_index_level(&self.data_block_index)?;
         self.read_meta_and_file_info(offset)
     }
 
@@ -845,16 +847,29 @@ impl HFileReader {
         }
     }
 
-    /// The blocks of one index level do not overlap, so together they fit in the
-    /// file. Entries that point to one block again and again would otherwise
-    /// multiply with every level.
+    /// The blocks of one index level, data blocks included, lie in the file in
+    /// order and do not overlap. Entries that point to one block again would
+    /// otherwise repeat some records and lose others, and multiply with every
+    /// level.
     fn check_index_level(&self, entries: &[BlockIndexEntry]) -> Result<()> {
         let file_len = self.file_len();
-        let level_len: u64 = entries.iter().map(|entry| u64::from(entry.size)).sum();
-        if level_len > file_len {
-            return Err(HFileError::InvalidFormat(format!(
-                "HFile index level covers {level_len} bytes of a {file_len}-byte file"
-            )));
+        let mut previous_end = 0u64;
+        for entry in entries {
+            let end = entry.offset.saturating_add(u64::from(entry.size));
+            if end > file_len {
+                return Err(HFileError::InvalidFormat(format!(
+                    "HFile index points to a block at {}..{end} of a {file_len}-byte file",
+                    entry.offset
+                )));
+            }
+            if entry.offset < previous_end {
+                return Err(HFileError::InvalidFormat(format!(
+                    "HFile index points to a block at offset {} that overlaps or precedes \
+                     the block before it, which ends at {previous_end}",
+                    entry.offset
+                )));
+            }
+            previous_end = end;
         }
         Ok(())
     }
@@ -1929,16 +1944,47 @@ mod tests {
         assert!(read.last().unwrap().is_err());
     }
 
+    /// A data block index that names one block twice is an error: the trailer's
+    /// entry count still matches, but some records would repeat and others go
+    /// missing.
+    #[test]
+    fn test_a_data_index_that_repeats_a_block_is_an_error() {
+        let bytes = read_test_hfile("hudi_1_0_hbase_2_4_9_16KB_NONE_5000.hfile");
+        let reader = HFileReader::new(bytes.clone()).unwrap();
+        assert_eq!(reader.trailer.num_data_index_levels, 1);
+        let first = reader.data_block_index[0].offset.to_be_bytes();
+        let second = &reader.data_block_index[1];
+        // A root index entry is the block's offset followed by its size.
+        let second_entry = [
+            second.offset.to_be_bytes().as_slice(),
+            second.size.to_be_bytes().as_slice(),
+        ]
+        .concat();
+        let root = reader.trailer.load_on_open_data_offset as usize;
+        let at = root
+            + bytes[root..]
+                .windows(second_entry.len())
+                .position(|window| window == second_entry)
+                .unwrap();
+
+        let mut damaged = bytes;
+        damaged[at..at + 8].copy_from_slice(&first);
+        let Err(err) = HFileReader::new(damaged) else {
+            panic!("the repeated block is refused");
+        };
+        assert!(err.to_string().contains("overlaps"), "{err}");
+    }
+
     /// The levels of a ranged index are checked as those of a resident one are.
     #[tokio::test]
-    async fn test_a_ranged_index_level_larger_than_the_file_is_an_error() -> Result<()> {
+    async fn test_a_ranged_index_level_that_repeats_a_block_is_an_error() -> Result<()> {
         let name = "hudi_1_0_hbase_2_4_13_1KB_GZ_10000_large_keys_deep_index.hfile";
         let mut reader = HFileReader::open_ranged(&fixture_storage(), name).await?;
         let file_len = reader.file_len() as u32;
         let block = BlockIndexEntry::new(Key::from_bytes(vec![0, 1, b'a']), None, 0, file_len);
         reader.data_block_index = vec![block.clone(), block];
         let err = reader.load_multi_level_index_batched().await.unwrap_err();
-        assert!(err.to_string().contains("index level covers"), "{err}");
+        assert!(err.to_string().contains("overlaps"), "{err}");
         Ok(())
     }
 
@@ -1957,7 +2003,7 @@ mod tests {
 
     /// Index entries that repeat a block are refused before they multiply.
     #[test]
-    fn test_an_index_level_larger_than_the_file_is_an_error() {
+    fn test_an_index_level_that_repeats_a_block_is_an_error() {
         let bytes =
             read_test_hfile("hudi_1_0_hbase_2_4_13_1KB_GZ_10000_large_keys_deep_index.hfile");
         let mut reader = HFileReader::new(bytes.clone()).unwrap();
@@ -1971,7 +2017,7 @@ mod tests {
         assert!(reader.check_index_level(&reader.data_block_index).is_ok());
         reader.data_block_index.push(block);
         let err = reader.load_multi_level_index().unwrap_err();
-        assert!(err.to_string().contains("index level covers"), "{err}");
+        assert!(err.to_string().contains("overlaps"), "{err}");
     }
 
     /// A leaf index block whose counts and offsets point outside it is an error.

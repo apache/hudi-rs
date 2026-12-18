@@ -362,6 +362,52 @@ pub struct DeferredContent {
     pub fetcher: LogBlockFetcher,
 }
 
+impl DeferredContent {
+    /// `len` bytes of the content from `from`, out of `resident` or the bytes the
+    /// fetcher holds when they cover the range, and from storage otherwise.
+    pub(crate) async fn read_range(
+        &self,
+        resident: Option<&Bytes>,
+        from: u64,
+        len: u64,
+    ) -> Result<Bytes> {
+        let end = from
+            .checked_add(len)
+            .filter(|end| *end <= self.location.content_length)
+            .ok_or_else(|| {
+                CoreError::LogBlockError(format!(
+                    "content at offset {} is {} bytes, too short to read {len} at {from}",
+                    self.location.content_position, self.location.content_length
+                ))
+            })?;
+        if let Some(held) = resident.or_else(|| self.fetcher.held_prefix())
+            && held.len() as u64 >= end
+        {
+            return Ok(held.slice(from as usize..end as usize));
+        }
+        let offset = self.location.content_position + from;
+        let bytes = self
+            .fetcher
+            .read_content(offset, len)
+            .await
+            .map_err(CoreError::ReadLogFileError)?;
+        check_read_length(offset, bytes.len(), len)?;
+        Ok(bytes)
+    }
+}
+
+/// A ranged read whose end runs past the file is clamped rather than refused, so
+/// a content length that runs past the file comes back as a short buffer.
+fn check_read_length(offset: u64, read: usize, expected: u64) -> Result<()> {
+    if read as u64 != expected {
+        return Err(CoreError::LogBlockError(format!(
+            "ranged read at offset {offset} returned {read} bytes, expected {expected}: this \
+             block's content runs past the end of the file (truncated or corrupt block)"
+        )));
+    }
+    Ok(())
+}
+
 impl LogBlock {
     /// Decode the content a headers-only scan did not decode.
     ///
@@ -407,21 +453,13 @@ impl LogBlock {
                 "Cannot load the content of a block that was not read headers-only".to_string(),
             ));
         };
-        // A ranged read whose end runs past the file is CLAMPED rather than
-        // refused, so an overlong content length comes back as a short buffer.
-        // That length is read straight out of the file and nothing upstream
-        // validates it — `is_block_corrupted` checks the block's outer span, not
-        // this inner field — so decoding the short buffer would fail somewhere
-        // inside the block format rather than naming the real problem.
-        if bytes.len() as u64 != location.content_length {
-            return Err(CoreError::LogBlockError(format!(
-                "ranged read at offset {} returned {} bytes, expected {}: this block's content \
-                 runs past the end of the file (truncated or corrupt block)",
-                location.content_position,
-                bytes.len(),
-                location.content_length,
-            )));
-        }
+        // Decoding a short buffer would fail somewhere inside the block format
+        // rather than naming the real problem.
+        check_read_length(
+            location.content_position,
+            bytes.len(),
+            location.content_length,
+        )?;
         let mut reader = std::io::Cursor::new(bytes);
         self.content = decoder.decode_content(
             &mut reader,

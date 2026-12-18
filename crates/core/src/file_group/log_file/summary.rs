@@ -47,10 +47,13 @@ pub struct LogBlockSummary {
     /// Byte offset in the log file where the block starts.
     pub offset: u64,
     /// Bytes from the start of the block to the start of the next one, or to the
-    /// end of the file.
+    /// end of the file. A file that ends partway through a block's magic marker
+    /// ends with the block before it, which leaves those few bytes out, as Java
+    /// reads such a file too.
     pub size: u64,
-    /// How many records the block holds: rows of a data block, deleted keys of a
-    /// delete block, and zero for a command block.
+    /// How many records the block declares: rows of a data block, deleted keys
+    /// of a delete block, and zero for a command block. Records are not decoded
+    /// to count them, except for a delete block.
     ///
     /// `None` for a corrupt block, and for a block whose content is in a version
     /// this crate cannot count, such as the delete blocks of Hudi 0.13 and earlier.
@@ -96,7 +99,17 @@ pub(crate) async fn count_records(block: &LogBlock) -> Result<Option<u64>> {
                 _ => return Ok(None),
             }
             let bytes = read_payload(block, 4, 4).await?;
-            Ok(Some(u64::from(be_u32(&bytes)?)))
+            let declared = u64::from(be_u32(&bytes)?);
+            // After the version and the count, each record takes a four-byte
+            // length at least.
+            let most = payload_length(block)?.saturating_sub(8) / 4;
+            if declared > most {
+                return Err(CoreError::LogBlockError(format!(
+                    "{:?} block declares {declared} records but its content holds at most {most}",
+                    block.block_type
+                )));
+            }
+            Ok(Some(declared))
         }
         BlockType::HfileData => {
             let len = payload_length(block)?;
@@ -205,31 +218,13 @@ async fn read_payload(block: &LogBlock, start: u64, len: u64) -> Result<Bytes> {
             block.block_type
         )));
     }
-    let content = deferred(block)?;
-    let from = payload_start(block) + start;
-    let held = block
-        .resident_content
-        .as_ref()
-        .or_else(|| content.fetcher.held_prefix());
-    if let Some(held) = held
-        && held.len() as u64 >= from + len
-    {
-        return Ok(held.slice(from as usize..(from + len) as usize));
-    }
-    let offset = content.location.content_position + from;
-    let bytes = content
-        .fetcher
-        .read_content(offset, len)
+    deferred(block)?
+        .read_range(
+            block.resident_content.as_ref(),
+            payload_start(block) + start,
+            len,
+        )
         .await
-        .map_err(CoreError::ReadLogFileError)?;
-    if bytes.len() as u64 != len {
-        return Err(CoreError::LogBlockError(format!(
-            "ranged read at offset {offset} returned {} bytes, expected {len}: this block's \
-             content runs past the end of the file (truncated or corrupt block)",
-            bytes.len()
-        )));
-    }
-    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -483,6 +478,8 @@ mod tests {
             for version in [1u32, 2, 3] {
                 let mut payload = version.to_be_bytes().to_vec();
                 payload.extend_from_slice(&5u32.to_be_bytes());
+                // Five records of no bytes, each a length of zero.
+                payload.extend_from_slice(&[0; 20]);
                 let block = block_of(block_type.clone(), &payload);
                 assert_eq!(
                     count_records(&block).await?,
@@ -490,6 +487,29 @@ mod tests {
                     "{block_type:?} version {version}"
                 );
             }
+        }
+        Ok(())
+    }
+
+    /// A declared count larger than the content can hold, at four bytes a record,
+    /// is an error rather than a count.
+    #[tokio::test]
+    async fn test_avro_count_larger_than_the_content_is_an_error() -> Result<()> {
+        let payload = |count: u32| {
+            let mut payload = 3u32.to_be_bytes().to_vec();
+            payload.extend_from_slice(&count.to_be_bytes());
+            payload.extend_from_slice(&[0; 20]);
+            payload
+        };
+        let block = block_of(BlockType::AvroData, &payload(5));
+        assert_eq!(count_records(&block).await?, Some(5));
+        for count in [6, u32::MAX] {
+            let block = block_of(BlockType::AvroData, &payload(count));
+            let err = count_records(&block).await.unwrap_err();
+            assert!(
+                err.to_string().contains("holds at most 5"),
+                "{count}: {err}"
+            );
         }
         Ok(())
     }
