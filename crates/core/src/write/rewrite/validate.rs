@@ -23,51 +23,38 @@
 
 use super::*;
 
-/// Writes support table versions 8 (1.0.x) and 9 (1.1.x/1.2) only. tv6 has
-/// divergent log naming, rollback markers, and archival; refuse rather than
-/// write a layout 0.x readers half-understand.
+/// Writes other than a table version 6 append support table versions 8 (1.0.x)
+/// and 9 (1.1.x/1.2) with timeline layout version 2 only. tv6 has divergent log
+/// naming, rollback markers, and archival; refuse rather than write a layout
+/// 0.x readers half-understand.
 pub(crate) fn ensure_writable_table_version(table: &Table) -> Result<()> {
-    let version: isize = table
-        .hudi_configs
-        .get_or_default(crate::config::table::HudiTableConfig::TableVersion)
-        .into();
+    use crate::config::table::HudiTableConfig::{TableVersion, TimelineLayoutVersion};
+
+    let version: isize = table.hudi_configs.get(TableVersion)?.into();
     if !(8..=9).contains(&version) {
         return Err(CoreError::Unsupported(format!(
             "writing to table version {version} is not supported; supported versions are 8 and 9"
         )));
     }
+    let layout_version: isize = table.hudi_configs.get(TimelineLayoutVersion)?.into();
+    if layout_version != 2 {
+        return Err(CoreError::Unsupported(format!(
+            "writing to table version {version} requires timeline layout version 2; found {layout_version}"
+        )));
+    }
     Ok(())
 }
 
-/// Pre-fence input validation shared by write verbs: batches must agree with
-/// each other and (when the table already has data) with the table schema, and
-/// must contain at least one row — all checked BEFORE an instant is fenced so
-/// invalid input leaves no timeline trace. Returns the row count.
 /// SET may not target record-key or partition columns: changing a row's
 /// identity would strand its index entry and diverge the partition value from
 /// the path it physically lives in.
 pub(super) fn ensure_set_columns_updatable(table: &Table, updates: &RecordBatch) -> Result<()> {
-    let mut identity: Vec<String> = Vec::new();
-    if let Some(fields) = table
-        .hudi_configs
-        .try_get(RecordKeyFields)?
-        .map(|v| -> Vec<String> { v.into() })
-    {
-        identity.extend(fields);
-    }
+    let mut identity = configured_record_key_fields(&table.hudi_configs)?;
     let partition_fields: Vec<String> = table
         .hudi_configs
         .get_or_default(crate::config::table::HudiTableConfig::PartitionFields)
         .into();
-    // A custom key generator records each field as `<name>:<type>`.
-    identity.extend(
-        partition_fields
-            .into_iter()
-            .map(|field| match field.split_once(':') {
-                Some((name, _)) => name.to_string(),
-                None => field,
-            }),
-    );
+    identity.extend(partition_fields);
     for field in updates.schema().fields() {
         if identity.iter().any(|name| name == field.name()) {
             return Err(CoreError::Write(format!(
@@ -79,11 +66,16 @@ pub(super) fn ensure_set_columns_updatable(table: &Table, updates: &RecordBatch)
     Ok(())
 }
 
+/// Pre-fence input validation shared by write verbs: batches must agree with
+/// each other and (when the table already has data) with the table schema, and
+/// must contain at least one row, all checked BEFORE an instant is fenced so
+/// invalid input leaves no timeline trace. Returns the batches widened to the
+/// table's nullability.
 pub(super) async fn validate_write_input(
     table: &Table,
     batches: &[RecordBatch],
     verb: &str,
-) -> Result<usize> {
+) -> Result<Vec<RecordBatch>> {
     let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
     if rows == 0 {
         return Err(CoreError::Write(format!(
@@ -110,15 +102,30 @@ pub(super) async fn validate_write_input(
         .is_some()
     {
         let table_schema = std::sync::Arc::new(table.get_schema().await?);
-        for batch in batches {
-            if crate::write::align_batch_to_schema(batch, &table_schema).is_none() {
-                return Err(CoreError::Schema(format!(
-                    "{verb} batch schema does not match the current table schema"
-                )));
-            }
-        }
+        return crate::write::widen_to_table_nullability(batches, &table_schema)?
+            .into_iter()
+            .map(|batch| {
+                let aligned = crate::write::align_batch_to_schema(&batch, &table_schema)
+                    .ok_or_else(|| {
+                        CoreError::Schema(format!(
+                            "{verb} batch schema does not match the current table schema"
+                        ))
+                    })?;
+                if batch
+                    .schema()
+                    .fields()
+                    .iter()
+                    .zip(table_schema.fields())
+                    .all(|(input, target)| input.data_type() == target.data_type())
+                {
+                    Ok(batch)
+                } else {
+                    Ok(aligned)
+                }
+            })
+            .collect();
     }
-    Ok(rows)
+    Ok(batches.to_vec())
 }
 
 pub(super) fn ensure_rewrite_supported(table: &Table) -> Result<()> {
@@ -152,10 +159,13 @@ pub(super) fn ensure_mor_merge_supported(table: &Table) -> Result<()> {
 }
 
 pub(super) fn ensure_supported_merge_configs(table: &Table) -> Result<()> {
+    validate_merge_options(&table.hudi_configs.as_options())
+}
+
+pub(super) fn validate_merge_options(options: &HashMap<String, String>) -> Result<()> {
     // Payload classes are deprecated; writers only honor merge mode / strategy.
     // Reject CUSTOM merge and custom merger impls — support COMMIT_TIME, EVENT_TIME,
     // and append-only (derived strategy).
-    let options = table.hudi_configs.as_options();
     if let Some(mode) = options.get("hoodie.record.merge.mode") {
         let normalized = mode.to_ascii_uppercase();
         match normalized.as_str() {
@@ -207,4 +217,37 @@ pub(super) fn uses_event_time_merge(hudi_configs: &crate::config::HudiConfigs) -
             .try_get(OrderingFields)?
             .map(|v| -> Vec<String> { v.into() })
             .is_some_and(|fields| fields.iter().any(|f| !f.trim().is_empty())))
+}
+
+/// The ordering fields a write compares, empty unless it merges by event time.
+pub(super) fn event_time_ordering_fields(
+    hudi_configs: &crate::config::HudiConfigs,
+) -> Result<Vec<String>> {
+    if !uses_event_time_merge(hudi_configs)? {
+        return Ok(Vec::new());
+    }
+    Ok(hudi_configs
+        .try_get(OrderingFields)?
+        .map(Into::into)
+        .unwrap_or_default())
+}
+
+/// The ordering fields an upsert compares. A partial update that does not set
+/// every ordering field merges by commit time, since the merged row takes its
+/// ordering value from the stored row, not the update. Updating a struct column
+/// sets every field nested in it.
+pub(super) fn upsert_ordering_fields(
+    hudi_configs: &crate::config::HudiConfigs,
+    update_columns: Option<&[String]>,
+) -> Result<Vec<String>> {
+    let fields = event_time_ordering_fields(hudi_configs)?;
+    let sets = |columns: &[String], field: &str| {
+        columns
+            .iter()
+            .any(|column| column == field || field.split('.').next() == Some(column.as_str()))
+    };
+    if update_columns.is_some_and(|columns| fields.iter().any(|field| !sets(columns, field))) {
+        return Ok(Vec::new());
+    }
+    Ok(fields)
 }

@@ -199,7 +199,7 @@ async fn test_cow_lifecycle_append_upsert_delete_overwrite_with_mdt() {
     let mut table = Table::create(base_uri)
         .with_table_name("trips")
         .with_record_key_fields(["id"])
-        .with_metadata(true)
+        .with_metadata_table_enabled(true)
         .create()
         .await
         .unwrap();
@@ -209,7 +209,7 @@ async fn test_cow_lifecycle_append_upsert_delete_overwrite_with_mdt() {
             .is_file()
     );
 
-    let append = table
+    table
         .append([batch(vec![("a", 1), ("b", 2), ("c", 3)])])
         .await
         .unwrap();
@@ -223,11 +223,9 @@ async fn test_cow_lifecycle_append_upsert_delete_overwrite_with_mdt() {
             replacecommits: 0,
         }
     );
-    assert!(
-        mdt_active_files(&table)
-            .await
-            .contains(&append.base_file_path)
-    );
+    let slices = table.get_file_slices(&ReadOptions::new()).await.unwrap();
+    let base_file = slices[0].base_file_relative_path().unwrap().unwrap();
+    assert!(mdt_active_files(&table).await.contains(&base_file));
     assert_snapshot_async(&table, vec![("a", 1), ("b", 2), ("c", 3)]).await;
 
     // 2) Upsert over time: update + insert; state stays consistent.
@@ -299,11 +297,10 @@ async fn test_mor_lifecycle_asserts_base_and_log_file_counts() {
         .unwrap();
 
     // Append → base parquet + deltacommit, no logs yet.
-    let append = table
+    table
         .append([ordered_batch(vec![("a", 1, 1), ("b", 2, 1)])])
         .await
         .unwrap();
-    assert!(append.commit_relative_path.ends_with(".deltacommit"));
     assert_eq!(
         data_layout(root),
         FileLayout {
@@ -341,7 +338,10 @@ async fn test_mor_lifecycle_asserts_base_and_log_file_counts() {
             .unwrap()
             .to_str()
             .unwrap()
-            .contains(&format!("_{}.log.", update.instant)),
+            .contains(&format!(
+                "_{}.log.",
+                update.requested_time.as_deref().unwrap()
+            )),
         "log file should include upsert instant: {:?}",
         logs[0]
     );
@@ -355,17 +355,14 @@ async fn test_mor_lifecycle_asserts_base_and_log_file_counts() {
     assert_eq!(insert.num_inserts, 1);
     let layout = data_layout(root);
     assert_eq!(
-        layout.base_parquet, 1,
-        "small-file packing routes the insert into the existing slice"
+        layout.base_parquet, 2,
+        "an insert opens a new base file group, never a log append"
     );
-    assert_eq!(
-        layout.log_files, 2,
-        "packed insert lands as a log append (Java small-file routing)"
-    );
+    assert_eq!(layout.log_files, 1);
     assert_eq!(layout.deltacommits, 3);
     assert_snapshot_async(&table, vec![("a", 10), ("b", 2), ("c", 3)]).await;
 
-    // Mixed upsert: update + packed insert both land in the same group's log.
+    // Mixed upsert: the update appends a log, the insert opens a base file.
     let mixed = table
         .upsert([ordered_batch(vec![("b", 20, 2), ("d", 4, 1)])])
         .await
@@ -373,8 +370,8 @@ async fn test_mor_lifecycle_asserts_base_and_log_file_counts() {
     assert_eq!(mixed.num_updates, 1);
     assert_eq!(mixed.num_inserts, 1);
     let layout = data_layout(root);
-    assert_eq!(layout.base_parquet, 1);
-    assert_eq!(layout.log_files, 3);
+    assert_eq!(layout.base_parquet, 3);
+    assert_eq!(layout.log_files, 2);
     assert_eq!(layout.deltacommits, 4);
     assert_snapshot_async(&table, vec![("a", 10), ("b", 20), ("c", 3), ("d", 4)]).await;
 
@@ -384,8 +381,8 @@ async fn test_mor_lifecycle_asserts_base_and_log_file_counts() {
         .await
         .unwrap();
     let layout = data_layout(root);
-    assert_eq!(layout.base_parquet, 1);
-    assert_eq!(layout.log_files, 4);
+    assert_eq!(layout.base_parquet, 3);
+    assert_eq!(layout.log_files, 3);
     assert_snapshot_async(&table, vec![("a", 11), ("b", 20), ("c", 3), ("d", 4)]).await;
 
     // Delete → delete log block file(s), snapshot excludes key.
@@ -398,8 +395,8 @@ async fn test_mor_lifecycle_asserts_base_and_log_file_counts() {
         .unwrap();
     assert_eq!(deleted.num_deletes, 1);
     let layout = data_layout(root);
-    assert_eq!(layout.base_parquet, 1);
-    assert_eq!(layout.log_files, 5, "MOR delete must append a log file");
+    assert_eq!(layout.base_parquet, 3);
+    assert_eq!(layout.log_files, 4, "MOR delete must append a log file");
     assert_snapshot_async(&table, vec![("a", 11), ("b", 20), ("d", 4)]).await;
 
     // Read-optimized should ignore logs and still see pre-log base values for updated keys.
@@ -407,11 +404,16 @@ async fn test_mor_lifecycle_asserts_base_and_log_file_counts() {
         .read(&ReadOptions::new().with_hudi_option("hoodie.read.use.read_optimized.mode", "true"))
         .await
         .unwrap();
-    // RO sees bases only: the original append(a=1,b=2); packed inserts c/d
-    // live in logs (small-file routing) and are invisible until compaction.
+    // RO sees base files only: the original append and the inserted groups,
+    // without the logged updates and the delete of c.
     assert_eq!(
         rows_by_id(&ro),
-        vec![("a".to_string(), 1), ("b".to_string(), 2)]
+        vec![
+            ("a".to_string(), 1),
+            ("b".to_string(), 2),
+            ("c".to_string(), 3),
+            ("d".to_string(), 4)
+        ]
     );
 
     // Incremental from earliest includes all committed data as of latest (merged).
@@ -444,7 +446,7 @@ async fn test_mor_lifecycle_asserts_base_and_log_file_counts() {
     // Durable after reopen.
     let reopened = Table::new(base_uri).await.unwrap();
     assert_snapshot_async(&reopened, vec![("a", 11), ("b", 20), ("d", 4)]).await;
-    assert_eq!(data_layout(root).log_files, 5);
+    assert_eq!(data_layout(root).log_files, 4);
 }
 
 #[tokio::test]
@@ -605,13 +607,13 @@ async fn test_record_index_requires_metadata() {
     let dir = tempdir().unwrap();
     let err = Table::create(dir.path().to_str().unwrap())
         .with_table_name("trips")
-        .with_metadata(false)
-        .with_record_index(true)
+        .with_metadata_table_enabled(false)
+        .with_record_index_enabled(true)
         .create()
         .await
         .unwrap_err();
     assert!(matches!(err, hudi_core::error::CoreError::Write(_)));
-    assert!(err.to_string().contains("record index requires"));
+    assert!(err.to_string().contains("record_index requires"));
 }
 
 /// A create that fails after writing `hoodie.properties` removes it, whichever
@@ -649,7 +651,7 @@ async fn test_record_index_off_falls_back_to_simple_index() {
     let mut table = Table::create(dir.path().to_str().unwrap())
         .with_table_name("trips")
         .with_record_key_fields(["id"])
-        .with_record_index(false)
+        .with_record_index_enabled(false)
         .create()
         .await
         .unwrap();
@@ -799,7 +801,6 @@ async fn test_create_props_match_spark_shape() {
     let props = std::fs::read_to_string(root.join(".hoodie/hoodie.properties")).unwrap();
     for key in [
         "hoodie.table.checksum=",
-        "hoodie.database.name=default",
         "hoodie.table.base.file.format=PARQUET",
         "hoodie.populate.meta.fields=true",
         "hoodie.timeline.path=timeline",
@@ -820,9 +821,11 @@ async fn test_create_props_match_spark_shape() {
         !props.contains("hoodie.metadata.record.index.enable="),
         "must not invent write-side hoodie.metadata.record.index.enable in table props:\n{props}"
     );
-    // Checksum must match Java CRC32("default.trips")
+    // Java persists no database name unless one is given, and its checksum
+    // is then CRC32(".trips").
+    assert!(!props.contains("hoodie.database.name"), "{props}");
     assert!(
-        props.contains("hoodie.table.checksum=2200697520"),
+        props.contains("hoodie.table.checksum=3761586722"),
         "{props}"
     );
 
@@ -924,7 +927,7 @@ async fn test_cow_upsert_preserves_unrelated_file_groups() {
         .with_table_name("trips")
         .with_record_key_fields(["id"])
         .with_partition_fields(["city"])
-        .with_metadata(false)
+        .with_metadata_table_enabled(false)
         .with_option("hoodie.parquet.max.file.size", "1")
         .with_option("hoodie.copyonwrite.record.size.estimate", "1")
         .create()
@@ -1035,4 +1038,67 @@ fn walkdir_count_parquet(root: &std::path::Path) -> usize {
         }
     }
     n
+}
+
+/// Keys spread over every record index shard, so a lookup has to route each
+/// key to its shard and honour later log blocks and delete blocks over
+/// earlier ones.
+#[tokio::test]
+async fn test_record_index_lookup_across_shards_blocks_and_tombstones() {
+    let dir = tempdir().unwrap();
+    let mut table = Table::create(dir.path().to_str().unwrap())
+        .with_table_name("trips")
+        .with_record_key_fields(["id"])
+        .create()
+        .await
+        .unwrap();
+    let total = 20_000usize;
+    let key = |i: usize| format!("{:08x}-{i}", i.wrapping_mul(2_654_435_761));
+    let keys: Vec<String> = (0..total).map(key).collect();
+    table
+        .append([batch(
+            keys.iter().map(|k| (k.as_str(), 1)).collect::<Vec<_>>(),
+        )])
+        .await
+        .unwrap();
+
+    // Every 7th key is updated, every 11th deleted; a key that is both is
+    // deleted last, so the index must answer "absent" for it afterwards.
+    let updated: Vec<&str> = keys.iter().step_by(7).map(String::as_str).collect();
+    let result = table
+        .upsert([batch(updated.iter().map(|k| (*k, 2)).collect())])
+        .await
+        .unwrap();
+    assert_eq!((result.num_updates, result.num_inserts), (updated.len(), 0));
+
+    let deleted: Vec<&str> = keys.iter().step_by(11).map(String::as_str).collect();
+    let result = table
+        .delete_keys(deleted.iter().map(|k| HoodieKey {
+            record_key: (*k).to_string(),
+            partition_path: String::new(),
+        }))
+        .await
+        .unwrap();
+    assert_eq!(result.num_deletes, deleted.len());
+
+    // Re-upserting a mix of live, deleted and unknown keys exercises the
+    // lookup against both the log blocks and the delete blocks.
+    let probe: Vec<(&str, i64)> = vec![
+        (updated[1], 3),        // updated, still live
+        (deleted[1], 3),        // deleted: must come back as an insert
+        (keys[77].as_str(), 3), // updated, then deleted: also an insert
+        (keys[2].as_str(), 3),
+        ("never-written", 3),
+    ];
+    let result = table.upsert([batch(probe)]).await.unwrap();
+    assert_eq!((result.num_updates, result.num_inserts), (2, 3));
+
+    let rows = rows_by_id(&table.read(&ReadOptions::new()).await.unwrap());
+    assert_eq!(rows.len(), total - deleted.len() + 3);
+    let value = |k: &str| rows.iter().find(|(id, _)| id == k).map(|(_, v)| *v);
+    assert_eq!(value(updated[1]), Some(3));
+    assert_eq!(value(deleted[1]), Some(3));
+    assert_eq!(value(deleted[2]), None);
+    assert_eq!(value(updated[2]), Some(2));
+    assert_eq!(value("never-written"), Some(3));
 }

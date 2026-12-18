@@ -20,11 +20,21 @@ use crate::Result;
 use crate::config::table::TimelineTimezoneValue;
 use crate::error::CoreError;
 use crate::metadata::HUDI_METADATA_DIR;
-use crate::storage::error::StorageError;
+use crate::storage::util::join_path_segments;
 use chrono::{DateTime, Local, NaiveDateTime, TimeZone, Timelike, Utc};
 use std::cmp::Ordering;
-use std::path::PathBuf;
 use std::str::FromStr;
+
+/// Java `HoodieTimeline.INIT_INSTANT_TS`.
+pub(crate) const INIT_INSTANT_TS: &str = "00000000000000";
+
+/// Java `HoodieTimeline.METADATA_BOOTSTRAP_INSTANT_TS`, the instant of a
+/// METADATA_ONLY bootstrap's skeleton base files.
+pub(crate) const METADATA_BOOTSTRAP_INSTANT_TS: &str = "00000000000001";
+
+/// Java `HoodieTimeline.FULL_BOOTSTRAP_INSTANT_TS`, the instant of a
+/// FULL_RECORD bootstrap's base files.
+pub(crate) const FULL_BOOTSTRAP_INSTANT_TS: &str = "00000000000002";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Action {
@@ -44,6 +54,16 @@ pub enum Action {
     Rollback,
     /// A restore, which is made up of several rollbacks.
     Restore,
+    /// A compaction of merge-on-read file groups. Pending states carry this
+    /// action; the completed instant is a [`Action::Commit`], as Java writes
+    /// it, so it is absent from [`DEFAULT_LOADING_ACTIONS`] like the others
+    /// that never complete under their own name.
+    ///
+    /// [`DEFAULT_LOADING_ACTIONS`]: crate::timeline::DEFAULT_LOADING_ACTIONS
+    Compaction,
+    /// A clean, which deletes file slices older than its earliest commit to
+    /// retain. Not a commit, so it is loaded only by a caller that names it.
+    Clean,
 }
 
 impl FromStr for Action {
@@ -56,6 +76,8 @@ impl FromStr for Action {
             "replacecommit" => Ok(Action::ReplaceCommit),
             "rollback" => Ok(Action::Rollback),
             "restore" => Ok(Action::Restore),
+            "compaction" => Ok(Action::Compaction),
+            "clean" => Ok(Action::Clean),
             _ => Err(CoreError::Timeline(format!("Invalid action: {s}"))),
         }
     }
@@ -69,6 +91,8 @@ impl AsRef<str> for Action {
             Action::ReplaceCommit => "replacecommit",
             Action::Rollback => "rollback",
             Action::Restore => "restore",
+            Action::Compaction => "compaction",
+            Action::Clean => "clean",
         }
     }
 }
@@ -80,7 +104,6 @@ impl Action {
 }
 
 /// The [State] of an [Instant] represents the status of the action performed on the table.
-#[allow(dead_code)]
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub enum State {
     Requested,
@@ -119,7 +142,6 @@ impl AsRef<str> for State {
 /// `{requestedTimestamp}_{completionTimestamp}.{action}` instead of `{timestamp}.{action}`.
 /// The `timestamp` field stores the requested timestamp, and `completion_timestamp` stores
 /// the completion timestamp for v8+ completed instants.
-#[allow(dead_code)]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Instant {
     /// The timestamp when the action was requested (used for ordering and identification).
@@ -240,8 +262,11 @@ impl Instant {
     /// has to map them somewhere; epoch 0/1/2 ms places them before every real
     /// instant and in the same order as the 17-character forms the metadata
     /// table writes for the same purpose.
-    const BOOTSTRAP_INSTANT_TIMES: [&'static str; 3] =
-        ["00000000000000", "00000000000001", "00000000000002"];
+    const BOOTSTRAP_INSTANT_TIMES: [&'static str; 3] = [
+        INIT_INSTANT_TS,
+        METADATA_BOOTSTRAP_INSTANT_TS,
+        FULL_BOOTSTRAP_INSTANT_TS,
+    ];
 
     fn validate_timestamp(timestamp: &str) -> Result<()> {
         if !matches!(timestamp.len(), 14 | 17) {
@@ -258,7 +283,7 @@ impl Instant {
     /// 1. Date format: `yyyyMMddHHmmss` (14 chars) or `yyyyMMddHHmmssSSS` (17 chars)
     /// 2. Epoch milliseconds: 17-digit number representing milliseconds since Unix epoch
     ///    (used by metadata table for timestamps like `00000000000000000`), or one
-    ///    of the [`Self::BOOTSTRAP_INSTANT_TIMES`] sentinels.
+    ///    of the `Self::BOOTSTRAP_INSTANT_TIMES` sentinels.
     ///
     /// The function tries date format first, then falls back to epoch milliseconds
     /// if the date parsing fails (e.g., invalid month/day like `00`).
@@ -374,15 +399,7 @@ impl Instant {
     /// Get the relative path with a specified base directory.
     /// Use `.hoodie/` for pre-v8 tables (Layout Version 1) or `.hoodie/timeline/` for v8+ tables (Layout Version 2).
     pub fn relative_path_with_base(&self, base_dir: &str) -> Result<String> {
-        let mut commit_file_path = PathBuf::from(base_dir);
-        commit_file_path.push(self.file_name());
-        commit_file_path
-            .to_str()
-            .ok_or(StorageError::InvalidPath(format!(
-                "Failed to get file path for {self:?}"
-            )))
-            .map_err(CoreError::Storage)
-            .map(|s| s.to_string())
+        Ok(join_path_segments(base_dir, &self.file_name()))
     }
 
     pub fn is_replacecommit(&self) -> bool {
@@ -516,6 +533,10 @@ mod tests {
         );
     }
 
+    // This test fixes the timezone via the POSIX `TZ` environment variable,
+    // which the `chrono`/OS local-time path honors on Unix but not on Windows
+    // (Windows ignores `TZ` and uses the OS timezone). Exercised off-Windows.
+    #[cfg(not(windows))]
     #[test]
     #[serial(env_vars)]
     fn test_create_instant_using_local_timezone() {
@@ -754,6 +775,8 @@ mod tests {
             Action::ReplaceCommit,
             Action::Rollback,
             Action::Restore,
+            Action::Compaction,
+            Action::Clean,
         ] {
             let suffix = action.as_ref();
             assert_eq!(

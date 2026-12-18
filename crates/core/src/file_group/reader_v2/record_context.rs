@@ -30,12 +30,19 @@
 //! struct.
 
 use crate::Result;
+use crate::config::HudiConfigs;
 use crate::config::table::HudiTableConfig;
 use crate::error::CoreError;
 use crate::file_group::reader_v2::buffered_record::{BufferedRecord, OrderingValue};
-use crate::file_group::reader_v2::delete_context::DeleteContext;
+use crate::file_group::reader_v2::delete_context::{DeleteContext, built_in_delete_column};
+use crate::keygen::record_key::{construct_record_key, render_key_field};
 use crate::metadata::meta_field::MetaField;
-use arrow_array::{Array, ArrayRef, ListArray, RecordBatch, StringArray, StructArray, UnionArray};
+use crate::metadata::meta_field::Operation;
+use crate::util::arrow::{borrowed_nested_column, nested_column};
+use arrow_array::{
+    Array, BooleanArray, Int32Array, Int64Array, ListArray, RecordBatch, StringArray, StructArray,
+    UnionArray,
+};
 use arrow_schema::{DataType, SchemaRef};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -49,18 +56,94 @@ use std::sync::Arc;
 /// LOUDLY on the delete path (matching every other unsupported ordering type).
 const MAX_DECIMAL_ORDERING_SCALE: i8 = 38;
 
-/// `_hoodie_operation` meta-column value for a DELETE change. This is the
-/// `HoodieOperation` enum NAME (not the enum constant's Java identifier) as
-/// persisted by the writer — `HoodieOperation.DELETE.getName()` == `"D"`. Java's
-/// `RecordContext.isDeleteHoodieOperation` resolves it via
-/// `HoodieOperation.fromName`, which only accepts these short names.
-const HOODIE_OPERATION_DELETE: &str = "D";
+/// Resolve delete columns once per decoded log batch. The reader schema
+/// controls which built-in markers apply, but the arrays come from the batch
+/// because a projected Avro log block keeps its writer's field order.
+struct DeleteMarkers<'a> {
+    built_in: Option<&'a BooleanArray>,
+    operation: Option<&'a StringArray>,
+    custom: Option<CustomDeleteMarker<'a>>,
+}
 
-/// `_hoodie_operation` meta-column value for an UPDATE_BEFORE change
-/// (`HoodieOperation.UPDATE_BEFORE.getName()` == `"-U"`). A changelog
-/// UPDATE_BEFORE row is the pre-image of an update and is treated as a delete on
-/// read, matching Java `HoodieOperation.isUpdateBefore`.
-const HOODIE_OPERATION_UPDATE_BEFORE: &str = "-U";
+enum CustomDeleteMarker<'a> {
+    String(&'a StringArray, &'a str),
+    Int32(&'a Int32Array, i32),
+    Int64(&'a Int64Array, i64),
+}
+
+impl<'a> CustomDeleteMarker<'a> {
+    fn new(array: &'a dyn Array, marker: &'a str) -> Option<Self> {
+        if let Some(array) = array.as_any().downcast_ref::<StringArray>() {
+            return Some(Self::String(array, marker));
+        }
+        // The marker was compared to the integer's decimal string. Reject
+        // spellings such as "01" and "+1" before using numeric equality.
+        let value = marker
+            .parse::<i64>()
+            .ok()
+            .filter(|n| n.to_string() == marker)?;
+        if let Some(array) = array.as_any().downcast_ref::<Int32Array>() {
+            return i32::try_from(value).ok().map(|n| Self::Int32(array, n));
+        }
+        array
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .map(|array| Self::Int64(array, value))
+    }
+
+    fn matches(&self, row: usize) -> bool {
+        match *self {
+            Self::String(array, marker) => array.is_valid(row) && array.value(row) == marker,
+            Self::Int32(array, marker) => array.is_valid(row) && array.value(row) == marker,
+            Self::Int64(array, marker) => array.is_valid(row) && array.value(row) == marker,
+        }
+    }
+}
+
+impl<'a> DeleteMarkers<'a> {
+    fn new(batch: &'a RecordBatch, context: Option<&'a DeleteContext>) -> Self {
+        let built_in = built_in_delete_column(batch, context);
+        let operation = match context {
+            Some(ctx) => ctx.hoodie_operation_pos.and_then(|pos| {
+                if batch
+                    .schema_ref()
+                    .fields()
+                    .get(pos)
+                    .is_some_and(|field| field.name() == "_hoodie_operation")
+                {
+                    Some(batch.column(pos))
+                } else {
+                    batch.column_by_name("_hoodie_operation")
+                }
+            }),
+            None => batch.column_by_name("_hoodie_operation"),
+        }
+        .and_then(|array| array.as_any().downcast_ref());
+        let custom = context
+            .and_then(|ctx| ctx.custom_delete_marker.as_ref())
+            .and_then(|(name, marker)| {
+                CustomDeleteMarker::new(batch.column_by_name(name)?.as_ref(), marker)
+            });
+        Self {
+            built_in,
+            operation,
+            custom,
+        }
+    }
+
+    fn is_delete(&self, row: usize) -> bool {
+        self.built_in
+            .is_some_and(|array| array.is_valid(row) && array.value(row))
+            || self.operation.is_some_and(|array| {
+                array.is_valid(row)
+                    && Operation::from_name(array.value(row)).is_ok_and(Operation::is_delete)
+            })
+            || self
+                .custom
+                .as_ref()
+                .is_some_and(|marker| marker.matches(row))
+    }
+}
 
 /// Lazy, single-row ordering-value accessor over one batch column.
 ///
@@ -92,8 +175,10 @@ pub enum OrderingAccessor<'b> {
     Decimal(&'b arrow_array::Decimal128Array),
     /// Multi-field (composite) ordering — `OrderingValue::Composite` cannot be
     /// built lazily from a single column, so it is precomputed eagerly via
-    /// [`RecordContext::get_ordering_values`] and indexed by row. Only composite
-    /// ordering pays the full-batch allocation.
+    /// [`RecordContext::get_ordering_values`] and indexed by row. Composite
+    /// ordering, and a nested single field under a struct with null rows (whose
+    /// column must be copied to carry the struct's nulls), pay the full-batch
+    /// allocation.
     Precomputed(Vec<Option<OrderingValue>>),
 }
 
@@ -257,9 +342,8 @@ impl<'b> OrderingAccessor<'b> {
 /// ## Instance methods (record-level operations needing config):
 /// - `get_record_keys` — mirrors `RecordContext.getRecordKey(T, Schema)`
 /// - `get_ordering_values` — mirrors `RecordContext.getOrderingValue(T, Schema, List<String>)`
-/// - `batch_to_buffered_records` — combines key + ordering extraction
-/// - `delete_batch_to_keys` — extracts record keys from delete batches
-/// - `is_delete_record` — mirrors `RecordContext.isDeleteRecord(T, DeleteContext)`
+/// - `batch_to_buffered_records` — extracts keys and ordering values and detects deletes
+/// - `delete_batch_to_keys_with_ordering` — extracts record keys and ordering values from delete batches
 ///
 /// ## Associated functions (engine-level, no config needed):
 /// - `to_binary_row` — mirrors `RecordContext.toBinaryRow(Schema, T)`
@@ -292,11 +376,24 @@ pub struct RecordContext {
     /// When false, computes key from configured record key columns.
     /// Carried from the table config for parity; key extraction keys off the record
     /// key fields directly.
-    #[allow(dead_code)]
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "Java picks key extraction by it; this crate keys off the record key fields, so only the tests read it"
+        )
+    )]
     pub populate_meta_fields: bool,
 
     /// Partition path for constructing delete rows.
     /// Mirrors Java's `RecordContext.partitionPath`.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "Java's `RecordContext.partitionPath`; only the tests read it here"
+        )
+    )]
     pub partition_path: String,
 
     /// Whether a SINGLE-field virtual key must be encoded as `<field>:<value>`
@@ -320,16 +417,6 @@ impl Default for RecordContext {
 }
 
 impl RecordContext {
-    /// Composite-record-key separators + placeholders, matching Java `KeyGenerator`
-    /// (`DEFAULT_COLUMN_VALUE_SEPARATOR` `:`, `DEFAULT_RECORD_KEY_PARTS_SEPARATOR` `,`,
-    /// `NULL_RECORDKEY_PLACEHOLDER`, `EMPTY_RECORDKEY_PLACEHOLDER`). These MUST stay in sync
-    /// with the writer's key generator so a key reconstructed at read time equals the one
-    /// the writer stored.
-    const COMPOSITE_KEY_COLUMN_VALUE_SEPARATOR: char = ':';
-    const COMPOSITE_KEY_PARTS_SEPARATOR: char = ',';
-    const NULL_RECORDKEY_PLACEHOLDER: &'static str = "__null__";
-    const EMPTY_RECORDKEY_PLACEHOLDER: &'static str = "__empty__";
-
     /// Canonical parse of the table's record-key field list — the single source of truth
     /// shared with [`ReaderContext::record_key_fields_from`] (which delegates here) so the
     /// reader can't disagree with the record context on what the key fields are.
@@ -347,17 +434,25 @@ impl RecordContext {
         if populate_meta_fields {
             return vec![MetaField::RecordKey.as_ref().to_string()];
         }
+        let fields = Self::configured_record_key_fields(table_config);
+        if fields.is_empty() {
+            vec![MetaField::RecordKey.as_ref().to_string()]
+        } else {
+            fields
+        }
+    }
+
+    pub(crate) fn configured_record_key_fields(
+        table_config: &HashMap<String, String>,
+    ) -> Vec<String> {
         table_config
             .get(HudiTableConfig::RecordKeyFields.as_ref())
-            .map(|fields| {
-                fields
-                    .split(',')
-                    .map(|f| f.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect::<Vec<_>>()
-            })
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| vec![MetaField::RecordKey.as_ref().to_string()])
+            .into_iter()
+            .flat_map(|fields| fields.split(','))
+            .map(str::trim)
+            .filter(|field| !field.is_empty())
+            .map(str::to_string)
+            .collect()
     }
 
     /// Create a new RecordContext from table configuration.
@@ -422,26 +517,13 @@ impl RecordContext {
         }
     }
 
-    /// Table version at or above which a `ComplexKeyGenerator` ALWAYS encodes the
-    /// single record-key field name (Java `HoodieTableVersion.NINE`).
-    const COMPLEX_KEYGEN_ENCODE_MIN_TABLE_VERSION: i32 = 9;
-    /// Write config controlling single-field complex-keygen encoding for table
-    /// versions below NINE. Java `HoodieWriteConfig.COMPLEX_KEYGEN_NEW_ENCODING`
-    /// (default `false`). When absent/false, the field name IS encoded.
-    const COMPLEX_KEYGEN_NEW_ENCODING_KEY: &'static str =
-        "hoodie.write.complex.keygen.new.encoding";
-
     /// Whether a single-field VIRTUAL key is stored as `<field>:<value>` by the
     /// writer's key generator, so the reader must reconstruct the same shape.
-    ///
-    /// Mirrors Java: a `ComplexKeyGenerator`/`ComplexAvroKeyGenerator` over a SINGLE
-    /// record-key field prefixes the field name when
-    /// `KeyGenUtils.encodeSingleKeyFieldNameForComplexKeyGen` is true —
-    /// `tableVersion >= NINE || !COMPLEX_KEYGEN_NEW_ENCODING` (the config defaults to
-    /// `false`, so v9 always encodes and v6/v8 encode by default). Only applies to
-    /// virtual-key tables; meta-field tables read the already-encoded key from
-    /// `_hoodie_record_key`.
-    fn should_encode_single_complex_key_field(
+    /// Resolved by the writer's own rule (key generator class, then type, then
+    /// inference, plus `KeyGenUtils.encodeSingleKeyFieldNameForComplexKeyGen`).
+    /// Only applies to virtual-key tables; meta-field tables read the
+    /// already-encoded key from `_hoodie_record_key`.
+    pub(crate) fn should_encode_single_complex_key_field(
         table_config: &HashMap<String, String>,
         populate_meta_fields: bool,
         num_record_key_fields: usize,
@@ -449,25 +531,10 @@ impl RecordContext {
         if populate_meta_fields || num_record_key_fields != 1 {
             return false;
         }
-        let is_complex_keygen = table_config
-            .get(HudiTableConfig::KeyGeneratorClass.as_ref())
-            .map(|c| c.ends_with("ComplexKeyGenerator") || c.ends_with("ComplexAvroKeyGenerator"))
-            .unwrap_or(false);
-        if !is_complex_keygen {
-            return false;
-        }
-        // `tableVersion >= NINE || !COMPLEX_KEYGEN_NEW_ENCODING`. An unparseable /
-        // absent version falls back to the new-encoding config alone (which defaults
-        // to `false` → encode), matching the common default.
-        let table_version = table_config
-            .get(HudiTableConfig::TableVersion.as_ref())
-            .and_then(|v| v.trim().parse::<i32>().ok());
-        let new_encoding = table_config
-            .get(Self::COMPLEX_KEYGEN_NEW_ENCODING_KEY)
-            .map(|v| v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
-        table_version.is_some_and(|v| v >= Self::COMPLEX_KEYGEN_ENCODE_MIN_TABLE_VERSION)
-            || !new_encoding
+        let configs = HudiConfigs::new(table_config.iter().map(|(k, v)| (k.as_str(), v.clone())));
+        // The generators the writer does not reproduce (timestamp, custom) store a
+        // single-field key as the bare value.
+        crate::keygen::encodes_single_key_field_name(&configs).unwrap_or(false)
     }
 
     // =========================================================================
@@ -494,10 +561,9 @@ impl RecordContext {
     /// allocation, preserving the vectorized base-merge kernel's hot path). With
     /// VIRTUAL KEYS (`hoodie.populate.meta.fields=false`) the key field is a real
     /// data column whose Arrow type is NOT necessarily `Utf8` — e.g. an
-    /// `id INT` primary key. Such a column is stringified via
-    /// [`Self::stringify_record_key_column`], mirroring Hudi's
-    /// `SimpleKeyGenerator`, which derives the record key from the field's string
-    /// value. Both the base-file side (here) and the log side
+    /// `id INT` primary key. Such a column is stringified the way the Java key
+    /// generator renders the field value (shared with the writer through
+    /// [`render_key_field`]). Both the base-file side (here) and the log side
     /// ([`Self::get_record_keys`] via `batch_to_buffered_records`) go through this
     /// method, so their merge keys are stringified identically and match by
     /// construction.
@@ -505,8 +571,7 @@ impl RecordContext {
     /// # Errors
     /// Returns [`CoreError::ReadFileSliceError`] if the key field is absent from
     /// `batch`, and [`CoreError::Unsupported`] if a virtual-key column has a type
-    /// hudi-rs does not derive record keys from (see
-    /// [`Self::stringify_record_key_column`]).
+    /// hudi-rs does not derive record keys from (see [`render_key_field`]).
     pub fn record_key_array(&self, batch: &RecordBatch) -> Result<StringArray> {
         // Composite virtual key (>1 record-key field): reconstruct `field:val,field:val`
         // per row, mirroring Java `KeyGenerator.constructRecordKey`. Both the base-file side
@@ -531,41 +596,15 @@ impl RecordContext {
                 ))
             })?;
 
-        Self::stringify_key_field_column(batch.column(col_idx), &self.record_key_field)
+        render_key_field(batch.column(col_idx).as_ref(), &self.record_key_field)
     }
 
-    /// Stringify one record-key field's column into a [`StringArray`], the shared building
-    /// block for both the single-field key and every field of a composite key. A `Utf8`
-    /// column is cloned (a cheap Arc-buffer bump, not a data copy); any other type goes
-    /// through [`Self::stringify_record_key_column`] (integral types supported, others
-    /// rejected loudly). Using one helper guarantees the single-field, composite, base, and
-    /// log sides all derive keys identically.
-    fn stringify_key_field_column(column: &ArrayRef, field: &str) -> Result<StringArray> {
-        match column.data_type() {
-            DataType::Utf8 => Ok(column
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .expect("Utf8 column downcasts to StringArray")
-                .clone()),
-            _ => Self::stringify_record_key_column(column.as_ref(), field),
-        }
-    }
-
-    /// Build the merge key for a COMPOSITE virtual key (>1 record-key field), mirroring Java
-    /// `KeyGenerator.constructRecordKey`: for each field append `<field>:<value>`, join the
-    /// parts with `,`, substitute `__null__` / `__empty__` for null / empty values, and error
-    /// if every field is null/empty (matching Java's `HoodieKeyException`). Each field column
-    /// is stringified through the same path as the single-field key (`Utf8` clone or
-    /// [`Self::stringify_record_key_column`]), so a key over e.g. `id INT, name STRING` is
-    /// keyed identically on the base and log sides. All record-key fields are present in the
-    /// batch because the schema handler adds every one to the required schema.
-    ///
-    /// Note: `,` / `:` occurring INSIDE field values are NOT escaped, matching Java's
-    /// `KeyGenerator.constructRecordKey` bug-for-bug (e.g. `name = "a,b:c"` yields an
-    /// ambiguous key). That ambiguity is inherited by design: both the base and log sides
-    /// construct the key identically through this method, so base/log pairing is unaffected.
+    /// Build the merge key for a COMPOSITE virtual key (>1 record-key field), or a single
+    /// field the complex key generator encodes, through Java
+    /// `KeyGenerator.constructRecordKey` (shared with the writer). All record-key fields are
+    /// present in the batch because the schema handler adds every one to the required
+    /// schema.
     fn build_composite_record_key_array(&self, batch: &RecordBatch) -> Result<StringArray> {
-        // Stringify each key field's column once, preserving nulls.
         let mut per_field: Vec<StringArray> = Vec::with_capacity(self.record_key_fields.len());
         for field in &self.record_key_fields {
             let col_idx = batch.schema().index_of(field).map_err(|e| {
@@ -573,86 +612,15 @@ impl RecordContext {
                     "Composite key field '{field}' not found in schema: {e}"
                 ))
             })?;
-            per_field.push(Self::stringify_key_field_column(
-                batch.column(col_idx),
-                field,
-            )?);
+            per_field.push(render_key_field(batch.column(col_idx).as_ref(), field)?);
         }
-
-        let num_rows = batch.num_rows();
-        let mut keys: Vec<String> = Vec::with_capacity(num_rows);
-        for row in 0..num_rows {
-            let mut key = String::new();
-            let mut all_null_or_empty = true;
-            for (i, field) in self.record_key_fields.iter().enumerate() {
-                if i > 0 {
-                    key.push(Self::COMPOSITE_KEY_PARTS_SEPARATOR);
-                }
-                key.push_str(field);
-                key.push(Self::COMPOSITE_KEY_COLUMN_VALUE_SEPARATOR);
-                let col = &per_field[i];
-                if col.is_null(row) {
-                    key.push_str(Self::NULL_RECORDKEY_PLACEHOLDER);
-                } else {
-                    let value = col.value(row);
-                    if value.is_empty() {
-                        key.push_str(Self::EMPTY_RECORDKEY_PLACEHOLDER);
-                    } else {
-                        key.push_str(value);
-                        all_null_or_empty = false;
-                    }
-                }
-            }
-            if all_null_or_empty {
-                return Err(CoreError::ReadFileSliceError(format!(
-                    "composite record key is entirely null/empty for fields {:?}; a record \
-                     key cannot be null or empty (mirrors Java HoodieKeyException)",
-                    self.record_key_fields
-                )));
-            }
-            keys.push(key);
-        }
+        let keys = (0..batch.num_rows())
+            .map(|row| {
+                construct_record_key(&self.record_key_fields, &per_field, row)
+                    .map_err(CoreError::ReadFileSliceError)
+            })
+            .collect::<Result<Vec<String>>>()?;
         Ok(StringArray::from(keys))
-    }
-
-    /// Convert a non-`Utf8` virtual record-key column into a [`StringArray`],
-    /// mirroring Hudi's `SimpleKeyGenerator` (the key is the field value's string
-    /// form). Supports string and integral key fields — the types Hudi allows as
-    /// a simple record key in practice. Any other type is rejected LOUDLY with
-    /// [`CoreError::Unsupported`] rather than guessing a string form that might
-    /// not match the writer's key generator (which would silently mis-key the
-    /// merge). For a COMPOSITE virtual key, [`Self::build_composite_record_key_array`]
-    /// calls this per field, so the same per-column type handling is shared.
-    fn stringify_record_key_column(column: &dyn Array, field: &str) -> Result<StringArray> {
-        match column.data_type() {
-            DataType::LargeUtf8
-            | DataType::Int8
-            | DataType::Int16
-            | DataType::Int32
-            | DataType::Int64
-            | DataType::UInt8
-            | DataType::UInt16
-            | DataType::UInt32
-            | DataType::UInt64 => {
-                let string_column = arrow_cast::cast(column, &DataType::Utf8).map_err(|e| {
-                    CoreError::ReadFileSliceError(format!(
-                        "failed to stringify virtual record-key column '{field}' of type {:?}: {e}",
-                        column.data_type()
-                    ))
-                })?;
-                Ok(string_column
-                    .as_any()
-                    .downcast_ref::<StringArray>()
-                    .expect("cast to Utf8 yields a StringArray")
-                    .clone())
-            }
-            other => Err(CoreError::Unsupported(format!(
-                "virtual record-key column '{field}' has type {other:?}; hudi-rs \
-                 derives record keys only from string and integral key fields (matching \
-                 SimpleKeyGenerator). Refusing to guess a string form that may not match \
-                 the writer's key generator."
-            ))),
-        }
     }
 
     /// Extract ordering values from the first ordering field column.
@@ -660,7 +628,9 @@ impl RecordContext {
     /// Mirrors Java's `RecordContext.getOrderingValue(T, Schema, List<String>)`,
     /// applied to each row in the batch.
     ///
-    /// Uses `self.ordering_field_names` to locate the ordering column.
+    /// Uses `self.ordering_field_names` to locate the ordering column, by
+    /// top-level name or by dotted path to a nested field (`meta.ts`), as
+    /// [`nested_column`] resolves it.
     /// Supports Int32, Int64, Float32, Float64, and Utf8 column types.
     /// Returns None if no ordering fields specified or column not found.
     pub fn get_ordering_values(
@@ -670,12 +640,10 @@ impl RecordContext {
         match self.ordering_field_names.as_slice() {
             // No precombine/ordering field configured → no ordering values.
             [] => Ok(None),
-            [field_name] => match batch.schema().index_of(field_name) {
-                Ok(col_idx) => Ok(Self::column_to_ordering_values(
-                    batch.column(col_idx).as_ref(),
-                )),
+            [field_name] => match nested_column(batch, field_name)? {
+                Some(column) => Ok(Self::column_to_ordering_values(column.as_ref())),
                 // Ordering field not present in this batch's schema → no ordering value.
-                Err(_) => Ok(None),
+                None => Ok(None),
             },
             // Multi-field (composite) ordering, e.g. MySql Debezium's
             // `(_event_bin_file, _event_pos)`. Build one `OrderingValue::Composite`
@@ -692,16 +660,14 @@ impl RecordContext {
                 let mut per_field: Vec<Vec<Option<OrderingValue>>> =
                     Vec::with_capacity(fields.len());
                 for field_name in fields {
-                    match batch.schema().index_of(field_name) {
-                        Ok(col_idx) => {
-                            match Self::column_to_ordering_values(batch.column(col_idx).as_ref()) {
-                                Some(vals) => per_field.push(vals),
-                                // Unsupported field type → no composite ordering.
-                                None => return Ok(None),
-                            }
-                        }
+                    match nested_column(batch, field_name)? {
+                        Some(column) => match Self::column_to_ordering_values(column.as_ref()) {
+                            Some(vals) => per_field.push(vals),
+                            // Unsupported field type → no composite ordering.
+                            None => return Ok(None),
+                        },
                         // A composite ordering field absent from this batch → none.
-                        Err(_) => return Ok(None),
+                        None => return Ok(None),
                     }
                 }
                 let num_rows = batch.num_rows();
@@ -738,8 +704,8 @@ impl RecordContext {
     /// exactly, because the single-column case and the eager path both resolve the
     /// column through [`OrderingAccessor::from_column`]: integers/dates/timestamps/
     /// boolean → `Long`, `Float64`/`Float32` → `Double`, `Utf8`/`LargeUtf8` →
-    /// `String`; null or unsupported type → `None`; multi-column → eager
-    /// `Composite` via [`Self::get_ordering_values`].
+    /// `String`; null or unsupported type → `None`; multi-column or nested field
+    /// → eager values via [`Self::get_ordering_values`].
     pub fn ordering_accessor<'b>(&self, batch: &'b RecordBatch) -> Result<OrderingAccessor<'b>> {
         match self.ordering_field_names.as_slice() {
             [] => Ok(OrderingAccessor::None),
@@ -753,16 +719,28 @@ impl RecordContext {
                 Ok(col_idx) => Ok(OrderingAccessor::from_column(
                     batch.column(col_idx).as_ref(),
                 )),
-                Err(_) => Ok(OrderingAccessor::None),
+                // A nested field (`meta.ts`) is borrowed from its parent struct
+                // unless the struct has null rows, which need the eager path.
+                Err(_) => match borrowed_nested_column(batch, field_name) {
+                    Some(column) => Ok(OrderingAccessor::from_column(column.as_ref())),
+                    None => self.precomputed_ordering_accessor(batch),
+                },
             },
             // Multi-field (composite) ordering: build the per-row composite
             // values eagerly via the shared path, then index into them. Returns
             // `OrderingAccessor::None` when no composite applies (field absent /
             // unsupported element type / no rows), matching `get_ordering_values`.
-            _ => match self.get_ordering_values(batch)? {
-                Some(vals) => Ok(OrderingAccessor::Precomputed(vals)),
-                None => Ok(OrderingAccessor::None),
-            },
+            _ => self.precomputed_ordering_accessor(batch),
+        }
+    }
+
+    fn precomputed_ordering_accessor<'b>(
+        &self,
+        batch: &'b RecordBatch,
+    ) -> Result<OrderingAccessor<'b>> {
+        match self.get_ordering_values(batch)? {
+            Some(vals) => Ok(OrderingAccessor::Precomputed(vals)),
+            None => Ok(OrderingAccessor::None),
         }
     }
 
@@ -1023,8 +1001,7 @@ impl RecordContext {
     /// caller MUST intern the source batch into a single `Arc` (one `Arc` per
     /// decoded block batch) before calling, so that the resulting `BatchRef`s all
     /// share that `Arc` and `Arc::as_ptr` identity is a valid compaction grouping
-    /// key. Combines `get_record_keys` + `get_ordering_values` + `is_delete_record`
-    /// per row.
+    /// key. Resolves key, ordering and delete columns once for the batch.
     ///
     /// Mirrors the Java pattern in `KeyBasedFileGroupRecordBuffer.processDataBlock()`:
     /// ```text
@@ -1039,12 +1016,22 @@ impl RecordContext {
         batch: &Arc<RecordBatch>,
         delete_context: Option<&DeleteContext>,
     ) -> Result<Vec<(String, BufferedRecord)>> {
+        self.batch_to_buffered_records_for_merge(batch, delete_context, false)
+    }
+
+    pub(crate) fn batch_to_buffered_records_for_merge(
+        &self,
+        batch: &Arc<RecordBatch>,
+        delete_context: Option<&DeleteContext>,
+        retain_delete_images: bool,
+    ) -> Result<Vec<(String, BufferedRecord)>> {
         if batch.num_rows() == 0 {
             return Ok(Vec::new());
         }
 
         let keys = self.get_record_keys(batch)?;
         let ordering_values = self.get_ordering_values(batch)?;
+        let delete_markers = DeleteMarkers::new(batch, delete_context);
         let mut records = Vec::with_capacity(batch.num_rows());
 
         for (row_idx, key) in keys.into_iter().enumerate() {
@@ -1052,10 +1039,13 @@ impl RecordContext {
                 .as_ref()
                 .and_then(|vals| vals.get(row_idx).cloned())
                 .flatten();
-            // Mirrors Java: boolean isDelete = recordContext.isDeleteRecord(nextRecord, deleteContext)
-            let is_delete = self.is_delete_record(batch, row_idx, delete_context);
-            let record = if is_delete {
-                BufferedRecord::new_delete(key.clone(), ordering_value)
+            let record = if delete_markers.is_delete(row_idx) {
+                let delete = BufferedRecord::new_delete(key.clone(), ordering_value);
+                if retain_delete_images {
+                    delete.with_delete_image(batch.slice(row_idx, 1))
+                } else {
+                    delete
+                }
             } else {
                 // Zero-copy reference into the shared source batch; no slice
                 // or copy until the drain interleaves survivors.
@@ -1067,43 +1057,13 @@ impl RecordContext {
         Ok(records)
     }
 
-    /// Extract the record keys from a delete RecordBatch.
-    ///
-    /// Delete batches have schema: (recordKey, partitionPath, orderingVal).
-    /// This key-only variant extracts just the record keys and is a Java-parity
-    /// leftover: production code uses
-    /// [`Self::delete_batch_to_keys_with_ordering`], which also decodes each
-    /// delete's ordering value so an EVENT_TIME delete carrying a lower
-    /// ordering value does not remove the row.
-    #[allow(dead_code)]
-    pub fn delete_batch_to_keys(&self, batch: &RecordBatch) -> Result<Vec<String>> {
-        if batch.num_rows() == 0 {
-            return Ok(Vec::new());
-        }
-
-        // Delete batch schema: recordKey (col 0), partitionPath (col 1), orderingVal (col 2)
-        let key_array = batch
-            .column(0)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .ok_or_else(|| {
-                CoreError::ReadFileSliceError(
-                    "Delete batch column 0 is not a StringArray".to_string(),
-                )
-            })?;
-
-        Ok((0..key_array.len())
-            .map(|i| key_array.value(i).to_string())
-            .collect())
-    }
-
-    /// Like [`delete_batch_to_keys`] but also extracts each delete record's
-    /// ordering value from the delete batch (col 2).
+    /// Extract each delete record's key and ordering value from a delete
+    /// RecordBatch, whose schema is (recordKey, partitionPath, orderingVal).
     ///
     /// Required for `EVENT_TIME_ORDERING`: a delete only supersedes an existing
     /// record when its ordering value is `>=` the existing record's, so a delete
     /// carrying a *lower* ordering value must NOT remove the row. Dropping the
-    /// ordering value here (as the key-only [`delete_batch_to_keys`] does) makes
+    /// ordering value here makes
     /// every delete unconditionally win — correct for `COMMIT_TIME_ORDERING`
     /// (delete always wins) but wrong for `EVENT_TIME_ORDERING`.
     ///
@@ -1174,144 +1134,6 @@ impl RecordContext {
             .collect())
     }
 
-    /// Check if a record is a delete record.
-    ///
-    /// Mirrors Java's `RecordContext.isDeleteRecord(T record, DeleteContext deleteContext)`.
-    ///
-    /// Checks (in order, matching Java):
-    /// 1. Built-in: `_hoodie_is_deleted` field is true
-    /// 2. Operation: `_hoodie_operation` field is DELETE or UPDATE_BEFORE
-    /// 3. Custom: user-configured delete marker field matches configured value
-    ///
-    /// When `delete_context` is `Some`, uses pre-computed field positions and
-    /// custom delete marker config from the context. When `None`, falls back
-    /// to inline schema lookups (no custom marker support).
-    pub fn is_delete_record(
-        &self,
-        batch: &RecordBatch,
-        row_idx: usize,
-        delete_context: Option<&DeleteContext>,
-    ) -> bool {
-        self.is_built_in_delete_record(batch, row_idx, delete_context)
-            || self.is_delete_hoodie_operation(batch, row_idx, delete_context)
-            || self.is_custom_delete_record(batch, row_idx, delete_context)
-    }
-
-    /// Check 1: Built-in `_hoodie_is_deleted` field.
-    ///
-    /// Mirrors Java's `RecordContext.isBuiltInDeleteRecord(T, DeleteContext)`.
-    fn is_built_in_delete_record(
-        &self,
-        batch: &RecordBatch,
-        row_idx: usize,
-        delete_context: Option<&DeleteContext>,
-    ) -> bool {
-        // Fast path: if DeleteContext says the field doesn't exist, skip
-        if let Some(ctx) = delete_context
-            && !ctx.has_built_in_delete_field
-        {
-            return false;
-        }
-
-        let schema = batch.schema();
-        if let Some((idx, _)) = schema.column_with_name("_hoodie_is_deleted")
-            && let Some(arr) = batch
-                .column(idx)
-                .as_any()
-                .downcast_ref::<arrow_array::BooleanArray>()
-            && !arr.is_null(row_idx)
-            && arr.value(row_idx)
-        {
-            return true;
-        }
-        false
-    }
-
-    /// Check 2: `_hoodie_operation` field is DELETE or UPDATE_BEFORE.
-    ///
-    /// Mirrors Java's `RecordContext.isDeleteHoodieOperation(T, DeleteContext)`.
-    fn is_delete_hoodie_operation(
-        &self,
-        batch: &RecordBatch,
-        row_idx: usize,
-        delete_context: Option<&DeleteContext>,
-    ) -> bool {
-        // Use pre-computed position from DeleteContext if available
-        let col_idx = if let Some(ctx) = delete_context {
-            match ctx.hoodie_operation_pos {
-                Some(pos) => pos,
-                None => return false, // field not in schema
-            }
-        } else {
-            // Fallback: inline schema lookup
-            match batch.schema().column_with_name("_hoodie_operation") {
-                Some((idx, _)) => idx,
-                None => return false,
-            }
-        };
-
-        if let Some(arr) = batch.column(col_idx).as_any().downcast_ref::<StringArray>()
-            && !arr.is_null(row_idx)
-        {
-            // The persisted value is the HoodieOperation NAME ("D" / "-U"),
-            // NOT the enum identifier ("DELETE" / "UPDATE_BEFORE"). Java maps
-            // it back with HoodieOperation.fromName; comparing against the
-            // long names silently misses every operation-field delete and
-            // resurrects the deleted rows.
-            let op = arr.value(row_idx);
-            if op == HOODIE_OPERATION_DELETE || op == HOODIE_OPERATION_UPDATE_BEFORE {
-                return true;
-            }
-        }
-        false
-    }
-
-    /// Check 3: Custom delete marker field matches configured value.
-    ///
-    /// Mirrors Java's `RecordContext.isCustomDeleteRecord(T, DeleteContext)`.
-    /// Only applies when DeleteContext has a custom_delete_marker configured.
-    fn is_custom_delete_record(
-        &self,
-        batch: &RecordBatch,
-        row_idx: usize,
-        delete_context: Option<&DeleteContext>,
-    ) -> bool {
-        let (key_field, marker_value) = match delete_context {
-            Some(ctx) => match &ctx.custom_delete_marker {
-                Some((k, v)) => (k.as_str(), v.as_str()),
-                None => return false,
-            },
-            None => return false, // No custom marker without DeleteContext
-        };
-
-        let schema = batch.schema();
-        if let Some((idx, _)) = schema.column_with_name(key_field) {
-            let col = batch.column(idx);
-            // String column
-            if let Some(arr) = col.as_any().downcast_ref::<StringArray>()
-                && !arr.is_null(row_idx)
-                && arr.value(row_idx) == marker_value
-            {
-                return true;
-            }
-            // Int32 column — compare stringified value against marker
-            if let Some(arr) = col.as_any().downcast_ref::<arrow_array::Int32Array>()
-                && !arr.is_null(row_idx)
-                && arr.value(row_idx).to_string() == marker_value
-            {
-                return true;
-            }
-            // Int64 column — compare stringified value against marker
-            if let Some(arr) = col.as_any().downcast_ref::<arrow_array::Int64Array>()
-                && !arr.is_null(row_idx)
-                && arr.value(row_idx).to_string() == marker_value
-            {
-                return true;
-            }
-        }
-        false
-    }
-
     // =========================================================================
     // Associated functions — engine-level operations (no config needed)
     // =========================================================================
@@ -1324,7 +1146,13 @@ impl RecordContext {
     /// schema registry. In Arrow, we extract the schema directly from the
     /// record's payload batch (returns `None` for delete tombstones).
     /// Java-parity helper; the merge already holds the schema it needs.
-    #[allow(dead_code)]
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "Java's `getSchemaFromBufferRecord`; the merge already holds the schema, so only the tests call it"
+        )
+    )]
     pub fn get_schema_from_buffer_record(record: &BufferedRecord) -> Option<SchemaRef> {
         record.get_record().map(|batch| batch.schema())
     }
@@ -1334,7 +1162,7 @@ impl RecordContext {
 mod tests {
     use super::*;
     use crate::file_group::reader_v2::delete_context::DeleteContext;
-    use arrow_array::{BooleanArray, Int32Array, Int64Array, StringArray};
+    use arrow_array::{ArrayRef, BooleanArray, Int32Array, Int64Array, StringArray};
     use arrow_schema::{DataType, Field, Schema};
     use std::sync::Arc;
 
@@ -1561,6 +1389,15 @@ mod tests {
             keys(&complex_avro),
             vec!["id:1".to_string(), "id:42".to_string()]
         );
+
+        // Only the type recorded, as hudi-rs and Java 1.x write tables.
+        let complex_type = make_ctx(&[(HudiTableConfig::KeyGeneratorType.as_ref(), "COMPLEX")]);
+        assert_eq!(
+            keys(&complex_type),
+            vec!["id:1".to_string(), "id:42".to_string()]
+        );
+        let simple_type = make_ctx(&[(HudiTableConfig::KeyGeneratorType.as_ref(), "SIMPLE")]);
+        assert_eq!(keys(&simple_type), vec!["1".to_string(), "42".to_string()]);
 
         // SimpleKeyGenerator → bare value (no field-name prefix).
         let simple = make_ctx(&[(
@@ -2231,7 +2068,6 @@ mod tests {
 
     #[test]
     fn test_is_delete_record_hoodie_is_deleted() {
-        let ctx = RecordContext::default();
         let schema = Arc::new(Schema::new(vec![
             Field::new("_hoodie_record_key", DataType::Utf8, false),
             Field::new("_hoodie_is_deleted", DataType::Boolean, true),
@@ -2245,8 +2081,9 @@ mod tests {
         )
         .unwrap();
 
-        assert!(ctx.is_delete_record(&batch, 0, None));
-        assert!(!ctx.is_delete_record(&batch, 1, None));
+        let markers = DeleteMarkers::new(&batch, None);
+        assert!(markers.is_delete(0));
+        assert!(!markers.is_delete(1));
     }
 
     /// The `_hoodie_operation` meta column stores the HoodieOperation NAME as the
@@ -2260,7 +2097,6 @@ mod tests {
     /// deleted rows resurface (TestDataSourceReadWithDeletes: 4 rows, not 2).
     #[test]
     fn test_is_delete_record_hoodie_operation() {
-        let ctx = RecordContext::default();
         let schema = Arc::new(Schema::new(vec![
             Field::new("_hoodie_record_key", DataType::Utf8, false),
             Field::new("_hoodie_operation", DataType::Utf8, true),
@@ -2279,22 +2115,11 @@ mod tests {
         )
         .unwrap();
 
-        assert!(
-            ctx.is_delete_record(&batch, 0, None),
-            "D (DELETE) is a delete"
-        );
-        assert!(
-            ctx.is_delete_record(&batch, 1, None),
-            "-U (UPDATE_BEFORE) is a delete"
-        );
-        assert!(
-            !ctx.is_delete_record(&batch, 2, None),
-            "U (UPDATE_AFTER) is a live row"
-        );
-        assert!(
-            !ctx.is_delete_record(&batch, 3, None),
-            "I (INSERT) is a live row"
-        );
+        let markers = DeleteMarkers::new(&batch, None);
+        assert!(markers.is_delete(0), "D (DELETE) is a delete");
+        assert!(markers.is_delete(1), "-U (UPDATE_BEFORE) is a delete");
+        assert!(!markers.is_delete(2), "U (UPDATE_AFTER) is a live row");
+        assert!(!markers.is_delete(3), "I (INSERT) is a live row");
     }
 
     #[test]
@@ -2546,7 +2371,6 @@ mod tests {
 
     #[test]
     fn test_is_delete_record_no_markers() {
-        let ctx = RecordContext::default();
         let schema = Arc::new(Schema::new(vec![
             Field::new("_hoodie_record_key", DataType::Utf8, false),
             Field::new("value", DataType::Int64, false),
@@ -2560,34 +2384,84 @@ mod tests {
         )
         .unwrap();
 
-        assert!(!ctx.is_delete_record(&batch, 0, None));
+        let markers = DeleteMarkers::new(&batch, None);
+        assert!(!markers.is_delete(0));
     }
 
     #[test]
-    fn test_is_custom_delete_record_int32_marker() {
+    fn test_batch_to_buffered_records_matches_exact_custom_delete_marker() {
         let ctx = RecordContext::default();
-        let schema = Arc::new(Schema::new(vec![
+        let columns: [ArrayRef; 3] = [
+            Arc::new(Int32Array::from(vec![Some(3), Some(1), None])),
+            Arc::new(Int64Array::from(vec![Some(3), Some(1), None])),
+            Arc::new(StringArray::from(vec![Some("3"), Some("1"), None])),
+        ];
+        for column in columns {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("_hoodie_record_key", DataType::Utf8, false),
+                Field::new("marker", column.data_type().clone(), true),
+            ]));
+            let batch = Arc::new(
+                RecordBatch::try_new(
+                    schema.clone(),
+                    vec![Arc::new(StringArray::from(vec!["k1", "k2", "k3"])), column],
+                )
+                .unwrap(),
+            );
+            for (marker, first_is_deleted) in [("3", true), ("03", false), ("+3", false)] {
+                let delete_ctx = DeleteContext {
+                    custom_delete_marker: Some(("marker".to_string(), marker.to_string())),
+                    has_built_in_delete_field: false,
+                    hoodie_operation_pos: None,
+                    reader_schema: schema.clone(),
+                };
+                let records = ctx
+                    .batch_to_buffered_records(&batch, Some(&delete_ctx))
+                    .unwrap();
+                let deleted: Vec<_> = records
+                    .iter()
+                    .map(|(_, record)| record.is_delete())
+                    .collect();
+                assert_eq!(deleted, [first_is_deleted, false, false]);
+            }
+        }
+    }
+
+    /// A projected read's reader schema appends `_hoodie_operation` after the
+    /// projection, while a log block is decoded at its writer schema, where the
+    /// field sits elsewhere. The operation marker must be read from the batch's
+    /// own `_hoodie_operation`, not from whatever column holds the reader
+    /// schema's position.
+    #[test]
+    fn test_operation_marker_is_read_by_name_when_the_reader_schema_is_narrower() {
+        let reader_schema = Arc::new(Schema::new(vec![
             Field::new("_hoodie_record_key", DataType::Utf8, false),
-            Field::new("counter", DataType::Int32, false),
+            Field::new("_hoodie_operation", DataType::Utf8, true),
+        ]));
+        let delete_ctx =
+            DeleteContext::from_props(&HashMap::new()).with_reader_schema(reader_schema);
+        assert_eq!(delete_ctx.hoodie_operation_pos, Some(1));
+
+        let writer_schema = Arc::new(Schema::new(vec![
+            Field::new("_hoodie_record_key", DataType::Utf8, false),
+            Field::new("status", DataType::Utf8, true),
+            Field::new("_hoodie_operation", DataType::Utf8, true),
         ]));
         let batch = RecordBatch::try_new(
-            schema.clone(),
+            writer_schema,
             vec![
                 Arc::new(StringArray::from(vec!["k1", "k2"])),
-                Arc::new(arrow_array::Int32Array::from(vec![3, 1])),
+                Arc::new(StringArray::from(vec!["open", "D"])),
+                Arc::new(StringArray::from(vec!["D", "U"])),
             ],
         )
         .unwrap();
-        let delete_ctx = DeleteContext {
-            custom_delete_marker: Some(("counter".to_string(), "3".to_string())),
-            has_built_in_delete_field: false,
-            hoodie_operation_pos: None,
-            reader_schema: schema,
-        };
-        // counter=3 matches marker → delete
-        assert!(ctx.is_delete_record(&batch, 0, Some(&delete_ctx)));
-        // counter=1 does not match → not delete
-        assert!(!ctx.is_delete_record(&batch, 1, Some(&delete_ctx)));
+
+        let records = RecordContext::default()
+            .batch_to_buffered_records(&Arc::new(batch), Some(&delete_ctx))
+            .unwrap();
+        assert!(records[0].1.is_delete());
+        assert!(!records[1].1.is_delete());
     }
 
     #[test]
@@ -2752,5 +2626,85 @@ mod tests {
         .unwrap();
 
         assert!(ctx.get_ordering_values(&batch).unwrap().is_none());
+    }
+
+    /// A dotted ordering field resolves through its parent struct on both the
+    /// eager (log) and lazy (base) paths. A null parent reads as a null value
+    /// even where the child slot holds one; a path that resolves to nothing
+    /// gives no ordering value.
+    #[test]
+    fn test_ordering_values_resolve_nested_field() {
+        let ts = Arc::new(Field::new("ts", DataType::Int64, true));
+        let meta = StructArray::try_new(
+            vec![ts].into(),
+            vec![Arc::new(Int64Array::from(vec![Some(5), Some(7), None])) as ArrayRef],
+            Some(arrow_buffer::NullBuffer::from(vec![true, false, true])),
+        )
+        .unwrap();
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Utf8, false),
+                Field::new("meta", meta.data_type().clone(), true),
+            ])),
+            vec![
+                Arc::new(StringArray::from(vec!["a", "b", "c"])) as ArrayRef,
+                Arc::new(meta),
+            ],
+        )
+        .unwrap();
+        let ctx_for = |ordering: &str| {
+            let table_config = HashMap::from([(
+                HudiTableConfig::OrderingFields.as_ref().to_string(),
+                ordering.to_string(),
+            )]);
+            RecordContext::new(&table_config, String::new())
+        };
+
+        let ctx = ctx_for("meta.ts");
+        let expected = vec![
+            Some(OrderingValue::Long(5)),
+            Some(OrderingValue::Default),
+            Some(OrderingValue::Default),
+        ];
+        assert_eq!(
+            ctx.get_ordering_values(&batch).unwrap(),
+            Some(expected.clone())
+        );
+        let accessor = ctx.ordering_accessor(&batch).unwrap();
+        let lazy: Vec<_> = (0..batch.num_rows())
+            .map(|i| accessor.value_at(i))
+            .collect();
+        assert_eq!(lazy, expected);
+
+        // Without null struct rows the child column is borrowed, not copied.
+        let no_null_rows = RecordBatch::try_new(
+            batch.schema(),
+            vec![
+                batch.column(0).clone(),
+                Arc::new(StructArray::from(vec![(
+                    Arc::new(Field::new("ts", DataType::Int64, true)),
+                    Arc::new(Int64Array::from(vec![Some(5), Some(7), None])) as ArrayRef,
+                )])),
+            ],
+        )
+        .unwrap();
+        let accessor = ctx.ordering_accessor(&no_null_rows).unwrap();
+        assert!(matches!(accessor, OrderingAccessor::Int64(_)));
+        assert_eq!(
+            (0..3).map(|i| accessor.value_at(i)).collect::<Vec<_>>(),
+            ctx.get_ordering_values(&no_null_rows).unwrap().unwrap()
+        );
+
+        for unresolved in ["meta.absent", "meta.ts.deeper", "absent.ts", "id.ts"] {
+            let ctx = ctx_for(unresolved);
+            assert!(
+                ctx.get_ordering_values(&batch).unwrap().is_none(),
+                "{unresolved}"
+            );
+            assert!(
+                ctx.ordering_accessor(&batch).unwrap().value_at(0).is_none(),
+                "{unresolved}"
+            );
+        }
     }
 }

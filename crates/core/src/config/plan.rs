@@ -49,11 +49,13 @@ use crate::config::{ConfigParser, HudiConfigValue};
 ///
 #[derive(Clone, Debug, PartialEq, Eq, Hash, EnumIter, IntoStaticStr)]
 pub enum HudiPlanConfig {
-    /// Parallelism for listing files on storage.
+    /// Parallelism for listing files on storage, and for the reads that prune files by column
+    /// statistics: parquet footers, and the metadata table's `column_stats` log files.
     ListingParallelism,
 }
 
 impl HudiPlanConfig {
+    /// The config key, usable in `const` contexts.
     pub const fn key_str(&self) -> &'static str {
         match self {
             Self::ListingParallelism => "hoodie.plan.listing.parallelism",

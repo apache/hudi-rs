@@ -63,7 +63,7 @@ fn parse_vendored(avsc: &str, name: &str) -> Result<Schema> {
 
 /// Serialize `value` to Avro OCF using a Java writer schema.
 ///
-/// Goes JSON → untyped Avro [`Value`] → [`Value::resolve`] so union indexes and
+/// Goes JSON → untyped Avro `Value` → `Value::resolve` so union indexes and
 /// field order match the schema (unlike `to_value`/`append_ser`, which assume
 /// null-first Option unions and Serialize field order).
 pub fn encode_with_schema<T: serde::Serialize>(value: &T, schema: &Schema) -> Result<Vec<u8>> {
@@ -133,6 +133,12 @@ vendored_schema!(
     hoodie_rollback_metadata_schema,
     "HoodieRollbackMetadata.avsc",
     "HoodieRollbackMetadata"
+);
+// HoodieCompactionStrategy is inlined (Java keeps it in its own avsc file).
+vendored_schema!(
+    hoodie_compaction_plan_schema,
+    "HoodieCompactionPlan.avsc",
+    "HoodieCompactionPlan"
 );
 
 /// Java `HoodieReplaceCommitMetadata.avsc` references nested `HoodieWriteStat`
@@ -235,6 +241,7 @@ mod tests {
             partition_to_write_stats: Some(HashMap::from([("p".to_string(), vec![stat.clone()])])),
             compacted: Some(false),
             extra_metadata: Some(HashMap::new()),
+            partition_to_replace_file_ids: None,
         };
         let bytes = commit.to_avro_bytes().unwrap();
         assert_eq!(&bytes[..4], b"Obj\x01");

@@ -18,16 +18,51 @@
  */
 
 use std::collections::HashMap;
+use std::str::FromStr;
 use std::sync::Arc;
 
 use crate::Result;
 use crate::config::HudiConfigs;
-use crate::config::table::{HudiTableConfig, TableTypeValue};
+use crate::config::properties::escape_property;
+use crate::config::table::{HudiTableConfig, TableTypeValue, TimelineTimezoneValue};
 use crate::error::CoreError;
 use crate::metadata::HUDI_METADATA_DIR;
 use crate::storage::Storage;
 use crate::table::Table;
 use crate::write::metadata::bootstrap_metadata_table;
+
+/// Java's `GLOBAL_RECORD_LEVEL_INDEX_ENABLE_PROP` and its alternative key.
+const RECORD_INDEX_ENABLE_KEYS: [&str; 2] = [
+    "hoodie.metadata.global.record.level.index.enable",
+    "hoodie.metadata.record.index.enable",
+];
+
+const BUILDER_MANAGED_KEYS: &[&str] = &[
+    "hoodie.base.path",
+    "hoodie.table.name",
+    "hoodie.table.type",
+    "hoodie.table.version",
+    "hoodie.table.initial.version",
+    "hoodie.timeline.layout.version",
+    "hoodie.populate.meta.fields",
+    "hoodie.table.recordkey.fields",
+    "hoodie.table.partition.fields",
+    "hoodie.table.ordering.fields",
+    "hoodie.table.precombine.field",
+    "hoodie.table.keygenerator.type",
+    "hoodie.table.keygenerator.class",
+    "hoodie.table.base.file.format",
+    "hoodie.table.metadata.partitions",
+    "hoodie.table.metadata.partitions.inflight",
+    "hoodie.table.index.defs.path",
+    "hoodie.metadata.enable",
+    "hoodie.metadata.index.column.stats.enable",
+    "hoodie.metadata.index.partition.stats.enable",
+    "hoodie.datasource.write.hive_style_partitioning",
+    "hoodie.datasource.write.drop.partition.columns",
+    "hoodie.table.cdc.enabled",
+    "hoodie.table.multiple.base.file.formats.enable",
+];
 
 /// Builder for creating a new Hudi table on storage.
 ///
@@ -45,8 +80,10 @@ pub struct TableCreateBuilder {
     record_key_fields: Vec<String>,
     partition_fields: Vec<String>,
     ordering_fields: Vec<String>,
-    metadata_enabled: bool,
+    metadata_table_enabled: bool,
     record_index_enabled: bool,
+    /// Java reads its record index key before the alternative.
+    record_index_set_by_java_key: bool,
     column_stats_enabled: bool,
     partition_stats_enabled: bool,
     hive_style_partitioning: bool,
@@ -55,6 +92,8 @@ pub struct TableCreateBuilder {
 }
 
 impl TableCreateBuilder {
+    /// Starts a builder for a table at `base_uri`; same as
+    /// [`Table::create`](crate::table::Table::create).
     pub fn new(base_uri: impl Into<String>) -> Self {
         Self {
             base_uri: base_uri.into(),
@@ -67,8 +106,9 @@ impl TableCreateBuilder {
             record_key_fields: Vec::new(),
             partition_fields: Vec::new(),
             ordering_fields: Vec::new(),
-            metadata_enabled: true,
+            metadata_table_enabled: true,
             record_index_enabled: true,
+            record_index_set_by_java_key: false,
             // Match Spark engine defaults: column stats on when MDT is on.
             column_stats_enabled: true,
             partition_stats_enabled: true,
@@ -78,31 +118,43 @@ impl TableCreateBuilder {
         }
     }
 
+    /// Sets the table name, which is required and must be non-empty.
     pub fn with_table_name(mut self, name: impl Into<String>) -> Self {
         self.table_name = Some(name.into());
         self
     }
 
+    /// Sets the table type. Defaults to [`TableTypeValue::CopyOnWrite`].
     pub fn with_table_type(mut self, table_type: TableTypeValue) -> Self {
         self.table_type = table_type;
         self
     }
 
+    /// Sets the table version: `9` (the default) or `8`; [`Self::create`] rejects other values.
+    /// A later [`Self::with_metadata_table_enabled`]`(true)` raises a version below 8 to 8.
     pub fn with_table_version(mut self, version: isize) -> Self {
         self.table_version = version;
         self
     }
 
+    /// Sets the timeline layout version. Defaults to `2`, the only layout table versions 8 and 9
+    /// accept.
     pub fn with_timeline_layout_version(mut self, version: isize) -> Self {
         self.timeline_layout_version = version;
         self
     }
 
+    /// Whether records carry the `_hoodie_*` meta fields. Defaults to `true`.
     pub fn with_populates_meta_fields(mut self, value: bool) -> Self {
         self.populates_meta_fields = value;
         self
     }
 
+    /// Sets the record key fields. Several fields form a composite key, stored as `field:value`
+    /// pairs joined by commas. With none, appends generate keys, and
+    /// [`Table::upsert`](crate::table::Table::upsert),
+    /// [`Table::delete_keys`](crate::table::Table::delete_keys), and
+    /// [`Table::update`](crate::table::Table::update) on a merge-on-read table are rejected.
     pub fn with_record_key_fields<I, S>(mut self, fields: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -112,6 +164,7 @@ impl TableCreateBuilder {
         self
     }
 
+    /// Sets the columns whose values form the partition path. Unset means unpartitioned.
     pub fn with_partition_fields<I, S>(mut self, fields: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -135,8 +188,8 @@ impl TableCreateBuilder {
     ///
     /// Defaults to enabled. Disabling also turns off record/column/partition
     /// stats indexes; the table version is unchanged (v8+ works without MDT).
-    pub fn with_metadata(mut self, enabled: bool) -> Self {
-        self.metadata_enabled = enabled;
+    pub fn with_metadata_table_enabled(mut self, enabled: bool) -> Self {
+        self.metadata_table_enabled = enabled;
         if enabled {
             // MDT requires v8+; never downgrade an explicit v9 choice.
             if self.table_version < 8 {
@@ -155,7 +208,7 @@ impl TableCreateBuilder {
     ///
     /// Defaults to enabled. When disabled, writers use [`crate::index::SimpleIndex`].
     /// Requires metadata table enabled.
-    pub fn with_record_index(mut self, enabled: bool) -> Self {
+    pub fn with_record_index_enabled(mut self, enabled: bool) -> Self {
         self.record_index_enabled = enabled;
         self
     }
@@ -164,7 +217,7 @@ impl TableCreateBuilder {
     ///
     /// Defaults to enabled when metadata is on (Spark-aligned). Disabling also
     /// disables `partition_stats`.
-    pub fn with_column_stats(mut self, enabled: bool) -> Self {
+    pub fn with_column_stats_enabled(mut self, enabled: bool) -> Self {
         self.column_stats_enabled = enabled;
         if !enabled {
             self.partition_stats_enabled = false;
@@ -176,7 +229,7 @@ impl TableCreateBuilder {
     ///
     /// Defaults to enabled when metadata is on. Ignored for non-partitioned
     /// tables, matching Java's metadata writer.
-    pub fn with_partition_stats(mut self, enabled: bool) -> Self {
+    pub fn with_partition_stats_enabled(mut self, enabled: bool) -> Self {
         self.partition_stats_enabled = enabled;
         self
     }
@@ -189,11 +242,34 @@ impl TableCreateBuilder {
         self
     }
 
+    /// Set an additional table property. A property that a dedicated builder
+    /// method sets, such as the table name, type, version, key and partition
+    /// fields or metadata layout, makes [`Self::create`] fail rather than
+    /// being overridden. The Java writer's record index switch,
+    /// `hoodie.metadata.global.record.level.index.enable` or its alternative
+    /// `hoodie.metadata.record.index.enable`, acts as
+    /// [`Self::with_record_index_enabled`], read the way Java's `Boolean.parseBoolean` is.
+    /// The write option `hoodie.hfile.compression.algorithm` is not stored: it
+    /// applies to the metadata table's initial files and to writes through the
+    /// returned handle.
     pub fn with_option(mut self, key: impl AsRef<str>, value: impl Into<String>) -> Self {
-        self.options.insert(key.as_ref().to_string(), value.into());
+        let key = key.as_ref();
+        let value = value.into();
+        if key == RECORD_INDEX_ENABLE_KEYS[0] {
+            self.record_index_set_by_java_key = true;
+            return self.with_record_index_enabled(value.eq_ignore_ascii_case("true"));
+        }
+        if key == RECORD_INDEX_ENABLE_KEYS[1] {
+            if !self.record_index_set_by_java_key {
+                self.record_index_enabled = value.eq_ignore_ascii_case("true");
+            }
+            return self;
+        }
+        self.options.insert(key.to_string(), value);
         self
     }
 
+    /// Sets a storage option, such as a cloud credential, used to create and then open the table.
     pub fn with_storage_option(mut self, key: impl AsRef<str>, value: impl Into<String>) -> Self {
         self.storage_options
             .insert(key.as_ref().to_string(), value.into());
@@ -201,33 +277,49 @@ impl TableCreateBuilder {
     }
 
     /// Create the table layout on storage and open a [`Table`] handle.
-    pub async fn create(self) -> Result<Table> {
+    ///
+    /// # Errors
+    ///
+    /// Fails, among other cases, when a table already exists at the base URI, the table name is
+    /// missing or empty, [`Self::with_option`] set a key that a dedicated builder method owns,
+    /// the version settings are unsupported, or an index is enabled without what it depends on
+    /// (the record index and `column_stats` need the metadata table, `partition_stats` needs
+    /// `column_stats`).
+    pub async fn create(mut self) -> Result<Table> {
+        // The builder derives the metadata table layout, key generator and
+        // checksum from these, so an override would persist a table that
+        // disagrees with what was initialized.
+        if let Some(key) = self
+            .options
+            .keys()
+            .find(|key| BUILDER_MANAGED_KEYS.contains(&key.as_str()))
+        {
+            return Err(CoreError::Write(format!(
+                "'{key}' is set by a dedicated table builder method and cannot be passed to with_option"
+            )));
+        }
         let table_name = self.table_name.ok_or_else(|| {
             CoreError::Write("Table name is required to create a Hudi table".to_string())
         })?;
-        // Property files are line-oriented; control characters in the name
-        // would corrupt hoodie.properties.
-        if table_name.is_empty() || table_name.chars().any(|c| c.is_control() || c == '=') {
-            return Err(CoreError::Write(format!(
-                "invalid table name '{table_name}': must be non-empty without control characters or '='"
-            )));
+        if table_name.is_empty() {
+            return Err(CoreError::Write("table name must be non-empty".to_string()));
         }
 
-        if self.record_index_enabled && !self.metadata_enabled {
+        if self.record_index_enabled && !self.metadata_table_enabled {
             return Err(CoreError::Write(
-                "record index requires the metadata table; call with_metadata(true) or with_record_index(false)"
+                "record_index requires the metadata table; set metadata_table_enabled to true or record_index_enabled to false"
                     .to_string(),
             ));
         }
-        if self.column_stats_enabled && !self.metadata_enabled {
+        if self.column_stats_enabled && !self.metadata_table_enabled {
             return Err(CoreError::Write(
-                "column_stats requires the metadata table; call with_metadata(true) or with_column_stats(false)"
+                "column_stats requires the metadata table; set metadata_table_enabled to true or column_stats_enabled to false"
                     .to_string(),
             ));
         }
         if self.partition_stats_enabled && !self.column_stats_enabled {
             return Err(CoreError::Write(
-                "partition_stats requires column_stats; call with_column_stats(true) or with_partition_stats(false)"
+                "partition_stats requires column_stats; set column_stats_enabled to true or partition_stats_enabled to false"
                     .to_string(),
             ));
         }
@@ -276,10 +368,6 @@ impl TableCreateBuilder {
         props.insert(
             HudiTableConfig::TableName.as_ref().to_string(),
             table_name.clone(),
-        );
-        props.insert(
-            HudiTableConfig::DatabaseName.as_ref().to_string(),
-            "default".to_string(),
         );
         props.insert(
             HudiTableConfig::TableType.as_ref().to_string(),
@@ -338,15 +426,29 @@ impl TableCreateBuilder {
         // LOCAL like the Spark writer default: Spark table services mint
         // LOCAL-time instants regardless of the table property, so declaring
         // (and minting) LOCAL keeps mixed-writer timelines ordered.
+        // Taken out of the options so the copy loop below cannot put back a
+        // spelling Java's case-sensitive parse rejects.
         let timeline_timezone = self
             .options
-            .get(HudiTableConfig::TimelineTimezone.as_ref())
-            .cloned()
-            .unwrap_or_else(|| "LOCAL".to_string());
-        crate::write::set_commit_timezone(&timeline_timezone);
+            .remove(HudiTableConfig::TimelineTimezone.as_ref())
+            .map(|zone| TimelineTimezoneValue::from_str(&zone))
+            .transpose()?
+            .unwrap_or(TimelineTimezoneValue::Local)
+            .java_name();
+        crate::write::set_commit_timezone(timeline_timezone);
+        // A write option, not a table property: it is used for the bootstrap
+        // HFiles and handed to the returned handle, never persisted.
+        let metadata_hfile_compression = self
+            .options
+            .remove(crate::write::metadata::HFILE_COMPRESSION_ALGORITHM);
+        let metadata_hfile_codec = if self.metadata_table_enabled {
+            crate::write::metadata::metadata_hfile_codec(metadata_hfile_compression.as_deref())?
+        } else {
+            crate::write::metadata::DEFAULT_METADATA_HFILE_CODEC
+        };
         props.insert(
             HudiTableConfig::TimelineTimezone.as_ref().to_string(),
-            timeline_timezone,
+            timeline_timezone.to_string(),
         );
         props.insert("hoodie.table.cdc.enabled".to_string(), "false".to_string());
         props.insert(
@@ -364,7 +466,7 @@ impl TableCreateBuilder {
         // Canonical MDT signal is hoodie.table.metadata.partitions (Java create).
         // Do not invent hoodie.metadata.enable / hoodie.metadata.record.index.enable
         // into hoodie.properties — those are write-side configs in Java.
-        if self.metadata_enabled {
+        if self.metadata_table_enabled {
             let mut partitions = vec!["files".to_string()];
             if self.record_index_enabled {
                 partitions.push("record_index".to_string());
@@ -479,10 +581,13 @@ impl TableCreateBuilder {
             HudiTableConfig::BasePath.as_ref().to_string(),
             self.base_uri.clone(),
         );
-        let storage = Storage::new(
-            Arc::new(self.storage_options.clone()),
-            Arc::new(HudiConfigs::new(hudi_for_storage)),
-        )?;
+        let configs = HudiConfigs::new(hudi_for_storage);
+        // Refuse what opening the table would reject before any file is written.
+        crate::table::validation::validate_configs(&configs)?;
+        crate::write::archival::validated_keep_range(&configs)?;
+        let mut storage_options = self.storage_options.clone();
+        crate::table::builder::resolve_storage_env_vars(&mut storage_options);
+        let storage = Storage::new(Arc::new(storage_options), Arc::new(configs))?;
 
         let properties_path = format!("{HUDI_METADATA_DIR}/hoodie.properties");
         if storage.exists(&properties_path).await? {
@@ -501,7 +606,11 @@ impl TableCreateBuilder {
         keys.retain(|k| k != HudiTableConfig::Checksum.as_ref());
         for key in keys {
             let value = &props[&key];
-            body.push_str(&format!("{key}={value}\n"));
+            body.push_str(&format!(
+                "{}={}\n",
+                escape_property(&key, true),
+                escape_property(value, false)
+            ));
         }
         body.push_str(&format!(
             "{}={}\n",
@@ -515,7 +624,7 @@ impl TableCreateBuilder {
         // No data column is known before the first commit, so the column_stats
         // definition starts with the always-indexed meta fields; every commit
         // then sets it to the indexed columns (write::metadata).
-        let index_definition_written = self.metadata_enabled && self.column_stats_enabled;
+        let index_definition_written = self.metadata_table_enabled && self.column_stats_enabled;
         let finished: Result<()> = async {
             if self.timeline_layout_version == 2 {
                 let timeline_path: String = props
@@ -552,7 +661,7 @@ impl TableCreateBuilder {
                         .await?;
                 }
             }
-            if self.metadata_enabled {
+            if self.metadata_table_enabled {
                 bootstrap_metadata_table(
                     &storage,
                     &table_name,
@@ -560,6 +669,7 @@ impl TableCreateBuilder {
                     self.record_index_enabled,
                     self.column_stats_enabled,
                     partition_stats_enabled,
+                    metadata_hfile_codec,
                 )
                 .await?;
             }
@@ -584,12 +694,19 @@ impl TableCreateBuilder {
             return Err(error);
         }
 
-        Table::new_with_options(&self.base_uri, self.storage_options).await
+        let mut options = self.storage_options;
+        if let Some(value) = metadata_hfile_compression {
+            options.insert(
+                crate::write::metadata::HFILE_COMPRESSION_ALGORITHM.to_string(),
+                value,
+            );
+        }
+        Table::new_with_options(&self.base_uri, options).await
     }
 }
 
 /// Java `HoodieTableConfig.generateChecksum`: CRC32 of `{database}.{table}`.
-fn table_checksum(database: &str, table: &str) -> u32 {
+pub(crate) fn table_checksum(database: &str, table: &str) -> u32 {
     crc32(format!("{database}.{table}").as_bytes())
 }
 
@@ -665,6 +782,55 @@ mod lifecycle_tests {
         .unwrap();
         assert!(mdt_props.contains("hoodie.table.name=trips_metadata"));
         assert!(mdt_props.contains("hoodie.table.type=MERGE_ON_READ"));
+        // Like Java, the database name is persisted only when the caller sets
+        // one; Spark SQL rejects writes whose database differs from it.
+        assert!(!props.contains("hoodie.database.name"), "{props}");
+        assert!(props.contains(&format!(
+            "hoodie.table.checksum={}\n",
+            super::table_checksum("", "trips")
+        )));
+
+        let dir = tempfile::tempdir().unwrap();
+        Table::create(dir.path().to_str().unwrap())
+            .with_table_name("trips")
+            .with_option("hoodie.database.name", "db")
+            .create()
+            .await
+            .unwrap();
+        let props = std::fs::read_to_string(dir.path().join(".hoodie/hoodie.properties")).unwrap();
+        assert!(props.contains("hoodie.database.name=db\n"), "{props}");
+        assert!(props.contains(&format!(
+            "hoodie.table.checksum={}\n",
+            super::table_checksum("db", "trips")
+        )));
+    }
+
+    /// `create` takes storage options from env vars like `TableBuilder` does.
+    /// An invalid env-only option fails storage creation up front, before
+    /// any request, which proves the env var reached the store.
+    #[tokio::test]
+    #[serial_test::serial(env_vars)]
+    async fn test_create_resolves_storage_env_vars() {
+        const KEY: &str = "AWS_ALLOW_HTTP";
+        let saved = std::env::var(KEY).ok();
+        unsafe { std::env::set_var(KEY, "not-a-bool") };
+
+        let result = Table::create("s3://bucket/trips")
+            .with_table_name("trips")
+            .with_record_key_fields(["id"])
+            .create()
+            .await;
+
+        unsafe {
+            match &saved {
+                Some(v) => std::env::set_var(KEY, v),
+                None => std::env::remove_var(KEY),
+            }
+        }
+        let Err(err) = result else {
+            panic!("create must fail on the invalid env option");
+        };
+        assert!(err.to_string().contains("not-a-bool"), "{err}");
     }
 
     /// tv8 MOR with commit-time ordering, no hive-style, no meta fields:
@@ -692,9 +858,9 @@ mod lifecycle_tests {
         let dir = tempfile::tempdir().unwrap();
         let _ = Table::create(dir.path().to_str().unwrap())
             .with_table_name("nometa")
-            .with_metadata(false)
-            .with_record_index(false)
-            .with_column_stats(false)
+            .with_metadata_table_enabled(false)
+            .with_record_index_enabled(false)
+            .with_column_stats_enabled(false)
             .with_populates_meta_fields(false)
             .with_option("hoodie.parquet.max.file.size", "1048576")
             .create()

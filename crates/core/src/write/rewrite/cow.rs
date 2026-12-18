@@ -22,28 +22,22 @@
 
 use super::*;
 
+/// Insert-overwrite: writes `batch` into new file groups that replace
+/// `replaced_file_ids` in one replacecommit.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn rewrite(
     table: &mut Table,
     instant: &str,
     batch: &RecordBatch,
-    row_targets: Option<Vec<String>>,
     replaced_file_ids: Vec<String>,
     mut old_paths: Vec<String>,
     log_only_replaced: Vec<(String, String)>,
     extra_replaced_paths: Vec<String>,
     operation: &str,
-    updates: usize,
     inserts: usize,
-    deletes: usize,
     mut rli_deletes: Vec<RecordIndexEntry>,
-    kind: RewriteKind,
 ) -> Result<WriteResult> {
     let storage = table.file_system_view.storage.clone();
-    let action = match kind {
-        RewriteKind::Commit => Action::Commit,
-        RewriteKind::Replace => Action::ReplaceCommit,
-    };
     // The instant was already requested (fenced) under critical section 1 by
     // request_rewrite_instant in the calling verb.
 
@@ -58,74 +52,41 @@ pub(super) async fn rewrite(
             .unwrap_or_default();
         prev_commit_by_file_id.insert(file_id.clone(), prev_commit_from_base_path(old_path));
         partition_by_file_id.insert(file_id.clone(), partition.clone());
-        if kind == RewriteKind::Replace {
-            partition_to_replace_file_ids
-                .entry(partition)
-                .or_default()
-                .push(file_id.clone());
-        }
+        partition_to_replace_file_ids
+            .entry(partition)
+            .or_default()
+            .push(file_id.clone());
     }
     // Safe only after the positional zip above.
     old_paths.extend(extra_replaced_paths);
-    if kind == RewriteKind::Replace {
-        for (partition, file_id) in &log_only_replaced {
-            partition_to_replace_file_ids
-                .entry(partition.clone())
-                .or_default()
-                .push(file_id.clone());
-        }
+    for (partition, file_id) in &log_only_replaced {
+        partition_to_replace_file_ids
+            .entry(partition.clone())
+            .or_default()
+            .push(file_id.clone());
     }
 
-    // Group planning: rows with a named target rewrite that file group (same
-    // fileId, MERGE marker); untargeted rows form NEW file groups, split into
-    // buckets of ~max.file.size records (Java UpsertPartitioner overflow /
-    // insert-overwrite sizing).
+    // Group planning: rows form new file groups, split into buckets of
+    // ~max.file.size records (Java insert-overwrite sizing).
     struct GroupPlan {
         partition: String,
         file_id: String,
         out_name: String,
-        existing: bool,
         rows: Vec<u32>,
     }
     let mut groups: Vec<GroupPlan> = Vec::new();
     if batch.num_rows() > 0 {
         let row_keys = hoodie_keys_for_batch(&table.hudi_configs, batch, Some(instant))?;
-        let mut existing_groups: HashMap<String, usize> = HashMap::new();
         let mut new_rows_by_partition: HashMap<String, Vec<u32>> = HashMap::new();
         for (row, key) in row_keys.iter().enumerate() {
-            let target = if kind == RewriteKind::Replace {
-                ""
-            } else {
-                row_targets
-                    .as_ref()
-                    .and_then(|t| t.get(row).map(String::as_str))
-                    .unwrap_or("")
-            };
-            if target.is_empty() {
-                new_rows_by_partition
-                    .entry(key.partition_path.clone())
-                    .or_default()
-                    .push(row as u32);
-            } else {
-                let index = *existing_groups
-                    .entry(target.to_string())
-                    .or_insert_with(|| {
-                        let out_name = format!("{target}_0-0-0_{instant}.parquet");
-                        groups.push(GroupPlan {
-                            partition: key.partition_path.clone(),
-                            file_id: target.to_string(),
-                            out_name,
-                            existing: true,
-                            rows: Vec::new(),
-                        });
-                        groups.len() - 1
-                    });
-                groups[index].rows.push(row as u32);
-            }
+            new_rows_by_partition
+                .entry(key.partition_path.clone())
+                .or_default()
+                .push(row as u32);
         }
         // Untargeted rows: new file groups sized by the insert bucket size.
         let sizing = crate::write::sizing::SizingConfig::from_table(table);
-        let avg = crate::write::sizing::average_record_size(table, storage.as_ref(), &sizing).await;
+        let avg = crate::write::sizing::average_record_size(table, &sizing).await;
         let per_bucket = sizing.insert_records_per_bucket(avg);
         let mut sorted_new: Vec<_> = new_rows_by_partition.into_iter().collect();
         sorted_new.sort_by(|a, b| a.0.cmp(&b.0));
@@ -137,53 +98,22 @@ pub(super) async fn rewrite(
                     partition: partition.clone(),
                     file_id,
                     out_name,
-                    existing: false,
                     rows: chunk.to_vec(),
                 });
             }
         }
     }
-    if kind == RewriteKind::Commit {
-        // Any affected file group left with zero surviving rows (a delete
-        // emptied it) still needs an empty base file: without a new slice
-        // the old base stays the group's latest version and deleted rows
-        // resurface — especially once the deleting commit is archived.
-        let planned: HashSet<String> = groups.iter().map(|g| g.file_id.clone()).collect();
-        for file_id in &replaced_file_ids {
-            if planned.contains(file_id) {
-                continue;
-            }
-            let partition = partition_by_file_id
-                .get(file_id)
-                .cloned()
-                .unwrap_or_default();
-            let out_name = format!("{file_id}_0-0-0_{instant}.parquet");
-            groups.push(GroupPlan {
-                partition,
-                file_id: file_id.clone(),
-                out_name,
-                existing: true,
-                rows: Vec::new(),
-            });
-        }
-    }
-
     let mut additions = Vec::new();
     let mut partition_to_write_stats = HashMap::<String, Vec<HoodieWriteStat>>::new();
     let mut written_paths = Vec::new();
     let mut row_group_file_ids: HashMap<u32, String> = HashMap::new();
     let mut stats_updates = Vec::new();
 
-    // Markers before any data file is put: MERGE for same-file-group rewrites,
-    // CREATE for new groups.
-    let mut planned_markers = Vec::new();
-    for group in &groups {
-        planned_markers.push(if group.existing {
-            crate::write::markers::Marker::merge(&group.partition, &group.out_name)
-        } else {
-            crate::write::markers::Marker::create(&group.partition, &group.out_name)
-        });
-    }
+    // Markers before any data file is put.
+    let planned_markers: Vec<_> = groups
+        .iter()
+        .map(|group| crate::write::markers::Marker::create(&group.partition, &group.out_name))
+        .collect();
     crate::write::markers::write_markers(storage.as_ref(), instant, &planned_markers).await?;
 
     // Phase 1 (sequential): slice + prepare each group.
@@ -216,17 +146,21 @@ pub(super) async fn rewrite(
     }
 
     // Phase 2 (parallel): encode + put on the write task pool.
-    let props = crate::write::append::parquet_writer_props(table);
+    let props = crate::write::file::parquet_writer_props(&table.hudi_configs);
+    let bloom = crate::write::file::base_file_bloom_filter_config(&table.hudi_configs);
     let collect_ranges = is_column_stats_enabled(table);
     let tasks = group_prepared
         .iter()
         .map(|(_, prepared, path)| {
+            let batches = prepared.clone();
             crate::write::parquet_file_task(
                 storage.clone(),
                 props.clone(),
-                prepared.clone(),
+                bloom,
+                move || Ok(batches),
                 path.clone(),
                 collect_ranges,
+                None,
             )
         })
         .collect();
@@ -244,7 +178,6 @@ pub(super) async fn rewrite(
                     stats_updates.push(crate::write::metadata::StatsFileUpdate {
                         partition_path: group.partition.clone(),
                         file_name: group.out_name.clone(),
-                        is_deleted: false,
                         ranges,
                     });
                 }
@@ -268,9 +201,9 @@ pub(super) async fn rewrite(
                         base_file: Some(group.out_name.clone()),
                         prev_commit: Some(prev_commit),
                         num_writes: Some(num_rows as i64),
-                        num_deletes: Some(deletes as i64),
-                        num_update_writes: Some(updates as i64),
-                        num_inserts: Some(inserts as i64),
+                        num_deletes: Some(0),
+                        num_update_writes: Some(0),
+                        num_inserts: Some(num_rows as i64),
                         total_write_bytes: Some(output.size),
                         file_size_in_bytes: Some(output.size),
                         partition_path: Some(group.partition.clone()),
@@ -291,6 +224,7 @@ pub(super) async fn rewrite(
         return Err(error);
     }
 
+    let instant_time_millis = crate::write::metadata::instant_millis(&table.hudi_configs, instant);
     let rli_entries = {
         let mut entries = if batch.num_rows() > 0 && is_record_index_enabled(table) {
             hoodie_keys_for_batch(&table.hudi_configs, batch, Some(instant))?
@@ -302,10 +236,7 @@ pub(super) async fn rewrite(
                         record_key: key.record_key,
                         partition_path: key.partition_path,
                         file_id,
-                        instant_time_millis: crate::write::metadata::instant_to_epoch_millis_in(
-                            instant,
-                            &crate::write::metadata::timeline_timezone(&table.hudi_configs),
-                        ),
+                        instant_time_millis,
                         is_deleted: false,
                     })
                 })
@@ -319,8 +250,8 @@ pub(super) async fn rewrite(
     finalize_rewrite_commit(
         table,
         instant,
-        kind,
-        action,
+        RewriteKind::Replace,
+        Action::ReplaceCommit,
         operation,
         batch.schema(),
         partition_to_write_stats,
@@ -331,9 +262,9 @@ pub(super) async fn rewrite(
         &old_paths,
         rli_entries,
         batch.num_rows(),
-        updates,
+        0,
         inserts,
-        deletes,
+        0,
     )
     .await
 }
@@ -372,7 +303,7 @@ pub(super) async fn finalize_rewrite_commit(
         },
         schema.as_ref(),
     )?;
-    crate::write::complete_write(
+    let completed = crate::write::complete_write(
         table,
         instant,
         action,
@@ -381,14 +312,20 @@ pub(super) async fn finalize_rewrite_commit(
         crate::write::MetadataTableUpdates {
             files: additions,
             record_index: rli_entries,
+            record_index_inserts: Vec::new(),
+            record_index_stats: None,
             column_stats: stats_updates,
             replaced_paths: old_paths.to_vec(),
+            metadata_commit_fenced: crate::write::metadata::fences_metadata_commit_with_instant(
+                table,
+            ),
         },
         &written_paths,
     )
     .await?;
     Ok(WriteResult {
-        instant: instant.to_string(),
+        requested_time: Some(instant.to_string()),
+        completion_time: completed.completion_time,
         num_writes,
         num_updates: updates,
         num_inserts: inserts,
@@ -408,8 +345,11 @@ pub(super) struct MergeCtx {
     pub(super) reader: Option<std::sync::Arc<crate::file_group::reader::FileGroupReader>>,
     pub(super) instant: String,
     pub(super) props: parquet::file::properties::WriterProperties,
+    pub(super) bloom: Option<crate::bloom::BloomFilterConfig>,
     pub(super) collect_ranges: bool,
     pub(super) event_time: bool,
+    pub(super) variant_shredding:
+        std::sync::Arc<std::collections::BTreeMap<String, arrow_schema::DataType>>,
     /// Collect (key, partition) of removed rows for RLI tombstones.
     pub(super) collect_rli_deletes: bool,
 }
@@ -424,16 +364,23 @@ pub(super) enum GroupOp {
         incoming: RecordBatch,
         partial_columns: Option<Vec<String>>,
         evict_keys: std::sync::Arc<HashSet<String>>,
+        /// Whether incoming rows merge with stored ones by ordering value
+        /// rather than by commit time.
+        by_event_time: bool,
     },
-    /// Remove rows by record key ((key, partition) exact or key-only).
+    /// Remove rows by record key: `exact` names the partitions a key is
+    /// removed from, `keys_only` removes a key wherever it is stored.
     DeleteKeys {
-        exact: std::sync::Arc<HashSet<(String, String)>>,
+        exact: std::sync::Arc<HashMap<String, HashSet<String>>>,
         keys_only: std::sync::Arc<HashSet<String>>,
     },
     /// Remove rows matching the filter.
     DeleteWhere { filter: Filter },
     /// SET single-row `set` values on rows matching the filter.
     UpdateWhere { filter: Filter, set: RecordBatch },
+    /// Write the group's merged rows unchanged: the slice read already folded
+    /// its log files into the base file's rows.
+    Compact,
 }
 
 /// One file group's merge assignment.
@@ -454,9 +401,30 @@ pub(super) struct MergeOutput {
     pub(super) num_rows: usize,
     /// Rows the op affected in this group (updated or deleted).
     pub(super) matched: usize,
+    /// Input rows this group gained as inserts.
+    pub(super) inserted: usize,
+    /// Rows a winning delete marker removed. Java's merge handle counts these
+    /// as deletes on top of the update or insert they arrived as.
+    pub(super) marker_deletes: usize,
     pub(super) ranges: Option<Vec<crate::metadata::table::column_stats::ColumnRangeStats>>,
     /// (record key, partition) tombstones for removed rows.
     pub(super) rli_deletes: Vec<(String, String)>,
+}
+
+impl MergeOutput {
+    /// The op matched nothing in the group, which keeps its current file.
+    fn unchanged() -> Self {
+        Self {
+            wrote: false,
+            size: 0,
+            num_rows: 0,
+            matched: 0,
+            inserted: 0,
+            marker_deletes: 0,
+            ranges: None,
+            rli_deletes: Vec::new(),
+        }
+    }
 }
 
 /// Replace `_hoodie_file_name` with `out_name` for every row.
@@ -488,10 +456,11 @@ pub(super) fn restamp_matched_rows(
         return Ok(batch.clone());
     };
     let new_ct: ArrayRef = std::sync::Arc::new(StringArray::from(vec![instant; batch.num_rows()]));
-    let new_sq: ArrayRef = std::sync::Arc::new(StringArray::from(
-        (0..batch.num_rows())
-            .map(|row| format!("{instant}_0-{row}-0"))
-            .collect::<Vec<_>>(),
+    let new_sq: ArrayRef = std::sync::Arc::new(crate::write::append::commit_seqnos(
+        instant,
+        0,
+        0,
+        batch.num_rows(),
     ));
     let mut columns = batch.columns().to_vec();
     columns[ct_idx] = zip(mask, &new_ct, &columns[ct_idx])?;
@@ -504,6 +473,7 @@ pub(super) fn restamp_matched_rows(
 pub(super) fn merge_file_group_task(
     ctx: MergeCtx,
     plan: MergePlan,
+    markers: Option<crate::write::markers::MarkersGate>,
 ) -> futures::future::BoxFuture<'static, Result<MergeOutput>> {
     Box::pin(async move {
         let reader = ctx.reader.as_ref().ok_or_else(|| {
@@ -512,13 +482,48 @@ pub(super) fn merge_file_group_task(
         let old = reader
             .read_file_slice(&plan.slice, &ReadOptions::new())
             .await?;
+        let storage = ctx.storage.clone();
+        let (props, bloom, collect_ranges) = (ctx.props.clone(), ctx.bloom, ctx.collect_ranges);
+        let path = relative_data_path(&plan.partition, &plan.out_name);
+        // The merge is a long synchronous section; on the blocking pool it
+        // cannot stall the async workers other tasks run on.
+        let (mut output, merged) = tokio::task::spawn_blocking(move || plan.merge(ctx, old))
+            .await
+            .map_err(|e| CoreError::Write(format!("merge task panicked: {e}")))??;
+        if let Some(merged) = merged {
+            let encoded =
+                crate::write::file::encode_parquet(props, bloom, merged, collect_ranges).await?;
+            output.size = encoded.bytes.len() as i64;
+            output.ranges = encoded.column_ranges;
+            if let Some(markers) = markers {
+                markers.stored().await?;
+            }
+            storage.put_file(&path, encoded.bytes).await?;
+        }
+        Ok(output)
+    })
+}
+
+impl MergePlan {
+    /// Apply the op to the group's current rows `old` and stamp meta; the rows
+    /// to write are `None` when the op matched nothing and no file is written.
+    /// The output's size and ranges are for the caller to fill in once the
+    /// rows are encoded.
+    pub(super) fn merge(
+        self,
+        ctx: MergeCtx,
+        old: RecordBatch,
+    ) -> Result<(MergeOutput, Option<Vec<RecordBatch>>)> {
         let key_field = MetaField::RecordKey.as_ref();
         let mut rli_deletes = Vec::new();
-        let (merged, matched) = match plan.op {
+        let mut marker_deletes = 0usize;
+        let mut inserted = 0;
+        let (merged, matched) = match self.op {
             GroupOp::Upsert {
                 incoming,
                 partial_columns,
                 evict_keys,
+                by_event_time,
             } => {
                 let incoming = if old.num_rows() > 0 {
                     crate::write::align_batch_to_schema(&incoming, &old.schema()).ok_or_else(
@@ -532,144 +537,209 @@ pub(super) fn merge_file_group_task(
                 } else {
                     incoming
                 };
+                let original_rows = old.num_rows();
                 // Rows whose key moved to another partition leave this group.
                 let old = if evict_keys.is_empty() {
                     old
                 } else {
-                    let old_keys = keys(&old, key_field)?;
-                    let survivors: Vec<u32> = old_keys
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(index, key)| {
-                            (!evict_keys.contains(key)).then_some(index as u32)
-                        })
+                    // `string_column` refuses a null key, so every row is valid.
+                    let old_keys = string_column(&old, key_field)?;
+                    let keep: BooleanArray = (0..old.num_rows())
+                        .map(|row| Some(!evict_keys.contains(old_keys.value(row))))
                         .collect();
-                    take_batch(&old, &survivors)?
+                    filter_record_batch(&old, &keep)?
                 };
-                let old_keys = keys(&old, key_field)?;
-                let mut old_by_key = HashMap::with_capacity(old.num_rows());
-                for (index, key) in old_keys.iter().enumerate() {
-                    old_by_key.insert(key.clone(), index as u32);
+                let old_keys = string_column(&old, key_field)?;
+                let incoming_keys = string_column(&incoming, key_field)?;
+                // Probed once per stored row, so hashed with the merge's fast hasher.
+                let incoming_key_set: HashSet<&str, foldhash::fast::RandomState> =
+                    incoming_keys.iter().flatten().collect();
+                // Like the Java merge handle, stored rows of keys this upsert
+                // does not touch are copied as they are, duplicates included.
+                let matched_old: Vec<u32> = (0..old.num_rows() as u32)
+                    .filter(|&index| incoming_key_set.contains(old_keys.value(index as usize)))
+                    .collect();
+                let matched_keys: HashSet<&str> = matched_old
+                    .iter()
+                    .map(|&index| old_keys.value(index as usize))
+                    .collect();
+                let mut keep_old = vec![true; old.num_rows()];
+                for &index in &matched_old {
+                    keep_old[index as usize] = false;
                 }
-                let incoming_keys = keys(&incoming, key_field)?;
-                let mut final_indices: HashMap<String, u32> = old_by_key.clone();
-                let mut matched = 0usize;
-                for (index, key) in incoming_keys.iter().enumerate() {
-                    if old_by_key.contains_key(key) {
-                        matched += 1;
+                let mut kept_incoming: Vec<u32> = if by_event_time && !matched_old.is_empty() {
+                    // Only the touched stored rows and the incoming rows go
+                    // through the merger; a stored row that wins stays in place.
+                    let candidates = concat_batches(
+                        &old.schema(),
+                        [&take_batch(&old, &matched_old)?, &incoming],
+                    )?;
+                    let mut kept_incoming = Vec::with_capacity(incoming.num_rows());
+                    let fields = event_time_ordering_fields(&ctx.hudi_configs)?;
+                    for winner in winning_rows(&candidates, &fields)? {
+                        match matched_old.get(winner as usize) {
+                            Some(&index) => keep_old[index as usize] = true,
+                            None => kept_incoming.push(winner - matched_old.len() as u32),
+                        }
                     }
-                    final_indices.insert(key.clone(), (old.num_rows() + index) as u32);
+                    kept_incoming
+                } else {
+                    (0..incoming.num_rows() as u32).collect()
+                };
+                // A losing upsert or a delete of a missing key contributes
+                // nothing to the file's write counts.
+                let markers = delete_marker_rows(&incoming);
+                kept_incoming.retain(|&index| {
+                    let row = index as usize;
+                    !markers[row] || matched_keys.contains(incoming_keys.value(row))
+                });
+                if kept_incoming.is_empty() && old.num_rows() == original_rows {
+                    return Ok((MergeOutput::unchanged(), None));
                 }
-                let mut selected = final_indices.into_values().collect::<Vec<_>>();
-                selected.sort_unstable();
-                let combined = if old.num_rows() == 0 {
-                    incoming.clone()
-                } else {
-                    concat_batches(&old.schema(), [&old, &incoming])?
-                };
-                let selected = if ctx.event_time && old.num_rows() > 0 {
-                    merge_with_event_time(ctx.hudi_configs.clone(), &old, &incoming, &combined)?
-                } else {
-                    selected
-                };
-                let merged = if let Some(columns) = partial_columns {
+                let mut matched = 0;
+                for &index in &kept_incoming {
+                    let row = index as usize;
+                    if !markers[row] {
+                        if matched_keys.contains(incoming_keys.value(row)) {
+                            matched += 1;
+                        } else {
+                            inserted += 1;
+                        }
+                    }
+                }
+                // Stored rows the upsert keeps, then the rows it writes.
+                let (stored, written) = if let Some(columns) = partial_columns {
+                    let combined = if old.num_rows() == 0 {
+                        incoming.clone()
+                    } else {
+                        concat_batches(&old.schema(), [&old, &incoming])?
+                    };
+                    let mut old_by_key: HashMap<String, u32> = matched_old
+                        .iter()
+                        .map(|&index| (old_keys.value(index as usize).to_string(), index))
+                        .collect();
+                    // A partial update takes unselected columns from the touched
+                    // key's stored row, which for a repeated key is its winner.
+                    if ctx.event_time && old_by_key.len() < matched_old.len() {
+                        let fields = event_time_ordering_fields(&ctx.hudi_configs)?;
+                        old_by_key = winning_rows(&take_batch(&old, &matched_old)?, &fields)?
+                            .into_iter()
+                            .map(|row| {
+                                let index = matched_old[row as usize];
+                                (old_keys.value(index as usize).to_string(), index)
+                            })
+                            .collect();
+                    }
+                    let kept_old = keep_old.iter().filter(|keep| **keep).count();
+                    let selected: Vec<u32> = (0..old.num_rows() as u32)
+                        .filter(|&index| keep_old[index as usize])
+                        .chain(
+                            kept_incoming
+                                .iter()
+                                .map(|index| index + old.num_rows() as u32),
+                        )
+                        .collect();
                     let merged = partial_merge(&combined, &old_by_key, &selected, &columns)?;
                     // Partially-updated rows must carry the updating commit's
                     // time/seqno, or incremental readers skip the change. Only
                     // rows the merge resolved to the INCOMING side are updates;
                     // a stale event-time row that lost keeps its old lineage.
-                    let mask: BooleanArray = selected
-                        .iter()
-                        .map(|index| Some(*index as usize >= old.num_rows()))
+                    let mask: BooleanArray = (0..selected.len())
+                        .map(|row| Some(row >= kept_old))
                         .collect();
-                    restamp_matched_rows(&merged, &mask, &ctx.instant)?
+                    let merged = restamp_matched_rows(&merged, &mask, &ctx.instant)?;
+                    (
+                        merged.slice(0, kept_old),
+                        merged.slice(kept_old, selected.len() - kept_old),
+                    )
                 } else {
-                    take_batch(&combined, &selected)?
+                    (
+                        filter_record_batch(&old, &BooleanArray::from(keep_old))?,
+                        take_batch(&incoming, &kept_incoming)?,
+                    )
                 };
                 // A winning incoming delete marker removes the row (Java
                 // merge handle: `combineRecord.isDelete`); stored rows are
                 // written as they are.
-                let delete_markers = delete_marker_rows(&merged);
-                let merged = if delete_markers.contains(&true) {
-                    let merged_keys = keys(&merged, key_field)?;
-                    let merged_partitions =
-                        string_values(&merged, MetaField::PartitionPath.as_ref())?;
-                    let mut survivors = Vec::with_capacity(merged.num_rows());
-                    for (row, source) in selected.iter().enumerate() {
-                        if delete_markers[row] && *source as usize >= old.num_rows() {
-                            rli_deletes
-                                .push((merged_keys[row].clone(), merged_partitions[row].clone()));
+                let delete_markers = delete_marker_rows(&written);
+                let written = if delete_markers.contains(&true) {
+                    let written_keys = string_column(&written, key_field)?;
+                    let written_partitions =
+                        string_column(&written, MetaField::PartitionPath.as_ref())?;
+                    let mut survivors = Vec::with_capacity(written.num_rows());
+                    for (row, deleted) in delete_markers.iter().enumerate() {
+                        if *deleted {
+                            marker_deletes += 1;
+                            rli_deletes.push((
+                                written_keys.value(row).to_string(),
+                                written_partitions.value(row).to_string(),
+                            ));
                         } else {
                             survivors.push(row as u32);
                         }
                     }
-                    take_batch(&merged, &survivors)?
+                    take_batch(&written, &survivors)?
                 } else {
-                    merged
+                    written
+                };
+                let merged = if old.num_rows() == 0 {
+                    vec![written]
+                } else {
+                    vec![stored, written]
                 };
                 (merged, matched)
             }
             GroupOp::DeleteKeys { exact, keys_only } => {
-                let old_keys = keys(&old, key_field)?;
-                let old_partitions = string_values(&old, MetaField::PartitionPath.as_ref())?;
-                let mut selected = Vec::with_capacity(old.num_rows());
-                for (index, (key, partition)) in
-                    old_keys.iter().zip(old_partitions.iter()).enumerate()
-                {
+                let old_keys = string_column(&old, key_field)?;
+                let old_partitions = string_column(&old, MetaField::PartitionPath.as_ref())?;
+                let mut keep = Vec::with_capacity(old.num_rows());
+                for row in 0..old.num_rows() {
+                    let (key, partition) = (old_keys.value(row), old_partitions.value(row));
                     let doomed = keys_only.contains(key)
-                        || exact.contains(&(key.clone(), partition.clone()));
-                    if doomed {
-                        if ctx.collect_rli_deletes {
-                            rli_deletes.push((key.clone(), partition.clone()));
-                        }
-                    } else {
-                        selected.push(index as u32);
+                        || exact
+                            .get(key)
+                            .is_some_and(|partitions| partitions.contains(partition));
+                    if doomed && ctx.collect_rli_deletes {
+                        rli_deletes.push((key.to_string(), partition.to_string()));
                     }
+                    keep.push(!doomed);
                 }
-                let matched = old.num_rows() - selected.len();
-                (take_batch(&old, &selected)?, matched)
+                let keep = BooleanArray::from(keep);
+                let matched = keep.false_count();
+                if matched == 0 {
+                    return Ok((MergeOutput::unchanged(), None));
+                }
+                (vec![filter_record_batch(&old, &keep)?], matched)
             }
             GroupOp::DeleteWhere { filter } => {
                 let mask = filters_to_row_mask(std::slice::from_ref(&filter), &old)?;
                 let mut selected = Vec::with_capacity(old.num_rows());
                 let mut matched = 0usize;
-                let old_keys = keys(&old, key_field)?;
-                let old_partitions = string_values(&old, MetaField::PartitionPath.as_ref())?;
+                let old_keys = string_column(&old, key_field)?;
+                let old_partitions = string_column(&old, MetaField::PartitionPath.as_ref())?;
                 for index in 0..old.num_rows() {
                     if mask.is_valid(index) && mask.value(index) {
                         matched += 1;
                         if ctx.collect_rli_deletes {
-                            rli_deletes
-                                .push((old_keys[index].clone(), old_partitions[index].clone()));
+                            rli_deletes.push((
+                                old_keys.value(index).to_string(),
+                                old_partitions.value(index).to_string(),
+                            ));
                         }
                     } else {
                         selected.push(index as u32);
                     }
                 }
                 if matched == 0 {
-                    return Ok(MergeOutput {
-                        wrote: false,
-                        size: 0,
-                        num_rows: 0,
-                        matched: 0,
-                        ranges: None,
-                        rli_deletes,
-                    });
+                    return Ok((MergeOutput::unchanged(), None));
                 }
-                (take_batch(&old, &selected)?, matched)
+                (vec![take_batch(&old, &selected)?], matched)
             }
             GroupOp::UpdateWhere { filter, set } => {
                 let mask = filters_to_row_mask(std::slice::from_ref(&filter), &old)?;
                 let (updated, matched) = apply_set_updates(&old, &mask, &set)?;
                 if matched == 0 {
-                    return Ok(MergeOutput {
-                        wrote: false,
-                        size: 0,
-                        num_rows: 0,
-                        matched: 0,
-                        ranges: None,
-                        rli_deletes,
-                    });
+                    return Ok((MergeOutput::unchanged(), None));
                 }
                 let updated = restamp_matched_rows(&updated, &mask, &ctx.instant)?;
                 // Setting the delete marker deletes the row, as an upsert does.
@@ -683,6 +753,7 @@ pub(super) fn merge_file_group_task(
                     let mut survivors = Vec::with_capacity(updated.num_rows());
                     for (row, doomed) in doomed.into_iter().enumerate() {
                         if doomed {
+                            marker_deletes += 1;
                             rli_deletes.push((updated_keys[row].clone(), partitions[row].clone()));
                         } else {
                             survivors.push(row as u32);
@@ -692,38 +763,30 @@ pub(super) fn merge_file_group_task(
                 } else {
                     updated
                 };
-                (updated, matched)
+                (vec![updated], matched)
             }
+            GroupOp::Compact => (vec![old], 0),
         };
-        let merged = restamp_file_name(&merged, &plan.out_name)?;
-        let path = relative_data_path(&plan.partition, &plan.out_name);
-        let num_rows = merged.num_rows();
-        let props = ctx.props.clone();
-        let collect_ranges = ctx.collect_ranges;
-        let (bytes, ranges) = tokio::task::spawn_blocking(move || -> Result<_> {
-            let bytes = crate::write::append::write_parquet_bytes_with_props(props, &[merged])?;
-            let ranges = if collect_ranges {
-                Some(
-                    crate::metadata::table::column_stats::column_ranges_from_parquet_bytes(&bytes)?,
-                )
-            } else {
-                None
-            };
-            Ok((bytes, ranges))
-        })
-        .await
-        .map_err(|e| CoreError::Write(format!("merge task panicked: {e}")))??;
-        let size = bytes.len() as i64;
-        ctx.storage.put_file(&path, bytes).await?;
-        Ok(MergeOutput {
-            wrote: true,
-            size,
-            num_rows,
-            matched,
-            ranges,
-            rli_deletes,
-        })
-    })
+        let merged = merged
+            .iter()
+            .map(|batch| restamp_file_name(batch, &self.out_name))
+            .collect::<Result<Vec<_>>>()?;
+        let num_rows = merged.iter().map(RecordBatch::num_rows).sum();
+        let merged = crate::write::variant::encode_batches(merged, &ctx.variant_shredding)?;
+        Ok((
+            MergeOutput {
+                wrote: true,
+                size: 0,
+                num_rows,
+                matched,
+                inserted,
+                marker_deletes,
+                ranges: None,
+                rli_deletes,
+            },
+            Some(merged),
+        ))
+    }
 }
 
 /// Abort a fenced-but-empty instant: delete the fencing files and marker dir
@@ -748,11 +811,19 @@ pub(super) async fn abort_requested_instant(
 }
 
 /// Which result slot worker `matched` counts land in.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Default, PartialEq)]
 pub(super) enum MatchedSlot {
+    #[default]
     None,
     Updates,
     Deletes,
+}
+
+#[derive(Default)]
+pub(super) struct MergeCommitOptions {
+    pub(super) matched_slot: MatchedSlot,
+    pub(super) abort_on_noop: bool,
+    pub(super) variant_shredding: std::collections::BTreeMap<String, arrow_schema::DataType>,
 }
 
 /// A pre-stamped new file group write (inserts that open new groups).
@@ -778,11 +849,16 @@ pub(super) async fn commit_merge_plans(
     mut rli_entries: Vec<RecordIndexEntry>,
     updates: usize,
     inserts: usize,
-    matched_slot: MatchedSlot,
-    abort_on_noop: bool,
+    options: MergeCommitOptions,
 ) -> Result<WriteResult> {
+    let MergeCommitOptions {
+        matched_slot,
+        abort_on_noop,
+        variant_shredding,
+    } = options;
     let storage = table.file_system_view.storage.clone();
-    let props = crate::write::append::parquet_writer_props(table);
+    let props = crate::write::file::parquet_writer_props(&table.hudi_configs);
+    let bloom = crate::write::file::base_file_bloom_filter_config(&table.hudi_configs);
     let collect_ranges = is_column_stats_enabled(table);
     let rli_enabled = table.is_metadata_table_enabled() && is_record_index_enabled(table);
     let ctx = MergeCtx {
@@ -802,8 +878,10 @@ pub(super) async fn commit_merge_plans(
         },
         instant: instant.to_string(),
         props: props.clone(),
+        bloom,
         collect_ranges,
         event_time: uses_event_time_merge(&table.hudi_configs)?,
+        variant_shredding: std::sync::Arc::new(variant_shredding),
         collect_rli_deletes: rli_enabled && matched_slot == MatchedSlot::Deletes,
     };
 
@@ -821,7 +899,12 @@ pub(super) async fn commit_merge_plans(
             &group.out_name,
         ));
     }
-    crate::write::markers::write_markers(storage.as_ref(), instant, &planned_markers).await?;
+    // Stored while the workers read and merge; each waits for them to put.
+    let markers = crate::write::markers::MarkersGate::new(
+        storage.clone(),
+        instant.to_string(),
+        planned_markers,
+    );
     for partition in plans
         .iter()
         .map(|p| p.partition.clone())
@@ -834,6 +917,7 @@ pub(super) async fn commit_merge_plans(
     // All file work on one bounded pool: merge workers + new-group encoders.
     let mut tasks: Vec<futures::future::BoxFuture<'static, Result<MergeOutput>>> = Vec::new();
     let mut plan_meta = Vec::with_capacity(plans.len());
+    let variant_shredding = ctx.variant_shredding.clone();
     for plan in plans {
         plan_meta.push((
             plan.partition.clone(),
@@ -842,34 +926,50 @@ pub(super) async fn commit_merge_plans(
             plan.prev_commit.clone(),
             plan.slice.base_file_relative_path()?,
         ));
-        tasks.push(merge_file_group_task(ctx.clone(), plan));
+        tasks.push(merge_file_group_task(
+            ctx.clone(),
+            plan,
+            Some(markers.clone()),
+        ));
     }
     for group in &new_groups {
         let path = relative_data_path(&group.partition, &group.out_name);
         let storage = storage.clone();
         let props = props.clone();
         let prepared = group.prepared.clone();
+        let markers = markers.clone();
+        let targets = variant_shredding.clone();
         tasks.push(Box::pin(async move {
+            let num_rows = prepared.iter().map(RecordBatch::num_rows).sum();
             let output = crate::write::parquet_file_task(
                 storage,
                 props,
-                prepared.clone(),
+                bloom,
+                move || crate::write::variant::encode_batches(prepared, &targets),
                 path,
                 collect_ranges,
+                Some(crate::write::BeforePut {
+                    markers,
+                    encoded: None,
+                }),
             )
             .await?;
             Ok(MergeOutput {
                 wrote: true,
                 size: output.size,
-                num_rows: prepared.iter().map(RecordBatch::num_rows).sum(),
+                num_rows,
                 matched: 0,
+                inserted: num_rows,
+                marker_deletes: 0,
                 ranges: output.ranges,
                 rli_deletes: Vec::new(),
             })
         }));
     }
-    let results =
-        crate::write::run_write_tasks(tasks, crate::write::write_task_parallelism(table)).await;
+    let (stored, results) = futures::join!(
+        markers.finish(),
+        crate::write::run_write_tasks(tasks, crate::write::write_task_parallelism(table))
+    );
 
     // Assemble in plan order; clean up written files on the first error.
     let mut additions = Vec::new();
@@ -878,8 +978,9 @@ pub(super) async fn commit_merge_plans(
     let mut stats_updates = Vec::new();
     let mut old_paths = Vec::new();
     let mut matched_total = 0usize;
+    let mut marker_deletes_total = 0usize;
     let mut num_writes = 0usize;
-    let mut first_error = None;
+    let mut first_error = stored.err();
     let group_info: Vec<(String, String, String, String, Option<String>)> = plan_meta
         .into_iter()
         .chain(new_groups.iter().map(|g| {
@@ -905,7 +1006,6 @@ pub(super) async fn commit_merge_plans(
                         stats_updates.push(crate::write::metadata::StatsFileUpdate {
                             partition_path: partition.clone(),
                             file_name: out_name.clone(),
-                            is_deleted: false,
                             ranges: ranges.clone(),
                         });
                     }
@@ -922,6 +1022,17 @@ pub(super) async fn commit_merge_plans(
                             base_file: Some(out_name.clone()),
                             prev_commit: Some(prev_commit.clone()),
                             num_writes: Some(output.num_rows as i64),
+                            num_update_writes: Some(match matched_slot {
+                                MatchedSlot::Deletes => 0,
+                                _ => output.matched as i64,
+                            }),
+                            num_deletes: Some(
+                                match matched_slot {
+                                    MatchedSlot::Deletes => output.matched as i64,
+                                    _ => 0,
+                                } + output.marker_deletes as i64,
+                            ),
+                            num_inserts: Some(output.inserted as i64),
                             partition_path: Some(partition.clone()),
                             total_write_bytes: Some(output.size),
                             file_size_in_bytes: Some(output.size),
@@ -930,6 +1041,7 @@ pub(super) async fn commit_merge_plans(
                     num_writes += output.num_rows;
                 }
                 matched_total += output.matched;
+                marker_deletes_total += output.marker_deletes;
                 outputs.push(output);
             }
             Err(error) => {
@@ -950,36 +1062,28 @@ pub(super) async fn commit_merge_plans(
         // markers and fencing files are the trail a rollback follows, so
         // removing them while a data file survives orphans that file forever.
         if all_deleted {
-            let _ = abort_requested_instant(table, instant, Action::Commit).await;
+            let _ = abort_begun_instant(table, instant, Action::Commit).await;
         }
         return Err(error);
     }
 
     let (updates, deletes) = match matched_slot {
-        MatchedSlot::None => (updates, 0),
-        MatchedSlot::Updates => (matched_total, 0),
-        MatchedSlot::Deletes => (updates, matched_total),
+        MatchedSlot::None => (updates, marker_deletes_total),
+        MatchedSlot::Updates => (matched_total, marker_deletes_total),
+        MatchedSlot::Deletes => (updates, matched_total + marker_deletes_total),
     };
-
-    // Fill the per-stat operation counters the way the previous driver did
-    // (totals on each stat).
-    for stats in partition_to_write_stats.values_mut() {
-        for stat in stats.iter_mut() {
-            stat.num_deletes = Some(deletes as i64);
-            stat.num_update_writes = Some(updates as i64);
-            stat.num_inserts = Some(inserts as i64);
-        }
-    }
 
     // Zero effect anywhere: abort the fenced instant, leave no commit.
     if abort_on_noop && written_paths.is_empty() {
-        abort_requested_instant(table, instant, Action::Commit).await?;
+        abort_begun_instant(table, instant, Action::Commit).await?;
         return Ok(WriteResult::default());
     }
 
     // RLI tombstones from the workers (deleted rows' actual key/partition),
     // replacing the driver's entry for a key an upsert delete marker removed.
     if rli_enabled {
+        let instant_time_millis =
+            crate::write::metadata::instant_millis(&table.hudi_configs, instant);
         let removed: HashSet<&str> = outputs
             .iter()
             .flat_map(|output| output.rli_deletes.iter().map(|(key, _)| key.as_str()))
@@ -991,7 +1095,7 @@ pub(super) async fn commit_merge_plans(
                     record_key: record_key.clone(),
                     partition_path: partition_path.clone(),
                     file_id: String::new(),
-                    instant_time_millis: instant_to_epoch_millis(instant),
+                    instant_time_millis,
                     is_deleted: true,
                 });
             }

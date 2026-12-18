@@ -16,7 +16,9 @@
  * specific language governing permissions and limitations
  * under the License.
  */
+pub mod clean;
 pub mod commit;
+pub mod compaction;
 pub mod merger;
 pub mod meta_field;
 pub mod payload_merger;

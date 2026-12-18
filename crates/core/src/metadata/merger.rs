@@ -22,6 +22,7 @@
 //! and log files for the metadata table's files partition.
 
 use crate::Result;
+use crate::file_group::log_file::scanner::HFileRecordGroup;
 use crate::hfile::HFileRecord;
 use crate::metadata::table_record::{
     FilesPartitionRecord, decode_files_partition_record_with_schema,
@@ -42,7 +43,14 @@ use std::collections::HashMap;
 ///
 /// # Example
 ///
-/// ```ignore
+/// ```no_run
+/// # use hudi_core::hfile::{HFileReader, HFileRecord};
+/// # use hudi_core::metadata::merger::FilesPartitionMerger;
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// # let mut hfile = HFileReader::new(std::fs::read("files/data.hfile")?)?;
+/// # let schema = hfile.get_avro_schema()?.expect("HFile has a schema").clone();
+/// # let base_records = hfile.collect_records()?;
+/// # let log_records: Vec<HFileRecord> = Vec::new();
 /// let merger = FilesPartitionMerger::new(schema);
 /// let merged = merger.merge(&base_records, &log_records)?;
 ///
@@ -50,6 +58,8 @@ use std::collections::HashMap;
 /// let chennai_files = merged.get("city=chennai")
 ///     .map(|r| r.active_file_names())
 ///     .unwrap_or_default();
+/// # Ok(())
+/// # }
 /// ```
 pub struct FilesPartitionMerger {
     schema: AvroSchema,
@@ -173,6 +183,36 @@ impl FilesPartitionMerger {
         }
 
         Ok(merged)
+    }
+
+    /// Merge log blocks into `merged` in log order, decoding each block with
+    /// its own writer schema (this merger's schema when it has none). A block
+    /// holds a key at most once. An empty `keys` merges every record.
+    pub fn merge_log_groups(
+        &self,
+        merged: &mut HashMap<String, FilesPartitionRecord>,
+        groups: &[HFileRecordGroup],
+        keys: &[&str],
+    ) -> Result<()> {
+        let key_set: std::collections::HashSet<&str> = keys.iter().copied().collect();
+        for group in groups {
+            let schema = group.schema.as_deref().unwrap_or(&self.schema);
+            for record in &group.records {
+                if !key_set.is_empty()
+                    && !record.key_as_str().is_some_and(|key| key_set.contains(key))
+                {
+                    continue;
+                }
+                let decoded = decode_files_partition_record_with_schema(record, schema)?;
+                match merged.get_mut(&decoded.key) {
+                    Some(existing) => self.merge_files_partition_records(existing, &decoded),
+                    None => {
+                        merged.insert(decoded.key.clone(), decoded);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Decode an HFile record using the schema.

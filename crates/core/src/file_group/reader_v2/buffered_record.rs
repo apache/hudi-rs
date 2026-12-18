@@ -42,6 +42,7 @@
 
 use std::sync::Arc;
 
+use crate::metadata::meta_field::Operation;
 use arrow_array::RecordBatch;
 use arrow_buffer::i256;
 
@@ -79,6 +80,8 @@ pub enum RecordPayload {
     Owned(RecordBatch),
     /// Tombstone — the record represents a deletion and carries no payload.
     Delete,
+    /// Delete with an original row image, retained for changelog reads.
+    DeleteWithImage(RecordBatch),
 }
 
 impl RecordPayload {
@@ -91,13 +94,16 @@ impl RecordPayload {
         match self {
             RecordPayload::BatchRef { batch, row_idx } => Some(batch.slice(*row_idx, 1)),
             RecordPayload::Owned(batch) => Some(batch.clone()),
-            RecordPayload::Delete => None,
+            RecordPayload::Delete | RecordPayload::DeleteWithImage(_) => None,
         }
     }
 
     /// Returns true if this payload is a delete tombstone.
     pub fn is_delete(&self) -> bool {
-        matches!(self, RecordPayload::Delete)
+        matches!(
+            self,
+            RecordPayload::Delete | RecordPayload::DeleteWithImage(_)
+        )
     }
 }
 
@@ -116,6 +122,9 @@ pub struct BufferedRecord {
 
     /// The in-memory record payload (zero-copy batch ref, owned batch, or delete).
     pub payload: RecordPayload,
+
+    /// Output operation assigned by the update processor after merging.
+    pub(crate) operation: Option<Operation>,
 
     /// The ordering value used for merge conflict resolution.
     /// Higher ordering value wins during delta merge.
@@ -137,6 +146,7 @@ impl BufferedRecord {
         Self {
             record_key,
             payload: RecordPayload::BatchRef { batch, row_idx },
+            operation: None,
             ordering_value,
         }
     }
@@ -154,6 +164,7 @@ impl BufferedRecord {
         Self {
             record_key,
             payload: RecordPayload::Owned(data),
+            operation: None,
             ordering_value,
         }
     }
@@ -163,7 +174,20 @@ impl BufferedRecord {
         Self {
             record_key,
             payload: RecordPayload::Delete,
+            operation: None,
             ordering_value,
+        }
+    }
+
+    pub(crate) fn with_delete_image(mut self, image: RecordBatch) -> Self {
+        self.payload = RecordPayload::DeleteWithImage(image);
+        self
+    }
+
+    pub(crate) fn delete_image(&self) -> Option<&RecordBatch> {
+        match &self.payload {
+            RecordPayload::DeleteWithImage(image) => Some(image),
+            _ => None,
         }
     }
 
@@ -179,6 +203,16 @@ impl BufferedRecord {
     /// `Owned` clones, `Delete` returns `None`.
     pub fn get_record(&self) -> Option<RecordBatch> {
         self.payload.get_record()
+    }
+
+    /// The schema of the record's data, without slicing the record out of its
+    /// batch. `None` for a delete.
+    pub fn schema(&self) -> Option<arrow_schema::SchemaRef> {
+        match &self.payload {
+            RecordPayload::BatchRef { batch, .. } => Some(batch.schema()),
+            RecordPayload::Owned(batch) => Some(batch.schema()),
+            RecordPayload::Delete | RecordPayload::DeleteWithImage(_) => None,
+        }
     }
 }
 
@@ -574,6 +608,25 @@ mod tests {
         assert!(!Long(0).is_same_class(&String("0".to_string())));
         assert!(!Long(0).is_same_class(&Composite(vec![Long(0)])));
         assert!(!String("x".to_string()).is_same_class(&Composite(vec![])));
+    }
+
+    /// The schema answers without slicing, and says the same as the slice would.
+    #[test]
+    fn schema_matches_the_sliced_records_schema() {
+        let schema = schema();
+        let b = Arc::new(batch(&["a", "b"], &[1, 2]));
+        let by_ref = BufferedRecord::new_batch_ref("b".to_string(), b.clone(), 1, None);
+        assert_eq!(
+            by_ref.schema().unwrap(),
+            by_ref.get_record().unwrap().schema()
+        );
+        let owned = BufferedRecord::new_data("a".to_string(), b.slice(0, 1), None);
+        assert_eq!(owned.schema().unwrap(), schema);
+        assert!(
+            BufferedRecord::new_delete("a".to_string(), None)
+                .schema()
+                .is_none()
+        );
     }
 
     /// `BatchRef::get_record` slices the addressed row — full data must match the

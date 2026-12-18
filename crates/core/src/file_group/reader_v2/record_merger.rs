@@ -39,14 +39,14 @@ use crate::Result;
 /// is NOT default: `Integer(0).equals(Long(0))` is `false` in Java, so a
 /// delete carrying a real ordering value of `0` is ordering-compared, not treated
 /// as natural-order.
-fn is_default_ordering(ordering_value: &Option<OrderingValue>) -> bool {
-    matches!(ordering_value, None | Some(OrderingValue::Default))
+fn is_default_ordering(ordering_value: Option<&OrderingValue>) -> bool {
+    ordering_value.is_none_or(OrderingValue::is_default)
 }
 
 /// Mirrors Java `BufferedRecord.isCommitTimeOrderingDelete`: a DELETE carrying
 /// the default ordering value. Such deletes win unconditionally (natural order).
 fn is_commit_time_ordering_delete(record: &BufferedRecord) -> bool {
-    record.is_delete() && is_default_ordering(&record.ordering_value)
+    record.is_delete() && is_default_ordering(record.ordering_value.as_ref())
 }
 
 /// Mirrors Java `OrderingValues.isSameClass`: ordering values are only compared
@@ -146,7 +146,7 @@ impl BufferedRecordMerger for EventTimeRecordMerger {
             None => Ok(Some(delete_record.clone())),
             Some(existing) if is_commit_time_ordering_delete(existing) => Ok(None),
             Some(existing) => {
-                let choose_existing = !is_default_ordering(&delete_record.ordering_value)
+                let choose_existing = !is_default_ordering(delete_record.ordering_value.as_ref())
                     && match (&delete_record.ordering_value, &existing.ordering_value) {
                         (Some(del_val), Some(existing_val)) => {
                             is_same_class(del_val, existing_val) && existing_val > del_val
@@ -190,10 +190,23 @@ pub(crate) fn should_keep_newer_record(
     old_record: &BufferedRecord,
     new_record: &BufferedRecord,
 ) -> bool {
-    if is_commit_time_ordering_delete(new_record) || is_commit_time_ordering_delete(old_record) {
+    should_keep_newer_ordering(
+        (old_record.is_delete(), old_record.ordering_value.as_ref()),
+        (new_record.is_delete(), new_record.ordering_value.as_ref()),
+    )
+}
+
+/// The shared event-time comparison for readers and writers.
+pub(crate) fn should_keep_newer_ordering(
+    (old_delete, old_ordering): (bool, Option<&OrderingValue>),
+    (new_delete, new_ordering): (bool, Option<&OrderingValue>),
+) -> bool {
+    if (old_delete && is_default_ordering(old_ordering))
+        || (new_delete && is_default_ordering(new_ordering))
+    {
         return true;
     }
-    match (&new_record.ordering_value, &old_record.ordering_value) {
+    match (new_ordering, old_ordering) {
         (Some(new_val), Some(old_val)) => !is_same_class(new_val, old_val) || new_val >= old_val,
         _ => true,
     }

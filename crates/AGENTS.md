@@ -4,16 +4,17 @@
 
 - **No `.unwrap()` / `.expect()` / `panic!()`** in non-test code (Critical). `unreachable!()`
   only with a comment justifying the invariant.
-- **Errors carry context** — typed `thiserror` variants or `anyhow::Context`; messages name the
-  offending value. Avoid bare `.map_err(Into::into)`.
+- **Errors carry context** — typed `thiserror` variants (`CoreError` in `hudi-core`) whose
+  messages name the offending value. Avoid bare `.map_err(Into::into)`.
 
 ```rust
 // GOOD — with context
-let file = File::open(&path)
-    .with_context(|| format!("Failed to open table metadata at {}", path.display()))?;
+let version: isize = value
+    .parse()
+    .map_err(|e| CoreError::InvalidValue(format!("table version '{value}' is not a number: {e}")))?;
 
 // BAD — no context
-let file = File::open(&path).map_err(|e| HudiError::Io(e))?;
+let version: isize = value.parse().map_err(|e| CoreError::InvalidValue(e.to_string()))?;
 ```
 
 ## Async
@@ -50,7 +51,13 @@ impl TableBuilder {
 ```
 
 - **Public items must have doc comments** (examples for non-trivial APIs; note panics, errors,
-  safety).
+  safety). Examples run as doctests in CI. For one that needs a real table, prefer hidden (`# `)
+  lines that build a small table in a `tempfile::tempdir()` so the example runs and asserts, as
+  the crate-level examples in `crates/core/src/lib.rs` and `crates/hudi/src/lib.rs` do; where
+  that is not practical, mark it `no_run` with hidden setup lines so it still compiles. Avoid
+  `ignore`, which is not compiled at all.
+  A sketch on an item not reachable outside the crate (for example in a `pub(crate)` module)
+  goes in a `text` block.
 
 ## Testing
 
@@ -61,5 +68,12 @@ Naming: `test_<function>_<scenario>_<expected>`. Shared fixtures in `crates/test
 
 Run `make format-rust check-rust` before submitting to match CI.
 
-- **Inline format args** (Rust 1.94.1+): `format!("{x}")`, not `format!("{}", x)` — expressions
+- **Dead code** (`hudi-core` library code): no `#[allow(dead_code)]`, and never module-wide. An
+  item kept without a production caller carries `#[expect(dead_code, reason = "...")]` saying why
+  it stays (its Java counterpart, or what will call it). A test-only item is `#[cfg(test)]`, or
+  carries `#[cfg_attr(not(test), expect(...))]` where `#[cfg(test)]` does not fit, such as a struct
+  field. CI checks the lib with and without default features, and the lib test build with all
+  features only, so an item used only with `spill-rocksdb` is caught by
+  `cargo clippy -p hudi-core --lib --no-default-features -- -D warnings`.
+- **Inline format args** (Rust 1.95.0+): `format!("{x}")`, not `format!("{}", x)`; expressions
   like `path.display()` still require positional args.

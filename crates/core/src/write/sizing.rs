@@ -31,15 +31,13 @@ use std::collections::HashMap;
 use crate::Result;
 use crate::file_group::file_slice::FileSlice;
 use crate::metadata::commit::HoodieCommitMetadata;
-use crate::storage::Storage;
 use crate::table::Table;
+use crate::timeline::instant::{Action, Instant};
 
 /// Java `hoodie.parquet.small.file.limit` default (100 MiB).
 const DEFAULT_SMALL_FILE_LIMIT: i64 = 104_857_600;
 /// Java `hoodie.copyonwrite.insert.split.size` default.
 const DEFAULT_INSERT_SPLIT_SIZE: usize = 500_000;
-/// Java `hoodie.logfile.to.parquet.compression.ratio` default.
-const DEFAULT_LOG_TO_PARQUET_RATIO: f64 = 0.35;
 /// How many recent commits to inspect for record-size estimation.
 const RECORD_SIZE_ESTIMATION_MAX_COMMITS: usize = 5;
 
@@ -51,7 +49,6 @@ pub(crate) struct SizingConfig {
     pub insert_split_size: usize,
     pub auto_split: bool,
     pub record_size_estimate: i64,
-    pub log_to_parquet_ratio: f64,
 }
 
 impl SizingConfig {
@@ -65,10 +62,7 @@ impl SizingConfig {
         };
         Self {
             small_file_limit: get_i64("hoodie.parquet.small.file.limit", DEFAULT_SMALL_FILE_LIMIT),
-            max_file_size: get_i64(
-                "hoodie.parquet.max.file.size",
-                crate::write::append::DEFAULT_MAX_FILE_SIZE_BYTES,
-            ),
+            max_file_size: super::file::max_parquet_file_size(&table.hudi_configs),
             insert_split_size: options
                 .get("hoodie.copyonwrite.insert.split.size")
                 .and_then(|v| v.parse().ok())
@@ -79,12 +73,8 @@ impl SizingConfig {
                 .unwrap_or(true),
             record_size_estimate: get_i64(
                 "hoodie.copyonwrite.record.size.estimate",
-                crate::write::append::DEFAULT_RECORD_SIZE_ESTIMATE,
+                crate::write::file::DEFAULT_RECORD_SIZE_ESTIMATE,
             ),
-            log_to_parquet_ratio: options
-                .get("hoodie.logfile.to.parquet.compression.ratio")
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(DEFAULT_LOG_TO_PARQUET_RATIO),
         }
     }
 
@@ -102,56 +92,51 @@ impl SizingConfig {
 /// newest-first and use the first with enough written bytes to be
 /// representative (`totalBytesWritten > smallFileLimit × threshold(1.0)`);
 /// fall back to the static estimate.
-pub(crate) async fn average_record_size(
-    table: &Table,
-    storage: &Storage,
-    config: &SizingConfig,
-) -> i64 {
-    let timeline_dir = crate::write::append::timeline_dir(table);
-    let Ok(files) = storage.list_files(Some(&timeline_dir)).await else {
-        return config.record_size_estimate;
-    };
-    let mut completed: Vec<String> = files
-        .into_iter()
-        .map(|f| f.name)
-        .filter(|n| {
-            n.chars().next().is_some_and(|c| c.is_ascii_digit())
-                && n.contains('_')
-                && (n.ends_with(".commit") || n.ends_with(".deltacommit"))
-        })
-        .collect();
-    completed.sort();
-    for name in completed
+pub(crate) async fn average_record_size(table: &Table, config: &SizingConfig) -> i64 {
+    // The commits the write's handle listed when it began, newest first.
+    // Layout-1 instants carry no completion time and are not sampled.
+    let recent: Vec<&Instant> = table
+        .timeline
+        .completed_commits
         .iter()
         .rev()
+        .filter(|instant| {
+            matches!(instant.action, Action::Commit | Action::DeltaCommit)
+                && instant.completion_timestamp.is_some()
+        })
         .take(RECORD_SIZE_ESTIMATION_MAX_COMMITS)
-    {
-        let Ok(bytes) = storage
-            .get_file_data(&format!("{timeline_dir}/{name}"))
-            .await
-        else {
-            continue;
-        };
-        let metadata = if name.ends_with(".commit") || name.ends_with(".deltacommit") {
-            match HoodieCommitMetadata::from_avro_bytes(&bytes)
-                .or_else(|_| HoodieCommitMetadata::from_json_bytes(&bytes))
-            {
-                Ok(metadata) => metadata,
-                Err(_) => continue,
-            }
-        } else {
-            continue;
-        };
+        .collect();
+    let representative_size = |bytes: Result<Vec<u8>>| {
+        let bytes = bytes.ok()?;
+        let metadata = HoodieCommitMetadata::from_avro_bytes(&bytes)
+            .or_else(|_| HoodieCommitMetadata::from_json_bytes(&bytes))
+            .ok()?;
         let (mut total_bytes, mut total_records) = (0i64, 0i64);
         for (_, stat) in metadata.iter_write_stats() {
             total_bytes += stat.total_write_bytes.unwrap_or(0);
             total_records += stat.num_writes.unwrap_or(0);
         }
-        if total_records > 0 && total_bytes > config.small_file_limit {
-            return (total_bytes / total_records).max(1);
-        }
+        (total_records > 0 && total_bytes > config.small_file_limit)
+            .then(|| (total_bytes / total_records).max(1))
+    };
+    // The newest commit alone first, which after a load is the answer; the
+    // older ones are then read together.
+    let Some((newest, older)) = recent.split_first() else {
+        return config.record_size_estimate;
+    };
+    if let Some(size) = representative_size(table.timeline.load_instant_bytes(newest).await) {
+        return size;
     }
-    config.record_size_estimate
+    let older = futures::future::join_all(
+        older
+            .iter()
+            .map(|instant| table.timeline.load_instant_bytes(instant)),
+    )
+    .await;
+    older
+        .into_iter()
+        .find_map(representative_size)
+        .unwrap_or(config.record_size_estimate)
 }
 
 /// An existing small file group inserts can be packed into.
@@ -162,34 +147,20 @@ pub(crate) struct SmallFileGroup {
     pub size_bytes: i64,
 }
 
-/// Small file groups in a partition's latest file slices.
-///
-/// COW measures the base file; MOR measures the whole slice at
-/// parquet-equivalent size (base + logs × compression ratio), including
-/// log-only slices — Java `SparkUpsertDeltaCommitPartitioner.getSmallFiles`.
+/// Small file groups in a partition's latest file slices, measured by their
+/// base file (Java `UpsertPartitioner.getSmallFiles`).
 pub(crate) fn small_file_groups(
     slices: &[&FileSlice],
-    is_mor: bool,
     config: &SizingConfig,
 ) -> Vec<SmallFileGroup> {
     let mut out = Vec::new();
     for slice in slices {
-        let base_size = slice
+        let size = slice
             .base_file
             .as_ref()
             .and_then(|base_file| base_file.file_metadata.as_ref())
             .map(|m| m.size as i64)
             .unwrap_or(0);
-        let size = if is_mor {
-            let log_size: i64 = slice
-                .log_files
-                .iter()
-                .filter_map(|l| l.file_metadata.as_ref().map(|m| m.size as i64))
-                .sum();
-            base_size + (log_size as f64 * config.log_to_parquet_ratio) as i64
-        } else {
-            base_size
-        };
         if size > 0 && size < config.small_file_limit {
             out.push(SmallFileGroup {
                 file_id: slice.file_id().to_string(),
@@ -256,7 +227,7 @@ pub(crate) async fn latest_slices_by_partition(
     table: &Table,
 ) -> Result<HashMap<String, Vec<FileSlice>>> {
     let slices = table
-        .get_file_slices(&crate::table::ReadOptions::new())
+        .plan_file_slices(&crate::table::ReadOptions::new())
         .await?;
     let mut by_partition: HashMap<String, Vec<FileSlice>> = HashMap::new();
     for slice in slices {

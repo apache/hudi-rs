@@ -26,7 +26,8 @@ use crate::expr::ExprOperator;
 use crate::expr::filter::Filter;
 use crate::keygen::KeyGeneratorFilterTransformer;
 use crate::metadata::meta_field::MetaField;
-use chrono::{DateTime, Datelike, NaiveDateTime, TimeZone, Timelike, Utc};
+use chrono::format::{ParseError, Parsed, StrftimeItems};
+use chrono::{DateTime, Datelike, TimeZone, Timelike, Utc};
 use chrono_tz::Tz;
 use std::collections::HashMap;
 
@@ -42,8 +43,9 @@ pub struct TimestampBasedKeyGenerator {
     /// Type of timestamp in the source field
     timestamp_type: TimestampType,
 
-    /// Input date format (only for DATE_STRING/MIXED type)
-    input_dateformat: Option<String>,
+    /// `input.dateformat` as a chrono format string (only for DATE_STRING/MIXED type);
+    /// see [`parse_input_format`].
+    input_format: Option<String>,
 
     /// Input timezone for interpreting DATE_STRING values without embedded offset
     input_timezone: Option<Tz>,
@@ -51,17 +53,18 @@ pub struct TimestampBasedKeyGenerator {
     /// Time unit for SCALAR timestamp type
     scalar_time_unit: Option<ScalarTimeUnit>,
 
-    /// Output date format that determines partition structure (e.g., "yyyy/MM/dd/HH")
-    output_dateformat: String,
+    /// `output.dateformat` (e.g. "yyyy/MM/dd/HH") split the way the Java writer's Joda formatter reads it, or
+    /// `None` when it uses a pattern letter this reader cannot reproduce. Without it no
+    /// partition path can be computed, so no filter on the source field prunes.
+    output_format: Option<Vec<OutputToken>>,
 
     /// Output timezone for converting timestamps to partition values
     output_timezone: Tz,
 
-    /// Whether partitions use Hive-style naming (e.g., year=2024 vs 2024)
+    /// Whether partitions use Hive-style naming, i.e. `ts=2024/01/24` rather than
+    /// `2024/01/24`. The prefix is the declared partition field name, applied once to the
+    /// whole formatted value — see [`Self::render_partition_path`].
     is_hive_style: bool,
-
-    /// Partition field names derived from output format (e.g., ["year", "month", "day", "hour"])
-    partition_fields: Vec<String>,
 }
 
 /// Type of timestamp value in the source field.
@@ -179,13 +182,12 @@ impl TimestampBasedKeyGenerator {
             }
         };
 
-        let input_dateformat = if timestamp_type == TimestampType::DateString
+        let input_format = if timestamp_type == TimestampType::DateString
             || timestamp_type == TimestampType::Mixed
         {
-            Some(Self::get_config_value_with_alt(
-                hudi_configs,
-                "input.dateformat",
-            )?)
+            let input_dateformat =
+                Self::get_config_value_with_alt(hudi_configs, "input.dateformat")?;
+            Some(parse_input_format(&input_dateformat)?)
         } else {
             None
         };
@@ -202,6 +204,13 @@ impl TimestampBasedKeyGenerator {
         };
 
         let output_dateformat = Self::get_config_value_with_alt(hudi_configs, "output.dateformat")?;
+        let output_format = parse_output_format(&output_dateformat);
+        if output_format.is_none() {
+            log::debug!(
+                "output.dateformat `{output_dateformat}` uses a pattern this reader cannot \
+                 reproduce; filters on `{source_field}` will not prune any partition."
+            );
+        }
 
         let options = hudi_configs.as_options();
 
@@ -235,18 +244,15 @@ impl TimestampBasedKeyGenerator {
             .get_or_default(HudiTableConfig::IsHiveStylePartitioning)
             .into();
 
-        let partition_fields = Self::parse_partition_fields(&output_dateformat, is_hive_style);
-
         Ok(Self {
             source_field,
             timestamp_type,
-            input_dateformat,
+            input_format,
             input_timezone,
             scalar_time_unit,
-            output_dateformat,
+            output_format,
             output_timezone,
             is_hive_style,
-            partition_fields,
         })
     }
 
@@ -272,33 +278,6 @@ impl TimestampBasedKeyGenerator {
         let key = format!("{}{suffix}", Self::CONFIG_PREFIX);
         let alt_key = format!("{}{suffix}", Self::OLD_CONFIG_PREFIX);
         options.get(&key).or_else(|| options.get(&alt_key)).cloned()
-    }
-
-    /// Parses the output date format to determine partition field names.
-    ///
-    /// For hive-style: "yyyy/MM/dd/HH" → ["year", "month", "day", "hour"]
-    /// For non-hive-style: "yyyy/MM/dd" → ["yyyy", "MM", "dd"]
-    fn parse_partition_fields(output_format: &str, is_hive_style: bool) -> Vec<String> {
-        if !is_hive_style {
-            return output_format.split('/').map(|s| s.to_string()).collect();
-        }
-
-        output_format
-            .split('/')
-            .map(Self::format_segment_to_field_name)
-            .collect()
-    }
-
-    fn format_segment_to_field_name(segment: &str) -> String {
-        match segment {
-            "yyyy" => "year".to_string(),
-            "MM" => "month".to_string(),
-            "dd" => "day".to_string(),
-            "HH" => "hour".to_string(),
-            "mm" => "minute".to_string(),
-            "ss" => "second".to_string(),
-            _ => segment.to_string(),
-        }
     }
 
     /// Parses a timestamp value into a DateTime<Utc>.
@@ -362,26 +341,40 @@ impl TimestampBasedKeyGenerator {
                 })
             }
             TimestampType::DateString | TimestampType::Mixed => {
-                let input_format = self.input_dateformat.as_ref().ok_or_else(|| {
+                let chrono_format = self.input_format.as_deref().ok_or_else(|| {
                     CoreError::Config(ConfigError::NotFound(
                         "Input date format is required for DATE_STRING/MIXED type".to_string(),
                     ))
                 })?;
 
-                let chrono_format = Self::java_to_chrono_format(input_format);
+                let parse_error = |e: ParseError| {
+                    CoreError::TimestampParsingError(format!(
+                        "Failed to parse date string '{value}' with format '{chrono_format}': {e}"
+                    ))
+                };
+                let mut parsed = Parsed::new();
+                chrono::format::parse(&mut parsed, value, StrftimeItems::new(chrono_format))
+                    .map_err(parse_error)?;
 
-                // Try parsing with embedded timezone first
-                if let Ok(dt) = DateTime::parse_from_str(value, &chrono_format) {
-                    return Ok(dt.with_timezone(&Utc));
+                // Joda leaves a time field the pattern does not name at zero, so
+                // `yyyy-MM-dd` reads `2024-03-01` as midnight; chrono would reject it.
+                if parsed.hour_div_12().is_none() && parsed.hour_mod_12().is_none() {
+                    parsed.set_hour(0).map_err(parse_error)?;
+                }
+                if parsed.minute().is_none() {
+                    parsed.set_minute(0).map_err(parse_error)?;
                 }
 
-                // Try parsing as naive datetime, apply input timezone if configured
-                let naive_dt =
-                    NaiveDateTime::parse_from_str(value, &chrono_format).map_err(|e| {
-                        CoreError::TimestampParsingError(format!(
-                            "Failed to parse date string '{value}' with format '{chrono_format}': {e}"
-                        ))
-                    })?;
+                // An offset in the value wins over the configured input timezone
+                if parsed.offset().is_some() {
+                    return Ok(parsed
+                        .to_datetime()
+                        .map_err(parse_error)?
+                        .with_timezone(&Utc));
+                }
+                let naive_dt = parsed
+                    .to_naive_datetime_with_offset(0)
+                    .map_err(parse_error)?;
 
                 if let Some(input_tz) = &self.input_timezone {
                     // Apply input timezone: interpret naive datetime as being in input_tz
@@ -402,97 +395,264 @@ impl TimestampBasedKeyGenerator {
         }
     }
 
-    /// Converts Java SimpleDateFormat to chrono format string.
-    fn java_to_chrono_format(java_format: &str) -> String {
-        // Longer tokens must be replaced before their substrings
-        // (e.g., SSS before ss, to avoid partial replacement in formats like "HHmmssSSS")
-        java_format
-            .replace("yyyy", "%Y")
-            .replace("SSS", "%3f")
-            .replace("MM", "%m")
-            .replace("dd", "%d")
-            .replace("HH", "%H")
-            .replace("mm", "%M")
-            .replace("ss", "%S")
-            .replace("Z", "%#z")
-            .replace("'T'", "T")
-    }
-
-    /// Formats a datetime into the full partition path string.
+    /// Formats a datetime into the partition path Hudi's writer would produce for it.
     ///
-    /// For non-hive-style with format `yyyy/MM/dd`: `"2023/04/15"`
-    /// For hive-style with format `yyyy/MM/dd`: `"year=2023/month=04/day=15"`
-    fn format_partition_path(&self, dt: &DateTime<Utc>) -> String {
+    /// Mirrors `TimestampBasedAvroKeyGenerator.getPartitionPath`, whose final line is:
+    ///
+    /// ```java
+    /// return hiveStylePartitioning ? getPartitionPathFields().get(0) + "=" + partitionPath : partitionPath;
+    /// ```
+    ///
+    /// Two properties of that are load-bearing:
+    ///
+    /// 1. `output.dateformat` is applied to the timestamp **as a whole**, so any `/` in the
+    ///    format stays in the value and becomes a nested directory. It is not a list of
+    ///    independently-named partition columns.
+    /// 2. Hive-style prepends `<declared partition field>=` **exactly once**, to the whole
+    ///    formatted string, using the field named in `hoodie.table.partition.fields`.
+    ///
+    /// So field `ts` with format `yyyy/MM/dd` yields `ts=2024/03/01` — one hive prefix and
+    /// three directory levels — and format `yyyy-MM-dd` yields `ts=2024-03-01`.
+    ///
+    /// `tokens` is the parsed `output.dateformat`; see [`parse_output_format`].
+    fn render_partition_path(&self, tokens: &[OutputToken], dt: &DateTime<Utc>) -> String {
         let local_dt = dt.with_timezone(&self.output_timezone);
-
-        let segments: Vec<String> = self
-            .output_dateformat
-            .split('/')
-            .enumerate()
-            .map(|(i, segment)| {
-                let value = Self::format_segment_value(segment, &local_dt);
-                if self.is_hive_style {
-                    let field_name = &self.partition_fields[i];
-                    format!("{field_name}={value}")
-                } else {
-                    value
-                }
+        let value: String = tokens
+            .iter()
+            .map(|token| match token {
+                OutputToken::Literal(text) => text.clone(),
+                OutputToken::Field(field) => field.format(&local_dt),
             })
             .collect();
 
-        segments.join("/")
-    }
-
-    /// Formats a single date segment into its value string.
-    ///
-    /// Supports both simple tokens like `"yyyy"` and compound patterns like
-    /// `"yyyyMMdd"` or `"yyyy-MM-dd"` by progressively replacing known tokens.
-    fn format_segment_value<T: Datelike + Timelike>(segment: &str, dt: &T) -> String {
-        // Order matters: longer tokens must not be partially consumed by shorter ones.
-        // "mm" (minute) vs "MM" (month) are case-sensitive so they don't conflict.
-        segment
-            .replace("yyyy", &format!("{:04}", dt.year()))
-            .replace("MM", &format!("{:02}", dt.month()))
-            .replace("dd", &format!("{:02}", dt.day()))
-            .replace("HH", &format!("{:02}", dt.hour()))
-            .replace("mm", &format!("{:02}", dt.minute()))
-            .replace("ss", &format!("{:02}", dt.second()))
+        if self.is_hive_style {
+            format!("{}={}", self.source_field, value)
+        } else {
+            value
+        }
     }
 
     /// Returns true if the output date format produces lexicographically sortable
     /// partition paths (i.e., string comparison preserves chronological order).
     ///
-    /// This requires date tokens across the full format to appear in strict
-    /// descending significance: year > month > day > hour > minute > second.
-    /// Supports both `/`-separated formats like `yyyy/MM/dd` and compound
-    /// formats like `yyyyMMdd` or `yyyy-MM-dd`.
+    /// Every field is zero-padded to a fixed width and every literal is the same in each
+    /// path, so this holds exactly when the fields run from the year down with none
+    /// skipped: `yyyy`, `yyyy/MM`, `yyyy-MM-dd'T'HH` and so on. A gap breaks it, since
+    /// `yyyy/dd` puts January 20 (`2024/20`) above February 10 (`2024/10`).
     fn is_lex_sortable_format(&self) -> bool {
-        // Known tokens in search order (longest first to avoid partial matches)
-        const TOKENS: &[(&str, u8)] = &[
-            ("yyyy", 6),
-            ("MM", 5),
-            ("dd", 4),
-            ("HH", 3),
-            ("mm", 2),
-            ("ss", 1),
-        ];
+        let Some(tokens) = &self.output_format else {
+            return false;
+        };
+        let ranks: Vec<u8> = tokens
+            .iter()
+            .filter_map(|token| match token {
+                OutputToken::Field(field) => Some(field.significance()),
+                OutputToken::Literal(_) => None,
+            })
+            .collect();
 
-        // Extract all token ranks in order of appearance
-        let mut ranks: Vec<u8> = Vec::new();
-        let mut remaining = self.output_dateformat.as_str();
+        !ranks.is_empty()
+            && ranks
+                .iter()
+                .zip((1..=DateField::Year.significance()).rev())
+                .all(|(rank, expected)| *rank == expected)
+            && ranks.len() <= usize::from(DateField::Year.significance())
+    }
+}
 
-        while !remaining.is_empty() {
-            if let Some((token, rank)) = TOKENS.iter().find(|(t, _)| remaining.starts_with(t)) {
-                ranks.push(*rank);
-                remaining = &remaining[token.len()..];
-            } else {
-                // Skip non-token characters (separators like '/', '-', etc.)
-                remaining = &remaining[1..];
-            }
+/// One piece of an `output.dateformat` pattern.
+#[derive(Debug, Clone, PartialEq)]
+enum OutputToken {
+    /// Text copied into the partition path as it is.
+    Literal(String),
+    /// A zero-padded date or time field.
+    Field(DateField),
+}
+
+/// The date and time fields this reader can reproduce, each in its zero-padded form.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum DateField {
+    /// `yyyy`
+    Year,
+    /// `MM`
+    Month,
+    /// `dd`
+    Day,
+    /// `HH`
+    Hour,
+    /// `mm`
+    Minute,
+    /// `ss`
+    Second,
+}
+
+impl DateField {
+    fn significance(self) -> u8 {
+        match self {
+            Self::Year => 6,
+            Self::Month => 5,
+            Self::Day => 4,
+            Self::Hour => 3,
+            Self::Minute => 2,
+            Self::Second => 1,
         }
+    }
 
-        // Must have at least one token and be in strictly descending order
-        !ranks.is_empty() && ranks.windows(2).all(|w| w[0] > w[1])
+    fn format<T: Datelike + Timelike>(self, dt: &T) -> String {
+        match self {
+            Self::Year => format!("{:04}", dt.year()),
+            Self::Month => format!("{:02}", dt.month()),
+            Self::Day => format!("{:02}", dt.day()),
+            Self::Hour => format!("{:02}", dt.hour()),
+            Self::Minute => format!("{:02}", dt.minute()),
+            Self::Second => format!("{:02}", dt.second()),
+        }
+    }
+}
+
+/// One piece of a Joda `DateTimeFormat.forPattern` pattern.
+#[derive(Debug, Clone, PartialEq)]
+enum PatternToken {
+    /// Literal text, with quoting already removed.
+    Literal(String),
+    /// A run of one repeated pattern letter, such as `yyyy`.
+    Letters(char, usize),
+}
+
+/// Splits a date pattern the way Joda's `DateTimeFormat.forPattern` reads it, which is
+/// how Hudi's writer reads both `input.dateformat` and `output.dateformat`: every unquoted
+/// ASCII letter is a pattern letter, text inside single quotes is literal, and `''` is a
+/// single quote. So `yyyy-MM-dd'T'HH` is a year, month, day and hour separated by `-`,
+/// `-` and `T`, with no quotes in the value.
+///
+/// Returns `None` for an unterminated quote.
+fn tokenize_joda_pattern(pattern: &str) -> Option<Vec<PatternToken>> {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut tokens = Vec::new();
+    let mut literal = String::new();
+    let mut i = 0;
+
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\'' {
+            if chars.get(i + 1) == Some(&'\'') {
+                literal.push('\'');
+                i += 2;
+                continue;
+            }
+            i += 1;
+            loop {
+                match chars.get(i) {
+                    None => return None,
+                    Some('\'') if chars.get(i + 1) == Some(&'\'') => {
+                        literal.push('\'');
+                        i += 2;
+                    }
+                    Some('\'') => {
+                        i += 1;
+                        break;
+                    }
+                    Some(&ch) => {
+                        literal.push(ch);
+                        i += 1;
+                    }
+                }
+            }
+        } else if c.is_ascii_alphabetic() {
+            let run = chars[i..].iter().take_while(|&&ch| ch == c).count();
+            if !literal.is_empty() {
+                tokens.push(PatternToken::Literal(std::mem::take(&mut literal)));
+            }
+            tokens.push(PatternToken::Letters(c, run));
+            i += run;
+        } else {
+            literal.push(c);
+            i += 1;
+        }
+    }
+    if !literal.is_empty() {
+        tokens.push(PatternToken::Literal(literal));
+    }
+    Some(tokens)
+}
+
+/// Splits `output.dateformat` the way the Java writer reads it; see
+/// [`tokenize_joda_pattern`]. So `yyyy-MM-dd'T'HH` writes `2024-03-01T05`.
+///
+/// Returns `None` for any letter run other than `yyyy`, `MM`, `dd`, `HH`, `mm` and `ss`,
+/// and for an unterminated quote. Guessing at such a pattern would yield a path the
+/// writer never produced, and comparing against it would prune partitions that hold
+/// matching rows.
+fn parse_output_format(pattern: &str) -> Option<Vec<OutputToken>> {
+    tokenize_joda_pattern(pattern)?
+        .into_iter()
+        .map(|token| match token {
+            PatternToken::Literal(text) => Some(OutputToken::Literal(text)),
+            PatternToken::Letters(c, run) => {
+                let field = match (c, run) {
+                    ('y', 4) => DateField::Year,
+                    ('M', 2) => DateField::Month,
+                    ('d', 2) => DateField::Day,
+                    ('H', 2) => DateField::Hour,
+                    ('m', 2) => DateField::Minute,
+                    ('s', 2) => DateField::Second,
+                    _ => return None,
+                };
+                Some(OutputToken::Field(field))
+            }
+        })
+        .collect()
+}
+
+/// Translates `input.dateformat` into a chrono format string, reading it the way the Java
+/// writer does; see [`tokenize_joda_pattern`]. So `yyyy-MM-dd'T'HH:mm:ss'Z'` parses
+/// `2024-03-01T05:06:07Z`, matching the `Z` as text.
+///
+/// Fails for any letter run other than `yyyy`, `MM`, `dd`, `HH`, `mm`, `ss`, `SSS`, `Z`
+/// and `ZZ`, and for an unterminated quote. Passing an unknown letter through would match
+/// it as text and reject every value the writer accepted.
+fn parse_input_format(pattern: &str) -> Result<String> {
+    let invalid = |reason: String| {
+        CoreError::Config(ConfigError::InvalidValue(format!(
+            "Unsupported input.dateformat `{pattern}`: {reason}"
+        )))
+    };
+    let tokens =
+        tokenize_joda_pattern(pattern).ok_or_else(|| invalid("unterminated quote".to_string()))?;
+
+    let mut chrono_format = String::new();
+    for token in tokens {
+        match token {
+            PatternToken::Literal(text) => chrono_format.push_str(&text.replace('%', "%%")),
+            PatternToken::Letters(c, run) => chrono_format.push_str(match (c, run) {
+                ('y', 4) => "%Y",
+                ('M', 2) => "%m",
+                ('d', 2) => "%d",
+                ('H', 2) => "%H",
+                ('m', 2) => "%M",
+                ('s', 2) => "%S",
+                ('S', 3) => "%3f",
+                // Joda prints `+0800` for `Z` and `+08:00` for `ZZ`, and parses `Z` as
+                // UTC for both; chrono's `%#z` accepts all three.
+                ('Z', 1 | 2) => "%#z",
+                _ => {
+                    return Err(invalid(format!(
+                        "pattern `{}` is not supported; use yyyy, MM, dd, HH, mm, ss, SSS, Z \
+                         or ZZ, and quote literal text",
+                        c.to_string().repeat(run)
+                    )));
+                }
+            }),
+        }
+    }
+    Ok(chrono_format)
+}
+
+impl TimestampBasedKeyGenerator {
+    /// Whether this reader can reproduce the partition paths the writer produced from
+    /// `output.dateformat`. When it cannot, no filter on the source field can prune.
+    pub(crate) fn can_render_partition_path(&self) -> bool {
+        self.output_format.is_some()
     }
 }
 
@@ -506,27 +666,31 @@ impl KeyGeneratorFilterTransformer for TimestampBasedKeyGenerator {
             return Ok(vec![filter.clone()]);
         }
 
+        let Some(tokens) = self.output_format.as_deref() else {
+            // No partition path can be computed, so the filter cannot exclude one.
+            return Ok(vec![]);
+        };
+
         let field = MetaField::PartitionPath.as_ref().to_string();
+        let path_for = |value: &str| -> Result<String> {
+            let dt = self.parse_timestamp(value)?;
+            Ok(self.render_partition_path(tokens, &dt))
+        };
 
         match filter.operator {
-            ExprOperator::Eq | ExprOperator::Ne => {
-                let dt = self.parse_timestamp(&filter.values[0])?;
-                let path = self.format_partition_path(&dt);
+            // Many timestamps share one partition, so excluding a timestamp cannot exclude it.
+            ExprOperator::Ne | ExprOperator::NotIn => Ok(vec![]),
+            ExprOperator::Eq => {
+                let path = path_for(filter.single_value()?)?;
                 Ok(vec![Filter {
                     field,
                     operator: filter.operator,
                     values: vec![path],
                 }])
             }
-            ExprOperator::In | ExprOperator::NotIn => {
-                let paths: Result<Vec<String>> = filter
-                    .values
-                    .iter()
-                    .map(|v| {
-                        let dt = self.parse_timestamp(v)?;
-                        Ok(self.format_partition_path(&dt))
-                    })
-                    .collect();
+            ExprOperator::In => {
+                let paths: Result<Vec<String>> =
+                    filter.values.iter().map(|v| path_for(v)).collect();
                 Ok(vec![Filter {
                     field,
                     operator: filter.operator,
@@ -538,8 +702,7 @@ impl KeyGeneratorFilterTransformer for TimestampBasedKeyGenerator {
                     // Not safe for string comparison; skip pruning
                     return Ok(vec![]);
                 }
-                let dt = self.parse_timestamp(&filter.values[0])?;
-                let path = self.format_partition_path(&dt);
+                let path = path_for(filter.single_value()?)?;
                 // Widen Gt→Gte and Lt→Lte for safe partition boundary approximation
                 let op = match filter.operator {
                     ExprOperator::Gt => ExprOperator::Gte,
@@ -591,24 +754,162 @@ mod tests {
     }
 
     #[test]
-    fn test_utility_functions() {
-        // Java SimpleDateFormat → chrono format conversion
-        assert_eq!(
-            TimestampBasedKeyGenerator::java_to_chrono_format("yyyy-MM-dd'T'HH:mm:ss.SSSZ"),
-            "%Y-%m-%dT%H:%M:%S.%3f%#z"
-        );
+    fn test_parse_input_format() {
+        for (pattern, chrono_format) in [
+            ("yyyy-MM-dd'T'HH:mm:ss.SSSZ", "%Y-%m-%dT%H:%M:%S.%3f%#z"),
+            ("yyyy-MM-dd'T'HH:mm:ssZZ", "%Y-%m-%dT%H:%M:%S%#z"),
+            ("yyyy-MM-dd'T'HH:mm:ss'Z'", "%Y-%m-%dT%H:%M:%SZ"),
+            ("yyyyMMdd''HH", "%Y%m%d'%H"),
+            ("HH'%'", "%H%%"),
+        ] {
+            assert_eq!(parse_input_format(pattern).unwrap(), chrono_format);
+        }
 
-        // Hive-style: format segments → semantic names
-        assert_eq!(
-            TimestampBasedKeyGenerator::parse_partition_fields("yyyy/MM/dd/HH", true),
-            vec!["year", "month", "day", "hour"]
-        );
+        let err = parse_input_format("yyyy-MM-dd hh").unwrap_err().to_string();
+        assert!(err.contains("pattern `hh` is not supported"), "{err}");
+        let err = parse_input_format("yyyy'T").unwrap_err().to_string();
+        assert!(err.contains("unterminated quote"), "{err}");
+    }
 
-        // Non-hive-style: format segments used as-is
+    #[test]
+    fn test_scalar_time_unit_parsing_and_conversion() {
+        for (unit, spelled) in [
+            (ScalarTimeUnit::Nanoseconds, "NANOSECONDS"),
+            (ScalarTimeUnit::Microseconds, "microseconds"),
+            (ScalarTimeUnit::Milliseconds, "MILLISECONDS"),
+            (ScalarTimeUnit::Seconds, "seconds"),
+            (ScalarTimeUnit::Minutes, "MINUTES"),
+            (ScalarTimeUnit::Hours, "hours"),
+            (ScalarTimeUnit::Days, "DAYS"),
+        ] {
+            assert_eq!(ScalarTimeUnit::from_str(spelled).unwrap(), unit);
+        }
+        let err = ScalarTimeUnit::from_str("fortnights").unwrap_err();
+        assert!(err.to_string().contains("Unsupported scalar time unit"));
+
+        // Every unit resolves 2024-01-25T00:00:00Z to the same millisecond instant.
         assert_eq!(
-            TimestampBasedKeyGenerator::parse_partition_fields("yyyy/MM/dd", false),
-            vec!["yyyy", "MM", "dd"]
+            ScalarTimeUnit::Nanoseconds.to_millis(1_706_140_800_000_000_000),
+            1_706_140_800_000
         );
+        assert_eq!(
+            ScalarTimeUnit::Microseconds.to_millis(1_706_140_800_000_000),
+            1_706_140_800_000
+        );
+        assert_eq!(
+            ScalarTimeUnit::Milliseconds.to_millis(1_706_140_800_000),
+            1_706_140_800_000
+        );
+        assert_eq!(
+            ScalarTimeUnit::Seconds.to_millis(1_706_140_800),
+            1_706_140_800_000
+        );
+        assert_eq!(
+            ScalarTimeUnit::Minutes.to_millis(28_435_680),
+            1_706_140_800_000
+        );
+        assert_eq!(ScalarTimeUnit::Hours.to_millis(473_928), 1_706_140_800_000);
+        assert_eq!(ScalarTimeUnit::Days.to_millis(19_747), 1_706_140_800_000);
+    }
+
+    #[test]
+    fn test_epoch_literals_beyond_datetime_range_fail() {
+        let unix = TimestampBasedKeyGenerator::from_configs(&create_test_configs_unix_timestamp())
+            .unwrap();
+        for bad in [i64::MAX.to_string(), (-i64::MAX).to_string()] {
+            let err = unix.parse_timestamp(&bad).unwrap_err();
+            assert!(err.to_string().contains("Invalid unix timestamp"), "{bad}");
+        }
+
+        let millis_configs = HudiConfigs::new([
+            ("hoodie.table.partition.fields", "ts"),
+            (
+                "hoodie.keygen.timebased.timestamp.type",
+                "EPOCHMILLISECONDS",
+            ),
+            ("hoodie.keygen.timebased.output.dateformat", "yyyy-MM-dd"),
+        ]);
+        let millis = TimestampBasedKeyGenerator::from_configs(&millis_configs).unwrap();
+        let err = millis.parse_timestamp(&i64::MAX.to_string()).unwrap_err();
+        assert!(err.to_string().contains("Invalid epoch milliseconds"));
+
+        let micros_configs = HudiConfigs::new([
+            ("hoodie.table.partition.fields", "ts"),
+            (
+                "hoodie.keygen.timebased.timestamp.type",
+                "EPOCHMICROSECONDS",
+            ),
+            ("hoodie.keygen.timebased.output.dateformat", "yyyy-MM-dd"),
+        ]);
+        let micros = TimestampBasedKeyGenerator::from_configs(&micros_configs).unwrap();
+        let err = micros.parse_timestamp(&i64::MAX.to_string()).unwrap_err();
+        assert!(err.to_string().contains("Invalid epoch microseconds"));
+    }
+
+    #[test]
+    fn test_scalar_type_parsing_and_errors() {
+        let configs = HudiConfigs::new([
+            ("hoodie.table.partition.fields", "ts"),
+            ("hoodie.keygen.timebased.timestamp.type", "SCALAR"),
+            ("hoodie.keygen.timebased.output.dateformat", "yyyy-MM-dd"),
+            ("hoodie.keygen.timebased.timestamp.scalar.time.unit", "days"),
+        ]);
+        let keygen = TimestampBasedKeyGenerator::from_configs(&configs).unwrap();
+
+        // A literal that is not an integer cannot be a scalar.
+        let err = keygen.parse_timestamp("not-a-date").unwrap_err();
+        assert!(err.to_string().contains("Failed to parse scalar timestamp"));
+
+        // A scalar within i64 but beyond the datetime range overflows.
+        let err = keygen.parse_timestamp("200000000").unwrap_err();
+        assert!(err.to_string().contains("Invalid scalar timestamp"));
+    }
+
+    #[test]
+    fn test_defensive_parse_errors_for_unset_configuration() {
+        // from_configs always sets these, so the parse-time guards are reached only by a
+        // mis-assembled generator; they must fail as config errors, not panic.
+        let mut missing_dateformat =
+            TimestampBasedKeyGenerator::from_configs(&create_test_configs_date_string()).unwrap();
+        missing_dateformat.input_format = None;
+        let err = missing_dateformat
+            .parse_timestamp("not-a-date")
+            .unwrap_err();
+        assert!(err.to_string().contains("Input date format is required"));
+
+        let scalar_configs = HudiConfigs::new([
+            ("hoodie.table.partition.fields", "ts"),
+            ("hoodie.keygen.timebased.timestamp.type", "SCALAR"),
+            ("hoodie.keygen.timebased.output.dateformat", "yyyy-MM-dd"),
+        ]);
+        let mut missing_scalar_unit =
+            TimestampBasedKeyGenerator::from_configs(&scalar_configs).unwrap();
+        missing_scalar_unit.scalar_time_unit = None;
+        let err = missing_scalar_unit.parse_timestamp("1").unwrap_err();
+        assert!(err.to_string().contains("Scalar time unit not configured"));
+    }
+
+    #[test]
+    fn test_ambiguous_wall_clock_datetime_is_rejected() {
+        let configs = HudiConfigs::new([
+            ("hoodie.table.partition.fields", "ts"),
+            ("hoodie.keygen.timebased.timestamp.type", "DATE_STRING"),
+            (
+                "hoodie.keygen.timebased.input.dateformat",
+                "yyyy-MM-dd HH:mm:ss",
+            ),
+            ("hoodie.keygen.timebased.output.dateformat", "yyyy-MM-dd"),
+            ("hoodie.keygen.timebased.input.timezone", "America/New_York"),
+        ]);
+        let keygen = TimestampBasedKeyGenerator::from_configs(&configs).unwrap();
+
+        // Spring forward: 02:30 does not exist on 2024-03-10 in New York.
+        let err = keygen.parse_timestamp("2024-03-10 02:30:00").unwrap_err();
+        assert!(err.to_string().contains("Ambiguous or invalid datetime"));
+
+        // Fall back: 01:30 occurs twice on 2024-11-03, so it is equally ambiguous.
+        let err = keygen.parse_timestamp("2024-11-03 01:30:00").unwrap_err();
+        assert!(err.to_string().contains("Ambiguous or invalid datetime"));
     }
 
     #[test]
@@ -618,10 +919,6 @@ mod tests {
             TimestampBasedKeyGenerator::from_configs(&create_test_configs_date_string()).unwrap();
         assert_eq!(keygen.source_field, "ts_str");
         assert_eq!(keygen.timestamp_type, TimestampType::DateString);
-        assert_eq!(
-            keygen.partition_fields,
-            vec!["year", "month", "day", "hour"]
-        );
         assert!(keygen.is_hive_style);
         let dt = keygen.parse_timestamp("2023-04-01T12:01:00.123Z").unwrap();
         assert_eq!(
@@ -672,7 +969,6 @@ mod tests {
             TimestampBasedKeyGenerator::from_configs(&create_test_configs_unix_timestamp())
                 .unwrap();
         assert_eq!(keygen.timestamp_type, TimestampType::UnixTimestamp);
-        assert_eq!(keygen.partition_fields, vec!["yyyy", "MM", "dd"]);
         assert!(!keygen.is_hive_style);
         // 2024-01-25 00:00:00 UTC = 1706140800 seconds
         let dt = keygen.parse_timestamp("1706140800").unwrap();
@@ -817,6 +1113,21 @@ mod tests {
             ),
         ]);
         assert!(TimestampBasedKeyGenerator::from_configs(&configs).is_err());
+
+        // Invalid input timezone
+        let configs = HudiConfigs::new([
+            ("hoodie.table.partition.fields", "ts"),
+            ("hoodie.keygen.timebased.timestamp.type", "DATE_STRING"),
+            ("hoodie.keygen.timebased.input.dateformat", "yyyy-MM-dd"),
+            ("hoodie.keygen.timebased.output.dateformat", "yyyy/MM/dd"),
+            ("hoodie.keygen.timebased.input.timezone", "Invalid/Timezone"),
+        ]);
+        assert!(
+            TimestampBasedKeyGenerator::from_configs(&configs)
+                .unwrap_err()
+                .to_string()
+                .contains("Invalid input timezone")
+        );
     }
 
     #[test]
@@ -837,8 +1148,8 @@ mod tests {
         // 2024-01-25 03:00:00 UTC = 2024-01-24 22:00:00 EST
         let dt = keygen.parse_timestamp("1706151600").unwrap();
         assert_eq!(
-            keygen.format_partition_path(&dt),
-            "year=2024/month=01/day=24"
+            keygen.render_partition_path(keygen.output_format.as_deref().unwrap(), &dt),
+            "ts=2024/01/24"
         );
 
         // Fallback: hoodie.keygen.timebased.timezone used when output.timezone absent
@@ -855,8 +1166,8 @@ mod tests {
         // 2024-01-25 20:00:00 UTC = 2024-01-26 05:00:00 JST
         let dt = keygen.parse_timestamp("1706212800").unwrap();
         assert_eq!(
-            keygen.format_partition_path(&dt),
-            "year=2024/month=01/day=26"
+            keygen.render_partition_path(keygen.output_format.as_deref().unwrap(), &dt),
+            "ts=2024/01/26"
         );
 
         // Precedence: deprecated shared `timezone` wins over specific `output.timezone`
@@ -890,10 +1201,7 @@ mod tests {
         assert_eq!(transformed.len(), 1);
         assert_eq!(transformed[0].field, "_hoodie_partition_path");
         assert_eq!(transformed[0].operator, ExprOperator::Eq);
-        assert_eq!(
-            transformed[0].values[0],
-            "year=2023/month=04/day=01/hour=12"
-        );
+        assert_eq!(transformed[0].values[0], "ts_str=2023/04/01/12");
 
         // Non-hive-style equality
         let keygen =
@@ -909,7 +1217,7 @@ mod tests {
         assert_eq!(transformed.len(), 1);
         assert_eq!(transformed[0].values[0], "2024/01/25");
 
-        // Not-equal: now supported
+        // Negative predicates must be evaluated against the original timestamps.
         let keygen =
             TimestampBasedKeyGenerator::from_configs(&create_test_configs_date_string()).unwrap();
         let filter = Filter {
@@ -918,12 +1226,7 @@ mod tests {
             values: vec!["2023-04-01T12:01:00.123Z".to_string()],
         };
         let transformed = keygen.transform_filter(&filter).unwrap();
-        assert_eq!(transformed.len(), 1);
-        assert_eq!(transformed[0].operator, ExprOperator::Ne);
-        assert_eq!(
-            transformed[0].values[0],
-            "year=2023/month=04/day=01/hour=12"
-        );
+        assert!(transformed.is_empty());
 
         // Range operators: Gt/Gte → Gte, Lt/Lte → Lte (safe widening)
         let keygen =
@@ -975,6 +1278,24 @@ mod tests {
     }
 
     #[test]
+    fn test_transform_filter_rejects_struct_literal_without_value() {
+        let keygen =
+            TimestampBasedKeyGenerator::from_configs(&create_test_configs_date_string()).unwrap();
+        for operator in [ExprOperator::Eq, ExprOperator::Gte] {
+            let filter = Filter {
+                field: "ts_str".to_string(),
+                operator,
+                values: vec![],
+            };
+            let err = keygen.transform_filter(&filter).unwrap_err();
+            assert!(
+                err.to_string().contains("requires exactly one value"),
+                "unexpected error for {operator}: {err}"
+            );
+        }
+    }
+
+    #[test]
     fn test_transform_filter_in_not_in() {
         let keygen =
             TimestampBasedKeyGenerator::from_configs(&create_test_configs_date_string()).unwrap();
@@ -994,10 +1315,7 @@ mod tests {
         assert_eq!(transformed[0].operator, ExprOperator::In);
         assert_eq!(
             transformed[0].values,
-            vec![
-                "year=2023/month=04/day=01/hour=12",
-                "year=2023/month=06/day=15/hour=08"
-            ]
+            vec!["ts_str=2023/04/01/12", "ts_str=2023/06/15/08"]
         );
 
         // NOT IN
@@ -1008,8 +1326,7 @@ mod tests {
         )
         .unwrap();
         let transformed = keygen.transform_filter(&filter).unwrap();
-        assert_eq!(transformed.len(), 1);
-        assert_eq!(transformed[0].operator, ExprOperator::NotIn);
+        assert!(transformed.is_empty());
     }
 
     #[test]
@@ -1067,5 +1384,197 @@ mod tests {
         assert!(!make_keygen("MM/dd/yyyy").is_lex_sortable_format());
         assert!(!make_keygen("dd/MM/yyyy").is_lex_sortable_format());
         assert!(!make_keygen("ddMMyyyy").is_lex_sortable_format());
+        // A skipped field breaks chronological order, as does a missing year.
+        assert!(!make_keygen("yyyy/dd").is_lex_sortable_format());
+        assert!(!make_keygen("yyyy/MM/HH").is_lex_sortable_format());
+        assert!(!make_keygen("MM/dd").is_lex_sortable_format());
+
+        // A quoted literal is fixed text and does not affect the order.
+        assert!(make_keygen("yyyy-MM-dd'T'HH").is_lex_sortable_format());
+        // A format this reader cannot reproduce cannot be compared at all.
+        assert!(!make_keygen("yyyy-MM-dd HH:mm:ss.SSS").is_lex_sortable_format());
+    }
+
+    #[test]
+    fn test_parse_output_format_follows_joda_quoting() {
+        use DateField::*;
+        use OutputToken::{Field, Literal};
+        let lit = |s: &str| Literal(s.to_string());
+
+        assert_eq!(
+            parse_output_format("yyyy-MM-dd'T'HH"),
+            Some(vec![
+                Field(Year),
+                lit("-"),
+                Field(Month),
+                lit("-"),
+                Field(Day),
+                lit("T"),
+                Field(Hour),
+            ])
+        );
+        // `''` is a single quote, inside or outside a quoted run.
+        assert_eq!(
+            parse_output_format("yyyy''MM'o''clock'"),
+            Some(vec![Field(Year), lit("'"), Field(Month), lit("o'clock")])
+        );
+        // Pattern letters inside quotes are literal text.
+        assert_eq!(
+            parse_output_format("'yyyy'yyyy"),
+            Some(vec![lit("yyyy"), Field(Year)])
+        );
+        assert_eq!(
+            parse_output_format("yyyy/MM/dd/HH/mm/ss"),
+            Some(vec![
+                Field(Year),
+                lit("/"),
+                Field(Month),
+                lit("/"),
+                Field(Day),
+                lit("/"),
+                Field(Hour),
+                lit("/"),
+                Field(Minute),
+                lit("/"),
+                Field(Second),
+            ])
+        );
+
+        for unsupported in [
+            "yy/MM/dd",
+            "yyyy-M-d",
+            "yyyy-MM-dd HH:mm:ss.SSS",
+            "EEE",
+            "yyyyMMddZ",
+            "yyyy-MM-dd'T",
+        ] {
+            assert_eq!(parse_output_format(unsupported), None, "{unsupported}");
+        }
+    }
+
+    #[test]
+    fn test_input_format_follows_joda_quoting() {
+        let keygen_for = |input_dateformat: &str| {
+            TimestampBasedKeyGenerator::from_configs(&HudiConfigs::new([
+                ("hoodie.table.partition.fields", "ts"),
+                ("hoodie.keygen.timebased.timestamp.type", "DATE_STRING"),
+                ("hoodie.keygen.timebased.input.dateformat", input_dateformat),
+                ("hoodie.keygen.timebased.output.dateformat", "yyyy/MM/dd/HH"),
+            ]))
+        };
+
+        for (input_dateformat, value) in [
+            ("yyyy-MM-dd'T'HH:mm:ss'Z'", "2024-03-01T05:06:07Z"),
+            ("yyyy-MM-dd' at 'HH:mm", "2024-03-01 at 05:06"),
+            ("yyyyMMdd''HHmm", "20240301'0506"),
+            ("'day 'yyyy-MM-dd' at 'HH:mm", "day 2024-03-01 at 05:06"),
+            ("yyyy-MM-dd HH:mm'%'", "2024-03-01 05:06%"),
+            ("yyyy-MM-dd'T'HH:mm:ssZZ", "2024-03-01T07:06:07+02:00"),
+            ("yyyy-MM-dd'T'HH:mm:ss.SSSZ", "2024-03-01T05:06:07.123Z"),
+        ] {
+            let dt = keygen_for(input_dateformat)
+                .unwrap()
+                .parse_timestamp(value)
+                .unwrap_or_else(|e| panic!("{input_dateformat} / {value}: {e}"));
+            assert_eq!(
+                (dt.year(), dt.month(), dt.day(), dt.hour()),
+                (2024, 3, 1, 5),
+                "{input_dateformat}"
+            );
+        }
+
+        for unsupported in [
+            "yyyy-MM-dd hh:mm a",
+            "EEE, dd MMM yyyy",
+            "yy-MM-dd",
+            "yyyy-MM-dd'T",
+        ] {
+            let err = keygen_for(unsupported).unwrap_err().to_string();
+            assert!(err.contains("input.dateformat"), "{unsupported}: {err}");
+        }
+    }
+
+    #[test]
+    fn test_input_format_defaults_missing_time_fields_to_zero() {
+        let keygen_for = |input_dateformat: &str, input_timezone: Option<&str>| {
+            let mut options = vec![
+                ("hoodie.table.partition.fields", "ts"),
+                ("hoodie.keygen.timebased.timestamp.type", "DATE_STRING"),
+                ("hoodie.keygen.timebased.input.dateformat", input_dateformat),
+                ("hoodie.keygen.timebased.output.dateformat", "yyyy/MM/dd/HH"),
+            ];
+            if let Some(tz) = input_timezone {
+                options.push(("hoodie.keygen.timebased.input.timezone", tz));
+            }
+            TimestampBasedKeyGenerator::from_configs(&HudiConfigs::new(options)).unwrap()
+        };
+
+        // Joda leaves an absent time field at zero, so a date-only value is midnight.
+        let mut failures = Vec::new();
+        for (input_dateformat, input_timezone, value, expected) in [
+            ("yyyy-MM-dd", None, "2024-03-01", "2024-03-01T00:00:00Z"),
+            ("yyyyMMdd", None, "20240301", "2024-03-01T00:00:00Z"),
+            (
+                "yyyy-MM-dd HH",
+                None,
+                "2024-03-01 05",
+                "2024-03-01T05:00:00Z",
+            ),
+            (
+                "yyyy-MM-dd'T'HH",
+                None,
+                "2024-03-01T05",
+                "2024-03-01T05:00:00Z",
+            ),
+            ("yyyyMMdd''HH", None, "20240301'05", "2024-03-01T05:00:00Z"),
+            (
+                "yyyy-MM-dd HHZ",
+                None,
+                "2024-03-01 07+0200",
+                "2024-03-01T05:00:00Z",
+            ),
+            (
+                "yyyy-MM-dd",
+                Some("Asia/Tokyo"),
+                "2024-03-01",
+                "2024-02-29T15:00:00Z",
+            ),
+        ] {
+            match keygen_for(input_dateformat, input_timezone).parse_timestamp(value) {
+                Ok(dt) if dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true) == expected => {}
+                other => failures.push(format!("{input_dateformat} / {value}: {other:?}")),
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn test_unsupported_output_format_transforms_to_no_filter() {
+        let configs = HudiConfigs::new([
+            ("hoodie.table.partition.fields", "ts"),
+            ("hoodie.keygen.timebased.timestamp.type", "UNIX_TIMESTAMP"),
+            (
+                "hoodie.keygen.timebased.output.dateformat",
+                "yyyy/MM/dd HH:mm:ss.SSS",
+            ),
+            ("hoodie.datasource.write.hive_style_partitioning", "false"),
+        ]);
+        let keygen = TimestampBasedKeyGenerator::from_configs(&configs).unwrap();
+        for operator in [
+            ExprOperator::Eq,
+            ExprOperator::In,
+            ExprOperator::Lt,
+            ExprOperator::Gte,
+        ] {
+            let filter = Filter {
+                field: "ts".to_string(),
+                operator,
+                values: vec!["1706151600".to_string()],
+            };
+            assert!(
+                keygen.transform_filter(&filter).unwrap().is_empty(),
+                "{operator:?}"
+            );
+        }
     }
 }

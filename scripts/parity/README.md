@@ -35,6 +35,19 @@ Cross-checks hudi-rs against the Apache Hudi Spark writer/reader:
 - **G** — Spark data skipping over rs-written column_stats/partition_stats,
   alone and mixed with Spark's stats in one partition: filtered reads with
   and without data skipping must agree
+- **I** — Spark upserts with SIMPLE, BLOOM and GLOBAL_BLOOM indexes on
+  rs-written COW/MOR tables find every key rs wrote (base files, inserts,
+  updates) and re-insert one rs deleted without duplicates; includes keys
+  whose UTF-8 and UTF-16 orders differ, against the bloom footer key range.
+  These tables set `hoodie.parquet.bloom.filter.enabled=true`: rs leaves the
+  footer out by default, and Java's bloom index needs it
+- **J** — Spark SQL UPDATE/DELETE/INSERT on rs-written COW/MOR tables
+  registered in a non-default database, then rs writes on top
+- **K** — rs compaction of rs-written MOR tables, with rs also compacting the
+  metadata table inline: Spark snapshot and time-travel reads of the compacted
+  table, Spark upserts on the new base files, rs compaction of Spark's log
+  files, and a pending rs compaction plan that Spark reads through and the
+  next rs compaction rolls back
 
 Spark snapshot reads always run twice — with and without
 `hoodie.metadata.enable` — and fail on mismatch, so MDT interop bugs surface
@@ -48,3 +61,5 @@ Requirements (all local, no downloads):
 
 Run: `make parity` (sets `HUDI_SPARK_PARITY=1`; without it the tests no-op so
 regular CI is unaffected).
+
+With Spark 4.1+ and a matching Hudi bundle, the suite also checks native unshredded and shredded Variant appends, SQL nulls and Java commit metadata.

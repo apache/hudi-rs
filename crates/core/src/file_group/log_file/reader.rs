@@ -21,6 +21,7 @@ use crate::Result;
 use crate::config::HudiConfigs;
 use crate::config::table::HudiTableConfig;
 use crate::error::CoreError;
+use crate::file_group::base_file::reader::KeyPredicate;
 use crate::file_group::log_file::content::Decoder;
 use crate::file_group::log_file::log_block::{
     BlockMetadataKey, BlockMetadataType, BlockType, DeferredContent, LogBlock, LogBlockContent,
@@ -45,6 +46,35 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|window| window == needle)
 }
 
+/// Bytes of log-block content a scan may keep from its header walk, shared by
+/// every log file the scan walks, concurrently or not. A walk keeps a block's
+/// content only when it can reserve the block's whole length here, or the start
+/// of a block that runs past the fetch window when it can reserve that start;
+/// the rest is deferred and fetched later.
+#[derive(Debug)]
+pub(crate) struct ResidentBudget(std::sync::atomic::AtomicU64);
+
+impl ResidentBudget {
+    pub(crate) fn new(bytes: u64) -> Self {
+        Self(std::sync::atomic::AtomicU64::new(bytes))
+    }
+
+    /// Take `bytes` from the budget if that many are left.
+    pub(crate) fn try_reserve(&self, bytes: u64) -> bool {
+        use std::sync::atomic::Ordering;
+        self.0
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |left| {
+                left.checked_sub(bytes)
+            })
+            .is_ok()
+    }
+
+    /// Bytes not reserved yet.
+    pub(crate) fn remaining(&self) -> u64 {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
 pub struct LogFileReader {
     hudi_configs: Arc<HudiConfigs>,
     reader: StorageReader,
@@ -52,6 +82,9 @@ pub struct LogFileReader {
     /// Predicate to push into parquet log blocks. Unset by default, so a caller
     /// that has not decided whether pushing is sound reads every row.
     row_filter: Option<RowFilterBuilder>,
+    /// Keys to narrow HFile log blocks to. Unset by default, so every record of
+    /// every block is returned.
+    key_predicate: Option<KeyPredicate>,
     /// Schema Avro blocks are resolved up to. Unset by default, so a caller that
     /// has none reads each block at the schema it was written with.
     reader_schema_json: Option<String>,
@@ -85,6 +118,7 @@ impl LogFileReader {
             reader,
             timezone,
             row_filter: None,
+            key_predicate: None,
             reader_schema_json: None,
         })
     }
@@ -99,7 +133,9 @@ impl LogFileReader {
         storage: Arc<Storage>,
         relative_path: &str,
     ) -> Result<Self> {
-        let reader = storage.get_streaming_storage_reader(relative_path).await?;
+        let reader = storage
+            .get_streaming_storage_reader_from_start(relative_path)
+            .await?;
         let timezone: String = hudi_configs
             .get_or_default(HudiTableConfig::TimelineTimezone)
             .into();
@@ -108,29 +144,44 @@ impl LogFileReader {
             reader,
             timezone,
             row_filter: None,
+            key_predicate: None,
             reader_schema_json: None,
         })
     }
 
-    /// Walk every block reading only its header, recording where the content
-    /// sits so an admitted block can read it later.
-    ///
-    /// `instant_range` is not applied here — the caller decides what to admit
-    /// from the headers, which is the point of not decoding yet.
     /// Walk with no residency bound.
     ///
     /// For callers that are measuring or exercising the walk itself rather than a
-    /// scan. Production goes through [`Self::read_all_blocks_metadata_only`] with a
-    /// budget shared across every log file, which is what keeps peak residency at
-    /// one window.
+    /// scan. A scan walks every log file against one budget they all reserve
+    /// from, concurrent walks included, which is what bounds the content kept
+    /// from the walk.
     pub async fn read_all_blocks_metadata_only_unbounded(&mut self) -> Result<Vec<LogBlock>> {
-        let mut budget = u64::MAX;
-        self.read_all_blocks_metadata_only(&mut budget).await
+        self.read_all_blocks_metadata_only_within(&ResidentBudget::new(u64::MAX))
+            .await
     }
 
+    /// Walk every block reading only its header, recording where the content
+    /// sits so an admitted block can read it later. A block whose content the
+    /// fetch window already holds keeps it when `resident_budget` covers its
+    /// length, which is then taken off `resident_budget`.
+    ///
+    /// No instant range is applied here: the caller decides what to admit from
+    /// the headers, which is the point of not decoding yet.
     pub async fn read_all_blocks_metadata_only(
         &mut self,
         resident_budget: &mut u64,
+    ) -> Result<Vec<LogBlock>> {
+        let shared = ResidentBudget::new(*resident_budget);
+        let blocks = self.read_all_blocks_metadata_only_within(&shared).await;
+        *resident_budget = shared.remaining();
+        blocks
+    }
+
+    /// [`Self::read_all_blocks_metadata_only`] over a budget that other walks
+    /// reserve from as well.
+    pub(crate) async fn read_all_blocks_metadata_only_within(
+        &mut self,
+        resident_budget: &ResidentBudget,
     ) -> Result<Vec<LogBlock>> {
         let fetcher = self.reader.block_fetcher();
         let mut blocks = Vec::new();
@@ -185,18 +236,33 @@ impl LogFileReader {
     /// Push a predicate into this file's parquet log blocks.
     ///
     /// Left unset, no predicate is pushed and every row is read. Whether pushing
-    /// is sound is the caller's decision — see [`Decoder::with_row_filter`].
+    /// is sound is the caller's decision (see `Decoder::with_row_filter`).
     pub fn with_row_filter(mut self, row_filter: Option<RowFilterBuilder>) -> Self {
         self.row_filter = row_filter;
         self
     }
 
+    /// Narrow HFile log blocks to `key_predicate`.
+    ///
+    /// Only the HFile data blocks the keys can fall in are parsed, and only the
+    /// admitted records come back; see [`Decoder::with_key_predicate`].
+    pub(crate) fn with_key_predicate(mut self, key_predicate: Option<KeyPredicate>) -> Self {
+        self.key_predicate = key_predicate;
+        self
+    }
+
     /// Resolve Avro blocks up to this schema. See
-    /// [`Decoder::with_reader_schema`].
+    /// `Decoder::with_reader_schema`.
     pub fn with_reader_schema(mut self, reader_schema_json: Option<String>) -> Self {
         self.reader_schema_json = reader_schema_json;
         self
     }
+
+    /// How much before a block's trailer is fetched with it when the walk's
+    /// window does not reach the trailer, so the footer that precedes the
+    /// trailer is read from the same request. At most a sixteenth of the
+    /// window.
+    const BLOCK_TAIL_PREFETCH_SIZE: u64 = 64 * 1024;
 
     /// Window used when scanning for the next MAGIC after a corrupt block.
     const BLOCK_SCAN_READ_BUFFER_SIZE: u64 = 1024 * 1024;
@@ -252,6 +318,22 @@ impl LogFileReader {
             return Ok(true);
         }
 
+        // The trailer, the footer before it and the next block's magic after it,
+        // fetched beside the window when the window does not reach them. Read
+        // through the window instead, they would replace it, and the header
+        // read back at `after_length` would fetch the whole window again.
+        let next_magic_end = trailing_pos
+            .saturating_add(8)
+            .saturating_add(MAGIC.len() as u64)
+            .min(stream_len);
+        if !self.reader.has_resident(trailing_pos, next_magic_end) {
+            let tail = Self::BLOCK_TAIL_PREFETCH_SIZE.min(self.reader.window_size() / 16);
+            let from = trailing_pos.saturating_sub(tail).max(after_length);
+            self.reader
+                .fetch_beside(from, next_magic_end)
+                .await
+                .map_err(CoreError::ReadLogFileError)?;
+        }
         self.reader.seek_to(trailing_pos);
         let mut buf = [0u8; 8];
         self.reader
@@ -444,7 +526,7 @@ impl LogFileReader {
     async fn read_next_block_metadata_only(
         &mut self,
         fetcher: &LogBlockFetcher,
-        resident_budget: &mut u64,
+        resident_budget: &ResidentBudget,
     ) -> Result<Option<LogBlock>> {
         let magic_pos = self.reader.position();
         if !self.read_magic().await? {
@@ -501,26 +583,38 @@ impl LogFileReader {
         let after_content = content_position
             .checked_add(content_length)
             .ok_or_else(|| CoreError::LogFormatError("Content length overflow".to_string()))?;
-        let affordable = *resident_budget >= content_length;
-        let resident_content =
-            if affordable && self.reader.has_resident(content_position, after_content) {
-                self.reader.seek_to(content_position);
-                let window_slice = self
-                    .reader
-                    .read_bytes(content_length)
-                    .await
-                    .map_err(CoreError::ReadLogFileError)?;
-                *resident_budget -= content_length;
-                // Copied, not sliced. `Bytes` slices share their allocation, so keeping
-                // a slice would pin the whole fetch window: one retained block would
-                // hold `hoodie.memory.dfs.buffer.max.size` rather than its own content,
-                // and a scan accumulates blocks from every log file before the gates
-                // run. Copying makes residency the block's own length, which the budget
-                // above then bounds.
-                Some(bytes::Bytes::copy_from_slice(&window_slice))
-            } else {
-                None
-            };
+        let resident_content = if self.reader.has_resident(content_position, after_content)
+            && resident_budget.try_reserve(content_length)
+        {
+            self.reader.seek_to(content_position);
+            let window_slice = self
+                .reader
+                .read_bytes(content_length)
+                .await
+                .map_err(CoreError::ReadLogFileError)?;
+            // Copied, not sliced. `Bytes` slices share their allocation, so keeping
+            // a slice would pin the whole fetch window: one retained block would
+            // hold `hoodie.memory.dfs.buffer.max.size` rather than its own content,
+            // and a scan accumulates blocks from every log file before the gates
+            // run. Copying makes residency the block's own length, which the budget
+            // above then bounds.
+            Some(bytes::Bytes::copy_from_slice(&window_slice))
+        } else {
+            None
+        };
+        // A block that starts inside the window but runs past it keeps what the
+        // window holds of it, so fetching the content later reads only the rest.
+        // Copied for the same reason as above: the kept bytes are what the budget
+        // is charged, even when the budget is unbounded.
+        let resident_prefix = if resident_content.is_none() {
+            self.reader
+                .window_from(content_position)
+                .filter(|p| (p.len() as u64) < content_length)
+                .filter(|p| resident_budget.try_reserve(p.len() as u64))
+                .map(|p| bytes::Bytes::copy_from_slice(&p))
+        } else {
+            None
+        };
         self.reader.seek_to(after_content);
         let footer = self
             .read_block_metadata(BlockMetadataType::Footer, &format_version)
@@ -534,12 +628,16 @@ impl LogFileReader {
             LogBlockContent::Empty,
             footer,
         );
+        let fetcher = match resident_prefix {
+            Some(prefix) => fetcher.clone().with_held_prefix(prefix),
+            None => fetcher.clone(),
+        };
         block.deferred_content = Some(DeferredContent {
             location: LogBlockContentLocation {
                 content_position,
                 content_length,
             },
-            fetcher: fetcher.clone(),
+            fetcher,
         });
         // Bytes already in hand short-circuit the fetch, not the checks: the
         // location above is what the decode validates the byte count against.
@@ -579,6 +677,7 @@ impl LogFileReader {
 
         let decoder = Decoder::new(self.hudi_configs.clone())
             .with_row_filter(self.row_filter.clone())
+            .with_key_predicate(self.key_predicate.clone())
             .with_reader_schema(self.reader_schema_json.clone());
         // Decode out of the block's own remaining bytes rather than straight off
         // the reader: the reader is async and the decoders are not. The span
@@ -727,8 +826,8 @@ mod tests {
         );
         assert_eq!(
             (gets, heads),
-            (1, 1),
-            "one window fill and the size lookup, and nothing else"
+            (1, 0),
+            "one window fill, which also sizes the file, and nothing else"
         );
 
         // Smaller than the file: the walk cannot hold the content, so blocks defer
@@ -745,6 +844,128 @@ mod tests {
             "the windowed walk issues more requests than the single fill, got \
              {gets_small} against {gets}"
         );
+        Ok(())
+    }
+
+    /// A log file larger than the fetch window costs about its own size: the
+    /// block trailer is read beside the window rather than through it, so the
+    /// header is not fetched twice, and the content fetch reads only what the
+    /// window did not already hold. Checked on one block and on two back to
+    /// back, against the eager read's decoded content.
+    #[tokio::test]
+    async fn a_log_larger_than_the_window_is_read_about_once() -> Result<()> {
+        use crate::storage::counting::CountingObjectStore;
+
+        let (dir, file_name) = get_valid_log_avro_data();
+        let one = std::fs::read(PathBuf::from(&dir).join(&file_name))?;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut two = one.clone();
+        two.extend_from_slice(&one);
+        std::fs::write(tmp.path().join("one.log"), &one)?;
+        std::fs::write(tmp.path().join("two.log"), &two)?;
+        let base_url = url::Url::from_directory_path(tmp.path()).unwrap();
+        let window: u64 = 1024;
+        assert!(
+            (one.len() as u64) > window,
+            "the fixture must outgrow the window"
+        );
+
+        for (name, len, blocks_expected) in [("one.log", one.len(), 1), ("two.log", two.len(), 2)] {
+            let configs = Arc::new(HudiConfigs::new([
+                (HudiTableConfig::BasePath.as_ref(), base_url.as_str()),
+                (HudiTableConfig::OrderingFields.as_ref(), "ts"),
+                (
+                    crate::storage::reader::CONFIG_DFS_BUFFER_MAX_SIZE,
+                    &window.to_string(),
+                ),
+            ]));
+            let (store, counts) =
+                CountingObjectStore::new(Arc::new(object_store::local::LocalFileSystem::new()));
+            let storage = Storage::new_with_object_store(base_url.clone(), store, configs.clone());
+            let mut reader = LogFileReader::new_streaming(configs.clone(), storage, name).await?;
+            let mut blocks = reader
+                .read_all_blocks_metadata_only_within(&ResidentBudget::new(u64::MAX))
+                .await?;
+            assert_eq!(blocks.len(), blocks_expected, "{name}");
+            let decoder = Decoder::new(configs.clone());
+            for block in blocks.iter_mut() {
+                let fetcher = &block.deferred_content.as_ref().unwrap().fetcher;
+                assert!(fetcher.held_prefix().is_some(), "{name}: the head is kept");
+                block.load_content(&decoder).await?;
+            }
+            // The file once, plus a trailer read of a sixteenth of the window per
+            // block. The old walk fetched the head twice and the content again.
+            let slack = blocks_expected as u64 * (window / 16 + 16);
+            let read = counts.bytes_read() as u64;
+            assert!(
+                read <= len as u64 + slack,
+                "{name}: read {read} bytes of a {len}-byte file"
+            );
+            // Per block: the window at its head, the trailer, the content's rest.
+            assert_eq!(counts.gets(), 3 * blocks_expected, "{name}");
+
+            let eager_storage = Storage::new_with_base_url(base_url.clone())?;
+            let mut eager = LogFileReader::new(configs.clone(), eager_storage, name).await?;
+            let eager_blocks = eager
+                .read_all_blocks(&InstantRange::up_to("99991231235959999", "UTC"))
+                .await?;
+            assert_eq!(eager_blocks.len(), blocks.len());
+            for (lazy, eager) in blocks.iter().zip(eager_blocks.iter()) {
+                let (LogBlockContent::Records(l), LogBlockContent::Records(e)) =
+                    (&lazy.content, &eager.content)
+                else {
+                    panic!("{name}: both decode to records");
+                };
+                assert_eq!(l.data_batches, e.data_batches, "{name}");
+            }
+        }
+        Ok(())
+    }
+
+    /// A local log file truncated while the rest of a block is being read
+    /// fails the read instead of hanging. The local filesystem's streamed body
+    /// yields empty chunks without end once the truncated file runs out, so the
+    /// rest of a block whose start the walk kept must come from one buffered
+    /// range, which fails at the end of the file.
+    #[tokio::test]
+    async fn reading_the_rest_of_a_truncated_local_log_fails() -> Result<()> {
+        use crate::storage::fault::TruncateAfterGet;
+
+        let (dir, file_name) = get_valid_log_avro_data();
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("one.log");
+        std::fs::copy(PathBuf::from(&dir).join(&file_name), &path)?;
+        let base_url = url::Url::from_directory_path(tmp.path()).unwrap();
+        let configs = Arc::new(HudiConfigs::new([
+            (HudiTableConfig::BasePath.as_ref(), base_url.as_str()),
+            (HudiTableConfig::OrderingFields.as_ref(), "ts"),
+            (crate::storage::reader::CONFIG_DFS_BUFFER_MAX_SIZE, "1024"),
+        ]));
+        let store = Arc::new(TruncateAfterGet::new(
+            Arc::new(object_store::local::LocalFileSystem::new()),
+            path,
+        ));
+        let storage = Storage::new_with_object_store(base_url, store.clone(), configs.clone());
+        let mut reader = LogFileReader::new_streaming(configs.clone(), storage, "one.log").await?;
+        let mut blocks = reader
+            .read_all_blocks_metadata_only_within(&ResidentBudget::new(u64::MAX))
+            .await?;
+        let deferred = blocks[0].deferred_content.as_ref().unwrap();
+        let kept = deferred
+            .fetcher
+            .held_prefix()
+            .expect("the head is kept")
+            .len() as u64;
+        store.arm(deferred.location.content_position + kept + 10);
+
+        let decoder = Decoder::new(configs);
+        let read = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            blocks[0].load_content(&decoder),
+        )
+        .await
+        .expect("the read must end, not hang, at the truncated end of the file");
+        assert!(read.is_err(), "a short read must fail");
         Ok(())
     }
 

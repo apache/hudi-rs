@@ -145,12 +145,6 @@ pub enum HudiTableConfig {
     /// When creating a metadata table instance, this value should be passed as the
     /// PartitionFields option.
     MetadataTablePartitions,
-
-    /// Enable the metadata-table record-level index (RLI) used to tag upsert/delete keys.
-    ///
-    /// When false, writers fall back to [`crate::index::SimpleIndex`] (full table scan).
-    /// Requires [`Self::MetadataTableEnabled`].
-    RecordIndexEnabled,
 }
 
 impl AsRef<str> for HudiTableConfig {
@@ -181,7 +175,6 @@ impl AsRef<str> for HudiTableConfig {
             Self::TimelineHistoryPath => "hoodie.timeline.history.path",
             Self::MetadataTableEnabled => "hoodie.metadata.enable",
             Self::MetadataTablePartitions => "hoodie.table.metadata.partitions",
-            Self::RecordIndexEnabled => "hoodie.metadata.record.index.enable",
         }
     }
 }
@@ -214,7 +207,6 @@ impl ConfigParser for HudiTableConfig {
             Self::TimelineHistoryPath => Some(HudiConfigValue::String("history".to_string())),
             Self::MetadataTableEnabled => Some(HudiConfigValue::Boolean(false)),
             Self::MetadataTablePartitions => Some(HudiConfigValue::List(vec![])),
-            Self::RecordIndexEnabled => Some(HudiConfigValue::Boolean(false)),
             _ => None,
         }
     }
@@ -269,10 +261,15 @@ impl ConfigParser for HudiTableConfig {
             // A table written without partitioning records the key with an
             // empty value rather than omitting it; splitting that yields one
             // field named "", which no schema contains.
+            //
+            // `CustomKeyGenerator` annotates each field with its key type
+            // (`region:SIMPLE,ts_str:TIMESTAMP`); this list holds the names,
+            // and `keygen::partition_field_specs` keeps the types.
             Self::PartitionFields => get_result.map(|v| {
                 HudiConfigValue::List(
                     v.split(',')
                         .map(str::trim)
+                        .map(|field| crate::keygen::PartitionFieldSpec::parse(field).name)
                         .filter(|field| !field.is_empty())
                         .map(str::to_string)
                         .collect(),
@@ -332,11 +329,6 @@ impl ConfigParser for HudiTableConfig {
                 .map(HudiConfigValue::Boolean),
             Self::MetadataTablePartitions => get_result
                 .map(|v| HudiConfigValue::List(v.split(',').map(str::to_string).collect())),
-            Self::RecordIndexEnabled => get_result
-                .and_then(|v| {
-                    bool::from_str(v).map_err(|e| ParseBool(self.key(), v.to_string(), e))
-                })
-                .map(HudiConfigValue::Boolean),
         }
     }
 
@@ -372,10 +364,14 @@ impl ConfigParser for HudiTableConfig {
 }
 
 /// Config value for [HudiTableConfig::TableType].
+///
+/// Parsing is case-insensitive and also accepts `cow` / `mor` and hyphenated forms.
 #[derive(Clone, Debug, PartialEq, AsRefStr)]
 pub enum TableTypeValue {
+    /// `COPY_ON_WRITE`: updates rewrite base files.
     #[strum(serialize = "COPY_ON_WRITE")]
     CopyOnWrite,
+    /// `MERGE_ON_READ`: updates go to log files, merged with base files when read.
     #[strum(serialize = "MERGE_ON_READ")]
     MergeOnRead,
 }
@@ -395,11 +391,13 @@ impl FromStr for TableTypeValue {
 /// Config value for [HudiTableConfig::BaseFileFormat].
 #[derive(Clone, Debug, PartialEq, AsRefStr)]
 pub enum BaseFileFormatValue {
+    /// Config value `parquet`, the default.
     #[strum(serialize = "parquet")]
     Parquet,
     /// HFile format - only valid for metadata tables.
     #[strum(serialize = "hfile")]
     HFile,
+    /// Config value `lance`.
     #[strum(serialize = "lance")]
     Lance,
 }
@@ -484,11 +482,23 @@ impl FromStr for BaseFileFormatValue {
 /// Config value for [HudiTableConfig::TimelineTimezone].
 #[derive(Clone, Debug, PartialEq, AsRefStr, Default)]
 pub enum TimelineTimezoneValue {
+    /// Instant times are in UTC, assumed when the config is unset.
     #[strum(serialize = "utc")]
     #[default]
     UTC,
+    /// Instant times are in the local timezone of the process.
     #[strum(serialize = "local")]
     Local,
+}
+
+impl TimelineTimezoneValue {
+    /// The name Java's case-sensitive `HoodieTimelineTimeZone.valueOf` reads.
+    pub(crate) fn java_name(&self) -> &'static str {
+        match self {
+            Self::UTC => "UTC",
+            Self::Local => "LOCAL",
+        }
+    }
 }
 
 impl FromStr for TimelineTimezoneValue {
@@ -507,6 +517,28 @@ impl FromStr for TimelineTimezoneValue {
 mod tests {
     use super::*;
     use crate::config::HudiConfigs;
+
+    #[test]
+    fn partition_fields_strips_custom_keygen_annotations() {
+        // Table version 9 persists CustomKeyGenerator's per-field key types in
+        // hoodie.table.partition.fields; the names the reader uses are the parts
+        // before the annotations.
+        let configs = HudiConfigs::new([(
+            "hoodie.table.partition.fields",
+            "region:SIMPLE,ts_str:TIMESTAMP",
+        )]);
+        let fields: Vec<String> = configs
+            .get_or_default(HudiTableConfig::PartitionFields)
+            .into();
+        assert_eq!(fields, vec!["region".to_string(), "ts_str".to_string()]);
+
+        // Unannotated spellings are unchanged.
+        let configs = HudiConfigs::new([("hoodie.table.partition.fields", "region,ts_str")]);
+        let fields: Vec<String> = configs
+            .get_or_default(HudiTableConfig::PartitionFields)
+            .into();
+        assert_eq!(fields, vec!["region".to_string(), "ts_str".to_string()]);
+    }
 
     #[test]
     fn create_table_type() {

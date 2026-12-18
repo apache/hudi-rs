@@ -17,8 +17,6 @@
  * under the License.
  */
 
-#![allow(dead_code)]
-
 //! Batch-level schema-evolution projector.
 //!
 //! Equivalent of Java's record rewrite (`HoodieAvroUtils.rewriteRecordWithNewSchema`,
@@ -34,6 +32,7 @@ use crate::Result;
 use crate::error::CoreError;
 use arrow_array::{Array, ArrayRef, RecordBatch, StringArray, new_null_array};
 use arrow_schema::{DataType, FieldRef, SchemaRef, TimeUnit};
+use parquet::variant::{VariantArray, VariantType, unshred_variant};
 use std::sync::Arc;
 
 /// Microseconds per millisecond — the ÷1000 factor for the NTZ (local-timestamp)
@@ -232,7 +231,7 @@ fn is_repair_target(table: &DataType) -> bool {
 /// judged from the TABLE schema alone.
 ///
 /// Meant to be computed ONCE per scan by whoever supplies the predicate, and handed
-/// to the reader via [`HoodieFileGroupReaderBuilder::with_repair_risk_columns`]
+/// to the reader via `HoodieFileGroupReaderBuilder::with_repair_risk_columns`
 /// (crate::file_group::reader_v2). Two properties earn it that place:
 ///
 /// * **It is usually empty.** Spark's `TimestampType` maps to micros, so a
@@ -359,6 +358,26 @@ pub(crate) fn evolve_array(src: &ArrayRef, target_field: &FieldRef) -> Result<Ar
     let tt = target_field.data_type();
     if st == tt {
         return Ok(src.clone());
+    }
+    // A shredded Variant carries `typed_value` beside `metadata` and `value`, and
+    // `value` is null wherever the value was shredded. Generic struct projection
+    // would drop that payload, so rebuild the binary form the table declares first.
+    if target_field.has_valid_extension_type::<VariantType>()
+        && matches!(src.data_type(), DataType::Struct(fields) if fields.iter().any(|f| f.name() == "typed_value"))
+    {
+        let shredded = VariantArray::try_new(src.as_ref()).map_err(|e| {
+            CoreError::Schema(format!(
+                "evolution: shredded Variant '{}': {e}",
+                target_field.name()
+            ))
+        })?;
+        let unshredded = unshred_variant(&shredded).map_err(|e| {
+            CoreError::Schema(format!(
+                "Failed to reconstruct Variant '{}': {e}",
+                target_field.name()
+            ))
+        })?;
+        return evolve_array(&ArrayRef::from(unshredded), target_field);
     }
     match (st, tt) {
         // Matches Java: float→double via string round-trip (both Java paths).

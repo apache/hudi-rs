@@ -37,20 +37,24 @@ design as implemented in `crates/core/src/write/`.
 - Table versions 8 (Hudi 1.0.x) and 9 (Hudi 1.1.x, the default), timeline
   layout v2 with completion-time instants. The one exception is
   `append` on a table below version 8 (timeline layout v1), which takes
-  a narrow path in `table/writer.rs`: unpartitioned append-only tables with
+  a narrow path in `write/append.rs`: unpartitioned append-only tables with
   `hoodie.populate.meta.fields=false` and no metadata table, one base file
   per call.
 - Metadata table (MDT) with `files`, `column_stats`, `partition_stats`, and
   `record_index` partitions, all enabled by default.
 - Marker-based rollback of failed writes, LSM timeline archival, in-process
   locking.
+- Merge-on-read compaction (experimental), on demand or triggered after delta
+  commits, and inline compaction of the metadata table (§5.1).
 
 **Not yet implemented**
 
-- Write bindings for Python / C++ / DataFusion (the read path covers those).
-- Table services as *drivers* (hudi-rs interoperates with Spark-run
-  compaction, clustering, and cleaning, but does not schedule or execute them
-  natively).
+- Write bindings for C++ / DataFusion (the read path covers those; Python has the
+  full write API).
+- Clustering and cleaning as *drivers* (hudi-rs interoperates with Spark-run
+  clustering and cleaning, but does not schedule or execute them natively);
+  log compaction; compaction strategies other than "every file slice with log
+  files"; metadata table timeline archival.
 - Multi-writer concurrency control beyond in-process locking; bootstrap
   tables; CDC-format writes; `delete_partition`.
 
@@ -78,6 +82,39 @@ lock ─► generate instant time ─► request instant (fencing files) ─► 
 lock ─► generate completion time ─► complete data instant
       bookkeeping: marker cleanup, timeline archival ─► unlock
 ```
+
+On an object store a commit's time is mostly its requests, so a write makes
+each one once and overlaps the ones that do not depend on each other:
+
+- It lists the data timeline once to find failed writes and to reload its
+  handle, and beside that listing opens the metadata table and lists the
+  metadata partitions it reads, once each (again only when another commit
+  completed while the write began). The index definitions are read while
+  an upsert or a copy-on-write delete plans. A completed instant file is
+  read once per table handle, kept once it reads as a whole Avro file, and
+  the commit a write stores is not read back.
+- A plan reads the logs of a metadata `files` partition slice all at once.
+- An upsert, or a delete on a copy-on-write table, looks its keys up in the
+  record index and plans its file slices together, while its instant is
+  fenced. A merge-on-read delete looks its keys up first, so a compaction
+  requested meanwhile sorts below it. The metadata delta commit's requested
+  and inflight files are stored with the data instant's fencing, and all of
+  them before any marker or data file.
+- The markers are stored while the files are read and encoded; each data
+  file put waits for them.
+- The metadata partitions are updated together. A merge-on-read upsert or
+  delete updates them while its data files are put, once every file is
+  encoded, since the updates need only the files' sizes and column ranges.
+  The index definitions file, which every instant shares and rollback does
+  not restore, is stored only once the data files are. The completion section stores only the two completed instants.
+- Archival and metadata compaction list a timeline only on the commit that
+  makes one of them due, or when another instant, such as a compaction's
+  beside the write, completed after the write listed its timelines.
+- On a cloud store, a file of 32 MiB or more is uploaded in parts, or in one
+  put when the store refuses to start a multipart upload.
+
+`write/request_tests.rs` pins the requests one commit makes, by kind and
+target, and how many of them wait for each other.
 
 ### 3.1 Instants and time generation
 
@@ -119,8 +156,14 @@ running.
 Writes are ordered so that readers can always fence correctly:
 
 ```
-fencing files → data files → MDT files → MDT deltacommit → data commit
+fencing files → data files and MDT files → MDT deltacommit → data commit
 ```
+
+The fencing files include the MDT deltacommit's requested and inflight
+files, stored once the data instant's requested file is. A write may store
+its MDT files while its data files are stored: no reader trusts the MDT files
+before the MDT deltacommit completes, nor the data files before the data
+commit, and the MDT deltacommit is completed only once both are stored.
 
 MDT reads are **fenced by the data timeline** through the reader's
 `Table::valid_instant_timestamps` (Java `getValidInstantTimestamps`): an MDT
@@ -161,8 +204,10 @@ never passes a pending instant. Reads never open the history: an instant below
 the earliest active instant counts as committed (Java's
 `isBeforeTimelineStarts`), since archival only moves completed instants, and
 the same rule admits MDT base files whose instant the MDT timeline has
-archived. The MDT's own timeline is *not* archived: like the Java writer, MDT
-archival is bounded by MDT compaction, which is not implemented natively.
+archived. The MDT's own timeline is *not* archived yet. Java's archiver also
+holds data archival behind the latest MDT compaction; this one does not, since
+an archived instant's MDT log blocks stay readable through its active MDT
+deltacommit (§3.3).
 
 ## 4. Writing data
 
@@ -171,11 +216,12 @@ archival is bounded by MDT compaction, which is not implemented natively.
 | Verb | Semantics |
 |------|-----------|
 | `append` | Bulk-insert-like: new file groups per call, no index lookup, size-split into `hoodie.parquet.max.file.size` buckets. Below version 8, one base file per call on unpartitioned append-only tables (see §1). |
-| `upsert` / `upsert_with` | Index-tagged updates + inserts. Updates rewrite their file group (COW) or append log blocks to their file slice (MOR). Inserts pack into existing small files first. |
+| `upsert` / `upsert_with` | Index-tagged updates + inserts. Updates rewrite their file group (COW) or append log blocks to their file slice (MOR). Inserts pack into existing small files first on COW; on MOR they always form new file groups (§4.3). |
 | `update` | SQL-style column update on rows matching a filter. |
 | `delete` / `delete_keys` | Filter- or key-based deletes. A file group left empty still receives an empty base file version so the deletion is durable for all readers. |
 | `overwrite` | `INSERT_OVERWRITE_TABLE`: replaces all file groups via a replacecommit. |
 | `dynamic_partition_overwrite` | `INSERT_OVERWRITE`: replaces only the partitions present in the input. |
+| `compact` | MOR only: every latest file slice with log files gets a new base file of its merged rows under one compaction instant (§4.6). |
 
 ### 4.2 Indexing
 
@@ -196,22 +242,67 @@ Upsert inserts follow the Java `UpsertPartitioner` model: file groups under
 `hoodie.parquet.small.file.limit` (default 100 MB) absorb new inserts up to
 `hoodie.parquet.max.file.size` (default 120 MB), using the average record
 size estimated from commit history; the remainder splits into new file groups
-of `hoodie.copyonwrite.insert.split.size` records (or auto-computed). MOR log
-files count at `hoodie.logfile.to.parquet.compression.ratio` of their size.
+of `hoodie.copyonwrite.insert.split.size` records (or auto-computed). On MOR,
+inserts always go to new base file groups, never to log files, since Java's
+SIMPLE and BLOOM indexes do not read log files.
 
 ### 4.4 Parallel write tasks
 
 Data files are written on a task pool: encode work runs on blocking threads
 and uploads run concurrently, bounded by `hoodie.write.task.parallelism`
 (default `2 × cores`). Plans are computed sequentially, executed in parallel,
-and assembled in plan order, so results are deterministic.
+and assembled in plan order, so results are deterministic. An `append` builds
+its record index entries while its data files are encoded and stored, and
+puts the index logs only once every data file is in, keeping the order of
+§3.3.
 
 ### 4.5 Schema handling
 
 - Commit metadata records the **data schema** (no `_hoodie_*` meta fields).
 - Incoming batches may differ from the table schema in nullability only
   (Spark evolves table schemas to all-nullable); such batches are aligned
-  rather than rejected. Name/type/order changes still error.
+  rather than rejected. Fixed-size lists are written as lists and list item
+  fields are named `element`, as Java's Avro conversion reads them back.
+  Name/type/order changes still error.
+- Record keys: one or more key fields of string, boolean, or integer type.
+  Several fields form a composite key encoded as Java's complex key
+  generator does (`field:value` pairs joined by commas). Date, decimal,
+  timestamp, and floating-point key fields are rejected, since Java writers
+  store them in more than one form (`keygen/record_key.rs`).
+- Base file footers carry the record-key bloom filter only when
+  `hoodie.parquet.bloom.filter.enabled=true` or `hoodie.index.type` names a
+  bloom index: the record index locates keys without it. A Java writer that
+  tags with a BLOOM or SIMPLE index needs it set on tables hudi-rs writes.
+
+### 4.6 Compaction
+
+`Table::compact` schedules and executes in one call, since a single writer has
+nothing to interleave between the two. The `.compaction.requested` instant
+carries Java's `HoodieCompactionPlan` (one operation per file slice with log
+files), the inflight file is empty, and the instant completes as a `commit`
+whose metadata is marked `compacted` with operation `COMPACT`. Each file group
+is read through the file group reader and written as a new base file by the
+same merge workers copy-on-write upserts use; rows keep their
+`_hoodie_commit_time`, so incremental reads see nothing new. The record index
+is untouched, since no record changes file group.
+
+Two triggers run it after a merge-on-read delta commit once the completed delta
+commits since the latest compaction reach
+`hoodie.compact.inline.max.delta.commits` (default 5), both off by default:
+`hoodie.compact.inline` compacts in the write call, and
+`hoodie.datasource.compaction.async.enable` compacts on a background task with
+its own table handle while writes continue (`Table::await_compaction` waits for
+it). The background task takes the table lock only for its two critical
+sections like any write.
+
+The plan is built under the table lock: a delta commit completing between the
+listing and the minting would complete below the compaction instant and stay
+on the superseded slice. A compaction a crash left pending is rolled back from
+its markers before the next compaction plans; Java would re-run the plan
+instead. Only plans marked `compactor=hudi-rs` in their `extraMetadata` are
+rolled back, and a pending plan another engine scheduled fails the compaction.
+Each write's eager rollback leaves pending compactions alone, so a background
+compaction is never rolled back by a concurrent write of the same process.
 
 ## 5. Metadata table
 
@@ -233,7 +324,10 @@ strategy id. Written partitions:
   each write. The recompute fails the write when a surviving stat cannot be
   converted to the column's current type, rather than writing a tight bound
   it cannot compute.
-- **record_index** — record key → file group location, 10 shards.
+- **record_index** — record key → file group location, 10 shards. A write
+  adds one log block per shard it touches, holding an HFile of 1 MiB data
+  blocks (Java's default `hoodie.hfile.block.size`) that are compressed in
+  parallel, so a lookup inflates only the blocks its keys can be in.
 
 A write to a table whose metadata table lists any other partition, or holds a
 partitioned record index, fails with `Unsupported` before it requests an
@@ -253,6 +347,50 @@ correctly. A file slice merges to its base file's schema, so the writer uses
 Java's metadata table writer schema: `HoodieMetadataRecord` with the five
 `_hoodie_*` meta fields prepended, always null.
 
+Metadata HFiles (bootstrap base files, HFile log blocks and compacted bases)
+compress every block with the codec the write option
+`hoodie.hfile.compression.algorithm` (Java's HFile compression key) names,
+parsed as Java parses it: `GZ` when the value is absent or empty, otherwise a
+Java codec name (`gz`, `none`, `snappy`, ...) in any case. Only `gz` and
+`none` are accepted; any other value fails a create or write of a table with a
+metadata table before anything is stored, because this crate's HFile reader
+and released Java readers decode only NONE and GZ. A table without a metadata
+table writes no HFile and does not check the value, as in Java. A write
+resolves the codec once and uses it for its metadata compaction too. The
+option is never stored in `hoodie.properties`: readers take the codec from
+each file's trailer, so files of different codecs can coexist in a file slice.
+
+### 5.1 Metadata table compaction
+
+After a data write completes, still inside its completion critical section,
+the writer compacts the metadata table once it holds
+`hoodie.metadata.compact.max.delta.commits` (default 20, twice Java's) delta
+commits since its latest compaction, and only while no data instant is pending:
+a pending instant's metadata log blocks would otherwise sort below the
+compaction instant and attach to the superseded slice, since this writer
+places metadata logs by the instant in their name. Java instead schedules the
+compaction 1 ms below the earliest pending data instant whose metadata delta
+commit completed and leaves out logs that completed later; that rule is not
+yet implemented here. Every slice of the
+`files`, `column_stats`, `partition_stats` and `record_index` partitions with
+log files gets a new base HFile (1 MiB data blocks), under a `compaction`
+instant with a `HoodieCompactionPlan` that completes as a `commit`.
+
+Log blocks are admitted with the reader's valid-instant set. A base record no
+log block touches is copied as its key and value bytes without being decoded.
+A touched record merges with `HoodieMetadataPayload` semantics; for
+`record_index` that is the newest record's bytes, so a record index compaction
+decodes nothing. A key whose last record is a delete-block tombstone is
+dropped. A merged stats record decoded from a millisecond value type is
+written back with that type, as Java's merge keeps the newer record's. Records
+written with a schema other than the output schema are refused, since generic
+Avro resolution would retype stats bounds whose union branches share a shape;
+base files are checked from their file info first, so a table whose metadata
+an older Java release wrote skips compaction before anything is fenced. Each
+slice is compacted in memory, two slices at a time. A crashed metadata
+compaction is rolled back (its base files and fencing files deleted) before
+the next one runs.
+
 ## 6. Query semantics (writer-relevant)
 
 - **Snapshot / time-travel** reads resolve file slices as of the requested
@@ -260,7 +398,8 @@ Java's metadata table writer schema: `HoodieMetadataRecord` with the five
 - **Incremental** reads follow Hudi 1.x completion-time semantics: instants
   are selected by *completion* time in `(start, end]`; rows and MOR log blocks
   are then filtered by membership in the exact selected instant set. The
-  default `end` is the latest completion time. This matches the Spark reader,
+  default `end` is the greatest completion time, so it covers everything
+  committed so far. This matches the Spark reader,
   including the boundary case where an instant's request time equals `start`
   but its completion is later.
 
@@ -310,6 +449,19 @@ The acceptance gate for interop lives in
   Spark-created and to an rs-created partitioned table; filtered Spark reads
   with data skipping (column_stats + partition_stats pruning) must match the
   same reads without it.
+- **I — Spark indexes on rs tables**: Spark upserts with SIMPLE, BLOOM, and
+  GLOBAL_BLOOM indexes on rs-written COW/MOR tables find every key rs wrote
+  and re-insert a key rs deleted without duplicates. These tables set
+  `hoodie.parquet.bloom.filter.enabled=true`, since rs leaves the footer
+  bloom filter out by default.
+- **J — Spark SQL DML on rs tables**: Spark SQL UPDATE/DELETE/INSERT on
+  rs-written COW/MOR tables in a non-default database, then rs writes on top.
+- **K — rs compaction**: rs compacts an rs-written MOR table, and its handles
+  compact the metadata table inline every two delta commits; Spark reads the
+  result (snapshot and time travel, with and without the metadata table),
+  upserts on the new base files, and rs then compacts Spark's log files. A
+  pending rs compaction plan is read through by both engines and rolled back
+  by the next rs compaction.
 
 ## 8. Module map
 
@@ -319,15 +471,22 @@ crates/core/src/write/
                 schema alignment, log/parquet file tasks
   create.rs     Table::create builder, hoodie.properties, MDT bootstrap
   append.rs     append verb, instant time generation, parquet writer props
-  rewrite.rs    upsert/update/delete/overwrite engines (COW rewrite groups,
-                MOR delta logs), instant request/complete helpers
+  rewrite/      upsert/update/delete/overwrite engines: mod.rs (instant
+                request/complete helpers), cow.rs (COW rewrite groups),
+                mor.rs (MOR delta logs), rows.rs (row selection and merging),
+                validate.rs (write preconditions)
   sizing.rs     small-file packing: SizingConfig, insert bucket assignment
   metadata.rs   MDT updates: files, record_index, column/partition stats
+  metadata_compaction.rs
+                inline MDT compaction with byte-copied untouched records
+  rewrite/compaction.rs
+                MOR compaction: plan, merge workers, inline/async triggers
   markers.rs    marker files (timeline-server-based format)
   rollback.rs   eager rollback of failed writes
   archival.rs   LSM timeline archival
   lock.rs       LockProvider + InProcessLockProvider
-  keygen.rs     record key generation
+  keygen.rs     record keys and partition paths for write batches
+                (key encoding shared with readers: crates/core/src/keygen/)
 
 crates/core/src/metadata/
   payload_merger.rs   HoodieMetadataPayload-equivalent record merger

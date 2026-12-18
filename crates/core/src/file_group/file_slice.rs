@@ -16,14 +16,31 @@
  * specific language governing permissions and limitations
  * under the License.
  */
+//! [`FileSlice`], the unit a file group reader reads.
+
 use crate::Result;
 use crate::error::CoreError;
 use crate::file_group::base_file::BaseFile;
 use crate::file_group::log_file::LogFile;
 use crate::statistics::StatisticsContainer;
+use crate::storage::util::join_path_segments;
 use std::collections::BTreeSet;
 use std::fmt::Display;
-use std::path::PathBuf;
+
+/// Table-relative paths in a caller-selected file slice.
+#[derive(Clone, Debug, Default)]
+pub struct FileSlicePaths {
+    /// The base file, when the slice has one.
+    pub base_file: Option<String>,
+    /// Delta logs in Hudi file-slice scan order.
+    pub log_files: Vec<String>,
+}
+
+impl FileSlicePaths {
+    pub(crate) fn base_path(&self) -> &str {
+        self.base_file.as_deref().unwrap_or_default()
+    }
+}
 
 /// Within a [crate::file_group::FileGroup],
 /// a [FileSlice] is a logical group of [BaseFile] and [LogFile]s.
@@ -43,7 +60,9 @@ pub struct FileSlice {
     /// The instant that created this slice: its base file's commit, or — with
     /// no base file — the earliest log file's own instant.
     creation_instant_time: String,
+    /// The log files that apply on top of the base file, in [`LogFile`] order.
     pub log_files: BTreeSet<LogFile>,
+    /// The partition path relative to the table base, empty for an unpartitioned table.
     pub partition_path: String,
     /// Column statistics from the base file's Parquet footer.
     ///
@@ -74,6 +93,8 @@ impl PartialEq for FileSlice {
 impl Eq for FileSlice {}
 
 impl FileSlice {
+    /// A slice with `base_file` and no log files, taking its file id and creation instant from
+    /// the base file.
     pub fn new(base_file: BaseFile, partition_path: String) -> Self {
         Self {
             file_id: base_file.file_id.clone(),
@@ -101,11 +122,18 @@ impl FileSlice {
         }
     }
 
+    /// Whether the slice has any log files.
     #[inline]
     pub fn has_log_file(&self) -> bool {
         !self.log_files.is_empty()
     }
 
+    /// Adds the log files of `other`, which must be the same slice.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::FileGroup`] when `other` differs in base file, partition path, file
+    /// id, or creation instant.
     pub fn merge(&mut self, other: &FileSlice) -> Result<()> {
         if self != other {
             return Err(CoreError::FileGroup(format!(
@@ -118,10 +146,7 @@ impl FileSlice {
     }
 
     fn relative_path_for_file(&self, file_name: &str) -> Result<String> {
-        let path = PathBuf::from(self.partition_path.as_str()).join(file_name);
-        path.to_str().map(|s| s.to_string()).ok_or_else(|| {
-            CoreError::FileGroup(format!("Failed to get relative path for file: {file_name}",))
-        })
+        Ok(join_path_segments(self.partition_path.as_str(), file_name))
     }
 
     /// Returns the relative path of the [BaseFile] in the [FileSlice].
@@ -139,7 +164,7 @@ impl FileSlice {
         self.relative_path_for_file(file_name)
     }
 
-    /// Returns the enclosing [FileGroup]'s id.
+    /// Returns the enclosing [FileGroup](crate::file_group::FileGroup)'s id.
     #[inline]
     pub fn file_id(&self) -> &str {
         &self.file_id
@@ -147,7 +172,7 @@ impl FileSlice {
 
     /// Returns the instant time that marks the [FileSlice] creation.
     ///
-    /// This is also an instant time stored in the [Timeline].
+    /// This is also an instant time stored in the [Timeline](crate::timeline::Timeline).
     #[inline]
     pub fn creation_instant_time(&self) -> &str {
         &self.creation_instant_time
@@ -157,7 +182,7 @@ impl FileSlice {
     ///
     /// Use this for I/O cost estimation and split sizing (e.g., balancing
     /// parallel read splits by storage volume). For estimated in-memory size
-    /// and record count for query planning, use [`Table::compute_table_stats`]
+    /// and record count for query planning, use [`Table::compute_table_stats`](crate::table::Table::compute_table_stats)
     /// instead — it returns values derived from the base file only.
     ///
     /// Files whose `file_metadata` is `None` contribute 0 to the sum.

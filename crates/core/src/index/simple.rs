@@ -22,9 +22,9 @@ use std::collections::{HashMap, HashSet};
 use arrow::array::StringArray;
 
 use crate::Result;
-use crate::config::table::HudiTableConfig::RecordKeyFields;
 use crate::error::CoreError;
 use crate::index::{HoodieIndex, HoodieKey, RecordLocation};
+use crate::keygen::record_key::record_keys_for_batch;
 use crate::metadata::meta_field::MetaField;
 use crate::table::{ReadOptions, Table};
 
@@ -32,73 +32,113 @@ use crate::table::{ReadOptions, Table};
 #[derive(Clone, Debug, Default)]
 pub struct SimpleIndex;
 
+impl SimpleIndex {
+    /// Every stored copy of each key's record key, in any partition.
+    pub(super) async fn stored_copies(
+        &self,
+        table: &Table,
+        keys: &[HoodieKey],
+    ) -> Result<HashMap<HoodieKey, Vec<RecordLocation>>> {
+        let by_record_key = self.copies_by_record_key(table, keys).await?;
+        Ok(keys
+            .iter()
+            .map(|key| {
+                let copies = by_record_key
+                    .get(&key.record_key)
+                    .cloned()
+                    .unwrap_or_default();
+                (key.clone(), copies)
+            })
+            .collect())
+    }
+
+    async fn copies_by_record_key(
+        &self,
+        table: &Table,
+        keys: &[HoodieKey],
+    ) -> Result<HashMap<String, Vec<RecordLocation>>> {
+        let requested = keys
+            .iter()
+            .map(|key| key.record_key.clone())
+            .collect::<HashSet<_>>();
+        let mut by_record_key: HashMap<String, Vec<RecordLocation>> = HashMap::new();
+        if requested.is_empty() {
+            return Ok(by_record_key);
+        }
+        let slices = table.plan_file_slices(&ReadOptions::new()).await?;
+        if slices.is_empty() {
+            return Ok(by_record_key);
+        }
+        let reader = table
+            .create_file_group_reader_with_options(None, std::iter::empty::<(&str, &str)>())
+            .await?;
+        for slice in slices {
+            let batch = reader.read_file_slice(&slice, &ReadOptions::new()).await?;
+            let location = RecordLocation {
+                file_id: slice.file_id().to_string(),
+                instant_time: table.timeline.get_latest_commit_timestamp()?,
+                partition_path: slice.partition_path.clone(),
+            };
+            let mut tag = |key: &str| {
+                if requested.contains(key) {
+                    by_record_key
+                        .entry(key.to_string())
+                        .or_default()
+                        .push(location.clone());
+                }
+            };
+            match batch.column_by_name(MetaField::RecordKey.as_ref()) {
+                Some(column) => column
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .ok_or_else(|| {
+                        CoreError::Unsupported(format!(
+                            "record key field '{}' must be Utf8",
+                            MetaField::RecordKey.as_ref()
+                        ))
+                    })?
+                    .iter()
+                    .flatten()
+                    .for_each(tag),
+                None => record_keys_for_batch(&table.hudi_configs, &batch)?
+                    .iter()
+                    .for_each(|key| tag(key)),
+            }
+        }
+        Ok(by_record_key)
+    }
+}
+
 impl HoodieIndex for SimpleIndex {
     async fn tag_location(
         &self,
         table: &Table,
         keys: &[HoodieKey],
     ) -> Result<HashMap<HoodieKey, Option<RecordLocation>>> {
-        let requested = keys
-            .iter()
-            .map(|key| key.record_key.clone())
-            .collect::<HashSet<_>>();
+        let by_record_key = self.copies_by_record_key(table, keys).await?;
         let mut locations = keys
             .iter()
             .cloned()
             .map(|key| (key, None))
             .collect::<HashMap<_, _>>();
-        if requested.is_empty() {
-            return Ok(locations);
-        }
-        let record_key_fields: Vec<String> = table
-            .hudi_configs
-            .try_get(RecordKeyFields)?
-            .map(Into::into)
-            .unwrap_or_default();
-        if record_key_fields.len() != 1 {
-            return Err(CoreError::Unsupported(
-                "SimpleIndex currently requires exactly one record key field".to_string(),
-            ));
-        }
-        let fallback_key = &record_key_fields[0];
-        let reader = table
-            .create_file_group_reader_with_options(None, std::iter::empty::<(&str, &str)>())
-            .await?;
-        let mut by_record_key: HashMap<String, RecordLocation> = HashMap::new();
-        for slice in table.get_file_slices(&ReadOptions::new()).await? {
-            let batch = reader.read_file_slice(&slice, &ReadOptions::new()).await?;
-            let key_name = if batch
-                .column_by_name(MetaField::RecordKey.as_ref())
-                .is_some()
-            {
-                MetaField::RecordKey.as_ref()
-            } else {
-                fallback_key
-            };
-            let key_array = batch
-                .column_by_name(key_name)
-                .ok_or_else(|| {
-                    CoreError::Schema(format!("record key field '{key_name}' is missing"))
-                })?
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .ok_or_else(|| {
-                    CoreError::Unsupported(format!("record key field '{key_name}' must be Utf8"))
-                })?;
-            let location = RecordLocation {
-                file_id: slice.file_id().to_string(),
-                instant_time: table.timeline.get_latest_commit_timestamp()?,
-                partition_path: slice.partition_path.clone(),
-            };
-            for key in key_array.iter().flatten() {
-                if requested.contains(key) {
-                    by_record_key.insert(key.to_string(), location.clone());
-                }
-            }
-        }
+        // A key stored in several partitions (a non-global Java index allows
+        // it) resolves to the copy in the incoming record's partition. With no
+        // copy there the lookup stays global, as for a single copy: the record
+        // moves from the copy with the greatest partition path and the others
+        // stay. Ties break on file id, since slice listing order varies
+        // between processes.
         for (hoodie_key, slot) in locations.iter_mut() {
-            if let Some(location) = by_record_key.get(&hoodie_key.record_key) {
-                *slot = Some(location.clone());
+            if let Some(candidates) = by_record_key.get(&hoodie_key.record_key) {
+                *slot = candidates
+                    .iter()
+                    .filter(|location| location.partition_path == hoodie_key.partition_path)
+                    .max_by_key(|location| &location.file_id)
+                    .or_else(|| {
+                        candidates
+                            .iter()
+                            .max_by_key(|location| (&location.partition_path, &location.file_id))
+                    })
+                    .cloned();
             }
         }
         Ok(locations)

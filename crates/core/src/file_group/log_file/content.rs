@@ -19,6 +19,7 @@
 use crate::Result;
 use crate::config::HudiConfigs;
 use crate::error::CoreError;
+use crate::file_group::base_file::reader::KeyPredicate;
 use crate::file_group::log_file::avro::{AvroBlockDecoder, RegisteredWriterSchema};
 use crate::file_group::log_file::log_block::{
     BlockMetadataKey, BlockType, LogBlockContent, LogBlockVersion,
@@ -26,7 +27,8 @@ use crate::file_group::log_file::log_block::{
 use crate::file_group::log_file::log_format::LogFormatVersion;
 use crate::file_group::record_batches::RecordBatches;
 use crate::hfile::record_key::fill_empty_entry_keys;
-use crate::hfile::{HFileReader, HFileRecord};
+use crate::hfile::{BlockIndexEntry, HFileReader, HFileRecord};
+use crate::schema::avro_names::resolve_null_namespace_references;
 use crate::schema::delete::delete_record_list_schema_json;
 use crate::schema::extended_promotion::record_needs_rewrite_for_extended_promotion;
 use crate::schema::parquet_list_norm::normalize_parquet_metadata;
@@ -43,6 +45,51 @@ use std::collections::HashMap;
 use std::io::{Read, Seek};
 use std::sync::Arc;
 
+/// Schema metadata key set on batches decoded from a partial-update
+/// (`IS_PARTIAL`) data block.
+///
+/// The merge has to treat such a record as partial even when it carries every
+/// column a projected read asks for, and only the block header says it is one.
+pub(crate) const PARTIAL_UPDATE_SCHEMA_KEY: &str = "hudi.partial_update";
+
+/// Whether a data block's header marks it a partial update. Java reads the
+/// header as `Boolean.parseBoolean(getOrDefault(IS_PARTIAL, "false"))`.
+fn is_partial_update_block(header: &HashMap<BlockMetadataKey, String>) -> bool {
+    header
+        .get(&BlockMetadataKey::IsPartial)
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+}
+
+/// Mark every data batch of a partial-update block with
+/// [`PARTIAL_UPDATE_SCHEMA_KEY`]; a full block's batches are returned as is.
+fn mark_partial_update(
+    mut batches: RecordBatches,
+    header: &HashMap<BlockMetadataKey, String>,
+) -> Result<RecordBatches> {
+    if !is_partial_update_block(header) {
+        return Ok(batches);
+    }
+    let mut marked: Option<(Arc<Schema>, Arc<Schema>)> = None;
+    for batch in batches.data_batches.iter_mut() {
+        let schema = batch.schema();
+        let target = match &marked {
+            Some((from, to)) if Arc::ptr_eq(from, &schema) => to.clone(),
+            _ => {
+                let mut metadata = schema.metadata().clone();
+                metadata.insert(PARTIAL_UPDATE_SCHEMA_KEY.to_string(), "true".to_string());
+                let to = Arc::new(Schema::new_with_metadata(schema.fields().clone(), metadata));
+                marked = Some((schema.clone(), to.clone()));
+                to
+            }
+        };
+        *batch = batch
+            .clone()
+            .with_schema(target)
+            .map_err(CoreError::ArrowError)?;
+    }
+    Ok(batches)
+}
+
 /// Turn the wrapped ordering values into a plain column.
 ///
 /// Hudi writes `orderingVal` as a union of per-type wrapper records, so a decode
@@ -54,8 +101,9 @@ use std::sync::Arc;
 /// `ArrayWrapper` row (multiple ordering fields, HUDI-9569) keeps the union
 /// column as is: only the per-row union decode in
 /// `delete_batch_to_keys_with_ordering` can represent a composite ordering
-/// value. At most one scalar wrapper branch may appear otherwise: two would
-/// collapse different value types into one column, so that mix is rejected.
+/// value. At most one scalar ordering type may appear otherwise. Java's
+/// IntWrapper(0) sentinel can accompany any ordering type and is represented
+/// as a null cell when the other ordering values use a different wrapper.
 fn unwrap_ordering_values(ordering: &ArrayRef) -> Result<ArrayRef> {
     let union = ordering
         .as_any()
@@ -75,7 +123,9 @@ fn unwrap_ordering_values(ordering: &ArrayRef) -> Result<ArrayRef> {
                 && matches!(fields[0].data_type(), DataType::List(_) | DataType::LargeList(_)))
     };
 
+    const INT_WRAPPER: i8 = 2;
     let mut scalar: Option<i8> = None;
+    let mut has_natural_int = false;
     let mut composite_rows = 0usize;
     for i in 0..union.len() {
         let type_id = union.type_id(i);
@@ -85,6 +135,16 @@ fn unwrap_ordering_values(ordering: &ArrayRef) -> Result<ArrayRef> {
         }
         if is_composite(child) {
             composite_rows += 1;
+            continue;
+        }
+        if type_id == INT_WRAPPER
+            && let Some(wrapper) = child.as_any().downcast_ref::<StructArray>()
+            && let [value] = wrapper.columns()
+            && let Some(ints) = value.as_any().downcast_ref::<arrow_array::Int32Array>()
+            && ints.is_valid(union.value_offset(i))
+            && ints.value(union.value_offset(i)) == 0
+        {
+            has_natural_int = true;
             continue;
         }
         match scalar {
@@ -101,7 +161,7 @@ fn unwrap_ordering_values(ordering: &ArrayRef) -> Result<ArrayRef> {
         return Ok(ordering.clone());
     }
 
-    let Some(scalar) = scalar else {
+    let Some(scalar) = scalar.or(has_natural_int.then_some(INT_WRAPPER)) else {
         // Every row is a natural-order delete; the column type only has to be
         // one an ordering reader accepts, since every cell is null.
         return Ok(arrow_array::new_null_array(&DataType::Int64, union.len()));
@@ -130,38 +190,79 @@ fn unwrap_ordering_values(ordering: &ArrayRef) -> Result<ArrayRef> {
     arrow::compute::take(values.as_ref(), &indices, None).map_err(CoreError::ArrowError)
 }
 
-#[allow(dead_code)]
+/// The most rows an Avro data block is decoded into per batch.
+const AVRO_DATA_BATCH_ROWS_MAX: usize = 65_536;
+
+/// What an Avro block's decoder is built from, besides the decoder itself.
+struct AvroBlockSetup {
+    registered: RegisteredWriterSchema,
+    /// The schema the block resolves to, or `None` to decode it as written.
+    reader_schema_json: Option<String>,
+    /// The schema a block is converted to after decoding, for a promotion Avro
+    /// cannot resolve.
+    rewrite_to: Option<Arc<Schema>>,
+}
+
+/// Every input [`AvroBlockSetup`] depends on. Compared in full rather than by
+/// a hash of the schema, so two different schemas can never share a setup.
+#[derive(PartialEq, Eq, Hash)]
+struct AvroBlockSetupKey {
+    writer_schema_json: String,
+    reader_schema_json: Option<String>,
+    projection: Option<Vec<String>>,
+    is_partial: bool,
+}
+
+/// Setups shared across decoders.
+///
+/// Working one out parses the writer schema to register and fingerprint it,
+/// narrows it to the projection, and parses both schemas again to check the
+/// promotions between them, and that took more time than decoding a typical
+/// block. A slice reads several log files, each through its own `Decoder`,
+/// and every block of a table's recent commits shares one writer schema, so
+/// a per-decoder cache saved little. The decoder itself is still built per
+/// block, because it carries per-stream state.
+static AVRO_BLOCK_SETUPS: std::sync::OnceLock<
+    std::sync::Mutex<HashMap<AvroBlockSetupKey, Arc<AvroBlockSetup>>>,
+> = std::sync::OnceLock::new();
+
+/// Setups kept before the cache starts over. A read needs one per writer
+/// schema and projection, so this is only a bound on a long-lived process.
+const AVRO_BLOCK_SETUPS_MAX: usize = 256;
+
+fn lock_setups() -> std::sync::MutexGuard<'static, HashMap<AvroBlockSetupKey, Arc<AvroBlockSetup>>>
+{
+    AVRO_BLOCK_SETUPS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 pub struct Decoder {
     batch_size: usize,
+    #[expect(
+        dead_code,
+        reason = "`LogFileReader` hands its table configs to every decoder, but no block format reads one yet"
+    )]
     hudi_configs: Arc<HudiConfigs>,
     /// Predicate to push into a parquet log block, when the caller has decided
     /// it is safe to evaluate before the merge. See
     /// [`Decoder::with_row_filter`].
     row_filter: Option<RowFilterBuilder>,
-    /// Schema a parquet block's columns are checked against before the row
-    /// filter is pushed. See [`Decoder::with_repair_table_schema`].
-    repair_table_schema: Option<arrow_schema::SchemaRef>,
+    /// Table schema for logical Variant reconstruction and row-filter safety. See [`Decoder::with_repair_table_schema`].
+    table_schema: Option<arrow_schema::SchemaRef>,
     /// Schema an Avro block is resolved up to, as Avro JSON. See
     /// [`Decoder::with_reader_schema`].
     reader_schema_json: Option<String>,
+    /// Columns a full Avro block is decoded to when no reader schema is set.
+    /// See [`Decoder::with_projection`].
+    projection: Option<Arc<Vec<String>>>,
     /// Whether an HFile block's records are decoded into Arrow batches rather
     /// than handed back as key-value pairs. See
     /// [`Decoder::with_hfile_as_records`].
     hfile_as_records: bool,
     /// Keys the caller asked for, pushed into the HFile block index.
     key_predicate: Option<crate::file_group::base_file::reader::KeyPredicate>,
-    /// The last writer schema parsed and fingerprinted, reused by the next block
-    /// that carries the same one.
-    ///
-    /// Registering is schema-sized: it parses the schema to fingerprint it, which
-    /// on the metadata table's 8 KB record schema is about half the cost of
-    /// building a decoder, and a log file's blocks normally all share one writer
-    /// schema. Holds only data, so unlike the decoder it is safe to share; the
-    /// decoder itself is still built per block because it carries per-stream state.
-    ///
-    /// `RefCell` because `decode_content` takes `&self`, and a `Decoder` is built
-    /// per scan and used sequentially.
-    registered: std::cell::RefCell<Option<(String, RegisteredWriterSchema)>>,
 }
 
 impl Decoder {
@@ -178,7 +279,7 @@ impl Decoder {
     }
 
     /// The schema a parquet block is read as, for deciding whether the row filter
-    /// may be pushed into it.
+    /// may be pushed into it and restoring logical Variant columns before merging.
     ///
     /// A pushed predicate sees the block's physical values. A block whose footer
     /// needs the logical timestamp repair against this schema stores values its
@@ -189,7 +290,7 @@ impl Decoder {
         mut self,
         repair_table_schema: Option<arrow_schema::SchemaRef>,
     ) -> Self {
-        self.repair_table_schema = repair_table_schema;
+        self.table_schema = repair_table_schema;
         self
     }
 
@@ -198,7 +299,7 @@ impl Decoder {
     /// reader, and that is what its test asserts.
     #[cfg(test)]
     pub(crate) fn repair_table_schema(&self) -> Option<&arrow_schema::SchemaRef> {
-        self.repair_table_schema.as_ref()
+        self.table_schema.as_ref()
     }
 
     /// Resolve Avro blocks up to this schema as they are read.
@@ -245,16 +346,26 @@ impl Decoder {
         self
     }
 
+    /// Decode a full Avro data block to only these columns (matched by name,
+    /// ignoring ASCII case) when no reader schema is set: the block's own
+    /// schema, narrowed to them, becomes the reader schema, so Avro resolution
+    /// skips the other fields instead of building arrays for them. A partial
+    /// block and an HFile block are still decoded whole.
+    pub fn with_projection(mut self, projection: Option<Arc<Vec<String>>>) -> Self {
+        self.projection = projection;
+        self
+    }
+
     pub fn new(hudi_configs: Arc<HudiConfigs>) -> Self {
         Self {
             batch_size: 1024,
             hudi_configs,
             row_filter: None,
-            repair_table_schema: None,
+            table_schema: None,
             reader_schema_json: None,
+            projection: None,
             hfile_as_records: false,
             key_predicate: None,
-            registered: std::cell::RefCell::new(None),
         }
     }
     pub fn decode_content(
@@ -277,9 +388,14 @@ impl Decoder {
         match block_type {
             BlockType::AvroData => self
                 .decode_avro_record_content(reader, header)
+                .and_then(|batches| mark_partial_update(batches, header))
+                .map(LogBlockContent::Records),
+            BlockType::CdcData => self
+                .decode_avro_record_content(reader, header)
                 .map(LogBlockContent::Records),
             BlockType::ParquetData => self
                 .decode_parquet_record_content(reader)
+                .and_then(|batches| mark_partial_update(batches, header))
                 .map(LogBlockContent::Records),
             BlockType::Delete => self
                 .decode_delete_record_content(reader, header)
@@ -325,6 +441,8 @@ impl Decoder {
         &self,
         writer_schema_json: &str,
         header: &HashMap<BlockMetadataKey, String>,
+        narrow: bool,
+        batch_rows: usize,
     ) -> Result<AvroBlockDecoder> {
         // A partial-update block carries only the columns that were written, and
         // the merge needs to know which those are. Resolving it up to the table
@@ -335,16 +453,64 @@ impl Decoder {
         // that emits `IS_PARTIAL=false` on a full block would otherwise have it
         // decoded writer-only, skipping the reader-schema resolution and
         // reintroducing the int-to-long mismatch at merge time on an evolved table.
-        let is_partial = header
-            .get(&BlockMetadataKey::IsPartial)
-            .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+        let is_partial = is_partial_update_block(header);
         if is_partial {
             log::debug!("partial-update block: decoding at its own schema, not the table's");
         }
+        let setup = self.avro_block_setup(writer_schema_json, is_partial, narrow)?;
+        let mut decoder = AvroBlockDecoder::try_new_with_registered(
+            &setup.registered,
+            setup.reader_schema_json.as_deref(),
+            batch_rows,
+        )?;
+        if let Some(rewrite_to) = &setup.rewrite_to {
+            decoder = decoder.with_rewrite_to(rewrite_to.clone());
+        }
+        Ok(decoder)
+    }
+
+    /// Everything a block's decoder is built from except the decoder itself:
+    /// the registered writer schema and the schema it resolves to. These depend
+    /// only on the block's writer schema and this decoder's settings, so they
+    /// come from [`AVRO_BLOCK_SETUPS`] and are worked out once per process for
+    /// each combination rather than once per block.
+    fn avro_block_setup(
+        &self,
+        writer_schema_json: &str,
+        is_partial: bool,
+        narrow: bool,
+    ) -> Result<Arc<AvroBlockSetup>> {
+        let narrow = narrow && !is_partial && self.reader_schema_json.is_none();
+        let key = AvroBlockSetupKey {
+            writer_schema_json: writer_schema_json.to_string(),
+            reader_schema_json: self.reader_schema_json.clone(),
+            projection: if narrow {
+                self.projection.as_deref().cloned()
+            } else {
+                None
+            },
+            is_partial,
+        };
+        if let Some(found) = lock_setups().get(&key) {
+            return Ok(found.clone());
+        }
+        // Rewritten here rather than when the header is read so that it is
+        // worked out once per writer schema, not once per block. The reader
+        // schema is rewritten the same way so that the names still match.
+        let resolved_writer_schema = resolve_null_namespace_references(writer_schema_json);
+        let writer_schema_json = resolved_writer_schema.as_ref();
+        let resolved_reader_schema = self
+            .reader_schema_json
+            .as_deref()
+            .map(resolve_null_namespace_references);
+        let narrowed = match &self.projection {
+            Some(columns) if narrow => narrow_avro_record(writer_schema_json, columns),
+            _ => None,
+        };
         let reader_schema_json = if is_partial {
             None
         } else {
-            self.reader_schema_json.as_deref()
+            resolved_reader_schema.as_deref()
         };
         // Avro resolves what it defines as a promotion; Hudi permits more than
         // that (a number, or anything with a logical type, to string) and Avro
@@ -356,10 +522,11 @@ impl Decoder {
             Some(required_json) => {
                 let writer = apache_avro::Schema::parse_str(writer_schema_json)?;
                 let required = apache_avro::Schema::parse_str(required_json)?;
-                if record_needs_rewrite_for_extended_promotion(&writer, &required)? {
+                if crate::schema::variant::has_shredded_variant(&writer)
+                    || record_needs_rewrite_for_extended_promotion(&writer, &required)?
+                {
                     log::warn!(
-                        "log block rewritten rather than resolved: its schema differs from the \
-                         table's in a way Avro does not define a promotion for"
+                        "log block decoded at its writer schema before reconstruction and evolution"
                     );
                     let target = avro_json_to_arrow_schema(required_json)?;
                     (None, Some(Arc::new(target)))
@@ -367,33 +534,22 @@ impl Decoder {
                     (Some(required_json), None)
                 }
             }
-            None => (None, None),
+            // The writer's own schema with fields left out: the types are the
+            // writer's, so there is no promotion to check for.
+            None => (narrowed.as_deref(), None),
         };
 
-        // Registered once per writer schema rather than once per block. Compared,
-        // not hashed: a block with a different schema must not reuse another's
-        // fingerprint. One entry, since a log file normally carries one schema and
-        // a file that alternates simply re-registers rather than growing a map.
-        let registered = {
-            let mut slot = self.registered.borrow_mut();
-            match slot.as_ref() {
-                Some((json, reg)) if json == writer_schema_json => reg.clone(),
-                _ => {
-                    let reg = RegisteredWriterSchema::new(writer_schema_json)?;
-                    *slot = Some((writer_schema_json.to_string(), reg.clone()));
-                    reg
-                }
-            }
-        };
-        let mut decoder = AvroBlockDecoder::try_new_with_registered(
-            &registered,
-            reader_schema_json,
-            self.batch_size,
-        )?;
-        if let Some(rewrite_to) = rewrite_to {
-            decoder = decoder.with_rewrite_to(rewrite_to);
+        let setup = Arc::new(AvroBlockSetup {
+            registered: RegisteredWriterSchema::new(writer_schema_json)?,
+            reader_schema_json: reader_schema_json.map(str::to_string),
+            rewrite_to,
+        });
+        let mut setups = lock_setups();
+        if setups.len() >= AVRO_BLOCK_SETUPS_MAX {
+            setups.clear();
         }
-        Ok(decoder)
+        setups.insert(key, setup.clone());
+        Ok(setup)
     }
 
     /// An HFile block, in whichever shape the caller asked for.
@@ -418,7 +574,8 @@ impl Decoder {
                     .to_string(),
             )
         })?;
-        let mut decoder = self.avro_decoder_for(writer_schema_json, header)?;
+        let mut decoder =
+            self.avro_decoder_for(writer_schema_json, header, false, self.batch_size)?;
         let mut decoded: Vec<arrow_array::RecordBatch> = Vec::new();
         for record in &records {
             if let Some(batch) = decoder.decode(&record.value)? {
@@ -460,7 +617,7 @@ impl Decoder {
             );
             offset += rows;
         }
-        Ok(LogBlockContent::Records(batches))
+        mark_partial_update(batches, header).map(LogBlockContent::Records)
     }
 
     fn decode_avro_record_content(
@@ -485,9 +642,15 @@ impl Decoder {
         reader.read_exact(&mut record_count_buf)?;
         let record_count = u32::from_be_bytes(record_count_buf);
 
-        let mut decoder = self.avro_decoder_for(writer_schema_json, header)?;
+        // The block says how many records it holds, so it is decoded in batches
+        // of up to that many rather than `batch_size`: the decoder is rebuilt
+        // after every full batch (see `AvroBlockDecoder::decode`), and at
+        // `batch_size` rows a block of tens of thousands of records spent more
+        // time rebuilding it than decoding some of its columns.
+        let batch_rows = (record_count as usize).clamp(1, AVRO_DATA_BATCH_ROWS_MAX);
+        let mut decoder = self.avro_decoder_for(writer_schema_json, header, true, batch_rows)?;
         let mut batches =
-            RecordBatches::new_with_capacity(record_count as usize / self.batch_size + 1, 0);
+            RecordBatches::new_with_capacity(record_count as usize / batch_rows + 1, 0);
 
         // Each datum is framed by Hudi with a four-byte length, so the bodies
         // are read here and handed over one at a time.
@@ -533,7 +696,7 @@ impl Decoder {
         // Withheld when the block needs the logical timestamp repair, as the base
         // file read does (see `with_repair_table_schema`). That costs only the
         // pushdown, the same as a predicate that is not `mor_pk_safe`.
-        let row_filter = match (&self.row_filter, &self.repair_table_schema) {
+        let row_filter = match (&self.row_filter, &self.table_schema) {
             (Some(build), Some(table))
                 if !crate::schema::batch_evolution::schema_needs_logical_type_repair(
                     builder.schema(),
@@ -558,11 +721,37 @@ impl Decoder {
         if let Some(row_filter) = row_filter {
             builder = builder.with_row_filter(row_filter);
         }
+        // The merge compares log and base columns when retaining a prior value.
+        // Align Variant layouts while preserving columns omitted by partial updates.
+        let source = builder.schema();
+        let logical = self.table_schema.as_ref().and_then(|table| {
+            let mut fields = None;
+            for (i, field) in source.fields().iter().enumerate() {
+                if let Ok(target) = table.field_with_name(field.name())
+                    && target.has_valid_extension_type::<parquet::variant::VariantType>()
+                    && target.data_type() != field.data_type()
+                {
+                    fields.get_or_insert_with(|| source.fields().to_vec())[i] =
+                        Arc::new(target.clone().with_nullable(field.is_nullable()));
+                }
+            }
+            fields.map(|f| {
+                Arc::new(arrow_schema::Schema::new_with_metadata(
+                    f,
+                    source.metadata().clone(),
+                ))
+            })
+        });
         let parquet_reader = builder.build()?;
         let mut batches = RecordBatches::new();
         for item in parquet_reader {
             let batch = item.map_err(CoreError::ArrowError)?;
-            batches.push_data_batch(batch);
+            batches.push_data_batch(match &logical {
+                Some(target) => {
+                    crate::schema::batch_evolution::project_batch_to_schema(&batch, target)?
+                }
+                None => batch,
+            });
         }
         Ok(batches)
     }
@@ -659,33 +848,32 @@ impl Decoder {
         let mut hfile_reader =
             HFileReader::new(hfile_bytes).map_err(|e| CoreError::HFile(e.to_string()))?;
 
-        // Records must carry the block's own writer schema: log blocks may be
-        // written by a different writer (e.g. Spark) than the base file they
-        // are later merged against.
-        let schema = hfile_reader
-            .get_avro_schema_arc()
-            .map_err(|e| CoreError::HFile(e.to_string()))?;
-
         let mut records = Vec::new();
 
         // With a predicate, walk only the blocks its keys can be in. The whole
         // block index is in hand, so this costs an index lookup and saves parsing
         // and decompressing every other block.
         if let Some(predicate) = self.key_predicate.as_ref() {
-            let matcher = predicate.matcher();
-            for entry in hfile_reader.blocks_for_predicate(predicate) {
-                for record in hfile_reader
-                    .records_in_block(&entry)
-                    .map_err(|e| CoreError::HFile(e.to_string()))?
-                {
-                    // A block is the smallest readable unit, so a selected block
-                    // holds keys nobody asked for.
-                    if record.key_as_str().is_some_and(|key| matcher.admits(key)) {
-                        records.push(record);
-                    }
+            let blocks = hfile_reader.blocks_for_predicate(predicate);
+            // A block is the smallest readable unit, so a selected block holds
+            // keys nobody asked for; only the admitted ones are built.
+            let hfile_reader = &hfile_reader;
+            return match predicate {
+                KeyPredicate::Keys(keys) => {
+                    let mut sorted: Vec<&[u8]> = keys.iter().map(String::as_bytes).collect();
+                    sorted.sort_unstable();
+                    sorted.dedup();
+                    decode_blocks_in_parallel(&blocks, |entry| {
+                        hfile_reader.records_in_block_matching(entry, &sorted)
+                    })
                 }
-            }
-            return Ok(records);
+                KeyPredicate::Prefixes(_) => {
+                    let matcher = predicate.matcher();
+                    decode_blocks_in_parallel(&blocks, |entry| {
+                        hfile_reader.records_in_block(entry, |key| matcher.admits(key))
+                    })
+                }
+            };
         }
 
         let iter = hfile_reader
@@ -694,19 +882,799 @@ impl Decoder {
 
         for kv_result in iter {
             let kv = kv_result.map_err(|e| CoreError::HFile(e.to_string()))?;
-            records.push(
-                HFileRecord::new(kv.key().content().to_vec(), kv.value().to_vec())
-                    .with_avro_schema(schema.clone()),
-            );
+            records.push(HFileRecord::new(
+                kv.key().content().to_vec(),
+                kv.value().to_vec(),
+            ));
         }
 
         Ok(records)
     }
 }
 
+/// Blocks a thread decodes at least, so a thread costs far less to start
+/// than the inflating it takes over.
+const MIN_BLOCKS_PER_THREAD: usize = 4;
+
+/// Threads that keyed HFile log block decodes may start, shared by every
+/// decode in the process, so concurrent lookups split the cores between them
+/// rather than each starting a thread per core.
+static DECODE_THREADS: std::sync::LazyLock<ThreadBudget> = std::sync::LazyLock::new(|| {
+    ThreadBudget::new(std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get))
+});
+
+/// A count of threads that may still be started.
+struct ThreadBudget(std::sync::atomic::AtomicUsize);
+
+impl ThreadBudget {
+    fn new(threads: usize) -> Self {
+        Self(std::sync::atomic::AtomicUsize::new(threads))
+    }
+
+    /// Up to `wanted` threads, fewer when fewer are left, returned on drop.
+    fn take(&self, wanted: usize) -> ThreadPermits<'_> {
+        use std::sync::atomic::Ordering;
+        let free = self
+            .0
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |free| {
+                Some(free - wanted.min(free))
+            })
+            .unwrap_or_else(|free| free);
+        ThreadPermits {
+            budget: self,
+            count: wanted.min(free),
+        }
+    }
+}
+
+struct ThreadPermits<'a> {
+    budget: &'a ThreadBudget,
+    count: usize,
+}
+
+impl Drop for ThreadPermits<'_> {
+    fn drop(&mut self) {
+        self.budget
+            .0
+            .fetch_add(self.count, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// The records `decode` finds in each of `blocks`, in block order, with the
+/// blocks shared out over the calling thread and up to one more thread per
+/// core, as many as [`DECODE_THREADS`] has left.
+///
+/// A metadata table log block written by a bulk load holds every record index
+/// entry of its shard, so one lookup can inflate a hundred megabytes from a
+/// single log block; on one thread that is the lookup's critical path.
+fn decode_blocks_in_parallel(
+    blocks: &[BlockIndexEntry],
+    decode: impl Fn(&BlockIndexEntry) -> crate::hfile::Result<Vec<HFileRecord>> + Sync,
+) -> Result<Vec<HFileRecord>> {
+    decode_blocks_with(&DECODE_THREADS, std::thread::Builder::new, blocks, decode)
+}
+
+/// [`decode_blocks_in_parallel`] with threads from `budget`, each started
+/// from a `thread` builder. A part whose thread fails to start is decoded on
+/// the calling thread.
+fn decode_blocks_with(
+    budget: &ThreadBudget,
+    thread: impl Fn() -> std::thread::Builder,
+    blocks: &[BlockIndexEntry],
+    decode: impl Fn(&BlockIndexEntry) -> crate::hfile::Result<Vec<HFileRecord>> + Sync,
+) -> Result<Vec<HFileRecord>> {
+    let hfile_error = |e: crate::hfile::HFileError| CoreError::HFile(e.to_string());
+    let decode_part = |part: &[BlockIndexEntry]| -> crate::hfile::Result<Vec<HFileRecord>> {
+        let mut records = Vec::new();
+        for entry in part {
+            records.extend(decode(entry)?);
+        }
+        Ok(records)
+    };
+    let wanted = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(blocks.len() / MIN_BLOCKS_PER_THREAD);
+    let permits = budget.take(wanted.saturating_sub(1));
+    if permits.count == 0 {
+        return decode_part(blocks).map_err(hfile_error);
+    }
+    let parts: Vec<&[BlockIndexEntry]> = blocks
+        .chunks(blocks.len().div_ceil(permits.count + 1))
+        .collect();
+    let decode_part = &decode_part;
+    let results: Vec<crate::hfile::Result<Vec<HFileRecord>>> = std::thread::scope(|scope| {
+        let spawned: Vec<_> = parts[1..]
+            .iter()
+            .map(|&part| {
+                let handle = thread().spawn_scoped(scope, move || decode_part(part)).ok();
+                (part, handle)
+            })
+            .collect();
+        let mut results = vec![decode_part(parts[0])];
+        for (part, handle) in spawned {
+            results.push(match handle {
+                Some(handle) => handle
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+                None => decode_part(part),
+            });
+        }
+        results
+    });
+    let mut records = Vec::new();
+    for part in results {
+        records.extend(part.map_err(hfile_error)?);
+    }
+    Ok(records)
+}
+
+/// `writer_schema_json`, a top-level Avro record, with its fields narrowed to
+/// `columns` (matched ignoring ASCII case), or `None` when that would keep every
+/// field or does not give a schema that parses. The kept fields keep the
+/// writer's order and types. A named type that a kept field refers to but a
+/// dropped field defines is moved to its first use, so the narrowed schema still
+/// defines every name it uses.
+fn narrow_avro_record(writer_schema_json: &str, columns: &[String]) -> Option<String> {
+    use serde_json::Value;
+    let mut schema: Value = serde_json::from_str(writer_schema_json).ok()?;
+    let top_namespace = avro_namespace(&schema, None);
+    let top_name = schema
+        .get("name")
+        .and_then(|n| n.as_str())
+        .map(|n| avro_fullname(n, top_namespace.as_deref()));
+    let fields = schema.get_mut("fields")?.as_array_mut()?;
+    let (mut kept, dropped): (Vec<Value>, Vec<Value>) = fields.drain(..).partition(|f| {
+        f.get("name")
+            .and_then(|n| n.as_str())
+            .is_some_and(|n| columns.iter().any(|c| c.eq_ignore_ascii_case(n)))
+    });
+    if dropped.is_empty() {
+        return None;
+    }
+    let mut definitions = HashMap::new();
+    for field in &dropped {
+        if let Some(t) = field.get("type") {
+            collect_avro_definitions(t, top_namespace.as_deref(), &mut definitions);
+        }
+    }
+    let mut defined: std::collections::HashSet<String> = top_name.into_iter().collect();
+    for field in kept.iter_mut() {
+        if let Some(t) = field.get_mut("type") {
+            hoist_avro_definitions(t, top_namespace.as_deref(), &definitions, &mut defined);
+        }
+    }
+    *fields = kept;
+    let narrowed = schema.to_string();
+    apache_avro::Schema::parse_str(&narrowed).ok()?;
+    Some(narrowed)
+}
+
+const AVRO_PRIMITIVES: [&str; 8] = [
+    "null", "boolean", "int", "long", "float", "double", "bytes", "string",
+];
+
+/// The namespace a named type declares, or the one it inherits.
+fn avro_namespace(node: &serde_json::Value, enclosing: Option<&str>) -> Option<String> {
+    if let Some(ns) = node.get("namespace").and_then(|n| n.as_str()) {
+        return (!ns.is_empty()).then(|| ns.to_string());
+    }
+    if let Some((ns, _)) = node
+        .get("name")
+        .and_then(|n| n.as_str())
+        .and_then(|n| n.rsplit_once('.'))
+    {
+        return Some(ns.to_string());
+    }
+    enclosing.map(str::to_string)
+}
+
+fn avro_fullname(name: &str, namespace: Option<&str>) -> String {
+    match namespace {
+        Some(ns) if !name.contains('.') => format!("{ns}.{name}"),
+        _ => name.to_string(),
+    }
+}
+
+fn is_named_avro_type(node: &serde_json::Value) -> bool {
+    matches!(
+        node.get("type").and_then(|t| t.as_str()),
+        Some("record" | "error" | "enum" | "fixed")
+    ) && node.get("name").is_some_and(|n| n.is_string())
+}
+
+/// Every named type `node` defines, by full name, each with its namespace made
+/// explicit so it can be moved to another place in the schema.
+fn collect_avro_definitions(
+    node: &serde_json::Value,
+    enclosing: Option<&str>,
+    out: &mut HashMap<String, serde_json::Value>,
+) {
+    match node {
+        serde_json::Value::Array(branches) => {
+            for b in branches {
+                collect_avro_definitions(b, enclosing, out);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            let namespace = avro_namespace(node, enclosing);
+            if is_named_avro_type(node) {
+                let name = map["name"].as_str().unwrap_or_default();
+                let mut definition = node.clone();
+                if let (Some(ns), Some(obj)) = (&namespace, definition.as_object_mut()) {
+                    obj.entry("namespace")
+                        .or_insert_with(|| serde_json::Value::String(ns.clone()));
+                }
+                out.insert(avro_fullname(name, namespace.as_deref()), definition);
+            }
+            for key in ["type", "items", "values"] {
+                if let Some(child) = map.get(key).filter(|c| !c.is_string() || key != "type") {
+                    collect_avro_definitions(child, namespace.as_deref(), out);
+                }
+            }
+            if let Some(fields) = map.get("fields").and_then(|f| f.as_array()) {
+                for f in fields {
+                    if let Some(t) = f.get("type") {
+                        collect_avro_definitions(t, namespace.as_deref(), out);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Replace each reference in `node` to a name that is not yet defined, and that
+/// a dropped field defined, with that definition.
+fn hoist_avro_definitions(
+    node: &mut serde_json::Value,
+    enclosing: Option<&str>,
+    definitions: &HashMap<String, serde_json::Value>,
+    defined: &mut std::collections::HashSet<String>,
+) {
+    if let serde_json::Value::String(name) = node {
+        if AVRO_PRIMITIVES.contains(&name.as_str()) {
+            return;
+        }
+        let fullname = avro_fullname(name, enclosing);
+        if defined.contains(&fullname) {
+            return;
+        }
+        if let Some(definition) = definitions.get(&fullname) {
+            *node = definition.clone();
+        } else {
+            return;
+        }
+    }
+    match node {
+        serde_json::Value::Array(branches) => {
+            for b in branches {
+                hoist_avro_definitions(b, enclosing, definitions, defined);
+            }
+        }
+        serde_json::Value::Object(_) => {
+            let namespace = avro_namespace(node, enclosing);
+            if is_named_avro_type(node) {
+                let name = node["name"].as_str().unwrap_or_default().to_string();
+                defined.insert(avro_fullname(&name, namespace.as_deref()));
+            }
+            let map = node.as_object_mut().expect("matched an object");
+            for key in ["type", "items", "values"] {
+                if let Some(child) = map.get_mut(key) {
+                    if key == "type"
+                        && child.as_str().is_some_and(|t| {
+                            matches!(t, "record" | "error" | "enum" | "fixed" | "array" | "map")
+                        })
+                    {
+                        continue;
+                    }
+                    hoist_avro_definitions(child, namespace.as_deref(), definitions, defined);
+                }
+            }
+            if let Some(fields) = map.get_mut("fields").and_then(|f| f.as_array_mut()) {
+                for f in fields {
+                    if let Some(t) = f.get_mut("type") {
+                        hoist_avro_definitions(t, namespace.as_deref(), definitions, defined);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A keyed decode of an HFile log block with enough blocks to be shared
+    /// out over threads returns the wanted cells in key order, every copy of a
+    /// repeated key, and nothing for keys the block does not hold.
+    #[test]
+    fn test_keyed_hfile_decode_over_many_blocks() -> Result<()> {
+        let hfile_error = |e: crate::hfile::HFileError| CoreError::HFile(e.to_string());
+        let key = |i: usize| format!("key-{i:06}");
+        let mut builder = crate::hfile::HFileBuilder::new(512);
+        for i in 0..20_000 {
+            builder
+                .append(key(i).as_bytes(), format!("v{i}").as_bytes())
+                .map_err(hfile_error)?;
+            if i == 7_777 {
+                builder
+                    .append(key(i).as_bytes(), b"second")
+                    .map_err(hfile_error)?;
+            }
+        }
+        let bytes = builder
+            .finish(std::collections::BTreeMap::new())
+            .map_err(hfile_error)?;
+        let reader = HFileReader::new(bytes.clone()).map_err(hfile_error)?;
+        let all = KeyPredicate::Prefixes(vec![String::new()]);
+        let blocks = reader.blocks_for_predicate(&all).len();
+        assert!(blocks >= 8 * MIN_BLOCKS_PER_THREAD, "{blocks} blocks");
+
+        let wanted = [19_999, 0, 7_777, 12_345, 3];
+        let mut keys: Vec<String> = wanted.iter().map(|&i| key(i)).collect();
+        keys.push("key-absent".to_string());
+        keys.push("a-below-every-key".to_string());
+        let records = Decoder::new(Arc::new(HudiConfigs::empty()))
+            .with_key_predicate(Some(KeyPredicate::Keys(keys)))
+            .decode_hfile_record_content(bytes.as_slice())?;
+        let got: Vec<(String, Vec<u8>)> = records
+            .iter()
+            .map(|r| (r.key_as_str().unwrap().to_string(), r.value().to_vec()))
+            .collect();
+        let expected: Vec<(String, Vec<u8>)> = [0, 3, 7_777, 7_777, 12_345, 19_999]
+            .iter()
+            .enumerate()
+            .map(|(n, &i)| {
+                let value = if n == 3 {
+                    b"second".to_vec()
+                } else {
+                    format!("v{i}").into_bytes()
+                };
+                (key(i), value)
+            })
+            .collect();
+        assert_eq!(got, expected);
+        Ok(())
+    }
+
+    /// A prefix decode of an HFile log block over enough blocks to be shared
+    /// out over threads returns each admitted cell once, in key order.
+    #[test]
+    fn test_prefix_hfile_decode_over_many_blocks() -> Result<()> {
+        let hfile_error = |e: crate::hfile::HFileError| CoreError::HFile(e.to_string());
+        let cell = |i: usize| (format!("key-{i:06}"), format!("v{i}").into_bytes());
+        let mut builder = crate::hfile::HFileBuilder::new(512);
+        for i in 0..20_000 {
+            let (key, value) = cell(i);
+            builder
+                .append(key.as_bytes(), &value)
+                .map_err(hfile_error)?;
+        }
+        let bytes = builder
+            .finish(std::collections::BTreeMap::new())
+            .map_err(hfile_error)?;
+        // Overlapping prefixes admit a cell once; a prefix above every key
+        // admits nothing.
+        let predicate = KeyPredicate::Prefixes(
+            ["key-015", "key-0123", "key-01", "key-9"]
+                .map(str::to_string)
+                .to_vec(),
+        );
+        let reader = HFileReader::new(bytes.clone()).map_err(hfile_error)?;
+        let blocks = reader.blocks_for_predicate(&predicate).len();
+        assert!(blocks >= 8 * MIN_BLOCKS_PER_THREAD, "{blocks} blocks");
+
+        let records = Decoder::new(Arc::new(HudiConfigs::empty()))
+            .with_key_predicate(Some(predicate))
+            .decode_hfile_record_content(bytes.as_slice())?;
+        let got: Vec<(String, Vec<u8>)> = records
+            .iter()
+            .map(|r| (r.key_as_str().unwrap().to_string(), r.value().to_vec()))
+            .collect();
+        let expected: Vec<(String, Vec<u8>)> = (10_000..20_000).map(cell).collect();
+        assert_eq!(got, expected);
+        Ok(())
+    }
+
+    /// `count` index entries whose offsets number them from zero; the
+    /// decodes below never read the blocks they point at.
+    fn numbered_blocks(count: u64) -> Vec<BlockIndexEntry> {
+        (0..count)
+            .map(|i| BlockIndexEntry::new(crate::hfile::Key::from_bytes(Vec::new()), None, i, 0))
+            .collect()
+    }
+
+    /// Whether the blocks are decoded on one thread or several, their records
+    /// come back in block order, and a block that fails to decode fails the
+    /// whole decode with its error.
+    #[test]
+    fn test_decode_blocks_in_parallel_keeps_block_order_and_fails_on_a_bad_block() {
+        for count in [0, 3, 64] {
+            let blocks = numbered_blocks(count);
+            let records = decode_blocks_in_parallel(&blocks, |entry| {
+                Ok((0..2)
+                    .map(|copy| HFileRecord::new(entry.offset.to_be_bytes().to_vec(), vec![copy]))
+                    .collect())
+            })
+            .unwrap();
+            let got: Vec<(u64, u8)> = records
+                .iter()
+                .map(|r| {
+                    (
+                        u64::from_be_bytes(r.key().try_into().unwrap()),
+                        r.value()[0],
+                    )
+                })
+                .collect();
+            let expected: Vec<(u64, u8)> = (0..count).flat_map(|i| [(i, 0), (i, 1)]).collect();
+            assert_eq!(got, expected, "{count} blocks");
+
+            let bad = count / 2;
+            let result = decode_blocks_in_parallel(&blocks, |entry| {
+                if entry.offset == bad {
+                    Err(crate::hfile::HFileError::InvalidFormat(format!(
+                        "block {bad} is corrupt"
+                    )))
+                } else {
+                    Ok(Vec::new())
+                }
+            });
+            if count == 0 {
+                assert!(result.unwrap().is_empty());
+            } else {
+                assert!(
+                    matches!(&result, Err(CoreError::HFile(m)) if m.contains(&format!("block {bad} is corrupt"))),
+                    "{count} blocks: {result:?}"
+                );
+            }
+        }
+    }
+
+    /// The decode starts no more threads than its budget has left, gives them
+    /// back when done, and decodes a part on the calling thread when its
+    /// thread fails to start; the records come back in block order each way.
+    #[test]
+    fn test_decode_blocks_with_stays_in_its_thread_budget() {
+        let blocks = numbered_blocks(64);
+        let caller = std::thread::current().id();
+        let run = |budget: &ThreadBudget, thread: fn() -> std::thread::Builder| {
+            let threads = std::sync::Mutex::new(std::collections::HashSet::new());
+            let records = decode_blocks_with(budget, thread, &blocks, |entry| {
+                threads.lock().unwrap().insert(std::thread::current().id());
+                Ok(vec![HFileRecord::new(
+                    entry.offset.to_be_bytes().to_vec(),
+                    Vec::new(),
+                )])
+            })
+            .unwrap();
+            let offsets: Vec<u64> = records
+                .iter()
+                .map(|r| u64::from_be_bytes(r.key().try_into().unwrap()))
+                .collect();
+            assert_eq!(offsets, (0..64).collect::<Vec<_>>());
+            threads.into_inner().unwrap()
+        };
+        let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+
+        let budget = ThreadBudget::new(0);
+        assert_eq!(
+            run(&budget, std::thread::Builder::new),
+            [caller].into_iter().collect()
+        );
+
+        let budget = ThreadBudget::new(2);
+        let threads = run(&budget, std::thread::Builder::new);
+        assert!(threads.contains(&caller));
+        assert_eq!(threads.len(), 3.min(cores));
+        assert_eq!(budget.take(usize::MAX).count, 2);
+
+        // No thread can have a stack this large, so every spawn fails.
+        let budget = ThreadBudget::new(2);
+        let unstartable = || std::thread::Builder::new().stack_size(1 << 60);
+        assert_eq!(run(&budget, unstartable), [caller].into_iter().collect());
+        assert_eq!(budget.take(usize::MAX).count, 2);
+    }
+
+    /// A panic decoding a block reaches the caller with its payload rather
+    /// than ending with the thread it happened on.
+    #[test]
+    fn test_decode_blocks_in_parallel_propagates_a_panic() {
+        for count in [3, 64] {
+            let blocks = numbered_blocks(count);
+            let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                decode_blocks_in_parallel(&blocks, |entry| {
+                    if entry.offset == count - 1 {
+                        panic!("block {} panicked", entry.offset);
+                    }
+                    Ok(Vec::new())
+                })
+            }));
+            let payload = caught.expect_err("the panic reaches the caller");
+            assert_eq!(
+                payload.downcast_ref::<String>().map(String::as_str),
+                Some(format!("block {} panicked", count - 1).as_str()),
+            );
+        }
+    }
+
+    #[test]
+    fn narrow_avro_record_keeps_only_the_named_fields_in_writer_order() {
+        let writer = r#"{"type":"record","name":"r","fields":[
+            {"name":"a","type":"int"},
+            {"name":"b","type":["null","string"],"default":null},
+            {"name":"c","type":"long"}]}"#;
+        let narrowed = narrow_avro_record(writer, &["C".to_string(), "a".to_string()]).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&narrowed).unwrap();
+        let names: Vec<&str> = parsed["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["a", "c"]);
+        let all = ["a", "b", "c"].map(String::from);
+        assert!(narrow_avro_record(writer, &all).is_none());
+        assert!(narrow_avro_record("not json", &all).is_none());
+    }
+
+    /// A named type defined by a dropped field and used by a kept one moves to
+    /// the kept field, so the narrowed schema parses; nested and namespaced
+    /// references move too.
+    #[test]
+    fn narrow_avro_record_keeps_named_types_a_kept_field_uses() {
+        let writer = r#"{"type":"record","name":"r","namespace":"ns","fields":[
+            {"name":"a","type":{"type":"record","name":"Inner","fields":[
+                {"name":"x","type":"int"},
+                {"name":"e","type":{"type":"enum","name":"Kind","symbols":["A","B"]}}]}},
+            {"name":"f","type":{"type":"fixed","name":"other.Fix","size":4}},
+            {"name":"b","type":["null","Inner"],"default":null},
+            {"name":"c","type":{"type":"array","items":"Kind"}},
+            {"name":"d","type":["null","other.Fix"],"default":null},
+            {"name":"g","type":"long"}]}"#;
+        assert!(apache_avro::Schema::parse_str(writer).is_ok());
+        let columns = ["b", "c", "d"].map(String::from);
+        let narrowed = narrow_avro_record(writer, &columns).expect("narrowed");
+        let parsed = apache_avro::Schema::parse_str(&narrowed).expect("the narrowed schema parses");
+        let apache_avro::Schema::Record(record) = parsed else {
+            panic!("a record")
+        };
+        let names: Vec<&str> = record.fields.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, vec!["b", "c", "d"]);
+    }
+
+    /// A block decoded with narrowing returns the kept columns exactly as the
+    /// full decode does, with nested named types moved by the narrowing.
+    #[test]
+    fn narrowed_decode_matches_the_full_decode_on_the_kept_columns() -> Result<()> {
+        let schema_str = r#"{"type":"record","name":"r","fields":[
+            {"name":"a","type":{"type":"record","name":"Inner","fields":[{"name":"x","type":"int"}]}},
+            {"name":"id","type":"long"},
+            {"name":"b","type":["null","Inner"],"default":null},
+            {"name":"name","type":["null","string"],"default":null}]}"#;
+        let writer_schema = apache_avro::Schema::parse_str(schema_str)?;
+        let inner = |x: i32| AvroValue::Record(vec![("x".to_string(), AvroValue::Int(x))]);
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&3u32.to_be_bytes());
+        buf.extend_from_slice(&3u32.to_be_bytes());
+        for i in 0..3i64 {
+            let mut record = AvroRecord::new(&writer_schema).unwrap();
+            record.put("a", inner(i as i32));
+            record.put("id", i);
+            record.put("b", AvroValue::Union(1, Box::new(inner(10 + i as i32))));
+            record.put(
+                "name",
+                if i == 1 {
+                    AvroValue::Union(0, Box::new(AvroValue::Null))
+                } else {
+                    AvroValue::Union(1, Box::new(AvroValue::String(format!("n{i}"))))
+                },
+            );
+            let body = to_avro_datum(&writer_schema, record)?;
+            buf.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            buf.extend_from_slice(&body);
+        }
+        let header = HashMap::from([(BlockMetadataKey::Schema, schema_str.to_string())]);
+        let full = Decoder::new(Arc::new(HudiConfigs::empty()))
+            .decode_avro_record_content(buf.as_slice(), &header)?;
+        let columns = Arc::new(["id", "b", "name"].map(String::from).to_vec());
+        let narrow = Decoder::new(Arc::new(HudiConfigs::empty())).with_projection(Some(columns));
+        let narrowed = narrow.decode_avro_record_content(buf.as_slice(), &header)?;
+        let full = &full.data_batches[0];
+        let narrowed = &narrowed.data_batches[0];
+        assert_eq!(narrowed.num_columns(), 3);
+        for name in ["id", "b", "name"] {
+            assert_eq!(
+                narrowed.column_by_name(name).unwrap().to_data(),
+                full.column_by_name(name).unwrap().to_data(),
+                "{name}"
+            );
+        }
+        // A second block with the same writer schema reuses the narrowing.
+        let again = narrow.decode_avro_record_content(buf.as_slice(), &header)?;
+        assert_eq!(again.data_batches[0].num_columns(), 3);
+        Ok(())
+    }
+
+    /// A narrowed block keeps the writer's field order, which need not be the
+    /// reader schema's: here narrowing leaves `status` at the position the
+    /// reader schema gives `_hoodie_operation`. Whether a record is a delete is
+    /// read from the decoded batch's own `_hoodie_operation`, narrowed or not.
+    #[test]
+    fn narrowed_decode_keeps_the_operation_marker_of_a_reordered_writer_schema() -> Result<()> {
+        use crate::file_group::reader_v2::delete_context::DeleteContext;
+        use crate::file_group::reader_v2::record_context::RecordContext;
+
+        let schema_str = r#"{"type":"record","name":"r","fields":[
+            {"name":"_hoodie_record_key","type":"string"},
+            {"name":"note","type":"string"},
+            {"name":"_hoodie_operation","type":["null","string"],"default":null},
+            {"name":"status","type":"string"}]}"#;
+        let writer_schema = apache_avro::Schema::parse_str(schema_str)?;
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&3u32.to_be_bytes());
+        buf.extend_from_slice(&2u32.to_be_bytes());
+        // `k1` is deleted; `k2` is an update whose `status` reads like a delete
+        // marker.
+        for (key, operation, status) in [("k1", "D", "open"), ("k2", "U", "D")] {
+            let mut record = AvroRecord::new(&writer_schema).unwrap();
+            record.put("_hoodie_record_key", key);
+            record.put("note", "n");
+            record.put(
+                "_hoodie_operation",
+                AvroValue::Union(1, Box::new(AvroValue::String(operation.to_string()))),
+            );
+            record.put("status", status);
+            let body = to_avro_datum(&writer_schema, record)?;
+            buf.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            buf.extend_from_slice(&body);
+        }
+        let header = HashMap::from([(BlockMetadataKey::Schema, schema_str.to_string())]);
+
+        // The reader schema of a read projected to `status`.
+        let reader_schema = Arc::new(Schema::new(vec![
+            Field::new("_hoodie_record_key", DataType::Utf8, false),
+            Field::new("status", DataType::Utf8, false),
+            Field::new("_hoodie_operation", DataType::Utf8, true),
+        ]));
+        let columns: Vec<String> = reader_schema
+            .fields()
+            .iter()
+            .map(|f| f.name().clone())
+            .collect();
+        let delete_context =
+            DeleteContext::from_props(&HashMap::new()).with_reader_schema(reader_schema);
+        let record_context = RecordContext::default();
+        for projection in [None, Some(Arc::new(columns))] {
+            let narrowed = projection.is_some();
+            let batches = Decoder::new(Arc::new(HudiConfigs::empty()))
+                .with_projection(projection)
+                .decode_avro_record_content(buf.as_slice(), &header)?;
+            let batch = Arc::new(batches.data_batches[0].clone());
+            assert_eq!(batch.num_columns(), if narrowed { 3 } else { 4 });
+            let deleted: Vec<bool> = record_context
+                .batch_to_buffered_records(&batch, Some(&delete_context))?
+                .into_iter()
+                .map(|(_, record)| record.is_delete())
+                .collect();
+            assert_eq!(deleted, vec![true, false], "narrowed: {narrowed}");
+        }
+        Ok(())
+    }
+
+    /// A data block decodes in one batch up to its record count rather than
+    /// in `batch_size` batches, and past the cap in batches of the cap, with
+    /// the union column intact across the decoder rebuild between them.
+    #[test]
+    fn an_avro_data_block_decodes_in_batches_of_its_record_count() -> Result<()> {
+        let schema_str = r#"{"type":"record","name":"BlockBatchRecord","fields":[
+            {"name":"id","type":"long"},
+            {"name":"name","type":["null","string"],"default":null}]}"#;
+        let writer_schema = apache_avro::Schema::parse_str(schema_str)?;
+        let block = |records: u32| -> Result<Vec<u8>> {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(&3u32.to_be_bytes());
+            buf.extend_from_slice(&records.to_be_bytes());
+            for i in 0..records as i64 {
+                let mut record = AvroRecord::new(&writer_schema).unwrap();
+                record.put("id", i);
+                record.put(
+                    "name",
+                    if i % 3 == 0 {
+                        AvroValue::Union(0, Box::new(AvroValue::Null))
+                    } else {
+                        AvroValue::Union(1, Box::new(AvroValue::String(format!("n{i}"))))
+                    },
+                );
+                let body = to_avro_datum(&writer_schema, record)?;
+                buf.extend_from_slice(&(body.len() as u32).to_be_bytes());
+                buf.extend_from_slice(&body);
+            }
+            Ok(buf)
+        };
+        let header = HashMap::from([(BlockMetadataKey::Schema, schema_str.to_string())]);
+        let decoder = Decoder::new(Arc::new(HudiConfigs::empty()));
+
+        for (records, expected) in [
+            (0u32, vec![]),
+            (3_000, vec![3_000]),
+            (
+                AVRO_DATA_BATCH_ROWS_MAX as u32,
+                vec![AVRO_DATA_BATCH_ROWS_MAX],
+            ),
+            (
+                70_000,
+                vec![AVRO_DATA_BATCH_ROWS_MAX, 70_000 - AVRO_DATA_BATCH_ROWS_MAX],
+            ),
+        ] {
+            let batches =
+                decoder.decode_avro_record_content(block(records)?.as_slice(), &header)?;
+            let sizes: Vec<usize> = batches.data_batches.iter().map(|b| b.num_rows()).collect();
+            assert_eq!(sizes, expected, "{records} records");
+            let mut next_id = 0i64;
+            for batch in &batches.data_batches {
+                let ids = batch
+                    .column_by_name("id")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap();
+                let names = batch
+                    .column_by_name("name")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .unwrap();
+                for row in 0..batch.num_rows() {
+                    assert_eq!(ids.value(row), next_id);
+                    assert_eq!(names.is_null(row), next_id % 3 == 0, "id {next_id}");
+                    next_id += 1;
+                }
+            }
+            assert_eq!(next_id, records as i64);
+        }
+        Ok(())
+    }
+
+    /// A block setup is shared only between blocks whose writer schema,
+    /// reader schema, projection and partiality all match.
+    #[test]
+    fn avro_block_setups_are_shared_only_for_the_same_inputs() -> Result<()> {
+        let writer = r#"{"type":"record","name":"SetupKeyRecord","fields":[
+            {"name":"id","type":"long"},
+            {"name":"a","type":["null","string"],"default":null},
+            {"name":"b","type":["null","string"],"default":null}]}"#;
+        let configs = Arc::new(HudiConfigs::empty());
+        let projected = |columns: &[&str]| {
+            Decoder::new(configs.clone()).with_projection(Some(Arc::new(
+                columns.iter().map(|c| c.to_string()).collect(),
+            )))
+        };
+        let id_a = projected(&["id", "a"]);
+        let first = id_a.avro_block_setup(writer, false, true)?;
+        let again = projected(&["id", "a"]).avro_block_setup(writer, false, true)?;
+        assert!(
+            Arc::ptr_eq(&first, &again),
+            "a second decoder with the same inputs reuses the setup"
+        );
+        let id_b = projected(&["id", "b"]).avro_block_setup(writer, false, true)?;
+        assert!(!Arc::ptr_eq(&first, &id_b), "another projection");
+        let partial = id_a.avro_block_setup(writer, true, true)?;
+        assert!(!Arc::ptr_eq(&first, &partial), "a partial-update block");
+        assert!(
+            partial.reader_schema_json.is_none(),
+            "a partial-update block decodes at its own schema"
+        );
+        let whole = id_a.avro_block_setup(writer, false, false)?;
+        assert!(!Arc::ptr_eq(&first, &whole), "a block decoded whole");
+        assert_ne!(
+            first.reader_schema_json, whole.reader_schema_json,
+            "the narrowed block resolves to the projection"
+        );
+        Ok(())
+    }
+
     use crate::file_group::log_file::log_block::LogBlockVersion;
     use apache_avro::to_avro_datum;
     use apache_avro::types::Record as AvroRecord;
@@ -716,6 +1684,50 @@ mod tests {
     use parquet::arrow::ArrowWriter;
     use std::io::{BufReader, Cursor};
     use std::sync::Arc;
+
+    #[test]
+    fn test_shredded_variant_log_reconstructs_before_reader_resolution() -> Result<()> {
+        use parquet::variant::{VariantArray, VariantType};
+        let writer_json = r#"{"type":"record","name":"root","fields":[{"name":"v","type":{"type":"record","name":"v","logicalType":"variant","fields":[{"name":"metadata","type":"bytes"},{"name":"value","type":["null","bytes"]},{"name":"typed_value","type":["null","long"]}]}}]}"#;
+        let required_json = r#"{"type":"record","name":"root","fields":[{"name":"v","type":{"type":"record","name":"v","logicalType":"variant","fields":[{"name":"metadata","type":"bytes"},{"name":"value","type":["null","bytes"]}]}}]}"#;
+        let writer = apache_avro::Schema::parse_str(writer_json)?;
+        let datum = AvroValue::Record(vec![(
+            "v".into(),
+            AvroValue::Record(vec![
+                ("metadata".into(), AvroValue::Bytes(vec![1, 0, 0])),
+                (
+                    "value".into(),
+                    AvroValue::Union(0, Box::new(AvroValue::Null)),
+                ),
+                (
+                    "typed_value".into(),
+                    AvroValue::Union(1, Box::new(AvroValue::Long(42))),
+                ),
+            ]),
+        )]);
+        let body = to_avro_datum(&writer, datum)?;
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&3u32.to_be_bytes());
+        buf.extend_from_slice(&1u32.to_be_bytes());
+        buf.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        buf.extend(body);
+        let decoder = Decoder::new(Arc::new(HudiConfigs::empty()))
+            .with_reader_schema(Some(required_json.into()));
+        let header = HashMap::from([(BlockMetadataKey::Schema, writer_json.into())]);
+        let batches = decoder.decode_avro_record_content(buf.as_slice(), &header)?;
+        let batch = &batches.data_batches[0];
+        batch
+            .schema()
+            .field(0)
+            .try_extension_type::<VariantType>()?;
+        assert_eq!(
+            VariantArray::try_new(batch.column(0))?
+                .try_value(0)?
+                .as_int64(),
+            Some(42)
+        );
+        Ok(())
+    }
 
     #[test]
     fn test_decode_avro_content() -> Result<()> {
@@ -924,6 +1936,42 @@ mod tests {
         let out = out.as_any().downcast_ref::<Int64Array>().expect("i64");
         assert_eq!(out.value(0), 4000);
         assert_eq!(out.value(1), 3000);
+    }
+
+    #[test]
+    fn test_unwrap_ordering_values_mixes_default_int_with_longs() {
+        use arrow_array::{Int32Array, Int64Array, UnionArray};
+        use arrow_buffer::ScalarBuffer;
+        use arrow_schema::UnionFields;
+
+        let wrap = |value: ArrayRef| {
+            Arc::new(StructArray::new(
+                vec![Field::new("value", value.data_type().clone(), false)].into(),
+                vec![value],
+                None,
+            )) as ArrayRef
+        };
+        let ints = wrap(Arc::new(Int32Array::from(vec![0])));
+        let longs = wrap(Arc::new(Int64Array::from(vec![7, 0])));
+        let fields = UnionFields::try_new(
+            [2, 3],
+            [
+                Field::new("IntWrapper", ints.data_type().clone(), false),
+                Field::new("LongWrapper", longs.data_type().clone(), false),
+            ],
+        )
+        .unwrap();
+        let union = UnionArray::try_new(
+            fields,
+            ScalarBuffer::from(vec![3i8, 2, 3]),
+            Some(ScalarBuffer::from(vec![0i32, 0, 1])),
+            vec![ints, longs],
+        )
+        .unwrap();
+
+        let values = unwrap_ordering_values(&(Arc::new(union) as ArrayRef)).unwrap();
+        let values = values.as_any().downcast_ref::<Int64Array>().unwrap();
+        assert_eq!(values.iter().collect::<Vec<_>>(), [Some(7), None, Some(0)]);
     }
 
     /// A block writes one ordering type. Two in the same block cannot both
@@ -1204,6 +2252,51 @@ mod tests {
             &DataType::Int64,
             "the promoted column must arrive promoted"
         );
+        Ok(())
+    }
+
+    /// Only a block whose header says `IS_PARTIAL=true` has its batches marked
+    /// partial, so the merge can tell a partial record from a full one that
+    /// carries the same columns.
+    #[test]
+    fn test_mark_partial_update_marks_only_partial_blocks() -> Result<()> {
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)])),
+            vec![Arc::new(arrow_array::Int32Array::from(vec![1, 2]))],
+        )?;
+        let marked_value = |header: HashMap<BlockMetadataKey, String>| -> Result<Option<String>> {
+            let batches = mark_partial_update(
+                RecordBatches::new_with_data_batches(vec![batch.clone(), batch.clone()]),
+                &header,
+            )?;
+            let values: Vec<Option<String>> = batches
+                .data_batches
+                .iter()
+                .map(|b| {
+                    b.schema()
+                        .metadata()
+                        .get(PARTIAL_UPDATE_SCHEMA_KEY)
+                        .cloned()
+                })
+                .collect();
+            assert!(values.windows(2).all(|w| w[0] == w[1]));
+            Ok(values[0].clone())
+        };
+        assert_eq!(
+            marked_value(HashMap::from([(
+                BlockMetadataKey::IsPartial,
+                "TRUE".to_string()
+            )]))?,
+            Some("true".to_string())
+        );
+        assert_eq!(
+            marked_value(HashMap::from([(
+                BlockMetadataKey::IsPartial,
+                "false".to_string()
+            )]))?,
+            None
+        );
+        assert_eq!(marked_value(HashMap::new())?, None);
         Ok(())
     }
 
