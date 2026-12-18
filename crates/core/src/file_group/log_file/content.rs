@@ -152,8 +152,9 @@ fn parquet_row_count(metadata: &ParquetMetaData) -> Result<u64> {
     }
 }
 
-/// Run `decode`, turning a panic into an error. The parquet reader panics on some
-/// damaged pages and footers that it does not check.
+/// Run a call into the parquet reader, turning a panic into an error. The reader
+/// panics on some damaged pages and footers that it does not check. Reading a
+/// batch also runs a pushed row filter, so a panic there is reported the same way.
 fn panic_as_error<T>(decode: impl FnOnce() -> Result<T>) -> Result<T> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(decode)).unwrap_or_else(|panic| {
         let reason = panic
@@ -755,7 +756,7 @@ impl Decoder {
     fn decode_parquet_record_content(&self, mut reader: impl Read) -> Result<RecordBatches> {
         let mut content_bytes = Vec::new();
         reader.read_to_end(&mut content_bytes)?;
-        panic_as_error(|| self.decode_parquet_bytes(Bytes::from(content_bytes)))
+        self.decode_parquet_bytes(Bytes::from(content_bytes))
     }
 
     fn decode_parquet_bytes(&self, content_bytes: Bytes) -> Result<RecordBatches> {
@@ -763,10 +764,17 @@ impl Decoder {
         // parse the footer, rewrite the 2-level list, then build the reader from
         // that metadata. The Arrow build is what rejects the original, so the
         // rewrite has to land between the two.
-        let raw = Arc::new(ParquetMetaDataReader::new().parse_and_finish(&content_bytes)?);
+        let raw =
+            panic_as_error(|| Ok(ParquetMetaDataReader::new().parse_and_finish(&content_bytes)?))?;
+        let raw = Arc::new(raw);
         let row_count = parquet_row_count(&raw)?;
         let normalized = normalize_parquet_metadata(raw);
-        let arrow_metadata = ArrowReaderMetadata::try_new(normalized, ArrowReaderOptions::new())?;
+        let arrow_metadata = panic_as_error(|| {
+            Ok(ArrowReaderMetadata::try_new(
+                normalized,
+                ArrowReaderOptions::new(),
+            )?)
+        })?;
         let mut builder =
             ParquetRecordBatchReaderBuilder::new_with_metadata(content_bytes, arrow_metadata)
                 .with_batch_size(self.batch_size);
@@ -824,9 +832,9 @@ impl Decoder {
                 ))
             })
         });
-        let parquet_reader = builder.build()?;
+        let mut parquet_reader = panic_as_error(|| Ok(builder.build()?))?;
         let mut batches = RecordBatches::new();
-        for item in parquet_reader {
+        while let Some(item) = panic_as_error(|| Ok(parquet_reader.next()))? {
             let batch = item.map_err(CoreError::ArrowError)?;
             batches.push_data_batch(match &logical {
                 Some(target) => {
@@ -942,8 +950,6 @@ impl Decoder {
         let mut hfile_reader =
             HFileReader::new(hfile_bytes).map_err(|e| CoreError::HFile(e.to_string()))?;
 
-        let mut records = Vec::new();
-
         // With a predicate, walk only the blocks its keys can be in. The whole
         // block index is in hand, so this costs an index lookup and saves parsing
         // and decompressing every other block.
@@ -970,20 +976,9 @@ impl Decoder {
             };
         }
 
-        let iter = hfile_reader
-            .iter()
-            .map_err(|e| CoreError::HFile(e.to_string()))?;
-
-        for kv_result in iter {
-            let kv = kv_result.map_err(|e| CoreError::HFile(e.to_string()))?;
-            records.push(HFileRecord::new(
-                kv.key().content().to_vec(),
-                kv.value().to_vec(),
-            ));
-        }
-        check_decoded_rows(records.len(), hfile_reader.num_entries() as usize)?;
-
-        Ok(records)
+        hfile_reader
+            .collect_records()
+            .map_err(|e| CoreError::HFile(e.to_string()))
     }
 }
 
@@ -2664,7 +2659,7 @@ mod tests {
         let err = decoder
             .decode_hfile_record_content(bad.as_slice())
             .unwrap_err();
-        assert!(err.to_string().contains("holds 2 records"), "got: {err}");
+        assert!(err.to_string().contains("declares 2 entries"), "got: {err}");
     }
 
     /// An empty list still encodes its length, so a list of no bytes is damage
@@ -2710,25 +2705,33 @@ mod tests {
         Ok(())
     }
 
-    /// Damage on which the parquet reader itself panics is an error here.
+    /// A panic in a call into the parquet reader is an error, with its reason.
     #[test]
     fn test_a_panic_of_the_parquet_reader_is_an_error() {
+        let err = panic_as_error::<()>(|| panic!("bad page")).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Parquet block could not be decoded: bad page"),
+            "got: {err}"
+        );
+        let reason = String::from("bad footer");
+        let err = panic_as_error::<()>(|| panic!("{reason}")).unwrap_err();
+        assert!(err.to_string().contains("bad footer"), "got: {err}");
+        assert_eq!(panic_as_error(|| Ok(1)).unwrap(), 1);
+    }
+
+    /// Decoding a damaged parquet block returns, whatever the damage.
+    #[test]
+    fn test_decoding_a_damaged_parquet_block_returns() {
         let good = one_ts_row_parquet_block(DataType::Int64, 1);
         let decoder = Decoder::new(Arc::new(HudiConfigs::empty()));
-        let mut panics = 0;
         for at in 0..good.len() {
             for value in [0, 4, 0xFF] {
                 let mut bytes = good.to_vec();
                 bytes[at] = value;
-                if let Err(e) = decoder.decode_parquet_record_content(bytes.as_slice()) {
-                    panics += usize::from(e.to_string().contains("could not be decoded"));
-                }
+                let _ = decoder.decode_parquet_record_content(bytes.as_slice());
             }
         }
-        assert!(
-            panics > 0,
-            "no damage here reaches a panic of the parquet reader"
-        );
     }
 
     /// Pages that hold fewer rows than the whole footer declares have lost some.
@@ -2752,6 +2755,14 @@ mod tests {
             err.to_string().contains("holds 2 records but 1"),
             "got: {err}"
         );
+
+        // A pushed filter drops rows on purpose, so the count is not checked, even
+        // for a filter that keeps every row.
+        let filtered = Decoder::new(Arc::new(HudiConfigs::empty()))
+            .with_row_filter(Some(ts_at_least(i64::MIN)))
+            .with_repair_table_schema(Some(table_with_ts(DataType::Int64)))
+            .decode_parquet_record_content(bytes.as_slice())?;
+        assert_eq!(filtered.num_data_rows(), 1);
         Ok(())
     }
 
