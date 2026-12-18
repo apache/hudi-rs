@@ -1,0 +1,134 @@
+<!--
+  ~ Licensed to the Apache Software Foundation (ASF) under one
+  ~ or more contributor license agreements.  See the NOTICE file
+  ~ distributed with this work for additional information
+  ~ regarding copyright ownership.  The ASF licenses this file
+  ~ to you under the Apache License, Version 2.0 (the
+  ~ "License"); you may not use this file except in compliance
+  ~ with the License.  You may obtain a copy of the License at
+  ~
+  ~   http://www.apache.org/licenses/LICENSE-2.0
+  ~
+  ~ Unless required by applicable law or agreed to in writing,
+  ~ software distributed under the License is distributed on an
+  ~ "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+  ~ KIND, either express or implied.  See the License for the
+  ~ specific language governing permissions and limitations
+  ~ under the License.
+-->
+
+# Write: append, overwrite, overwrite partitions
+
+Every write is one commit on the table's timeline and returns a `HudiWriteResult` with the
+commit's `requested_time` and `completion_time` and its row counts. The write methods take a
+pyarrow `Table`, `RecordBatch`, `RecordBatchReader` or list of `RecordBatch`, or any object
+with `__arrow_c_stream__`, such as a pandas (2.2 or later) or Polars DataFrame.
+
+```python
+import tempfile
+
+import pyarrow as pa
+from hudi import HudiTable
+
+def trips(uuids, cities, fares):
+    return pa.table({
+        "uuid": uuids,
+        "city": cities,
+        "fare": pa.array(fares, pa.float64()),
+    })
+
+def show(table):
+    rows = pa.Table.from_batches(table.read()).select(["uuid", "city", "fare"])
+    print(rows.sort_by("uuid").to_pylist())
+
+table = HudiTable.create(f"{tempfile.mkdtemp()}/trips", record_key="uuid", partition_by="city")
+```
+
+## Append
+
+`append` adds rows without looking up their keys, which makes it the fastest write. It does
+not check for keys already in the table: appending a key twice stores two rows with that key.
+Use [`upsert`](merge-by-key.md) when the input may hold keys the table already has.
+
+```python
+result = table.append(trips(["a", "b", "c"], ["sf", "sf", "nyc"], [10.0, 20.0, 30.0]))
+print(result)
+```
+
+```text
+HudiWriteResult(requested_time='...', completion_time='...', num_writes=3, num_updates=0, num_inserts=3, num_deletes=0)
+```
+
+pandas and Polars DataFrames are accepted as they are:
+
+```python
+import pandas as pd
+
+result = table.append(pd.DataFrame({"uuid": ["d"], "city": ["la"], "fare": [40.0]}))
+print(result.num_inserts)
+show(table)
+```
+
+```text
+1
+[{'uuid': 'a', 'city': 'sf', 'fare': 10.0}, {'uuid': 'b', 'city': 'sf', 'fare': 20.0}, {'uuid': 'c', 'city': 'nyc', 'fare': 30.0}, {'uuid': 'd', 'city': 'la', 'fare': 40.0}]
+```
+
+The first write fixes the table's schema. Later writes must carry the same column names and
+types in the same order; a column that is nullable in one and not in the other is accepted.
+Adding, dropping or retyping a column on write is not yet supported and fails:
+
+```python
+from hudi import HudiCoreError
+
+try:
+    table.append(pa.table({"uuid": ["e"], "city": ["la"], "fare": [1.0], "tip": [0.5]}))
+except HudiCoreError as e:
+    print(e)
+```
+
+```text
+Write error: append batch schema does not match table schema (table fields=[("uuid", Utf8), ("city", Utf8), ("fare", Float64)], batch fields=[("uuid", Utf8), ("city", Utf8), ("fare", Float64), ("tip", Float64)])
+```
+
+An empty input fails with `append requires at least one RecordBatch` rather than making an
+empty commit.
+
+## Overwrite the table
+
+`overwrite` replaces every row in the table with the input, as one replace commit. The
+replaced files stay on storage, so time travel to a commit before the
+overwrite still reads them.
+
+```python
+result = table.overwrite(trips(["x"], ["sf"], [99.0]))
+print(result.num_writes)
+show(table)
+```
+
+```text
+1
+[{'uuid': 'x', 'city': 'sf', 'fare': 99.0}]
+```
+
+## Overwrite only some partitions
+
+`dynamic_partition_overwrite` replaces the partitions present in the input and leaves the
+others as they are. It needs a partitioned table; on an unpartitioned table use `overwrite`.
+
+```python
+table.append(trips(["y"], ["nyc"], [50.0]))
+table.dynamic_partition_overwrite(trips(["z"], ["sf"], [5.0]))
+show(table)
+```
+
+```text
+[{'uuid': 'y', 'city': 'nyc', 'fare': 50.0}, {'uuid': 'z', 'city': 'sf', 'fare': 5.0}]
+```
+
+## File sizes
+
+Writes split their input into Parquet files of up to `hoodie.parquet.max.file.size`
+(120 MB by default). Upserts add new rows to existing file groups under
+`hoodie.parquet.small.file.limit` (100 MB) before starting new ones, on both table types;
+`append` always starts new files. Set either config in `hudi_options` when creating the table.
