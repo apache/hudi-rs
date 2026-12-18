@@ -184,7 +184,9 @@ pub(super) async fn mor_upsert_batches(
                     .entry((location.partition_path.clone(), location.file_id.clone()))
                     .or_default()
                     .push(index as u32);
-                updates += 1;
+                if !delete_markers[index] {
+                    updates += 1;
+                }
                 if delete_markers[index] {
                     in_place_deletes
                         .entry(location.file_id.clone())
@@ -209,7 +211,9 @@ pub(super) async fn mor_upsert_batches(
                     .entry((location.partition_path.clone(), location.file_id.clone()))
                     .or_default()
                     .push(doomed);
-                updates += 1;
+                if !delete_markers[index] {
+                    updates += 1;
+                }
             }
             None if delete_markers[index] => {}
             None => {
@@ -231,12 +235,14 @@ pub(super) async fn mor_upsert_batches(
         &ordering_fields,
     )
     .await?;
+    let mut winning_in_place_delete_keys = HashSet::new();
     for (key, location) in in_place_deletes
         .into_values()
         .flatten()
         .filter(|key| !stale_deletes.contains(key))
         .filter_map(|key| locations.get(&key).map(|location| (key, location)))
     {
+        winning_in_place_delete_keys.insert(key.clone());
         index_deletes.push(HoodieKey {
             record_key: key,
             partition_path: location.partition_path.clone(),
@@ -326,6 +332,7 @@ pub(super) async fn mor_upsert_batches(
     let mut stats = Vec::new();
     let mut written_paths = Vec::<String>::new();
     let mut files_mdt = Vec::new();
+    let delete_count = index_deletes.len();
     let mut rli_entries: Vec<RecordIndexEntry> = index_deletes
         .into_iter()
         .map(|key| RecordIndexEntry {
@@ -439,6 +446,7 @@ pub(super) async fn mor_upsert_batches(
         base_basename: String,
         base_instant: String,
         update_count: usize,
+        in_place_delete_count: usize,
         prepared: Vec<RecordBatch>,
     }
     let mut log_plans: Vec<LogTaskPlan> = Vec::new();
@@ -465,6 +473,12 @@ pub(super) async fn mor_upsert_batches(
             .iter()
             .map(|row| &tagged_keys[*row as usize])
             .collect();
+        let in_place_delete_count = update_rows
+            .iter()
+            .filter(|row| {
+                winning_in_place_delete_keys.contains(&tagged_keys[**row as usize].record_key)
+            })
+            .count();
         // Java's append handle stamps log records with the file group id.
         let prepared = vec![prepare_batch_for_write_with_keys(
             &table.hudi_configs,
@@ -481,6 +495,7 @@ pub(super) async fn mor_upsert_batches(
             base_basename,
             base_instant,
             update_count: update_rows.len(),
+            in_place_delete_count,
             prepared,
         });
     }
@@ -621,8 +636,11 @@ pub(super) async fn mor_upsert_batches(
                     log_files: Some(vec![plan.log_name.clone()]),
                     prev_commit: Some(plan.base_instant.clone()),
                     num_writes: Some(total),
-                    num_update_writes: Some(plan.update_count as i64),
+                    num_update_writes: Some(
+                        (plan.update_count as i64 - plan.in_place_delete_count as i64).max(0),
+                    ),
                     num_inserts: Some(0),
+                    num_deletes: Some(plan.in_place_delete_count as i64),
                     total_write_bytes: Some(output.size),
                     file_size_in_bytes: Some(output.size),
                     total_log_records: Some(total),
@@ -678,7 +696,7 @@ pub(super) async fn mor_upsert_batches(
         num_writes: incoming.num_rows(),
         num_updates: updates,
         num_inserts: inserts,
-        num_deletes: 0,
+        num_deletes: delete_count,
     })
 }
 
@@ -923,7 +941,7 @@ async fn mor_delete_copies(
                 base_file: Some(base_basename),
                 log_files: Some(vec![log_name]),
                 prev_commit: Some(location.base_instant.clone()),
-                num_writes: Some(keys.len() as i64),
+                num_writes: Some(0),
                 num_deletes: Some(keys.len() as i64),
                 total_write_bytes: Some(size),
                 file_size_in_bytes: Some(size),
