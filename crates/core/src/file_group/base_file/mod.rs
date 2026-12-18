@@ -48,8 +48,11 @@ pub struct BaseFile {
     /// The completion time of the commit that created this [BaseFile].
     ///
     /// For v6 tables: This is always `None` (v6 does not track completion time).
-    /// For v8+ tables: This is set from the timeline when the commit is completed.
-    ///   If `None`, the commit is still pending and the file should not be included in queries.
+    /// For v8+ tables: Set from the active timeline when the commit has completed.
+    ///   `None` means the active timeline has no completion time for the commit: it is
+    ///   pending, or it has been archived. Files from archived commits are readable, so
+    ///   whether this file may be read is decided by [`CompletionTimeView::is_committed`],
+    ///   not by this field.
     pub completion_time: Option<String>,
 
     /// File extension that matches to [crate::config::table::HudiTableConfig::BaseFileFormat].

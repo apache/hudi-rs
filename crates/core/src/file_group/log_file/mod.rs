@@ -45,11 +45,12 @@ pub use log_block::{BlockMetadataKey, BlockType};
 /// The `completion_time` field is used to determine the correct ordering and
 /// file slice association:
 /// - For v6 tables: This is always `None` (v6 does not track completion time).
-/// - For v8+ tables: Set from the timeline when the commit is completed.
-///   If `None`, the commit is still pending and the file should not be included in queries.
+/// - For v8+ tables: Set from the active timeline when the commit has completed. `None` means
+///   the active timeline has no completion time for the commit: it is pending, or it has been
+///   archived. Files from archived commits are readable; see [`LogFile::completion_time`].
 ///
 /// Ordering is based on `completion_time` (if available), falling back to `delta_commit_time`
-/// for uncommitted files. Completed files are ordered before uncommitted ones.
+/// for files without one. Files with a completion time are ordered before those without.
 #[derive(Clone, Debug)]
 pub struct LogFile {
     pub file_id: String,
@@ -58,7 +59,11 @@ pub struct LogFile {
     /// The completion time of the commit that wrote this log file.
     ///
     /// For v6 tables: This is always `None` (v6 does not track completion time).
-    /// For v8+ tables: Set from the timeline; `None` if commit is pending.
+    /// For v8+ tables: Set from the active timeline when the commit has completed.
+    ///   `None` means the active timeline has no completion time for the commit: it is
+    ///   pending, or it has been archived. Files from archived commits are readable, so
+    ///   whether this file may be read is decided by [`CompletionTimeView::is_committed`],
+    ///   not by this field.
     pub completion_time: Option<String>,
     pub extension: String,
     /// Log file version number. Starts at 1 and increments when the log file rolls over
@@ -149,12 +154,6 @@ impl LogFile {
             version = self.version,
             write_token = self.write_token
         )
-    }
-
-    /// Returns true if this log file has a completion timestamp (i.e., the commit is completed).
-    #[inline]
-    pub fn is_completed(&self) -> bool {
-        self.completion_time.is_some()
     }
 
     /// Set the completion time from a completion time view.
@@ -305,9 +304,8 @@ mod tests {
         assert_eq!(log_file.extension, "log");
         assert_eq!(log_file.version, 1);
         assert_eq!(log_file.write_token, "0-51-115");
-        // Completion timestamp is None after parsing (set separately from timeline)
+        // Completion time is None after parsing (set separately from timeline)
         assert_eq!(log_file.completion_time, None);
-        assert!(!log_file.is_completed());
     }
 
     #[test]
