@@ -158,6 +158,14 @@ impl HFileBlock {
         // For uncompressed blocks, on_disk_size == uncompressed_size
         // For compressed blocks, we need to decompress
         let data = if codec == CompressionCodec::None {
+            let stored_size = data_end.checked_sub(data_start);
+            if stored_size != Some(header.uncompressed_size_without_header) {
+                return Err(HFileError::InvalidFormat(format!(
+                    "Uncompressed HFile block says it holds {} bytes but stores data up to \
+                     offset {data_end}",
+                    header.uncompressed_size_without_header
+                )));
+            }
             bytes_at(bytes, data_start, header.uncompressed_size_without_header)?.to_vec()
         } else {
             let compressed_data = bytes.get(data_start..data_end).ok_or_else(|| {
@@ -787,7 +795,7 @@ mod tests {
         header_bytes.extend_from_slice(&(-1i64).to_be_bytes()); // prev_block_offset
         header_bytes.push(1); // checksum_type
         header_bytes.extend_from_slice(&16384i32.to_be_bytes()); // bytes_per_checksum
-        header_bytes.extend_from_slice(&133i32.to_be_bytes()); // on_disk_data_size
+        header_bytes.extend_from_slice(&83i32.to_be_bytes()); // on_disk_data_size
 
         // Add data after header
         header_bytes.extend_from_slice(&[0u8; 50]); // 50 bytes of data
@@ -799,6 +807,30 @@ mod tests {
         assert!(data_block.is_valid_offset(49));
         assert!(!data_block.is_valid_offset(50));
         assert!(!data_block.is_valid_offset(100));
+    }
+
+    /// An uncompressed block whose size disagrees with the data it stores is an
+    /// error, even when the shorter size ends on an entry boundary.
+    #[test]
+    fn test_uncompressed_block_size_must_match_its_stored_data() {
+        for (uncompressed_size, on_disk_data_size) in [(40i32, 83i32), (50, 73), (50, 20)] {
+            let mut bytes = vec![];
+            bytes.extend_from_slice(b"DATABLK*");
+            bytes.extend_from_slice(&100i32.to_be_bytes());
+            bytes.extend_from_slice(&uncompressed_size.to_be_bytes());
+            bytes.extend_from_slice(&(-1i64).to_be_bytes());
+            bytes.push(1);
+            bytes.extend_from_slice(&16384i32.to_be_bytes());
+            bytes.extend_from_slice(&on_disk_data_size.to_be_bytes());
+            bytes.extend_from_slice(&[0u8; 50]);
+
+            let err =
+                HFileBlock::parse(&bytes, CompressionCodec::None).expect_err("the sizes disagree");
+            assert!(
+                err.to_string().contains("says it holds"),
+                "{uncompressed_size}/{on_disk_data_size}: {err}"
+            );
+        }
     }
 
     /// A block as the writer lays one out, less the checksums the inflating
