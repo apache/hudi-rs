@@ -50,6 +50,7 @@ devel = [
     "pre-commit",
     "pandas>=2.2",
     "polars>=1.0",
+    "duckdb>=1.1",
 ]
 lint = [
     "ruff==0.17.6",
