@@ -42,6 +42,8 @@ use crate::table::listing::FileLister;
 use crate::table::partition::PartitionPruner;
 use crate::timeline::view::TimelineView;
 use crate::write::metadata::ColumnStatsSource;
+use futures::TryStreamExt;
+use futures::stream::BoxStream;
 
 /// A view of the Hudi table's data files (files stored outside the `.hoodie/` directory) in the file system. It provides APIs to load and
 /// access the file groups and file slices.
@@ -522,6 +524,50 @@ impl FileSystemView {
             .await?;
 
         Ok(Self::collect_file_slices(&file_groups, timeline_view))
+    }
+
+    /// Stream storage-backed file slices as each partition becomes available.
+    pub(crate) async fn get_file_slices_stream(
+        &self,
+        partition_pruner: PartitionPruner,
+        file_pruner: FilePruner,
+        table_schema: Schema,
+        timeline_view: Arc<TimelineView>,
+        estimator: Option<FileStatsEstimator>,
+    ) -> Result<BoxStream<'static, Result<FileSlice>>> {
+        let format = self.configured_base_file_format()?;
+        let lister = FileLister::new(
+            self.hudi_configs.clone(),
+            self.storage.clone(),
+            partition_pruner,
+        );
+        let groups = lister
+            .list_file_groups_for_relevant_partitions_stream(timeline_view.clone(), estimator)
+            .await?;
+        let view = self.clone();
+        Ok(groups
+            .and_then(move |(partition, groups)| {
+                let view = view.clone();
+                let pruner = file_pruner.clone();
+                let schema = table_schema.clone();
+                let timeline = timeline_view.clone();
+                let format = format.clone();
+                async move {
+                    let retained = view
+                        .apply_stats_pruning_from_footers(
+                            groups,
+                            &pruner,
+                            &schema,
+                            timeline.as_of_timestamp(),
+                            format.as_ref(),
+                        )
+                        .await;
+                    let slices = Self::collect_file_slices(&[(partition, retained)], &timeline);
+                    Ok(stream::iter(slices.into_iter().map(Ok)))
+                }
+            })
+            .try_flatten()
+            .boxed())
     }
 
     /// The file slices of the partition at `partition_path`, from `listed` or
