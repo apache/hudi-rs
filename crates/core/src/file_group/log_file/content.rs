@@ -152,9 +152,10 @@ pub(crate) fn parquet_row_count(metadata: &ParquetMetaData) -> Result<u64> {
     }
 }
 
-/// Run a call into the parquet reader, turning a panic into an error. The reader
-/// panics on some damaged pages and footers that it does not check. Reading a
-/// batch also runs a pushed row filter, so a panic there is reported the same way.
+/// Run a call into the parquet crate, turning a panic into an error. It panics on
+/// some damaged pages, footers and Variant values that it does not check. Reading
+/// a batch also runs a pushed row filter, so a panic there is reported the same
+/// way.
 fn panic_as_error<T>(decode: impl FnOnce() -> Result<T>) -> Result<T> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(decode)).unwrap_or_else(|panic| {
         let reason = panic
@@ -768,7 +769,7 @@ impl Decoder {
             panic_as_error(|| Ok(ParquetMetaDataReader::new().parse_and_finish(&content_bytes)?))?;
         let raw = Arc::new(raw);
         let row_count = parquet_row_count(&raw)?;
-        let normalized = normalize_parquet_metadata(raw);
+        let normalized = panic_as_error(|| Ok(normalize_parquet_metadata(raw)))?;
         let arrow_metadata = panic_as_error(|| {
             Ok(ArrowReaderMetadata::try_new(
                 normalized,
@@ -838,7 +839,10 @@ impl Decoder {
             let batch = item.map_err(CoreError::ArrowError)?;
             batches.push_data_batch(match &logical {
                 Some(target) => {
-                    crate::schema::batch_evolution::project_batch_to_schema(&batch, target)?
+                    // Unshredding a Variant column calls into the parquet crate.
+                    panic_as_error(|| {
+                        crate::schema::batch_evolution::project_batch_to_schema(&batch, target)
+                    })?
                 }
                 None => batch,
             });

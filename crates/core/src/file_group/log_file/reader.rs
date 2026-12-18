@@ -74,9 +74,26 @@ impl ResidentBudget {
             .is_ok()
     }
 
+    /// Give back `bytes` taken by [`Self::try_reserve`].
+    pub(crate) fn release(&self, bytes: u64) {
+        self.0.fetch_add(bytes, std::sync::atomic::Ordering::AcqRel);
+    }
+
     /// Bytes not reserved yet.
     pub(crate) fn remaining(&self) -> u64 {
         self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+/// `None` for an error that damaged bytes cause, which a failed read of
+/// storage is not.
+fn damage_as_none<T>(result: Result<T>) -> Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(CoreError::ReadLogFileError(e)) if e.kind() != io::ErrorKind::UnexpectedEof => {
+            Err(CoreError::ReadLogFileError(e))
+        }
+        Err(_) => Ok(None),
     }
 }
 
@@ -737,13 +754,24 @@ impl LogFileReader {
             None
         };
         self.reader.seek_to(after_content);
-        let footer = self
-            .read_block_metadata(BlockMetadataType::Footer, &format_version)
-            .await?;
-        let _ = self.read_total_block_length(&format_version).await?;
-        if self.reader.position() != block_end {
+        // A content length that ends short of the block puts the footer inside the
+        // content, so a footer that cannot be parsed is the same damage. A failed
+        // read of storage is still an error.
+        let footer = damage_as_none(
+            self.read_block_metadata(BlockMetadataType::Footer, &format_version)
+                .await,
+        )?;
+        let ends_at_block_end = footer.is_some()
+            && damage_as_none(self.read_total_block_length(&format_version).await)?.is_some()
+            && self.reader.position() == block_end;
+        let Some(footer) = footer.filter(|_| ends_at_block_end) else {
+            let kept = resident_content
+                .as_ref()
+                .or(resident_prefix.as_ref())
+                .map_or(0, |bytes| bytes.len() as u64);
+            resident_budget.release(kept);
             return Ok(Some(self.create_corrupted_block(magic_pos).await?));
-        }
+        };
 
         let mut block = LogBlock::new(
             format_version,
@@ -1294,7 +1322,7 @@ mod tests {
             .read_all_blocks_metadata_only_unbounded()
             .await?;
         assert_eq!(types(blocks), vec![BlockType::AvroData, BlockType::Command]);
-        for length in [241u64, 345] {
+        for length in [0u64, 239, 241, 345] {
             let mut damaged = intact.clone();
             damaged[at[0]..at[0] + 8].copy_from_slice(&length.to_be_bytes());
             let blocks = walk(&damaged)
