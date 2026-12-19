@@ -73,7 +73,10 @@ and append uses the existing log block framing. Runnable examples are in
   `hoodie.metadata.streaming.write.enabled=true`,
   `hoodie.schema.on.read.enable=true`, and supplemental CDC.
 - `write(&RecordBatch).await` accepts rows already routed to the file group.
-  The caller supplies a UTF-8 `_hoodie_record_key` column. The handle fills
+  The caller supplies a UTF-8 `_hoodie_record_key` column, built with
+  `hudi_core::keygen::record_key_column` from the table's configs
+  (`table.hudi_configs`, or the handle builder's resolved options) so keys
+  match the table's key generator. The handle fills
   `_hoodie_partition_path` from `with_partition_path` and rejects a supplied
   partition column if any value disagrees. The handles populate the remaining
   Hudi metadata fields. For a COW merge, untouched rows keep their original
