@@ -363,20 +363,22 @@ fn partition_of(stat: &HoodieWriteStat) -> &str {
     stat.partition_path.as_deref().unwrap_or_default()
 }
 
-/// The file IDs of committed base files in the partitions where a staged
-/// commit only creates file groups, with the instant that wrote each, as of
-/// the completed instants in `known`. Shared by a table handle's clones.
+/// The file IDs of committed base files in the partitions where the last
+/// staged commit only created file groups, with the latest instant that wrote
+/// each, as of a timeline listing: `seen` holds its instants in any state and
+/// `known` its completed ones. Shared by a table handle's clones.
 #[derive(Debug, Default)]
 pub(crate) struct CommittedFileIds {
+    seen: HashSet<String>,
     known: HashSet<String>,
     partitions: HashMap<String, HashMap<String, String>>,
 }
 
 /// Which of the file groups `created` names already have a committed base
-/// file, with the instant that wrote it. A partition is listed once per table
-/// handle; later calls read only the commits completed since, and list again
-/// after any other completed action or a completed instant leaving the
-/// timeline, either of which can remove files.
+/// file, with the latest instant that wrote it. A partition is listed once
+/// per table handle; later calls read only the commits completed since. Any
+/// other completed action, or any instant leaving the timeline, can remove
+/// files or take an unread commit out of reach, so the next call lists again.
 async fn committed_file_ids<'a>(
     table: &Table,
     timeline: &[FileMetadata],
@@ -388,27 +390,23 @@ async fn committed_file_ids<'a>(
     let shared = &table.committed_file_ids;
     let taken = shared.lock().unwrap_or_else(|p| p.into_inner()).take();
     let mut cache = taken.unwrap_or_default();
-    let completed: Vec<Instant> = timeline
+    let instants: Vec<Instant> = timeline
         .iter()
         .filter_map(|file| file.name.parse::<Instant>().ok())
-        .filter(|parsed| parsed.state == State::Completed)
         .collect();
-    let timestamps: HashSet<&str> = completed.iter().map(|i| i.timestamp.as_str()).collect();
-    let new: Vec<&Instant> = completed
+    let seen: HashSet<String> = instants.iter().map(|i| i.timestamp.clone()).collect();
+    let new: Vec<&Instant> = instants
         .iter()
-        .filter(|parsed| !cache.known.contains(&parsed.timestamp))
+        .filter(|i| i.state == State::Completed && !cache.known.contains(&i.timestamp))
         .collect();
-    if cache
-        .known
-        .iter()
-        .any(|known| !timestamps.contains(known.as_str()))
+    if cache.seen.iter().any(|earlier| !seen.contains(earlier))
         || new
             .iter()
-            .any(|parsed| !matches!(parsed.action, Action::Commit | Action::ReplaceCommit))
+            .any(|i| !matches!(i.action, Action::Commit | Action::ReplaceCommit))
     {
         cache.partitions.clear();
     }
-    if !cache.partitions.is_empty() {
+    if !cache.partitions.is_empty() && !new.is_empty() {
         let reads: Vec<_> = new
             .iter()
             .map(|other| async move {
@@ -417,21 +415,31 @@ async fn committed_file_ids<'a>(
                 Ok::<_, CoreError>((other.timestamp.clone(), metadata))
             })
             .collect();
-        let metadata: Vec<_> = futures::stream::iter(reads)
+        let read: Result<Vec<_>> = futures::stream::iter(reads)
             .buffer_unordered(write_task_parallelism(table))
             .try_collect()
-            .await?;
-        for (other, metadata) in metadata {
-            for (partition, stat) in metadata.iter_write_stats() {
-                if let (Some(ids), Some(file_id)) =
-                    (cache.partitions.get_mut(partition), &stat.file_id)
-                {
-                    ids.entry(file_id.clone()).or_insert_with(|| other.clone());
+            .await;
+        match read {
+            Ok(metadata) => {
+                for (other, metadata) in metadata {
+                    for (partition, stat) in metadata.iter_write_stats() {
+                        if let (Some(ids), Some(file_id)) =
+                            (cache.partitions.get_mut(partition), &stat.file_id)
+                        {
+                            keep_latest(ids, file_id.clone(), &other);
+                        }
+                    }
                 }
             }
+            Err(_) => cache.partitions.clear(),
         }
     }
-    cache.known = completed.into_iter().map(|i| i.timestamp).collect();
+    cache.known = instants
+        .iter()
+        .filter(|i| i.state == State::Completed)
+        .map(|i| i.timestamp.clone())
+        .collect();
+    cache.seen = seen;
     let storage = table.file_system_view.storage.as_ref();
     let committed = super::metadata::CommittedInstants::from_files(timeline);
     for &partition in created.keys() {
@@ -444,11 +452,14 @@ async fn committed_file_ids<'a>(
                 && !file.name.starts_with('.')
                 && committed.is_committed(&base.commit_timestamp)
             {
-                ids.entry(base.file_id).or_insert(base.commit_timestamp);
+                keep_latest(&mut ids, base.file_id, &base.commit_timestamp);
             }
         }
         cache.partitions.insert(partition.to_string(), ids);
     }
+    cache
+        .partitions
+        .retain(|partition, _| created.contains_key(partition.as_str()));
     let mut existing = HashMap::new();
     for (&partition, file_ids) in created {
         let ids = &cache.partitions[partition];
@@ -460,6 +471,13 @@ async fn committed_file_ids<'a>(
     }
     *shared.lock().unwrap_or_else(|p| p.into_inner()) = Some(cache);
     Ok(existing)
+}
+
+fn keep_latest(ids: &mut HashMap<String, String>, file_id: String, instant: &str) {
+    let latest = ids.entry(file_id).or_default();
+    if latest.as_str() < instant {
+        *latest = instant.to_string();
+    }
 }
 
 /// File groups the completed replacecommits in `timeline` retired.

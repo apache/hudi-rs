@@ -178,8 +178,8 @@ through `Table`, following Java's write client:
    listed on every commit. The file IDs of a partition where it only creates
    file groups are listed once per `Table` handle, then kept current from the
    commit metadata of instants that complete later; any other completed
-   action, or a completed instant leaving the timeline, makes the next
-   commit list again. On a refusal it rolls back what it
+   action, or any instant leaving the timeline, makes the next commit list
+   again. On a refusal it rolls back what it
    wrote to the metadata table and leaves the instant inflight. Then it
    completes the metadata table deltacommit and the instant, and deletes the
    instant's markers. The operation is `INSERT` when every file group is new

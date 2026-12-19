@@ -2620,9 +2620,10 @@ impl Table {
     /// and `UPSERT` otherwise. Fails, leaving the instant inflight, unless it
     /// is inflight, if a status belongs to another instant, if a file group's
     /// statuses do not chain in flush order, if two different statuses name
-    /// one file, or if a file group was merged from a base file other than
-    /// its latest completed one or was retired by a replacecommit. A repeated
-    /// status counts once.
+    /// one file, if a file group was merged from a base file other than its
+    /// latest completed one or was retired by a replacecommit, or if a new
+    /// file group's ID already has a committed base file. A repeated status
+    /// counts once.
     ///
     /// Call it once every handle of the instant has closed. A failure before
     /// the commit is stored keeps the staged files; complete the instant with

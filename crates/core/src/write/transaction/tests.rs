@@ -470,20 +470,24 @@ async fn test_commit_overlapping_merge_conflicts_stays_inflight() {
         // A merge handle refuses a newer base, so the checkpoint is edited.
         let mut older_status =
             serde_json::to_value(merge(&table, &older, "sf", &base, &[("d", 4)]).await).unwrap();
-        older_status["stat"]["prevBaseFile"] = first_name.into();
+        older_status["stat"]["prevBaseFile"] = first_name.clone().into();
         let older_status: WriteStatus = serde_json::from_value(older_status).unwrap();
 
-        for (instant, status) in [
-            (&second, second_status),
-            (&third, third_status),
-            (&older, older_status),
+        let merged = "conflicts with a later commit to file group 'group-0'".to_string();
+        let newer_base = format!("was merged from {first_name}, which {first} wrote");
+        let created =
+            format!("conflicts with commit {first}, which also wrote file group 'group-0'");
+        for (instant, status, refusal) in [
+            (&second, second_status, &merged),
+            (&third, third_status, &created),
+            (&older, older_status, &newer_base),
         ] {
             let error = table
                 .commit(instant, vec![status], &schema())
                 .await
                 .unwrap_err();
             assert!(
-                error.to_string().contains("conflicts with"),
+                error.to_string().contains(refusal.as_str()),
                 "{ctx}: {error}"
             );
             assert_eq!(
@@ -614,6 +618,55 @@ async fn test_commit_insert_only_lists_partition_once() {
         let from = counts.listed_prefixes().len();
         table.commit(&last, vec![status], &schema()).await.unwrap();
         assert!(lists_partition(from), "{ctx}");
+    }
+}
+
+/// An instant that is pending when a handle lists the partition, then
+/// completes and is archived before the next commit, still counts: a new file
+/// group that reuses its file ID is refused instead of hiding its rows.
+#[tokio::test]
+async fn test_commit_reuse_of_file_id_archived_since_listing_refused() {
+    for metadata in [false, true] {
+        let ctx = format!("metadata table enabled: {metadata}");
+        let dir = tempfile::tempdir().unwrap();
+        create_table(dir.path(), metadata).await;
+        let keep = [
+            ("hoodie.keep.min.commits", "1"),
+            ("hoodie.keep.max.commits", "1"),
+        ];
+        let mut table = Table::new_with_options(dir.path().to_str().unwrap(), keep)
+            .await
+            .unwrap();
+        let first = table.start_commit().await.unwrap();
+        let second = table.start_commit().await.unwrap();
+        let first_status = stage(&table, &first, "sf", "group-f", &[("a", 1)]).await;
+        let second_status = stage(&table, &second, "sf", "group-g", &[("b", 2)]).await;
+        table
+            .commit(&second, vec![second_status], &schema())
+            .await
+            .unwrap();
+        table
+            .commit(&first, vec![first_status], &schema())
+            .await
+            .unwrap();
+        assert!(completed_files(dir.path(), &first).is_empty(), "{ctx}");
+
+        let reuse = table.start_commit().await.unwrap();
+        let status = stage(&table, &reuse, "sf", "group-f", &[("c", 3)]).await;
+        let error = table
+            .commit(&reuse, vec![status], &schema())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("file group 'group-f'") && error.contains("that this commit creates"),
+            "{ctx}: {error}"
+        );
+        assert_eq!(
+            rows(dir.path()).await,
+            expected(&[("a", 1), ("b", 2)]),
+            "{ctx}"
+        );
     }
 }
 
