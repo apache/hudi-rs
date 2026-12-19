@@ -1278,6 +1278,7 @@ impl ParquetBaseFileReader {
             &full_schema,
             options.row_index_column.as_deref(),
         )?;
+        let schema = Self::with_vector_columns_metadata(schema, &full_schema);
         // Rows the stream actually yields — after any row filter. Against
         // `file_rows` this is the read's selectivity; against `bytes_read`,
         // what that selectivity cost.
@@ -1498,6 +1499,24 @@ impl ParquetBaseFileReader {
         Ok(Arc::new(arrow_schema::Schema::new(fields)))
     }
 
+    /// `stream_schema` with the footer's vector column list, which the projected stream
+    /// schema drops and a reader without a table schema needs to decode the vectors.
+    fn with_vector_columns_metadata(
+        stream_schema: arrow_schema::SchemaRef,
+        full_schema: &arrow_schema::SchemaRef,
+    ) -> arrow_schema::SchemaRef {
+        let key = crate::schema::vector::VECTOR_COLUMNS_METADATA_KEY;
+        let Some(value) = full_schema.metadata().get(key) else {
+            return stream_schema;
+        };
+        if stream_schema.metadata().contains_key(key) {
+            return stream_schema;
+        }
+        let mut metadata = stream_schema.metadata().clone();
+        metadata.insert(key.to_string(), value.clone());
+        Arc::new(stream_schema.as_ref().clone().with_metadata(metadata))
+    }
+
     /// Read the raw Parquet footer metadata.
     ///
     /// Exposed for callers that need format-specific details such as row group
@@ -1562,14 +1581,23 @@ impl ParquetBaseFileReader {
         Ok((file_metadata, col_stats))
     }
 
-    /// Get the Arrow schema from a Parquet file's footer.
+    /// Get the Arrow schema from a Parquet file's footer, with the footer's vector column list,
+    /// if any, as schema metadata.
     pub async fn get_schema(&self, relative_path: &str) -> Result<arrow_schema::Schema> {
         let (builder, _) = self.open_builder(relative_path, None).await?;
-        let parquet_meta = builder.metadata();
-        Ok(parquet_to_arrow_schema(
-            parquet_meta.file_metadata().schema_descr(),
-            None,
-        )?)
+        let file_meta = builder.metadata().file_metadata();
+        let schema = parquet_to_arrow_schema(file_meta.schema_descr(), None)?;
+        let key = crate::schema::vector::VECTOR_COLUMNS_METADATA_KEY;
+        let vector_columns = file_meta
+            .key_value_metadata()
+            .and_then(|kvs| kvs.iter().find(|kv| kv.key == key))
+            .and_then(|kv| kv.value.clone());
+        Ok(match vector_columns {
+            Some(value) => {
+                schema.with_metadata(std::collections::HashMap::from([(key.to_string(), value)]))
+            }
+            None => schema,
+        })
     }
 }
 

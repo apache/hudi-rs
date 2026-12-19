@@ -845,6 +845,13 @@ fn ensure_legal_avro_name(name: &str) -> Result<()> {
 /// `Schema.Parser` rejects the whole commit schema.
 fn arrow_field_to_avro_type_json(field: &arrow_schema::Field, path: &str) -> Result<String> {
     use arrow_schema::DataType;
+    // A vector would otherwise map to an Avro array, which is not the table's `fixed`.
+    if crate::schema::vector::is_vector_field(field) {
+        return Err(CoreError::Unsupported(format!(
+            "writing vector column '{}' is not supported",
+            field.name()
+        )));
+    }
     if field.has_valid_extension_type::<parquet::variant::VariantType>() {
         return Ok(serde_json::json!({
             "type": "record",
@@ -1499,6 +1506,22 @@ mod tests {
         assert!(
             error.to_string().contains("legal Avro name"),
             "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn test_arrow_schema_to_avro_json_rejects_vector_column() {
+        let item = std::sync::Arc::new(Field::new("element", DataType::Float32, false));
+        let vector = Field::new("emb", DataType::FixedSizeList(item, 4), true).with_metadata(
+            HashMap::from([(
+                crate::schema::HUDI_TYPE_METADATA_KEY.to_string(),
+                "VECTOR(4)".to_string(),
+            )]),
+        );
+        let error = arrow_schema_to_avro_json(&Schema::new(vec![vector])).unwrap_err();
+        assert!(
+            matches!(&error, CoreError::Unsupported(msg) if msg.contains("vector column 'emb'")),
+            "{error}"
         );
     }
 

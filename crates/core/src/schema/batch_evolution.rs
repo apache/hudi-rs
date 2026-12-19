@@ -586,6 +586,9 @@ pub(crate) fn evolve_array(src: &ArrayRef, target_field: &FieldRef) -> Result<Ar
                 micros.unary(|v| v.div_euclid(MICROS_PER_MILLIS));
             Ok(Arc::new(millis))
         }
+        (st, _) if crate::schema::vector::is_vector_decode(st, target_field) => {
+            crate::schema::vector::decode_vector_array(src, target_field)
+        }
         // Container-variant drift (e.g. LargeList source vs List target, or a
         // container on only one side) would silently bypass the recursion arms
         // and their gold-parity casts (string-mediated float→double) via
