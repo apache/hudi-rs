@@ -32,7 +32,11 @@
 //! `hudi_type = BLOB` field metadata, the same marker Java Hudi puts on a
 //! Spark `StructField`.
 
-use arrow_schema::{DataType, Fields};
+use arrow_array::ArrayRef;
+use arrow_schema::{DataType, Field, Fields};
+
+use crate::error::{CoreError, Result};
+use crate::schema::HUDI_TYPE_METADATA_KEY;
 
 /// Avro `logicalType` of a BLOB record.
 pub(crate) const BLOB_LOGICAL_TYPE: &str = "blob";
@@ -65,10 +69,122 @@ pub(crate) fn has_blob_shape(children: &Fields) -> bool {
 
 const REFERENCE_FIELDS: [&str; 4] = ["external_path", "offset", "length", "managed"];
 
+/// Whether a column is written as a BLOB: marked `hudi_type = BLOB`, or an unmarked
+/// struct with the BLOB layout and leaf types ([`has_blob_write_layout`]), which
+/// Java Hudi's Flink writer also takes as a BLOB.
+pub(crate) fn is_blob_column(field: &Field) -> bool {
+    let marked = field
+        .metadata()
+        .get(HUDI_TYPE_METADATA_KEY)
+        .is_some_and(|t| t == BLOB_TYPE_DESCRIPTOR);
+    marked || matches!(field.data_type(), DataType::Struct(c) if has_blob_write_layout(c))
+}
+
+/// Whether struct children are a BLOB with the leaf types Java Hudi's writers
+/// require: a string `type`, binary `data`, and a `reference` of a string
+/// `external_path`, long `offset` and `length`, and boolean `managed`.
+pub(crate) fn has_blob_write_layout(children: &Fields) -> bool {
+    let is_string =
+        |t: &DataType| matches!(t, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View);
+    if !has_blob_shape(children) || !is_string(children[0].data_type()) {
+        return false;
+    }
+    let DataType::Struct(reference) = children[2].data_type() else {
+        return false;
+    };
+    is_string(reference[0].data_type())
+        && reference[1].data_type() == &DataType::Int64
+        && reference[2].data_type() == &DataType::Int64
+        && reference[3].data_type() == &DataType::Boolean
+}
+
+/// Refuses a `type` other than `INLINE` or `OUT_OF_LINE` in the BLOB columns of
+/// `field`, at any nesting depth: Java Hudi stores `type` as an Avro enum, whose
+/// readers cannot decode another symbol.
+pub(crate) fn validate_blob_values(field: &Field, column: &ArrayRef) -> Result<()> {
+    use arrow_array::Array;
+    use arrow_array::cast::AsArray;
+    if is_blob_column(field) {
+        if !matches!(field.data_type(), DataType::Struct(c) if has_blob_write_layout(c)) {
+            return Err(invalid_blob(field));
+        }
+        let types = arrow_cast::cast(column.as_struct().column(0), &DataType::Utf8)?;
+        let types = types.as_string::<i32>();
+        let blobs = column.as_struct();
+        for row in 0..blobs.len() {
+            if blobs.is_valid(row)
+                && types.is_valid(row)
+                && !matches!(types.value(row), INLINE | OUT_OF_LINE)
+            {
+                return Err(CoreError::InvalidValue(format!(
+                    "BLOB column '{}' has type '{}' at row {row}; expected INLINE or OUT_OF_LINE",
+                    field.name(),
+                    types.value(row)
+                )));
+            }
+        }
+        return Ok(());
+    }
+    match field.data_type() {
+        DataType::Struct(children) => {
+            let column = column.as_struct();
+            for (child, array) in children.iter().zip(column.columns()) {
+                validate_blob_values(child, array)?;
+            }
+            Ok(())
+        }
+        DataType::List(item) => validate_blob_values(item, column.as_list::<i32>().values()),
+        DataType::LargeList(item) => validate_blob_values(item, column.as_list::<i64>().values()),
+        _ => Ok(()),
+    }
+}
+
+/// Java Hudi's BLOB record (`HoodieSchema.Blob`), with its keys in the order Java
+/// writes them.
+const BLOB_AVRO_RECORD: &str = concat!(
+    r#"{"type":"record","name":"blob","namespace":"","fields":["#,
+    r#"{"name":"type","type":{"type":"enum","name":"blob_storage_type","symbols":["INLINE","OUT_OF_LINE"]}},"#,
+    r#"{"name":"data","type":["null","bytes"],"default":null},"#,
+    r#"{"name":"reference","type":["null",{"type":"record","name":"reference","fields":["#,
+    r#"{"name":"external_path","type":"string"},"#,
+    r#"{"name":"offset","type":["null","long"]},"#,
+    r#"{"name":"length","type":["null","long"]},"#,
+    r#"{"name":"managed","type":"boolean"}]}],"default":null}],"#,
+    r#""logicalType":"blob"}"#
+);
+
+/// The Avro type of a BLOB column in a commit schema, as Java Hudi writes it.
+///
+/// Java validates a `blob` record against its canonical fields, including the
+/// names of the nested `blob_storage_type` enum and `reference` record in the
+/// null namespace, and silently drops the logical type when they differ. Those
+/// names can be defined once per schema, so the first BLOB column carries the
+/// definition and the rest refer to it by name, as Java's own schemas do.
+pub(crate) fn blob_avro_type_json(field: &Field, defined: &mut bool) -> Result<String> {
+    let DataType::Struct(children) = field.data_type() else {
+        return Err(invalid_blob(field));
+    };
+    if !has_blob_write_layout(children) {
+        return Err(invalid_blob(field));
+    }
+    if std::mem::replace(defined, true) {
+        return Ok(format!("\"{BLOB_LOGICAL_TYPE}\""));
+    }
+    Ok(BLOB_AVRO_RECORD.to_string())
+}
+
+fn invalid_blob(field: &Field) -> CoreError {
+    CoreError::Schema(format!(
+        "BLOB column '{}' must be a struct of type (string), data (binary) and reference \
+         (external_path string, offset and length long, managed boolean), got {}",
+        field.name(),
+        field.data_type()
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow_schema::Field;
 
     fn blob_children(data: DataType) -> Fields {
         let reference = Fields::from(vec![

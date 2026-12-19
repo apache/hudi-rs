@@ -794,6 +794,7 @@ pub(crate) fn max_records_per_file(table: &Table) -> usize {
 /// Unmapped Arrow types error out — silent `"string"` fallback corrupts Spark's
 /// TableSchemaResolver (Parquet types diverge from commit schema).
 pub(crate) fn arrow_schema_to_avro_json(schema: &arrow_schema::Schema) -> Result<String> {
+    let mut blob_defined = false;
     let fields: Vec<String> = schema
         .fields()
         .iter()
@@ -802,7 +803,11 @@ pub(crate) fn arrow_schema_to_avro_json(schema: &arrow_schema::Schema) -> Result
             ensure_legal_avro_name(f.name())?;
             // Field INDEX, not name: a name-derived path is not injective
             // (`a.b` and `a_b` collide), and Avro refuses a redefined record.
-            let avro_type = arrow_field_to_avro_type_json(f, &format!("hoodie_record_f{index}"))?;
+            let avro_type = arrow_field_to_avro_type_json(
+                f,
+                &format!("hoodie_record_f{index}"),
+                &mut blob_defined,
+            )?;
             let ty = if f.is_nullable() {
                 format!("[\"null\",{avro_type}]")
             } else {
@@ -843,8 +848,15 @@ fn ensure_legal_avro_name(name: &str) -> Result<()> {
 /// `path` makes every nested Avro record name unique: Avro forbids redefining
 /// a named type, so a fixed name breaks any schema with two structs — Java's
 /// `Schema.Parser` rejects the whole commit schema.
-fn arrow_field_to_avro_type_json(field: &arrow_schema::Field, path: &str) -> Result<String> {
+fn arrow_field_to_avro_type_json(
+    field: &arrow_schema::Field,
+    path: &str,
+    blob_defined: &mut bool,
+) -> Result<String> {
     use arrow_schema::DataType;
+    if crate::schema::blob::is_blob_column(field) {
+        return crate::schema::blob::blob_avro_type_json(field, blob_defined);
+    }
     if field.has_valid_extension_type::<parquet::variant::VariantType>() {
         return Ok(serde_json::json!({
             "type": "record",
@@ -899,7 +911,7 @@ fn arrow_field_to_avro_type_json(field: &arrow_schema::Field, path: &str) -> Res
             ))
         }
         DataType::List(field) | DataType::LargeList(field) | DataType::FixedSizeList(field, _) => {
-            let item = arrow_field_to_avro_type_json(field, &format!("{path}_item"))?;
+            let item = arrow_field_to_avro_type_json(field, &format!("{path}_item"), blob_defined)?;
             let item = if field.is_nullable() {
                 format!("[\"null\",{item}]")
             } else {
@@ -913,7 +925,8 @@ fn arrow_field_to_avro_type_json(field: &arrow_schema::Field, path: &str) -> Res
                 .enumerate()
                 .map(|(index, f)| {
                     ensure_legal_avro_name(f.name())?;
-                    let avro_type = arrow_field_to_avro_type_json(f, &format!("{path}f{index}"))?;
+                    let avro_type =
+                        arrow_field_to_avro_type_json(f, &format!("{path}f{index}"), blob_defined)?;
                     let ty = if f.is_nullable() {
                         format!("[\"null\",{avro_type}]")
                     } else {
@@ -1500,6 +1513,67 @@ mod tests {
             error.to_string().contains("legal Avro name"),
             "unexpected error: {error}"
         );
+    }
+
+    /// Java Hudi defines the BLOB record once per schema and refers to it by name
+    /// after that, so the definition must come first in document order wherever the
+    /// first BLOB sits, and an unmarked struct with the wrong leaf types stays a struct.
+    #[test]
+    fn test_arrow_schema_to_avro_json_defines_the_blob_record_once() {
+        let reference = vec![
+            Field::new("external_path", DataType::Utf8, true),
+            Field::new("offset", DataType::Int64, true),
+            Field::new("length", DataType::Int64, true),
+            Field::new("managed", DataType::Boolean, true),
+        ];
+        let blob = |reference: Vec<Field>| {
+            DataType::Struct(
+                vec![
+                    Field::new("type", DataType::Utf8, true),
+                    Field::new("data", DataType::Binary, true),
+                    Field::new("reference", DataType::Struct(reference.into()), true),
+                ]
+                .into(),
+            )
+        };
+        let mut int_managed = reference.clone();
+        int_managed[3] = Field::new("managed", DataType::Int32, true);
+        let schema = Schema::new(vec![
+            Field::new(
+                "attachment",
+                DataType::Struct(vec![Field::new("thumb", blob(reference.clone()), true)].into()),
+                true,
+            ),
+            Field::new("payload", blob(reference.clone()), true),
+            Field::new(
+                "frames",
+                DataType::List(Arc::new(Field::new(
+                    "element",
+                    blob(reference.clone()),
+                    true,
+                ))),
+                true,
+            ),
+            Field::new("plain", blob(int_managed), true),
+        ]);
+        let json = arrow_schema_to_avro_json(&schema).unwrap();
+        let definition = json.find(r#""logicalType":"blob""#).unwrap();
+        assert_eq!(json.matches(r#""logicalType":"blob""#).count(), 1, "{json}");
+        assert!(json.find(r#""thumb""#).unwrap() < definition, "{json}");
+        assert_eq!(json.matches(r#"["null","blob"]"#).count(), 2, "{json}");
+
+        let read_back = crate::schema::resolver::avro_json_to_arrow_schema(&json).unwrap();
+        let tag = |field: &Field| field.metadata().get("hudi_type").cloned();
+        let DataType::Struct(attachment) = read_back.field(0).data_type() else {
+            panic!("{read_back:?}")
+        };
+        assert_eq!(tag(&attachment[0]).as_deref(), Some("BLOB"));
+        assert_eq!(tag(read_back.field(1)).as_deref(), Some("BLOB"));
+        let DataType::List(frame) = read_back.field(2).data_type() else {
+            panic!("{read_back:?}")
+        };
+        assert_eq!(tag(frame).as_deref(), Some("BLOB"));
+        assert_eq!(tag(read_back.field(3)), None);
     }
 
     #[test]
