@@ -34,11 +34,13 @@ pub(crate) mod fs_view;
 mod listing;
 pub mod partition;
 pub(crate) mod validation;
+pub mod vector_search;
 
 pub use crate::config::read_options::{QueryType, ReadOptions};
 pub use crate::index::{HoodieKey, SimpleIndex};
 pub use crate::write::TableCreateBuilder;
 pub use crate::write::{AppendOptions, CompactionResult, UpsertOptions, WriteResult};
+pub use vector_search::{DistanceMetric, VectorSearch};
 
 use crate::Result;
 use crate::config::ConfigParser;

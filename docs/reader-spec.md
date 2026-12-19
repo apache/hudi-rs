@@ -392,3 +392,15 @@ Pass a `VariantScan` alongside `ReadOptions` in Rust, or register the DataFusion
 A column of the Hudi `VECTOR` logical type reads as an Arrow `FixedSizeList` of its dimension, with non-null `element` items of `Float32`, `Float64` or `Int8` (`FLOAT`, `DOUBLE`, `INT8`). The vector itself may be null. The field carries the metadata key `hudi_type` with the descriptor Spark uses, such as `VECTOR(128)` or `VECTOR(128, DOUBLE)`.
 
 COW and MOR reads decode Parquet base files, Avro and Parquet log blocks, and Lance base files to the same type. A `ReadOptions` filter on a vector column fails with an unsupported error; the DataFusion provider leaves such filters to DataFusion, which evaluates them after the scan.
+
+## Vector search
+
+`Table::vector_search` returns the `k` rows whose vectors are nearest to a query vector, with the results of Hudi Spark's `hudi_vector_search`. It reads a snapshot with the given `ReadOptions`, so their filters select the rows searched, skips rows whose vector is null, and computes each distance in `f64` after widening the elements:
+
+| Metric | Names | Distance |
+| --- | --- | --- |
+| Cosine (default) | `cosine` | `1 - a·b / (norm(a) * norm(b))` clamped to `[0, 2]`; `1` when either vector is zero |
+| L2 | `l2`, `euclidean` | `norm(a - b)` |
+| Dot product | `dot_product`, `inner_product` | `-(a·b)` |
+
+The result holds every column read except the vector column, plus `_hudi_distance`, nearest first with NaN distances last; rows of equal distance keep read order. A maximum distance leaves out farther rows and NaN distances; as in Spark, a NaN maximum keeps every row. An `INT8` column requires whole query values in `[-128, 127]`. The scan holds `k` rows besides the batch being read. Only vector (`FixedSizeList`) columns are searched; Spark also searches plain array columns.
