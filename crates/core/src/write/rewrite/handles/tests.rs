@@ -583,3 +583,50 @@ async fn test_invalid_input_cannot_publish_an_earlier_valid_batch() -> Result<()
     }
     Ok(())
 }
+
+/// A staged handle refuses a null element of a non-null vector rather than storing it.
+#[tokio::test]
+async fn test_create_handle_refuses_a_null_vector_element() -> Result<()> {
+    use arrow_array::{FixedSizeListArray, Float32Array};
+    use std::collections::HashMap;
+    let item = Arc::new(Field::new("item", DataType::Float32, true));
+    let vector = Field::new("v", DataType::FixedSizeList(item.clone(), 4), true).with_metadata(
+        HashMap::from([("hudi_type".to_string(), "VECTOR(4)".to_string())]),
+    );
+    let store = Arc::new(InMemory::new());
+    let mut handle = create(&store, FIRST)
+        .with_data_schema(Arc::new(Schema::new(vec![vector.clone()])))
+        .build()?;
+    let batch = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("_hoodie_record_key", DataType::Utf8, false),
+            vector,
+        ])),
+        vec![
+            Arc::new(StringArray::from(vec!["k0"])),
+            Arc::new(FixedSizeListArray::new(
+                item,
+                4,
+                Arc::new(Float32Array::from(vec![
+                    Some(1.0),
+                    None,
+                    Some(2.0),
+                    Some(3.0),
+                ])),
+                None,
+            )),
+        ],
+    )?;
+    let result = match handle.write(&batch).await {
+        Ok(()) => handle.close().await.map(|_| ()),
+        Err(e) => Err(e),
+    };
+    let error = result.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("VECTOR type does not support nullable elements (field: v)"),
+        "{error}"
+    );
+    Ok(())
+}

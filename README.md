@@ -68,6 +68,8 @@ bindings. It creates, writes, and reads Hudi tables from Rust and Python in a si
 | Metadata table    | File listings, column and partition stats, record-level index, kept up to date on every write and compacted as it grows (on by default) |
 | Base file formats | Parquet (read and write), Lance (read), HFile (metadata table)                                                  |
 | Variant columns   | Read, shredded or not, and append and upsert on version 9 tables; see the [reader spec](docs/reader-spec.md#variant-columns) and [writer spec](docs/writer-spec.md#variant-writes) |
+| Vector columns    | Read and write as Arrow `FixedSizeList` (`FLOAT`, `DOUBLE`, `INT8`); see the [reader spec](docs/reader-spec.md#vector-columns) and [writer spec](docs/writer-spec.md#vector-writes) |
+| Vector search     | Brute-force k-nearest-neighbor search by cosine, L2 or dot-product distance, single or batched queries; see the [reader spec](docs/reader-spec.md#vector-search) |
 | Storage           | Local file system, Amazon S3, Azure Blob Storage, Google Cloud Storage                                          |
 | APIs              | Rust and Python (read and write); C++ and a C ABI (`hudi-ffi`) for file-slice reads                              |
 | Query engines     | [Apache DataFusion](#apache-datafusion) (`datafusion` feature in Rust, included in Python); see [Other Integrations](#other-integrations) |

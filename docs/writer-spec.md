@@ -34,6 +34,20 @@ The Java writer keeps log blocks unshredded and shreds base files at compaction.
 Shredding targets apply to one write. Native compaction, deletes that rewrite base files,
 and later upserts without targets write the affected file groups unshredded.
 
+# Vector writes
+
+Write a VECTOR column as an Arrow `FixedSizeList`, `List` or `LargeList` of `Float32`,
+`Float64` or `Int8` whose field metadata sets `hudi_type` to the descriptor Spark uses, such
+as `VECTOR(128)` or `VECTOR(128, DOUBLE)`; every row of a `List` must have the dimension.
+Once a table has a vector column, an untagged list of the same name is written as that
+vector. A vector may be null, but its elements may not, and the
+list size and element type must match the descriptor. Vector columns are top-level only.
+
+The commit schema declares each vector as Java does, an Avro `fixed` named like
+`vector_float_128` with the `vector` logical type. Base files and Parquet log blocks store it
+as a `FIXED_LEN_BYTE_ARRAY` of little-endian elements and list the vector columns in the
+`hoodie.vector.columns` footer entry. Column statistics skip vector columns.
+
 # Staged file-group write handles
 
 Write handles stage files for engines that plan and commit Hudi writes. Each handle stages at most one file at an externally managed
