@@ -167,6 +167,8 @@ pub(crate) struct MetadataSnapshot {
     table: Table,
     valid_instants: HashSet<String>,
     files: HashMap<String, FilesPartitionRecord>,
+    /// The `column_stats` the plans of this snapshot have looked up.
+    column_stats: crate::write::metadata::ColumnStatsLookups,
 }
 
 /// What a plan reads through the metadata table: the snapshot, and the
@@ -418,6 +420,7 @@ impl Table {
             table: mdt,
             valid_instants,
             files,
+            column_stats: Default::default(),
         });
         if whole_table {
             let replaced = self
@@ -1555,6 +1558,7 @@ impl Table {
                 valid_instants: &snapshot.valid_instants,
                 files: &snapshot.files,
                 column_stats: column_stats.as_ref(),
+                looked_up_column_stats: &snapshot.column_stats,
             }
         });
 
@@ -6407,10 +6411,10 @@ mod tests {
     }
 
     /// A later pruning plan of the snapshot whose filters cannot prune
-    /// partitions does not open the metadata table or read the `files`
-    /// partition again.
+    /// partitions reads nothing from the metadata table: not the `files`
+    /// partition, and not the `column_stats` an earlier plan looked up.
     #[tokio::test]
-    async fn a_later_pruning_plan_does_not_reread_the_files_partition() -> Result<()> {
+    async fn a_later_pruning_plan_does_not_reread_the_metadata_table() -> Result<()> {
         use crate::storage::recording::record_storage_requests;
 
         let base_uri = SampleTable::V9TxnsSimpleMeta.path_to_cow_fresh();
@@ -6424,8 +6428,7 @@ mod tests {
         assert!(
             !requests
                 .iter()
-                .any(|r| r.path.contains("/.hoodie/metadata/files/")
-                    || r.path.ends_with("/.hoodie/metadata/.hoodie/timeline")),
+                .any(|r| r.path.contains("/.hoodie/metadata/")),
             "{requests:#?}"
         );
         let fresh = Table::new(&base_uri)
@@ -6734,6 +6737,7 @@ mod tests {
                         valid_instants: &valid_instants,
                         files: &files,
                         column_stats: None,
+                        looked_up_column_stats: &Default::default(),
                     }),
                     None,
                 )
