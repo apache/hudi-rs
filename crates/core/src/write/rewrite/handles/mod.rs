@@ -386,8 +386,9 @@ impl CreateHandle {
         &self.staged.path
     }
 
-    /// Create the CREATE marker for [`Self::path`] before the first write, as
-    /// Flink's handles do with `WriteMarkers#createIfNotExists`.
+    /// Create the CREATE marker for [`Self::path`], as Flink's handles do with
+    /// `WriteMarkers#createIfNotExists`. Await the returned future before the
+    /// first [`Self::write`].
     pub fn create_marker(&self) -> impl Future<Output = Result<()>> + Send + 'static {
         self.staged.create_marker(MarkerIoType::Create)
     }
@@ -535,8 +536,9 @@ impl MergeHandle {
         &self.staged.path
     }
 
-    /// Create the MERGE marker for [`Self::path`] before the first write, as
-    /// Flink's handles do with `WriteMarkers#createIfNotExists`.
+    /// Create the MERGE marker for [`Self::path`], as Flink's handles do with
+    /// `WriteMarkers#createIfNotExists`. Await the returned future before the
+    /// first [`Self::write`].
     pub fn create_marker(&self) -> impl Future<Output = Result<()>> + Send + 'static {
         self.staged.create_marker(MarkerIoType::Merge)
     }

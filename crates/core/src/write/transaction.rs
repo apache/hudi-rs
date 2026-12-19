@@ -279,7 +279,7 @@ async fn rollback_and_fence_metadata_commit(table: &Table, instant: &str) -> Res
 /// instant is still inflight, and every file group it writes is still at the
 /// base file it was merged from and not retired by a completed replacecommit,
 /// a narrower check than Java's OCC conflict resolution. A partition with no
-/// merge is not listed; see `file_groups_written_since`. On a refusal of an
+/// merge is checked through `committed_file_ids`. On a refusal of an
 /// instant that has not completed, what this commit wrote to the metadata
 /// table is rolled back.
 pub(crate) async fn ensure_committable(
@@ -315,26 +315,33 @@ async fn ensure_no_conflict(
         .filter(|stat| stat.prev_base_file.is_some())
         .map(partition_of)
         .collect();
-    let (latest, written, replaced) = futures::try_join!(
+    let mut created: BTreeMap<&str, HashSet<&str>> = BTreeMap::new();
+    for stat in stats.iter().filter(|s| !listed.contains(partition_of(s))) {
+        created
+            .entry(partition_of(stat))
+            .or_default()
+            .insert(stat.file_id.as_deref().unwrap_or_default());
+    }
+    let (latest, existing, replaced) = futures::try_join!(
         latest_completed_base_files(storage, timeline, stats, &listed),
-        file_groups_written_since(table, timeline, instant, stats, &listed),
+        committed_file_ids(table, timeline, &created),
         replaced_file_groups(table, timeline)
     )?;
     for stat in stats {
         let partition = partition_of(stat);
         let file_id = stat.file_id.as_deref().unwrap_or_default();
-        let group = FileGroup::new(file_id.to_string(), partition.to_string());
-        if replaced.contains(&group) {
+        if replaced.contains(&FileGroup::new(file_id.to_string(), partition.to_string())) {
             return Err(CoreError::Write(format!(
                 "cannot commit {instant}: it conflicts with a later commit: a replacecommit \
                  retired file group '{file_id}' in partition '{partition}'"
             )));
         }
         if !listed.contains(partition) {
-            if let Some(other) = written.get(&group) {
+            if let Some(other) = existing.get(&(partition, file_id)) {
                 return Err(CoreError::Write(format!(
-                    "cannot commit {instant}: it conflicts with a later commit: {other} \
-                     wrote new file group '{file_id}' in partition '{partition}'"
+                    "cannot commit {instant}: it conflicts with commit {other}, which also \
+                     wrote file group '{file_id}' in partition '{partition}' that this commit \
+                     creates"
                 )));
             }
             continue;
@@ -356,56 +363,103 @@ fn partition_of(stat: &HoodieWriteStat) -> &str {
     stat.partition_path.as_deref().unwrap_or_default()
 }
 
-/// For partitions that are not `listed`, which hold only new file groups, the
-/// file groups that commits completed after `instant` started wrote, with the
-/// instant of each. As Java's OCC, this does not list the partitions.
-async fn file_groups_written_since(
+/// The file IDs of committed base files in the partitions where a staged
+/// commit only creates file groups, with the instant that wrote each, as of
+/// the completed instants in `known`. Shared by a table handle's clones.
+#[derive(Debug, Default)]
+pub(crate) struct CommittedFileIds {
+    known: HashSet<String>,
+    partitions: HashMap<String, HashMap<String, String>>,
+}
+
+/// Which of the file groups `created` names already have a committed base
+/// file, with the instant that wrote it. A partition is listed once per table
+/// handle; later calls read only the commits completed since, and list again
+/// after any other completed action or a completed instant leaving the
+/// timeline, either of which can remove files.
+async fn committed_file_ids<'a>(
     table: &Table,
     timeline: &[FileMetadata],
-    instant: &str,
-    stats: &[HoodieWriteStat],
-    listed: &BTreeSet<&str>,
-) -> Result<HashMap<FileGroup, String>> {
-    if stats.iter().all(|stat| listed.contains(partition_of(stat))) {
+    created: &BTreeMap<&'a str, HashSet<&'a str>>,
+) -> Result<HashMap<(&'a str, &'a str), String>> {
+    if created.is_empty() {
         return Ok(HashMap::new());
     }
-    let since: Vec<Instant> = timeline
+    let shared = &table.committed_file_ids;
+    let taken = shared.lock().unwrap_or_else(|p| p.into_inner()).take();
+    let mut cache = taken.unwrap_or_default();
+    let completed: Vec<Instant> = timeline
         .iter()
         .filter_map(|file| file.name.parse::<Instant>().ok())
-        .filter(|parsed| {
-            matches!(parsed.action, Action::Commit | Action::ReplaceCommit)
-                && parsed.state == State::Completed
-                && parsed.timestamp != instant
-                && parsed
-                    .completion_timestamp
-                    .as_deref()
-                    .is_none_or(|completed| completed > instant)
-        })
+        .filter(|parsed| parsed.state == State::Completed)
         .collect();
-    let reads: Vec<_> = since
+    let timestamps: HashSet<&str> = completed.iter().map(|i| i.timestamp.as_str()).collect();
+    let new: Vec<&Instant> = completed
         .iter()
-        .map(|other| async move {
-            let metadata = table.timeline.get_instant_metadata(other).await?;
-            let metadata = HoodieCommitMetadata::from_json_map(&metadata)?;
-            Ok::<_, CoreError>((other.timestamp.clone(), metadata))
-        })
+        .filter(|parsed| !cache.known.contains(&parsed.timestamp))
         .collect();
-    let metadata: Vec<_> = futures::stream::iter(reads)
-        .buffer_unordered(write_task_parallelism(table))
-        .try_collect()
-        .await?;
-    let mut written = HashMap::new();
-    for (other, metadata) in metadata {
-        for (partition, stat) in metadata.iter_write_stats() {
-            if let Some(file_id) = &stat.file_id {
-                written.insert(
-                    FileGroup::new(file_id.clone(), partition.clone()),
-                    other.clone(),
-                );
+    if cache
+        .known
+        .iter()
+        .any(|known| !timestamps.contains(known.as_str()))
+        || new
+            .iter()
+            .any(|parsed| !matches!(parsed.action, Action::Commit | Action::ReplaceCommit))
+    {
+        cache.partitions.clear();
+    }
+    if !cache.partitions.is_empty() {
+        let reads: Vec<_> = new
+            .iter()
+            .map(|other| async move {
+                let metadata = table.timeline.get_instant_metadata(other).await?;
+                let metadata = HoodieCommitMetadata::from_json_map(&metadata)?;
+                Ok::<_, CoreError>((other.timestamp.clone(), metadata))
+            })
+            .collect();
+        let metadata: Vec<_> = futures::stream::iter(reads)
+            .buffer_unordered(write_task_parallelism(table))
+            .try_collect()
+            .await?;
+        for (other, metadata) in metadata {
+            for (partition, stat) in metadata.iter_write_stats() {
+                if let (Some(ids), Some(file_id)) =
+                    (cache.partitions.get_mut(partition), &stat.file_id)
+                {
+                    ids.entry(file_id.clone()).or_insert_with(|| other.clone());
+                }
             }
         }
     }
-    Ok(written)
+    cache.known = completed.into_iter().map(|i| i.timestamp).collect();
+    let storage = table.file_system_view.storage.as_ref();
+    let committed = super::metadata::CommittedInstants::from_files(timeline);
+    for &partition in created.keys() {
+        if cache.partitions.contains_key(partition) {
+            continue;
+        }
+        let mut ids = HashMap::new();
+        for file in storage.list_files(Some(partition)).await? {
+            if let Ok(base) = file.name.parse::<BaseFile>()
+                && !file.name.starts_with('.')
+                && committed.is_committed(&base.commit_timestamp)
+            {
+                ids.entry(base.file_id).or_insert(base.commit_timestamp);
+            }
+        }
+        cache.partitions.insert(partition.to_string(), ids);
+    }
+    let mut existing = HashMap::new();
+    for (&partition, file_ids) in created {
+        let ids = &cache.partitions[partition];
+        for &file_id in file_ids {
+            if let Some(other) = ids.get(file_id) {
+                existing.insert((partition, file_id), other.clone());
+            }
+        }
+    }
+    *shared.lock().unwrap_or_else(|p| p.into_inner()) = Some(cache);
+    Ok(existing)
 }
 
 /// File groups the completed replacecommits in `timeline` retired.

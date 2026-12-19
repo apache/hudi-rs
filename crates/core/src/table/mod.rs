@@ -127,6 +127,9 @@ pub struct Table {
     pub(crate) completed_writes_before_listing: Option<u64>,
     /// The [`WriteScope`] of the write verb running on this handle, if any.
     write_scope: std::sync::Weak<()>,
+    /// What staged commits on this handle have learned of committed file IDs.
+    pub(crate) committed_file_ids:
+        Arc<std::sync::Mutex<Option<crate::write::transaction::CommittedFileIds>>>,
 }
 
 /// One listing of a metadata table partition, taken at most once: its files,
@@ -200,6 +203,7 @@ impl Clone for Table {
             cached_metadata_partition_files: self.cached_metadata_partition_files.clone(),
             completed_writes_before_listing: self.completed_writes_before_listing,
             write_scope: self.write_scope.clone(),
+            committed_file_ids: self.committed_file_ids.clone(),
         }
     }
 }

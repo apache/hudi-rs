@@ -483,7 +483,7 @@ async fn test_commit_overlapping_merge_conflicts_stays_inflight() {
                 .await
                 .unwrap_err();
             assert!(
-                error.to_string().contains("conflicts with a later commit"),
+                error.to_string().contains("conflicts with"),
                 "{ctx}: {error}"
             );
             assert_eq!(
@@ -505,11 +505,12 @@ async fn test_commit_overlapping_merge_conflicts_stays_inflight() {
     }
 }
 
-/// An insert-only commit into a partition of many files does not list it, and
-/// still refuses a new file group that a commit completed after it started
-/// also wrote; a merge into that partition lists it.
+/// Insert-only commits into a partition of many files list it once per table
+/// handle, and refuse a new file group whose ID a commit completed before or
+/// after the instant started already wrote, which would hide that group's
+/// rows; a merge into the partition lists it.
 #[tokio::test]
-async fn test_commit_insert_only_does_not_list_partition() {
+async fn test_commit_insert_only_lists_partition_once() {
     use crate::storage::counting::CountingObjectStore;
     use crate::table::builder::TableBuilder;
     use object_store::local::LocalFileSystem;
@@ -519,9 +520,9 @@ async fn test_commit_insert_only_does_not_list_partition() {
         let dir = tempfile::tempdir().unwrap();
         let mut table = create_table(dir.path(), metadata).await;
         let base = commit_base(&mut table).await;
-        for n in 1..=4 {
+        for (n, key) in ["x1", "x2", "x3"].into_iter().enumerate() {
             let instant = table.start_commit().await.unwrap();
-            let status = stage(&table, &instant, "sf", &format!("group-{n}"), &[("x", n)]).await;
+            let status = stage(&table, &instant, "sf", &format!("group-x{n}"), &[(key, 0)]).await;
             table
                 .commit(&instant, vec![status], &schema())
                 .await
@@ -538,6 +539,14 @@ async fn test_commit_insert_only_does_not_list_partition() {
                 .iter()
                 .any(|prefix| !prefix.contains(".hoodie") && prefix.ends_with("city=sf"))
         };
+        let refused = |error: crate::error::CoreError, file_id: &str| {
+            let error = error.to_string();
+            assert!(
+                error.contains(&format!("file group '{file_id}'"))
+                    && error.contains("that this commit creates"),
+                "{ctx}: {error}"
+            );
+        };
 
         let first = table.start_commit().await.unwrap();
         let second = table.start_commit().await.unwrap();
@@ -548,20 +557,62 @@ async fn test_commit_insert_only_does_not_list_partition() {
             .commit(&first, vec![first_status], &schema())
             .await
             .unwrap();
+        assert!(lists_partition(from), "{ctx}");
+
+        let from = counts.listed_prefixes().len();
         let error = table
             .commit(&second, vec![second_status], &schema())
             .await
             .unwrap_err();
-        assert!(
-            error.to_string().contains("conflicts with a later commit"),
-            "{ctx}: {error}"
-        );
+        refused(error, "group-new");
+        let reuse = table.start_commit().await.unwrap();
+        let status = stage(&table, &reuse, "sf", "group-0", &[("e", 5)]).await;
+        let error = table
+            .commit(&reuse, vec![status], &schema())
+            .await
+            .unwrap_err();
+        refused(error, "group-0");
+        let fresh = table.start_commit().await.unwrap();
+        let status = stage(&table, &fresh, "sf", "group-fresh", &[("f", 6)]).await;
+        table.commit(&fresh, vec![status], &schema()).await.unwrap();
         assert!(!lists_partition(from), "{ctx}");
+        assert_eq!(
+            rows(dir.path()).await,
+            expected(&[
+                ("a", 1),
+                ("b", 2),
+                ("c", 3),
+                ("f", 6),
+                ("x1", 0),
+                ("x2", 0),
+                ("x3", 0)
+            ]),
+            "{ctx}"
+        );
 
-        let third = table.start_commit().await.unwrap();
-        let status = merge(&table, &third, "sf", &base, &[("a", 10)]).await;
+        let merged = table.start_commit().await.unwrap();
+        let status = merge(&table, &merged, "sf", &base, &[("a", 10)]).await;
         let from = counts.listed_prefixes().len();
-        table.commit(&third, vec![status], &schema()).await.unwrap();
+        table
+            .commit(&merged, vec![status], &schema())
+            .await
+            .unwrap();
+        assert!(lists_partition(from), "{ctx}");
+
+        // Another handle's write rolls back the pending instants, which can
+        // remove files, so the next insert-only commit lists again.
+        let rows = RecordBatch::try_from_iter([
+            ("id", Arc::new(StringArray::from(vec!["n"])) as ArrayRef),
+            ("city", Arc::new(StringArray::from(vec!["nyc"])) as ArrayRef),
+            ("value", Arc::new(Int64Array::from(vec![7])) as ArrayRef),
+        ])
+        .unwrap();
+        let mut other = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+        other.dynamic_partition_overwrite([rows]).await.unwrap();
+        let last = table.start_commit().await.unwrap();
+        let status = stage(&table, &last, "sf", "group-last", &[("g", 8)]).await;
+        let from = counts.listed_prefixes().len();
+        table.commit(&last, vec![status], &schema()).await.unwrap();
         assert!(lists_partition(from), "{ctx}");
     }
 }
