@@ -222,6 +222,7 @@ pub(crate) fn normalize_write_batch(
             ));
         }
         variant::validate(field, column)?;
+        crate::schema::blob::validate_blob_values(field, column)?;
     }
     let read_back = crate::schema::resolver::avro_json_to_arrow_schema(
         &append::arrow_schema_to_avro_json(&source)?,

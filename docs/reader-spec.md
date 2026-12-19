@@ -386,3 +386,9 @@ Out of scope for this version: writer APIs, internal architecture (timeline pars
 COW and MOR reads reconstruct shredded values as Arrow `arrow.parquet.variant` structs and preserve the distinction between SQL null and Variant null.
 
 Pass a `VariantScan` alongside `ReadOptions` in Rust, or register the DataFusion functions to query paths such as `variant_get_int64(v, 'price')`. Missing paths and failed casts return SQL null. MOR predicates evaluate the winning rows.
+
+## Blob columns
+
+A column of the Hudi BLOB logical type reads as its struct of `type` (`INLINE` or `OUT_OF_LINE`), `data` and `reference` (`external_path`, `offset`, `length`, `managed`). When the table schema declares it, the field carries the metadata `hudi_type = BLOB`; Parquet and Lance do not mark the column, so a schema taken from a base file rather than the table may lack it. Reading the column never fetches out-of-line bytes.
+
+`Table::read_blob` (Python `HudiTable.read_blob`) returns each row's bytes as a `LargeBinary` array, with the semantics of Java Hudi's `read_blob()`: inline rows return `data`; out-of-line rows read `length` bytes at `offset` of `external_path`, or the whole file when both are null. A path with a URI scheme is read as given and any path without a leading `/` relative to the table base path, which it may not leave. Two differences from Java: a leading `/` resolves on the table's storage rather than a Hadoop default file system, and overlapping ranges are read rather than refused. A file's whole-file rows share one read and its ranges are read in runs at most 4 KiB apart. Malformed rows fail the call.

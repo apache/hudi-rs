@@ -747,6 +747,21 @@ impl HudiTable {
         .map(|b| b.unbind())
     }
 
+    fn read_blob(&self, blobs: &Bound<'_, PyAny>, py: Python) -> PyResult<Py<PyAny>> {
+        // A table column arrives as a ChunkedArray; the read takes one array.
+        let blobs = if blobs.hasattr(intern!(py, "combine_chunks"))? {
+            blobs.call_method0(intern!(py, "combine_chunks"))?
+        } else {
+            blobs.clone()
+        };
+        let blobs = make_array(ArrayData::from_pyarrow_bound(&blobs)?);
+        let bytes = py.detach(|| {
+            rt().block_on(self.inner.read_blob(blobs.as_ref()))
+                .map_err(PythonError::from)
+        })?;
+        bytes.to_data().to_pyarrow(py).map(|b| b.unbind())
+    }
+
     fn get_partition_schema(&self, py: Python) -> PyResult<Py<PyAny>> {
         py.detach(|| {
             rt().block_on(self.inner.get_partition_schema())
