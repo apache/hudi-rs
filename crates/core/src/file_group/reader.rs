@@ -591,7 +591,52 @@ impl FileGroupReader {
                     "Failed to read base file schema '{base_file_path}': {e:?}"
                 ))
             })?;
-        Ok(stream.schema().clone())
+        let schema = stream.schema().as_ref().clone();
+        Ok(Arc::new(crate::schema::vector::tag_vector_columns(schema)))
+    }
+
+    /// Rebuild the Variant and vector columns of a version 1 result, which carries their
+    /// storage types. Without a table schema, the vector types come from the
+    /// `hoodie.vector.columns` footer entry the base file's schema carries into the result.
+    fn restore_logical_types(
+        &self,
+        merged: RecordBatch,
+        options: &ReadOptions,
+    ) -> Result<RecordBatch> {
+        let target = match &self.data_schema_override {
+            Some(_) => self.stream_target_schema(
+                Some(&merged.schema()),
+                &self.read_projection(options)?,
+                None,
+            ),
+            None => Some(crate::schema::vector::tag_vector_columns(
+                merged.schema().as_ref().clone(),
+            )),
+        };
+        match target {
+            Some(target) if self.version_one_rebuilds(&merged.schema(), &target) => {
+                crate::schema::batch_evolution::project_batch_to_schema(&merged, &Arc::new(target))
+            }
+            _ => Ok(merged),
+        }
+    }
+
+    /// Whether a version 1 result must be rebuilt to `target`. Unlike
+    /// [`crate::schema::needs_logical_rebuild`], a Variant column alone does not count:
+    /// version 1 returns Variants in their storage layout unless a Variant scan needs the
+    /// logical values, while a vector is always rebuilt.
+    fn version_one_rebuilds(
+        &self,
+        merged: &arrow_schema::Schema,
+        target: &arrow_schema::Schema,
+    ) -> bool {
+        self.variant_scan.scalar.is_some()
+            || !self.variant_scan.predicates.is_empty()
+            || target.fields().iter().any(|field| {
+                merged.field_with_name(field.name()).is_ok_and(|source| {
+                    crate::schema::vector::is_vector_decode(source.data_type(), field)
+                })
+            })
     }
 
     /// The schema a streamed base-file batch must be reconciled to, or `None`
@@ -1187,18 +1232,13 @@ impl FileGroupReader {
             apply_commit_time_filter(&self.hudi_configs, merged)?
         };
 
-        // The v1 merger rebuilds its output fields from their storage types, dropping
-        // the Variant extension. Restore the table's declared layout before extraction.
-        let merged = if !use_v2
-            && (self.variant_scan.scalar.is_some() || !self.variant_scan.predicates.is_empty())
-            && let Some(target) = self.stream_target_schema(
-                Some(&merged.schema()),
-                &self.read_projection(&options)?,
-                None,
-            ) {
-            crate::schema::batch_evolution::project_batch_to_schema(&merged, &Arc::new(target))?
-        } else {
+        // Version 1 returns fields in their storage types, which drops the Variant
+        // extension and leaves a vector as its stored bytes. Restore the table's
+        // declared layout before extraction.
+        let merged = if use_v2 {
             merged
+        } else {
+            self.restore_logical_types(merged, &options)?
         };
         let batch = apply_eager_options(&options, &self.variant_scan.predicates, merged)?;
         match &self.variant_scan.scalar {
@@ -1623,13 +1663,17 @@ impl FileGroupReader {
             if let Some(cols) = &read_projection {
                 read_options = read_options.with_projection(cols.clone());
             }
-            *target_slot.lock().unwrap_or_else(|p| p.into_inner()) = self
-                .stream_target_schema(None, &read_projection, physical_variant)
-                .map(Arc::new);
-            reader
+            let stream = reader
                 .read_stream(&path, read_options)
                 .map_err(|e| ReadFileSliceError(format!("Failed to read path {path}: {e:?}")))
-                .await?
+                .await?;
+            // Without a table schema, the vector types come from the footer entry the
+            // stream schema carries.
+            let tagged =
+                crate::schema::vector::tag_vector_columns(stream.schema().as_ref().clone());
+            *target_slot.lock().unwrap_or_else(|p| p.into_inner()) =
+                (tagged.fields() != stream.schema().fields()).then(|| Arc::new(tagged));
+            stream
         };
         let target_schema = Arc::new(target_slot.lock().unwrap_or_else(|p| p.into_inner()).take());
 
@@ -3822,6 +3866,78 @@ mod tests {
             .collect();
         rows.sort();
         Ok(rows)
+    }
+
+    /// Without a table schema, version 1 takes vector types from the schema its own read
+    /// returns, so a base file with a fixed-size column that is not a vector costs no
+    /// request beyond the read itself.
+    #[tokio::test]
+    async fn a_paths_only_version_one_read_opens_the_base_file_once() -> Result<()> {
+        use crate::storage::counting::CountingObjectStore;
+        use arrow_array::FixedSizeBinaryArray;
+
+        let dir = tempfile::tempdir()?;
+        let props = PathBuf::from(".hoodie").join("hoodie.properties");
+        std::fs::create_dir(dir.path().join(".hoodie"))?;
+        std::fs::copy(
+            PathBuf::from(
+                hudi_test::QuickstartTripsTable::MorPartialUpdateEventTime.path_to_mor_avro(),
+            )
+            .join(&props),
+            dir.path().join(&props),
+        )?;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(MetaField::RecordKey.as_ref(), DataType::Utf8, false),
+            Field::new("fixed", DataType::FixedSizeBinary(4), false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from(vec!["k0", "k1"])),
+                Arc::new(FixedSizeBinaryArray::try_from_iter(
+                    [[1_u8, 2, 3, 4], [5, 6, 7, 8]].into_iter(),
+                )?),
+            ],
+        )?;
+        let file = std::fs::File::create(dir.path().join(POSITIONED_BASE_FILE))?;
+        let mut writer = parquet::arrow::ArrowWriter::try_new(file, schema.clone(), None)?;
+        writer.write(&batch)?;
+        writer.close()?;
+
+        let base_url = Url::from_directory_path(dir.path()).unwrap();
+        let mut requests = Vec::new();
+        for table_schema in [None, Some(schema.clone())] {
+            let (storage, counts) = CountingObjectStore::local_storage(base_url.clone());
+            let mut reader = FileGroupReader::new_with_overrides(
+                Some(&storage),
+                Arc::new(HudiConfigs::new([(
+                    HudiTableConfig::BasePath.as_ref(),
+                    base_url.to_string(),
+                )])),
+                HashMap::from([(
+                    HudiReadConfig::FileGroupReaderVersion.as_ref().to_string(),
+                    "1".to_string(),
+                )]),
+                HashMap::new(),
+            )?;
+            if let Some(table_schema) = table_schema {
+                reader = reader.with_data_schema(table_schema);
+            }
+            let read = reader
+                .read_file_slice_from_paths(
+                    POSITIONED_BASE_FILE,
+                    Vec::<&str>::new(),
+                    &ReadOptions::new(),
+                )
+                .await?;
+            assert_eq!(read.column(1).as_ref(), batch.column(1).as_ref());
+            requests.push(counts.requests_to(POSITIONED_BASE_FILE));
+        }
+        assert_eq!(
+            requests[0], requests[1],
+            "paths only vs with a table schema"
+        );
+        Ok(())
     }
 
     /// A merge by record key reads the base file's key column along with the

@@ -747,7 +747,7 @@ impl HudiDataSource {
     /// [`HudiScanExec`].
     ///
     /// Routing matrix:
-    /// - Variant columns at any nesting depth → `HudiScanExec` (schema handling),
+    /// - Variant or vector columns at any nesting depth → `HudiScanExec` (schema handling),
     ///   decided by [`Self::use_parquet_source_without_file_slices`]
     /// - Parquet COW → `ParquetSource`
     /// - Parquet MOR read-optimized → `ParquetSource`
@@ -872,9 +872,10 @@ impl HudiDataSource {
 
     fn is_supported_operand(schema: &Schema, expr: &Expr) -> bool {
         match expr {
-            Expr::Column(col) => schema
-                .column_with_name(&col.name)
-                .is_some_and(|(_, f)| !hudi_core::schema::variant::contains_variant(f)),
+            Expr::Column(col) => schema.column_with_name(&col.name).is_some_and(|(_, f)| {
+                !hudi_core::schema::variant::contains_variant(f)
+                    && !hudi_core::schema::vector::contains_vector(f)
+            }),
             Expr::Literal(..) => true,
             _ => false,
         }
@@ -1001,13 +1002,12 @@ impl HudiDataSource {
         read_options: &ReadOptions,
     ) -> Result<Option<bool>> {
         // The native Parquet schema adapter can discard typed_value before Hudi
-        // can reject or reconstruct a shredded Variant.
-        if self
-            .schema
-            .fields()
-            .iter()
-            .any(|f| hudi_core::schema::variant::contains_variant(f))
-        {
+        // can reject or reconstruct a shredded Variant, and cannot decode a
+        // vector's packed bytes.
+        if self.schema.fields().iter().any(|f| {
+            hudi_core::schema::variant::contains_variant(f)
+                || hudi_core::schema::vector::contains_vector(f)
+        }) {
             return Ok(Some(false));
         }
         if self.table.is_mor()

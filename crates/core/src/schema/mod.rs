@@ -19,7 +19,7 @@
 use crate::error::{CoreError, Result};
 use crate::metadata::meta_field::MetaField;
 use crate::schema::resolver::sanitize_avro_schema_str;
-use arrow_schema::{Schema, SchemaRef};
+use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use serde_json::Value;
 
 pub(crate) mod avro_names;
@@ -32,6 +32,17 @@ pub(crate) mod history;
 pub mod parquet_list_norm;
 pub mod resolver;
 pub mod variant;
+pub mod vector;
+
+/// Arrow field metadata key naming a Hudi custom logical type, with the descriptor Spark
+/// carries in its `StructField` metadata, such as `VECTOR(128)`.
+pub(crate) const HUDI_TYPE_METADATA_KEY: &str = "hudi_type";
+
+/// Whether a column stored as `source` must be rebuilt to read as `target`: a Variant, whose
+/// storage type drops its extension, or a vector held as its stored bytes.
+pub(crate) fn needs_logical_rebuild(source: &DataType, target: &Field) -> bool {
+    variant::contains_variant(target) || vector::is_vector_decode(source, target)
+}
 
 pub fn prepend_meta_fields(schema: SchemaRef) -> Result<Schema> {
     let meta_field_schema = MetaField::schema();
