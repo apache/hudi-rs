@@ -292,13 +292,14 @@ impl BaseFileReader for LanceBaseFileReader {
                     .await;
             }
 
-            let (reader, _) = self
+            let (reader, metadata) = self
                 .open_file_reader_with_metadata(
                     relative_path,
                     options.projection.as_deref(),
                     options.known_file_size,
                 )
                 .await?;
+            let restore_nulls = drops_struct_nulls(&metadata);
 
             let batch_size = options
                 .batch_size
@@ -328,7 +329,14 @@ impl BaseFileReader for LanceBaseFileReader {
             let arrow_schema = lance_stream.schema().clone();
 
             let mapped_stream = lance_stream
-                .map(|result| result.map_err(StorageError::from))
+                .map(move |result| {
+                    let batch = result.map_err(StorageError::from)?;
+                    if restore_nulls {
+                        restore_struct_nulls(batch)
+                    } else {
+                        Ok(batch)
+                    }
+                })
                 .boxed();
 
             Ok(BaseFileStream::new(arrow_schema, mapped_stream))
@@ -387,15 +395,135 @@ impl BaseFileReader for LanceBaseFileReader {
     }
 }
 
+/// Whether the file stores no struct validity: a Lance 2.0 file returns a null
+/// struct as a valid one whose children are all null. Later versions keep it.
+fn drops_struct_nulls(metadata: &CachedFileMetadata) -> bool {
+    metadata.version == lance_file::version::ConcreteFileVersion::V2_0
+}
+
+/// Marks a row of a nullable struct null wherever all of its children are null,
+/// restoring the struct nulls a Lance 2.0 file cannot store, in structs nested in
+/// structs too. A BLOB written by Java Hudi relies on this: an `INLINE` row's null
+/// `reference` would otherwise read as a reference with a null, non-nullable
+/// `external_path`. A non-nullable struct is left valid.
+fn restore_struct_nulls(batch: RecordBatch) -> std::result::Result<RecordBatch, StorageError> {
+    use arrow_array::{Array, ArrayRef, StructArray};
+    use arrow_buffer::{BooleanBuffer, NullBuffer};
+    use arrow_schema::{ArrowError, DataType, Field};
+    fn restore(field: &Field, array: &ArrayRef) -> std::result::Result<ArrayRef, ArrowError> {
+        let (DataType::Struct(fields), Some(structs)) = (
+            field.data_type(),
+            array.as_any().downcast_ref::<StructArray>(),
+        ) else {
+            return Ok(array.clone());
+        };
+        let children = fields
+            .iter()
+            .zip(structs.columns())
+            .map(|(child, column)| restore(child, column))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut nulls = structs.nulls().cloned();
+        if field.is_nullable() && !children.is_empty() {
+            // A row is valid where any child is; a child without nulls makes all valid.
+            let mut any_valid = Some(BooleanBuffer::new_unset(structs.len()));
+            for child in &children {
+                match (child.logical_nulls(), any_valid.as_mut()) {
+                    (None, _) => {
+                        any_valid = None;
+                        break;
+                    }
+                    (Some(child_nulls), Some(valid)) => *valid = &*valid | child_nulls.inner(),
+                    (Some(_), None) => {}
+                }
+            }
+            let restored = any_valid.map(NullBuffer::new);
+            nulls = NullBuffer::union(nulls.as_ref(), restored.as_ref());
+        }
+        Ok(std::sync::Arc::new(StructArray::try_new(
+            fields.clone(),
+            children,
+            nulls,
+        )?))
+    }
+    let schema = batch.schema();
+    if !schema
+        .fields()
+        .iter()
+        .any(|f| matches!(f.data_type(), DataType::Struct(_)))
+    {
+        return Ok(batch);
+    }
+    let columns = schema
+        .fields()
+        .iter()
+        .zip(batch.columns())
+        .map(|(field, column)| restore(field, column))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(RecordBatch::try_new(schema, columns)?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use crate::config::HudiConfigs;
     use crate::storage::counting::CountingObjectStore;
     use hudi_test::SampleTable;
     use std::io::Write;
     use tempfile::TempDir;
     use url::Url;
+
+    #[test]
+    fn restores_null_structs_at_every_depth() {
+        use arrow_array::cast::AsArray;
+        use arrow_array::{Array, ArrayRef, Int32Array, StructArray};
+        use arrow_schema::{DataType, Field, Schema};
+        // Row 0 is valid, row 1 holds a struct of nulls inside a valid outer struct,
+        // row 2 a struct of nulls all the way down.
+        let inner = StructArray::from(vec![(
+            Arc::new(Field::new("a", DataType::Int32, true)),
+            Arc::new(Int32Array::from(vec![Some(1), None, None])) as ArrayRef,
+        )]);
+        let outer = StructArray::from(vec![
+            (
+                Arc::new(Field::new("inner", inner.data_type().clone(), true)),
+                Arc::new(inner) as ArrayRef,
+            ),
+            (
+                Arc::new(Field::new("b", DataType::Int32, true)),
+                Arc::new(Int32Array::from(vec![Some(1), Some(2), None])) as ArrayRef,
+            ),
+        ]);
+        let schema = Schema::new(vec![Field::new("s", outer.data_type().clone(), true)]);
+        let batch = RecordBatch::try_new(Arc::new(schema), vec![Arc::new(outer)]).unwrap();
+        let restored = restore_struct_nulls(batch).unwrap();
+        let outer = restored.column(0).as_struct();
+        let valid = |a: &dyn Array| (0..a.len()).map(|i| a.is_valid(i)).collect::<Vec<_>>();
+        assert_eq!(valid(outer), [true, true, false]);
+        assert_eq!(valid(outer.column(0).as_ref()), [true, false, false]);
+
+        // A non-nullable struct of nulls stays valid; its nullable parent is restored.
+        let required = StructArray::from(vec![(
+            Arc::new(Field::new("x", DataType::Int32, true)),
+            Arc::new(Int32Array::from(vec![None, Some(1)])) as ArrayRef,
+        )]);
+        let parent = StructArray::from(vec![
+            (
+                Arc::new(Field::new("i", required.data_type().clone(), false)),
+                Arc::new(required) as ArrayRef,
+            ),
+            (
+                Arc::new(Field::new("b", DataType::Int32, true)),
+                Arc::new(Int32Array::from(vec![Some(1), Some(2)])) as ArrayRef,
+            ),
+        ]);
+        let schema = Schema::new(vec![Field::new("o", parent.data_type().clone(), false)]);
+        let batch = RecordBatch::try_new(Arc::new(schema), vec![Arc::new(parent)]).unwrap();
+        let restored = restore_struct_nulls(batch).unwrap();
+        let parent = restored.column(0).as_struct();
+        assert_eq!(valid(parent), [true, true]);
+        assert_eq!(valid(parent.column(0).as_ref()), [true, true]);
+    }
 
     fn lance_test_storage() -> Arc<Storage> {
         let table_path = SampleTable::V9LanceNonpartitioned.path_to_cow();
