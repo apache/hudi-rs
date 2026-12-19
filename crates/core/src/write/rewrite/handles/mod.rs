@@ -117,13 +117,19 @@ impl StagedWrite {
         Arc::new(Schema::new(fields))
     }
 
-    async fn create_marker(&self, io_type: MarkerIoType) -> Result<()> {
+    // Owns its inputs: a handle holding a Parquet writer is not `Sync`.
+    fn create_marker(
+        &self,
+        io_type: MarkerIoType,
+    ) -> impl Future<Output = Result<()>> + Send + 'static {
+        let storage = self.storage.clone();
+        let instant = self.instant.clone();
         let marker = Marker {
             partition_path: self.partition.clone(),
             file_name: self.file_name.clone(),
             io_type,
         };
-        markers::create_direct_marker(&self.storage, &self.instant, &marker).await
+        async move { markers::create_direct_marker(&storage, &instant, &marker).await }
     }
 
     fn prepare(
@@ -382,8 +388,8 @@ impl CreateHandle {
 
     /// Create the CREATE marker for [`Self::path`] before the first write, as
     /// Flink's handles do with `WriteMarkers#createIfNotExists`.
-    pub async fn create_marker(&self) -> Result<()> {
-        self.staged.create_marker(MarkerIoType::Create).await
+    pub fn create_marker(&self) -> impl Future<Output = Result<()>> + Send + 'static {
+        self.staged.create_marker(MarkerIoType::Create)
     }
 
     /// Whether the estimated size is below the base-file size limit.
@@ -531,8 +537,8 @@ impl MergeHandle {
 
     /// Create the MERGE marker for [`Self::path`] before the first write, as
     /// Flink's handles do with `WriteMarkers#createIfNotExists`.
-    pub async fn create_marker(&self) -> Result<()> {
-        self.staged.create_marker(MarkerIoType::Merge).await
+    pub fn create_marker(&self) -> impl Future<Output = Result<()>> + Send + 'static {
+        self.staged.create_marker(MarkerIoType::Merge)
     }
 
     /// Add a batch of upserts or deletes for this file group.

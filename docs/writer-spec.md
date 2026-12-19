@@ -174,7 +174,12 @@ through `Table`, following Java's write client:
    checks that the instant is still inflight, that no completed replacecommit
    retired a file group it writes, and that each file group's
    latest completed base file is the status's `prevBaseFile`, or that a new
-   file group has no completed base file. On a refusal it rolls back what it
+   file group has no completed base file. It lists only partitions where it
+   merges; in a partition where it only creates file groups, it checks
+   instead that no commit completed after the instant started wrote one of
+   them, so the check costs no more as the partition grows. A new file group
+   that reuses the ID of one committed before the instant started is
+   refused only in a listed partition. On a refusal it rolls back what it
    wrote to the metadata table and leaves the instant inflight. Then it
    completes the metadata table deltacommit and the instant, and deletes the
    instant's markers. The operation is `INSERT` when every file group is new

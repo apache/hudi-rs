@@ -505,6 +505,67 @@ async fn test_commit_overlapping_merge_conflicts_stays_inflight() {
     }
 }
 
+/// An insert-only commit into a partition of many files does not list it, and
+/// still refuses a new file group that a commit completed after it started
+/// also wrote; a merge into that partition lists it.
+#[tokio::test]
+async fn test_commit_insert_only_does_not_list_partition() {
+    use crate::storage::counting::CountingObjectStore;
+    use crate::table::builder::TableBuilder;
+    use object_store::local::LocalFileSystem;
+
+    for metadata in [false, true] {
+        let ctx = format!("metadata table enabled: {metadata}");
+        let dir = tempfile::tempdir().unwrap();
+        let mut table = create_table(dir.path(), metadata).await;
+        let base = commit_base(&mut table).await;
+        for n in 1..=4 {
+            let instant = table.start_commit().await.unwrap();
+            let status = stage(&table, &instant, "sf", &format!("group-{n}"), &[("x", n)]).await;
+            table
+                .commit(&instant, vec![status], &schema())
+                .await
+                .unwrap();
+        }
+        let (store, counts) = CountingObjectStore::new(Arc::new(LocalFileSystem::new()));
+        let mut table = TableBuilder::from_base_uri(dir.path().to_str().unwrap())
+            .with_object_store(store)
+            .build()
+            .await
+            .unwrap();
+        let lists_partition = |from: usize| {
+            counts.listed_prefixes()[from..]
+                .iter()
+                .any(|prefix| !prefix.contains(".hoodie") && prefix.ends_with("city=sf"))
+        };
+
+        let first = table.start_commit().await.unwrap();
+        let second = table.start_commit().await.unwrap();
+        let first_status = stage(&table, &first, "sf", "group-new", &[("c", 3)]).await;
+        let second_status = stage(&table, &second, "sf", "group-new", &[("d", 4)]).await;
+        let from = counts.listed_prefixes().len();
+        table
+            .commit(&first, vec![first_status], &schema())
+            .await
+            .unwrap();
+        let error = table
+            .commit(&second, vec![second_status], &schema())
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("conflicts with a later commit"),
+            "{ctx}: {error}"
+        );
+        assert!(!lists_partition(from), "{ctx}");
+
+        let third = table.start_commit().await.unwrap();
+        let status = merge(&table, &third, "sf", &base, &[("a", 10)]).await;
+        let from = counts.listed_prefixes().len();
+        table.commit(&third, vec![status], &schema()).await.unwrap();
+        assert!(lists_partition(from), "{ctx}");
+    }
+}
+
 /// A merge into a file group that a completed replacecommit retired, from a
 /// base file the replacecommit left on storage, conflicts and stays inflight,
 /// leaving nothing in the metadata table.
@@ -1004,6 +1065,43 @@ async fn test_create_marker_existing_marker_kept() {
         markers(&table, &instant).await,
         [format!("{}.marker.CREATE", handle.path())]
     );
+}
+
+/// Both handles' `create_marker` futures run on a spawned task, which needs
+/// them `Send` and `'static` although the handles are not `Sync`.
+#[tokio::test]
+async fn test_create_marker_runs_on_spawned_task() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut table = create_table(dir.path(), false).await;
+    let base = commit_base(&mut table).await;
+    let instant = table.start_commit().await.unwrap();
+    let create = create_handle(&table, &instant, "nyc", "group-1");
+    let merge = MergeHandle::builder(table.base_url().as_str())
+        .with_resolved_options(table.hudi_options())
+        .with_data_schema(schema())
+        .with_instant_time(&instant)
+        .with_partition_path("city=sf")
+        .with_file_id("group-0")
+        .with_write_token("0-1-0")
+        .with_task_partition_id(0)
+        .with_file_slice(Some(&base), &[])
+        .build()
+        .unwrap();
+    let spawned = [
+        tokio::spawn(create.create_marker()),
+        tokio::spawn(merge.create_marker()),
+    ];
+    for task in spawned {
+        task.await.unwrap().unwrap();
+    }
+    let mut expected = vec![
+        format!("{}.marker.CREATE", create.path()),
+        format!("{}.marker.MERGE", merge.path()),
+    ];
+    expected.sort();
+    let mut written = markers(&table, &instant).await;
+    written.sort();
+    assert_eq!(written, expected);
 }
 
 /// A checkpointed status in its JSON form reads back as a status.
