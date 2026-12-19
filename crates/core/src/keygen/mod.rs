@@ -23,6 +23,8 @@
 pub(crate) mod record_key;
 pub mod timestamp_based;
 
+pub use record_key::record_key_column;
+
 use crate::Result;
 use crate::config::HudiConfigs;
 use crate::config::table::HudiTableConfig;
