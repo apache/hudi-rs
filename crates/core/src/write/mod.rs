@@ -40,6 +40,7 @@ mod metadata_compaction;
 mod request_tests;
 mod rewrite;
 mod variant;
+mod vector;
 pub use variant::AppendOptions;
 pub(crate) mod rollback;
 pub(crate) mod sizing;
@@ -197,14 +198,32 @@ fn table_version(table: &crate::table::Table) -> isize {
 /// the commit schema's types. The first write is included so that every file
 /// of the table agrees, which a reader taking each file's own schema needs in
 /// order to combine them.
-pub(crate) fn normalize_for_write(
+///
+/// An untagged list column that the table holds as a vector is written as
+/// that vector.
+pub(crate) async fn normalize_for_write(
     table: &crate::table::Table,
     batches: &[arrow_array::RecordBatch],
 ) -> Result<Vec<arrow_array::RecordBatch>> {
     let version = table_version(table);
+    let table_schema = if batches.iter().any(vector::has_untagged_list)
+        && table
+            .timeline
+            .get_latest_commit_timestamp_as_option()
+            .is_some()
+    {
+        Some(table.get_schema().await?)
+    } else {
+        None
+    };
     batches
         .iter()
-        .map(|batch| normalize_write_batch(batch, version))
+        .map(|batch| match &table_schema {
+            Some(schema) => {
+                normalize_write_batch(&vector::adopt_table_vector_types(batch, schema)?, version)
+            }
+            None => normalize_write_batch(batch, version),
+        })
         .collect()
 }
 
@@ -213,7 +232,7 @@ pub(crate) fn normalize_write_batch(
     version: isize,
 ) -> Result<arrow_array::RecordBatch> {
     use arrow_schema::Field;
-    let batch = strip_meta_columns(batch)?;
+    let batch = vector::prepare_batch(strip_meta_columns(batch)?)?;
     let source = batch.schema();
     for (field, column) in source.fields().iter().zip(batch.columns()) {
         if version < 9 && crate::schema::variant::contains_variant(field) {
