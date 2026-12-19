@@ -62,10 +62,7 @@ impl SizingConfig {
         };
         Self {
             small_file_limit: get_i64("hoodie.parquet.small.file.limit", DEFAULT_SMALL_FILE_LIMIT),
-            max_file_size: get_i64(
-                "hoodie.parquet.max.file.size",
-                crate::write::file::DEFAULT_MAX_FILE_SIZE_BYTES,
-            ),
+            max_file_size: super::file::max_parquet_file_size(&table.hudi_configs),
             insert_split_size: options
                 .get("hoodie.copyonwrite.insert.split.size")
                 .and_then(|v| v.parse().ok())

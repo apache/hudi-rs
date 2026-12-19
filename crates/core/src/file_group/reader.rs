@@ -18,6 +18,8 @@
  */
 //! [`FileGroupReader`] reads and merges the records of one file slice.
 
+mod changelog;
+
 use crate::Result;
 use crate::config::HudiConfigs;
 use crate::config::internal::HudiInternalConfig;
@@ -36,7 +38,9 @@ use crate::file_group::file_slice::FileSlice;
 use crate::file_group::incremental::{exact_instant_range, set_instants};
 use crate::file_group::log_file::scanner::{LogFileScanner, ScanResult};
 use crate::file_group::reader_v2::metadata_merger::resolve_custom_merger;
-use crate::file_group::reader_v2::reader_context::CompletionGateInputs;
+use crate::file_group::reader_v2::reader_context::{
+    CONFIG_MERGE_TYPE, CompletionGateInputs, skips_merge,
+};
 use crate::file_group::record_batches::RecordBatches;
 use crate::merge::record_merger::RecordMerger;
 use crate::metadata::meta_field::MetaField;
@@ -64,6 +68,7 @@ use url::Url;
 /// The reader that handles all read operations against a file group.
 #[derive(Clone)]
 pub struct FileGroupReader {
+    emit_delete: bool,
     variant_scan: VariantScan,
     hudi_configs: Arc<HudiConfigs>,
     storage: Arc<Storage>,
@@ -230,11 +235,15 @@ impl FileGroupReader {
         Self::from_storage(hudi_configs, storage)
     }
 
-    fn from_storage(hudi_configs: Arc<HudiConfigs>, storage: Arc<Storage>) -> Result<Self> {
+    pub(crate) fn from_storage(
+        hudi_configs: Arc<HudiConfigs>,
+        storage: Arc<Storage>,
+    ) -> Result<Self> {
         let format = BaseFileFormatValue::resolve_from_configs(&hudi_configs, None)?;
         let base_file_reader = Self::create_optional_base_file_reader(&storage, &format)?;
 
         Ok(Self {
+            emit_delete: false,
             variant_scan: VariantScan::default(),
             hudi_configs,
             storage,
@@ -438,6 +447,15 @@ impl FileGroupReader {
         )?;
         self.hudi_configs = Arc::new(HudiConfigs::new(options));
         Ok(self)
+    }
+
+    /// Emit deletes in merged [`Self::read_changelog_stream`] reads.
+    ///
+    /// A delete block without a row image yields its primary-key fields when
+    /// all of them are present in the output projection.
+    pub fn with_emit_delete(mut self, emit_delete: bool) -> Self {
+        self.emit_delete = emit_delete;
+        self
     }
 
     fn resolve_read_options(&self, options: &ReadOptions) -> Result<ReadOptions> {
@@ -768,17 +786,41 @@ impl FileGroupReader {
     /// batch size reads it in the same batches for both, and the two return
     /// the rows in the same order.
     fn v2_reader_configs(&self, options: &ReadOptions) -> Result<Arc<HudiConfigs>> {
-        Ok(match options.batch_size()? {
-            Some(rows) => {
-                let mut configs = self.hudi_configs.as_options();
-                configs.insert(
-                    HudiReadConfig::StreamBatchSize.as_ref().to_string(),
-                    rows.to_string(),
-                );
-                Arc::new(HudiConfigs::new(configs))
-            }
-            None => self.hudi_configs.clone(),
-        })
+        let batch_size = options.batch_size()?;
+        let merge_type = options.hudi_options.get(CONFIG_MERGE_TYPE);
+        if batch_size.is_none() && merge_type.is_none() {
+            return Ok(self.hudi_configs.clone());
+        }
+        let mut configs = self.hudi_configs.as_options();
+        if let Some(rows) = batch_size {
+            configs.insert(
+                HudiReadConfig::StreamBatchSize.as_ref().into(),
+                rows.to_string(),
+            );
+        }
+        if let Some(merge_type) = merge_type {
+            configs.insert(CONFIG_MERGE_TYPE.into(), merge_type.clone());
+        }
+        Ok(Arc::new(HudiConfigs::new(configs)))
+    }
+
+    fn merge_type<'a>(&'a self, options: &'a ReadOptions) -> Option<&'a str> {
+        options
+            .hudi_options
+            .get(CONFIG_MERGE_TYPE)
+            .map(String::as_str)
+            .or_else(|| self.hudi_configs.get_raw(CONFIG_MERGE_TYPE))
+    }
+
+    async fn v2_slice_schema(
+        &self,
+        base_file_path: &str,
+        options: &ReadOptions,
+    ) -> Result<Option<arrow_schema::SchemaRef>> {
+        if base_file_path.is_empty() && skips_merge(self.merge_type(options)) {
+            return Ok(self.data_schema_override.clone());
+        }
+        self.resolved_data_schema(base_file_path).await.map(Some)
     }
 
     /// Read one slice through the merge-on-read reader.
@@ -794,10 +836,10 @@ impl FileGroupReader {
         log_file_paths: Vec<String>,
         options: &ReadOptions,
     ) -> Result<RecordBatch> {
-        let data_schema = self.resolved_data_schema(base_file_path).await?;
+        let data_schema = self.v2_slice_schema(base_file_path, options).await?;
         if let Some(reason) = crate::file_group::reader_v2::adapter::refuse_reason(
             self.is_metadata_table(),
-            Some(&data_schema),
+            data_schema.as_ref(),
         ) {
             return Err(reason);
         }
@@ -812,8 +854,14 @@ impl FileGroupReader {
         // Per file slice, so debug: a wide read would repeat this once per
         // slice, and which reader served the table is not news N times over.
         log::debug!("reading '{base_file_path}' with file group reader version 2");
-        let pushdown = self.filter_pushdown(options, &data_schema, !log_file_paths.is_empty());
-        let requested_schema = self.v2_requested_schema(options, &data_schema)?;
+        let (pushdown, requested_schema) = if let Some(schema) = &data_schema {
+            (
+                self.filter_pushdown(options, schema, !log_file_paths.is_empty()),
+                self.v2_requested_schema(options, schema)?,
+            )
+        } else {
+            (None, None)
+        };
         let merged = crate::file_group::reader_v2::adapter::read_file_slice(
             self.v2_reader_configs(options)?,
             self.storage.clone(),
@@ -822,7 +870,7 @@ impl FileGroupReader {
             log_file_paths,
             partition_path,
             pushdown,
-            Some(data_schema),
+            data_schema,
             requested_schema,
             self.completion_gate_inputs.clone(),
         )
@@ -1072,7 +1120,13 @@ impl FileGroupReader {
             .collect();
         let base_file_only = log_file_paths.is_empty() || options.is_read_optimized()?;
 
-        let use_v2 = self.serve_with_version_two(base_file_path, base_file_only)?;
+        let unmerged = skips_merge(self.merge_type(&options));
+        let use_v2 = self.serve_with_version_two(base_file_path, base_file_only || unmerged)?;
+        if unmerged && !base_file_only && !use_v2 {
+            return Err(CoreError::Unsupported(
+                "skip_merge requires file group reader version 2".into(),
+            ));
+        }
         let merged = if use_v2 {
             // Read-optimized means the log files are not read at all, so hand the
             // engine none rather than letting it merge them. A slice with no log
@@ -1345,7 +1399,9 @@ impl FileGroupReader {
                         .await?,
                     false,
                 )
-            } else if self.serve_with_version_two(base_file_path, false)? {
+            } else if self
+                .serve_with_version_two(base_file_path, skips_merge(self.merge_type(&options)))?
+            {
                 reader
                     .stream_via_v2(
                         base_file_path,
@@ -1405,10 +1461,10 @@ impl FileGroupReader {
         log_file_paths: Vec<String>,
         options: &ReadOptions,
     ) -> Result<(BoxStream<'static, Result<RecordBatch>>, bool)> {
-        let data_schema = self.resolved_data_schema(base_file_path).await?;
+        let data_schema = self.v2_slice_schema(base_file_path, options).await?;
         if let Some(reason) = crate::file_group::reader_v2::adapter::refuse_reason(
             self.is_metadata_table(),
-            Some(&data_schema),
+            data_schema.as_ref(),
         ) {
             return Err(reason);
         }
@@ -1420,8 +1476,14 @@ impl FileGroupReader {
 
         // Per file slice — see the eager sibling.
         log::debug!("streaming '{base_file_path}' with file group reader version 2");
-        let pushdown = self.filter_pushdown(options, &data_schema, !log_file_paths.is_empty());
-        let requested_schema = self.v2_requested_schema(options, &data_schema)?;
+        let (pushdown, requested_schema) = if let Some(schema) = &data_schema {
+            (
+                self.filter_pushdown(options, schema, !log_file_paths.is_empty()),
+                self.v2_requested_schema(options, schema)?,
+            )
+        } else {
+            (None, None)
+        };
         let (merged, projected) = crate::file_group::reader_v2::adapter::read_file_slice_stream(
             self.v2_reader_configs(options)?,
             self.storage.clone(),
@@ -1430,7 +1492,7 @@ impl FileGroupReader {
             log_file_paths,
             partition_path,
             pushdown,
-            Some(data_schema),
+            data_schema,
             requested_schema,
             self.completion_gate_inputs.clone(),
             self.variant_scan.scalar.clone().filter(|s| {
@@ -1448,6 +1510,7 @@ impl FileGroupReader {
                         .iter()
                         .any(|p| p.column() == s.column)
             }),
+            crate::file_group::reader_v2::reader_parameters::ReaderParameters::default(),
         )
         .await?;
 
@@ -1661,7 +1724,7 @@ fn commit_time_filter_applies(configs: &HudiConfigs) -> Result<bool> {
     )
 }
 
-fn commit_time_membership_mask(
+pub(crate) fn commit_time_membership_mask(
     admitted: &InstantRange,
     batch: &RecordBatch,
 ) -> Result<BooleanArray> {

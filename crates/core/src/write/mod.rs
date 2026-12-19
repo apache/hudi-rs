@@ -54,6 +54,9 @@ pub(crate) use keygen::{
 };
 pub use lock::{InProcessLockProvider, LockLease, LockProvider};
 pub(crate) use rewrite::ensure_writable_table_version;
+pub use rewrite::handles::{
+    AppendHandle, CreateHandle, MergeHandle, WriteHandleBuilder, WriteStatus,
+};
 pub use rewrite::{CompactionResult, UpsertOptions};
 pub(crate) use rewrite::{
     await_async_compaction, compact_table, delete_filter, delete_keys, delete_records,
@@ -536,9 +539,15 @@ pub(crate) fn build_delete_log_block<K: AsRef<str>, P: AsRef<str>>(
     ordering_val: i64,
 ) -> Result<Vec<u8>> {
     let payload = encode_delete_record_list(keys, ordering_val);
+    frame_delete_log_block(instant, payload)
+}
+
+fn frame_delete_log_block(instant: &str, payload: Vec<u8>) -> Result<Vec<u8>> {
+    let length = u32::try_from(payload.len())
+        .map_err(|e| CoreError::Write(format!("delete log block is too large: {e}")))?;
     let mut content = Vec::with_capacity(8 + payload.len());
     content.extend_from_slice(&3u32.to_be_bytes());
-    content.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    content.extend_from_slice(&length.to_be_bytes());
     content.extend_from_slice(&payload);
     Ok(LogFileWriter::write_log_block(
         BlockType::Delete,

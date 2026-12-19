@@ -19,13 +19,17 @@
 //! Marker files + eager marker-based rollback (Java EAGER policy, tv8
 //! deletion-only): crashed writes are rolled back at the next write's start.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
 use arrow_array::{Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
+use hudi_core::config::error::ConfigError;
+use hudi_core::config::internal::HudiInternalConfig::SkipConfigValidation;
 use hudi_core::config::table::TableTypeValue;
 use hudi_core::error::CoreError;
+use hudi_core::metadata::compaction::CompactionPlan;
 use hudi_core::metadata::rollback::{
     HoodieInstantInfo, HoodieRollbackMetadata, HoodieRollbackPlan, HoodieRollbackRequest,
 };
@@ -852,4 +856,247 @@ async fn test_pending_rollback_of_compaction_is_not_resumed() {
 
     assert_eq!(pending_rollbacks(&timeline), vec![rollback_ts.to_string()]);
     assert!(completed_rollbacks(&timeline).is_empty());
+}
+
+fn write_raw_properties(dir: &Path, props: &[&str]) {
+    let hoodie = dir.join(".hoodie");
+    std::fs::create_dir_all(&hoodie).unwrap();
+    std::fs::write(hoodie.join("hoodie.properties"), props.join("\n") + "\n").unwrap();
+}
+
+/// Regression: opening a tv8 table with `SkipConfigValidation` and layout 1
+/// must still be refused before eager rollback runs, instead of falling into
+/// a layout-1 rollback completion that writes `{rb}_{rb}.rollback` (Java's
+/// layout-1 timeline has no completion timestamps and expects `{rb}.rollback`).
+#[tokio::test]
+async fn test_write_refuses_layout_1_table_before_rollback() {
+    let dir = tempdir().unwrap();
+    write_raw_properties(
+        dir.path(),
+        &[
+            "hoodie.table.name=trips",
+            "hoodie.table.type=COPY_ON_WRITE",
+            "hoodie.table.version=8",
+            "hoodie.timeline.layout.version=1",
+            "hoodie.table.recordkey.fields=id",
+            "hoodie.table.partition.fields=city",
+            "hoodie.metadata.enable=false",
+        ],
+    );
+    let hoodie = dir.path().join(".hoodie");
+    let crashed_ts = "30000101000000020";
+    std::fs::write(hoodie.join(format!("{crashed_ts}.commit.requested")), b"").unwrap();
+    std::fs::write(hoodie.join(format!("{crashed_ts}.inflight")), b"").unwrap();
+
+    let mut table = Table::new_with_options(
+        dir.path().to_str().unwrap(),
+        [(SkipConfigValidation, "true")],
+    )
+    .await
+    .unwrap();
+    let err = table
+        .append([batch(vec![("a", "sf", 1)])])
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, CoreError::Unsupported(msg) if msg.contains("timeline layout version 2")),
+        "expected Unsupported requiring timeline layout version 2, got: {err}"
+    );
+    assert!(
+        hoodie
+            .join(format!("{crashed_ts}.commit.requested"))
+            .exists()
+            && hoodie.join(format!("{crashed_ts}.inflight")).exists(),
+        "pending fencing files must be untouched when the write is refused"
+    );
+    assert!(
+        !timeline_names(&hoodie)
+            .iter()
+            .any(|name| name.contains(".rollback")),
+        "no rollback instant may be written on a layout-1 table: {:?}",
+        timeline_names(&hoodie)
+    );
+}
+
+/// Regression: compaction runs through `reload_timeline_for_compaction`, so a
+/// tv8 MOR table opened with `SkipConfigValidation` and layout 1 with a pending
+/// hudi-rs compaction must be refused before `rollback_pending_compactions`
+/// touches the timeline.
+#[tokio::test]
+async fn test_compaction_refuses_layout_1_table_before_rollback() {
+    let dir = tempdir().unwrap();
+    write_raw_properties(
+        dir.path(),
+        &[
+            "hoodie.table.name=trips",
+            "hoodie.table.type=MERGE_ON_READ",
+            "hoodie.table.version=8",
+            "hoodie.timeline.layout.version=1",
+            "hoodie.table.recordkey.fields=id",
+            "hoodie.table.partition.fields=city",
+            "hoodie.metadata.enable=false",
+        ],
+    );
+    let hoodie = dir.path().join(".hoodie");
+    let crashed_ts = "30000101000000023";
+    let plan = CompactionPlan {
+        extra_metadata: Some(HashMap::from([(
+            CompactionPlan::COMPACTOR_KEY.to_string(),
+            CompactionPlan::HUDI_RS_COMPACTOR.to_string(),
+        )])),
+        version: Some(CompactionPlan::LATEST_VERSION),
+        ..Default::default()
+    };
+    std::fs::write(
+        hoodie.join(format!("{crashed_ts}.compaction.requested")),
+        plan.to_avro_bytes().unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        hoodie.join(format!("{crashed_ts}.compaction.inflight")),
+        b"",
+    )
+    .unwrap();
+
+    let mut table = Table::new_with_options(
+        dir.path().to_str().unwrap(),
+        [(SkipConfigValidation, "true")],
+    )
+    .await
+    .unwrap();
+    let err = table.compact().await.unwrap_err();
+    assert!(
+        matches!(&err, CoreError::Unsupported(msg) if msg.contains("timeline layout version 2")),
+        "expected Unsupported requiring timeline layout version 2, got: {err}"
+    );
+    assert!(
+        hoodie
+            .join(format!("{crashed_ts}.compaction.requested"))
+            .exists()
+            && hoodie
+                .join(format!("{crashed_ts}.compaction.inflight"))
+                .exists(),
+        "pending compaction fencing files must be untouched when compaction is refused"
+    );
+    assert!(
+        !timeline_names(&hoodie)
+            .iter()
+            .any(|name| name.contains(".rollback")),
+        "no rollback instant may be written on a layout-1 table: {:?}",
+        timeline_names(&hoodie)
+    );
+}
+
+/// Regression: under `SkipConfigValidation`, `TimelineBuilder` defaults a tv8
+/// table without `hoodie.timeline.layout.version` to layout 2 (listing
+/// `.hoodie/timeline/`), whereas `is_layout_two` evaluates to `false` and
+/// treats the table as layout 1. Writes must fail with `ConfigError::NotFound`
+/// before eager rollback runs.
+#[tokio::test]
+async fn test_write_refuses_missing_layout_version_before_rollback() {
+    let dir = tempdir().unwrap();
+    write_raw_properties(
+        dir.path(),
+        &[
+            "hoodie.table.name=trips",
+            "hoodie.table.type=COPY_ON_WRITE",
+            "hoodie.table.version=8",
+            "hoodie.table.recordkey.fields=id",
+            "hoodie.table.partition.fields=city",
+            "hoodie.metadata.enable=false",
+        ],
+    );
+    let timeline = dir.path().join(".hoodie/timeline");
+    std::fs::create_dir_all(&timeline).unwrap();
+    let crashed_ts = "30000101000000021";
+    std::fs::write(timeline.join(format!("{crashed_ts}.commit.requested")), b"").unwrap();
+    std::fs::write(timeline.join(format!("{crashed_ts}.inflight")), b"").unwrap();
+
+    let mut table = Table::new_with_options(
+        dir.path().to_str().unwrap(),
+        [(SkipConfigValidation, "true")],
+    )
+    .await
+    .unwrap();
+    let err = table
+        .append([batch(vec![("a", "sf", 1)])])
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            CoreError::Config(ConfigError::NotFound(key))
+                if key == "hoodie.timeline.layout.version"
+        ),
+        "expected ConfigError::NotFound for hoodie.timeline.layout.version, got: {err}"
+    );
+    assert!(
+        timeline
+            .join(format!("{crashed_ts}.commit.requested"))
+            .exists()
+            && timeline.join(format!("{crashed_ts}.inflight")).exists(),
+        "pending fencing files must be untouched when layout version is missing"
+    );
+    assert!(
+        !timeline_names(&dir.path().join(".hoodie"))
+            .iter()
+            .chain(timeline_names(&timeline).iter())
+            .any(|name| name.contains(".rollback")),
+        "no rollback instant may be written when layout version is missing"
+    );
+}
+
+/// Regression: under `SkipConfigValidation`, omitting `hoodie.table.version`
+/// on a non-append write verb (`upsert`) must return `ConfigError::NotFound`
+/// before rollback runs instead of panicking in `get_or_default`.
+#[tokio::test]
+async fn test_write_refuses_missing_table_version_before_rollback() {
+    let dir = tempdir().unwrap();
+    write_raw_properties(
+        dir.path(),
+        &[
+            "hoodie.table.name=trips",
+            "hoodie.table.type=COPY_ON_WRITE",
+            "hoodie.timeline.layout.version=2",
+            "hoodie.table.recordkey.fields=id",
+            "hoodie.table.partition.fields=city",
+            "hoodie.metadata.enable=false",
+        ],
+    );
+    let hoodie = dir.path().join(".hoodie");
+    let crashed_ts = "30000101000000022";
+    std::fs::write(hoodie.join(format!("{crashed_ts}.commit.requested")), b"").unwrap();
+    std::fs::write(hoodie.join(format!("{crashed_ts}.inflight")), b"").unwrap();
+
+    let mut table = Table::new_with_options(
+        dir.path().to_str().unwrap(),
+        [(SkipConfigValidation, "true")],
+    )
+    .await
+    .unwrap();
+    let err = table
+        .upsert([batch(vec![("a", "sf", 1)])])
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            CoreError::Config(ConfigError::NotFound(key)) if key == "hoodie.table.version"
+        ),
+        "expected ConfigError::NotFound for hoodie.table.version, got: {err}"
+    );
+    assert!(
+        hoodie
+            .join(format!("{crashed_ts}.commit.requested"))
+            .exists()
+            && hoodie.join(format!("{crashed_ts}.inflight")).exists(),
+        "pending fencing files must be untouched when table version is missing"
+    );
+    assert!(
+        !timeline_names(&hoodie)
+            .iter()
+            .any(|name| name.contains(".rollback")),
+        "no rollback instant may be written when table version is missing: {:?}",
+        timeline_names(&hoodie)
+    );
 }
