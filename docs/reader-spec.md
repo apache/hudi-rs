@@ -404,3 +404,5 @@ COW and MOR reads decode Parquet base files, Avro and Parquet log blocks, and La
 | Dot product | `dot_product`, `inner_product` | `-(a·b)` |
 
 The result holds every column read except the vector column, plus `_hudi_distance`, nearest first with NaN distances last; rows of equal distance keep read order. A maximum distance leaves out farther rows and NaN distances; as in Spark, a NaN maximum keeps every row. An `INT8` column requires whole query values in `[-128, 127]`. The scan holds `k` rows besides the batch being read. Only vector (`FixedSizeList`) columns are searched; Spark also searches plain array columns.
+
+`Table::vector_search_batch` runs one search per row of a query batch whose vectors share the column's element type and dimension, as `hudi_vector_search_batch` does. Each result row adds the other query columns, with `_hudi_query_` before a name a corpus column has, and `_hudi_query_index`, the query row's position counting rows with a null vector (Spark's is an opaque id); rows are ordered by query index, then distance.

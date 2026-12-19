@@ -24,7 +24,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
-use arrow_array::types::Float64Type;
+use arrow_array::types::{Float64Type, Int64Type};
 use arrow_array::{
     Array, ArrayRef, FixedSizeListArray, Float32Array, Float64Array, Int8Array, RecordBatch,
     StringArray,
@@ -32,7 +32,7 @@ use arrow_array::{
 use arrow_schema::{DataType, Field, Schema};
 use hudi_core::config::table::TableTypeValue;
 use hudi_core::error::CoreError;
-use hudi_core::table::vector_search::DISTANCE_COLUMN;
+use hudi_core::table::vector_search::{DISTANCE_COLUMN, QUERY_INDEX_COLUMN};
 use hudi_core::table::{DistanceMetric, ReadOptions, Table, VectorSearch};
 
 /// The diagonal components Spark's `TestHoodieVectorSearchFunction` writes.
@@ -608,4 +608,185 @@ async fn test_dot_product_with_negative_and_nan_max_distance() {
         .await
         .unwrap();
     assert_eq!(result.num_rows(), 5);
+}
+
+#[tokio::test]
+async fn test_batch_search_per_query_top_k() {
+    let dir = tempfile::tempdir().unwrap();
+    let table = table_with(
+        dir.path(),
+        TableTypeValue::CopyOnWrite,
+        corpus_batch(DataType::Float32, 3, &spark_docs()),
+    )
+    .await;
+    let embeddings = vectors(
+        DataType::Float32,
+        3,
+        &[Some(vec![1.0, 0.0, 0.0]), None, Some(vec![0.0, 0.0, 1.0])],
+    );
+    let queries = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Utf8, false),
+            Field::new("query_vec", embeddings.data_type().clone(), true),
+        ])),
+        vec![
+            Arc::new(StringArray::from(vec!["q_x", "q_null", "q_z"])),
+            embeddings,
+        ],
+    )
+    .unwrap();
+    let search = VectorSearch::new("embedding", 2);
+    let result = table
+        .vector_search_batch(&search, &queries, "query_vec", &ReadOptions::new())
+        .await
+        .unwrap();
+    let names: Vec<&str> = result
+        .schema_ref()
+        .fields()
+        .iter()
+        .map(|f| f.name().as_str())
+        .collect();
+    assert_eq!(
+        &names[names.len() - 3..],
+        ["_hudi_query_id", QUERY_INDEX_COLUMN, DISTANCE_COLUMN]
+    );
+    let d = f64::from(XY);
+    let t = f64::from(XYZ);
+    assert_hits(
+        &hits(&result),
+        &[
+            ("doc_1", 0.0),
+            ("doc_4", 1.0 - d / (2.0 * d * d).sqrt()),
+            ("doc_3", 0.0),
+            ("doc_5", 1.0 - t / (3.0 * t * t).sqrt()),
+        ],
+    );
+    let index = result
+        .column_by_name(QUERY_INDEX_COLUMN)
+        .unwrap()
+        .as_primitive::<Int64Type>();
+    assert_eq!(index.values().to_vec(), [0, 0, 2, 2]);
+    let query_ids = result
+        .column_by_name("_hudi_query_id")
+        .unwrap()
+        .as_string::<i32>();
+    assert_eq!(
+        query_ids.iter().flatten().collect::<Vec<_>>(),
+        ["q_x", "q_x", "q_z", "q_z"]
+    );
+
+    // Element type and dimension must match the corpus.
+    for (element, dimension, message) in [
+        (
+            DataType::Float64,
+            3,
+            "has element type Float32 but query embedding column",
+        ),
+        (
+            DataType::Float32,
+            2,
+            "Corpus embedding dimension (3) does not match query embedding dimension (2)",
+        ),
+    ] {
+        let column = vectors(element, dimension, &[Some(vec![1.0; dimension as usize])]);
+        let queries = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "v",
+                column.data_type().clone(),
+                true,
+            )])),
+            vec![column],
+        )
+        .unwrap();
+        let error = table
+            .vector_search_batch(&search, &queries, "v", &ReadOptions::new())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains(message), "{error}");
+    }
+}
+
+/// A query batch whose vectors are all null, or that has no rows, searches nothing and
+/// returns the batch result's columns.
+#[tokio::test]
+async fn test_batch_search_without_query_vectors() {
+    let dir = tempfile::tempdir().unwrap();
+    let table = table_with(
+        dir.path(),
+        TableTypeValue::CopyOnWrite,
+        corpus_batch(DataType::Float32, 3, &spark_docs()),
+    )
+    .await;
+    let nulls = vectors(DataType::Float32, 3, &[None, None]);
+    let queries = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("q", DataType::Utf8, false),
+            Field::new("v", nulls.data_type().clone(), true),
+        ])),
+        vec![Arc::new(StringArray::from(vec!["a", "b"])), nulls],
+    )
+    .unwrap();
+    let search = VectorSearch::new("embedding", 2);
+    for queries in [queries.clone(), queries.slice(0, 0)] {
+        let result = table
+            .vector_search_batch(&search, &queries, "v", &ReadOptions::new())
+            .await
+            .unwrap();
+        assert_eq!(result.num_rows(), 0);
+        let names: Vec<&str> = result
+            .schema_ref()
+            .fields()
+            .iter()
+            .map(|f| f.name().as_str())
+            .collect();
+        assert_eq!(
+            &names[names.len() - 3..],
+            ["q", QUERY_INDEX_COLUMN, DISTANCE_COLUMN]
+        );
+    }
+}
+
+/// A sliced `List` query column keeps its own rows: each query vector comes from the
+/// slice's offsets, not from the start of the values buffer.
+#[tokio::test]
+async fn test_batch_search_reads_a_sliced_list_query_column() {
+    let dir = tempfile::tempdir().unwrap();
+    let table = table_with(
+        dir.path(),
+        TableTypeValue::CopyOnWrite,
+        corpus_batch(DataType::Float32, 3, &spark_docs()),
+    )
+    .await;
+    // Rows: [0, 1, 0], [1, 0, 0], [0, 0, 1]; the slice keeps the last two.
+    let item = Arc::new(Field::new("item", DataType::Float32, true));
+    let lists = arrow_array::ListArray::new(
+        item,
+        arrow_buffer::OffsetBuffer::from_lengths([3, 3, 3]),
+        Arc::new(Float32Array::from(vec![
+            0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ])),
+        None,
+    );
+    let queries = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("q", DataType::Utf8, false),
+            Field::new("v", lists.data_type().clone(), true),
+        ])),
+        vec![
+            Arc::new(StringArray::from(vec!["y", "x", "z"])),
+            Arc::new(lists),
+        ],
+    )
+    .unwrap()
+    .slice(1, 2);
+    let result = table
+        .vector_search_batch(
+            &VectorSearch::new("embedding", 1),
+            &queries,
+            "v",
+            &ReadOptions::new(),
+        )
+        .await
+        .unwrap();
+    assert_hits(&hits(&result), &[("doc_1", 0.0), ("doc_3", 0.0)]);
 }

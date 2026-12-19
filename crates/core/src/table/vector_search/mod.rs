@@ -17,15 +17,17 @@
  * under the License.
  */
 //! Brute-force k-nearest-neighbor search over a vector column, with the results of Hudi
-//! Spark's `hudi_vector_search` table-valued function.
+//! Spark's `hudi_vector_search` and `hudi_vector_search_batch` table-valued functions.
 
 mod distance;
 mod top_k;
 
 use std::sync::Arc;
 
-use arrow_array::RecordBatch;
+use arrow::compute::{cast, concat_batches};
 use arrow_array::cast::AsArray;
+use arrow_array::types::Float64Type;
+use arrow_array::{Array, ArrayRef, Int64Array, RecordBatch, UInt32Array};
 use arrow_schema::{DataType, Field, FieldRef, Schema, SchemaRef};
 use futures::TryStreamExt;
 
@@ -39,6 +41,10 @@ use crate::table::{ReadOptions, Table};
 
 /// The output column holding each row's distance to its query.
 pub const DISTANCE_COLUMN: &str = "_hudi_distance";
+/// The output column of a batch search holding the position of the query row.
+pub const QUERY_INDEX_COLUMN: &str = "_hudi_query_index";
+/// The prefix a batch search puts on a query column whose name a corpus column has.
+pub const QUERY_COLUMN_PREFIX: &str = "_hudi_query_";
 
 /// The parameters of a vector search: the embedding column, how many rows to return, the
 /// distance metric, and an optional distance threshold.
@@ -170,10 +176,84 @@ impl Table {
         let (schema, mut top) = self
             .scan_nearest(search, &corpus, vec![Query::new(query.to_vec())], options)
             .await?;
-        let output = output_schema(&schema);
+        let output = output_schema(&schema, &[]);
         top.pop()
             .unwrap_or_else(|| TopK::new(search.k))
             .into_batch(&schema, output, &[])
+    }
+
+    /// Find, for each row of `queries`, the rows nearest to its vector in `query_column`, as
+    /// [`Self::vector_search`] does for one query.
+    ///
+    /// The query vectors, a `FixedSizeList`, `List` or `LargeList` column, must have the
+    /// corpus vectors' element type and dimension; a query row whose vector is null is
+    /// skipped. Each result row holds the corpus columns, the other query columns, with
+    /// [`QUERY_COLUMN_PREFIX`] on a name a corpus column has, a [`QUERY_INDEX_COLUMN`] of
+    /// `Int64`, and the [`DISTANCE_COLUMN`]. Rows are ordered by query index, then distance.
+    ///
+    /// The query index is the query row's position in `queries`, counting rows with a null
+    /// vector. Spark's is an opaque id from `monotonically_increasing_id`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::vector_search`], and when `query_column` is missing or its element type or
+    /// dimension differs from the corpus column's.
+    pub async fn vector_search_batch(
+        &self,
+        search: &VectorSearch,
+        queries: &RecordBatch,
+        query_column: &str,
+        options: &ReadOptions,
+    ) -> Result<RecordBatch> {
+        let corpus = self.search_corpus(search).await?;
+        let (query_index, vectors) = query_vectors(queries, query_column, &corpus)?;
+        let positions: Vec<usize> = (0..vectors.len())
+            .filter(|row| vectors[*row].is_some())
+            .collect();
+        let query_list: Vec<Query> = vectors.into_iter().flatten().map(Query::new).collect();
+        let (corpus_schema, top) = self
+            .scan_nearest(search, &corpus, query_list, options)
+            .await?;
+
+        let mut corpus_names: Vec<&str> = corpus_schema
+            .fields()
+            .iter()
+            .map(|f| f.name().as_str())
+            .collect();
+        corpus_names.push(corpus.column.as_str());
+        let query_indices: Vec<usize> = (0..queries.num_columns())
+            .filter(|i| *i != query_index)
+            .collect();
+        let mut extra_fields: Vec<FieldRef> = query_indices
+            .iter()
+            .map(|i| {
+                let field = queries.schema_ref().field(*i);
+                let name = if corpus_names.contains(&field.name().as_str()) {
+                    format!("{QUERY_COLUMN_PREFIX}{}", field.name())
+                } else {
+                    field.name().clone()
+                };
+                Arc::new(field.clone().with_name(name))
+            })
+            .collect();
+        extra_fields.push(Arc::new(Field::new(
+            QUERY_INDEX_COLUMN,
+            DataType::Int64,
+            false,
+        )));
+        let schema = output_schema(&corpus_schema, &extra_fields);
+        let mut batches = Vec::with_capacity(positions.len());
+        for (top, position) in top.into_iter().zip(positions) {
+            let rows = top.kept();
+            let repeat = UInt32Array::from(vec![position as u32; rows]);
+            let mut extra: Vec<ArrayRef> = query_indices
+                .iter()
+                .map(|i| arrow::compute::take(queries.column(*i), &repeat, None))
+                .collect::<std::result::Result<_, _>>()?;
+            extra.push(Arc::new(Int64Array::from(vec![position as i64; rows])));
+            batches.push(top.into_batch(&corpus_schema, schema.clone(), &extra)?);
+        }
+        Ok(concat_batches(&schema, &batches)?)
     }
 
     /// The vector column `search` names, checked as Spark's `HoodieVectorSearchPlanBuilder`
@@ -250,6 +330,9 @@ impl Table {
                 .filter(|f| f.name() != &corpus.column)
                 .collect::<Vec<_>>(),
         ));
+        if queries.is_empty() {
+            return Ok((corpus_schema, Vec::new()));
+        }
         let mut state = Scan {
             column: corpus.column.clone(),
             metric: search.metric,
@@ -277,6 +360,78 @@ struct Corpus {
     column: String,
     element: DataType,
     dimension: usize,
+}
+
+/// The query vectors of `queries`, widened, with the index of their column.
+fn query_vectors(
+    queries: &RecordBatch,
+    query_column: &str,
+    corpus: &Corpus,
+) -> Result<(usize, Vec<Option<Vec<f64>>>)> {
+    let schema = queries.schema();
+    let (index, field) = schema
+        .fields()
+        .iter()
+        .enumerate()
+        .find(|(_, f)| f.name().eq_ignore_ascii_case(query_column))
+        .ok_or_else(|| {
+            CoreError::Schema(format!(
+                "Embedding column '{query_column}' not found in the query batch"
+            ))
+        })?;
+    let (item, dimension) = match field.data_type() {
+        DataType::FixedSizeList(item, dimension) => (item, Some(*dimension as usize)),
+        DataType::List(item) | DataType::LargeList(item) => (item, None),
+        other => {
+            return Err(CoreError::Schema(format!(
+                "Embedding column '{query_column}' has type {other}, expected an array type"
+            )));
+        }
+    };
+    if item.data_type() != &corpus.element {
+        return Err(CoreError::Schema(format!(
+            "Corpus embedding column '{}' has element type {} but query embedding column \
+             '{query_column}' has element type {}. Both must use the same element type.",
+            corpus.column,
+            corpus.element,
+            item.data_type()
+        )));
+    }
+    if let Some(dimension) = dimension
+        && dimension != corpus.dimension
+    {
+        return Err(CoreError::Schema(format!(
+            "Corpus embedding dimension ({}) does not match query embedding dimension \
+             ({dimension})",
+            corpus.dimension
+        )));
+    }
+    let column = queries.column(index);
+    let vectors = (0..column.len())
+        .map(|row| {
+            if column.is_null(row) {
+                return Ok(None);
+            }
+            let vector = match column.data_type() {
+                DataType::FixedSizeList(..) => column.as_fixed_size_list().value(row),
+                DataType::List(_) => column.as_list::<i32>().value(row),
+                _ => column.as_list::<i64>().value(row),
+            };
+            if vector.len() != corpus.dimension {
+                return Err(CoreError::Schema(format!(
+                    "Hudi vector search: vector dimension mismatch ({} vs {}). Ensure all \
+                     embeddings have the same number of dimensions as the query vector.",
+                    corpus.dimension,
+                    vector.len()
+                )));
+            }
+            let widened = cast(&vector, &DataType::Float64)?;
+            Ok(Some(
+                widened.as_primitive::<Float64Type>().values().to_vec(),
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok((index, vectors))
 }
 
 /// The search state carried across the batches of one scan.
@@ -311,9 +466,10 @@ impl Scan {
     }
 }
 
-/// The corpus columns, then the distance.
-fn output_schema(corpus: &SchemaRef) -> SchemaRef {
+/// The corpus columns, then `extra`, then the distance.
+fn output_schema(corpus: &SchemaRef, extra: &[FieldRef]) -> SchemaRef {
     let mut fields: Vec<FieldRef> = corpus.fields().iter().cloned().collect();
+    fields.extend(extra.iter().cloned());
     fields.push(Arc::new(Field::new(
         DISTANCE_COLUMN,
         DataType::Float64,

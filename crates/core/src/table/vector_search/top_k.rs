@@ -46,6 +46,11 @@ impl TopK {
         }
     }
 
+    /// The number of rows kept.
+    pub(super) fn kept(&self) -> usize {
+        self.distances.len()
+    }
+
     /// Keep the rows of `batch` that are among the `k` nearest so far. `distances` holds
     /// each row's distance, `None` for a null vector.
     pub(super) fn offer(
