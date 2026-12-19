@@ -491,6 +491,33 @@ class HudiTable:
             pyarrow.Schema: The schema of the table.
         """
         ...
+    def read_blob(
+        self, blobs: Union["pyarrow.Array", "pyarrow.ChunkedArray"]
+    ) -> "pyarrow.Array":
+        """
+        Returns the bytes of each row of a BLOB column.
+
+        A BLOB column is a struct of ``type``, ``data`` and ``reference``;
+        reads mark it with ``hudi_type`` set to ``BLOB`` in its field
+        metadata. Pass a nested column with its parent's nulls applied. A null row
+        gives null bytes and an ``INLINE`` row its ``data``. An
+        ``OUT_OF_LINE`` row reads ``length`` bytes at ``offset`` of
+        ``reference.external_path``, or the whole file when both are null.
+        A path with a URI scheme is read as given, one starting with ``/``
+        from the table's storage, and any other path relative to the table
+        base path, which it must not leave.
+
+        Args:
+            blobs: A BLOB column as this table reads it.
+
+        Returns:
+            pyarrow.Array: A ``large_binary`` array with one value per row.
+
+        Raises:
+            HudiCoreError: If ``blobs`` is not a BLOB column, a row is
+                malformed, or a referenced range cannot be read.
+        """
+        ...
     def get_schema_with_meta_fields(self) -> "pyarrow.Schema":
         """
         Returns the schema of the Hudi table, with meta fields prepended.

@@ -26,12 +26,17 @@ pub(crate) mod avro_names;
 pub mod avro_schema_utils;
 pub mod avsc;
 pub mod batch_evolution;
+pub mod blob;
 pub mod delete;
 pub mod extended_promotion;
 pub(crate) mod history;
 pub mod parquet_list_norm;
 pub mod resolver;
 pub mod variant;
+
+/// Field metadata key that marks a column with a Hudi logical type Arrow has no
+/// type for, holding Java Hudi's type descriptor (`HoodieSchema.TYPE_METADATA_FIELD`).
+pub(crate) const HUDI_TYPE_METADATA_KEY: &str = "hudi_type";
 
 pub fn prepend_meta_fields(schema: SchemaRef) -> Result<Schema> {
     let meta_field_schema = MetaField::schema();

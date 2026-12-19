@@ -16,6 +16,8 @@
 // under the License.
 
 use crate::error::{CoreError, Result};
+use crate::schema::HUDI_TYPE_METADATA_KEY;
+use crate::schema::blob;
 use apache_avro::Schema as AvroSchema;
 use apache_avro::schema::{Alias, DecimalSchema, EnumSchema, FixedSchema, Name, RecordSchema};
 use apache_avro::schema::{NamesRef, ResolvedSchema};
@@ -206,6 +208,16 @@ impl SchemaConverter<'_> {
         if is_hudi_variant_schema(schema) && has_variant_shape(&field) {
             field.try_with_extension_type(VariantType)?;
         }
+        if let (AvroSchema::Record(record), DataType::Struct(children)) =
+            (schema, field.data_type())
+            && has_logical_type(record, blob::BLOB_LOGICAL_TYPE)
+            && blob::has_blob_shape(children)
+        {
+            field.metadata_mut().insert(
+                HUDI_TYPE_METADATA_KEY.to_string(),
+                blob::BLOB_TYPE_DESCRIPTOR.to_string(),
+            );
+        }
         Ok(field)
     }
 }
@@ -226,9 +238,14 @@ fn is_hudi_variant_schema(schema: &AvroSchema) -> bool {
 }
 
 fn is_hudi_variant_record(record_schema: &RecordSchema) -> bool {
+    has_logical_type(record_schema, HUDI_VARIANT_LOGICAL_TYPE)
+}
+
+/// apache-avro keeps a record's `logicalType` among its unparsed attributes.
+fn has_logical_type(record_schema: &RecordSchema, logical_type: &str) -> bool {
     matches!(
         record_schema.attributes.get(AVRO_LOGICAL_TYPE_KEY),
-        Some(serde_json::Value::String(logical_type)) if logical_type == HUDI_VARIANT_LOGICAL_TYPE
+        Some(serde_json::Value::String(t)) if t == logical_type
     )
 }
 
