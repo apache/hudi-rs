@@ -49,7 +49,7 @@ use crate::storage::Storage;
 use crate::table::ReadOptions;
 use crate::write::append::{arrow_schema_to_avro_json, with_meta_columns};
 use crate::write::file::{base_file_bloom_filter_config, parquet_writer_props};
-use crate::write::{ParquetFileWriter, align_batch_to_schema};
+use crate::write::{ParquetFileWriter, align_batch_to_schema, normalize_write_batch};
 
 const DELETE_FIELD: &str = "_hoodie_is_deleted";
 
@@ -74,6 +74,10 @@ impl WriteStatus {
 struct StagedWrite {
     storage: Arc<Storage>,
     configs: Arc<HudiConfigs>,
+    version: isize,
+    /// The caller's data schema, which input batches must match.
+    input: SchemaRef,
+    /// `input` as [`normalize_write_batch`] stores it.
     schema: SchemaRef,
     instant: String,
     partition: String,
@@ -152,7 +156,7 @@ impl StagedWrite {
 
         let mut fields = Vec::with_capacity(self.schema.fields().len() + 1);
         let mut arrays = Vec::with_capacity(fields.capacity());
-        for field in self.schema.fields() {
+        for field in self.input.fields() {
             let name = field.name();
             let array = match batch.column_by_name(name) {
                 Some(array) if array.data_type() == field.data_type() => array.clone(),
@@ -224,6 +228,7 @@ impl StagedWrite {
             arrays,
             &RecordBatchOptions::new().with_row_count(Some(rows)),
         )?;
+        let data = normalize_write_batch(&data, self.version)?;
         let offset = NEXT_SEQUENCE
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |start| {
                 start.checked_add(rows)

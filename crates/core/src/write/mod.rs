@@ -212,32 +212,23 @@ pub(crate) fn normalize_write_batch(
     batch: &arrow_array::RecordBatch,
     version: isize,
 ) -> Result<arrow_array::RecordBatch> {
-    use arrow_schema::Field;
     let batch = strip_meta_columns(batch)?;
     let source = batch.schema();
     for (field, column) in source.fields().iter().zip(batch.columns()) {
-        if version < 9 && crate::schema::variant::contains_variant(field) {
-            return Err(CoreError::Unsupported(
-                "Variant writes require table version 9".into(),
-            ));
-        }
+        check_variant_version(field, version)?;
         variant::validate(field, column)?;
     }
-    let read_back = crate::schema::resolver::avro_json_to_arrow_schema(
-        &append::arrow_schema_to_avro_json(&source)?,
-    )?;
+    let target = normalize_write_schema(&source, version)?;
     let mut changed = false;
-    let mut fields = Vec::with_capacity(batch.num_columns());
     let mut columns = Vec::with_capacity(batch.num_columns());
-    for ((field, column), read_back) in source
+    for ((field, column), target) in source
         .fields()
         .iter()
         .zip(batch.columns())
-        .zip(read_back.fields())
+        .zip(target.fields())
     {
-        let target = read_back.data_type();
+        let target = target.data_type();
         if target == field.data_type() {
-            fields.push(field.clone());
             columns.push(column.clone());
             continue;
         }
@@ -255,21 +246,59 @@ pub(crate) fn normalize_write_batch(
                     field.data_type()
                 ))
             })?;
-        fields.push(std::sync::Arc::new(
-            Field::new(field.name(), target.clone(), field.is_nullable())
-                .with_metadata(field.metadata().clone()),
-        ));
         columns.push(casted);
     }
     if !changed {
         return Ok(batch);
     }
-    let schema = std::sync::Arc::new(arrow_schema::Schema::new_with_metadata(
+    arrow_array::RecordBatch::try_new(std::sync::Arc::new(target), columns)
+        .map_err(|e| CoreError::Schema(format!("cannot rebuild batch for writing: {e}")))
+}
+
+/// The schema [`normalize_write_batch`] gives a batch of `source` without meta columns.
+pub(crate) fn normalize_write_schema(
+    source: &arrow_schema::Schema,
+    version: isize,
+) -> Result<arrow_schema::Schema> {
+    use arrow_schema::Field;
+    for field in source.fields() {
+        check_variant_version(field, version)?;
+    }
+    let read_back = crate::schema::resolver::avro_json_to_arrow_schema(
+        &append::arrow_schema_to_avro_json(source)?,
+    )?;
+    let fields: Vec<_> = source
+        .fields()
+        .iter()
+        .zip(read_back.fields())
+        .map(|(field, read_back)| {
+            if read_back.data_type() == field.data_type() {
+                field.clone()
+            } else {
+                std::sync::Arc::new(
+                    Field::new(
+                        field.name(),
+                        read_back.data_type().clone(),
+                        field.is_nullable(),
+                    )
+                    .with_metadata(field.metadata().clone()),
+                )
+            }
+        })
+        .collect();
+    Ok(arrow_schema::Schema::new_with_metadata(
         fields,
         source.metadata().clone(),
-    ));
-    arrow_array::RecordBatch::try_new(schema, columns)
-        .map_err(|e| CoreError::Schema(format!("cannot rebuild batch for writing: {e}")))
+    ))
+}
+
+fn check_variant_version(field: &arrow_schema::Field, version: isize) -> Result<()> {
+    if version < 9 && crate::schema::variant::contains_variant(field) {
+        return Err(CoreError::Unsupported(
+            "Variant writes require table version 9".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Java-style data file id used by FSUtils.createNewFileId.

@@ -37,6 +37,7 @@ use crate::storage::Storage;
 use crate::timeline::util::parse_timeline_format;
 use crate::write::file::max_parquet_file_size;
 use crate::write::keygen::relative_data_path;
+use crate::write::normalize_write_schema;
 use crate::write::rewrite::validate::{event_time_ordering_fields, validate_merge_options};
 
 /// Configures a write handle over a caller-assigned Hudi file group.
@@ -259,6 +260,8 @@ impl<H> WriteHandleBuilder<H> {
             }
         }
 
+        let stored = Arc::new(normalize_write_schema(&schema, version)?);
+
         let (base, logs) = self.slice.parse(&self.partition, &self.file_id)?;
         let file_name = match kind {
             HandleKind::Create => {
@@ -330,7 +333,9 @@ impl<H> WriteHandleBuilder<H> {
         Ok(StagedWrite {
             storage,
             configs,
-            schema,
+            version,
+            input: schema,
+            schema: stored,
             instant: self.instant,
             partition: self.partition,
             file_id: self.file_id,
