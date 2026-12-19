@@ -591,7 +591,7 @@ type MapRow = (
 );
 
 /// `id`, an `attrs` map with the field names `MapBuilder` gives it, and `v`.
-fn map_rows(rows: &[MapRow], with_key: bool) -> RecordBatch {
+fn map_rows(rows: &[MapRow], v: i64, with_key: bool) -> RecordBatch {
     use arrow_array::builder::{MapBuilder, StringBuilder};
     let mut attrs = MapBuilder::new(None, StringBuilder::new(), StringBuilder::new());
     for (_, entries) in rows {
@@ -607,7 +607,7 @@ fn map_rows(rows: &[MapRow], with_key: bool) -> RecordBatch {
         ("attrs", Arc::new(attrs.finish()) as ArrayRef),
         (
             "v",
-            Arc::new(Int64Array::from(vec![1; rows.len()])) as ArrayRef,
+            Arc::new(Int64Array::from(vec![v; rows.len()])) as ArrayRef,
         ),
     ];
     if with_key {
@@ -629,7 +629,7 @@ async fn appended_map_table(dir: &tempfile::TempDir, rows: &[MapRow]) -> Result<
         .with_ordering_fields(["v"])
         .create()
         .await?;
-    table.append([map_rows(rows, false)]).await?;
+    table.append([map_rows(rows, 1, false)]).await?;
     let mut files = std::fs::read_dir(dir.path())?
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .filter(|name| name.ends_with(".parquet"));
@@ -641,7 +641,7 @@ async fn appended_map_table(dir: &tempfile::TempDir, rows: &[MapRow]) -> Result<
 fn map_handle<H>(table: &Table, builder: WriteHandleBuilder<H>) -> WriteHandleBuilder<H> {
     builder
         .with_resolved_options(table.hudi_configs.as_options())
-        .with_data_schema(map_rows(&[], false).schema())
+        .with_data_schema(map_rows(&[], 1, false).schema())
         .with_instant_time("29991231000000000")
         .with_partition_path("")
         .with_write_token("0-1-0")
@@ -654,15 +654,22 @@ fn file_fields(dir: &tempfile::TempDir, file: &str) -> arrow_schema::Fields {
     builder.schema().fields().clone()
 }
 
+type MapEntries = Vec<(String, Option<Vec<String>>)>;
+
 /// `(id, attrs)` of every row, read with the table's commit schema.
-async fn read_map_rows(table: &Table, file: &str) -> Result<Vec<(String, Option<Vec<String>>)>> {
+async fn read_map_rows(table: &Table, file: &str) -> Result<MapEntries> {
     let reader = table
         .create_file_group_reader_with_options(None, Vec::<(String, String)>::new())
         .await?;
     let rows = reader
         .read_file_slice_from_paths(file, Vec::<String>::new(), &ReadOptions::new())
         .await?;
-    let ids = string_column(&rows, "id")?;
+    map_entries(&rows)
+}
+
+/// `(id, attrs)` of every row, sorted by id.
+fn map_entries(rows: &RecordBatch) -> Result<MapEntries> {
+    let ids = string_column(rows, "id")?;
     let attrs = rows
         .column_by_name("attrs")
         .unwrap()
@@ -701,7 +708,7 @@ async fn test_create_handle_stores_map_columns_as_append_does() -> Result<()> {
         ("c", Some(vec![])),
         ("d", Some(vec![("k1", Some("x")), ("k2", Some("y"))])),
     ];
-    handle.write(&map_rows(&rows, true)).await?;
+    handle.write(&map_rows(&rows, 1, true)).await?;
     handle.close().await?;
 
     let expected = |pairs: &[&str]| Some(pairs.iter().map(|p| p.to_string()).collect());
@@ -729,7 +736,7 @@ async fn test_merge_handle_rewrites_map_columns_as_append_stores_them() -> Resul
         .build()?;
     let path = handle.path().to_owned();
     let rows: [MapRow; 2] = [("b", Some(vec![("k2", Some("y"))])), ("c", Some(vec![]))];
-    handle.write(&map_rows(&rows, true)).await?;
+    handle.write(&map_rows(&rows, 1, true)).await?;
     handle.close().await?.unwrap();
 
     assert_eq!(file_fields(&dir, &path), file_fields(&dir, &appended));
@@ -749,7 +756,7 @@ async fn test_merge_handle_rewrites_map_columns_as_append_stores_them() -> Resul
 async fn test_handles_reject_sorted_maps_as_append_does() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (mut table, _) = appended_map_table(&dir, &[("a", None)]).await?;
-    let rows = map_rows(&[("b", Some(vec![("k", Some("v"))]))], true);
+    let rows = map_rows(&[("b", Some(vec![("k", Some("v"))]))], 1, true);
     let sorted = |batch: &RecordBatch| -> RecordBatch {
         let schema = batch.schema();
         let (index, field) = schema.column_with_name("attrs").unwrap();
@@ -772,12 +779,79 @@ async fn test_handles_reject_sorted_maps_as_append_does() -> Result<()> {
         .append([sorted(&rows).project(&[1, 2, 3])?])
         .await
         .unwrap_err();
-    let mut handle = map_handle(&table, CreateHandle::builder(table.base_url()))
+    let built = map_handle(&table, CreateHandle::builder(table.base_url()))
         .with_data_schema(sorted(&rows).project(&[1, 2, 3])?.schema())
         .with_file_id("created-0")
+        .build()
+        .err()
+        .expect("a sorted map cannot be stored, so build must refuse it");
+    let shape = |error: &CoreError| {
+        let message = error.to_string();
+        message.split_once(" for writing: ").unwrap().0.to_owned()
+    };
+    assert_eq!(shape(&built), shape(&appended));
+    assert!(shape(&built).contains("cannot convert column 'attrs'"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_append_handle_logs_map_columns_as_append_stores_them() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut table = Table::create(dir.path().to_str().unwrap())
+        .with_table_name("maps")
+        .with_table_type(crate::config::table::TableTypeValue::MergeOnRead)
+        .with_record_key_fields(["id"])
+        .with_ordering_fields(["v"])
+        .create()
+        .await?;
+    table.append([map_rows(&[("z", None)], 1, false)]).await?;
+    let mut base = map_handle(&table, CreateHandle::builder(table.base_url()))
+        .with_file_id("group-0")
         .build()?;
-    let staged = handle.write(&sorted(&rows)).await.unwrap_err();
-    assert_eq!(staged.to_string(), appended.to_string());
-    assert!(staged.to_string().contains("cannot convert column 'attrs'"));
+    let base_path = base.path().to_owned();
+    let first: [MapRow; 2] = [("a", Some(vec![("k", Some("v"))])), ("b", None)];
+    base.write(&map_rows(&first, 1, true)).await?;
+    base.close().await?;
+
+    let mut log = map_handle(&table, AppendHandle::builder(table.base_url()))
+        .with_file_id("group-0")
+        .with_instant_time("29991231000000001")
+        .with_log_version(1)
+        .with_file_slice(Some(&base_path), &[])
+        .build()?;
+    let log_path = log.path().to_owned();
+    let second: [MapRow; 2] = [("b", Some(vec![("k2", Some("y"))])), ("c", Some(vec![]))];
+    log.write(&map_rows(&second, 2, true)).await?;
+    log.close().await?;
+
+    let reader = FileGroupReader::builder(table.base_url().to_string())
+        .with_resolved_options(table.hudi_configs.as_options())
+        .with_data_schema(Arc::new(table.get_schema_with_meta_fields().await?))
+        .build()?;
+    let rows = reader
+        .read_file_slice_from_paths(&base_path, [&log_path], &ReadOptions::new())
+        .await?;
+    let expected = |pairs: &[&str]| Some(pairs.iter().map(|p| p.to_string()).collect());
+    assert_eq!(
+        map_entries(&rows)?,
+        [
+            ("a".into(), expected(&["k=v"])),
+            ("b".into(), expected(&["k2=y"])),
+            ("c".into(), expected(&[])),
+        ]
+    );
+    let storage = Storage::new(Arc::default(), table.hudi_configs.clone())?;
+    let mut log = LogFileReader::new(table.hudi_configs.clone(), storage, &log_path).await?;
+    let blocks = log
+        .read_all_blocks(&InstantRange::up_to("30001231000000000", "UTC"))
+        .await?;
+    let LogBlockContent::Records(data) = &blocks[0].content else {
+        panic!("expected Parquet records");
+    };
+    let stored = table.get_schema().await?;
+    assert_eq!(
+        data.data_batches[0].schema().field_with_name("attrs")?,
+        stored.field_with_name("attrs")?
+    );
     Ok(())
 }

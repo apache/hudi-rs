@@ -49,7 +49,7 @@ use crate::storage::Storage;
 use crate::table::ReadOptions;
 use crate::write::append::{arrow_schema_to_avro_json, with_meta_columns};
 use crate::write::file::{base_file_bloom_filter_config, parquet_writer_props};
-use crate::write::{ParquetFileWriter, align_batch_to_schema, normalize_write_batch};
+use crate::write::{ParquetFileWriter, align_batch_to_schema, cast_batch_to, variant};
 
 const DELETE_FIELD: &str = "_hoodie_is_deleted";
 
@@ -74,10 +74,9 @@ impl WriteStatus {
 struct StagedWrite {
     storage: Arc<Storage>,
     configs: Arc<HudiConfigs>,
-    version: isize,
     /// The caller's data schema, which input batches must match.
     input: SchemaRef,
-    /// `input` as [`normalize_write_batch`] stores it.
+    /// `input` as `Table::append` stores it.
     schema: SchemaRef,
     instant: String,
     partition: String,
@@ -155,8 +154,9 @@ impl StagedWrite {
         let has_data = (0..rows).any(|row| !deleted(row));
 
         let mut fields = Vec::with_capacity(self.schema.fields().len() + 1);
+        let mut targets = Vec::with_capacity(fields.capacity());
         let mut arrays = Vec::with_capacity(fields.capacity());
-        for field in self.input.fields() {
+        for (field, target) in self.input.fields().iter().zip(self.schema.fields()) {
             let name = field.name();
             let array = match batch.column_by_name(name) {
                 Some(array) if array.data_type() == field.data_type() => array.clone(),
@@ -187,15 +187,22 @@ impl StagedWrite {
                     "write batch has a null in required column '{name}'"
                 )));
             }
-            fields.push(if mutations {
-                Arc::new(field.as_ref().clone().with_nullable(true))
-            } else {
-                field.clone()
-            });
+            variant::validate(field, &array)?;
+            let nullable = |field: &Arc<Field>| {
+                if mutations {
+                    Arc::new(field.as_ref().clone().with_nullable(true))
+                } else {
+                    field.clone()
+                }
+            };
+            fields.push(nullable(field));
+            targets.push(nullable(target));
             arrays.push(array);
         }
         if mutations && self.schema.column_with_name(DELETE_FIELD).is_none() {
-            fields.push(Arc::new(Field::new(DELETE_FIELD, DataType::Boolean, true)));
+            let delete = Arc::new(Field::new(DELETE_FIELD, DataType::Boolean, true));
+            fields.push(delete.clone());
+            targets.push(delete);
             arrays.push(
                 batch
                     .column_by_name(DELETE_FIELD)
@@ -228,7 +235,7 @@ impl StagedWrite {
             arrays,
             &RecordBatchOptions::new().with_row_count(Some(rows)),
         )?;
-        let data = normalize_write_batch(&data, self.version)?;
+        let data = cast_batch_to(&data, &Arc::new(Schema::new(targets)))?;
         let offset = NEXT_SEQUENCE
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |start| {
                 start.checked_add(rows)

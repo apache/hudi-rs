@@ -219,16 +219,25 @@ pub(crate) fn normalize_write_batch(
         variant::validate(field, column)?;
     }
     let target = normalize_write_schema(&source, version)?;
+    cast_batch_to(&batch, &std::sync::Arc::new(target))
+}
+
+/// Casts each column of `batch` whose type differs from the same column of `target`.
+pub(crate) fn cast_batch_to(
+    batch: &arrow_array::RecordBatch,
+    target: &arrow_schema::SchemaRef,
+) -> Result<arrow_array::RecordBatch> {
     let mut changed = false;
     let mut columns = Vec::with_capacity(batch.num_columns());
-    for ((field, column), target) in source
+    for ((field, column), to) in batch
+        .schema()
         .fields()
         .iter()
         .zip(batch.columns())
         .zip(target.fields())
     {
-        let target = target.data_type();
-        if target == field.data_type() {
+        let to = to.data_type();
+        if to == field.data_type() {
             columns.push(column.clone());
             continue;
         }
@@ -238,21 +247,31 @@ pub(crate) fn normalize_write_batch(
             safe: false,
             ..Default::default()
         };
-        let casted =
-            arrow::compute::cast_with_options(column.as_ref(), target, &options).map_err(|e| {
-                CoreError::Schema(format!(
-                    "cannot convert column '{}' from {} to {target} for writing: {e}",
-                    field.name(),
-                    field.data_type()
-                ))
-            })?;
+        let casted = arrow::compute::cast_with_options(column.as_ref(), to, &options)
+            .map_err(|e| write_cast_error(field, to, e))?;
         columns.push(casted);
     }
     if !changed {
-        return Ok(batch);
+        return Ok(batch.clone());
     }
-    arrow_array::RecordBatch::try_new(std::sync::Arc::new(target), columns)
-        .map_err(|e| CoreError::Schema(format!("cannot rebuild batch for writing: {e}")))
+    arrow_array::RecordBatch::try_new_with_options(
+        target.clone(),
+        columns,
+        &arrow_array::RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+    )
+    .map_err(|e| CoreError::Schema(format!("cannot rebuild batch for writing: {e}")))
+}
+
+pub(crate) fn write_cast_error(
+    field: &arrow_schema::Field,
+    to: &arrow_schema::DataType,
+    detail: impl std::fmt::Display,
+) -> CoreError {
+    CoreError::Schema(format!(
+        "cannot convert column '{}' from {} to {to} for writing: {detail}",
+        field.name(),
+        field.data_type()
+    ))
 }
 
 /// The schema [`normalize_write_batch`] gives a batch of `source` without meta columns.
