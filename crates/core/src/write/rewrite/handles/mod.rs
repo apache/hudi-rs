@@ -49,6 +49,7 @@ use crate::storage::Storage;
 use crate::table::ReadOptions;
 use crate::write::append::{arrow_schema_to_avro_json, with_meta_columns};
 use crate::write::file::{base_file_bloom_filter_config, parquet_writer_props};
+use crate::write::markers::{self, Marker, MarkerIoType};
 use crate::write::{ParquetFileWriter, align_batch_to_schema};
 
 const DELETE_FIELD: &str = "_hoodie_is_deleted";
@@ -58,8 +59,10 @@ const DELETE_FIELD: &str = "_hoodie_is_deleted";
 // stamp two versions of the same key with the same sequence number.
 static NEXT_SEQUENCE: AtomicUsize = AtomicUsize::new(0);
 
-/// The Java-compatible statistics for a single staged file.
-#[derive(Debug)]
+/// The Java-compatible statistics for a single staged file. It serializes so
+/// a caller can checkpoint it and pass it to [`Table::recommit`](crate::table::Table::recommit);
+/// its JSON form stays readable, and fields added later are `#[serde(default)]`.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct WriteStatus {
     stat: HoodieWriteStat,
 }
@@ -112,6 +115,21 @@ impl StagedWrite {
             fields.push(Arc::new(Field::new(DELETE_FIELD, DataType::Boolean, true)));
         }
         Arc::new(Schema::new(fields))
+    }
+
+    // Owns its inputs: a handle holding a Parquet writer is not `Sync`.
+    fn create_marker(
+        &self,
+        io_type: MarkerIoType,
+    ) -> impl Future<Output = Result<()>> + Send + 'static {
+        let storage = self.storage.clone();
+        let instant = self.instant.clone();
+        let marker = Marker {
+            partition_path: self.partition.clone(),
+            file_name: self.file_name.clone(),
+            io_type,
+        };
+        async move { markers::create_direct_marker(&storage, &instant, &marker).await }
     }
 
     fn prepare(
@@ -299,8 +317,8 @@ fn invalid_handle() -> CoreError {
 
 /// Stages a Parquet base file for inserts into a caller-assigned file group.
 ///
-/// The caller creates the marker and any partition metadata before writing,
-/// then includes the returned status in its own commit.
+/// The caller creates the marker before writing, then passes the returned
+/// status to [`Table::commit`](crate::table::Table::commit).
 ///
 /// # Example
 /// ```
@@ -335,7 +353,7 @@ fn invalid_handle() -> CoreError {
 ///     .with_write_token("0-1-0")
 ///     .with_task_partition_id(0)
 ///     .build()?;
-/// // The coordinator creates the CREATE marker for handle.path() here.
+/// handle.create_marker().await?;
 /// handle.write(&batch).await?;
 /// let status = handle.close().await?;
 /// assert_eq!(status.stat().num_inserts, Some(1));
@@ -366,6 +384,13 @@ impl CreateHandle {
     /// The output path relative to the table root, available before any writes.
     pub fn path(&self) -> &str {
         &self.staged.path
+    }
+
+    /// Create the CREATE marker for [`Self::path`], as Flink's handles do with
+    /// `WriteMarkers#createIfNotExists`. Await the returned future before the
+    /// first [`Self::write`].
+    pub fn create_marker(&self) -> impl Future<Output = Result<()>> + Send + 'static {
+        self.staged.create_marker(MarkerIoType::Create)
     }
 
     /// Whether the estimated size is below the base-file size limit.
@@ -481,7 +506,7 @@ impl CreateHandle {
 ///     .with_task_partition_id(0)
 ///     .with_file_slice(Some(&previous_path), &[])
 ///     .build()?;
-/// // The coordinator creates the MERGE marker for handle.path() here.
+/// handle.create_marker().await?;
 /// handle.write(&batch).await?;
 /// let status = handle.close().await?.expect("the key was updated");
 /// assert_eq!(status.stat().num_update_writes, Some(1));
@@ -509,6 +534,13 @@ impl MergeHandle {
     /// The output path relative to the table root, including any derived rollover token.
     pub fn path(&self) -> &str {
         &self.staged.path
+    }
+
+    /// Create the MERGE marker for [`Self::path`], as Flink's handles do with
+    /// `WriteMarkers#createIfNotExists`. Await the returned future before the
+    /// first [`Self::write`].
+    pub fn create_marker(&self) -> impl Future<Output = Result<()>> + Send + 'static {
+        self.staged.create_marker(MarkerIoType::Merge)
     }
 
     /// Add a batch of upserts or deletes for this file group.

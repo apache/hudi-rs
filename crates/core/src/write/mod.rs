@@ -22,8 +22,9 @@
 //! `update`, `delete`, `delete_keys`, `overwrite`, and `dynamic_partition_overwrite`. A write that
 //! changes data is one commit, and updates the metadata table (when enabled) in the same
 //! transaction. Merge-on-read tables also compact (experimental) with `compact` and
-//! `await_compaction`. This module holds [`WriteResult`], [`UpsertOptions`],
-//! [`CompactionResult`], the [`TableCreateBuilder`] behind
+//! `await_compaction`. Files staged with [`CreateHandle`] and [`MergeHandle`] are committed
+//! with `start_commit`, `commit`, `recommit` and `pending_commits`. This module holds
+//! [`WriteResult`], [`UpsertOptions`], [`CompactionResult`], the [`TableCreateBuilder`] behind
 //! [`Table::create`](crate::table::Table::create), and the lock provider types. Every write
 //! returns a [`WriteResult`].
 
@@ -43,6 +44,7 @@ mod variant;
 pub use variant::AppendOptions;
 pub(crate) mod rollback;
 pub(crate) mod sizing;
+pub(crate) mod transaction;
 
 pub(crate) use append::append_batches;
 pub(crate) use append::set_commit_timezone;
@@ -811,7 +813,16 @@ pub(crate) async fn complete_write(
             return Err(error);
         }
     };
-    complete_updated_write(table, instant, action, commit_bytes, updated, written_paths).await
+    complete_updated_write(
+        table,
+        instant,
+        action,
+        commit_bytes,
+        updated,
+        written_paths,
+        None,
+    )
+    .await
 }
 
 /// The metadata table partitions a write has updated, for its delta commit.
@@ -937,7 +948,8 @@ pub(crate) async fn update_metadata_table(
 /// The second half of [`complete_write`], after [`update_metadata_table`]:
 /// the index definitions, then under the lock the metadata delta commit, the
 /// completed data instant and post-commit bookkeeping, then a reload of this
-/// handle's timeline.
+/// handle's timeline. `staged_stats` are a staged commit's, checked under the
+/// lock before anything completes; its markers are direct.
 pub(crate) async fn complete_updated_write(
     table: &mut crate::table::Table,
     instant: &str,
@@ -945,6 +957,7 @@ pub(crate) async fn complete_updated_write(
     commit_bytes: Vec<u8>,
     updated: UpdatedMetadataTable,
     written_paths: &[String],
+    staged_stats: Option<&[crate::metadata::commit::HoodieWriteStat]>,
 ) -> Result<CompletedWrite> {
     let storage = table.file_system_view.storage.clone();
     let UpdatedMetadataTable {
@@ -964,6 +977,9 @@ pub(crate) async fn complete_updated_write(
     }
     let lock = lock::lock_provider_for(table);
     let critical_section = lock.lock().await?;
+    if let Some(stats) = staged_stats {
+        transaction::ensure_committable(table, instant, stats).await?;
+    }
     let metadata_commit = async {
         if fences_metadata_commit || fenced_with_instant {
             metadata::complete_metadata_commit(storage.as_ref(), instant, mdt_stats).await
@@ -1032,10 +1048,14 @@ pub(crate) async fn complete_updated_write(
 
         let _ = table.timeline.reload_completed_commits().await;
     };
-    futures::join!(
-        markers::delete_written_markers(storage.as_ref(), instant),
-        bookkeeping
-    );
+    let delete_markers = async {
+        if staged_stats.is_some() {
+            markers::delete_marker_dir(storage.as_ref(), instant).await;
+        } else {
+            markers::delete_written_markers(storage.as_ref(), instant).await;
+        }
+    };
+    futures::join!(delete_markers, bookkeeping);
     table.clear_read_caches();
     Ok(CompletedWrite {
         completion_time: completion,

@@ -601,7 +601,7 @@ async fn rollback_instant(
 /// (Java rolls the MDT deltacommit back via the MDT write client; deletion is
 /// the single-writer equivalent, since the log files are per-instant and never
 /// shared.)
-async fn rollback_orphan_mdt_writes(storage: &Storage, failed_ts: &str) -> Result<()> {
+pub(crate) async fn rollback_orphan_mdt_writes(storage: &Storage, failed_ts: &str) -> Result<()> {
     let mdt_timeline = format!("{METADATA_BASE}/.hoodie/timeline");
     let timeline_files = match storage.list_files(Some(&mdt_timeline)).await {
         Ok(files) => files,
