@@ -30,6 +30,7 @@ use tempfile::{Builder as TempDirBuilder, tempdir};
 use url::Url;
 use zip::ZipArchive;
 
+pub mod blob;
 pub mod gold;
 pub mod gold_options;
 pub mod util;
