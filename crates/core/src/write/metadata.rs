@@ -1547,6 +1547,52 @@ pub(crate) async fn mdt_partition_latest_slices_with_sizes(
     Ok((slices, sizes))
 }
 
+/// [`mdt_partition_latest_slices_with_sizes`] with base files fenced by
+/// `mdt_timeline`, or `None` when the partition holds a base file that
+/// timeline does not admit. Such a base comes from a compaction the timeline
+/// had not completed: once it completes, a clean may remove the files the
+/// timeline does admit, so fencing by it alone can leave slices that are not
+/// the partition as of that timeline.
+pub(crate) async fn mdt_partition_latest_slices_as_of(
+    storage: &Storage,
+    partition: &str,
+    mdt_timeline: &crate::timeline::Timeline,
+) -> Result<
+    Option<(
+        Vec<(String, Option<String>, Vec<String>)>,
+        HashMap<String, u64>,
+    )>,
+> {
+    use std::str::FromStr;
+    let dir = format!("{METADATA_BASE}/{partition}");
+    let Some(listed) = list_mdt_partition(storage, &dir).await? else {
+        return Ok(Some((Vec::new(), HashMap::new())));
+    };
+    let committed = CommittedMdtInstants::from_timeline(mdt_timeline);
+    for file in &listed {
+        if is_mdt_base_file(&file.name)
+            && !committed.is_committed(
+                &crate::file_group::base_file::BaseFile::from_str(&file.name)?.commit_timestamp,
+            )
+        {
+            return Ok(None);
+        }
+    }
+    let sizes = listed
+        .iter()
+        .map(|file| (format!("{dir}/{}", file.name), file.size))
+        .collect();
+    let slices =
+        mdt_partition_latest_slices_fenced(storage, partition, Some(mdt_timeline), Some(listed))
+            .await?;
+    Ok(Some((slices, sizes)))
+}
+
+/// Whether `name` is a metadata table base file.
+fn is_mdt_base_file(name: &str) -> bool {
+    name.ends_with(".hfile") && !name.starts_with('.')
+}
+
 /// [`mdt_partition_latest_slices_with_sizes`] for the write in progress on
 /// `table`: from the write's one listing of the partition, its base files
 /// fenced by the metadata timeline the write opened, which is listed while
@@ -1733,7 +1779,7 @@ async fn mdt_partition_latest_slices_fenced(
     let mut logs = Vec::new();
     for file in listed {
         let name = file.name;
-        if name.ends_with(".hfile") && !name.starts_with('.') {
+        if is_mdt_base_file(&name) {
             let base = crate::file_group::base_file::BaseFile::from_str(&name)?;
             if !committed.is_committed(&base.commit_timestamp) {
                 continue;

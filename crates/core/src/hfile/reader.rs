@@ -411,6 +411,16 @@ impl HFileReader {
         windows
     }
 
+    /// The bytes this reader keeps in memory, estimated: the whole file, or
+    /// the tail a ranged reader keeps, with the data block index.
+    pub(crate) fn resident_bytes(&self) -> usize {
+        let source = match &self.source {
+            Source::Whole(bytes) => bytes.len(),
+            Source::Ranged { tail, .. } => tail.len(),
+        };
+        source + self.data_block_index.len() * std::mem::size_of::<BlockIndexEntry>()
+    }
+
     /// The window budget a ranged reader was opened with.
     pub fn window_budget(&self) -> Option<u64> {
         match &self.source {

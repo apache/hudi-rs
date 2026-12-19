@@ -21,8 +21,10 @@
 mod record;
 mod simple;
 
+pub(crate) use record::{
+    KeptReads, RecordIndexReads, locate_file_groups, record_index_lookup_concurrency,
+};
 pub use record::{RecordIndex, is_record_index_enabled};
-pub(crate) use record::{locate_file_groups, record_index_lookup_concurrency};
 pub use simple::SimpleIndex;
 
 use std::collections::{HashMap, HashSet};

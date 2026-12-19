@@ -169,6 +169,9 @@ pub(crate) struct MetadataSnapshot {
     files: HashMap<String, FilesPartitionRecord>,
     /// The `column_stats` the plans of this snapshot have looked up.
     column_stats: crate::write::metadata::ColumnStatsLookups,
+    /// What record index lookups of this snapshot have read, for a snapshot
+    /// kept for later plans; another reads only what its one plan looks up.
+    record_index: Option<crate::index::RecordIndexReads>,
 }
 
 /// What a plan reads through the metadata table: the snapshot, and the
@@ -421,6 +424,7 @@ impl Table {
             valid_instants,
             files,
             column_stats: Default::default(),
+            record_index: whole_table.then(Default::default),
         });
         if whole_table {
             let replaced = self
@@ -1584,9 +1588,7 @@ impl Table {
                     filters,
                     timestamp,
                     &table_schema,
-                    metadata
-                        .as_ref()
-                        .map(|(snapshot, _)| &snapshot.valid_instants),
+                    metadata.as_ref().map(|(snapshot, _)| snapshot.as_ref()),
                 )
                 .await
         {
@@ -1624,14 +1626,14 @@ impl Table {
     /// of the latest commit on table version 8 or later, whose metadata table
     /// this reader can list. Anything the lookup cannot handle, including an
     /// error, leaves the full scan in place; the row-level mask still applies
-    /// the filter to whatever is read. `valid_instants` is the plan's
-    /// metadata snapshot's, when it read the metadata table.
+    /// the filter to whatever is read. `snapshot` is the plan's metadata
+    /// snapshot, when it read the metadata table.
     async fn file_groups_for_record_keys(
         &self,
         filters: &[Filter],
         timestamp: &str,
         table_schema: &Schema,
-        valid_instants: Option<&HashSet<String>>,
+        snapshot: Option<&MetadataSnapshot>,
     ) -> Option<HashSet<(String, String)>> {
         use crate::expr::ExprOperator;
         use crate::index::is_record_index_enabled;
@@ -1713,7 +1715,17 @@ impl Table {
         }
         let keys = keys?;
         let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
-        match crate::index::locate_file_groups(self, &keys, timestamp, valid_instants).await {
+        let kept = snapshot.and_then(|snapshot| {
+            snapshot
+                .record_index
+                .as_ref()
+                .map(|reads| crate::index::KeptReads {
+                    metadata_table: &snapshot.table,
+                    reads,
+                })
+        });
+        let valid_instants = snapshot.map(|snapshot| &snapshot.valid_instants);
+        match crate::index::locate_file_groups(self, &keys, timestamp, valid_instants, kept).await {
             Ok(located) => located,
             Err(e) => {
                 log::warn!("record index lookup failed, reading every file slice: {e}");
@@ -6580,6 +6592,348 @@ mod tests {
         Ok(())
     }
 
+    /// Point reads of one snapshot read the record index once: a later read of
+    /// a key in a shard already read reads nothing from the metadata table,
+    /// and one of a key in another shard reads only that shard's files. A
+    /// lookup that fails leaves the snapshot's later point reads to list and
+    /// fence the partition afresh. A commit, on the handle or seen by a
+    /// reload, is read by the next point read.
+    #[tokio::test]
+    async fn point_reads_of_a_snapshot_read_the_metadata_table_once() -> Result<()> {
+        use crate::storage::recording::{Request, RequestKind, record_storage_requests};
+        use arrow_array::{Array, Int64Array, RecordBatch, StringArray};
+        use arrow_schema::{DataType, Field, Schema};
+
+        let batch = |ids: &[String]| {
+            RecordBatch::try_new(
+                Arc::new(Schema::new(vec![
+                    Field::new("id", DataType::Utf8, false),
+                    Field::new("value", DataType::Int64, false),
+                ])),
+                vec![
+                    Arc::new(StringArray::from(ids.to_vec())),
+                    Arc::new(Int64Array::from(vec![1; ids.len()])),
+                ],
+            )
+            .unwrap()
+        };
+        let ids = |table: &[RecordBatch]| -> Vec<String> {
+            table
+                .iter()
+                .flat_map(|b| {
+                    let ids = b
+                        .column_by_name("id")
+                        .unwrap()
+                        .as_any()
+                        .downcast_ref::<StringArray>()
+                        .unwrap();
+                    (0..ids.len())
+                        .map(|i| ids.value(i).to_string())
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        let mut writer = Table::create(path)
+            .with_table_name("t")
+            .with_record_key_fields(["id"])
+            .create()
+            .await?;
+        let keys: Vec<String> = (0..200).map(|i| format!("key{i:03}")).collect();
+        writer.append([batch(&keys)]).await?;
+
+        let shards: HashSet<String> =
+            std::fs::read_dir(dir.path().join(".hoodie/metadata/record_index"))
+                .unwrap()
+                .filter_map(|e| {
+                    let name = e.unwrap().file_name().to_string_lossy().to_string();
+                    name.contains("record-index-")
+                        .then(|| name.trim_start_matches('.')[..17].to_string())
+                })
+                .collect();
+        let shard_of = |key: &str| {
+            crate::write::metadata::map_record_key_to_file_group_index(key, shards.len())
+        };
+        let (first, other) = (
+            &keys[0],
+            keys.iter()
+                .find(|k| shard_of(k) != shard_of(&keys[0]))
+                .unwrap(),
+        );
+        let metadata_requests = |requests: &[Request]| -> Vec<Request> {
+            requests
+                .iter()
+                .filter(|r| r.path.contains("/.hoodie/metadata/"))
+                .cloned()
+                .collect()
+        };
+
+        let recording = record_storage_requests(std::time::Duration::from_millis(1), false);
+        let mut table = Table::new(path).await?;
+        let point_read = |table: &Table, id: &str| {
+            let options = ReadOptions::new().with_filters([("id", "=", id)]).unwrap();
+            let table = table.clone();
+            async move { table.read(&options).await }
+        };
+        let (read, requests) = requests_of(&recording, point_read(&table, first)).await?;
+        assert_eq!(ids(&read), [first.as_str()]);
+        assert!(!metadata_requests(&requests).is_empty());
+
+        let (read, requests) = requests_of(&recording, point_read(&table, first)).await?;
+        assert_eq!(ids(&read), [first.as_str()]);
+        assert_eq!(metadata_requests(&requests).len(), 0, "{requests:#?}");
+
+        // Only the other shard's base and log file, and no listing.
+        let (read, requests) = requests_of(&recording, point_read(&table, other)).await?;
+        assert_eq!(ids(&read), [other.as_str()]);
+        let read_shard = format!("record-index-{:04}-0", shard_of(other));
+        let metadata = metadata_requests(&requests);
+        assert_eq!(metadata.len(), 2, "{metadata:#?}");
+        assert!(
+            metadata
+                .iter()
+                .all(|r| r.kind == RequestKind::Get && r.path.contains(&read_shard)),
+            "{metadata:#?}"
+        );
+
+        // A lookup that fails, here on a shard whose files went away after the
+        // listing was kept, leaves the plan to read every file group; later
+        // lookups of the snapshot list and fence the partition afresh, as one
+        // that keeps nothing does.
+        let third = keys
+            .iter()
+            .find(|k| shard_of(k) != shard_of(first) && shard_of(k) != shard_of(other))
+            .unwrap();
+        let gone = format!("record-index-{:04}-0", shard_of(third));
+        let record_index = dir.path().join(".hoodie/metadata/record_index");
+        let aside = tempfile::tempdir().unwrap();
+        let move_files = |from: &std::path::Path, to: &std::path::Path| {
+            for entry in std::fs::read_dir(from).unwrap() {
+                let entry = entry.unwrap();
+                if entry.file_name().to_string_lossy().contains(&gone) {
+                    std::fs::rename(entry.path(), to.join(entry.file_name())).unwrap();
+                }
+            }
+        };
+        let shape = |requests: &[Request]| -> Vec<(RequestKind, String)> {
+            let mut shape: Vec<_> = metadata_requests(requests)
+                .into_iter()
+                .map(|r| {
+                    let path = r
+                        .path
+                        .split("/.hoodie/metadata/")
+                        .nth(1)
+                        .unwrap()
+                        .to_string();
+                    (r.kind, path)
+                })
+                .collect();
+            shape.sort_by(|a, b| a.1.cmp(&b.1));
+            shape
+        };
+        move_files(&record_index, aside.path());
+        let (read, requests) = requests_of(&recording, point_read(&table, third)).await?;
+        assert_eq!(ids(&read), [third.as_str()]);
+        assert!(!metadata_requests(&requests).is_empty());
+        let (read, requests) = requests_of(&recording, point_read(&table, third)).await?;
+        assert_eq!(ids(&read), [third.as_str()]);
+        let listings = vec![
+            (RequestKind::List, ".hoodie/timeline".to_string()),
+            (RequestKind::List, "record_index".to_string()),
+        ];
+        assert_eq!(shape(&requests), listings);
+        move_files(aside.path(), &record_index);
+        let (read, requests) = requests_of(&recording, point_read(&table, third)).await?;
+        assert_eq!(ids(&read), [third.as_str()]);
+        let shape = shape(&requests);
+        assert_eq!(shape[..2], listings);
+        assert_eq!(shape.len(), 4, "{shape:?}");
+        assert!(
+            shape[2..]
+                .iter()
+                .all(|(kind, path)| *kind == RequestKind::Get && path.contains(&gone)),
+            "{shape:?}"
+        );
+        drop(recording);
+
+        // A commit on the handle.
+        table.append([batch(&["added".to_string()])]).await?;
+        assert_eq!(ids(&point_read(&table, "added").await?), ["added"]);
+        // A commit on another handle: unseen until a reload lists it.
+        writer.append([batch(&["elsewhere".to_string()])]).await?;
+        assert!(
+            point_read(&table, "elsewhere")
+                .await?
+                .iter()
+                .all(|b| b.num_rows() == 0)
+        );
+        table.timeline.reload_completed_commits().await?;
+        assert_eq!(ids(&point_read(&table, "elsewhere").await?), ["elsewhere"]);
+        Ok(())
+    }
+
+    /// A point read dropped while it reads a shard whole releases what it
+    /// reserved for the shard.
+    #[tokio::test]
+    async fn a_dropped_point_read_releases_its_shard_reservation() -> Result<()> {
+        use crate::storage::recording::record_storage_requests;
+        use arrow_array::{Int64Array, RecordBatch, StringArray};
+        use arrow_schema::{DataType, Field, Schema};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        let mut writer = Table::create(path)
+            .with_table_name("t")
+            .with_record_key_fields(["id"])
+            .create()
+            .await?;
+        let ids: Vec<String> = (0..100).map(|i| format!("key{i:03}")).collect();
+        writer
+            .append([RecordBatch::try_new(
+                Arc::new(Schema::new(vec![
+                    Field::new("id", DataType::Utf8, false),
+                    Field::new("value", DataType::Int64, false),
+                ])),
+                vec![
+                    Arc::new(StringArray::from(ids)),
+                    Arc::new(Int64Array::from(vec![1; 100])),
+                ],
+            )
+            .unwrap()])
+            .await?;
+        // Every request of the handle takes a while, so the point read is
+        // still reading when it is dropped.
+        let recording = record_storage_requests(std::time::Duration::from_millis(20), false);
+        let table = Table::new(path).await?;
+        table.read(&ReadOptions::new()).await?;
+        let snapshot = table.cached_metadata_snapshot().unwrap();
+        let reads = snapshot.record_index.as_ref().unwrap();
+
+        let options = ReadOptions::new().with_filters([("id", "=", "key042")])?;
+        let mut read = Box::pin(table.read(&options));
+        loop {
+            assert!(
+                futures::poll!(read.as_mut()).is_pending(),
+                "the read must be dropped before it ends"
+            );
+            if reads.reserved_bytes() > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        drop(read);
+        assert_eq!(reads.reserved_bytes(), 0);
+        drop(recording);
+        Ok(())
+    }
+
+    /// A point read of a snapshot whose metadata table another writer has
+    /// since compacted, cleaned and written past reads every file group
+    /// rather than trust a record index it can no longer see as of the
+    /// snapshot, and returns the key's row.
+    #[tokio::test]
+    async fn a_point_read_after_the_metadata_table_moved_on_returns_the_row() -> Result<()> {
+        use arrow_array::{Array, Int64Array, RecordBatch, StringArray};
+        use arrow_schema::{DataType, Field, Schema};
+
+        let batch = |from: usize, to: usize| {
+            let ids: Vec<String> = (from..to).map(|i| format!("key{i:03}")).collect();
+            RecordBatch::try_new(
+                Arc::new(Schema::new(vec![
+                    Field::new("id", DataType::Utf8, false),
+                    Field::new("value", DataType::Int64, false),
+                ])),
+                vec![
+                    Arc::new(StringArray::from(ids)),
+                    Arc::new(Int64Array::from_iter_values((from..to).map(|i| i as i64))),
+                ],
+            )
+            .unwrap()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        let mut writer = Table::create(path)
+            .with_table_name("t")
+            .with_record_key_fields(["id"])
+            .create()
+            .await?;
+        writer.append([batch(0, 200)]).await?;
+        let table = Table::new(path).await?;
+        table.read(&ReadOptions::new()).await?;
+        assert!(
+            table
+                .cached_metadata_snapshot()
+                .is_some_and(|s| s.record_index.is_some()),
+            "the whole-table read must keep its snapshot for later lookups"
+        );
+
+        // Another writer compacts the metadata table, writes past the
+        // compaction, and the compacted slices are cleaned.
+        let mut compactor =
+            Table::new_with_options(path, [("hoodie.metadata.compact.max.delta.commits", "1")])
+                .await?;
+        compactor.append([batch(200, 300)]).await?;
+        let mut writer = Table::new(path).await?;
+        writer.append([batch(300, 400)]).await?;
+        let record_index = dir.path().join(".hoodie/metadata/record_index");
+        let names: Vec<String> = std::fs::read_dir(&record_index)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        let instant = |name: &str| {
+            let name = name.trim_start_matches('.');
+            name.split('_')
+                .nth(1)
+                .map(|s| s.split('.').next().unwrap().to_string())
+        };
+        let newest_base = names
+            .iter()
+            .filter(|n| n.ends_with(".hfile"))
+            .filter_map(|n| n.rsplit('_').next())
+            .map(|ts| ts.trim_end_matches(".hfile").to_string())
+            .max()
+            .unwrap();
+        let mut cleaned = 0;
+        for name in &names {
+            let older = if name.ends_with(".hfile") {
+                !name.ends_with(&format!("_{newest_base}.hfile"))
+            } else if name.contains(".log.") {
+                instant(name).is_some_and(|ts| ts < newest_base)
+            } else {
+                false
+            };
+            if older {
+                std::fs::remove_file(record_index.join(name)).unwrap();
+                cleaned += 1;
+            }
+        }
+        assert!(
+            cleaned > 0,
+            "the compaction must leave slices to clean: {names:?}"
+        );
+
+        let read = table
+            .read(&ReadOptions::new().with_filters([("id", "=", "key042")])?)
+            .await?;
+        let values: Vec<i64> = read
+            .iter()
+            .flat_map(|b| {
+                let column = b
+                    .column_by_name("value")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap();
+                (0..column.len())
+                    .map(|i| column.value(i))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(values, [42]);
+        Ok(())
+    }
+
     /// The longest run of requests in `requests` each starting after the one
     /// before it ended: the round trips a plan waits for one after another.
     fn sequential_rounds(requests: &[crate::storage::recording::Request]) -> usize {
@@ -7159,9 +7513,9 @@ mod tests {
     }
 
     /// A read filtered on a record key fences its record index lookup with the
-    /// plan's snapshot valid-instant set: after the plan, the lookup lists the
-    /// `record_index` partition and the metadata timeline its bases are fenced
-    /// by, and no data timeline. The read returns the key's row.
+    /// plan's snapshot: after the plan, the lookup lists only the `record_index`
+    /// partition, whose bases are fenced by the metadata timeline the plan
+    /// loaded, and no timeline. The read returns the key's row.
     #[tokio::test]
     async fn a_key_read_looks_up_the_record_index_without_listing_the_data_timeline() -> Result<()>
     {
@@ -7235,12 +7589,7 @@ mod tests {
             .filter(|r| r.start >= lookup_start)
             .map(|r| r.path.as_str())
             .collect();
-        assert_eq!(lookup_lists.len(), 2, "{lookup_lists:?}");
-        assert!(
-            lookup_lists.iter().all(|p| !p.ends_with(".hoodie/timeline")
-                || p.ends_with(".hoodie/metadata/.hoodie/timeline")),
-            "{lookup_lists:?}"
-        );
+        assert_eq!(lookup_lists.len(), 1, "{lookup_lists:?}");
         Ok(())
     }
 }
