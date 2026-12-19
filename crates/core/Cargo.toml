@@ -99,7 +99,9 @@ flate2 = { workspace = true }
 lance-core = { version = "15.0.0" }
 lance-encoding = { version = "15.0.0" }
 lance-file = { version = "15.0.0" }
-lance-io = { version = "15.0.0" }
+# Default features build Lance's own S3/Azure/GCS stores (AWS SDK, OpenDAL,
+# reqsign); hudi-core passes its own `object_store` to Lance, so keep them off.
+lance-io = { version = "15.0.0", default-features = false }
 # Lance is built on object_store 0.14 while the workspace is on 0.13; the
 # Lance reader wraps the workspace's store in Lance's `ObjectStore` trait; see
 # `file_group::base_file::lance_object_store`. Drop it once the majors line up.
