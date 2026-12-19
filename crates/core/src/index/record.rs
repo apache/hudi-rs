@@ -39,9 +39,9 @@ use crate::timeline::selector::InstantRange;
 use crate::util::concurrency::{available_cores, bounded_in_order, spawn_aborting};
 use crate::write::metadata::{
     DEFAULT_RLI_NUM_FILE_GROUPS, RECORD_INDEX_FILE_ID_PREFIX, epoch_millis_to_instant_in,
-    map_record_key_to_file_group_index, mdt_partition_latest_slices_for_write,
-    mdt_partition_latest_slices_with_sizes, record_index_file_id, shard_count_from_slices,
-    timeline_timezone,
+    map_record_key_to_file_group_index, mdt_partition_latest_slices_as_of,
+    mdt_partition_latest_slices_for_write, mdt_partition_latest_slices_with_sizes,
+    record_index_file_id, shard_count_from_slices, timeline_timezone,
 };
 
 /// Metadata-table record-level index (global: key = record key).
@@ -137,28 +137,182 @@ async fn lookup_record_index(
 /// is `as_of`, or `None` when the index cannot answer for that snapshot.
 ///
 /// `snapshot_valid_instants` is the valid-instant set a plan of the snapshot
-/// already built; see [`lookup_as_of`].
+/// already built; see [`lookup_as_of`]. With `kept` as well, the lookup reads
+/// through what the snapshot's earlier lookups read; see [`lookup_kept`].
 pub(crate) async fn locate_file_groups(
     table: &Table,
     record_keys: &[&str],
     as_of: &str,
     snapshot_valid_instants: Option<&HashSet<String>>,
+    kept: Option<KeptReads<'_>>,
 ) -> Result<Option<HashSet<(String, String)>>> {
     let storage = table.file_system_view.storage.clone();
-    Ok(lookup_as_of(
-        table,
-        storage,
-        record_keys,
-        Some(as_of),
-        snapshot_valid_instants,
-    )
-    .await?
-    .map(|found| {
+    let found = match (kept, snapshot_valid_instants) {
+        (Some(kept), Some(valid_instants)) => {
+            lookup_kept(table, storage, record_keys, as_of, valid_instants, kept).await?
+        }
+        _ => {
+            lookup_as_of(
+                table,
+                storage,
+                record_keys,
+                Some(as_of),
+                snapshot_valid_instants,
+            )
+            .await?
+        }
+    };
+    Ok(found.map(|found| {
         found
             .into_values()
             .map(|location| (location.partition_path, location.file_id))
             .collect()
     }))
+}
+
+/// The `record_index` partition's latest slices, with the listed size of each
+/// file.
+type ListedSlices = (
+    Vec<(String, Option<String>, Vec<String>)>,
+    HashMap<String, u64>,
+);
+
+/// A shard a lookup reads: the predicate on its keys, its file id, base file
+/// and log files.
+type TouchedShard<'a> = (Arc<KeyPredicate>, &'a str, Option<&'a String>, &'a [String]);
+
+/// Whether the index, as `slices` list it, describes the snapshot whose
+/// latest commit is `as_of`. An empty partition answers every key with
+/// "absent", and a base file compacted after the snapshot may hold later
+/// commits' changes, which no instant filter can take back out.
+fn index_describes(slices: &[(String, Option<String>, Vec<String>)], as_of: &str) -> bool {
+    let compacted_after = |base: &str| {
+        base.rsplit('/')
+            .next()
+            .and_then(|name| name.parse::<BaseFile>().ok())
+            .is_none_or(|base| base.commit_timestamp.as_str() > as_of)
+    };
+    !slices.is_empty()
+        && !slices
+            .iter()
+            .any(|(_, base, _)| base.as_deref().is_some_and(compacted_after))
+}
+
+/// The slices of `slices` that hold `record_keys`, each with the predicate on
+/// the keys it holds.
+fn route_keys<'a>(
+    slices: &'a [(String, Option<String>, Vec<String>)],
+    record_keys: &[&str],
+) -> Result<Vec<TouchedShard<'a>>> {
+    let num_groups = shard_count_from_slices(
+        slices,
+        RECORD_INDEX_FILE_ID_PREFIX,
+        DEFAULT_RLI_NUM_FILE_GROUPS,
+    )?;
+    let mut keys_of_shard = vec![Vec::new(); num_groups.max(1)];
+    for key in record_keys {
+        keys_of_shard[map_record_key_to_file_group_index(key, num_groups)].push((*key).to_string());
+    }
+    let mut keys_by_shard: HashMap<String, Vec<String>> = keys_of_shard
+        .into_iter()
+        .enumerate()
+        .filter(|(_, keys)| !keys.is_empty())
+        .map(|(shard, keys)| (record_index_file_id(shard), keys))
+        .collect();
+    let touched = slices
+        .iter()
+        .filter_map(|(file_id, base, logs)| {
+            keys_by_shard.remove(file_id).map(|keys| {
+                (
+                    Arc::new(KeyPredicate::Keys(keys)),
+                    file_id.as_str(),
+                    base.as_ref(),
+                    logs.as_slice(),
+                )
+            })
+        })
+        .collect();
+    // Shard numbers are contiguous, but a listed id spelled other than
+    // `record-index-NNNN-0` would still leave its keys unread, and an absent
+    // key turns an upsert into a duplicate insert.
+    if let Some(missing) = keys_by_shard.keys().next() {
+        return Err(CoreError::MetadataTable(format!(
+            "record keys route to record index file group {missing}, which is not in the record_index partition ({num_groups} file groups listed)"
+        )));
+    }
+    Ok(touched)
+}
+
+/// The size below which a shard's base is read whole: a Spark-compacted shard
+/// can be large, so only below the threshold the base file reader uses for a
+/// keyed read.
+fn whole_read_below(table: &Table) -> Result<u64> {
+    Ok(hfile_whole_read_max_size(&table.hudi_configs)?.min(HFILE_WHOLE_READ_WITH_KEYS_MAX_SIZE))
+}
+
+/// How one shard's base and log files are read.
+struct ShardFiles {
+    storage: Arc<Storage>,
+    hudi_configs: Arc<crate::config::HudiConfigs>,
+    base: Option<String>,
+    base_size: Option<u64>,
+    whole_below: u64,
+    logs: Vec<String>,
+    /// The log blocks a lookup admits; `None` when no shard it reads has logs.
+    range: Option<Arc<InstantRange>>,
+    log_reads: Arc<tokio::sync::Semaphore>,
+    concurrency: usize,
+}
+
+impl ShardFiles {
+    /// The locations the shard gives the keys of `predicate`, with its base
+    /// reader and its log records: only the keys' records, or every record
+    /// when `every_log_record`. The logs are fetched while the base is read,
+    /// and folded in after it, in order.
+    async fn read(
+        self,
+        predicate: &KeyPredicate,
+        every_log_record: bool,
+    ) -> Result<(Located, Option<HFileReader>, Vec<HFileRecordGroup>)> {
+        let matcher = predicate.matcher();
+        let Self {
+            storage,
+            hudi_configs,
+            base,
+            base_size,
+            whole_below,
+            logs,
+            range,
+            log_reads,
+            concurrency,
+        } = self;
+        let scan_logs = async {
+            let (false, Some(range)) = (logs.is_empty(), range.as_deref()) else {
+                return Ok(Vec::new());
+            };
+            LogFileScanner::new(hudi_configs, storage.clone())
+                .with_key_predicate((!every_log_record).then(|| predicate.clone()))
+                .with_read_concurrency(concurrency)
+                .with_read_permits(log_reads)
+                .scan_hfile_records(logs, range)
+                .await
+        };
+        let read_base = async {
+            let Some(base) = &base else {
+                return Ok((Located::default(), None));
+            };
+            let reader = HFileReader::open_sized(storage.as_ref(), base, whole_below, base_size)
+                .await
+                .map_err(|e| {
+                    CoreError::HFile(format!("failed to open record_index base: {e:?}"))
+                })?;
+            let merged = fold_base(&reader, predicate, &matcher).await?;
+            Ok::<_, CoreError>((merged, Some(reader)))
+        };
+        let ((mut merged, reader), log_groups) = futures::try_join!(read_base, scan_logs)?;
+        fold_logs(&mut merged, &log_groups, &matcher)?;
+        Ok((merged, reader, log_groups))
+    }
 }
 
 /// Locations of `record_keys`, read from only the index shards and HFile
@@ -190,68 +344,20 @@ async fn lookup_as_of(
         // keeps, and lists when there is none.
         None => mdt_partition_latest_slices_for_write(table, partition).await?,
     };
-    if let Some(as_of) = as_of {
-        // An empty partition answers every key with "absent", and a base file
-        // compacted after the snapshot may hold later commits' changes, which
-        // no instant filter can take back out.
-        let compacted_after = |base: &str| {
-            base.rsplit('/')
-                .next()
-                .and_then(|name| name.parse::<BaseFile>().ok())
-                .is_none_or(|base| base.commit_timestamp.as_str() > as_of)
-        };
-        if slices.is_empty()
-            || slices
-                .iter()
-                .any(|(_, base, _)| base.as_deref().is_some_and(compacted_after))
-        {
-            return Ok(None);
-        }
+    if as_of.is_some_and(|as_of| !index_describes(&slices, as_of)) {
+        return Ok(None);
     }
-    let num_groups = shard_count_from_slices(
-        &slices,
-        RECORD_INDEX_FILE_ID_PREFIX,
-        DEFAULT_RLI_NUM_FILE_GROUPS,
-    )?;
-    let mut keys_of_shard = vec![Vec::new(); num_groups.max(1)];
-    for key in record_keys {
-        keys_of_shard[map_record_key_to_file_group_index(key, num_groups)].push((*key).to_string());
-    }
-    let mut keys_by_shard: HashMap<String, Vec<String>> = keys_of_shard
-        .into_iter()
-        .enumerate()
-        .filter(|(_, keys)| !keys.is_empty())
-        .map(|(shard, keys)| (record_index_file_id(shard), keys))
-        .collect();
-    let touched: Vec<(Arc<KeyPredicate>, Option<String>, Vec<String>)> = slices
-        .into_iter()
-        .filter_map(|(file_id, base, logs)| {
-            keys_by_shard
-                .remove(&file_id)
-                .map(|keys| (Arc::new(KeyPredicate::Keys(keys)), base, logs))
-        })
-        .collect();
-    // Shard numbers are contiguous, but a listed id spelled other than
-    // `record-index-NNNN-0` would still leave its keys unread, and an absent
-    // key turns an upsert into a duplicate insert.
-    if let Some(missing) = keys_by_shard.keys().next() {
-        return Err(CoreError::MetadataTable(format!(
-            "record keys route to record index file group {missing}, which is not in the record_index partition ({num_groups} file groups listed)"
-        )));
-    }
+    let touched = route_keys(&slices, record_keys)?;
 
     // Only trust log blocks whose instant completed on the data timeline
     // (Java getValidInstantTimestamps): orphan MDT commits are skipped.
-    let range = if touched.iter().any(|(_, _, logs)| !logs.is_empty()) {
+    let range = if touched.iter().any(|(_, _, _, logs)| !logs.is_empty()) {
         let valid = log_block_instants(table, as_of, snapshot_valid_instants).await?;
         Some(InstantRange::exact_match(valid, "UTC"))
     } else {
         None
     };
-    // A Spark-compacted shard can be large; read whole only below the
-    // threshold the base file reader uses for a keyed read.
-    let whole_below =
-        hfile_whole_read_max_size(&table.hudi_configs)?.min(HFILE_WHOLE_READ_WITH_KEYS_MAX_SIZE);
+    let whole_below = whole_read_below(table)?;
 
     // Shards hold disjoint keys, so each is folded on its own and the maps
     // are combined afterwards.
@@ -260,71 +366,23 @@ async fn lookup_as_of(
     // are read whole.
     let log_reads = Arc::new(tokio::sync::Semaphore::new(concurrency.max(1)));
     let range = range.map(Arc::new);
-    let per_shard = bounded_in_order(&touched, concurrency, |(predicate, base, logs)| {
-        let storage = storage.clone();
-        let hudi_configs = table.hudi_configs.clone();
-        let range = range.clone();
-        let log_reads = log_reads.clone();
-        let base_size = base.as_ref().and_then(|base| file_sizes.get(base).copied());
-        let (predicate, base, logs) = (predicate.clone(), base.clone(), logs.clone());
+    let per_shard = bounded_in_order(&touched, concurrency, |(predicate, _, base, logs)| {
+        let files = ShardFiles {
+            storage: storage.clone(),
+            hudi_configs: table.hudi_configs.clone(),
+            base: base.cloned(),
+            base_size: base.and_then(|base| file_sizes.get(base).copied()),
+            whole_below,
+            logs: logs.to_vec(),
+            range: range.clone(),
+            log_reads: log_reads.clone(),
+            concurrency,
+        };
+        let predicate = predicate.clone();
         // Spawned so shards decode in parallel: `bounded_in_order` joins in one
         // task, which would run every shard's decoding, inflate included, on
         // one thread.
-        spawn_aborting(async move {
-            let predicate: &KeyPredicate = &predicate;
-            let matcher = predicate.matcher();
-            // The shard's logs are fetched while its base is read, and folded
-            // in after it, in order.
-            let scan_logs = async {
-                let (false, Some(range)) = (logs.is_empty(), range.as_deref()) else {
-                    return Ok(Vec::new());
-                };
-                LogFileScanner::new(hudi_configs, storage.clone())
-                    .with_key_predicate(Some(predicate.clone()))
-                    .with_read_concurrency(concurrency)
-                    .with_read_permits(log_reads)
-                    .scan_hfile_records(logs, range)
-                    .await
-            };
-            let read_base = async {
-                let mut merged = Located::default();
-                let Some(base) = &base else {
-                    return Ok(merged);
-                };
-                let reader =
-                    HFileReader::open_sized(storage.as_ref(), base, whole_below, base_size)
-                        .await
-                        .map_err(|e| {
-                            CoreError::HFile(format!("failed to open record_index base: {e:?}"))
-                        })?;
-                let blocks = reader.blocks_for_predicate(predicate);
-                // A scattered batch can select most blocks of a large shard, so
-                // they are fetched a window at a time. A resident file is under
-                // the keyed whole-read bound and needs no windows.
-                let windows = match reader.window_budget() {
-                    Some(budget) => HFileReader::plan_windows(&blocks, budget),
-                    None => vec![blocks],
-                };
-                let schema = reader.get_avro_schema().map_err(|e| {
-                    CoreError::HFile(format!("failed to read record_index schema: {e:?}"))
-                })?;
-                for window in windows {
-                    let records = reader
-                        .read_admitted_records_batched(&window, |key| matcher.admits(key))
-                        .await
-                        .map_err(|e| {
-                            CoreError::HFile(format!("failed to read record_index base: {e:?}"))
-                        })?;
-                    apply_hfile_records(&mut merged, &records, schema, &matcher)?;
-                }
-                Ok::<_, CoreError>(merged)
-            };
-            let (mut merged, log_groups) = futures::try_join!(read_base, scan_logs)?;
-            for HFileRecordGroup { schema, records } in log_groups {
-                apply_hfile_records(&mut merged, &records, schema.as_deref(), &matcher)?;
-            }
-            Ok::<_, CoreError>(merged)
-        })
+        spawn_aborting(async move { Ok(files.read(&predicate, false).await?.0) })
     })
     .await?;
     let mut found = Located::with_capacity_and_hasher(
@@ -335,6 +393,387 @@ async fn lookup_as_of(
         found.extend(shard);
     }
     Ok(Some(found))
+}
+
+/// The most the shards a [`RecordIndexReads`] keeps may hold, in estimated
+/// bytes, counting the shards being read to be kept.
+const MAX_KEPT_SHARD_BYTES: usize = 64 << 20;
+
+/// What the records of a log file take in memory once decoded, per byte of the
+/// file, estimated: its HFile blocks are compressed.
+const DECODED_BYTES_PER_LOG_BYTE: u64 = 4;
+
+/// What the record index lookups of one metadata table snapshot have read, for
+/// the snapshot's later lookups: the partition's latest slices, and each shard
+/// read whole, while the shards fit in [`MAX_KEPT_SHARD_BYTES`].
+///
+/// Everything here is fenced by the snapshot: slices by its metadata timeline,
+/// log blocks by its valid instants. So it serves only lookups of that
+/// snapshot, and goes with it.
+#[derive(Debug, Default)]
+pub(crate) struct RecordIndexReads {
+    /// The slices, or `None` when the partition holds a base file the
+    /// snapshot's metadata timeline does not admit; lookups then list and
+    /// fence it as one that keeps nothing does.
+    listed: tokio::sync::OnceCell<Option<Arc<ListedSlices>>>,
+    shards: std::sync::Mutex<KeptShards>,
+    /// Set by a failed lookup: the snapshot's later lookups list and fence
+    /// the partition as one that keeps nothing does, rather than read through
+    /// what was kept.
+    failed: std::sync::atomic::AtomicBool,
+}
+
+#[derive(Default)]
+struct KeptShards {
+    by_file_id: HashMap<String, Arc<KeptShard>>,
+    /// Shards read whole that did not fit, which later lookups read by key.
+    not_kept: HashSet<String>,
+    /// What the kept shards hold.
+    bytes: usize,
+    /// What the shards being read whole are estimated to hold.
+    reserved: usize,
+}
+
+impl std::fmt::Debug for KeptShards {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeptShards")
+            .field("kept", &self.by_file_id.keys().collect::<Vec<_>>())
+            .field("not_kept", &self.not_kept)
+            .field("bytes", &self.bytes)
+            .field("reserved", &self.reserved)
+            .finish()
+    }
+}
+
+/// One shard read whole: its base file's reader, and every record of its log
+/// blocks of the snapshot's instants, in block order.
+struct KeptShard {
+    base: Option<HFileReader>,
+    logs: Vec<HFileRecordGroup>,
+}
+
+impl KeptShard {
+    fn bytes(&self) -> usize {
+        let logs: usize = self
+            .logs
+            .iter()
+            .flat_map(|group| &group.records)
+            .map(|record| {
+                std::mem::size_of::<HFileRecord>() + record.key.len() + record.value.len()
+            })
+            .sum();
+        self.base.as_ref().map_or(0, HFileReader::resident_bytes) + logs
+    }
+}
+
+/// What one shard's lookup reads from.
+#[derive(Clone)]
+enum ShardSource {
+    /// A shard an earlier lookup kept.
+    Kept(Arc<KeptShard>),
+    /// Read whole, to be kept, with the bytes reserved for it.
+    ReadWhole(usize),
+    /// Read by key, as a lookup that keeps nothing does.
+    ReadByKey,
+}
+
+/// A snapshot's metadata table and what its earlier lookups read.
+#[derive(Clone, Copy)]
+pub(crate) struct KeptReads<'a> {
+    pub metadata_table: &'a Table,
+    pub reads: &'a RecordIndexReads,
+}
+
+impl RecordIndexReads {
+    fn kept_shards(&self) -> std::sync::MutexGuard<'_, KeptShards> {
+        self.shards
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Where the lookup of the shard `file_id` reads from. A shard is read
+    /// whole only when it can be read whole at all (`estimated_bytes`) and
+    /// fits beside what is kept and being read whole; its estimate is then
+    /// reserved until [`Self::release`].
+    fn source_of(&self, file_id: &str, estimated_bytes: Option<usize>) -> ShardSource {
+        let mut kept = self.kept_shards();
+        if let Some(shard) = kept.by_file_id.get(file_id) {
+            return ShardSource::Kept(shard.clone());
+        }
+        match estimated_bytes {
+            Some(bytes)
+                if !kept.not_kept.contains(file_id)
+                    && kept.bytes + kept.reserved + bytes <= MAX_KEPT_SHARD_BYTES =>
+            {
+                kept.reserved += bytes;
+                ShardSource::ReadWhole(bytes)
+            }
+            _ => ShardSource::ReadByKey,
+        }
+    }
+
+    fn release(&self, reserved: usize) {
+        let mut kept = self.kept_shards();
+        kept.reserved = kept.reserved.saturating_sub(reserved);
+    }
+
+    /// What the shards being read whole are estimated to hold.
+    #[cfg(test)]
+    pub(crate) fn reserved_bytes(&self) -> usize {
+        self.kept_shards().reserved
+    }
+
+    /// Keep `shard`, unless it does not fit; then the shard is read by key from
+    /// here on.
+    fn keep(&self, file_id: &str, shard: KeptShard) {
+        let bytes = shard.bytes();
+        let mut kept = self.kept_shards();
+        if kept.by_file_id.contains_key(file_id) {
+            return;
+        }
+        if kept.bytes + bytes > MAX_KEPT_SHARD_BYTES {
+            kept.not_kept.insert(file_id.to_string());
+            return;
+        }
+        kept.bytes += bytes;
+        kept.by_file_id.insert(file_id.to_string(), Arc::new(shard));
+    }
+}
+
+/// The bytes [`RecordIndexReads::source_of`] reserved for the shards one
+/// lookup reads whole, released when dropped, so a lookup dropped before it
+/// ends releases them too.
+struct Reservation<'a> {
+    reads: &'a RecordIndexReads,
+    bytes: usize,
+}
+
+impl<'a> Reservation<'a> {
+    fn of(reads: &'a RecordIndexReads, sources: &[ShardSource]) -> Self {
+        let bytes = sources
+            .iter()
+            .map(|source| match source {
+                ShardSource::ReadWhole(bytes) => *bytes,
+                _ => 0,
+            })
+            .sum();
+        Self { reads, bytes }
+    }
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        self.reads.release(self.bytes);
+    }
+}
+
+/// [`lookup_as_of`] for the snapshot `kept` belongs to, through what its
+/// earlier lookups read. The partition is listed once, its bases fenced by
+/// the snapshot's metadata timeline, and each touched shard is read whole
+/// once, while it fits, and kept. A partition with a base that timeline does
+/// not admit is not kept. After a lookup that fails, the snapshot's later
+/// ones read as one that keeps nothing does.
+async fn lookup_kept(
+    table: &Table,
+    storage: Arc<Storage>,
+    record_keys: &[&str],
+    as_of: &str,
+    valid_instants: &HashSet<String>,
+    kept: KeptReads<'_>,
+) -> Result<Option<Located>> {
+    use std::sync::atomic::Ordering;
+    if kept.reads.failed.load(Ordering::Relaxed) {
+        return lookup_as_of(
+            table,
+            storage,
+            record_keys,
+            Some(as_of),
+            Some(valid_instants),
+        )
+        .await;
+    }
+    let found =
+        lookup_kept_unguarded(table, storage, record_keys, as_of, valid_instants, kept).await;
+    if found.is_err() {
+        kept.reads.failed.store(true, Ordering::Relaxed);
+    }
+    found
+}
+
+async fn lookup_kept_unguarded(
+    table: &Table,
+    storage: Arc<Storage>,
+    record_keys: &[&str],
+    as_of: &str,
+    valid_instants: &HashSet<String>,
+    kept: KeptReads<'_>,
+) -> Result<Option<Located>> {
+    let partition = MetadataPartitionType::RecordIndex.partition_name();
+    let listed = kept
+        .reads
+        .listed
+        .get_or_try_init(|| async {
+            Ok::<_, CoreError>(
+                mdt_partition_latest_slices_as_of(
+                    storage.as_ref(),
+                    partition,
+                    &kept.metadata_table.timeline,
+                )
+                .await?
+                .map(Arc::new),
+            )
+        })
+        .await?
+        .clone();
+    let Some(listed) = listed else {
+        return lookup_as_of(
+            table,
+            storage,
+            record_keys,
+            Some(as_of),
+            Some(valid_instants),
+        )
+        .await;
+    };
+    let (slices, file_sizes) = listed.as_ref();
+    if !index_describes(slices, as_of) {
+        return Ok(None);
+    }
+    let touched = route_keys(slices, record_keys)?;
+    let whole_below = whole_read_below(table)?;
+    // A shard is read whole only when its base is, so a kept base never
+    // fetches.
+    let sources: Vec<ShardSource> = touched
+        .iter()
+        .map(|(_, file_id, base, logs)| {
+            let base_size = base.map(|base| file_sizes.get(base).copied());
+            let estimated_bytes = match base_size {
+                Some(None) => None,
+                Some(Some(size)) if size >= whole_below => None,
+                _ => {
+                    let log_bytes: u64 = logs
+                        .iter()
+                        .map(|log| file_sizes.get(log).copied().unwrap_or(0))
+                        .sum();
+                    usize::try_from(
+                        base_size.flatten().unwrap_or(0)
+                            + log_bytes.saturating_mul(DECODED_BYTES_PER_LOG_BYTE),
+                    )
+                    .ok()
+                }
+            };
+            kept.reads.source_of(file_id, estimated_bytes)
+        })
+        .collect();
+    let reservation = Reservation::of(kept.reads, &sources);
+
+    // Only trust log blocks whose instant completed on the data timeline
+    // (Java getValidInstantTimestamps): orphan MDT commits are skipped.
+    let range = if touched
+        .iter()
+        .zip(&sources)
+        .any(|((_, _, _, logs), source)| {
+            !logs.is_empty() && !matches!(source, ShardSource::Kept(_))
+        }) {
+        let valid = log_block_instants(table, Some(as_of), Some(valid_instants)).await?;
+        Some(Arc::new(InstantRange::exact_match(valid, "UTC")))
+    } else {
+        None
+    };
+    let concurrency = record_index_lookup_concurrency(&table.hudi_configs)?;
+    let log_reads = Arc::new(tokio::sync::Semaphore::new(concurrency.max(1)));
+    let shards: Vec<_> = touched.into_iter().zip(sources).collect();
+    let per_shard = bounded_in_order(
+        &shards,
+        concurrency,
+        |((predicate, id, base, logs), source)| {
+            let files = ShardFiles {
+                storage: storage.clone(),
+                hudi_configs: table.hudi_configs.clone(),
+                base: base.cloned(),
+                base_size: base.and_then(|base| file_sizes.get(base).copied()),
+                whole_below,
+                logs: logs.to_vec(),
+                range: range.clone(),
+                log_reads: log_reads.clone(),
+                concurrency,
+            };
+            let (predicate, id, source) = (predicate.clone(), id.to_string(), source.clone());
+            spawn_aborting(async move {
+                let shard = match source {
+                    ShardSource::Kept(shard) => shard,
+                    ShardSource::ReadByKey => {
+                        return Ok((files.read(&predicate, false).await?.0, None));
+                    }
+                    ShardSource::ReadWhole(_) => {
+                        let (merged, base, logs) = files.read(&predicate, true).await?;
+                        return Ok((merged, Some((id, KeptShard { base, logs }))));
+                    }
+                };
+                let matcher = predicate.matcher();
+                let mut merged = match &shard.base {
+                    Some(reader) => fold_base(reader, &predicate, &matcher).await?,
+                    None => Located::default(),
+                };
+                fold_logs(&mut merged, &shard.logs, &matcher)?;
+                Ok::<_, CoreError>((merged, None))
+            })
+        },
+    )
+    .await;
+    drop(reservation);
+    let per_shard = per_shard?;
+    let mut found = Located::with_capacity_and_hasher(
+        per_shard.iter().map(|(merged, _)| merged.len()).sum(),
+        Default::default(),
+    );
+    for (merged, shard) in per_shard {
+        if let Some((id, shard)) = shard {
+            kept.reads.keep(&id, shard);
+        }
+        found.extend(merged);
+    }
+    Ok(Some(found))
+}
+
+/// The locations `reader` gives the keys of `predicate`.
+async fn fold_base(
+    reader: &HFileReader,
+    predicate: &KeyPredicate,
+    matcher: &KeyMatcher<'_>,
+) -> Result<Located> {
+    let mut merged = Located::default();
+    let blocks = reader.blocks_for_predicate(predicate);
+    // A scattered batch can select most blocks of a large shard, so they are
+    // fetched a window at a time. A resident file is under the keyed
+    // whole-read bound and needs no windows.
+    let windows = match reader.window_budget() {
+        Some(budget) => HFileReader::plan_windows(&blocks, budget),
+        None => vec![blocks],
+    };
+    let schema = reader
+        .get_avro_schema()
+        .map_err(|e| CoreError::HFile(format!("failed to read record_index schema: {e:?}")))?;
+    for window in windows {
+        let records = reader
+            .read_admitted_records_batched(&window, |key| matcher.admits(key))
+            .await
+            .map_err(|e| CoreError::HFile(format!("failed to read record_index base: {e:?}")))?;
+        apply_hfile_records(&mut merged, &records, schema, matcher)?;
+    }
+    Ok(merged)
+}
+
+/// Fold `log_groups` into `merged`, in order.
+fn fold_logs(
+    merged: &mut Located,
+    log_groups: &[HFileRecordGroup],
+    matcher: &KeyMatcher<'_>,
+) -> Result<()> {
+    for HFileRecordGroup { schema, records } in log_groups {
+        apply_hfile_records(merged, records, schema.as_deref(), matcher)?;
+    }
+    Ok(())
 }
 
 /// The most shards a lookup reads at once when no concurrency is configured.
@@ -473,6 +912,74 @@ mod tests {
     use super::*;
     use crate::hfile::HFileReader;
     use crate::metadata::table::encode::decode_record_index_entry;
+
+    fn is_read_whole(source: ShardSource, reserved: usize) -> bool {
+        matches!(source, ShardSource::ReadWhole(bytes) if bytes == reserved)
+    }
+
+    /// A shard is read whole only while its estimate fits beside the shards
+    /// kept and those other reads are reading whole, and only when it has an
+    /// estimate at all; releasing a reservation frees its room.
+    #[test]
+    fn test_record_index_reads_reserve_what_shards_read_whole_hold() {
+        let reads = RecordIndexReads::default();
+        let half = MAX_KEPT_SHARD_BYTES / 2;
+        assert!(is_read_whole(reads.source_of("a", Some(half)), half));
+        assert!(matches!(
+            reads.source_of("b", Some(half + 1)),
+            ShardSource::ReadByKey
+        ));
+        assert!(matches!(reads.source_of("b", None), ShardSource::ReadByKey));
+        assert!(is_read_whole(reads.source_of("b", Some(half)), half));
+        assert!(matches!(
+            reads.source_of("c", Some(1)),
+            ShardSource::ReadByKey
+        ));
+        reads.release(2 * half);
+        assert!(is_read_whole(
+            reads.source_of("c", Some(MAX_KEPT_SHARD_BYTES)),
+            MAX_KEPT_SHARD_BYTES
+        ));
+    }
+
+    /// A lookup's reservation is released when it is dropped.
+    #[test]
+    fn test_record_index_reads_reservation_is_released_on_drop() {
+        let reads = RecordIndexReads::default();
+        let sources = [
+            reads.source_of("a", Some(10)),
+            reads.source_of("b", None),
+            reads.source_of("c", Some(20)),
+        ];
+        let reservation = Reservation::of(&reads, &sources);
+        assert_eq!(reads.reserved_bytes(), 30);
+        drop(reservation);
+        assert_eq!(reads.reserved_bytes(), 0);
+    }
+
+    /// A shard read whole that does not fit is not kept, and is read by key
+    /// from then on; one that fits is served from what was kept.
+    #[test]
+    fn test_record_index_reads_keep_only_what_fits() {
+        let reads = RecordIndexReads::default();
+        let shard = |value_len: usize| KeptShard {
+            base: None,
+            logs: vec![HFileRecordGroup {
+                schema: None,
+                records: vec![HFileRecord::new(b"k".to_vec(), vec![0; value_len])],
+            }],
+        };
+        reads.keep("big", shard(MAX_KEPT_SHARD_BYTES));
+        reads.keep("small", shard(10));
+        assert!(matches!(
+            reads.source_of("big", Some(1)),
+            ShardSource::ReadByKey
+        ));
+        assert!(matches!(
+            reads.source_of("small", Some(1)),
+            ShardSource::Kept(_)
+        ));
+    }
 
     /// A missing shard also shrinks the modulus, so the keys it misroutes are
     /// mostly ones that live in intact shards, not ones in the missing shard.
@@ -1254,7 +1761,7 @@ mod tests {
                 .collect();
             (out, requests)
         }
-        let lookup = |valid| locate_file_groups(&handle, &["a", "c"], &as_of, valid);
+        let lookup = |valid| locate_file_groups(&handle, &["a", "c"], &as_of, valid, None);
         let (from_storage_located, from_storage_requests) =
             with_requests(&recording, lookup(None)).await;
         let (snapshot_located, snapshot_requests) =

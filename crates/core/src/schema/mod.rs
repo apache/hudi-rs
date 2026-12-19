@@ -30,6 +30,7 @@ pub mod delete;
 pub mod extended_promotion;
 pub(crate) mod history;
 pub mod parquet_list_norm;
+pub(crate) mod parse_cache;
 pub mod resolver;
 pub mod variant;
 
