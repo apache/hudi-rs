@@ -41,7 +41,7 @@ use crate::storage::error::StorageError;
 use crate::table::Table;
 
 /// Requests in flight at once for one [`Table::read_blob`] call.
-const MAX_CONCURRENT_REQUESTS: usize = 16;
+const MAX_CONCURRENT_REQUESTS: usize = 64;
 /// Ranges of one file at most this far apart are read with one request: the
 /// default of Java Hudi's `hoodie.blob.batching.max.gap.bytes`.
 const MAX_GAP_BYTES: u64 = 4096;
@@ -590,6 +590,44 @@ mod tests {
             .unwrap();
         assert_eq!(empty.value(0), b"");
         assert_eq!(counts.gets(), 0);
+    }
+
+    /// Files are read concurrently up to the cap, so a sample of blobs spread over
+    /// many files costs a few request rounds rather than one per file.
+    #[tokio::test]
+    async fn reads_up_to_the_request_cap_at_once() {
+        let memory: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let files = 80;
+        for f in 0..files {
+            let bytes: Vec<u8> = (0..8u8).collect();
+            memory
+                .put(
+                    &ObjPath::from(format!("t/f{f}.bin")),
+                    Bytes::from(bytes).into(),
+                )
+                .await
+                .unwrap();
+        }
+        let slow: Arc<dyn ObjectStore> = Arc::new(object_store::throttle::ThrottledStore::new(
+            memory,
+            object_store::throttle::ThrottleConfig {
+                wait_get_per_call: std::time::Duration::from_millis(50),
+                ..Default::default()
+            },
+        ));
+        let (store, counts) = crate::storage::counting::CountingObjectStore::new(slow);
+        let storage = Storage::new_with_object_store(
+            Url::parse("memory:///t").unwrap(),
+            store,
+            Arc::new(HudiConfigs::empty()),
+        );
+        let paths: Vec<String> = (0..files).map(|f| format!("f{f}.bin")).collect();
+        let rows: Vec<(&str, i64, i64)> = paths.iter().map(|p| (p.as_str(), 2, 3)).collect();
+        let bytes = read_blob(&storage, &references(&rows)).await.unwrap();
+        assert!(bytes.iter().all(|b| b == Some(&[2u8, 3, 4][..])));
+        assert_eq!(counts.gets(), files);
+        // The previous cap of 16 took five request rounds here.
+        assert_eq!(counts.max_in_flight(), 64);
     }
 
     #[tokio::test]

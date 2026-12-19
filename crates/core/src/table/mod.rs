@@ -29,6 +29,8 @@
 //! See the crate-level docs for examples.
 
 mod blob;
+#[cfg(test)]
+mod blob_bench;
 pub mod builder;
 pub mod file_pruner;
 pub(crate) mod fs_view;
