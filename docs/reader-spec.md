@@ -391,4 +391,4 @@ Pass a `VariantScan` alongside `ReadOptions` in Rust, or register the DataFusion
 
 A column of the Hudi `VECTOR` logical type reads as an Arrow `FixedSizeList` of its dimension, with non-null `element` items of `Float32`, `Float64` or `Int8` (`FLOAT`, `DOUBLE`, `INT8`). The vector itself may be null. The field carries the metadata key `hudi_type` with the descriptor Spark uses, such as `VECTOR(128)` or `VECTOR(128, DOUBLE)`.
 
-COW and MOR reads decode Parquet base files, Avro and Parquet log blocks, and Lance base files to the same type. A `ReadOptions` filter on a vector column fails with an unsupported error; the DataFusion provider leaves such filters to DataFusion, which evaluates them after the scan. Writing vectors is not supported: a write or compaction that would store a vector column fails rather than storing it in another type.
+COW and MOR reads decode Parquet base files, Avro and Parquet log blocks, and Lance base files to the same type. A `ReadOptions` filter on a vector column fails with an unsupported error; the DataFusion provider leaves such filters to DataFusion, which evaluates them after the scan.

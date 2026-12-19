@@ -62,17 +62,20 @@ pub async fn append_batches(
     options: super::AppendOptions,
 ) -> Result<WriteResult> {
     let version = table_version(table);
-    let batches = &crate::write::normalize_for_write(table, batches)?;
     if version < 9 && !options.variant_shredding.is_empty() {
         return Err(CoreError::Unsupported(
             "Variant writes require table version 9".into(),
         ));
     }
     if version < 8 {
+        let batches = &crate::write::normalize_for_write(table, batches).await?;
         return append_version_6(table, batches).await;
     }
     crate::write::ensure_supported_key_generator(&table.hudi_configs)?;
     table.reload_timeline_for_write().await?;
+    // Normalized against the reloaded timeline, so a list column takes the vector type
+    // of a table another writer created.
+    let batches = &crate::write::normalize_for_write(table, batches).await?;
     if !table.is_mor() {
         ensure_insert_allowed(table)?;
     }
@@ -794,6 +797,9 @@ pub(crate) fn max_records_per_file(table: &Table) -> usize {
 /// Unmapped Arrow types error out — silent `"string"` fallback corrupts Spark's
 /// TableSchemaResolver (Parquet types diverge from commit schema).
 pub(crate) fn arrow_schema_to_avro_json(schema: &arrow_schema::Schema) -> Result<String> {
+    // Java names a vector's `fixed` by its type, so a later column of the same type
+    // refers to the first declaration by name.
+    let mut vector_names = std::collections::HashSet::new();
     let fields: Vec<String> = schema
         .fields()
         .iter()
@@ -802,7 +808,11 @@ pub(crate) fn arrow_schema_to_avro_json(schema: &arrow_schema::Schema) -> Result
             ensure_legal_avro_name(f.name())?;
             // Field INDEX, not name: a name-derived path is not injective
             // (`a.b` and `a_b` collide), and Avro refuses a redefined record.
-            let avro_type = arrow_field_to_avro_type_json(f, &format!("hoodie_record_f{index}"))?;
+            let avro_type = match crate::schema::vector::VectorType::of_write_field(f)? {
+                Some(vector) if vector_names.insert(vector.avro_name()) => vector.avro_fixed_json(),
+                Some(vector) => format!("\"{}\"", vector.avro_name()),
+                None => arrow_field_to_avro_type_json(f, &format!("hoodie_record_f{index}"))?,
+            };
             let ty = if f.is_nullable() {
                 format!("[\"null\",{avro_type}]")
             } else {
@@ -845,10 +855,11 @@ fn ensure_legal_avro_name(name: &str) -> Result<()> {
 /// `Schema.Parser` rejects the whole commit schema.
 fn arrow_field_to_avro_type_json(field: &arrow_schema::Field, path: &str) -> Result<String> {
     use arrow_schema::DataType;
-    // A vector would otherwise map to an Avro array, which is not the table's `fixed`.
+    // Top-level vectors are mapped by `arrow_schema_to_avro_json`; Java refuses the rest.
     if crate::schema::vector::is_vector_field(field) {
         return Err(CoreError::Unsupported(format!(
-            "writing vector column '{}' is not supported",
+            "VECTOR column '{}' must be a top-level field. Nested VECTOR columns (inside \
+             STRUCT, ARRAY, or MAP) are not supported.",
             field.name()
         )));
     }
@@ -1509,20 +1520,91 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_arrow_schema_to_avro_json_rejects_vector_column() {
-        let item = std::sync::Arc::new(Field::new("element", DataType::Float32, false));
-        let vector = Field::new("emb", DataType::FixedSizeList(item, 4), true).with_metadata(
+    fn vector_field(name: &str, element: DataType, dimension: i32, descriptor: &str) -> Field {
+        let item = std::sync::Arc::new(Field::new("item", element, true));
+        Field::new(name, DataType::FixedSizeList(item, dimension), true).with_metadata(
             HashMap::from([(
                 crate::schema::HUDI_TYPE_METADATA_KEY.to_string(),
-                "VECTOR(4)".to_string(),
+                descriptor.to_string(),
             )]),
+        )
+    }
+
+    /// The `fixed` declarations are copied from the commit schema Hudi Spark wrote for
+    /// `crates/test/data/vector/vector_gen_cow.zip`.
+    #[test]
+    fn test_arrow_schema_to_avro_json_writes_vectors_as_java_does() {
+        let schema = Schema::new(vec![
+            vector_field("e1", DataType::Float32, 4, "VECTOR(4)"),
+            vector_field("e2", DataType::Float64, 3, "VECTOR(3, DOUBLE)"),
+            vector_field("e3", DataType::Int8, 5, "VECTOR(5, INT8)"),
+            vector_field("e4", DataType::Float32, 4, "VECTOR(4)"),
+        ]);
+        let json = arrow_schema_to_avro_json(&schema).unwrap();
+        let fixed = |name: &str, size: usize, dimension: usize, element: &str| {
+            format!(
+                r#"{{"type":"fixed","name":"{name}","namespace":"","size":{size},"logicalType":"vector","dimension":{dimension},"elementType":"{element}","storageBacking":"FIXED_BYTES"}}"#
+            )
+        };
+        assert_eq!(
+            json,
+            format!(
+                r#"{{"type":"record","name":"hoodie_record","fields":[{{"name":"e1","type":["null",{}]}},{{"name":"e2","type":["null",{}]}},{{"name":"e3","type":["null",{}]}},{{"name":"e4","type":["null","vector_float_4"]}}]}}"#,
+                fixed("vector_float_4", 16, 4, "FLOAT"),
+                fixed("vector_double_3", 24, 3, "DOUBLE"),
+                fixed("vector_int8_5", 5, 5, "INT8"),
+            )
         );
-        let error = arrow_schema_to_avro_json(&Schema::new(vec![vector])).unwrap_err();
-        assert!(
-            matches!(&error, CoreError::Unsupported(msg) if msg.contains("vector column 'emb'")),
-            "{error}"
-        );
+        let read_back = crate::schema::resolver::avro_json_to_arrow_schema(&json).unwrap();
+        for (field, descriptor) in read_back.fields().iter().zip([
+            "VECTOR(4)",
+            "VECTOR(3, DOUBLE)",
+            "VECTOR(5, INT8)",
+            "VECTOR(4)",
+        ]) {
+            assert_eq!(field.metadata()["hudi_type"], descriptor);
+            assert!(matches!(field.data_type(), DataType::FixedSizeList(..)));
+        }
+    }
+
+    #[test]
+    fn test_arrow_schema_to_avro_json_rejects_nested_or_mismatched_vectors() {
+        let vector = vector_field("v", DataType::Float32, 4, "VECTOR(4)");
+        for nested in [
+            Field::new_struct("s", vec![vector.clone()], true),
+            Field::new_list("l", vector, true),
+        ] {
+            let error = arrow_schema_to_avro_json(&Schema::new(vec![nested])).unwrap_err();
+            assert!(
+                matches!(&error, CoreError::Unsupported(msg)
+                    if msg.starts_with("VECTOR column 'v' must be a top-level field")),
+                "{error}"
+            );
+        }
+        for (field, message) in [
+            (
+                vector_field("v", DataType::Float32, 3, "VECTOR(4)"),
+                "Vector dimension mismatch: schema expects 4 elements but got 3",
+            ),
+            (
+                vector_field("v", DataType::Float64, 4, "VECTOR(4)"),
+                "VECTOR element type mismatch for field v: metadata requires FLOAT, Arrow array \
+                 has Float64",
+            ),
+            (
+                Field::new("v", DataType::Binary, true).with_metadata(HashMap::from([(
+                    "hudi_type".to_string(),
+                    "VECTOR(4)".to_string(),
+                )])),
+                "VECTOR column 'v' must be an Arrow FixedSizeList, got Binary",
+            ),
+        ] {
+            let error = arrow_schema_to_avro_json(&Schema::new(vec![field])).unwrap_err();
+            assert!(
+                matches!(&error, CoreError::Schema(msg) if msg == message),
+                "{error}"
+            );
+        }
     }
 
     #[test]

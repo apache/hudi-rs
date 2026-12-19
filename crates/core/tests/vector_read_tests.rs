@@ -35,7 +35,7 @@ use hudi_core::config::read::HudiReadConfig;
 use hudi_core::error::CoreError;
 use hudi_core::file_group::reader::FileGroupReader;
 use hudi_core::table::{ReadOptions, Table};
-use hudi_test::vector::{vector_table_path, vector_table_path_fresh};
+use hudi_test::vector::vector_table_path;
 
 const READER_VERSIONS: [&str; 2] = ["1", "2"];
 
@@ -317,23 +317,6 @@ async fn test_filter_on_vector_column_is_rejected() {
         "{error}"
     );
 }
-
-#[tokio::test]
-async fn test_compacting_a_vector_table_is_refused() {
-    let mut table = Table::new(
-        vector_table_path_fresh("vector_gen_mor_avro")
-            .to_str()
-            .unwrap(),
-    )
-    .await
-    .unwrap();
-    let error = table.compact().await.unwrap_err();
-    assert!(
-        matches!(&error, CoreError::Unsupported(msg) if msg.contains("vector column")),
-        "{error}"
-    );
-}
-
 /// A reader built from paths alone, as the C ABI, C++ and Python file-group readers build
 /// one, takes the vector types from the base file's `hoodie.vector.columns` footer entry.
 #[tokio::test]

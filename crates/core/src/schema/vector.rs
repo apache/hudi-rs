@@ -26,6 +26,7 @@
 use crate::error::{CoreError, Result};
 use crate::schema::HUDI_TYPE_METADATA_KEY;
 use apache_avro::schema::FixedSchema;
+use arrow_array::cast::AsArray;
 use arrow_array::types::{Float32Type, Float64Type, Int8Type};
 use arrow_array::{
     Array, ArrayRef, ArrowPrimitiveType, FixedSizeBinaryArray, FixedSizeListArray, PrimitiveArray,
@@ -228,12 +229,152 @@ impl VectorType {
     }
 }
 
+impl VectorType {
+    /// The vector type `field`'s tag declares, whatever the field's Arrow type.
+    pub(crate) fn of_tag(field: &Field) -> Result<Option<Self>> {
+        match field.metadata().get(HUDI_TYPE_METADATA_KEY) {
+            Some(descriptor) if is_vector_field(field) => {
+                Self::parse_descriptor(descriptor).map(Some)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    pub(crate) fn dimension(&self) -> i32 {
+        self.dimension
+    }
+
+    /// The vector type a top-level write column declares with its tag, checked against the
+    /// column's Arrow type the way Java's Spark schema converter and row writer check a Spark
+    /// array (`HoodieSparkSchemaConverters`, `HoodieRowParquetWriteSupport`).
+    pub(crate) fn of_write_field(field: &Field) -> Result<Option<Self>> {
+        let Some(vector) = Self::of_tag(field)? else {
+            return Ok(None);
+        };
+        let DataType::FixedSizeList(item, size) = field.data_type() else {
+            return Err(CoreError::Schema(format!(
+                "VECTOR column '{}' must be an Arrow FixedSizeList, got {}",
+                field.name(),
+                field.data_type()
+            )));
+        };
+        if VectorElementType::from_arrow(item.data_type()) != Some(vector.element_type) {
+            return Err(CoreError::Schema(format!(
+                "VECTOR element type mismatch for field {}: metadata requires {}, Arrow array has {}",
+                field.name(),
+                vector.element_type.name(),
+                item.data_type()
+            )));
+        }
+        if *size != vector.dimension {
+            return Err(CoreError::Schema(format!(
+                "Vector dimension mismatch: schema expects {} elements but got {size}",
+                vector.dimension
+            )));
+        }
+        Ok(Some(vector))
+    }
+
+    /// The Avro `fixed` name Java's `HoodieSchema.createVector` gives this type, such as
+    /// `vector_float_128`.
+    pub(crate) fn avro_name(&self) -> String {
+        format!(
+            "vector_{}_{}",
+            self.element_type.name().to_ascii_lowercase(),
+            self.dimension
+        )
+    }
+
+    /// The Avro `fixed` declaration, with its properties in the order Java writes them.
+    pub(crate) fn avro_fixed_json(&self) -> String {
+        format!(
+            r#"{{"type":"fixed","name":"{}","namespace":"","size":{},"logicalType":"{VECTOR_LOGICAL_TYPE}","dimension":{},"elementType":"{}","storageBacking":"{FIXED_BYTES_BACKING}"}}"#,
+            self.avro_name(),
+            i64::from(self.dimension) * self.element_type.byte_width() as i64,
+            self.dimension,
+            self.element_type.name()
+        )
+    }
+
+    /// One entry of the [`VECTOR_COLUMNS_METADATA_KEY`] value, as Java's
+    /// `HoodieSchema.serializeVectorColumnsMetadata` writes it.
+    pub(crate) fn metadata_entry(&self, column: &str) -> String {
+        format!("{column}:{}", self.descriptor())
+    }
+
+    /// Store `list` as Java stores the Avro `fixed`: each vector's elements packed
+    /// little-endian. Shares the values buffer on a little-endian host.
+    pub(crate) fn encode(&self, list: &FixedSizeListArray) -> Result<FixedSizeBinaryArray> {
+        let values = list.values();
+        let mismatch = || {
+            CoreError::Schema(format!(
+                "{} values of type {} do not match {}",
+                list.data_type(),
+                values.data_type(),
+                self.descriptor()
+            ))
+        };
+        if list.value_length() != self.dimension {
+            return Err(mismatch());
+        }
+        let bytes = match self.element_type {
+            VectorElementType::Float => le_bytes(
+                values
+                    .as_primitive_opt::<Float32Type>()
+                    .ok_or_else(mismatch)?
+                    .values(),
+                f32::to_le_bytes,
+            ),
+            VectorElementType::Double => le_bytes(
+                values
+                    .as_primitive_opt::<Float64Type>()
+                    .ok_or_else(mismatch)?
+                    .values(),
+                f64::to_le_bytes,
+            ),
+            VectorElementType::Int8 => values
+                .as_primitive_opt::<Int8Type>()
+                .ok_or_else(mismatch)?
+                .values()
+                .inner()
+                .clone(),
+        };
+        Ok(FixedSizeBinaryArray::try_new(
+            self.stored_width()?,
+            bytes,
+            list.nulls().cloned(),
+        )?)
+    }
+
+    /// Bytes per stored vector, the width of its Parquet `FIXED_LEN_BYTE_ARRAY`.
+    pub(crate) fn stored_width(&self) -> Result<i32> {
+        self.byte_width()
+            .and_then(|w| i32::try_from(w).ok())
+            .ok_or_else(|| CoreError::Schema(format!("{} is too wide to store", self.descriptor())))
+    }
+}
+
+fn le_bytes<T: arrow_buffer::ArrowNativeType, const N: usize>(
+    values: &ScalarBuffer<T>,
+    to_le: fn(T) -> [u8; N],
+) -> Buffer {
+    if cfg!(target_endian = "little") {
+        return values.inner().clone();
+    }
+    values
+        .iter()
+        .flat_map(|v| to_le(*v))
+        .collect::<Vec<u8>>()
+        .into()
+}
+
 /// Whether `field` is tagged as a vector column.
 pub(crate) fn is_vector_field(field: &Field) -> bool {
     field
         .metadata()
         .get(HUDI_TYPE_METADATA_KEY)
-        .is_some_and(|t| t.starts_with(DESCRIPTOR_TYPE_NAME))
+        .and_then(|t| t.trim_start().get(..DESCRIPTOR_TYPE_NAME.len()))
+        .is_some_and(|t| t.eq_ignore_ascii_case(DESCRIPTOR_TYPE_NAME))
 }
 
 /// Whether `field` is a vector column or nests one.
@@ -444,7 +585,6 @@ fn split_top_level_commas(input: &str) -> Vec<&str> {
 mod tests {
     use super::*;
     use apache_avro::Schema as AvroSchema;
-    use arrow_array::cast::AsArray;
     use arrow_buffer::NullBuffer;
 
     fn fixed(json: &str) -> FixedSchema {
