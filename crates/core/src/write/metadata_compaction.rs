@@ -658,11 +658,7 @@ fn compact_slice(
         .transpose()
         .map_err(hfile_error)?;
     let base_schema: Option<Arc<AvroSchema>> = match &base {
-        Some(reader) => reader
-            .get_avro_schema()
-            .map_err(hfile_error)?
-            .cloned()
-            .map(Arc::new),
+        Some(reader) => reader.shared_avro_schema().map_err(hfile_error)?.cloned(),
         None => None,
     };
     if !check.matches(base_schema.as_ref()) {
