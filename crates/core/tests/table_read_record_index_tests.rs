@@ -151,7 +151,7 @@ async fn test_key_filter_does_not_use_the_index_for_an_earlier_snapshot() {
         .get_timeline()
         .completed_commits
         .iter()
-        .map(|i| i.timestamp.clone())
+        .map(|i| i.requested_time.clone())
         .collect();
     instants.sort();
     let options = filters(&[("id", "=", "k04")]).with_as_of_timestamp(&instants[1]);
@@ -282,7 +282,7 @@ async fn test_a_commit_pending_when_the_reader_opened_is_not_read_from_the_index
         .get_timeline()
         .completed_commits
         .iter()
-        .map(|i| i.timestamp.clone())
+        .map(|i| i.requested_time.clone())
         .max()
         .unwrap();
     writer.upsert([batch(0, 500)]).await.unwrap();
@@ -453,7 +453,7 @@ async fn test_a_read_after_a_write_sees_a_commit_that_was_pending_at_open() {
         .get_timeline()
         .completed_commits
         .iter()
-        .map(|i| i.timestamp.clone())
+        .map(|i| i.requested_time.clone())
         .max()
         .unwrap();
 

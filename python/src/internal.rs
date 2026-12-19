@@ -630,7 +630,7 @@ pub struct HudiInstant {
 impl HudiInstant {
     #[getter]
     pub fn timestamp(&self) -> String {
-        self.inner.timestamp.to_string()
+        self.inner.requested_time.to_string()
     }
 
     #[getter]

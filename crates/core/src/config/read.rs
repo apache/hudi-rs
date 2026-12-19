@@ -98,10 +98,10 @@ pub enum HudiReadConfig {
     /// time, as it always did.
     ///
     /// **Breaking change.** This used to bound requested times on every layout.
-    /// Code that passes instant times read off the timeline — `Instant::timestamp`,
+    /// Code that passes instant times read off the timeline — `Instant::requested_time`,
     /// or a `{requested}_{completion}` file name's first half — now excludes the
     /// commit it names, because that commit completed strictly later. Pass the
-    /// completion half instead (`Instant::completion_timestamp`).
+    /// completion half instead (`Instant::completion_time`).
     StartTimestamp,
 
     /// End of an incremental window, inclusive. Bounds the same timestamp as

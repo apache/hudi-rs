@@ -808,7 +808,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(commits.len(), 2);
-        let partition_counts = partition_counts_as_of(&hudi_table, &commits[1].timestamp).await;
+        let partition_counts =
+            partition_counts_as_of(&hudi_table, &commits[1].requested_time).await;
         assert_eq!(
             partition_counts,
             BTreeMap::from([
@@ -825,7 +826,7 @@ mod tests {
             .unwrap();
         assert_eq!(replacecommits.len(), 1);
         let replace_counts =
-            partition_counts_as_of(&hudi_table, &replacecommits[0].timestamp).await;
+            partition_counts_as_of(&hudi_table, &replacecommits[0].requested_time).await;
         assert_eq!(replace_counts, latest_counts);
     }
 
