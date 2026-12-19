@@ -817,8 +817,18 @@ impl FileGroupReader {
         base_file_path: &str,
         options: &ReadOptions,
     ) -> Result<Option<arrow_schema::SchemaRef>> {
-        if base_file_path.is_empty() && skips_merge(self.merge_type(options)) {
-            return Ok(self.data_schema_override.clone());
+        if base_file_path.is_empty() {
+            if skips_merge(self.merge_type(options)) {
+                return Ok(self.data_schema_override.clone());
+            }
+            return match &self.data_schema_override {
+                Some(schema) => Ok(Some(schema.clone())),
+                None => Err(ReadFileSliceError(
+                    "Merging log files without a base file needs the table's schema: create \
+                     the reader from the table"
+                        .to_string(),
+                )),
+            };
         }
         self.resolved_data_schema(base_file_path).await.map(Some)
     }
@@ -1087,6 +1097,12 @@ impl FileGroupReader {
     /// not split the result; it reaches the merge as it does for
     /// [`Self::read_file_slice_from_paths_stream`], so the rows come back in
     /// the order that read emits them.
+    ///
+    /// An empty `base_file_path` merges the log files alone. With file group
+    /// reader version 2 (the default) that needs the table's schema, which a
+    /// reader from the table carries. Not every read checks that the commit of
+    /// each log file completed, so pass a file slice's log files to leave out
+    /// those of a commit that never completed.
     pub async fn read_file_slice_from_paths<I, S>(
         &self,
         base_file_path: &str,
@@ -2368,6 +2384,57 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, CoreError::Unsupported(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn test_merging_log_files_alone_needs_the_table_schema() -> Result<()> {
+        use crate::table::Table;
+        use hudi_test::QuickstartTripsTable;
+
+        let base_uri = QuickstartTripsTable::MorLayoutLogOnly
+            .url_to_mor_avro()
+            .to_string();
+        let table = Table::new(&base_uri).await?;
+        let slices = table.get_file_slices(&ReadOptions::new()).await?;
+        assert_eq!(slices.len(), 1, "the fixture holds one file slice");
+        assert!(
+            slices[0].base_file.is_none(),
+            "the fixture has no base file"
+        );
+        let log_files = slices[0]
+            .log_files
+            .iter()
+            .map(|log_file| slices[0].log_file_relative_path(log_file))
+            .collect::<Result<Vec<_>>>()?;
+
+        let reader = table
+            .create_file_group_reader_with_options(None, empty_options())
+            .await?;
+        let batch = reader
+            .read_file_slice_from_paths("", &log_files, &ReadOptions::new())
+            .await?;
+        let keys = batch
+            .column_by_name("key")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let mut keys: Vec<&str> = (0..batch.num_rows()).map(|i| keys.value(i)).collect();
+        keys.sort();
+        assert_eq!(keys, vec!["k1", "k2"], "k3 is deleted by the last log file");
+
+        let props = table_properties_of(&base_uri);
+        let reader =
+            FileGroupReader::new_with_resolved_options(&base_uri, props.iter(), empty_options())?;
+        let err = reader
+            .read_file_slice_from_paths("", &log_files, &ReadOptions::new())
+            .await
+            .expect_err("a reader without the table's schema cannot merge log files alone");
+        assert!(
+            err.to_string().contains("needs the table's schema"),
+            "got: {err}"
+        );
+        Ok(())
     }
 
     /// A reader built from shipped properties reads an evolved table the way a
