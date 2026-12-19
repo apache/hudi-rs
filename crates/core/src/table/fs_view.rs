@@ -41,7 +41,7 @@ use crate::table::file_pruner::FilePruner;
 use crate::table::listing::FileLister;
 use crate::table::partition::PartitionPruner;
 use crate::timeline::view::TimelineView;
-use crate::write::metadata::ColumnStatsSource;
+use crate::write::metadata::{ColumnStatsLookups, ColumnStatsSource};
 
 /// A view of the Hudi table's data files (files stored outside the `.hoodie/` directory) in the file system. It provides APIs to load and
 /// access the file groups and file slices.
@@ -69,6 +69,7 @@ pub(crate) struct MetadataListing<'a> {
     pub valid_instants: &'a std::collections::HashSet<String>,
     pub files: &'a HashMap<String, FilesPartitionRecord>,
     pub column_stats: Option<&'a Result<ColumnStatsSource>>,
+    pub looked_up_column_stats: &'a ColumnStatsLookups,
 }
 
 impl FileSystemView {
@@ -273,28 +274,36 @@ impl FileSystemView {
             return false;
         }
 
-        let stats = match metadata_table.column_stats {
-            Some(Ok(source)) => source.lookup(&wanted),
-            Some(Err(e)) => Err(CoreError::MetadataTable(e.to_string())),
-            None => {
-                crate::write::metadata::load_column_stats_records(
-                    self.storage.clone(),
-                    self.hudi_configs.clone(),
-                    &wanted,
-                    metadata_table.valid_instants,
-                    Some(&metadata_table.table.timeline),
-                    self.hudi_configs.get_or_default(ListingParallelism).into(),
-                )
-                .await
+        let (mut stats, missing) = metadata_table.looked_up_column_stats.split(&wanted);
+        if !missing.is_empty() {
+            let loaded = match metadata_table.column_stats {
+                Some(Ok(source)) => source.lookup(&missing),
+                Some(Err(e)) => Err(CoreError::MetadataTable(e.to_string())),
+                None => {
+                    crate::write::metadata::load_column_stats_records(
+                        self.storage.clone(),
+                        self.hudi_configs.clone(),
+                        &missing,
+                        metadata_table.valid_instants,
+                        Some(&metadata_table.table.timeline),
+                        self.hudi_configs.get_or_default(ListingParallelism).into(),
+                    )
+                    .await
+                }
+            };
+            match loaded {
+                Ok(loaded) => {
+                    metadata_table
+                        .looked_up_column_stats
+                        .keep(&missing, &loaded);
+                    stats.extend(loaded);
+                }
+                Err(e) => {
+                    log::warn!("MDT column_stats load failed, falling back to footers: {e}");
+                    return false;
+                }
             }
-        };
-        let stats = match stats {
-            Ok(stats) => stats,
-            Err(e) => {
-                log::warn!("MDT column_stats load failed, falling back to footers: {e}");
-                return false;
-            }
-        };
+        }
         if stats.is_empty() {
             // Partition enabled but nothing indexed (e.g. older data): let the
             // footer path decide.
@@ -1252,6 +1261,7 @@ mod tests {
                     valid_instants: &valid_instants,
                     files: &files,
                     column_stats: None,
+                    looked_up_column_stats: &Default::default(),
                 }),
                 None,
             )
@@ -1259,6 +1269,112 @@ mod tests {
             .unwrap();
 
         assert!(!file_slices.is_empty());
+    }
+
+    /// A `column_stats` lookup that fails keeps nothing, so a later plan of the
+    /// snapshot whose keys overlap the failed ones looks every key up, and
+    /// prunes as footers do.
+    #[tokio::test]
+    async fn fs_view_mdt_column_stats_failed_lookup_keeps_nothing() {
+        use crate::config::read_options::ReadOptions;
+        use crate::metadata::table::hash::column_stats_index_key;
+
+        let base_url = SampleTable::V9TxnsSimpleMeta.url_to_cow();
+        let filters = [("txn_ts", ">=", "1700800000000"), ("currency", "=", "USD")];
+        let footer_table =
+            Table::new_with_options(base_url.path(), [("hoodie.metadata.enable", "false")])
+                .await
+                .unwrap();
+        let base_file_names = |slices: &[FileSlice]| -> Vec<String> {
+            let mut names: Vec<String> = slices
+                .iter()
+                .filter_map(|fs| fs.base_file.as_ref().map(|b| b.file_name()))
+                .collect();
+            names.sort();
+            names
+        };
+
+        let table = Table::new(base_url.path()).await.unwrap();
+        let as_of = table.timeline.get_latest_commit_timestamp().unwrap();
+        let timeline_view = table.timeline.create_view_as_of(&as_of).await.unwrap();
+        let partition_schema = table.get_partition_schema().await.unwrap();
+        let table_schema = table.get_schema_with_meta_fields().await.unwrap();
+        let partition_pruner =
+            PartitionPruner::new(&[], &partition_schema, table.hudi_configs.as_ref()).unwrap();
+        let mdt = table.metadata_table_now().await.unwrap();
+        let valid_instants = table.valid_instant_timestamps(&mdt).await.unwrap();
+        let files = mdt
+            .fetch_files_partition_records(&partition_pruner, &valid_instants)
+            .await
+            .unwrap();
+        let lookups = ColumnStatsLookups::default();
+        let plan = |filters: &[(&str, &str, &str)], column_stats| {
+            let filters: Vec<Filter> = filters
+                .iter()
+                .map(|f| Filter::try_from(*f).unwrap())
+                .collect();
+            let file_pruner = FilePruner::new(&filters, &table_schema, &partition_schema).unwrap();
+            let listing = MetadataListing {
+                table: &mdt,
+                valid_instants: &valid_instants,
+                files: &files,
+                column_stats,
+                looked_up_column_stats: &lookups,
+            };
+            let (view, partition_pruner, table_schema, timeline_view) = (
+                &table.file_system_view,
+                &partition_pruner,
+                &table_schema,
+                &timeline_view,
+            );
+            async move {
+                view.get_file_slices(
+                    partition_pruner,
+                    &file_pruner,
+                    table_schema,
+                    timeline_view,
+                    Some(listing),
+                    None,
+                )
+                .await
+                .unwrap()
+            }
+        };
+        let wanted = |slices: &[FileSlice], columns: &[&str]| {
+            let mut wanted = HashMap::new();
+            for fs in slices {
+                let name = fs.base_file.as_ref().unwrap().file_name();
+                for column in columns {
+                    wanted.insert(
+                        column_stats_index_key(&fs.partition_path, &name, column),
+                        (name.clone(), column.to_string()),
+                    );
+                }
+            }
+            wanted
+        };
+
+        let failed: Result<ColumnStatsSource> =
+            Err(CoreError::MetadataTable("injected".to_string()));
+        let first = plan(&filters[..1], Some(&failed)).await;
+        let all = footer_table
+            .get_file_slices(&ReadOptions::new())
+            .await
+            .unwrap();
+        let (found, missing) = lookups.split(&wanted(&all, &["txn_ts"]));
+        assert!(found.is_empty());
+        assert_eq!(missing, wanted(&all, &["txn_ts"]));
+
+        let second = plan(&filters, None).await;
+        let (_, missing) = lookups.split(&wanted(&all, &["txn_ts", "currency"]));
+        assert!(missing.is_empty(), "{missing:?}");
+        for (planned, filters) in [(first, &filters[..1]), (second, &filters[..])] {
+            let options = ReadOptions::new()
+                .with_filters(filters.iter().copied())
+                .unwrap();
+            let expected = footer_table.get_file_slices(&options).await.unwrap();
+            assert_eq!(base_file_names(&planned), base_file_names(&expected));
+        }
     }
 
     /// The `column_stats` lookup of a filtered plan lists the partition and then

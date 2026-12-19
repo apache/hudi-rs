@@ -19,6 +19,7 @@
 //! Metadata table bootstrap and files / record_index / stats partition updates.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use crate::Result;
 use crate::config::properties::escape_property;
@@ -1896,12 +1897,12 @@ fn sorted_keys(wanted: &HashMap<String, (String, String)>) -> Vec<&str> {
 async fn open_column_stats_base(
     storage: &Storage,
     base: &str,
-) -> Result<(HFileReader, Option<apache_avro::Schema>)> {
+) -> Result<(HFileReader, Option<Arc<apache_avro::Schema>>)> {
     let reader = HFileReader::open(storage, base)
         .await
         .map_err(|e| crate::error::CoreError::HFile(format!("failed to open {base}: {e:?}")))?;
     let schema = reader
-        .get_avro_schema()
+        .shared_avro_schema()
         .map_err(|e| crate::error::CoreError::HFile(format!("failed to read {base}: {e:?}")))?
         .cloned();
     Ok((reader, schema))
@@ -1913,14 +1914,14 @@ fn merge_column_stats_base(
     sorted_keys: &[&str],
     base: &str,
     mut reader: HFileReader,
-    schema: Option<apache_avro::Schema>,
+    schema: Option<Arc<apache_avro::Schema>>,
 ) -> Result<()> {
     let records = reader
         .lookup_records(sorted_keys)
         .map_err(|e| crate::error::CoreError::HFile(format!("failed to read {base}: {e:?}")))?;
     for (_, record) in records {
         let Some(record) = record else { continue };
-        apply_column_stats_record(merged, wanted, &record, schema.as_ref())?;
+        apply_column_stats_record(merged, wanted, &record, schema.as_deref())?;
     }
     Ok(())
 }
@@ -1970,7 +1971,7 @@ pub(crate) struct ColumnStatsSource {
 
 struct ReadColumnStats {
     /// Each base with its path and schema, in slice order.
-    bases: Vec<(String, HFileReader, Option<apache_avro::Schema>)>,
+    bases: Vec<(String, HFileReader, Option<Arc<apache_avro::Schema>>)>,
     logs: Vec<HFileRecordGroup>,
 }
 
@@ -2038,6 +2039,97 @@ impl ColumnStatsSource {
         merge_column_stats_logs(&mut merged, wanted, &read.logs)?;
         Ok(merged)
     }
+}
+
+/// The most a [`ColumnStatsLookups`] holds, in estimated bytes.
+const MAX_LOOKED_UP_COLUMN_STATS_BYTES: usize = 32 << 20;
+
+/// The `column_stats` entries the plans of one metadata table snapshot have
+/// looked up, by index key: the merged stats, or `None` when the partition has
+/// none for the key. A key's entry depends only on the snapshot, so a later
+/// plan of it reads only the keys no earlier plan looked up.
+///
+/// Entries past [`MAX_LOOKED_UP_COLUMN_STATS_BYTES`] are not kept.
+#[derive(Debug, Default)]
+pub(crate) struct ColumnStatsLookups {
+    looked_up: std::sync::Mutex<LookedUpColumnStats>,
+}
+
+#[derive(Debug, Default)]
+struct LookedUpColumnStats {
+    by_key: HashMap<String, Option<ColumnStatsMetadata>>,
+    bytes: usize,
+}
+
+impl ColumnStatsLookups {
+    fn looked_up(&self) -> std::sync::MutexGuard<'_, LookedUpColumnStats> {
+        self.looked_up
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The stats of the `wanted` keys looked up before, and the keys never
+    /// looked up.
+    pub(crate) fn split(
+        &self,
+        wanted: &HashMap<String, (String, String)>,
+    ) -> (
+        HashMap<String, ColumnStatsMetadata>,
+        HashMap<String, (String, String)>,
+    ) {
+        let looked_up = self.looked_up();
+        let mut found = HashMap::new();
+        let mut missing = HashMap::new();
+        for (key, target) in wanted {
+            match looked_up.by_key.get(key) {
+                Some(Some(stats)) => {
+                    found.insert(key.clone(), stats.clone());
+                }
+                Some(None) => {}
+                None => {
+                    missing.insert(key.clone(), target.clone());
+                }
+            }
+        }
+        (found, missing)
+    }
+
+    /// Keep what a lookup of the `looked_up` keys found.
+    pub(crate) fn keep(
+        &self,
+        looked_up: &HashMap<String, (String, String)>,
+        found: &HashMap<String, ColumnStatsMetadata>,
+    ) {
+        let mut kept = self.looked_up();
+        for key in looked_up.keys() {
+            let stats = found.get(key);
+            let bytes = looked_up_entry_bytes(key, stats);
+            if kept.bytes + bytes > MAX_LOOKED_UP_COLUMN_STATS_BYTES {
+                return;
+            }
+            if kept.by_key.insert(key.clone(), stats.cloned()).is_none() {
+                kept.bytes += bytes;
+            }
+        }
+    }
+}
+
+/// What one [`ColumnStatsLookups`] entry holds, in bytes, estimated: the map
+/// slot, its key, and what the stats hold beside it.
+fn looked_up_entry_bytes(key: &str, stats: Option<&ColumnStatsMetadata>) -> usize {
+    let value_bytes = |value: &Option<ColumnStatValue>| match value {
+        Some(ColumnStatValue::String(s)) => s.len(),
+        Some(ColumnStatValue::Bytes(b)) => b.len(),
+        _ => 0,
+    };
+    std::mem::size_of::<(String, Option<ColumnStatsMetadata>)>()
+        + key.len()
+        + stats.map_or(0, |stats| {
+            stats.file_name.len()
+                + stats.column_name.len()
+                + value_bytes(&stats.min_value)
+                + value_bytes(&stats.max_value)
+        })
 }
 
 fn apply_column_stats_record(
@@ -2283,6 +2375,61 @@ mod tests {
     use super::*;
     use crate::hfile::HFileWriter;
     use crate::metadata::table::encode::encode_record_index_entry;
+
+    fn string_stats(file_name: &str, value: String) -> ColumnStatsMetadata {
+        ColumnStatsMetadata {
+            file_name: file_name.to_string(),
+            column_name: "c".to_string(),
+            min_value: Some(ColumnStatValue::String(value.clone())),
+            max_value: Some(ColumnStatValue::String(value)),
+            value_count: 1,
+            null_count: 0,
+            total_size: 1,
+            total_uncompressed_size: 1,
+            is_deleted: false,
+            is_tight_bound: true,
+            decoded_value_type_ordinal: None,
+        }
+    }
+
+    fn targets(files: &[&str]) -> HashMap<String, (String, String)> {
+        files
+            .iter()
+            .map(|f| (format!("key-{f}"), (f.to_string(), "c".to_string())))
+            .collect()
+    }
+
+    /// A key looked up before, found or not, is served from what was kept;
+    /// only a key never looked up is missing.
+    #[test]
+    fn test_column_stats_lookups_serve_found_and_absent_keys() {
+        let lookups = ColumnStatsLookups::default();
+        let (found, missing) = lookups.split(&targets(&["a", "b"]));
+        assert!(found.is_empty());
+        assert_eq!(missing, targets(&["a", "b"]));
+
+        let a = string_stats("a", "v".to_string());
+        lookups.keep(&missing, &HashMap::from([("key-a".to_string(), a.clone())]));
+        let (found, missing) = lookups.split(&targets(&["a", "b", "c"]));
+        assert_eq!(found, HashMap::from([("key-a".to_string(), a)]));
+        assert_eq!(missing, targets(&["c"]));
+    }
+
+    /// Entries past the byte bound are not kept, so their keys are looked up
+    /// again; those kept before it stay.
+    #[test]
+    fn test_column_stats_lookups_keep_nothing_past_the_bound() {
+        let lookups = ColumnStatsLookups::default();
+        let half = "v".repeat(MAX_LOOKED_UP_COLUMN_STATS_BYTES / 4);
+        for file in ["a", "b"] {
+            let stats = HashMap::from([(format!("key-{file}"), string_stats(file, half.clone()))]);
+            lookups.keep(&targets(&[file]), &stats);
+        }
+        let (found, missing) = lookups.split(&targets(&["a", "b"]));
+        assert_eq!(found.keys().collect::<Vec<_>>(), ["key-a"]);
+        assert_eq!(missing, targets(&["b"]));
+        assert!(lookups.looked_up().bytes <= MAX_LOOKED_UP_COLUMN_STATS_BYTES);
+    }
 
     /// A metadata HFile is cut into blocks of about Java's log block size, and
     /// a keyed read of it finds a key in any block.

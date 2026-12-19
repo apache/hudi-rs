@@ -28,7 +28,7 @@ use crate::storage::Storage;
 use crate::timeline::selector::InstantRange;
 use apache_avro::Schema as AvroSchema;
 use arrow_array::Array;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 /// Metadata-table records of one log block.
@@ -306,7 +306,6 @@ impl LogFileScanner {
     /// Delete blocks may appear alongside HFile data (MDT RLI tombstones). Apply them
     /// as empty-value records so callers treat the key as deleted.
     fn collect_hfile_records(&self, collected: CollectedBlocks) -> Result<Vec<HFileRecordGroup>> {
-        let mut schemas: HashMap<String, Arc<AvroSchema>> = HashMap::new();
         // HFile records keep their block's schema; delete-block keys become
         // tombstones, which need none.
         let mut groups = Vec::new();
@@ -314,19 +313,13 @@ impl LogFileScanner {
             match block.content {
                 LogBlockContent::HFileRecords(hfile_records) => {
                     let schema = match block.header.get(&BlockMetadataKey::Schema) {
-                        Some(json) => Some(match schemas.get(json) {
-                            Some(schema) => schema.clone(),
-                            None => {
-                                let schema =
-                                    Arc::new(AvroSchema::parse_str(json).map_err(|e| {
-                                        crate::error::CoreError::LogBlockError(format!(
-                                            "invalid HFile log block schema: {e}"
-                                        ))
-                                    })?);
-                                schemas.insert(json.clone(), schema.clone());
-                                schema
-                            }
-                        }),
+                        Some(json) => Some(
+                            crate::schema::parse_cache::parse_avro_schema(json).map_err(|e| {
+                                crate::error::CoreError::LogBlockError(format!(
+                                    "invalid HFile log block schema: {e}"
+                                ))
+                            })?,
+                        ),
                         None => None,
                     };
                     groups.push(HFileRecordGroup {
@@ -627,6 +620,31 @@ mod tests {
                 ("d".to_string(), true)
             ]
         );
+        Ok(())
+    }
+
+    /// Separate scans of log blocks written with the same schema share one
+    /// parse of it.
+    #[tokio::test]
+    async fn test_scan_hfile_records_separate_scans_share_the_block_schema() -> crate::Result<()> {
+        let dir_url = parse_uri(metadata_table_dir().to_str().unwrap())?;
+        let storage = Storage::new_with_base_url(dir_url)?;
+        let scanner = LogFileScanner::new(Arc::new(HudiConfigs::empty()), storage);
+        let instant_range = InstantRange::up_to("99991231235959999", "utc");
+        let mut schemas = Vec::new();
+        for log_file in &FILES_PARTITION_LOG_FILES[..2] {
+            let groups = scanner
+                .scan_hfile_records(vec![log_file.to_string()], &instant_range)
+                .await?;
+            schemas.push(
+                groups[0]
+                    .schema
+                    .clone()
+                    .expect("HFile blocks carry a schema"),
+            );
+        }
+        assert!(Arc::ptr_eq(&schemas[0], &schemas[1]));
+        assert_eq!(*schemas[0], get_avro_schema_from_hfile());
         Ok(())
     }
 
