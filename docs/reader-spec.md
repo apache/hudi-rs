@@ -386,3 +386,9 @@ Out of scope for this version: writer APIs, internal architecture (timeline pars
 COW and MOR reads reconstruct shredded values as Arrow `arrow.parquet.variant` structs and preserve the distinction between SQL null and Variant null.
 
 Pass a `VariantScan` alongside `ReadOptions` in Rust, or register the DataFusion functions to query paths such as `variant_get_int64(v, 'price')`. Missing paths and failed casts return SQL null. MOR predicates evaluate the winning rows.
+
+## Vector columns
+
+A column of the Hudi `VECTOR` logical type reads as an Arrow `FixedSizeList` of its dimension, with non-null `element` items of `Float32`, `Float64` or `Int8` (`FLOAT`, `DOUBLE`, `INT8`). The vector itself may be null. The field carries the metadata key `hudi_type` with the descriptor Spark uses, such as `VECTOR(128)` or `VECTOR(128, DOUBLE)`.
+
+COW and MOR reads decode Parquet base files, Avro and Parquet log blocks, and Lance base files to the same type. A `ReadOptions` filter on a vector column fails with an unsupported error; the DataFusion provider leaves such filters to DataFusion, which evaluates them after the scan.

@@ -112,6 +112,7 @@ impl EncodedFile {
 /// ```
 pub struct ParquetFileWriter {
     writer: Option<ArrowWriter<Vec<u8>>>,
+    vectors: super::vector::VectorEncoder,
     schema: SchemaRef,
     key_footer: Option<RecordKeyFooter>,
     collect_column_ranges: bool,
@@ -207,8 +208,10 @@ impl ParquetFileWriter {
         bloom: Option<BloomFilterConfig>,
         collect_column_ranges: bool,
     ) -> Result<Self> {
+        let vectors = super::vector::VectorEncoder::new(&schema)?;
         Ok(Self {
-            writer: Some(new_parquet_writer(&schema, properties)?),
+            writer: Some(new_parquet_writer(&vectors, properties)?),
+            vectors,
             schema,
             key_footer: bloom.as_ref().map(RecordKeyFooter::new),
             collect_column_ranges,
@@ -224,7 +227,7 @@ impl ParquetFileWriter {
         if let Some(footer) = self.key_footer.as_mut() {
             add_record_keys(footer, batch)?;
         }
-        writer.write(batch)?;
+        writer.write(&self.vectors.encode(batch)?)?;
         self.writer = Some(writer);
         Ok(())
     }
@@ -271,14 +274,16 @@ fn invalidated_writer() -> CoreError {
     CoreError::Write("Parquet writer is invalid after a write error".into())
 }
 
+/// A Parquet writer for batches that `vectors` has put in storage form.
 fn new_parquet_writer(
-    schema: &SchemaRef,
+    vectors: &super::vector::VectorEncoder,
     properties: WriterProperties,
 ) -> Result<ArrowWriter<Vec<u8>>> {
+    let schema = vectors.physical_schema();
     Ok(ArrowWriter::try_new_with_options(
         Vec::new(),
         schema.clone(),
-        super::variant::writer_options(schema.as_ref(), properties)?,
+        super::variant::writer_options(schema.as_ref(), vectors.writer_properties(properties))?,
     )?)
 }
 
@@ -501,13 +506,18 @@ pub(crate) async fn encode_parquet(
             .pop()
             .ok_or_else(|| CoreError::Write("parquet file was not encoded".to_string()));
     }
-    let (file, column_writers) = new_parquet_writer(&schema, props)?.into_serialized_writer()?;
+    let vectors = super::vector::VectorEncoder::new(&schema)?;
+    let (file, column_writers) = new_parquet_writer(&vectors, props)?.into_serialized_writer()?;
     let mut leaves_per_field = vec![0usize; num_fields];
     for leaf in 0..file.schema_descr().num_columns() {
         leaves_per_field[file.schema_descr().get_column_root_idx(leaf)] += 1;
     }
-    let fields = schema.fields().clone();
-    let row_groups = split_into_row_groups(&batches, max_rows)
+    let fields = vectors.physical_schema().fields().clone();
+    let stored = batches
+        .iter()
+        .map(|batch| vectors.encode(batch))
+        .collect::<Result<Vec<_>>>()?;
+    let row_groups = split_into_row_groups(&stored, max_rows)
         .into_iter()
         .enumerate()
         .map(move |(index, row_group)| -> Result<Vec<_>> {
@@ -992,6 +1002,151 @@ mod tests {
         for (batches, row_groups) in [(large, 4), (small, 1)] {
             let written = assert_encodes_like_arrow_writer(&props, batches, None).await?;
             assert_eq!(written, row_groups);
+        }
+        Ok(())
+    }
+
+    /// A vector column is stored as Java stores it, packed little-endian elements in a
+    /// `FIXED_LEN_BYTE_ARRAY` named in the `hoodie.vector.columns` footer entry, and has no
+    /// column range, whether the file is encoded column by column or in one job.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_encode_parquet_stores_vector_columns() -> Result<()> {
+        use arrow::array::{Array, FixedSizeListArray, Float32Array, Int64Array};
+        let item = Arc::new(Field::new("item", DataType::Float32, true));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("v", DataType::FixedSizeList(item.clone(), 2), true).with_metadata(
+                HashMap::from([("hudi_type".to_string(), "VECTOR(2)".to_string())]),
+            ),
+        ]));
+        let batch = |start: usize, rows: usize| -> Result<RecordBatch> {
+            let values = Float32Array::from_iter_values(
+                (start * 2..(start + rows) * 2).map(|i| i as f32 / 4.0),
+            );
+            let nulls =
+                arrow::buffer::NullBuffer::from_iter((start..start + rows).map(|i| i % 3 != 0));
+            Ok(RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int64Array::from_iter_values(
+                        (start..start + rows).map(|i| i as i64),
+                    )),
+                    Arc::new(FixedSizeListArray::new(
+                        item.clone(),
+                        2,
+                        Arc::new(values),
+                        Some(nulls),
+                    )),
+                ],
+            )?)
+        };
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(12_000))
+            .build();
+        let large = vec![batch(0, 25_000)?, batch(25_000, 15_000)?];
+        assert!(!encodes_in_one_job(&props, 40_000, 2));
+        let small = vec![batch(0, 7)?.slice(1, 6)];
+        for batches in [large, small] {
+            let mut one_job =
+                ParquetFileWriter::with_bloom(schema.clone(), props.clone(), None, true)?;
+            for batch in &batches {
+                one_job.write(batch)?;
+            }
+            let one_job = one_job.finish_parquet(true)?;
+            let encoded = encode_parquet(props.clone(), None, batches.clone(), true).await?;
+            assert!(
+                encoded.bytes == one_job.bytes,
+                "the two encode paths differ"
+            );
+            let ranges = encoded.column_ranges.as_ref().unwrap();
+            assert_eq!(
+                ranges
+                    .iter()
+                    .map(|r| r.column_name.as_str())
+                    .collect::<Vec<_>>(),
+                ["id"]
+            );
+
+            let reader = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new_with_options(
+                bytes::Bytes::from(encoded.bytes),
+                parquet::arrow::arrow_reader::ArrowReaderOptions::new().with_skip_arrow_metadata(true),
+            )?;
+            let footer = reader
+                .metadata()
+                .file_metadata()
+                .key_value_metadata()
+                .unwrap();
+            assert!(footer.iter().any(|kv| kv.key == "hoodie.vector.columns"
+                && kv.value.as_deref() == Some("v:VECTOR(2)")));
+            let stored: Vec<RecordBatch> =
+                reader.build()?.collect::<std::result::Result<_, _>>()?;
+            let expected = batches
+                .iter()
+                .map(|b| b.column(1).as_fixed_size_list().clone());
+            let stored_rows: Vec<Option<Vec<u8>>> = stored
+                .iter()
+                .flat_map(|b| {
+                    let column = b.column(1).as_fixed_size_binary().clone();
+                    (0..column.len())
+                        .map(move |row| (!column.is_null(row)).then(|| column.value(row).to_vec()))
+                })
+                .collect();
+            let expected_rows: Vec<Option<Vec<u8>>> = expected
+                .flat_map(|list| {
+                    (0..list.len()).map(move |row| {
+                        (!list.is_null(row)).then(|| {
+                            list.value(row)
+                                .as_primitive::<arrow::datatypes::Float32Type>()
+                                .values()
+                                .iter()
+                                .flat_map(|v| v.to_le_bytes())
+                                .collect()
+                        })
+                    })
+                })
+                .collect();
+            assert_eq!(stored_rows, expected_rows);
+        }
+        Ok(())
+    }
+
+    /// A null element of a non-null vector is refused by every Parquet writer, whichever
+    /// caller hands it the batch.
+    #[test]
+    fn test_parquet_file_writer_refuses_a_null_vector_element() -> Result<()> {
+        use arrow::array::{FixedSizeListArray, Float32Array};
+        let item = Arc::new(Field::new("item", DataType::Float32, true));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("v", DataType::FixedSizeList(item.clone(), 4), true).with_metadata(
+                HashMap::from([("hudi_type".to_string(), "VECTOR(4)".to_string())]),
+            ),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(FixedSizeListArray::new(
+                item,
+                4,
+                Arc::new(Float32Array::from(vec![
+                    Some(1.0),
+                    None,
+                    Some(2.0),
+                    Some(3.0),
+                ])),
+                None,
+            ))],
+        )?;
+        for builder in [
+            ParquetFileWriter::for_base_file(schema.clone()),
+            ParquetFileWriter::for_log_block(schema.clone()),
+        ] {
+            let mut writer = builder
+                .with_resolved_options([("hoodie.populate.meta.fields", "false")])
+                .build()?;
+            let error = writer.write(&batch).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "Data type error: VECTOR type does not support nullable elements (field: v)"
+            );
         }
         Ok(())
     }
