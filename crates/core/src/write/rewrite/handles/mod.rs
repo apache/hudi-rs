@@ -49,7 +49,7 @@ use crate::storage::Storage;
 use crate::table::ReadOptions;
 use crate::write::append::{arrow_schema_to_avro_json, with_meta_columns};
 use crate::write::file::{base_file_bloom_filter_config, parquet_writer_props};
-use crate::write::{ParquetFileWriter, align_batch_to_schema, cast_batch_to, variant};
+use crate::write::{ParquetFileWriter, align_batch_to_schema};
 
 const DELETE_FIELD: &str = "_hoodie_is_deleted";
 
@@ -187,7 +187,7 @@ impl StagedWrite {
                     "write batch has a null in required column '{name}'"
                 )));
             }
-            variant::validate(field, &array)?;
+            crate::write::variant::validate(field, &array)?;
             let nullable = |field: &Arc<Field>| {
                 if mutations {
                     Arc::new(field.as_ref().clone().with_nullable(true))
@@ -235,7 +235,7 @@ impl StagedWrite {
             arrays,
             &RecordBatchOptions::new().with_row_count(Some(rows)),
         )?;
-        let data = cast_batch_to(&data, &Arc::new(Schema::new(targets)))?;
+        let data = crate::write::cast_batch_to(&data, &Arc::new(Schema::new(targets)))?;
         let offset = NEXT_SEQUENCE
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |start| {
                 start.checked_add(rows)
