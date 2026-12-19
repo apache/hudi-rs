@@ -28,10 +28,15 @@ use crate::file_group::log_file::log_block::{
     LogBlockContentLocation,
 };
 use crate::file_group::log_file::log_format::{LogFormatVersion, MAGIC};
+use crate::file_group::log_file::summary::{
+    LogBlockSummary, check_command_block_is_empty, count_records,
+};
 use crate::storage::reader::LogBlockFetcher;
 use crate::storage::reader::StorageReader;
 use crate::storage::{RowFilterBuilder, Storage};
 use crate::timeline::selector::InstantRange;
+use arrow_array::{RecordBatch, UInt64Array};
+use arrow_select::take::take_record_batch;
 use std::collections::HashMap;
 use std::io::{self, Cursor};
 use std::sync::Arc;
@@ -100,6 +105,17 @@ impl std::fmt::Debug for LogFileReader {
             .field("row_filter", &self.row_filter.is_some())
             .field("reader_schema_json", &self.reader_schema_json.is_some())
             .finish_non_exhaustive()
+    }
+}
+
+/// Say where in the log files `error` happened. An I/O error keeps its variant
+/// and kind, so that a caller can still tell a read it may retry.
+pub(crate) fn error_at(place: &str, error: CoreError) -> CoreError {
+    match error {
+        CoreError::ReadLogFileError(e) => {
+            CoreError::ReadLogFileError(io::Error::new(e.kind(), format!("{place}: {e}")))
+        }
+        e => CoreError::LogBlockError(format!("{place}: {e}")),
     }
 }
 
@@ -194,6 +210,95 @@ impl LogFileReader {
         Ok(blocks)
     }
 
+    /// Describe every block in the file, corrupt and command blocks included.
+    ///
+    /// Blocks come in file order and none is dropped for its instant: whether the
+    /// commit that wrote a block completed is for the caller to decide. Open the
+    /// reader with [`Self::new_streaming`], so that the data of a block past the
+    /// fetch window is skipped instead of read.
+    pub(crate) async fn read_block_summaries(&mut self) -> Result<Vec<LogBlockSummary>> {
+        let fetcher = self.reader.block_fetcher();
+        let mut summaries = Vec::new();
+        loop {
+            let offset = self.reader.position();
+            // Each block is dropped before the next is read, so the content kept
+            // from the walk is never more than one fetch window.
+            let budget = ResidentBudget::new(u64::MAX);
+            let Some(block) = self
+                .read_next_block_metadata_only(&fetcher, &budget)
+                .await
+                .map_err(|e| error_at(&format!("block at offset {offset}"), e))?
+            else {
+                return Ok(summaries);
+            };
+            let record_count = count_records(&block)
+                .await
+                .map_err(|e| error_at(&format!("block at offset {offset}"), e))?;
+            summaries.push(LogBlockSummary {
+                block_type: block.block_type,
+                offset,
+                size: self.reader.position() - offset,
+                record_count,
+                header: block.header,
+                footer: block.footer,
+            });
+        }
+    }
+
+    /// Decode the records of every data block in the file, at most `limit` rows.
+    ///
+    /// As with [`Self::read_block_summaries`], no block is dropped for its
+    /// instant. Each batch has the schema its block was written with. Blocks past
+    /// the limit are not read.
+    pub(crate) async fn read_data_batches(&mut self, limit: usize) -> Result<Vec<RecordBatch>> {
+        let decoder = Decoder::new(self.hudi_configs.clone()).with_hfile_as_records(true);
+        let fetcher = self.reader.block_fetcher();
+        let mut batches = Vec::new();
+        let mut remaining = limit;
+        while remaining > 0 {
+            let offset = self.reader.position();
+            let budget = ResidentBudget::new(u64::MAX);
+            let Some(mut block) = self
+                .read_next_block_metadata_only(&fetcher, &budget)
+                .await
+                .map_err(|e| error_at(&format!("block at offset {offset}"), e))?
+            else {
+                break;
+            };
+            if block.block_type == BlockType::Command {
+                check_command_block_is_empty(&block)
+                    .map_err(|e| error_at(&format!("block at offset {offset}"), e))?;
+            }
+            if !block.is_data_block() {
+                continue;
+            }
+            block
+                .load_content(&decoder)
+                .await
+                .map_err(|e| error_at(&format!("block at offset {offset}"), e))?;
+            let Some(records) = block.content.into_records() else {
+                continue;
+            };
+            for batch in records.data_batches {
+                if remaining == 0 {
+                    break;
+                }
+                if batch.num_rows() > remaining {
+                    // Copied, not sliced: a slice would keep the whole batch in
+                    // memory for the few rows it shows.
+                    let rows = UInt64Array::from_iter_values(0..remaining as u64);
+                    batches.push(take_record_batch(&batch, &rows)?);
+                    return Ok(batches);
+                }
+                remaining -= batch.num_rows();
+                if batch.num_rows() > 0 {
+                    batches.push(batch);
+                }
+            }
+        }
+        Ok(batches)
+    }
+
     pub async fn read_all_blocks(&mut self, instant_range: &InstantRange) -> Result<Vec<LogBlock>> {
         let mut blocks = Vec::new();
         while let Some(block) = self.read_next_block(instant_range).await? {
@@ -227,10 +332,16 @@ impl LogFileReader {
     }
 
     /// Read 8 bytes for the log block's length excluding the magic.
-    async fn read_block_length(&mut self) -> Result<u64> {
+    ///
+    /// Returns `None` when the file ends before them, as it does when a writer
+    /// fails right after the magic.
+    async fn read_block_length(&mut self) -> Result<Option<u64>> {
         let mut size_buf = [0u8; 8];
-        self.reader.read_exact(&mut size_buf).await?;
-        Ok(u64::from_be_bytes(size_buf))
+        match self.reader.read_exact(&mut size_buf).await {
+            Ok(_) => Ok(Some(u64::from_be_bytes(size_buf))),
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(None),
+            Err(e) => Err(CoreError::ReadLogFileError(e)),
+        }
     }
 
     /// Push a predicate into this file's parquet log blocks.
@@ -462,8 +573,7 @@ impl LogFileReader {
         let mut num_entries_buf = [0u8; 4];
         self.reader.read_exact(&mut num_entries_buf).await?;
         let num_entries = u32::from_be_bytes(num_entries_buf);
-        let mut metadata: HashMap<BlockMetadataKey, String> =
-            HashMap::with_capacity(num_entries as usize);
+        let mut metadata: HashMap<BlockMetadataKey, String> = HashMap::new();
         for _ in 0..num_entries {
             let mut key_buf = [0u8; 4];
             self.reader.read_exact(&mut key_buf).await?;
@@ -533,7 +643,9 @@ impl LogFileReader {
             return Ok(None);
         }
 
-        let block_length = self.read_block_length().await?;
+        let Some(block_length) = self.read_block_length().await? else {
+            return Ok(Some(self.create_corrupted_block(magic_pos).await?));
+        };
         if self.is_block_corrupted(magic_pos, block_length).await? {
             return Ok(Some(self.create_corrupted_block(magic_pos).await?));
         }
@@ -652,7 +764,9 @@ impl LogFileReader {
             return Ok(None);
         }
 
-        let block_length = self.read_block_length().await?;
+        let Some(block_length) = self.read_block_length().await? else {
+            return Ok(Some(self.create_corrupted_block(magic_pos).await?));
+        };
         // Validate before parsing the body: a corrupt or truncated block must
         // yield a corrupt marker and resume at the next block, rather than
         // failing the whole file on one bad span.
@@ -1077,7 +1191,7 @@ mod tests {
         let magic_pos = 0;
         let real_length = {
             reader.read_magic().await?;
-            reader.read_block_length().await?
+            reader.read_block_length().await?.unwrap()
         };
         assert!(
             !reader.is_block_corrupted(magic_pos, real_length).await?,
@@ -1089,6 +1203,51 @@ mod tests {
                 .await?,
             "a length disagreeing with the trailing pointer must be reported corrupt"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_error_at_keeps_the_kind_of_an_io_error() {
+        let timed_out = io::Error::new(io::ErrorKind::TimedOut, "slow");
+        match error_at("a.log", CoreError::ReadLogFileError(timed_out)) {
+            CoreError::ReadLogFileError(e) => {
+                assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+                assert_eq!(e.to_string(), "a.log: slow");
+            }
+            e => panic!("unexpected error: {e:?}"),
+        }
+    }
+
+    /// A file that ends inside a block's length, as one whose writer failed
+    /// right after the magic does, keeps the blocks before it.
+    #[tokio::test]
+    async fn test_block_cut_off_before_its_length_is_corrupt() -> Result<()> {
+        let (dir, file_name) = get_valid_log_avro_data();
+        let good = std::fs::read(PathBuf::from(&dir).join(&file_name)).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let expected = vec![BlockType::AvroData, BlockType::Corrupted];
+
+        for bytes_after_magic in [0, 3, 7] {
+            let mut bytes = good.clone();
+            bytes.extend_from_slice(MAGIC);
+            bytes.resize(bytes.len() + bytes_after_magic, 0);
+            std::fs::write(tmp.path().join(&file_name), &bytes).unwrap();
+
+            let eager = create_log_file_reader(dir, &file_name)
+                .await?
+                .read_all_blocks(&InstantRange::up_to("99991231235959999", "utc"))
+                .await?;
+            let types: Vec<_> = eager.iter().map(|b| b.block_type.clone()).collect();
+            assert_eq!(types, expected, "{bytes_after_magic} bytes after the magic");
+
+            let headers_only = create_log_file_reader(dir, &file_name)
+                .await?
+                .read_all_blocks_metadata_only_unbounded()
+                .await?;
+            let types: Vec<_> = headers_only.iter().map(|b| b.block_type.clone()).collect();
+            assert_eq!(types, expected, "{bytes_after_magic} bytes after the magic");
+        }
         Ok(())
     }
 
