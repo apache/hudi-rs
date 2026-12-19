@@ -178,8 +178,8 @@ pub(crate) fn reconcile_batch_to_schema(
                 return Ok(source_col.clone());
             }
             // Parquet log batches reach the merge in their physical schema.
-            // Rebuild logical Variant values before any positional metadata rewrite.
-            if crate::schema::variant::contains_variant(target_field) {
+            // Rebuild logical Variant and vector values before any positional metadata rewrite.
+            if crate::schema::needs_logical_rebuild(source_col.data_type(), target_field) {
                 return crate::schema::batch_evolution::evolve_array(source_col, target_field);
             }
             // A base file written before a column was promoted holds the narrow

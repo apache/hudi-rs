@@ -581,6 +581,48 @@ class HudiTable:
         is not yet supported and raises ``HudiCoreError``.
         """
         ...
+    def vector_search(
+        self,
+        column: str,
+        query: List[float],
+        k: int,
+        metric: str = "cosine",
+        max_distance: Optional[float] = None,
+        options: Optional[HudiReadOptions] = None,
+    ) -> "pyarrow.RecordBatch":
+        """
+        Find the ``k`` rows whose vectors in ``column`` are nearest to ``query`` by brute
+        force, as Hudi Spark's ``hudi_vector_search`` does.
+
+        ``metric`` is ``cosine``, ``l2`` (or ``euclidean``) or ``dot_product`` (or
+        ``inner_product``); distances are computed in double precision. ``options``
+        select the rows searched, so their filters act as a pre-filter. Rows with a null
+        vector are skipped, and rows farther than ``max_distance`` are left out.
+
+        Returns the read columns except ``column``, plus ``_hudi_distance``, nearest
+        first, with NaN distances last.
+        """
+        ...
+    def vector_search_batch(
+        self,
+        column: str,
+        queries: Any,
+        query_column: str,
+        k: int,
+        metric: str = "cosine",
+        max_distance: Optional[float] = None,
+        options: Optional[HudiReadOptions] = None,
+    ) -> "pyarrow.RecordBatch":
+        """
+        Run :meth:`vector_search` for each row of ``queries`` (a PyArrow table or record
+        batch), using its vector in ``query_column``, as ``hudi_vector_search_batch`` does.
+
+        The query vectors must share the corpus vectors' element type and dimension.
+        Each result row adds the other query columns, prefixed with ``_hudi_query_`` when
+        a corpus column has the same name, and ``_hudi_query_index``, the query row's
+        position. Rows are ordered by query index, then distance.
+        """
+        ...
     @staticmethod
     def create(
         base_uri: str,

@@ -385,7 +385,7 @@ pub fn col(name: impl Into<String>) -> FilterField {
 ///
 /// Created with `SchemableFilter::try_from((filter, &schema))`, which fails with
 /// [`CoreError::Schema`] when the column is missing or a value cannot be cast, and
-/// with [`CoreError::Unsupported`] when the column is a Variant.
+/// with [`CoreError::Unsupported`] when the column is a Variant or a vector.
 #[derive(Debug, Clone)]
 pub struct SchemableFilter {
     /// The schema field the filter applies to.
@@ -410,6 +410,11 @@ impl TryFrom<(Filter, &Schema)> for SchemableFilter {
         {
             return Err(CoreError::Unsupported(format!(
                 "Filtering on Variant column '{field_name}' is not supported"
+            )));
+        }
+        if crate::schema::vector::is_vector_field(arrow_field) {
+            return Err(CoreError::Unsupported(format!(
+                "Filtering on vector column '{field_name}' is not supported"
             )));
         }
         if !filter.operator.is_multi_value() {
@@ -870,6 +875,25 @@ mod tests {
         )?;
         assert!(SchemableFilter::try_from((invalid, &schema)).is_err());
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_schemable_filter_rejects_vector_column() -> Result<()> {
+        let item = Arc::new(Field::new("element", DataType::Float32, false));
+        let vector = Field::new("emb", DataType::FixedSizeList(item, 2), true).with_metadata(
+            std::collections::HashMap::from([(
+                crate::schema::HUDI_TYPE_METADATA_KEY.to_string(),
+                "VECTOR(2)".to_string(),
+            )]),
+        );
+        let schema = Schema::new(vec![vector]);
+        let filter = Filter::new("emb".to_string(), ExprOperator::Eq, vec!["x".to_string()])?;
+        let err = SchemableFilter::try_from((filter, &schema)).unwrap_err();
+        assert!(
+            matches!(&err, CoreError::Unsupported(msg) if msg.contains("vector column 'emb'")),
+            "{err}"
+        );
         Ok(())
     }
 

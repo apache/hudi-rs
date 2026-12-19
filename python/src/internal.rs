@@ -49,7 +49,7 @@ use hudi::file_group::reader::FileGroupReader;
 use hudi::storage::util::join_path_segments;
 use hudi::table::CompactionResult;
 use hudi::table::builder::TableBuilder;
-use hudi::table::{QueryType, ReadOptions, Table};
+use hudi::table::{DistanceMetric, QueryType, ReadOptions, Table, VectorSearch};
 use hudi::timeline::Timeline;
 use hudi::timeline::instant::Instant;
 use hudi::{HoodieKey, UpsertOptions, WriteResult};
@@ -838,6 +838,59 @@ impl HudiTable {
         Ok(HudiRecordBatchStream::from_stream(stream))
     }
 
+    #[pyo3(signature = (column, query, k, metric="cosine", max_distance=None, options=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn vector_search(
+        &self,
+        column: &str,
+        query: Vec<f64>,
+        k: i64,
+        metric: &str,
+        max_distance: Option<f64>,
+        options: Option<HudiReadOptions>,
+        py: Python,
+    ) -> PyResult<Py<PyAny>> {
+        let search = vector_search_params(column, k, metric, max_distance)?;
+        let read_options = options.unwrap_or_default().to_inner();
+        py.detach(|| {
+            rt().block_on(self.inner.vector_search(&search, &query, &read_options))
+                .map_err(PythonError::from)
+        })?
+        .to_pyarrow(py)
+        .map(|b| b.unbind())
+    }
+
+    #[pyo3(signature = (
+        column, queries, query_column, k, metric="cosine", max_distance=None, options=None
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn vector_search_batch(
+        &self,
+        column: &str,
+        queries: &Bound<'_, PyAny>,
+        query_column: &str,
+        k: i64,
+        metric: &str,
+        max_distance: Option<f64>,
+        options: Option<HudiReadOptions>,
+        py: Python,
+    ) -> PyResult<Py<PyAny>> {
+        let search = vector_search_params(column, k, metric, max_distance)?;
+        let queries = query_batch(queries)?;
+        let read_options = options.unwrap_or_default().to_inner();
+        py.detach(|| {
+            rt().block_on(self.inner.vector_search_batch(
+                &search,
+                &queries,
+                query_column,
+                &read_options,
+            ))
+            .map_err(PythonError::from)
+        })?
+        .to_pyarrow(py)
+        .map(|b| b.unbind())
+    }
+
     #[staticmethod]
     #[pyo3(signature = (
         base_uri,
@@ -1353,6 +1406,51 @@ fn collect_stream(data: &Bound<'_, PyAny>) -> PyResult<Vec<RecordBatch>> {
     ArrowArrayStreamReader::from_pyarrow_bound(data)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| PyValueError::new_err(format!("failed to read Arrow stream: {e}")))
+}
+
+/// The search a Python caller describes. `k` arrives signed so a negative value reports
+/// the same error as zero rather than an integer overflow.
+fn vector_search_params(
+    column: &str,
+    k: i64,
+    metric: &str,
+    max_distance: Option<f64>,
+) -> PyResult<VectorSearch> {
+    let k = usize::try_from(k).ok().filter(|k| *k > 0).ok_or_else(|| {
+        PythonError::from(CoreError::InvalidValue(format!(
+            "k must be a positive integer, got {k}"
+        )))
+    })?;
+    let metric = metric
+        .parse::<DistanceMetric>()
+        .map_err(PythonError::from)?;
+    let search = VectorSearch::new(column, k).with_metric(metric);
+    Ok(match max_distance {
+        Some(max) => search.with_max_distance(max),
+        None => search,
+    })
+}
+
+/// A query batch for vector search, read as given: no write-path normalization, and a
+/// table without rows keeps its schema.
+fn query_batch(data: &Bound<'_, PyAny>) -> PyResult<RecordBatch> {
+    use arrow::record_batch::RecordBatchReader;
+    let (schema, batches) = if data.hasattr(intern!(data.py(), "__arrow_c_stream__"))? {
+        let reader = ArrowArrayStreamReader::from_pyarrow_bound(data)?;
+        let schema = reader.schema();
+        let batches = reader
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| PyValueError::new_err(format!("failed to read Arrow stream: {e}")))?;
+        (schema, batches)
+    } else {
+        let batches = collect_batches(data)?;
+        let schema = batches
+            .first()
+            .map(|b| b.schema())
+            .ok_or_else(|| PyValueError::new_err("queries holds no record batch"))?;
+        (schema, batches)
+    };
+    concat_batches(&schema, &batches).map_err(|e| PyValueError::new_err(e.to_string()))
 }
 
 /// Build the one-row `SET` batch for `update`, typing each value by the

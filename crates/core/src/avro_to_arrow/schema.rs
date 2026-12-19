@@ -16,6 +16,7 @@
 // under the License.
 
 use crate::error::{CoreError, Result};
+use crate::schema::vector::VectorType;
 use apache_avro::Schema as AvroSchema;
 use apache_avro::schema::{Alias, DecimalSchema, EnumSchema, FixedSchema, Name, RecordSchema};
 use apache_avro::schema::{NamesRef, ResolvedSchema};
@@ -75,6 +76,7 @@ impl SchemaConverter<'_> {
         props: Option<HashMap<String, String>>,
     ) -> Result<Field> {
         let mut nullable = nullable;
+        let mut vector = None;
         let field_type: DataType = match schema {
             AvroSchema::Ref { name: reference } => {
                 let referred = self.names.get(reference).ok_or_else(|| {
@@ -167,7 +169,10 @@ impl SchemaConverter<'_> {
                 DataType::Struct(fields?)
             }
             AvroSchema::Enum(EnumSchema { .. }) => DataType::Utf8,
-            AvroSchema::Fixed(FixedSchema { size, .. }) => DataType::FixedSizeBinary(*size as i32),
+            AvroSchema::Fixed(fixed) => match VectorType::from_avro_fixed(fixed)? {
+                Some(v) => vector.insert(v).arrow_type(),
+                None => DataType::FixedSizeBinary(fixed.size as i32),
+            },
             AvroSchema::Decimal(DecimalSchema {
                 precision, scale, ..
             }) => DataType::Decimal128(*precision as u8, *scale as i8),
@@ -202,6 +207,9 @@ impl SchemaConverter<'_> {
 
         let mut field = Field::new(name, field_type, nullable);
         field.set_metadata(props.unwrap_or_default());
+        if let Some(vector) = vector {
+            field = vector.tag(field);
+        }
         // Preserve ordinary structs whose shape does not match a Variant.
         if is_hudi_variant_schema(schema) && has_variant_shape(&field) {
             field.try_with_extension_type(VariantType)?;
@@ -575,6 +583,55 @@ mod tests {
         };
         fields[1].try_extension_type::<VariantType>().unwrap();
         assert!(schema.field(3).try_extension_type::<VariantType>().is_err());
+    }
+
+    /// Java names a vector's `fixed` by element type and dimension, so a second column of the
+    /// same vector type refers to the first by name.
+    #[test]
+    fn test_vector_fixed_converts_to_tagged_fixed_size_list() {
+        let avro = AvroSchema::parse_str(
+            r#"{"type":"record","name":"r","fields":[
+                 {"name":"a","type":["null",{"type":"fixed","name":"vector_float_4","namespace":"",
+                   "size":16,"logicalType":"vector","dimension":4,"elementType":"FLOAT",
+                   "storageBacking":"FIXED_BYTES"}],"doc":"d","default":null},
+                 {"name":"b","type":"vector_float_4"},
+                 {"name":"c","type":{"type":"fixed","name":"vector_int8_3","size":3,
+                   "logicalType":"vector","dimension":3,"elementType":"INT8"}},
+                 {"name":"f","type":{"type":"fixed","name":"plain","size":3}}
+               ]}"#,
+        )
+        .unwrap();
+        let schema = to_arrow_schema(&avro).unwrap();
+        let vector = |element: DataType, dimension: i32| {
+            DataType::FixedSizeList(Arc::new(Field::new("element", element, false)), dimension)
+        };
+        for (name, data_type, nullable, descriptor) in [
+            ("a", vector(DataType::Float32, 4), true, Some("VECTOR(4)")),
+            ("b", vector(DataType::Float32, 4), false, Some("VECTOR(4)")),
+            (
+                "c",
+                vector(DataType::Int8, 3),
+                false,
+                Some("VECTOR(3, INT8)"),
+            ),
+            ("f", DataType::FixedSizeBinary(3), false, None),
+        ] {
+            let field = schema.field_with_name(name).unwrap();
+            assert_eq!(field.data_type(), &data_type, "{name}");
+            assert_eq!(field.is_nullable(), nullable, "{name}");
+            assert_eq!(
+                field.metadata().get("hudi_type").map(String::as_str),
+                descriptor,
+                "{name}"
+            );
+        }
+
+        let malformed = AvroSchema::parse_str(
+            r#"{"type":"record","name":"r","fields":[{"name":"a","type":{"type":"fixed",
+                 "name":"v","size":15,"logicalType":"vector","dimension":4}}]}"#,
+        )
+        .unwrap();
+        assert!(to_arrow_schema(&malformed).is_err());
     }
 
     #[test]
