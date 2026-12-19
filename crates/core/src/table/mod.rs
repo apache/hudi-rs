@@ -1807,6 +1807,9 @@ impl Table {
     /// caller with no timeline at all (the cxx bridge, which is handed paths) is
     /// left with that fallback; one handed the schema with its paths uses
     /// [`FileGroupReader::with_data_schema`].
+    ///
+    /// Like a read, this refuses a table whose schema-on-read history renames
+    /// a column or reuses a dropped column's name.
     pub async fn create_file_group_reader_with_options<S, K, V>(
         &self,
         read_options: Option<&ReadOptions>,
@@ -1817,6 +1820,7 @@ impl Table {
         K: AsRef<str>,
         V: Into<String>,
     {
+        self.ensure_readable_schema_history().await?;
         let hudi_opts: HashMap<String, String> = match read_options {
             Some(opts) => self.prepare_reader_options(opts)?.hudi_options,
             None => HashMap::new(),
