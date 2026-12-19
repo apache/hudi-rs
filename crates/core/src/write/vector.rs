@@ -308,8 +308,16 @@ impl VectorEncoder {
         Ok(RecordBatch::try_new(self.physical.clone(), columns)?)
     }
 
-    /// `properties` with the footer entry listing the vector columns.
+    /// `properties` with the footer entry listing the vector columns, and each vector
+    /// column stored uncompressed without a dictionary or statistics.
+    ///
+    /// Float embeddings shrink by about a sixth with zstd but cost a decompression on
+    /// every read, never repeat enough for a dictionary, and have no useful min/max,
+    /// so the table's codec, a dictionary and statistics only slow reads down.
     pub(crate) fn writer_properties(&self, properties: WriterProperties) -> WriterProperties {
+        use parquet::basic::Compression;
+        use parquet::file::properties::EnabledStatistics;
+        use parquet::schema::types::ColumnPath;
         let Some(footer) = &self.footer else {
             return properties;
         };
@@ -318,10 +326,17 @@ impl VectorEncoder {
             VECTOR_COLUMNS_METADATA_KEY.to_string(),
             footer.clone(),
         ));
-        properties
+        let mut builder = properties
             .into_builder()
-            .set_key_value_metadata(Some(metadata))
-            .build()
+            .set_key_value_metadata(Some(metadata));
+        for (index, _) in &self.columns {
+            let path = ColumnPath::from(self.physical.field(*index).name().as_str());
+            builder = builder
+                .set_column_compression(path.clone(), Compression::UNCOMPRESSED)
+                .set_column_dictionary_enabled(path.clone(), false)
+                .set_column_statistics_enabled(path, EnabledStatistics::None);
+        }
+        builder.build()
     }
 }
 
@@ -501,6 +516,34 @@ mod tests {
             metadata[0].value.as_deref(),
             Some("a:VECTOR(3, INT8),b:VECTOR(2)")
         );
+        // Each vector column, named literally even with a dot, is stored plain; other
+        // columns keep the configured codec, dictionary and statistics.
+        let schema = Schema::new(vec![
+            vector("a.b", DataType::Float32, 2, "VECTOR(2)"),
+            Field::new("id", DataType::Int32, false),
+        ]);
+        let configured = WriterProperties::builder()
+            .set_compression(parquet::basic::Compression::SNAPPY)
+            .build();
+        let properties = VectorEncoder::new(&Arc::new(schema))
+            .unwrap()
+            .writer_properties(configured);
+        let vector_path = parquet::schema::types::ColumnPath::new(vec!["a.b".to_string()]);
+        let id_path = parquet::schema::types::ColumnPath::from("id");
+        assert_eq!(
+            properties.compression(&vector_path),
+            parquet::basic::Compression::UNCOMPRESSED
+        );
+        assert!(!properties.dictionary_enabled(&vector_path));
+        assert_eq!(
+            properties.statistics_enabled(&vector_path),
+            parquet::file::properties::EnabledStatistics::None
+        );
+        assert_eq!(
+            properties.compression(&id_path),
+            parquet::basic::Compression::SNAPPY
+        );
+        assert!(properties.dictionary_enabled(&id_path));
         let plain = Schema::new(vec![Field::new("id", DataType::Int32, false)]);
         let properties = VectorEncoder::new(&Arc::new(plain))
             .unwrap()

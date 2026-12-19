@@ -149,6 +149,28 @@ fn assert_base_files_store_vectors_as_java(root: &Path, expected: Option<&BTreeM
                 assert_eq!(*type_length, width, "{name}");
             }
         }
+        // Vectors are stored plain: uncompressed, without a dictionary or statistics,
+        // while other columns keep the table's codec.
+        for row_group in reader.metadata().row_groups() {
+            for chunk in row_group.columns() {
+                let name = chunk.column_path().string();
+                if ["e1", "e2", "e3", "e4"].contains(&name.as_str()) {
+                    assert_eq!(
+                        chunk.compression(),
+                        parquet::basic::Compression::UNCOMPRESSED,
+                        "{name}"
+                    );
+                    assert_eq!(chunk.dictionary_page_offset(), None, "{name}");
+                    assert!(chunk.statistics().is_none(), "{name}");
+                } else if name == "id" {
+                    assert_ne!(
+                        chunk.compression(),
+                        parquet::basic::Compression::UNCOMPRESSED,
+                        "{name}"
+                    );
+                }
+            }
+        }
         let Some(expected) = expected else {
             continue;
         };
@@ -243,6 +265,18 @@ async fn test_append_stores_vectors_as_java_does() {
         ) && avro.contains(r#"{"name":"e4","type":["null","vector_float_4"]}"#),
         "{avro}"
     );
+}
+
+/// A batch large enough to be encoded column by column in parallel stores its
+/// vectors the same way as a small one.
+#[tokio::test]
+async fn test_large_append_stores_vectors_as_java_does() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut table = create_table(temp.path(), TableTypeValue::CopyOnWrite).await;
+    let rows: Vec<(i32, Option<i32>)> = (0..20_000).map(|i| (i, Some(i % 100))).collect();
+    table.append([batch(&rows, true, 1)]).await.unwrap();
+    assert_eq!(read_all(&table).await.len(), rows.len());
+    assert_base_files_store_vectors_as_java(temp.path(), None);
 }
 
 /// Special `f32` and `f64` values keep their exact bits: NaN payloads, negative zero,
