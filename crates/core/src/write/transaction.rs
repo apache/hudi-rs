@@ -390,19 +390,32 @@ async fn committed_file_ids<'a>(
     let shared = &table.committed_file_ids;
     let taken = shared.lock().unwrap_or_else(|p| p.into_inner()).take();
     let mut cache = taken.unwrap_or_default();
-    let instants: Vec<Instant> = timeline
+    let stamp = |name: &str| -> Option<String> {
+        let digits: String = name.chars().take_while(char::is_ascii_digit).collect();
+        (!digits.is_empty()).then_some(digits)
+    };
+    let seen: HashSet<String> = timeline.iter().filter_map(|f| stamp(&f.name)).collect();
+    let completed: HashSet<String> = timeline
+        .iter()
+        .filter(|f| !f.name.ends_with(".requested") && !f.name.ends_with(".inflight"))
+        .filter_map(|f| stamp(&f.name))
+        .collect();
+    let commits: Vec<Instant> = timeline
         .iter()
         .filter_map(|file| file.name.parse::<Instant>().ok())
+        .filter(|i| {
+            i.state == State::Completed
+                && matches!(i.action, Action::Commit | Action::ReplaceCommit)
+        })
         .collect();
-    let seen: HashSet<String> = instants.iter().map(|i| i.timestamp.clone()).collect();
-    let new: Vec<&Instant> = instants
+    let new: Vec<&Instant> = commits
         .iter()
-        .filter(|i| i.state == State::Completed && !cache.known.contains(&i.timestamp))
+        .filter(|i| !cache.known.contains(&i.timestamp))
         .collect();
     if cache.seen.iter().any(|earlier| !seen.contains(earlier))
-        || new
-            .iter()
-            .any(|i| !matches!(i.action, Action::Commit | Action::ReplaceCommit))
+        || completed.iter().any(|stamp| {
+            !cache.known.contains(stamp) && !commits.iter().any(|i| &i.timestamp == stamp)
+        })
     {
         cache.partitions.clear();
     }
@@ -434,11 +447,7 @@ async fn committed_file_ids<'a>(
             Err(_) => cache.partitions.clear(),
         }
     }
-    cache.known = instants
-        .iter()
-        .filter(|i| i.state == State::Completed)
-        .map(|i| i.timestamp.clone())
-        .collect();
+    cache.known = completed;
     cache.seen = seen;
     let storage = table.file_system_view.storage.as_ref();
     let committed = super::metadata::CommittedInstants::from_files(timeline);

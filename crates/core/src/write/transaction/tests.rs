@@ -670,6 +670,49 @@ async fn test_commit_reuse_of_file_id_archived_since_listing_refused() {
     }
 }
 
+/// When a handle cannot read the metadata of a commit that completed since it
+/// cached a partition, it lists the partition again rather than skip that
+/// commit's file groups.
+#[tokio::test]
+async fn test_commit_unreadable_commit_metadata_lists_again() {
+    for metadata in [false, true] {
+        let ctx = format!("metadata table enabled: {metadata}");
+        let dir = tempfile::tempdir().unwrap();
+        let mut table = create_table(dir.path(), metadata).await;
+        let instant = table.start_commit().await.unwrap();
+        let status = stage(&table, &instant, "sf", "group-a", &[("a", 1)]).await;
+        table
+            .commit(&instant, vec![status], &schema())
+            .await
+            .unwrap();
+
+        let mut other = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+        let written = other.start_commit().await.unwrap();
+        let status = stage(&other, &written, "sf", "group-x", &[("x", 2)]).await;
+        other
+            .commit(&written, vec![status], &schema())
+            .await
+            .unwrap();
+        let completed = dir
+            .path()
+            .join(".hoodie/timeline")
+            .join(&completed_files(dir.path(), &written)[0]);
+        std::fs::write(completed, "not avro").unwrap();
+
+        let reuse = table.start_commit().await.unwrap();
+        let status = stage(&table, &reuse, "sf", "group-x", &[("y", 3)]).await;
+        let error = table
+            .commit(&reuse, vec![status], &schema())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("which also wrote file group 'group-x'"),
+            "{ctx}: {error}"
+        );
+    }
+}
+
 /// A merge into a file group that a completed replacecommit retired, from a
 /// base file the replacecommit left on storage, conflicts and stays inflight,
 /// leaving nothing in the metadata table.

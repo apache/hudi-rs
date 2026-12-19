@@ -179,8 +179,11 @@ through `Table`, following Java's write client:
    file groups are listed once per `Table` handle, then kept current from the
    commit metadata of instants that complete later; any other completed
    action, or any instant leaving the timeline, makes the next commit list
-   again. On a refusal it rolls back what it
-   wrote to the metadata table and leaves the instant inflight. Then it
+   again. A file a handle writes under an instant that has already
+   completed is not in that commit's metadata, so once a handle has cached
+   the partition it is not treated as a committed file group, as with Java's
+   orphan files. On a refusal it rolls back what it wrote to the metadata
+   table and leaves the instant inflight. Then it
    completes the metadata table deltacommit and the instant, and deletes the
    instant's markers. The operation is `INSERT` when every file group is new
    and `UPSERT` otherwise.
