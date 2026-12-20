@@ -105,7 +105,7 @@ pub(crate) fn add_nan_columns(
                             field.name()
                         ))
                     })?;
-                (0..values.len()).any(|row| values.is_valid(row) && values.value(row).is_nan())
+                float_array_contains_nan(values, |row| values.value(row).is_nan())
             }
             DataType::Float64 => {
                 let values = array
@@ -117,7 +117,7 @@ pub(crate) fn add_nan_columns(
                             field.name()
                         ))
                     })?;
-                (0..values.len()).any(|row| values.is_valid(row) && values.value(row).is_nan())
+                float_array_contains_nan(values, |row| values.value(row).is_nan())
             }
             _ => false,
         };
@@ -126,6 +126,10 @@ pub(crate) fn add_nan_columns(
         }
     }
     Ok(())
+}
+
+fn float_array_contains_nan<T: Array>(values: &T, is_nan: impl Fn(usize) -> bool) -> bool {
+    (0..values.len()).any(|row| values.is_valid(row) && is_nan(row))
 }
 
 /// File-level column ranges from a Parquet footer and the Arrow schema of
@@ -625,11 +629,13 @@ fn merge_min(a: Option<ColumnStatValue>, b: Option<ColumnStatValue>) -> Option<C
     match (a, b) {
         (Some(x), Some(y)) => {
             let ordering = compare_stat_values(&x, &y);
-            Some(if ordering.is_some_and(|order| order != std::cmp::Ordering::Greater) {
-                x
-            } else {
-                y
-            })
+            Some(
+                if ordering.is_some_and(|order| order != std::cmp::Ordering::Greater) {
+                    x
+                } else {
+                    y
+                },
+            )
         }
         (Some(x), None) => Some(x),
         (None, Some(y)) => Some(y),
@@ -641,11 +647,13 @@ fn merge_max(a: Option<ColumnStatValue>, b: Option<ColumnStatValue>) -> Option<C
     match (a, b) {
         (Some(x), Some(y)) => {
             let ordering = compare_stat_values(&x, &y);
-            Some(if ordering.is_some_and(|order| order != std::cmp::Ordering::Less) {
-                x
-            } else {
-                y
-            })
+            Some(
+                if ordering.is_some_and(|order| order != std::cmp::Ordering::Less) {
+                    x
+                } else {
+                    y
+                },
+            )
         }
         (Some(x), None) => Some(x),
         (None, Some(y)) => Some(y),

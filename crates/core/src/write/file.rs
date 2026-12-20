@@ -587,8 +587,8 @@ fn finish_parquet_file(
     let metadata = file.finish()?;
     let num_records = usize::try_from(metadata.file_metadata().num_rows())
         .map_err(|e| CoreError::Write(format!("invalid parquet row count: {e}")))?;
-    let column_ranges = collect_ranges
-        .then(|| column_ranges_from_parquet_metadata(&metadata, schema, nan_columns));
+    let column_ranges =
+        collect_ranges.then(|| column_ranges_from_parquet_metadata(&metadata, schema, nan_columns));
     Ok(EncodedFile {
         // The footer is written, so taking the buffer leaves nothing to flush.
         bytes: std::mem::take(file.inner_mut()),
@@ -1153,11 +1153,7 @@ mod tests {
             ),
             format!(
                 "{:?}",
-                column_ranges_from_parquet_metadata(
-                    &metadata,
-                    schema.as_ref(),
-                    &HashSet::new()
-                )
+                column_ranges_from_parquet_metadata(&metadata, schema.as_ref(), &HashSet::new())
             )
         );
         Ok(row_groups)
