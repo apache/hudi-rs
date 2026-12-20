@@ -40,29 +40,36 @@ Resources:
 
 from hudi._config import HudiPlanConfig, HudiReadConfig, HudiTableConfig
 from hudi._internal import (
+    HudiAppendHandle,
     HudiCompactionResult,
     HudiCoreError,
+    HudiCreateHandle,
     HudiDataFusionDataSource,
     HudiFileGroupReader,
     HudiFileSlice,
     HudiInstant,
+    HudiMergeHandle,
     HudiQueryType,
     HudiReadOptions,
     HudiRecordBatchStream,
     HudiTable,
     HudiTimeline,
     HudiWriteResult,
+    HudiWriteStatus,
 )
 from hudi._internal import __version__ as __version__
 from hudi.table.builder import HudiTableBuilder
 
 __all__ = [
+    "HudiAppendHandle",
     "HudiCompactionResult",
     "HudiCoreError",
+    "HudiCreateHandle",
     "HudiDataFusionDataSource",
     "HudiFileGroupReader",
     "HudiFileSlice",
     "HudiInstant",
+    "HudiMergeHandle",
     "HudiQueryType",
     "HudiPlanConfig",
     "HudiReadConfig",
@@ -73,4 +80,5 @@ __all__ = [
     "HudiTableConfig",
     "HudiTimeline",
     "HudiWriteResult",
+    "HudiWriteStatus",
 ]

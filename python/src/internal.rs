@@ -22,7 +22,7 @@ use arrow::array::{
 };
 use arrow::compute::{cast, concat_batches};
 use arrow::datatypes::TimestampNanosecondType;
-use arrow::datatypes::{DataType, FieldRef, Schema, TimeUnit};
+use arrow::datatypes::{DataType, FieldRef, Schema, SchemaRef, TimeUnit};
 use arrow::ffi_stream::ArrowArrayStreamReader;
 use arrow::pyarrow::{FromPyArrow, ToPyArrow};
 use arrow::record_batch::{RecordBatch, RecordBatchOptions};
@@ -34,6 +34,8 @@ use std::str::FromStr;
 use std::sync::{Arc, OnceLock};
 use tokio::runtime::Runtime;
 use tokio::sync::Mutex;
+
+use crate::write_handle_internal::HudiWriteStatus;
 
 #[cfg(feature = "datafusion")]
 use datafusion::error::DataFusionError;
@@ -52,6 +54,7 @@ use hudi::table::builder::TableBuilder;
 use hudi::table::{QueryType, ReadOptions, Table};
 use hudi::timeline::Timeline;
 use hudi::timeline::instant::Instant;
+use hudi::write::{CommitOptions, WriteOperationType};
 use hudi::{HoodieKey, UpsertOptions, WriteResult};
 use pyo3::exceptions::PyException;
 use pyo3::exceptions::{PyTypeError, PyValueError};
@@ -1041,6 +1044,87 @@ impl HudiTable {
         })?;
         Ok(result.map(HudiCompactionResult::from))
     }
+
+    fn start_commit(&mut self, operation: &str, py: Python) -> PyResult<String> {
+        let operation = WriteOperationType::from_str(operation)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let instant = py.detach(|| {
+            rt().block_on(self.inner.start_commit(operation))
+                .map_err(PythonError::from)
+        })?;
+        Ok(instant)
+    }
+
+    #[pyo3(signature = (instant, statuses, schema, *, extra_metadata=None))]
+    fn commit(
+        &mut self,
+        instant: &str,
+        statuses: Vec<HudiWriteStatus>,
+        schema: &Bound<'_, PyAny>,
+        extra_metadata: Option<HashMap<String, String>>,
+        py: Python,
+    ) -> PyResult<HudiWriteResult> {
+        self.complete(py, instant, statuses, schema, extra_metadata, false)
+    }
+
+    #[pyo3(signature = (instant, statuses, schema, *, extra_metadata=None))]
+    fn recommit(
+        &mut self,
+        instant: &str,
+        statuses: Vec<HudiWriteStatus>,
+        schema: &Bound<'_, PyAny>,
+        extra_metadata: Option<HashMap<String, String>>,
+        py: Python,
+    ) -> PyResult<HudiWriteResult> {
+        self.complete(py, instant, statuses, schema, extra_metadata, true)
+    }
+
+    fn rollback(&mut self, instant: &str, py: Python) -> PyResult<bool> {
+        let rolled_back = py.detach(|| {
+            rt().block_on(self.inner.rollback(instant))
+                .map_err(PythonError::from)
+        })?;
+        Ok(rolled_back)
+    }
+
+    fn pending_commits(&self, py: Python) -> PyResult<Vec<String>> {
+        let instants = py.detach(|| {
+            rt().block_on(self.inner.pending_commits())
+                .map_err(PythonError::from)
+        })?;
+        Ok(instants)
+    }
+}
+
+#[cfg(not(tarpaulin_include))]
+impl HudiTable {
+    fn complete(
+        &mut self,
+        py: Python,
+        instant: &str,
+        statuses: Vec<HudiWriteStatus>,
+        schema: &Bound<'_, PyAny>,
+        extra_metadata: Option<HashMap<String, String>>,
+        recommit: bool,
+    ) -> PyResult<HudiWriteResult> {
+        let schema = writable_schema(schema)?;
+        let statuses = statuses.into_iter().map(|s| s.inner).collect();
+        let options = extra_metadata
+            .unwrap_or_default()
+            .into_iter()
+            .fold(CommitOptions::new(), |options, (k, v)| {
+                options.with_extra_metadata(k, v)
+            });
+        let result = py.detach(|| {
+            let completion = if recommit {
+                rt().block_on(self.inner.recommit(instant, statuses, &schema, &options))
+            } else {
+                rt().block_on(self.inner.commit(instant, statuses, &schema, &options))
+            };
+            completion.map_err(PythonError::from)
+        })?;
+        Ok(HudiWriteResult::from(result))
+    }
 }
 
 /// Result of a compaction.
@@ -1164,7 +1248,7 @@ fn last_path_segment(base_uri: &str) -> String {
 /// and pandas >= 2.2. The pyarrow class checks serve pyarrow releases that
 /// predate the PyCapsule interface.
 #[cfg(not(tarpaulin_include))]
-fn to_batches(data: &Bound<'_, PyAny>) -> PyResult<Vec<RecordBatch>> {
+pub(crate) fn to_batches(data: &Bound<'_, PyAny>) -> PyResult<Vec<RecordBatch>> {
     collect_batches(data)?
         .into_iter()
         .map(|batch| normalize_batch(batch).map_err(PyValueError::new_err))
@@ -1179,12 +1263,11 @@ fn to_batches(data: &Bound<'_, PyAny>) -> PyResult<Vec<RecordBatch>> {
 /// Errors are plain strings so the function runs without an interpreter.
 fn normalize_batch(batch: RecordBatch) -> Result<RecordBatch, String> {
     let schema = batch.schema();
-    let from_pandas = schema.metadata().contains_key("pandas");
     let mut changed = false;
     let mut fields = Vec::with_capacity(batch.num_columns());
     let mut columns = Vec::with_capacity(batch.num_columns());
     for (field, column) in schema.fields().iter().zip(batch.columns()) {
-        if from_pandas && is_unnamed_pandas_index(field.name()) {
+        if is_pandas_index_field(schema.metadata(), field) {
             changed = true;
             continue;
         }
@@ -1264,12 +1347,35 @@ fn referenced_values<O: OffsetSizeTrait>(list: &GenericListArray<O>) -> ArrayRef
     list.values().slice(start, end - start)
 }
 
+/// Whether `field` of a schema with `metadata` is an unnamed index pandas
+/// added, which writes drop.
+fn is_pandas_index_field(metadata: &HashMap<String, String>, field: &FieldRef) -> bool {
+    metadata.contains_key(PANDAS_METADATA_KEY) && is_unnamed_pandas_index(field.name())
+}
+
+const PANDAS_METADATA_KEY: &str = "pandas";
+
 /// pandas exports an unnamed index as `__index_level_N__`; a named index
 /// keeps its name and may be the record key.
 fn is_unnamed_pandas_index(name: &str) -> bool {
     name.strip_prefix("__index_level_")
         .and_then(|rest| rest.strip_suffix("__"))
         .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// A pyarrow schema with the fields and types [`to_batches`] gives its
+/// batches, without the pandas metadata that describes the dropped index.
+#[cfg(not(tarpaulin_include))]
+pub(crate) fn writable_schema(schema: &Bound<'_, PyAny>) -> PyResult<SchemaRef> {
+    let mut schema = Schema::from_pyarrow_bound(schema)?;
+    let fields: Vec<FieldRef> = schema
+        .fields()
+        .iter()
+        .filter(|field| !is_pandas_index_field(schema.metadata(), field))
+        .map(|field| writable_field(field).unwrap_or_else(|| field.clone()))
+        .collect();
+    schema.metadata.remove(PANDAS_METADATA_KEY);
+    Ok(Arc::new(Schema::new_with_metadata(fields, schema.metadata)))
 }
 
 /// The writable form of `field`, or `None` when it is already writable.
