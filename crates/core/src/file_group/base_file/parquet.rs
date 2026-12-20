@@ -220,31 +220,58 @@ impl<R: AsyncFileReader> AsyncFileReader for CountingReader<R> {
 }
 
 /// `AsyncFileReader` wrapper that fetches large reads as concurrent ranged
-/// requests, since one connection's throughput caps a single large GET.
+/// requests: one connection's throughput caps a single large GET, and a single
+/// local read faults in and fills its whole buffer on one thread.
 ///
-/// The requested ranges are coalesced the way `object_store` does it; a call
-/// where every coalesced range fits in one part is passed to the inner reader
-/// unchanged. Otherwise each coalesced range is split into near-equal parts of
-/// at most `part_size`, each fetched by `parts` in any order straight into its
-/// own slice of one buffer per coalesced range, and the requested ranges are
-/// sliced out of those buffers. Memory is thus the coalesced ranges, the same
-/// retention as `object_store`'s coalesced read: a part in flight holds no
-/// buffer of its own. Any part failing fails the call with that part's error.
+/// The requested ranges are coalesced, joining ranges at most `max_gap` apart;
+/// a call where every coalesced range fits in one part reaches the inner reader
+/// unchanged. Otherwise the call opens the file once through `parts`, and each
+/// larger coalesced range is split into near-equal parts of at most
+/// `part_size`, each read in any order straight into its own slice of one
+/// buffer per coalesced range, at most [`MAX_PARTS_IN_FLIGHT`] at once. With
+/// `batch_small`, the coalesced ranges that fit in one part are read together
+/// from the same open beside the parts; without it they are parts of their own.
+/// The requested ranges are sliced out of those buffers. Memory is thus the coalesced ranges,
+/// the same retention as `object_store`'s coalesced read: a part in flight holds
+/// no buffer of its own. Any read failing fails the call with its error.
 #[derive(Clone)]
 struct SplittingReader<R, P> {
     inner: R,
     parts: P,
     part_size: u64,
+    /// The widest gap between two ranges that are read as one.
+    max_gap: u64,
+    /// Whether the coalesced ranges that fit in one part are read together by
+    /// the inner reader rather than as parts.
+    batch_small: bool,
 }
 
-/// Fetches one part of a split read into `dst`, the slice of the call's buffer
-/// that the part covers, and hands the slice back filled.
-trait PartSource: Clone + Send + 'static {
+/// Reads the parts of a split read: the file is opened once for the call's
+/// `span`, and each part is then read into `dst`, the slice of the call's
+/// buffer that the part covers, and handed back filled.
+trait PartSource: Clone + Send + Sync + 'static {
+    /// What a call's parts are read through.
+    type Opened: Clone + Send + Sync + 'static;
+
+    /// `None` when the call is better read whole by the inner reader.
+    fn open(
+        &self,
+        span: Range<u64>,
+    ) -> BoxFuture<'static, parquet::errors::Result<Option<Self::Opened>>>;
+
     fn fill(
         &self,
+        opened: &Self::Opened,
         range: Range<u64>,
         dst: bytes::BytesMut,
     ) -> BoxFuture<'static, parquet::errors::Result<bytes::BytesMut>>;
+
+    /// Read `ranges` whole, together, through `opened`.
+    fn read_whole(
+        &self,
+        opened: &Self::Opened,
+        ranges: Vec<Range<u64>>,
+    ) -> BoxFuture<'static, parquet::errors::Result<Vec<Bytes>>>;
 }
 
 /// A part whose body is not the length of its range: written anyway, it would
@@ -258,42 +285,225 @@ fn mis_sized_part(
     ))
 }
 
-/// [`PartSource`] over an object store, copying each part's body into its
-/// slice chunk by chunk as the response arrives.
+/// The part size of a split local read: a local read has no request latency
+/// for a larger part to amortize, and smaller parts spread one chunk over more
+/// threads.
+const LOCAL_PART_SIZE: u64 = 1024 * 1024;
+
+/// The permits the local part reads of the whole process share, one per core,
+/// so concurrent split reads share the blocking pool's threads.
+fn local_part_permits() -> Arc<tokio::sync::Semaphore> {
+    static PERMITS: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+    PERMITS
+        .get_or_init(|| {
+            Arc::new(tokio::sync::Semaphore::new(
+                std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get),
+            ))
+        })
+        .clone()
+}
+
+/// [`PartSource`] over an object store. On a remote store each part is its own
+/// ranged request, its body copied into its slice chunk by chunk as it arrives.
+/// On the local filesystem, whose streamed body [`fill_range`] cannot use, the
+/// file is opened once per call and every part and small range is read from
+/// that handle straight into place, each read holding one of `permits`.
 #[derive(Clone)]
 struct StoreParts {
     store: Arc<dyn object_store::ObjectStore>,
     path: ObjPath,
+    local: bool,
+    permits: Arc<tokio::sync::Semaphore>,
+    /// The positioned reads of the local file and their bytes, for tests to
+    /// count.
+    #[cfg(test)]
+    reads: Arc<[std::sync::atomic::AtomicUsize; 2]>,
 }
 
-impl PartSource for StoreParts {
-    fn fill(
+impl StoreParts {
+    /// Read `ranges` of `file` on the blocking pool, holding a permit, each
+    /// into a buffer of its own unless `dst` is the one range's slice.
+    fn read_file(
         &self,
-        range: Range<u64>,
-        dst: bytes::BytesMut,
-    ) -> BoxFuture<'static, parquet::errors::Result<bytes::BytesMut>> {
-        let store = self.store.clone();
-        let path = self.path.clone();
+        file: Arc<std::fs::File>,
+        ranges: Vec<Range<u64>>,
+        dst: Option<bytes::BytesMut>,
+    ) -> BoxFuture<'static, parquet::errors::Result<Vec<bytes::BytesMut>>> {
+        let permits = self.permits.clone();
+        #[cfg(test)]
+        let reads = self.reads.clone();
         Box::pin(async move {
-            fill_range(&store, &path, range, dst)
+            let permit = permits
+                .acquire_owned()
                 .await
-                .map_err(|e| parquet::errors::ParquetError::External(Box::new(e)))
+                .map_err(|e| parquet::errors::ParquetError::External(Box::new(e)))?;
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                let mut dst = dst;
+                ranges
+                    .into_iter()
+                    .map(|range| {
+                        let len = range.end.saturating_sub(range.start) as usize;
+                        let mut buf = dst.take().unwrap_or_else(|| bytes::BytesMut::zeroed(len));
+                        #[cfg(test)]
+                        {
+                            use std::sync::atomic::Ordering::Relaxed;
+                            reads[0].fetch_add(1, Relaxed);
+                            reads[1].fetch_add(len, Relaxed);
+                        }
+                        read_exact_at(&file, &mut buf, range.start)
+                            .map(|()| buf)
+                            .map_err(|e| {
+                                parquet::errors::ParquetError::General(format!(
+                                    "read of range {range:?} failed: {e}"
+                                ))
+                            })
+                    })
+                    .collect()
+            })
+            .await
+            .map_err(|e| parquet::errors::ParquetError::External(Box::new(e)))?
         })
     }
 }
 
-/// Merge `ranges`, sorted, joining ranges at most
-/// [`object_store::OBJECT_STORE_COALESCE_DEFAULT`] bytes apart.
-fn coalesce(ranges: &[Range<u64>]) -> Vec<Range<u64>> {
+/// A call's file as [`StoreParts`] opened it.
+#[derive(Clone)]
+enum OpenedRange {
+    /// Each part is its own request.
+    Remote,
+    /// The local file the parts are read from.
+    File(Arc<std::fs::File>),
+}
+
+impl PartSource for StoreParts {
+    type Opened = OpenedRange;
+
+    /// On the local filesystem, one request, for the span's first byte, whose
+    /// answer is the file itself. A store that answers with a body instead, such
+    /// as one a caller supplies for a `file://` table, has the call read whole by
+    /// the inner reader, which requests only the call's ranges.
+    fn open(
+        &self,
+        span: Range<u64>,
+    ) -> BoxFuture<'static, parquet::errors::Result<Option<OpenedRange>>> {
+        if !self.local {
+            return Box::pin(futures::future::ready(Ok(Some(OpenedRange::Remote))));
+        }
+        let store = self.store.clone();
+        let path = self.path.clone();
+        Box::pin(async move {
+            let options = object_store::GetOptions {
+                range: Some(object_store::GetRange::Bounded(span.start..span.start + 1)),
+                ..Default::default()
+            };
+            let result = store
+                .get_opts(&path, options)
+                .await
+                .map_err(to_parquet_err)?;
+            Ok(match result.payload {
+                object_store::GetResultPayload::File(file, _) => {
+                    Some(OpenedRange::File(Arc::new(file)))
+                }
+                object_store::GetResultPayload::Stream(_) => None,
+            })
+        })
+    }
+
+    fn fill(
+        &self,
+        opened: &OpenedRange,
+        range: Range<u64>,
+        dst: bytes::BytesMut,
+    ) -> BoxFuture<'static, parquet::errors::Result<bytes::BytesMut>> {
+        let opened = opened.clone();
+        let store = self.store.clone();
+        let path = self.path.clone();
+        let parts = self.clone();
+        Box::pin(async move {
+            if dst.len() as u64 != range.end.saturating_sub(range.start) {
+                return Err(mis_sized_part(&range, format!("a slice of {}", dst.len())));
+            }
+            match opened {
+                OpenedRange::Remote => fill_range(&store, &path, range, dst)
+                    .await
+                    .map_err(|e| parquet::errors::ParquetError::External(Box::new(e))),
+                OpenedRange::File(file) => parts
+                    .read_file(file, vec![range], Some(dst))
+                    .await?
+                    .pop()
+                    .ok_or_else(|| {
+                        parquet::errors::ParquetError::General("read returned nothing".into())
+                    }),
+            }
+        })
+    }
+
+    fn read_whole(
+        &self,
+        opened: &OpenedRange,
+        ranges: Vec<Range<u64>>,
+    ) -> BoxFuture<'static, parquet::errors::Result<Vec<Bytes>>> {
+        let opened = opened.clone();
+        let parts = self.clone();
+        Box::pin(async move {
+            match opened {
+                OpenedRange::Remote => parts
+                    .store
+                    .get_ranges(&parts.path, &ranges)
+                    .await
+                    .map_err(to_parquet_err),
+                OpenedRange::File(file) => Ok(parts
+                    .read_file(file, ranges, None)
+                    .await?
+                    .into_iter()
+                    .map(bytes::BytesMut::freeze)
+                    .collect()),
+            }
+        })
+    }
+}
+
+#[cfg(unix)]
+fn read_exact_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.read_exact_at(buf, offset)
+}
+
+/// Windows has no positioned read that leaves the file cursor alone, and
+/// `seek_read` calls on one handle are serialized, so parts there read one after
+/// another and the split gains its parallelism from faulting in the buffer only.
+#[cfg(windows)]
+fn read_exact_at(file: &std::fs::File, mut buf: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+    use std::io::ErrorKind;
+    use std::os::windows::fs::FileExt;
+    while !buf.is_empty() {
+        match file.seek_read(buf, offset) {
+            Ok(0) => return Err(ErrorKind::UnexpectedEof.into()),
+            Ok(n) => {
+                buf = &mut buf[n..];
+                offset += n as u64;
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn read_exact_at(_: &std::fs::File, _: &mut [u8], _: u64) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+/// Merge `ranges`, sorted, joining ranges at most `max_gap` bytes apart.
+fn coalesce(ranges: &[Range<u64>], max_gap: u64) -> Vec<Range<u64>> {
     let mut sorted = ranges.to_vec();
     sorted.sort_unstable_by_key(|r| r.start);
     let mut merged: Vec<Range<u64>> = Vec::with_capacity(sorted.len());
     for range in sorted {
         match merged.last_mut() {
-            Some(last)
-                if range.start.saturating_sub(last.end)
-                    <= object_store::OBJECT_STORE_COALESCE_DEFAULT =>
-            {
+            Some(last) if range.start.saturating_sub(last.end) <= max_gap => {
                 last.end = last.end.max(range.end);
             }
             _ => merged.push(range),
@@ -302,63 +512,125 @@ fn coalesce(ranges: &[Range<u64>]) -> Vec<Range<u64>> {
     merged
 }
 
-impl<R: AsyncFileReader + Clone, P: PartSource> SplittingReader<R, P> {
-    /// With `split` false every call passes through unchanged. The local
-    /// filesystem takes that path: it has no per-connection throughput to spread
-    /// a read over, and it reads exactly the requested ranges, where a split read
-    /// also reads the gaps it coalesces.
-    fn new(inner: R, parts: P, split: bool) -> Self {
+impl<R: AsyncFileReader + Clone> SplittingReader<R, StoreParts> {
+    /// Splits reads of `path` on `storage`. A remote store reads parts of
+    /// [`PART_SIZE`], each its own request, and coalesces ranges as
+    /// `object_store` does, so that a call costs what it cost before local reads
+    /// were split. The local filesystem opens each coalesced range once and reads
+    /// parts of [`LOCAL_PART_SIZE`] from it, one per core in flight across the
+    /// process; it joins only ranges that touch, so it reads exactly the
+    /// requested bytes, and reads the ranges that fit in a part in one call.
+    ///
+    /// On a target with no positioned file read, local reads are not split.
+    fn for_storage(inner: R, storage: &Storage, path: ObjPath) -> Self {
+        let local = !storage.streams_ranged_reads();
+        let (part_size, max_gap) = match local {
+            true if cfg!(any(unix, windows)) => (LOCAL_PART_SIZE, 0),
+            true => (u64::MAX, 0),
+            false => (PART_SIZE, object_store::OBJECT_STORE_COALESCE_DEFAULT),
+        };
         Self {
             inner,
-            parts,
-            part_size: if split { PART_SIZE } else { u64::MAX },
+            parts: StoreParts {
+                store: storage.object_store.clone(),
+                path,
+                local,
+                permits: local_part_permits(),
+                #[cfg(test)]
+                reads: Default::default(),
+            },
+            part_size,
+            max_gap,
+            batch_small: local,
         }
     }
+}
 
+impl<R: AsyncFileReader + Clone, P: PartSource> SplittingReader<R, P> {
     async fn read_ranges(
         &mut self,
         ranges: Vec<Range<u64>>,
     ) -> parquet::errors::Result<Vec<bytes::Bytes>> {
-        let merged = coalesce(&ranges);
-        if merged
-            .iter()
-            .all(|r| r.end.saturating_sub(r.start) <= self.part_size)
-        {
+        let merged = coalesce(&ranges, self.max_gap);
+        let part_size = self.part_size;
+        let fits = |r: &Range<u64>| r.end.saturating_sub(r.start) <= part_size;
+        if merged.iter().all(fits) {
             return self.inner.get_byte_ranges(ranges).await;
         }
+        let batch_small = self.batch_small;
+        let batched = move |r: &Range<u64>| batch_small && fits(r);
+        let small: Vec<Range<u64>> = merged.iter().filter(|r| batched(r)).cloned().collect();
+        let split_ranges: Vec<usize> = (0..merged.len())
+            .filter(|&i| !batched(&merged[i]))
+            .collect();
+        let source = self.parts.clone();
+        let span = merged.first().map_or(0, |r| r.start)..merged.last().map_or(0, |r| r.end);
+        let Some(opened) = source.open(span).await? else {
+            return self.inner.get_byte_ranges(ranges).await;
+        };
+        let opened_whole = opened.clone();
         let mut parts = Vec::new();
-        for (i, range) in merged.iter().enumerate() {
+        for &i in &split_ranges {
+            let range = &merged[i];
             let mut buffer =
                 bytes::BytesMut::zeroed(range.end.saturating_sub(range.start) as usize);
-            for (j, part) in split_range(range, self.part_size).enumerate() {
+            for (j, part) in split_range(range, part_size).enumerate() {
                 let slice = buffer.split_to((part.end - part.start) as usize);
                 parts.push((i, j, part, slice));
             }
         }
-        let source = self.parts.clone();
-        let mut fetches = futures::stream::iter(parts)
-            .map(move |(i, j, part, slice)| {
-                let filling = source.fill(part.clone(), slice);
-                async move {
-                    let slice = filling.await?;
-                    // A slice handed back at another length would be sliced
-                    // past its end below.
-                    if slice.len() as u64 != part.end - part.start {
-                        return Err(mis_sized_part(&part, slice.len()));
+        let count = merged.len();
+        let split = async move {
+            let mut fetches = futures::stream::iter(parts)
+                .map(|(i, j, part, slice)| {
+                    let filling = source.fill(&opened, part.clone(), slice);
+                    async move {
+                        let slice = filling.await?;
+                        // A slice handed back at another length would be sliced
+                        // past its end below.
+                        if slice.len() as u64 != part.end - part.start {
+                            return Err(mis_sized_part(&part, slice.len()));
+                        }
+                        Ok((i, j, slice))
                     }
-                    Ok((i, j, slice))
+                })
+                .buffer_unordered(MAX_PARTS_IN_FLIGHT);
+            let mut filled: Vec<Vec<(usize, bytes::BytesMut)>> = vec![Vec::new(); count];
+            while let Some((i, j, slice)) = fetches.try_next().await? {
+                filled[i].push((j, slice));
+            }
+            Ok::<_, parquet::errors::ParquetError>(filled)
+        };
+        let whole = async {
+            if small.is_empty() {
+                return Ok(Vec::new());
+            }
+            let read = self.parts.read_whole(&opened_whole, small.clone()).await?;
+            if read.len() != small.len() {
+                return Err(parquet::errors::ParquetError::General(format!(
+                    "read of {} ranges returned {}",
+                    small.len(),
+                    read.len()
+                )));
+            }
+            for (range, bytes) in small.iter().zip(&read) {
+                if bytes.len() as u64 != range.end - range.start {
+                    return Err(mis_sized_part(range, bytes.len()));
                 }
-            })
-            .buffer_unordered(MAX_PARTS_IN_FLIGHT);
-        let mut filled: Vec<Vec<(usize, bytes::BytesMut)>> = vec![Vec::new(); merged.len()];
-        while let Some((i, j, slice)) = fetches.try_next().await? {
-            filled[i].push((j, slice));
-        }
+            }
+            Ok(read)
+        };
+        let (filled, read) = futures::try_join!(split, whole)?;
         // The slices were split from one allocation in order, so rejoining them
         // in order copies nothing.
-        let buffers: Vec<bytes::Bytes> = filled
-            .into_iter()
-            .map(|mut slices| {
+        let mut read = read.into_iter();
+        let buffers: Vec<bytes::Bytes> = merged
+            .iter()
+            .zip(filled)
+            .map(|(range, mut slices)| {
+                if batched(range) {
+                    return read.next().unwrap_or_default();
+                }
                 slices.sort_unstable_by_key(|(j, _)| *j);
                 let mut slices = slices.into_iter().map(|(_, slice)| slice);
                 let mut whole = slices.next().unwrap_or_default();
@@ -991,13 +1263,10 @@ impl ParquetBaseFileReader {
             .await
             .ok()?;
         let mut reader = CountingReader {
-            inner: SplittingReader::new(
+            inner: SplittingReader::for_storage(
                 Self::object_reader(&self.storage, obj_path.clone(), file_size, false),
-                StoreParts {
-                    store: self.storage.object_store.clone(),
-                    path: obj_path,
-                },
-                self.storage.splits_large_reads(),
+                &self.storage,
+                obj_path,
             ),
             volume: self.storage.read_volume.clone(),
         };
@@ -1142,14 +1411,7 @@ impl ParquetBaseFileReader {
     fn builder_for(&self, file: OpenedFile) -> (CountedBuilder, ReadPlanCell) {
         let path = file.reader.path.clone();
         let reader = CountingReader {
-            inner: SplittingReader::new(
-                file.reader,
-                StoreParts {
-                    store: self.storage.object_store.clone(),
-                    path,
-                },
-                self.storage.splits_large_reads(),
-            ),
+            inner: SplittingReader::for_storage(file.reader, &self.storage, path),
             volume: self.storage.read_volume.clone(),
         };
         let plan = ReadPlanCell::default();
@@ -3096,9 +3358,19 @@ mod tests {
         #[derive(Clone)]
         struct ViaReader<R>(R);
 
-        impl<R: AsyncFileReader + Clone + 'static> PartSource for ViaReader<R> {
+        impl<R: AsyncFileReader + Clone + Sync + 'static> PartSource for ViaReader<R> {
+            type Opened = ();
+
+            fn open(
+                &self,
+                _: Range<u64>,
+            ) -> BoxFuture<'static, parquet::errors::Result<Option<()>>> {
+                Box::pin(futures::future::ready(Ok(Some(()))))
+            }
+
             fn fill(
                 &self,
+                _: &(),
                 range: Range<u64>,
                 mut dst: bytes::BytesMut,
             ) -> BoxFuture<'static, parquet::errors::Result<bytes::BytesMut>> {
@@ -3112,9 +3384,18 @@ mod tests {
                     Ok(dst)
                 })
             }
+
+            fn read_whole(
+                &self,
+                _: &(),
+                ranges: Vec<Range<u64>>,
+            ) -> BoxFuture<'static, parquet::errors::Result<Vec<Bytes>>> {
+                let mut reader = self.0.clone();
+                Box::pin(async move { reader.get_byte_ranges(ranges).await })
+            }
         }
 
-        fn split_over<R: AsyncFileReader + Clone + 'static>(
+        fn split_over<R: AsyncFileReader + Clone + Sync + 'static>(
             inner: R,
             part_size: u64,
         ) -> SplittingReader<R, ViaReader<R>> {
@@ -3122,6 +3403,8 @@ mod tests {
                 parts: ViaReader(inner.clone()),
                 inner,
                 part_size,
+                max_gap: object_store::OBJECT_STORE_COALESCE_DEFAULT,
+                batch_small: false,
             }
         }
 
@@ -3350,16 +3633,24 @@ mod tests {
         }
 
         /// Over a real object store, a split read returns what an unsplit
-        /// one does.
+        /// one does, with streamed parts and with parts read from a local
+        /// file.
         #[tokio::test]
         async fn split_reads_over_an_object_store_match_unsplit_reads() {
             let data = parquet_bytes(5);
-            let store: Arc<dyn object_store::ObjectStore> =
-                Arc::new(object_store::memory::InMemory::new());
+            let dir = tempfile::tempdir().unwrap();
             let path = ObjPath::from("multi.parquet");
-            store.put(&path, data.clone().into()).await.unwrap();
+            let memory: Arc<dyn object_store::ObjectStore> =
+                Arc::new(object_store::memory::InMemory::new());
+            let local: Arc<dyn object_store::ObjectStore> = Arc::new(
+                object_store::local::LocalFileSystem::new_with_prefix(dir.path()).unwrap(),
+            );
+            for store in [&memory, &local] {
+                store.put(&path, data.clone().into()).await.unwrap();
+            }
+            let local_store = local;
             let object_reader =
-                ObjectStoreReader::new(store.clone(), path.clone(), data.len() as u64);
+                ObjectStoreReader::new(memory.clone(), path.clone(), data.len() as u64);
             let cases = [
                 Scan::default(),
                 Scan::default()
@@ -3370,24 +3661,44 @@ mod tests {
                 let meta = metadata(&data, page_index);
                 for scan in &cases {
                     let plain = scan.collect(object_reader.clone(), &meta).await.unwrap();
-                    let split = SplittingReader {
-                        inner: object_reader.clone(),
-                        parts: StoreParts {
-                            store: store.clone(),
-                            path: path.clone(),
-                        },
-                        part_size: 32,
-                    };
-                    assert_eq!(scan.collect(split, &meta).await.unwrap(), plain);
+                    for local in [false, true] {
+                        let split = SplittingReader {
+                            inner: object_reader.clone(),
+                            parts: StoreParts {
+                                store: if local { &local_store } else { &memory }.clone(),
+                                path: path.clone(),
+                                local,
+                                permits: local_part_permits(),
+                                reads: Default::default(),
+                            },
+                            part_size: 32,
+                            max_gap: if local { 0 } else { 1024 },
+                            batch_small: local,
+                        };
+                        assert_eq!(scan.collect(split, &meta).await.unwrap(), plain);
+                    }
                 }
             }
         }
 
+        /// Open `range` through `parts` and read it as one part.
+        async fn fill_one(
+            parts: &StoreParts,
+            range: Range<u64>,
+            dst: bytes::BytesMut,
+        ) -> parquet::errors::Result<bytes::BytesMut> {
+            let opened = parts
+                .open(range.clone())
+                .await?
+                .expect("a file or a remote store");
+            parts.fill(&opened, range, dst).await
+        }
+
         /// A part's body is copied into its slice as it streams in, across
         /// the several chunks a local file is read in. A body shorter than its
-        /// slice fails rather than leaving the slice's tail unwritten, one
-        /// longer fails before writing past it, and a failed request fails
-        /// with the store's error.
+        /// slice fails rather than leaving the slice's tail unwritten, a slice
+        /// of another length than its range fails before any request, and a
+        /// failed request fails with the store's error.
         #[tokio::test]
         async fn a_store_part_fills_its_slice_from_a_streamed_body() {
             let dir = tempfile::tempdir().unwrap();
@@ -3397,33 +3708,292 @@ mod tests {
             let path = ObjPath::from("part.bin");
             let data = pattern(100_000);
             store.put(&path, data.clone().into()).await.unwrap();
-            let parts = StoreParts { store, path };
+            let parts = StoreParts {
+                store,
+                path,
+                local: false,
+                permits: local_part_permits(),
+                reads: Default::default(),
+            };
 
             let want = 1_000..90_000;
             let slice = bytes::BytesMut::zeroed((want.end - want.start) as usize);
-            let filled = parts.fill(want.clone(), slice).await.unwrap();
+            let filled = fill_one(&parts, want.clone(), slice).await.unwrap();
             assert_eq!(filled.freeze(), data.slice(1_000..90_000));
 
             let past_end = 90_000..110_000;
             let slice = bytes::BytesMut::zeroed((past_end.end - past_end.start) as usize);
-            let err = parts.fill(past_end, slice).await.unwrap_err();
+            let err = fill_one(&parts, past_end, slice).await.unwrap_err();
             assert!(err.to_string().contains("returned 10000 bytes"), "{err}");
 
             let short_slice = bytes::BytesMut::zeroed(500);
-            let err = parts.fill(0..1_000, short_slice).await.unwrap_err();
-            assert!(err.to_string().contains("returned at least"), "{err}");
+            let err = fill_one(&parts, 0..1_000, short_slice).await.unwrap_err();
+            assert!(err.to_string().contains("a slice of 500"), "{err}");
 
             let failing = StoreParts {
                 store: Arc::new(crate::storage::fault::GetFails(parts.store.clone(), |_| {
                     true
                 })),
                 path: parts.path.clone(),
+                local: false,
+                permits: local_part_permits(),
+                reads: Default::default(),
             };
-            let err = failing
-                .fill(0..1_000, bytes::BytesMut::zeroed(1_000))
+            let err = fill_one(&failing, 0..1_000, bytes::BytesMut::zeroed(1_000))
                 .await
                 .unwrap_err();
             assert!(err.to_string().contains("get failed"), "{err}");
+        }
+
+        /// A local range is opened once and its parts are read from the file
+        /// straight into their slices. A range past the end of the file fails,
+        /// as does a slice of another length, and a failed request fails with
+        /// the store's error.
+        #[tokio::test]
+        async fn local_parts_are_read_from_one_open_of_their_range() {
+            use crate::storage::counting::CountingObjectStore;
+
+            let dir = tempfile::tempdir().unwrap();
+            let local: Arc<dyn object_store::ObjectStore> = Arc::new(
+                object_store::local::LocalFileSystem::new_with_prefix(dir.path()).unwrap(),
+            );
+            let path = ObjPath::from("part.bin");
+            let data = pattern(100_000);
+            local.put(&path, data.clone().into()).await.unwrap();
+            let (store, counts) = CountingObjectStore::new(local.clone());
+            let parts = StoreParts {
+                store,
+                path: path.clone(),
+                local: true,
+                permits: local_part_permits(),
+                reads: Default::default(),
+            };
+
+            let opened = parts.open(1_000..90_000).await.unwrap().unwrap();
+            let mut filled = Vec::new();
+            for part in [1_000..40_000, 40_000..90_000] {
+                let slice = bytes::BytesMut::zeroed((part.end - part.start) as usize);
+                filled.extend_from_slice(&parts.fill(&opened, part, slice).await.unwrap());
+            }
+            assert_eq!(Bytes::from(filled), data.slice(1_000..90_000));
+            assert_eq!(counts.gets(), 1, "one open for the range's parts");
+            assert_eq!(parts.reads[0].load(std::sync::atomic::Ordering::Relaxed), 2);
+
+            let past_end = 90_000..110_000;
+            let slice = bytes::BytesMut::zeroed((past_end.end - past_end.start) as usize);
+            assert!(fill_one(&parts, past_end, slice).await.is_err());
+
+            let short_slice = bytes::BytesMut::zeroed(500);
+            let err = fill_one(&parts, 0..1_000, short_slice).await.unwrap_err();
+            assert!(err.to_string().contains("a slice of 500"), "{err}");
+
+            let failing = StoreParts {
+                store: Arc::new(crate::storage::fault::GetFails(local, |_| true)),
+                path,
+                local: true,
+                permits: local_part_permits(),
+                reads: Default::default(),
+            };
+            let err = fill_one(&failing, 0..1_000, bytes::BytesMut::zeroed(1_000))
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("get failed"), "{err}");
+        }
+
+        /// A store under a `file://` URL that answers with a body rather than a
+        /// file, such as one a caller supplies, has the call read by the inner
+        /// reader: the requested ranges and the open's one byte, not the gap
+        /// between two ranges far apart.
+        #[tokio::test]
+        async fn a_streaming_local_store_reads_only_the_requested_ranges() {
+            use crate::storage::counting::CountingObjectStore;
+
+            let part = LOCAL_PART_SIZE;
+            let data = pattern(12 * part as usize);
+            let path = ObjPath::from("part.bin");
+            let (store, counts) =
+                CountingObjectStore::new(Arc::new(object_store::memory::InMemory::new()));
+            store.put(&path, data.clone().into()).await.unwrap();
+            let storage = Storage::new_with_object_store(
+                Url::parse("file:///t/").unwrap(),
+                store.clone(),
+                Arc::new(crate::config::HudiConfigs::empty()),
+            );
+            let mut reader = SplittingReader::for_storage(
+                ObjectStoreReader::new(store, path.clone(), data.len() as u64),
+                &storage,
+                path,
+            );
+            let ranges = vec![0..2 * part, 10 * part..12 * part];
+            let before = counts.bytes_read();
+            let got = reader.get_byte_ranges(ranges.clone()).await.unwrap();
+            assert_eq!(got, slices(&data, &ranges));
+            assert_eq!(counts.bytes_read() - before, 4 * part as usize + 1);
+        }
+
+        /// A local part reads while it holds one of its permits: with every
+        /// permit held it does not start, and it completes once one is released.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_local_part_reads_only_with_a_permit() {
+            let dir = tempfile::tempdir().unwrap();
+            let store: Arc<dyn object_store::ObjectStore> = Arc::new(
+                object_store::local::LocalFileSystem::new_with_prefix(dir.path()).unwrap(),
+            );
+            let path = ObjPath::from("part.bin");
+            let data = pattern(4096);
+            store.put(&path, data.clone().into()).await.unwrap();
+            // Its own permits, so holding them stalls no other test's reads.
+            let permits = Arc::new(tokio::sync::Semaphore::new(1));
+            let parts = StoreParts {
+                store,
+                path,
+                local: true,
+                permits: permits.clone(),
+                reads: Default::default(),
+            };
+            let held = permits.clone().acquire_owned().await.unwrap();
+            let read = tokio::spawn(async move {
+                fill_one(&parts, 0..4096, bytes::BytesMut::zeroed(4096)).await
+            });
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            assert!(!read.is_finished(), "the read started without a permit");
+            drop(held);
+            assert_eq!(read.await.unwrap().unwrap().freeze(), data);
+        }
+
+        /// A local split read reads exactly the requested ranges, each in
+        /// parts of [`LOCAL_PART_SIZE`]: ranges a gap apart are not joined
+        /// across it, ranges that touch are read as one.
+        #[tokio::test]
+        async fn a_local_split_read_reads_only_the_requested_ranges() {
+            use crate::storage::counting::CountingObjectStore;
+
+            let dir = tempfile::tempdir().unwrap();
+            let data = pattern(4 * LOCAL_PART_SIZE as usize);
+            let (store, counts) = CountingObjectStore::new(Arc::new(
+                object_store::local::LocalFileSystem::new_with_prefix(dir.path()).unwrap(),
+            ));
+            let path = ObjPath::from("parts.bin");
+            store.put(&path, data.clone().into()).await.unwrap();
+            let storage = Storage::new_with_object_store(
+                url::Url::from_directory_path(dir.path()).unwrap(),
+                store.clone(),
+                Arc::new(crate::config::HudiConfigs::empty()),
+            );
+            let mut reader = SplittingReader::for_storage(
+                ObjectStoreReader::new(store, path.clone(), data.len() as u64),
+                &storage,
+                path,
+            );
+            let part = LOCAL_PART_SIZE;
+            let ranges = vec![
+                0..part + part / 2,
+                part + part / 2 + 100..3 * part,
+                3 * part..3 * part + 10,
+            ];
+            let counter = reader.parts.reads.clone();
+            let reads = |n: usize| counter[n].load(std::sync::atomic::Ordering::Relaxed);
+            let got = reader.get_byte_ranges(ranges.clone()).await.unwrap();
+            assert_eq!(got, slices(&data, &ranges));
+            let requested: u64 = ranges.iter().map(|r| r.end - r.start).sum();
+            assert_eq!(reads(1) as u64, requested, "no gap is read");
+            assert_eq!(reads(0), 2 + 2, "two coalesced ranges of two parts each");
+            assert_eq!(counts.gets(), 1, "one open for the call");
+
+            // Beside a split range, a hundred small ones, unsorted and one of
+            // them empty, are read from the same one open.
+            let (before, reads_before) = (counts.gets(), reads(0));
+            let mut mixed: Vec<Range<u64>> = (0..100)
+                .rev()
+                .map(|i| 3 * part + i * 1000..3 * part + i * 1000 + 10)
+                .collect();
+            mixed.insert(50, 0..part + part / 2);
+            mixed.push(3 * part + 500..3 * part + 500);
+            let got = reader.get_byte_ranges(mixed.clone()).await.unwrap();
+            assert_eq!(got, slices(&data, &mixed));
+            assert_eq!(counts.gets() - before, 1, "one open for the call");
+            assert_eq!(reads(0) - reads_before, 2 + 101, "two parts, 101 ranges");
+        }
+
+        /// A remote store keeps the split it had before local reads were split:
+        /// parts of [`PART_SIZE`], ranges coalesced as `object_store` does, and
+        /// every coalesced range a part of its own, so a call has at most
+        /// [`MAX_PARTS_IN_FLIGHT`] requests in flight. Only the local filesystem
+        /// reads small ranges in one call beside its smaller parts.
+        #[test]
+        fn only_local_storage_batches_small_ranges_and_splits_finer() {
+            let dir = tempfile::tempdir().unwrap();
+            let local = Url::from_directory_path(dir.path()).unwrap();
+            let store: Arc<dyn object_store::ObjectStore> = Arc::new(
+                object_store::local::LocalFileSystem::new_with_prefix(dir.path()).unwrap(),
+            );
+            let policy = |url: Url| {
+                let storage = Storage::new_with_object_store(
+                    url,
+                    store.clone(),
+                    Arc::new(crate::config::HudiConfigs::empty()),
+                );
+                let path = ObjPath::from("f.parquet");
+                let reader = SplittingReader::for_storage(
+                    ObjectStoreReader::new(store.clone(), path.clone(), 0),
+                    &storage,
+                    path,
+                );
+                (
+                    reader.part_size,
+                    reader.max_gap,
+                    reader.batch_small,
+                    reader.parts.local,
+                )
+            };
+            assert_eq!(policy(local), (LOCAL_PART_SIZE, 0, true, true));
+            assert_eq!(
+                policy(Url::parse("s3://bucket/t").unwrap()),
+                (
+                    PART_SIZE,
+                    object_store::OBJECT_STORE_COALESCE_DEFAULT,
+                    false,
+                    false
+                )
+            );
+        }
+
+        /// Coalesced ranges that fit in a part are read together in one call
+        /// beside the parts of a split range, whatever order and however many
+        /// the call asks for, an empty range included.
+        #[tokio::test]
+        async fn ranges_that_fit_in_a_part_are_read_in_one_call_beside_a_split() {
+            let data = pattern(1000);
+            let inner = MemReader::new(data.clone());
+            let log = inner.log.clone();
+            let mut reader = SplittingReader {
+                parts: ViaReader(inner.clone()),
+                inner,
+                part_size: 100,
+                max_gap: 0,
+                batch_small: true,
+            };
+            let ranges = vec![500..520, 0..250, 320..330, 700..700, 300..310, 900..1000];
+            let got = reader.get_byte_ranges(ranges.clone()).await.unwrap();
+            assert_eq!(got, slices(&data, &ranges));
+            let events = std::mem::take(&mut *log.lock().unwrap());
+            let mut batches: Vec<Vec<Range<u64>>> = events
+                .iter()
+                .map(|e| match e {
+                    Event::Fetch(r) => r.clone(),
+                    other => panic!("{other:?}"),
+                })
+                .collect();
+            batches.sort_by_key(|r| (r.len(), r[0].start));
+            assert_eq!(
+                batches,
+                vec![
+                    vec![0..84],
+                    vec![84..168],
+                    vec![168..250],
+                    vec![300..310, 320..330, 500..520, 700..700, 900..1000],
+                ]
+            );
         }
 
         /// A call whose coalesced ranges all fit in a part reaches the inner
@@ -3487,11 +4057,95 @@ mod tests {
             assert_eq!(volume.bytes_read.load(Ordering::Relaxed), 1000);
         }
 
-        /// A base file on the local filesystem reads a chunk larger than a part
-        /// as one request, while the same file under a remote base URL is read
-        /// in parts.
+        /// A local call opens its file once for all its ranges, and reads the
+        /// column chunks larger than a part in parts from that open, the smaller
+        /// ones whole beside them: for two wide chunks apart, and for a wide and a
+        /// narrow one apart.
         #[tokio::test]
-        async fn local_reads_are_not_split() {
+        async fn a_local_call_opens_its_file_once_for_all_its_ranges() {
+            use crate::storage::counting::CountingObjectStore;
+            use arrow_array::{BinaryArray, FixedSizeBinaryArray};
+            use arrow_schema::{DataType, Field, Schema};
+
+            let rows = 3000_usize;
+            let dir = tempfile::tempdir().unwrap();
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("embedding", DataType::FixedSizeBinary(512), false),
+                Field::new("id", DataType::Int64, false),
+                Field::new("payload", DataType::Binary, false),
+                Field::new("tag", DataType::Int64, false),
+            ]));
+            let embedding =
+                FixedSizeBinaryArray::try_from_iter((0..rows).map(|i| vec![(i % 251) as u8; 512]))
+                    .unwrap();
+            let payload =
+                BinaryArray::from_iter_values((0..rows).map(|i| vec![(i % 241) as u8; 600]));
+            let ids = Int64Array::from_iter_values(0..rows as i64);
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(embedding),
+                    Arc::new(ids.clone()),
+                    Arc::new(payload),
+                    Arc::new(ids),
+                ],
+            )
+            .unwrap();
+            let props = WriterProperties::builder()
+                .set_dictionary_enabled(false)
+                .set_compression(parquet::basic::Compression::UNCOMPRESSED)
+                .build();
+            let file = std::fs::File::create(dir.path().join("wide.parquet")).unwrap();
+            let mut writer = ArrowWriter::try_new(file, schema, Some(props)).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+            let data = Bytes::from(std::fs::read(dir.path().join("wide.parquet")).unwrap());
+
+            let (storage, counts) = CountingObjectStore::local_storage(
+                url::Url::from_directory_path(dir.path()).unwrap(),
+            );
+            let footer = ParquetBaseFileReader::new(storage.clone())
+                .get_parquet_metadata("wide.parquet")
+                .await
+                .unwrap();
+            let chunks: Vec<Range<u64>> = footer
+                .row_group(0)
+                .columns()
+                .iter()
+                .filter_map(chunk_range)
+                .collect();
+            let path = ObjPath::from_absolute_path(dir.path().join("wide.parquet")).unwrap();
+            let mut reader = SplittingReader::for_storage(
+                ObjectStoreReader::new(
+                    storage.object_store.clone(),
+                    path.clone(),
+                    data.len() as u64,
+                ),
+                &storage,
+                path,
+            );
+            let parts = |r: &Range<u64>| (r.end - r.start).div_ceil(LOCAL_PART_SIZE) as usize;
+            assert!(parts(&chunks[0]) > 1 && parts(&chunks[2]) > 1 && parts(&chunks[3]) == 1);
+            for columns in [[0, 2], [0, 3]] {
+                let ranges: Vec<Range<u64>> = columns.iter().map(|&c| chunks[c].clone()).collect();
+                let (opens, reads) = (counts.gets(), reader.parts.reads[0].load(Ordering::Relaxed));
+                let got = reader.get_byte_ranges(ranges.clone()).await.unwrap();
+                assert_eq!(got, slices(&data, &ranges));
+                assert_eq!(counts.gets() - opens, 1, "{columns:?}");
+                assert_eq!(
+                    reader.parts.reads[0].load(Ordering::Relaxed) - reads,
+                    ranges.iter().map(parts).sum::<usize>(),
+                    "{columns:?}"
+                );
+            }
+        }
+
+        /// A column chunk larger than a part is read in parts: on the local
+        /// filesystem in parts of [`LOCAL_PART_SIZE`] from one open of the
+        /// chunk, under a remote base URL in parts of [`PART_SIZE`], each its
+        /// own request; both return every row.
+        #[tokio::test]
+        async fn large_chunks_are_read_in_parts_locally_and_remotely() {
             use crate::storage::counting::CountingObjectStore;
             use arrow_schema::{DataType, Field, Schema};
             use url::Url;
@@ -3514,7 +4168,7 @@ mod tests {
             writer.write(&batch).unwrap();
             writer.close().unwrap();
 
-            async fn read_counting_gets(base_url: Url) -> (usize, usize) {
+            async fn read_counting_gets(base_url: Url) -> (usize, usize, u64) {
                 let (storage, counts) = CountingObjectStore::local_storage(base_url);
                 let reader = ParquetBaseFileReader::new(storage);
                 let chunk = reader
@@ -3530,19 +4184,22 @@ mod tests {
                     .read_data("large.parquet", BaseFileReadOptions::default())
                     .await
                     .unwrap();
-                (batch.num_rows(), counts.gets() - before)
+                (batch.num_rows(), counts.gets() - before, chunk)
             }
 
             let local = Url::from_directory_path(dir.path()).unwrap();
             let mut remote = Url::parse("s3://bucket").unwrap();
             remote.set_path(local.path());
-            let (local_rows, local_gets) = read_counting_gets(local).await;
-            let (remote_rows, remote_gets) = read_counting_gets(remote).await;
+            let (local_rows, local_gets, chunk) = read_counting_gets(local).await;
+            let (remote_rows, remote_gets, _) = read_counting_gets(remote).await;
             assert_eq!((local_rows, remote_rows), (rows, rows));
+            assert!(chunk > 2 * LOCAL_PART_SIZE, "{chunk}");
+            // The local chunk is opened once and read in parts from that open;
+            // the remote one is two ranged requests, as before local reads split.
             assert_eq!(
-                remote_gets,
-                local_gets + 1,
-                "the chunk is one GET locally and two parts remotely"
+                (local_gets, remote_gets),
+                (1 + 1, 1 + 2),
+                "the footer, then the chunk"
             );
         }
     }
