@@ -169,6 +169,19 @@ pub enum HudiReadConfig {
     /// Honored only by file group reader version 2 — see
     /// [`Self::FileGroupReaderVersion`].
     MergeUseRecordPositions,
+
+    /// Ranges of one file at most this many bytes apart are read by
+    /// [`Table::read_blob`](crate::table::Table::read_blob) with one request.
+    /// Defaults to 4096, as in Java Hudi; `0` merges only ranges that touch or
+    /// overlap. At most `i32::MAX`, as Java's `Int`.
+    BlobBatchingMaxGapBytes,
+
+    /// The most ranges of one file that
+    /// [`Table::read_blob`](crate::table::Table::read_blob) reads with one
+    /// request, so a run of nearby ranges does not become one unbounded read.
+    /// Defaults to 50, as Java Hudi's lookahead of rows; must be positive and
+    /// at most `i32::MAX`.
+    BlobBatchingLookaheadSize,
 }
 
 /// Where a [`HudiReadConfig`] may legitimately be set.
@@ -210,7 +223,9 @@ impl HudiReadConfig {
             | Self::FileSliceReadConcurrency
             | Self::ScanMaxMemorySize
             | Self::FileGroupReaderVersion
-            | Self::MergeUseRecordPositions => ReadConfigScope::TableOrRead,
+            | Self::MergeUseRecordPositions
+            | Self::BlobBatchingMaxGapBytes
+            | Self::BlobBatchingLookaheadSize => ReadConfigScope::TableOrRead,
         }
     }
 
@@ -242,6 +257,9 @@ impl HudiReadConfig {
             // record positions is read with this set, and a reader that invented
             // its own spelling would ignore what the writer was told.
             Self::MergeUseRecordPositions => "hoodie.merge.use.record.positions",
+            // Java Hudi's key, read by its `BatchedBlobReaderStrategy`.
+            Self::BlobBatchingMaxGapBytes => "hoodie.blob.batching.max.gap.bytes",
+            Self::BlobBatchingLookaheadSize => "hoodie.blob.batching.lookahead.size",
         }
     }
 }
@@ -330,6 +348,8 @@ impl ConfigParser for HudiReadConfig {
             HudiReadConfig::MergeUseRecordPositions => Some(HudiConfigValue::Boolean(false)),
             HudiReadConfig::StreamBatchSize => Some(HudiConfigValue::UInteger(1024usize)),
             HudiReadConfig::FileSliceReadConcurrency => Some(HudiConfigValue::UInteger(4usize)),
+            HudiReadConfig::BlobBatchingMaxGapBytes => Some(HudiConfigValue::UInteger(4096usize)),
+            HudiReadConfig::BlobBatchingLookaheadSize => Some(HudiConfigValue::UInteger(50usize)),
             _ => None,
         }
     }
@@ -350,6 +370,20 @@ impl ConfigParser for HudiReadConfig {
             Self::InputPartitions => get_result
                 .and_then(|v| {
                     usize::from_str(v).map_err(|e| ParseInt(self.key(), v.to_string(), e))
+                })
+                .map(HudiConfigValue::UInteger),
+            // Java reads both as an `Int` and requires a non-negative gap and a
+            // positive lookahead.
+            Self::BlobBatchingMaxGapBytes | Self::BlobBatchingLookaheadSize => get_result
+                .and_then(|v| {
+                    let key = self.key();
+                    let parsed =
+                        i32::from_str(v).map_err(|e| ParseInt(key.clone(), v.to_string(), e))?;
+                    let least = i32::from(*self == Self::BlobBatchingLookaheadSize);
+                    if parsed < least {
+                        return Err(InvalidValue(format!("{key}={v} (must be >= {least})")));
+                    }
+                    Ok(parsed as usize)
                 })
                 .map(HudiConfigValue::UInteger),
             Self::FileGroupReaderVersion => get_result

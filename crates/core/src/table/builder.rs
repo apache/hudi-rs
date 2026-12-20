@@ -1321,6 +1321,8 @@ mod tests {
             HudiReadConfig::StreamBatchSize,
             HudiReadConfig::InputPartitions,
             HudiReadConfig::FileSliceReadConcurrency,
+            HudiReadConfig::BlobBatchingMaxGapBytes,
+            HudiReadConfig::BlobBatchingLookaheadSize,
         ] {
             assert!(
                 TableBuilder::keep_at_table_level(config.as_ref()),

@@ -35,6 +35,7 @@ use object_store::path::Path as ObjPath;
 use object_store::{ObjectStore, ObjectStoreExt};
 use url::Url;
 
+use crate::config::read::HudiReadConfig;
 use crate::error::{CoreError, Result};
 use crate::schema::blob::{INLINE, OUT_OF_LINE, has_blob_shape};
 use crate::storage::Storage;
@@ -43,9 +44,6 @@ use crate::table::Table;
 
 /// Requests in flight at once for one [`Table::read_blob`] call.
 const MAX_CONCURRENT_REQUESTS: usize = 16;
-/// Ranges of one file at most this far apart are read with one request: the
-/// default of Java Hudi's `hoodie.blob.batching.max.gap.bytes`.
-const MAX_GAP_BYTES: u64 = 4096;
 
 impl Table {
     /// The bytes of each row of a BLOB column, as Java Hudi's `read_blob()` returns
@@ -58,7 +56,9 @@ impl Table {
     /// read as given, one starting with `/` from the table's storage, and any other
     /// path relative to the table base path, which it must not leave. Each file is
     /// read once for its whole-file rows, or with one request per run of ranges at
-    /// most 4 KiB apart, and a file outside the table's storage is read with the
+    /// most [`HudiReadConfig::BlobBatchingMaxGapBytes`] apart (4 KiB unless the
+    /// table sets it) and of at most [`HudiReadConfig::BlobBatchingLookaheadSize`]
+    /// ranges (50), and a file outside the table's storage is read with the
     /// table's storage options. Unlike Java Hudi, overlapping ranges are read rather
     /// than refused. A column without `OUT_OF_LINE` rows returns its `data` values
     /// in the column's own buffer, without copying them, so the result, and any
@@ -69,10 +69,32 @@ impl Table {
     /// Fails if `blobs` is not a BLOB column, if a row is malformed (an unknown
     /// `type`, an `INLINE` row without `data`, an `OUT_OF_LINE` row without a
     /// `reference` or path, only one of `offset` and `length`, or a negative one),
-    /// or if a referenced range cannot be read in full.
+    /// if a referenced range cannot be read in full, or if the table sets
+    /// [`HudiReadConfig::BlobBatchingMaxGapBytes`] or
+    /// [`HudiReadConfig::BlobBatchingLookaheadSize`] to a value Java Hudi
+    /// refuses.
     pub async fn read_blob(&self, blobs: &dyn Array) -> Result<LargeBinaryArray> {
-        read_blob(&self.file_system_view.storage, blobs).await
+        let setting = |config: HudiReadConfig| -> Result<usize> {
+            Ok(self
+                .hudi_configs
+                .try_get(config)?
+                .map(usize::from)
+                .unwrap_or_default())
+        };
+        let batching = Batching {
+            max_gap: setting(HudiReadConfig::BlobBatchingMaxGapBytes)? as u64,
+            max_ranges: setting(HudiReadConfig::BlobBatchingLookaheadSize)?,
+        };
+        read_blob(&self.file_system_view.storage, blobs, batching).await
     }
+}
+
+/// How [`read_blob`] groups one file's ranges into requests: ranges at most
+/// `max_gap` bytes apart, at most `max_ranges` of them per request.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Batching {
+    pub(crate) max_gap: u64,
+    pub(crate) max_ranges: usize,
 }
 
 /// Where one row's bytes come from.
@@ -98,7 +120,11 @@ enum Fetched {
     Ranges(Vec<(u64, Bytes)>),
 }
 
-pub(crate) async fn read_blob(storage: &Storage, blobs: &dyn Array) -> Result<LargeBinaryArray> {
+pub(crate) async fn read_blob(
+    storage: &Storage,
+    blobs: &dyn Array,
+    batching: Batching,
+) -> Result<LargeBinaryArray> {
     let column = blobs.as_struct_opt().filter(|s| has_blob_shape(s.fields()));
     let Some(column) = column else {
         return Err(CoreError::InvalidValue(format!(
@@ -208,7 +234,7 @@ pub(crate) async fn read_blob(storage: &Storage, blobs: &dyn Array) -> Result<La
             nulls,
         ));
     }
-    let fetched = fetch(&files).await?;
+    let fetched = fetch(&files, batching).await?;
     let mut values: Vec<Option<Bytes>> = Vec::with_capacity(sources.len());
     for (row, source) in sources.iter().enumerate() {
         values.push(match source {
@@ -360,30 +386,34 @@ fn split_uri(path: &str) -> Result<Option<(Url, &str)>> {
 }
 
 /// Fetches what each file's rows need: the whole object when any row reads all of
-/// it, otherwise each run of ranges at most [`MAX_GAP_BYTES`] apart with one
-/// request. Requests run concurrently, bounded by [`MAX_CONCURRENT_REQUESTS`].
-async fn fetch(files: &[FileRead]) -> Result<Vec<Fetched>> {
+/// it, otherwise each run of ranges `batching` allows with one request. Requests run concurrently, bounded by [`MAX_CONCURRENT_REQUESTS`].
+async fn fetch(files: &[FileRead], batching: Batching) -> Result<Vec<Fetched>> {
     let mut requests: Vec<(usize, Option<Range<u64>>)> = Vec::new();
     for (index, file) in files.iter().enumerate() {
         if file.whole {
             requests.push((index, None));
             continue;
         }
-        let mut merged: Option<Range<u64>> = None;
+        // The run being built, and how many ranges it holds.
+        let mut merged: Option<(Range<u64>, usize)> = None;
         for &(start, end) in &file.ranges {
             match &mut merged {
-                Some(run) if start <= run.end.saturating_add(MAX_GAP_BYTES) => {
+                Some((run, ranges))
+                    if *ranges < batching.max_ranges
+                        && start <= run.end.saturating_add(batching.max_gap) =>
+                {
                     run.end = run.end.max(end);
+                    *ranges += 1;
                 }
                 run => {
-                    if let Some(done) = run.take() {
+                    if let Some((done, _)) = run.take() {
                         requests.push((index, Some(done)));
                     }
-                    *run = Some(start..end);
+                    *run = Some((start..end, 1));
                 }
             }
         }
-        requests.extend(merged.map(|run| (index, Some(run))));
+        requests.extend(merged.map(|(run, _)| (index, Some(run))));
     }
     let responses: Vec<(usize, Option<Range<u64>>, Bytes)> = stream::iter(requests)
         .map(|(index, range)| async move {
@@ -451,6 +481,12 @@ mod tests {
     use arrow_array::builder::{BinaryBuilder, BooleanBuilder, Int64Builder, StringBuilder};
     use arrow_schema::Field;
     use object_store::memory::InMemory;
+
+    /// Java Hudi's default batching.
+    const JAVA_DEFAULTS: Batching = Batching {
+        max_gap: 4096,
+        max_ranges: 50,
+    };
 
     thread_local! {
         /// Calls of [`resolve_blob_url`] on this thread.
@@ -599,7 +635,7 @@ mod tests {
             ("f.bin", 10, 20),
             ("f.bin", 90, 10),
         ]);
-        let bytes = read_blob(&storage, &column).await.unwrap();
+        let bytes = read_blob(&storage, &column, JAVA_DEFAULTS).await.unwrap();
         let expected: Vec<Vec<u8>> = vec![
             vec![],
             (10..30).collect(),
@@ -613,7 +649,7 @@ mod tests {
         assert_eq!(counts.gets(), 1);
 
         let (storage, counts) = memory_storage().await;
-        let empty = read_blob(&storage, &references(&[("f.bin", 5, 0)]))
+        let empty = read_blob(&storage, &references(&[("f.bin", 5, 0)]), JAVA_DEFAULTS)
             .await
             .unwrap();
         assert_eq!(empty.value(0), b"");
@@ -630,7 +666,7 @@ mod tests {
             ("f.bin", 30, 10),
         ]);
         RESOLVED.with(|n| n.set(0));
-        let bytes = read_blob(&storage, &column).await.unwrap();
+        let bytes = read_blob(&storage, &column, JAVA_DEFAULTS).await.unwrap();
         assert_eq!(
             RESOLVED.with(|n| n.get()),
             2,
@@ -643,11 +679,79 @@ mod tests {
         assert_eq!(counts.gets(), 1);
     }
 
+    /// The table's `hoodie.blob.batching.max.gap.bytes` and
+    /// `hoodie.blob.batching.lookahead.size` decide which ranges of a file share
+    /// one request: three ranges 10 bytes apart are one request at the
+    /// defaults, at a gap of 10 and at a lookahead of 3, and more below them.
+    /// Values Java refuses fail the read.
+    #[tokio::test]
+    async fn the_configured_batching_decides_which_ranges_share_a_request() {
+        use crate::storage::counting::CountingObjectStore;
+        use crate::table::TableBuilder;
+        let path = hudi_test::blob::blob_table_path("blob_cow");
+        let file = ".hoodie_blobs/container.bin";
+        let column = references(&[(file, 0, 10), (file, 20, 10), (file, 40, 10)]);
+        let expected: Vec<Vec<u8>> = [0, 20, 40]
+            .into_iter()
+            .map(|offset| hudi_test::blob::container_bytes(offset, 10))
+            .collect();
+        let gap = HudiReadConfig::BlobBatchingMaxGapBytes.as_ref();
+        let lookahead = HudiReadConfig::BlobBatchingLookaheadSize.as_ref();
+        let table = |options: Vec<(&'static str, &'static str)>| {
+            let path = path.clone();
+            async move {
+                let (store, counts) =
+                    CountingObjectStore::new(Arc::new(object_store::local::LocalFileSystem::new()));
+                let table = TableBuilder::from_base_uri(path.to_str().unwrap())
+                    .with_object_store(store)
+                    .with_hudi_options(options)
+                    .build()
+                    .await
+                    .unwrap();
+                (table, counts)
+            }
+        };
+        for (options, gets) in [
+            (vec![], 1),
+            (vec![(gap, "10")], 1),
+            (vec![(gap, "9")], 3),
+            (vec![(gap, "0")], 3),
+            (vec![(lookahead, "3")], 1),
+            (vec![(lookahead, "2")], 2),
+            (vec![(lookahead, "1")], 3),
+        ] {
+            let (table, counts) = table(options.clone()).await;
+            let bytes = table.read_blob(&column).await.unwrap();
+            let actual: Vec<Vec<u8>> = bytes.iter().map(|b| b.unwrap().to_vec()).collect();
+            assert_eq!(actual, expected, "{options:?}");
+            assert_eq!(
+                counts.requests_to("container.bin"),
+                (0, gets),
+                "{options:?}"
+            );
+        }
+
+        for (key, value) in [
+            (gap, "4k"),
+            (gap, "2147483648"),
+            (gap, "4294967296"),
+            (gap, "-1"),
+            (lookahead, "0"),
+        ] {
+            let (table, _) = table(vec![(key, value)]).await;
+            let error = table.read_blob(&column).await.unwrap_err().to_string();
+            assert!(error.contains(key), "{key}={value}: {error}");
+        }
+    }
+
     #[tokio::test]
     async fn a_range_past_the_end_fails_instead_of_panicking() {
         let (storage, _) = memory_storage().await;
         let column = references(&[("f.bin", 50, 10), ("f.bin", 150, 10)]);
-        let error = read_blob(&storage, &column).await.unwrap_err().to_string();
+        let error = read_blob(&storage, &column, JAVA_DEFAULTS)
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("f.bin"), "{error}");
     }
 
@@ -666,6 +770,6 @@ mod tests {
         fields[2] = Field::new("reference", reference.data_type().clone(), true);
         columns[2] = Arc::new(reference);
         let column = StructArray::new(fields.into(), columns, nulls);
-        assert!(read_blob(&storage, &column).await.is_err());
+        assert!(read_blob(&storage, &column, JAVA_DEFAULTS).await.is_err());
     }
 }

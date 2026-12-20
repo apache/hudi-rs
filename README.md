@@ -752,6 +752,8 @@ silently redirect every later read.
 | `hoodie.read.scan.max.memory.size`                              | unset         | table or read | Total bytes a whole scan may use for concurrent slice reads; when set, the concurrency is derived from it. Reaching the limit lowers throughput, it never fails the read. |
 | `hoodie.read.input.partitions`                                  | `0`           | table or read | How many partitions the DataFusion table provider buckets the file slices into. `0` defers to DataFusion's `target_partitions`. On the parquet-source path (copy-on-write, read-optimized merge-on-read) DataFusion may split a bucket further once it exceeds `datafusion.optimizer.repartition_file_min_size`, unless `datafusion.optimizer.repartition_file_scans` is off. |
 | `hoodie.merge.use.record.positions`                             | `false`       | table or read | Match a log record to the base row it updates by position rather than by record key. Honored by reader version 2 only; a log block written without positions is merged by key regardless. |
+| `hoodie.blob.batching.max.gap.bytes`                            | `4096`        | table         | `read_blob` reads the ranges of one file that are at most this many bytes apart with one request. |
+| `hoodie.blob.batching.lookahead.size`                           | `50`          | table         | The most ranges of one file `read_blob` reads with one request. |
 
 A table whose `hoodie.record.merge.mode` is `CUSTOM` needs a merger for its payload class. When
 neither reader has one, the read fails rather than returning wrong rows; set
