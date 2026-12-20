@@ -1,0 +1,387 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+//! DataFusion `INSERT INTO` and `INSERT OVERWRITE` on Hudi tables.
+
+use std::sync::Arc;
+
+use arrow_array::{ArrayRef, Int32Array, Int64Array, RecordBatch, StringArray, UInt64Array};
+use arrow_schema::{DataType, Field, Schema};
+use datafusion::dataframe::DataFrameWriteOptions;
+use datafusion::logical_expr::dml::InsertOp;
+use datafusion::prelude::SessionContext;
+use hudi_core::config::table::TableTypeValue;
+use hudi_core::table::{ReadOptions, Table};
+use hudi_datafusion::HudiDataSource;
+use hudi_test::util::str_values;
+
+/// Creates a table keyed by `id`, partitioned by `city` when `partitioned`,
+/// holding `a|sf|1` and `b|nyc|2`.
+async fn create_table(base_uri: &str, table_type: TableTypeValue, partitioned: bool) {
+    let mut builder = Table::create(base_uri)
+        .with_table_name("t")
+        .with_table_type(table_type)
+        .with_record_key_fields(["id"]);
+    if partitioned {
+        builder = builder.with_partition_fields(["city"]);
+    }
+    let mut table = builder.create().await.unwrap();
+    table
+        .append([batch(&[("a", "sf", 1), ("b", "nyc", 2)])])
+        .await
+        .unwrap();
+}
+
+fn batch(rows: &[(&str, &str, i64)]) -> RecordBatch {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Utf8, false),
+        Field::new("city", DataType::Utf8, false),
+        Field::new("seq", DataType::Int64, false),
+    ]));
+    let columns: Vec<ArrayRef> = vec![
+        Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.0))),
+        Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.1))),
+        Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.2))),
+    ];
+    RecordBatch::try_new(schema, columns).unwrap()
+}
+
+/// A session with a provider for `base_uri` registered as `t`.
+async fn session(base_uri: &str) -> SessionContext {
+    let ctx = SessionContext::new();
+    let provider = HudiDataSource::new(base_uri).await.unwrap();
+    ctx.register_table("t", Arc::new(provider)).unwrap();
+    ctx
+}
+
+/// Every row of `t` as `id|city|seq`, ordered by `id` and `seq`.
+async fn rows(ctx: &SessionContext) -> Vec<String> {
+    let batches = ctx
+        .sql("SELECT id, city, CAST(seq AS VARCHAR) AS seq_text FROM t ORDER BY id, seq")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let mut rows = Vec::new();
+    for batch in &batches {
+        let columns: Vec<Vec<&str>> = batch.columns().iter().map(|c| str_values(c)).collect();
+        rows.extend((0..batch.num_rows()).map(|i| {
+            columns
+                .iter()
+                .map(|column| column[i])
+                .collect::<Vec<_>>()
+                .join("|")
+        }));
+    }
+    rows
+}
+
+/// The row count an `INSERT` statement reports.
+async fn insert(ctx: &SessionContext, sql: &str) -> u64 {
+    let batches = ctx.sql(sql).await.unwrap().collect().await.unwrap();
+    assert_eq!(batches.len(), 1, "{sql}");
+    let count = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<UInt64Array>()
+        .unwrap();
+    count.value(0)
+}
+
+async fn latest_commit(base_uri: &str) -> String {
+    Table::new(base_uri)
+        .await
+        .unwrap()
+        .timeline
+        .get_latest_commit_timestamp()
+        .unwrap()
+}
+
+/// `INSERT INTO ... VALUES`, `INSERT INTO ... SELECT` from the table itself,
+/// and an insert of a key the table already holds, which adds a second row as
+/// an append does rather than replacing the first, read back through the
+/// provider that ran them (whose earlier scan cached the table's file slices),
+/// through a clone of it, and through a provider opened afterwards.
+async fn assert_insert_into_reads_back(table_type: TableTypeValue, partitioned: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let base_uri = dir.path().to_str().unwrap();
+    create_table(base_uri, table_type, partitioned).await;
+    let provider = HudiDataSource::new(base_uri).await.unwrap();
+    let ctx = SessionContext::new();
+    ctx.register_table("t", Arc::new(provider.clone())).unwrap();
+    assert_eq!(rows(&ctx).await, ["a|sf|1", "b|nyc|2"]);
+
+    let sql = "INSERT INTO t (id, city, seq) VALUES ('c', 'sf', 3), ('d', 'la', 4)";
+    assert_eq!(insert(&ctx, sql).await, 2);
+    let sql = "INSERT INTO t (id, city, seq) SELECT concat(id, 'x'), city, seq * 10 FROM t WHERE id = 'a'";
+    assert_eq!(insert(&ctx, sql).await, 1);
+    let sql = "INSERT INTO t (id, city, seq) VALUES ('a', 'sf', 9)";
+    assert_eq!(insert(&ctx, sql).await, 1);
+
+    let expected = [
+        "a|sf|1", "a|sf|9", "ax|sf|10", "b|nyc|2", "c|sf|3", "d|la|4",
+    ];
+    assert_eq!(rows(&ctx).await, expected);
+    let clone_ctx = SessionContext::new();
+    clone_ctx.register_table("t", Arc::new(provider)).unwrap();
+    assert_eq!(rows(&clone_ctx).await, expected);
+    assert_eq!(rows(&session(base_uri).await).await, expected);
+}
+
+#[tokio::test]
+async fn insert_into_values_and_select_cow_partitioned() {
+    assert_insert_into_reads_back(TableTypeValue::CopyOnWrite, true).await;
+}
+
+#[tokio::test]
+async fn insert_into_values_and_select_cow_unpartitioned() {
+    assert_insert_into_reads_back(TableTypeValue::CopyOnWrite, false).await;
+}
+
+#[tokio::test]
+async fn insert_into_values_and_select_mor_partitioned() {
+    assert_insert_into_reads_back(TableTypeValue::MergeOnRead, true).await;
+}
+
+#[tokio::test]
+async fn insert_into_values_and_select_mor_unpartitioned() {
+    assert_insert_into_reads_back(TableTypeValue::MergeOnRead, false).await;
+}
+
+/// `INSERT OVERWRITE` without a partition clause replaces the whole table, as
+/// Hudi Spark SQL does by default, so partitions absent from the input are
+/// emptied too.
+#[tokio::test]
+async fn insert_overwrite_replaces_every_partition() {
+    let dir = tempfile::tempdir().unwrap();
+    let base_uri = dir.path().to_str().unwrap();
+    create_table(base_uri, TableTypeValue::CopyOnWrite, true).await;
+    let ctx = session(base_uri).await;
+    assert_eq!(rows(&ctx).await, ["a|sf|1", "b|nyc|2"]);
+
+    let sql = "INSERT OVERWRITE t (id, city, seq) VALUES ('e', 'sf', 5), ('f', 'la', 6)";
+    assert_eq!(insert(&ctx, sql).await, 2);
+
+    assert_eq!(rows(&ctx).await, ["e|sf|5", "f|la|6"]);
+    assert_eq!(rows(&session(base_uri).await).await, ["e|sf|5", "f|la|6"]);
+}
+
+#[tokio::test]
+async fn insert_overwrite_replaces_an_unpartitioned_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let base_uri = dir.path().to_str().unwrap();
+    create_table(base_uri, TableTypeValue::MergeOnRead, false).await;
+    let ctx = session(base_uri).await;
+    assert_eq!(rows(&ctx).await, ["a|sf|1", "b|nyc|2"]);
+
+    let sql = "INSERT OVERWRITE t (id, city, seq) SELECT id, city, seq + 100 FROM t WHERE id = 'b'";
+    assert_eq!(insert(&ctx, sql).await, 1);
+
+    assert_eq!(rows(&ctx).await, ["b|nyc|102"]);
+    assert_eq!(rows(&session(base_uri).await).await, ["b|nyc|102"]);
+}
+
+/// A `DataFrame` written with only the data columns, as `Utf8` and `Int32`
+/// where the provider declares `Utf8View` and `Int64`.
+#[tokio::test]
+async fn insert_data_columns_through_write_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let base_uri = dir.path().to_str().unwrap();
+    create_table(base_uri, TableTypeValue::CopyOnWrite, true).await;
+    let ctx = session(base_uri).await;
+    let input = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Utf8, false),
+            Field::new("city", DataType::Utf8, false),
+            Field::new("seq", DataType::Int32, false),
+        ])),
+        vec![
+            Arc::new(StringArray::from(vec!["g"])),
+            Arc::new(StringArray::from(vec!["nyc"])),
+            Arc::new(Int32Array::from(vec![7])),
+        ],
+    )
+    .unwrap();
+
+    let written = ctx
+        .read_batch(input)
+        .unwrap()
+        .write_table("t", DataFrameWriteOptions::new())
+        .await
+        .unwrap();
+
+    let count = written[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<UInt64Array>()
+        .unwrap();
+    assert_eq!(count.value(0), 1);
+    assert_eq!(rows(&ctx).await, ["a|sf|1", "b|nyc|2", "g|nyc|7"]);
+}
+
+/// The error a `DataFrame` write of `input` with `insert_op` fails with,
+/// after checking that it committed nothing.
+async fn rejected_write(base_uri: &str, input: RecordBatch, insert_op: InsertOp) -> String {
+    let before = latest_commit(base_uri).await;
+    let ctx = session(base_uri).await;
+    let options = DataFrameWriteOptions::new().with_insert_operation(insert_op);
+    let error = ctx
+        .read_batch(input)
+        .unwrap()
+        .write_table("t", options)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert_eq!(latest_commit(base_uri).await, before, "{error}");
+    assert_eq!(rows(&ctx).await, ["a|sf|1", "b|nyc|2"], "{error}");
+    error
+}
+
+#[tokio::test]
+async fn insert_replace_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let base_uri = dir.path().to_str().unwrap();
+    create_table(base_uri, TableTypeValue::CopyOnWrite, true).await;
+
+    let error = rejected_write(base_uri, batch(&[("h", "sf", 8)]), InsertOp::Replace).await;
+
+    assert!(
+        error.contains("REPLACE INTO is not supported for Hudi tables"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn insert_rejects_a_mismatched_schema() {
+    let dir = tempfile::tempdir().unwrap();
+    let base_uri = dir.path().to_str().unwrap();
+    create_table(base_uri, TableTypeValue::CopyOnWrite, true).await;
+    let renamed = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Utf8, false),
+            Field::new("town", DataType::Utf8, false),
+            Field::new("seq", DataType::Int64, false),
+        ])),
+        batch(&[("h", "sf", 8)]).columns().to_vec(),
+    )
+    .unwrap();
+    let missing = batch(&[("h", "sf", 8)]).project(&[0, 1]).unwrap();
+
+    let error = rejected_write(base_uri, renamed, InsertOp::Append).await;
+    assert!(
+        error.contains("Expected table field 'city'") && error.contains("got 'town'"),
+        "{error}"
+    );
+    let error = rejected_write(base_uri, missing, InsertOp::Append).await;
+    assert!(
+        error.contains("Expected table schema length: 3, got: 2"),
+        "{error}"
+    );
+}
+
+/// An insert of no rows reports zero and commits nothing; an overwrite with
+/// no rows fails rather than leaving the table as it was.
+#[tokio::test]
+async fn insert_of_no_rows_commits_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let base_uri = dir.path().to_str().unwrap();
+    create_table(base_uri, TableTypeValue::CopyOnWrite, true).await;
+    let before = latest_commit(base_uri).await;
+    let ctx = session(base_uri).await;
+
+    let sql = "INSERT INTO t (id, city, seq) SELECT id, city, seq FROM t WHERE seq < 0";
+    assert_eq!(insert(&ctx, sql).await, 0);
+    let sql = "INSERT OVERWRITE t (id, city, seq) SELECT id, city, seq FROM t WHERE seq < 0";
+    let error = ctx
+        .sql(sql)
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap_err()
+        .to_string();
+
+    assert!(
+        error.contains("INSERT OVERWRITE of a Hudi table needs at least one row"),
+        "{error}"
+    );
+    assert_eq!(latest_commit(base_uri).await, before);
+    assert_eq!(rows(&ctx).await, ["a|sf|1", "b|nyc|2"]);
+}
+
+/// `INSERT INTO t SELECT * FROM t` carries the meta columns of the rows it
+/// reads, which the writer replaces with its own.
+#[tokio::test]
+async fn insert_into_select_star_from_the_table_itself() {
+    let dir = tempfile::tempdir().unwrap();
+    let base_uri = dir.path().to_str().unwrap();
+    create_table(base_uri, TableTypeValue::CopyOnWrite, true).await;
+    let before = latest_commit(base_uri).await;
+    let ctx = session(base_uri).await;
+
+    assert_eq!(insert(&ctx, "INSERT INTO t SELECT * FROM t").await, 2);
+
+    let expected = ["a|sf|1", "a|sf|1", "b|nyc|2", "b|nyc|2"];
+    assert_eq!(rows(&ctx).await, expected);
+    let sql = format!("SELECT count(*) FROM t WHERE _hoodie_commit_time > '{before}'");
+    let batches = ctx.sql(&sql).await.unwrap().collect().await.unwrap();
+    let newer = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+    assert_eq!(newer.value(0), 2);
+}
+
+/// Separate providers for one table, inserting at the same time, write one
+/// after the other: neither write's eager rollback of pending instants
+/// removes the files of the other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_inserts_through_separate_providers_all_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let base_uri = dir.path().to_str().unwrap();
+    create_table(base_uri, TableTypeValue::CopyOnWrite, true).await;
+    let mut expected = vec!["a|sf|1".to_string(), "b|nyc|2".to_string()];
+    let mut tasks = Vec::new();
+    for seq in 10..16 {
+        let ctx = session(base_uri).await;
+        let city = if seq % 2 == 0 { "sf" } else { "la" };
+        expected.push(format!("k{seq}|{city}|{seq}"));
+        let sql = format!("INSERT INTO t (id, city, seq) VALUES ('k{seq}', '{city}', {seq})");
+        tasks.push(tokio::spawn(async move { insert(&ctx, &sql).await }));
+    }
+
+    for task in tasks {
+        assert_eq!(task.await.unwrap(), 1);
+    }
+
+    let table = Table::new(base_uri).await.unwrap();
+    let slices = table.get_file_slices(&ReadOptions::new()).await.unwrap();
+    assert_eq!(slices.len(), expected.len());
+    for slice in &slices {
+        let path = slice.base_file_relative_path().unwrap().unwrap();
+        assert!(
+            dir.path().join(&path).exists(),
+            "{path} is planned but missing"
+        );
+    }
+    expected.sort();
+    assert_eq!(rows(&session(base_uri).await).await, expected);
+}
