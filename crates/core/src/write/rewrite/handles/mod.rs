@@ -710,6 +710,13 @@ impl AppendHandle {
         &self.staged.path
     }
 
+    /// Create the CREATE marker for [`Self::path`], as Java's log writers do
+    /// with `WriteMarkers#createLogMarkerIfNotExists`. Await the returned
+    /// future before the first [`Self::write`].
+    pub fn create_marker(&self) -> impl Future<Output = Result<()>> + Send + 'static {
+        self.staged.create_marker(MarkerIoType::Create)
+    }
+
     /// Whether the buffered Arrow data is below the configured log size limit.
     pub fn can_write(&self) -> bool {
         self.batches.is_some() && self.estimated_size < self.staged.limit

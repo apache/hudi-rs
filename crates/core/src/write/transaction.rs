@@ -17,7 +17,7 @@
  * under the License.
  */
 //! Commits of files staged with the write handles, for a caller that owns the
-//! instant: start, commit, and recommit after a restart. See
+//! instant: start, commit, recommit after a restart, and roll back. See
 //! `docs/writer-spec.md`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -28,9 +28,9 @@ use super::append::{generate_instant_time, is_layout_two, timeline_dir};
 use super::markers;
 use super::rollback::{PendingInstant, timeline_listing};
 use super::{
-    MetadataTableUpdates, WriteResult, WriteStatus, commit_metadata_bytes, complete_updated_write,
-    ensure_partition_metadata, inflight_commit_metadata_bytes, stats_by_partition, table_version,
-    update_metadata_table, write_task_parallelism,
+    MetadataTableUpdates, WriteResult, WriteStatus, commit_metadata_bytes_with_extra,
+    complete_updated_write, ensure_partition_metadata, inflight_commit_metadata_bytes,
+    stats_by_partition, table_version, update_metadata_table, write_task_parallelism,
 };
 use crate::Result;
 use crate::error::CoreError;
@@ -42,6 +42,32 @@ use crate::storage::Storage;
 use crate::storage::file_metadata::FileMetadata;
 use crate::table::Table;
 use crate::timeline::instant::{Action, Instant, State};
+
+use super::WriteOperationType;
+
+/// Options for [`Table::commit`](crate::table::Table::commit) and
+/// [`Table::recommit`](crate::table::Table::recommit).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CommitOptions {
+    /// Entries for the commit metadata's `extraMetadata`, such as an engine's
+    /// checkpoint. The commit's `schema` entry is always the schema passed to
+    /// the commit, as Java's `CommitUtils#buildMetadata` sets it last.
+    pub extra_metadata: HashMap<String, String>,
+}
+
+impl CommitOptions {
+    /// Options with no extra metadata.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Add one `extraMetadata` entry.
+    pub fn with_extra_metadata(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.extra_metadata.insert(key.into(), value.into());
+        self
+    }
+}
 
 /// Refused before any side effect: the commit derives no record keys or
 /// column ranges, so a table whose metadata table indexes them would go stale.
@@ -74,8 +100,14 @@ fn ensure_supported(table: &Table) -> Result<()> {
 
 /// Java `BaseHoodieWriteClient#startCommit` without its eager rollback: the
 /// caller may keep earlier instants open and complete them later.
-pub(crate) async fn start_commit(table: &Table) -> Result<String> {
+pub(crate) async fn start_commit(table: &Table, operation: WriteOperationType) -> Result<String> {
     ensure_supported(table)?;
+    if operation.is_replace() {
+        return Err(CoreError::Unsupported(format!(
+            "staged commits do not support the {} operation",
+            operation.as_ref()
+        )));
+    }
     let storage = table.file_system_view.storage.clone();
     let lock = super::lock::lock_provider_for(table);
     let _locked = lock.lock().await?;
@@ -84,9 +116,9 @@ pub(crate) async fn start_commit(table: &Table) -> Result<String> {
     let requested = format!("{timeline}/{instant}.{}.requested", Action::Commit.as_ref());
     let inflight = format!("{timeline}/{instant}.inflight");
     storage.put_file_if_absent(&requested, Vec::new()).await?;
-    // Java's `HoodieCommitMetadata` defaults to operation type UNKNOWN until
-    // the commit sets it.
-    let inflight_bytes = inflight_commit_metadata_bytes("UNKNOWN", is_layout_two(table))?;
+    // The commit reads the operation back from here, so a recommit after a
+    // restart needs only the instant.
+    let inflight_bytes = inflight_commit_metadata_bytes(operation.as_ref(), is_layout_two(table))?;
     if let Err(error) = storage.put_file_if_absent(&inflight, inflight_bytes).await {
         // A requested-only instant is not listed as pending, yet holds back
         // archival until a write verb rolls it back.
@@ -169,6 +201,7 @@ pub(crate) async fn commit(
     instant: &str,
     statuses: Vec<WriteStatus>,
     schema: &arrow_schema::Schema,
+    options: &CommitOptions,
     recommit: bool,
 ) -> Result<WriteResult> {
     ensure_supported(table)?;
@@ -179,16 +212,12 @@ pub(crate) async fn commit(
         .filter_map(|stat| stat.path.as_deref())
         .collect();
     let parallelism = write_task_parallelism(table);
-    let operation = if stats.iter().all(|stat| stat.prev_base_file.is_none()) {
-        "INSERT"
-    } else {
-        "UPSERT"
-    };
     let bytes;
     let metadata_commit_fenced = {
         let lock = super::lock::lock_provider_for(table);
         let locked = lock.lock().await?;
-        match commit_state(&timeline_files(table).await?, instant) {
+        let files = timeline_files(table).await?;
+        match commit_state(&files, instant) {
             CommitState::Completed(completion) if recommit => {
                 drop(locked);
                 markers::delete_marker_dir(storage.as_ref(), instant).await;
@@ -196,12 +225,23 @@ pub(crate) async fn commit(
             }
             state => ensure_inflight(&state, instant)?,
         }
-        bytes = commit_metadata_bytes(
+        // A rollback that failed partway may have deleted the files already.
+        if super::rollback::pending_rollback_targets(table, timeline_listing(&files))
+            .await?
+            .contains(instant)
+        {
+            return Err(CoreError::Write(format!(
+                "cannot commit {instant}: a pending rollback targets it; complete it with rollback"
+            )));
+        }
+        let operation = started_operation(table, instant).await?;
+        bytes = commit_metadata_bytes_with_extra(
             table,
-            operation,
+            operation.as_ref(),
             stats_by_partition(stats.clone()),
             None,
             schema,
+            &options.extra_metadata,
         )?;
         if recommit {
             ensure_files_exist(storage.as_ref(), &paths, parallelism).await?;
@@ -256,6 +296,42 @@ pub(crate) async fn commit(
         completion_time: completed.completion_time,
         ..result
     })
+}
+
+/// The operation [`start_commit`] recorded in the inflight file of `instant`.
+/// An empty or unreadable file, as some writers leave, records none.
+async fn started_operation(table: &Table, instant: &str) -> Result<WriteOperationType> {
+    let path = format!("{}/{instant}.inflight", timeline_dir(table));
+    let bytes = table.file_system_view.storage.get_file_data(&path).await?;
+    let metadata = if is_layout_two(table) {
+        HoodieCommitMetadata::from_avro_bytes(&bytes).ok()
+    } else {
+        HoodieCommitMetadata::from_json_bytes(&bytes).ok()
+    };
+    match metadata.and_then(|metadata| metadata.operation_type) {
+        Some(operation) if operation != "UNKNOWN" => operation.parse(),
+        _ => Err(CoreError::Write(format!(
+            "cannot commit {instant}: its inflight file records no write operation"
+        ))),
+    }
+}
+
+/// Java `BaseHoodieWriteClient#rollback` for a pending write instant: deletes
+/// the files its markers name and its metadata table writes, then completes a
+/// rollback instant. A rollback that a crash left pending on `instant` is
+/// resumed. Under the table lock, so a commit of the same instant on this
+/// process cannot interleave; the lock is in-process, so the writer that
+/// started the instant must have stopped.
+pub(crate) async fn rollback(table: &Table, instant: &str) -> Result<bool> {
+    let lock = super::lock::lock_provider_for(table);
+    let _locked = lock.lock().await?;
+    let files = timeline_files(table).await?;
+    if let CommitState::Completed(_) = commit_state(&files, instant) {
+        return Err(CoreError::Write(format!(
+            "cannot roll back {instant}: it is already completed"
+        )));
+    }
+    super::rollback::rollback_pending_write(table, &files, instant).await
 }
 
 /// Java `HoodieBackedTableMetadataWriter` on a retried commit: whatever an

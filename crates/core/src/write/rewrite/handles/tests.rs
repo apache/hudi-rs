@@ -583,3 +583,22 @@ async fn test_invalid_input_cannot_publish_an_earlier_valid_batch() -> Result<()
     }
     Ok(())
 }
+
+/// An append handle stores a CREATE marker for its log file before it writes,
+/// as Java's log writers do.
+#[tokio::test]
+async fn test_append_create_marker_marks_log_file_as_create() -> Result<()> {
+    let store = Arc::new(InMemory::new());
+    let handle = group(AppendHandle::builder(URI), &store)
+        .with_instant_time(FIRST)
+        .with_log_version(1)
+        .with_resolved_options(MOR)
+        .build()?;
+    handle.create_marker().await?;
+    let marker = Path::from(format!(
+        "table/.hoodie/.temp/{FIRST}/{}.marker.CREATE",
+        handle.path()
+    ));
+    assert!(store.head(&marker).await.is_ok(), "missing {marker}");
+    Ok(())
+}

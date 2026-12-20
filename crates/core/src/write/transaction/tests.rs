@@ -28,7 +28,7 @@ use crate::config::table::TableTypeValue;
 use crate::metadata::commit::HoodieCommitMetadata;
 use crate::storage::fault::{BeforeRequestStore, FaultyPutStore, PutFault};
 use crate::table::{ReadOptions, Table};
-use crate::write::{CreateHandle, MergeHandle, WriteStatus};
+use crate::write::{CommitOptions, CreateHandle, MergeHandle, WriteOperationType, WriteStatus};
 
 fn schema() -> SchemaRef {
     Arc::new(Schema::new(vec![
@@ -236,11 +236,14 @@ fn set_store(table: &mut Table, store: Arc<dyn object_store::ObjectStore>) {
 
 /// Commits one base file with `a` and `b` in `city=sf`, returning its path.
 async fn commit_base(table: &mut Table) -> String {
-    let instant = table.start_commit().await.unwrap();
+    let instant = table
+        .start_commit(WriteOperationType::Upsert)
+        .await
+        .unwrap();
     let status = stage(table, &instant, "sf", "group-0", &[("a", 1), ("b", 2)]).await;
     let base = path(&status);
     table
-        .commit(&instant, vec![status], &schema())
+        .commit(&instant, vec![status], &schema(), &CommitOptions::default())
         .await
         .unwrap();
     base
@@ -254,8 +257,14 @@ async fn test_commit_two_open_instants_readable_without_markers() {
     for metadata in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let mut table = create_table(dir.path(), metadata).await;
-        let first = table.start_commit().await.unwrap();
-        let second = table.start_commit().await.unwrap();
+        let first = table
+            .start_commit(WriteOperationType::Insert)
+            .await
+            .unwrap();
+        let second = table
+            .start_commit(WriteOperationType::Upsert)
+            .await
+            .unwrap();
         assert_eq!(
             table.pending_commits().await.unwrap(),
             [first.as_str(), second.as_str()]
@@ -265,7 +274,10 @@ async fn test_commit_two_open_instants_readable_without_markers() {
             stage(&table, &first, "sf", "group-0", &[("a", 1), ("b", 2)]).await,
             stage(&table, &first, "nyc", "group-1", &[("c", 3)]).await,
         ];
-        let result = table.commit(&first, statuses, &schema()).await.unwrap();
+        let result = table
+            .commit(&first, statuses, &schema(), &CommitOptions::default())
+            .await
+            .unwrap();
         assert_eq!(result.requested_time.as_deref(), Some(first.as_str()));
         assert!(result.completion_time.is_some());
         assert_eq!((result.num_writes, result.num_inserts), (3, 3));
@@ -279,7 +291,10 @@ async fn test_commit_two_open_instants_readable_without_markers() {
         assert_eq!(table.pending_commits().await.unwrap(), [second.as_str()]);
 
         let statuses = vec![stage(&table, &second, "sf", "group-2", &[("d", 4)]).await];
-        table.commit(&second, statuses, &schema()).await.unwrap();
+        table
+            .commit(&second, statuses, &schema(), &CommitOptions::default())
+            .await
+            .unwrap();
         assert_eq!(
             rows(dir.path()).await,
             expected(&[("a", 1), ("b", 2), ("c", 3), ("d", 4)]),
@@ -295,14 +310,20 @@ async fn test_commit_two_open_instants_readable_without_markers() {
 async fn test_commit_marked_file_without_status_deleted() {
     let dir = tempfile::tempdir().unwrap();
     let mut table = create_table(dir.path(), false).await;
-    let instant = table.start_commit().await.unwrap();
+    let instant = table
+        .start_commit(WriteOperationType::Upsert)
+        .await
+        .unwrap();
     let kept = stage(&table, &instant, "sf", "group-0", &[("a", 1)]).await;
     let dropped = dir.path().join(path(
         &stage(&table, &instant, "sf", "group-1", &[("b", 2)]).await,
     ));
     assert!(dropped.exists());
 
-    table.commit(&instant, vec![kept], &schema()).await.unwrap();
+    table
+        .commit(&instant, vec![kept], &schema(), &CommitOptions::default())
+        .await
+        .unwrap();
     assert!(!dropped.exists());
     assert_eq!(rows(dir.path()).await, expected(&[("a", 1)]));
 }
@@ -315,10 +336,13 @@ async fn test_commit_merge_handle_updates_rows_as_upsert() {
         let dir = tempfile::tempdir().unwrap();
         let mut table = create_table(dir.path(), metadata).await;
         let base = commit_base(&mut table).await;
-        let instant = table.start_commit().await.unwrap();
+        let instant = table
+            .start_commit(WriteOperationType::Upsert)
+            .await
+            .unwrap();
         let status = merge(&table, &instant, "sf", &base, &[("a", 10), ("c", 3)]).await;
         let result = table
-            .commit(&instant, vec![status], &schema())
+            .commit(&instant, vec![status], &schema(), &CommitOptions::default())
             .await
             .unwrap();
         assert_eq!((result.num_updates, result.num_inserts), (1, 1));
@@ -346,14 +370,22 @@ async fn test_commit_two_merge_flushes_keeps_last_file() {
         let dir = tempfile::tempdir().unwrap();
         let mut table = create_table(dir.path(), metadata).await;
         let base = commit_base(&mut table).await;
-        let instant = table.start_commit().await.unwrap();
+        let instant = table
+            .start_commit(WriteOperationType::Upsert)
+            .await
+            .unwrap();
         let first = merge(&table, &instant, "sf", &base, &[("a", 10)]).await;
         let second = merge(&table, &instant, "sf", &path(&first), &[("b", 20)]).await;
         let (first_path, second_path) = (path(&first), path(&second));
         assert_ne!(first_path, second_path);
 
         let result = table
-            .commit(&instant, vec![first, second], &schema())
+            .commit(
+                &instant,
+                vec![first, second],
+                &schema(),
+                &CommitOptions::default(),
+            )
             .await
             .unwrap();
         assert_eq!((result.num_inserts, result.num_updates), (0, 2), "{ctx}");
@@ -396,7 +428,10 @@ async fn test_commit_unchained_statuses_fails_and_keeps_files() {
     let dir = tempfile::tempdir().unwrap();
     let mut table = create_table(dir.path(), false).await;
     let base = commit_base(&mut table).await;
-    let instant = table.start_commit().await.unwrap();
+    let instant = table
+        .start_commit(WriteOperationType::Upsert)
+        .await
+        .unwrap();
     let first = merge(&table, &instant, "sf", &base, &[("a", 10)]).await;
     let second = merge(&table, &instant, "sf", &path(&first), &[("b", 20)]).await;
     let sibling = merge_with_token(&table, &instant, "sf", &base, "0-2-0", &[("b", 30)]).await;
@@ -407,7 +442,7 @@ async fn test_commit_unchained_statuses_fails_and_keeps_files() {
     ];
     for statuses in unchained {
         let error = table
-            .commit(&instant, statuses, &schema())
+            .commit(&instant, statuses, &schema(), &CommitOptions::default())
             .await
             .unwrap_err();
         assert!(error.to_string().contains("flush order"), "{error}");
@@ -417,7 +452,12 @@ async fn test_commit_unchained_statuses_fails_and_keeps_files() {
     }
     assert_eq!(table.pending_commits().await.unwrap(), [instant.as_str()]);
     table
-        .commit(&instant, vec![first, second], &schema())
+        .commit(
+            &instant,
+            vec![first, second],
+            &schema(),
+            &CommitOptions::default(),
+        )
         .await
         .unwrap();
     assert_eq!(rows(dir.path()).await, expected(&[("a", 10), ("b", 20)]));
@@ -429,11 +469,22 @@ async fn test_commit_unchained_statuses_fails_and_keeps_files() {
 async fn test_commit_status_of_other_instant_refused() {
     let dir = tempfile::tempdir().unwrap();
     let mut table = create_table(dir.path(), false).await;
-    let instant = table.start_commit().await.unwrap();
-    let other = table.start_commit().await.unwrap();
+    let instant = table
+        .start_commit(WriteOperationType::Upsert)
+        .await
+        .unwrap();
+    let other = table
+        .start_commit(WriteOperationType::Upsert)
+        .await
+        .unwrap();
     let status = stage(&table, &other, "sf", "group-0", &[("a", 1)]).await;
     let error = table
-        .commit(&instant, vec![status.clone()], &schema())
+        .commit(
+            &instant,
+            vec![status.clone()],
+            &schema(),
+            &CommitOptions::default(),
+        )
         .await
         .unwrap_err();
     assert!(error.to_string().contains("another instant"), "{error}");
@@ -455,16 +506,33 @@ async fn test_commit_overlapping_merge_conflicts_stays_inflight() {
         let dir = tempfile::tempdir().unwrap();
         let mut table = create_table(dir.path(), metadata).await;
         let base = commit_base(&mut table).await;
-        let older = table.start_commit().await.unwrap();
-        let first = table.start_commit().await.unwrap();
-        let second = table.start_commit().await.unwrap();
-        let third = table.start_commit().await.unwrap();
+        let older = table
+            .start_commit(WriteOperationType::Upsert)
+            .await
+            .unwrap();
+        let first = table
+            .start_commit(WriteOperationType::Insert)
+            .await
+            .unwrap();
+        let second = table
+            .start_commit(WriteOperationType::Upsert)
+            .await
+            .unwrap();
+        let third = table
+            .start_commit(WriteOperationType::Upsert)
+            .await
+            .unwrap();
         let first_status = merge(&table, &first, "sf", &base, &[("a", 10)]).await;
         let second_status = merge(&table, &second, "sf", &base, &[("b", 20)]).await;
         let third_status = stage(&table, &third, "sf", "group-0", &[("c", 3)]).await;
         let first_name = file_name(&path(&first_status)).to_string();
         table
-            .commit(&first, vec![first_status], &schema())
+            .commit(
+                &first,
+                vec![first_status],
+                &schema(),
+                &CommitOptions::default(),
+            )
             .await
             .unwrap();
         // A merge handle refuses a newer base, so the checkpoint is edited.
@@ -483,7 +551,7 @@ async fn test_commit_overlapping_merge_conflicts_stays_inflight() {
             (&older, older_status, &newer_base),
         ] {
             let error = table
-                .commit(instant, vec![status], &schema())
+                .commit(instant, vec![status], &schema(), &CommitOptions::default())
                 .await
                 .unwrap_err();
             assert!(
@@ -525,10 +593,13 @@ async fn test_commit_insert_only_lists_partition_once() {
         let mut table = create_table(dir.path(), metadata).await;
         let base = commit_base(&mut table).await;
         for (n, key) in ["x1", "x2", "x3"].into_iter().enumerate() {
-            let instant = table.start_commit().await.unwrap();
+            let instant = table
+                .start_commit(WriteOperationType::Upsert)
+                .await
+                .unwrap();
             let status = stage(&table, &instant, "sf", &format!("group-x{n}"), &[(key, 0)]).await;
             table
-                .commit(&instant, vec![status], &schema())
+                .commit(&instant, vec![status], &schema(), &CommitOptions::default())
                 .await
                 .unwrap();
         }
@@ -552,33 +623,58 @@ async fn test_commit_insert_only_lists_partition_once() {
             );
         };
 
-        let first = table.start_commit().await.unwrap();
-        let second = table.start_commit().await.unwrap();
+        let first = table
+            .start_commit(WriteOperationType::Insert)
+            .await
+            .unwrap();
+        let second = table
+            .start_commit(WriteOperationType::Upsert)
+            .await
+            .unwrap();
         let first_status = stage(&table, &first, "sf", "group-new", &[("c", 3)]).await;
         let second_status = stage(&table, &second, "sf", "group-new", &[("d", 4)]).await;
         let from = counts.listed_prefixes().len();
         table
-            .commit(&first, vec![first_status], &schema())
+            .commit(
+                &first,
+                vec![first_status],
+                &schema(),
+                &CommitOptions::default(),
+            )
             .await
             .unwrap();
         assert!(lists_partition(from), "{ctx}");
 
         let from = counts.listed_prefixes().len();
         let error = table
-            .commit(&second, vec![second_status], &schema())
+            .commit(
+                &second,
+                vec![second_status],
+                &schema(),
+                &CommitOptions::default(),
+            )
             .await
             .unwrap_err();
         refused(error, "group-new");
-        let reuse = table.start_commit().await.unwrap();
+        let reuse = table
+            .start_commit(WriteOperationType::Upsert)
+            .await
+            .unwrap();
         let status = stage(&table, &reuse, "sf", "group-0", &[("e", 5)]).await;
         let error = table
-            .commit(&reuse, vec![status], &schema())
+            .commit(&reuse, vec![status], &schema(), &CommitOptions::default())
             .await
             .unwrap_err();
         refused(error, "group-0");
-        let fresh = table.start_commit().await.unwrap();
+        let fresh = table
+            .start_commit(WriteOperationType::Upsert)
+            .await
+            .unwrap();
         let status = stage(&table, &fresh, "sf", "group-fresh", &[("f", 6)]).await;
-        table.commit(&fresh, vec![status], &schema()).await.unwrap();
+        table
+            .commit(&fresh, vec![status], &schema(), &CommitOptions::default())
+            .await
+            .unwrap();
         assert!(!lists_partition(from), "{ctx}");
         assert_eq!(
             rows(dir.path()).await,
@@ -594,11 +690,14 @@ async fn test_commit_insert_only_lists_partition_once() {
             "{ctx}"
         );
 
-        let merged = table.start_commit().await.unwrap();
+        let merged = table
+            .start_commit(WriteOperationType::Upsert)
+            .await
+            .unwrap();
         let status = merge(&table, &merged, "sf", &base, &[("a", 10)]).await;
         let from = counts.listed_prefixes().len();
         table
-            .commit(&merged, vec![status], &schema())
+            .commit(&merged, vec![status], &schema(), &CommitOptions::default())
             .await
             .unwrap();
         assert!(lists_partition(from), "{ctx}");
@@ -613,10 +712,16 @@ async fn test_commit_insert_only_lists_partition_once() {
         .unwrap();
         let mut other = Table::new(dir.path().to_str().unwrap()).await.unwrap();
         other.dynamic_partition_overwrite([rows]).await.unwrap();
-        let last = table.start_commit().await.unwrap();
+        let last = table
+            .start_commit(WriteOperationType::Upsert)
+            .await
+            .unwrap();
         let status = stage(&table, &last, "sf", "group-last", &[("g", 8)]).await;
         let from = counts.listed_prefixes().len();
-        table.commit(&last, vec![status], &schema()).await.unwrap();
+        table
+            .commit(&last, vec![status], &schema(), &CommitOptions::default())
+            .await
+            .unwrap();
         assert!(lists_partition(from), "{ctx}");
     }
 }
@@ -637,24 +742,43 @@ async fn test_commit_reuse_of_file_id_archived_since_listing_refused() {
         let mut table = Table::new_with_options(dir.path().to_str().unwrap(), keep)
             .await
             .unwrap();
-        let first = table.start_commit().await.unwrap();
-        let second = table.start_commit().await.unwrap();
+        let first = table
+            .start_commit(WriteOperationType::Insert)
+            .await
+            .unwrap();
+        let second = table
+            .start_commit(WriteOperationType::Upsert)
+            .await
+            .unwrap();
         let first_status = stage(&table, &first, "sf", "group-f", &[("a", 1)]).await;
         let second_status = stage(&table, &second, "sf", "group-g", &[("b", 2)]).await;
         table
-            .commit(&second, vec![second_status], &schema())
+            .commit(
+                &second,
+                vec![second_status],
+                &schema(),
+                &CommitOptions::default(),
+            )
             .await
             .unwrap();
         table
-            .commit(&first, vec![first_status], &schema())
+            .commit(
+                &first,
+                vec![first_status],
+                &schema(),
+                &CommitOptions::default(),
+            )
             .await
             .unwrap();
         assert!(completed_files(dir.path(), &first).is_empty(), "{ctx}");
 
-        let reuse = table.start_commit().await.unwrap();
+        let reuse = table
+            .start_commit(WriteOperationType::Upsert)
+            .await
+            .unwrap();
         let status = stage(&table, &reuse, "sf", "group-f", &[("c", 3)]).await;
         let error = table
-            .commit(&reuse, vec![status], &schema())
+            .commit(&reuse, vec![status], &schema(), &CommitOptions::default())
             .await
             .unwrap_err()
             .to_string();
@@ -679,18 +803,24 @@ async fn test_commit_unreadable_commit_metadata_lists_again() {
         let ctx = format!("metadata table enabled: {metadata}");
         let dir = tempfile::tempdir().unwrap();
         let mut table = create_table(dir.path(), metadata).await;
-        let instant = table.start_commit().await.unwrap();
+        let instant = table
+            .start_commit(WriteOperationType::Upsert)
+            .await
+            .unwrap();
         let status = stage(&table, &instant, "sf", "group-a", &[("a", 1)]).await;
         table
-            .commit(&instant, vec![status], &schema())
+            .commit(&instant, vec![status], &schema(), &CommitOptions::default())
             .await
             .unwrap();
 
         let mut other = Table::new(dir.path().to_str().unwrap()).await.unwrap();
-        let written = other.start_commit().await.unwrap();
+        let written = other
+            .start_commit(WriteOperationType::Upsert)
+            .await
+            .unwrap();
         let status = stage(&other, &written, "sf", "group-x", &[("x", 2)]).await;
         other
-            .commit(&written, vec![status], &schema())
+            .commit(&written, vec![status], &schema(), &CommitOptions::default())
             .await
             .unwrap();
         let completed = dir
@@ -699,10 +829,13 @@ async fn test_commit_unreadable_commit_metadata_lists_again() {
             .join(&completed_files(dir.path(), &written)[0]);
         std::fs::write(completed, "not avro").unwrap();
 
-        let reuse = table.start_commit().await.unwrap();
+        let reuse = table
+            .start_commit(WriteOperationType::Upsert)
+            .await
+            .unwrap();
         let status = stage(&table, &reuse, "sf", "group-x", &[("y", 3)]).await;
         let error = table
-            .commit(&reuse, vec![status], &schema())
+            .commit(&reuse, vec![status], &schema(), &CommitOptions::default())
             .await
             .unwrap_err()
             .to_string();
@@ -736,10 +869,13 @@ async fn test_commit_merge_into_replaced_file_group_conflicts() {
             .unwrap();
         assert!(dir.path().join(&base).exists(), "{ctx}");
 
-        let instant = table.start_commit().await.unwrap();
+        let instant = table
+            .start_commit(WriteOperationType::Upsert)
+            .await
+            .unwrap();
         let status = merge(&table, &instant, "sf", &base, &[("b", 20)]).await;
         let error = table
-            .commit(&instant, vec![status], &schema())
+            .commit(&instant, vec![status], &schema(), &CommitOptions::default())
             .await
             .unwrap_err();
         assert!(
@@ -767,7 +903,10 @@ async fn test_recommit_repeated_status_counts_once() {
     let dir = tempfile::tempdir().unwrap();
     let mut table = create_table(dir.path(), true).await;
     let base = commit_base(&mut table).await;
-    let instant = table.start_commit().await.unwrap();
+    let instant = table
+        .start_commit(WriteOperationType::Upsert)
+        .await
+        .unwrap();
     let created = stage(&table, &instant, "nyc", "group-1", &[("c", 3)]).await;
     let first = merge(&table, &instant, "sf", &base, &[("a", 10)]).await;
     let second = merge(&table, &instant, "sf", &path(&first), &[("b", 20)]).await;
@@ -777,7 +916,12 @@ async fn test_recommit_repeated_status_counts_once() {
     let different: WriteStatus = serde_json::from_value(different).unwrap();
     let mut table = Table::new(dir.path().to_str().unwrap()).await.unwrap();
     let error = table
-        .recommit(&instant, vec![created.clone(), different], &schema())
+        .recommit(
+            &instant,
+            vec![created.clone(), different],
+            &schema(),
+            &CommitOptions::default(),
+        )
         .await
         .unwrap_err();
     assert!(
@@ -793,7 +937,10 @@ async fn test_recommit_repeated_status_counts_once() {
         second.clone(),
         second,
     ];
-    let result = table.recommit(&instant, statuses, &schema()).await.unwrap();
+    let result = table
+        .recommit(&instant, statuses, &schema(), &CommitOptions::default())
+        .await
+        .unwrap();
     assert_eq!((result.num_inserts, result.num_updates), (1, 2));
     assert_eq!(
         rows(dir.path()).await,
@@ -802,34 +949,49 @@ async fn test_recommit_repeated_status_counts_once() {
     assert!(!dir.path().join(path(&first)).exists());
 }
 
-/// After a conflict with the metadata table on, abandoning the instant by
-/// committing it with no statuses deletes its files and leaves a readable
-/// table with one completed metadata table deltacommit per instant.
+/// After a conflict with the metadata table on, rolling the instant back
+/// deletes its files and leaves a readable table with one completed metadata
+/// table deltacommit for the instant that committed.
 #[tokio::test]
 async fn test_commit_abandon_after_conflict_reads_back() {
     let dir = tempfile::tempdir().unwrap();
     let mut table = create_table(dir.path(), true).await;
     let base = commit_base(&mut table).await;
-    let first = table.start_commit().await.unwrap();
-    let second = table.start_commit().await.unwrap();
+    let first = table
+        .start_commit(WriteOperationType::Upsert)
+        .await
+        .unwrap();
+    let second = table
+        .start_commit(WriteOperationType::Upsert)
+        .await
+        .unwrap();
     let first_status = merge(&table, &first, "sf", &base, &[("a", 10)]).await;
     let second_status = merge(&table, &second, "sf", &base, &[("b", 20)]).await;
     let second_path = path(&second_status);
     table
-        .commit(&first, vec![first_status], &schema())
+        .commit(
+            &first,
+            vec![first_status],
+            &schema(),
+            &CommitOptions::default(),
+        )
         .await
         .unwrap();
     table
-        .commit(&second, vec![second_status], &schema())
+        .commit(
+            &second,
+            vec![second_status],
+            &schema(),
+            &CommitOptions::default(),
+        )
         .await
         .unwrap_err();
 
-    table.commit(&second, Vec::new(), &schema()).await.unwrap();
+    assert!(table.rollback(&second).await.unwrap());
     assert!(!dir.path().join(second_path).exists());
     assert_eq!(rows(dir.path()).await, expected(&[("a", 10), ("b", 2)]));
-    for instant in [&first, &second] {
-        assert_eq!(completed_metadata_commits(dir.path(), instant), 1);
-    }
+    assert_eq!(completed_metadata_commits(dir.path(), &first), 1);
+    assert_eq!(completed_metadata_commits(dir.path(), &second), 0);
 }
 
 /// An instant that another writer rolls back, or another handle completes,
@@ -848,7 +1010,10 @@ async fn test_commit_instant_finished_concurrently_fails() {
         let dir = tempfile::tempdir().unwrap();
         let uri = dir.path().to_str().unwrap().to_string();
         let mut table = create_table(dir.path(), metadata).await;
-        let instant = table.start_commit().await.unwrap();
+        let instant = table
+            .start_commit(WriteOperationType::Upsert)
+            .await
+            .unwrap();
         let statuses = vec![stage(&table, &instant, "sf", "group-0", &[("a", 1)]).await];
 
         let (other_statuses, other_instant) = (statuses.clone(), instant.clone());
@@ -856,7 +1021,12 @@ async fn test_commit_instant_finished_concurrently_fails() {
             let mut other = Table::new(&uri).await.unwrap();
             if finisher == "commit" {
                 other
-                    .commit(&other_instant, other_statuses, &schema())
+                    .commit(
+                        &other_instant,
+                        other_statuses,
+                        &schema(),
+                        &CommitOptions::default(),
+                    )
                     .await
                     .unwrap();
             } else {
@@ -872,7 +1042,7 @@ async fn test_commit_instant_finished_concurrently_fails() {
         set_store(&mut table, store.clone());
 
         let error = table
-            .commit(&instant, statuses, &schema())
+            .commit(&instant, statuses, &schema(), &CommitOptions::default())
             .await
             .unwrap_err();
         assert!(!store.is_armed(), "{ctx}");
@@ -916,7 +1086,10 @@ async fn test_recommit_inflight_instant_completes() {
     let dir = tempfile::tempdir().unwrap();
     let (instant, checkpoint) = {
         let mut table = create_table(dir.path(), false).await;
-        let instant = table.start_commit().await.unwrap();
+        let instant = table
+            .start_commit(WriteOperationType::Upsert)
+            .await
+            .unwrap();
         let kept = vec![
             stage(&table, &instant, "sf", "group-0", &[("a", 1)]).await,
             stage(&table, &instant, "nyc", "group-1", &[("b", 2)]).await,
@@ -928,7 +1101,10 @@ async fn test_recommit_inflight_instant_completes() {
     let mut table = Table::new(dir.path().to_str().unwrap()).await.unwrap();
     assert_eq!(table.pending_commits().await.unwrap(), [instant.as_str()]);
     let statuses: Vec<WriteStatus> = serde_json::from_str(&checkpoint).unwrap();
-    table.recommit(&instant, statuses, &schema()).await.unwrap();
+    table
+        .recommit(&instant, statuses, &schema(), &CommitOptions::default())
+        .await
+        .unwrap();
     assert_eq!(rows(dir.path()).await, expected(&[("a", 1), ("b", 2)]));
     assert_eq!(markers(&table, &instant).await, Vec::<String>::new());
     assert!(table.pending_commits().await.unwrap().is_empty());
@@ -942,7 +1118,10 @@ async fn test_recommit_missing_file_fails_and_stays_inflight() {
         let ctx = format!("metadata table enabled: {metadata}");
         let dir = tempfile::tempdir().unwrap();
         let mut table = create_table(dir.path(), metadata).await;
-        let instant = table.start_commit().await.unwrap();
+        let instant = table
+            .start_commit(WriteOperationType::Upsert)
+            .await
+            .unwrap();
         let kept = stage(&table, &instant, "sf", "group-0", &[("a", 1)]).await;
         let mut missing = serde_json::to_value(&kept).unwrap();
         missing["stat"]["fileId"] = "group-3".into();
@@ -951,7 +1130,12 @@ async fn test_recommit_missing_file_fails_and_stays_inflight() {
 
         let mut table = Table::new(dir.path().to_str().unwrap()).await.unwrap();
         let error = table
-            .recommit(&instant, vec![kept, missing], &schema())
+            .recommit(
+                &instant,
+                vec![kept, missing],
+                &schema(),
+                &CommitOptions::default(),
+            )
             .await
             .unwrap_err();
         assert!(
@@ -979,11 +1163,14 @@ async fn test_recommit_missing_file_fails_and_stays_inflight() {
 async fn test_recommit_completed_instant_only_clears_markers() {
     let dir = tempfile::tempdir().unwrap();
     let mut table = create_table(dir.path(), false).await;
-    let instant = table.start_commit().await.unwrap();
+    let instant = table
+        .start_commit(WriteOperationType::Upsert)
+        .await
+        .unwrap();
     let status = stage(&table, &instant, "sf", "group-0", &[("a", 1)]).await;
     let committed = path(&status);
     table
-        .commit(&instant, vec![status], &schema())
+        .commit(&instant, vec![status], &schema(), &CommitOptions::default())
         .await
         .unwrap();
     create_handle(&table, &instant, "sf", "group-0")
@@ -999,7 +1186,7 @@ async fn test_recommit_completed_instant_only_clears_markers() {
         true,
     )]);
     let result = table
-        .recommit(&instant, Vec::new(), &unusable)
+        .recommit(&instant, Vec::new(), &unusable, &CommitOptions::default())
         .await
         .unwrap();
     assert!(result.completion_time.is_some());
@@ -1046,13 +1233,17 @@ async fn test_recommit_after_metadata_commit_completes_once() {
 }
 
 /// Fails the first put `fails` matches during a commit, then, from a reopened
-/// table, recommits the instant or abandons it with no statuses.
+/// table, recommits the instant, abandons it with no statuses, or rolls it
+/// back.
 async fn recommit_after_failed_put(fails: fn(&str) -> bool) {
-    for abandon in [false, true] {
+    for mode in ["recommit", "abandon", "rollback"] {
         let dir = tempfile::tempdir().unwrap();
         let mut table = create_table(dir.path(), true).await;
         commit_base(&mut table).await;
-        let instant = table.start_commit().await.unwrap();
+        let instant = table
+            .start_commit(WriteOperationType::Upsert)
+            .await
+            .unwrap();
         let statuses = vec![
             stage(&table, &instant, "sf", "group-1", &[("c", 3)]).await,
             stage(&table, &instant, "nyc", "group-2", &[("d", 4)]).await,
@@ -1064,26 +1255,60 @@ async fn recommit_after_failed_put(fails: fn(&str) -> bool) {
         );
         set_store(&mut table, store.clone());
         table
-            .commit(&instant, statuses.clone(), &schema())
+            .commit(
+                &instant,
+                statuses.clone(),
+                &schema(),
+                &CommitOptions::default(),
+            )
             .await
             .unwrap_err();
         assert!(!store.is_armed());
         assert_eq!(table.pending_commits().await.unwrap(), [instant.as_str()]);
 
         let mut table = Table::new(dir.path().to_str().unwrap()).await.unwrap();
-        let expected_rows = if abandon {
-            table.commit(&instant, Vec::new(), &schema()).await.unwrap();
-            for status in &statuses {
-                assert!(!dir.path().join(path(status)).exists());
+        let ctx = format!("mode: {mode}");
+        let (expected_rows, completed) = match mode {
+            "recommit" => {
+                table
+                    .recommit(
+                        &instant,
+                        statuses.clone(),
+                        &schema(),
+                        &CommitOptions::default(),
+                    )
+                    .await
+                    .unwrap();
+                (expected(&[("a", 1), ("b", 2), ("c", 3), ("d", 4)]), 1)
             }
-            expected(&[("a", 1), ("b", 2)])
-        } else {
-            table.recommit(&instant, statuses, &schema()).await.unwrap();
-            expected(&[("a", 1), ("b", 2), ("c", 3), ("d", 4)])
+            "abandon" => {
+                table
+                    .commit(&instant, Vec::new(), &schema(), &CommitOptions::default())
+                    .await
+                    .unwrap();
+                (expected(&[("a", 1), ("b", 2)]), 1)
+            }
+            _ => {
+                assert!(table.rollback(&instant).await.unwrap());
+                assert!(table.pending_commits().await.unwrap().is_empty(), "{ctx}");
+                (expected(&[("a", 1), ("b", 2)]), 0)
+            }
         };
-        let ctx = format!("abandon: {abandon}");
-        assert_eq!(completed_metadata_commits(dir.path(), &instant), 1, "{ctx}");
-        assert_eq!(completed_files(dir.path(), &instant).len(), 1, "{ctx}");
+        if mode != "recommit" {
+            for status in &statuses {
+                assert!(!dir.path().join(path(status)).exists(), "{ctx}");
+            }
+        }
+        assert_eq!(
+            completed_metadata_commits(dir.path(), &instant),
+            completed,
+            "{ctx}"
+        );
+        assert_eq!(
+            completed_files(dir.path(), &instant).len(),
+            completed,
+            "{ctx}"
+        );
         assert_eq!(rows(dir.path()).await, expected_rows, "{ctx}");
     }
 }
@@ -1101,7 +1326,10 @@ async fn test_start_commit_inflight_put_failure_leaves_no_instant() {
             |path| path.as_ref().ends_with(".inflight"),
         );
         set_store(&mut table, store.clone());
-        table.start_commit().await.unwrap_err();
+        table
+            .start_commit(WriteOperationType::Upsert)
+            .await
+            .unwrap_err();
         assert!(!store.is_armed());
         let fencing: Vec<String> = std::fs::read_dir(dir.path().join(".hoodie/timeline"))
             .unwrap()
@@ -1117,7 +1345,12 @@ async fn test_commit_unknown_instant_fails() {
     let dir = tempfile::tempdir().unwrap();
     let mut table = create_table(dir.path(), false).await;
     let error = table
-        .commit("20260101000000000", Vec::new(), &schema())
+        .commit(
+            "20260101000000000",
+            Vec::new(),
+            &schema(),
+            &CommitOptions::default(),
+        )
         .await
         .unwrap_err();
     assert!(
@@ -1130,14 +1363,22 @@ async fn test_commit_unknown_instant_fails() {
 async fn test_commit_completed_instant_fails() {
     let dir = tempfile::tempdir().unwrap();
     let mut table = create_table(dir.path(), false).await;
-    let instant = table.start_commit().await.unwrap();
+    let instant = table
+        .start_commit(WriteOperationType::Upsert)
+        .await
+        .unwrap();
     let status = stage(&table, &instant, "sf", "group-0", &[("a", 1)]).await;
     table
-        .commit(&instant, vec![status.clone()], &schema())
+        .commit(
+            &instant,
+            vec![status.clone()],
+            &schema(),
+            &CommitOptions::default(),
+        )
         .await
         .unwrap();
     let error = table
-        .commit(&instant, vec![status], &schema())
+        .commit(&instant, vec![status], &schema(), &CommitOptions::default())
         .await
         .unwrap_err();
     assert!(error.to_string().contains("already completed"), "{error}");
@@ -1158,7 +1399,10 @@ async fn column_stats_table(dir: &Path) -> Table {
 async fn test_start_commit_column_stats_table_refused() {
     let dir = tempfile::tempdir().unwrap();
     let mut table = column_stats_table(dir.path()).await;
-    let error = table.start_commit().await.unwrap_err();
+    let error = table
+        .start_commit(WriteOperationType::Upsert)
+        .await
+        .unwrap_err();
     assert!(error.to_string().contains("column_stats"), "{error}");
     assert!(table.pending_commits().await.unwrap().is_empty());
 }
@@ -1171,11 +1415,21 @@ async fn test_commit_column_stats_table_refused() {
     for recommit in [false, true] {
         let commit = if recommit {
             table
-                .recommit("20260101000000000", Vec::new(), &schema())
+                .recommit(
+                    "20260101000000000",
+                    Vec::new(),
+                    &schema(),
+                    &CommitOptions::default(),
+                )
                 .await
         } else {
             table
-                .commit("20260101000000000", Vec::new(), &schema())
+                .commit(
+                    "20260101000000000",
+                    Vec::new(),
+                    &schema(),
+                    &CommitOptions::default(),
+                )
                 .await
         };
         let error = commit.unwrap_err();
@@ -1194,7 +1448,10 @@ async fn test_start_commit_merge_on_read_table_refused() {
         .create()
         .await
         .unwrap();
-    let error = table.start_commit().await.unwrap_err();
+    let error = table
+        .start_commit(WriteOperationType::Upsert)
+        .await
+        .unwrap_err();
     assert!(error.to_string().contains("COPY_ON_WRITE"), "{error}");
     assert!(table.pending_commits().await.unwrap().is_empty());
 }
@@ -1204,7 +1461,10 @@ async fn test_start_commit_merge_on_read_table_refused() {
 async fn test_create_marker_existing_marker_kept() {
     let dir = tempfile::tempdir().unwrap();
     let mut table = create_table(dir.path(), false).await;
-    let instant = table.start_commit().await.unwrap();
+    let instant = table
+        .start_commit(WriteOperationType::Upsert)
+        .await
+        .unwrap();
     let handle = create_handle(&table, &instant, "sf", "group-0");
     handle.create_marker().await.unwrap();
     handle.create_marker().await.unwrap();
@@ -1221,7 +1481,10 @@ async fn test_create_marker_runs_on_spawned_task() {
     let dir = tempfile::tempdir().unwrap();
     let mut table = create_table(dir.path(), false).await;
     let base = commit_base(&mut table).await;
-    let instant = table.start_commit().await.unwrap();
+    let instant = table
+        .start_commit(WriteOperationType::Upsert)
+        .await
+        .unwrap();
     let create = create_handle(&table, &instant, "nyc", "group-1");
     let merge = MergeHandle::builder(table.base_url().as_str())
         .with_resolved_options(table.hudi_options())
@@ -1279,4 +1542,245 @@ fn test_write_status_deserializes_checkpointed_json() {
     assert_eq!((stat.num_writes, stat.num_inserts), (Some(2), Some(2)));
     assert_eq!(stat.file_size_in_bytes, Some(435));
     assert_eq!(stat.prev_base_file, None);
+}
+
+/// The commit records the operation `start_commit` was given, not one
+/// inferred from the statuses: an upsert or bulk insert that only creates
+/// file groups keeps its own operation.
+#[tokio::test]
+async fn test_commit_records_started_operation() {
+    for operation in [
+        WriteOperationType::Upsert,
+        WriteOperationType::BulkInsert,
+        WriteOperationType::Insert,
+        WriteOperationType::Delete,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut table = create_table(dir.path(), false).await;
+        let instant = table.start_commit(operation).await.unwrap();
+        let status = stage(&table, &instant, "sf", "group-0", &[("a", 1)]).await;
+        table
+            .commit(&instant, vec![status], &schema(), &CommitOptions::default())
+            .await
+            .unwrap();
+        let metadata = commit_metadata(dir.path(), &instant);
+        assert_eq!(metadata.operation_type.as_deref(), Some(operation.as_ref()));
+    }
+}
+
+/// Operations that complete as a replacecommit are refused before the
+/// instant is created.
+#[tokio::test]
+async fn test_start_commit_replace_operations_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut table = create_table(dir.path(), false).await;
+    let timeline = || {
+        let mut names: Vec<_> = std::fs::read_dir(dir.path().join(".hoodie/timeline"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    };
+    let before = timeline();
+    for operation in [
+        WriteOperationType::InsertOverwrite,
+        WriteOperationType::InsertOverwriteTable,
+        WriteOperationType::DeletePartition,
+    ] {
+        let error = table.start_commit(operation).await.unwrap_err();
+        assert!(error.to_string().contains(operation.as_ref()), "{error}");
+    }
+    assert_eq!(timeline(), before);
+}
+
+/// An inflight commit with no recorded operation, as a writer that does not
+/// record one leaves it, is refused before the metadata table is touched.
+#[tokio::test]
+async fn test_commit_instant_not_started_here_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut table = create_table(dir.path(), true).await;
+    let instant = "20261201000000001";
+    let timeline = dir.path().join(".hoodie/timeline");
+    std::fs::write(timeline.join(format!("{instant}.commit.requested")), b"").unwrap();
+    // UNKNOWN, as Java writes before it sets the operation, and an empty
+    // file, as Flink's coordinator leaves it.
+    let unknown = crate::write::inflight_commit_metadata_bytes("UNKNOWN", true).unwrap();
+    for inflight in [unknown, Vec::new()] {
+        std::fs::write(timeline.join(format!("{instant}.inflight")), inflight).unwrap();
+        let error = table
+            .commit(instant, Vec::new(), &schema(), &CommitOptions::default())
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("records no write operation"),
+            "{error}"
+        );
+        assert_eq!(table.pending_commits().await.unwrap(), [instant]);
+        assert!(metadata_instant_files(dir.path(), instant).is_empty());
+    }
+}
+
+/// Extra metadata lands in the commit metadata, and the commit's own schema
+/// entry wins over a caller entry of the same key.
+#[tokio::test]
+async fn test_commit_extra_metadata_recorded_under_schema() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut table = create_table(dir.path(), false).await;
+    let instant = table
+        .start_commit(WriteOperationType::Insert)
+        .await
+        .unwrap();
+    let status = stage(&table, &instant, "sf", "group-0", &[("a", 1)]).await;
+    let options = CommitOptions::new()
+        .with_extra_metadata("checkpoint", "42")
+        .with_extra_metadata("schema", "not a schema");
+    table
+        .commit(&instant, vec![status], &schema(), &options)
+        .await
+        .unwrap();
+    let extra = commit_metadata(dir.path(), &instant)
+        .extra_metadata
+        .unwrap();
+    assert_eq!(extra.get("checkpoint").map(String::as_str), Some("42"));
+    let stored = extra.get("schema").unwrap();
+    assert!(stored.contains("\"value\""), "{stored}");
+}
+
+/// Rolling back one open instant deletes its staged files and completes a
+/// rollback, leaves another open instant pending, and keeps committed rows.
+#[tokio::test]
+async fn test_rollback_one_pending_instant() {
+    for metadata in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut table = create_table(dir.path(), metadata).await;
+        commit_base(&mut table).await;
+        let failed = table
+            .start_commit(WriteOperationType::Upsert)
+            .await
+            .unwrap();
+        let open = table
+            .start_commit(WriteOperationType::Upsert)
+            .await
+            .unwrap();
+        let staged = path(&stage(&table, &failed, "nyc", "group-1", &[("c", 3)]).await);
+        let kept = stage(&table, &open, "nyc", "group-2", &[("d", 4)]).await;
+
+        assert!(table.rollback(&failed).await.unwrap());
+        assert!(!table.rollback(&failed).await.unwrap());
+        let ctx = format!("metadata table enabled: {metadata}");
+        assert!(!dir.path().join(&staged).exists(), "{ctx}");
+        assert_eq!(
+            table.pending_commits().await.unwrap(),
+            [open.as_str()],
+            "{ctx}"
+        );
+        let timeline = instant_files(&dir.path().join(".hoodie/timeline"), &failed);
+        assert!(timeline.is_empty(), "{ctx}: {timeline:?}");
+        let rollbacks = std::fs::read_dir(dir.path().join(".hoodie/timeline"))
+            .unwrap()
+            .filter(|entry| {
+                let name = entry.as_ref().unwrap().file_name();
+                let name = name.to_string_lossy();
+                name.contains('_') && name.ends_with(".rollback")
+            })
+            .count();
+        assert_eq!(rollbacks, 1, "{ctx}");
+        assert!(markers(&table, &failed).await.is_empty(), "{ctx}");
+        assert_eq!(
+            rows(dir.path()).await,
+            expected(&[("a", 1), ("b", 2)]),
+            "{ctx}"
+        );
+
+        table
+            .commit(&open, vec![kept], &schema(), &CommitOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            rows(dir.path()).await,
+            expected(&[("a", 1), ("b", 2), ("d", 4)]),
+            "{ctx}"
+        );
+    }
+}
+
+/// A completed instant is refused, and one that is not pending is not
+/// rolled back.
+#[tokio::test]
+async fn test_rollback_completed_or_unknown_instant_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut table = create_table(dir.path(), false).await;
+    let completed = commit_base(&mut table).await;
+    let completed = super::base_file_instant(&completed).unwrap();
+    let error = table.rollback(&completed).await.unwrap_err();
+    assert!(error.to_string().contains("already completed"), "{error}");
+    assert!(!table.rollback("20991231000000000").await.unwrap());
+    assert_eq!(rows(dir.path()).await, expected(&[("a", 1), ("b", 2)]));
+}
+
+/// A rollback that failed after storing its plan blocks a commit of its
+/// target, is left alone by a rollback of another instant, and completes
+/// when its target is rolled back again.
+#[tokio::test]
+async fn test_rollback_pending_rollback_scoped_and_resumed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut table = create_table(dir.path(), false).await;
+    commit_base(&mut table).await;
+    let failed = table
+        .start_commit(WriteOperationType::Upsert)
+        .await
+        .unwrap();
+    let other = table
+        .start_commit(WriteOperationType::Upsert)
+        .await
+        .unwrap();
+    let failed_status = stage(&table, &failed, "nyc", "group-1", &[("c", 3)]).await;
+    let other_path = path(&stage(&table, &other, "nyc", "group-2", &[("d", 4)]).await);
+    let store = FaultyPutStore::new(
+        table.file_system_view.storage.object_store.clone(),
+        PutFault::NotLanded,
+        |path| path.as_ref().ends_with(".rollback.inflight"),
+    );
+    set_store(&mut table, store.clone());
+    table.rollback(&failed).await.unwrap_err();
+    assert!(!store.is_armed());
+    // Pending rollbacks: a requested plan with no completed rollback.
+    let rollback_plans = || {
+        let names: Vec<String> = std::fs::read_dir(dir.path().join(".hoodie/timeline"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names
+            .iter()
+            .filter_map(|name| name.strip_suffix(".rollback.requested"))
+            .filter(|ts| {
+                !names
+                    .iter()
+                    .any(|name| name.starts_with(&format!("{ts}_")) && name.ends_with(".rollback"))
+            })
+            .count()
+    };
+    assert_eq!(rollback_plans(), 1);
+
+    let error = table
+        .commit(
+            &failed,
+            vec![failed_status],
+            &schema(),
+            &CommitOptions::default(),
+        )
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("pending rollback"), "{error}");
+
+    assert!(table.rollback(&other).await.unwrap());
+    assert!(!dir.path().join(&other_path).exists());
+    assert_eq!(rollback_plans(), 1);
+    assert_eq!(table.pending_commits().await.unwrap(), [failed.as_str()]);
+
+    assert!(table.rollback(&failed).await.unwrap());
+    assert_eq!(rollback_plans(), 0);
+    assert!(table.pending_commits().await.unwrap().is_empty());
+    assert_eq!(rows(dir.path()).await, expected(&[("a", 1), ("b", 2)]));
 }

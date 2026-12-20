@@ -58,8 +58,8 @@ and append uses the existing log block framing. Runnable examples are in
   feeds `_hoodie_commit_seqno`.
 - `build()` validates the inputs and derives the table-relative `path()` using
   Java Hudi naming rules. It does not create the output. The caller creates
-  the marker before calling `write` or `close`, with `create_marker()` on a
-  create or merge handle. `Table::commit` writes the partition metafile; a
+  the marker before calling `write` or `close`, with `create_marker()` on
+  any handle. `Table::commit` writes the partition metafile; a
   caller that commits on its own writes it too. `build()` rejects an output
   path that matches any path in the supplied slice.
 - The merge and append builders accept
@@ -152,14 +152,20 @@ into the same data and delete blocks.
 A COW caller that stages files with create and merge handles publishes them
 through `Table`, following Java's write client:
 
-1. `start_commit()` mints an instant under the table lock and fences it as
-   requested, then inflight (`BaseHoodieWriteClient#startCommit`). It does
+1. `start_commit(operation)` mints an instant under the table lock and fences
+   it as requested, then inflight (`BaseHoodieWriteClient#startCommit`),
+   recording the `WriteOperationType` in the inflight commit metadata. The
+   action follows `CommitUtils#getCommitActionType`; operations that complete
+   as a replacecommit (`INSERT_OVERWRITE`, `INSERT_OVERWRITE_TABLE`,
+   `DELETE_PARTITION`) are refused before the instant is created. It does
    not roll back other pending instants, so the caller can start the next
    instant before it commits the current one. If the inflight file cannot be
    stored, the requested file is deleted.
 2. Each handle's `create_marker()` stores a direct marker for its `path()`
-   before the handle writes.
-3. `commit(instant, statuses, schema)` takes every flush's `WriteStatus` in
+   before the handle writes: CREATE for create and append handles (Java
+   `WriteMarkers#createLogMarkerIfNotExists` for log files), MERGE for merge
+   handles.
+3. `commit(instant, statuses, schema, options)` takes every flush's `WriteStatus` in
    flush order and merges a file group's statuses as above. Before any side
    effect it drops a repeated status and refuses a status of another
    instant, two different statuses of one file, statuses of a file group
@@ -185,24 +191,35 @@ through `Table`, following Java's write client:
    orphan files. On a refusal it rolls back what it wrote to the metadata
    table and leaves the instant inflight. Then it
    completes the metadata table deltacommit and the instant, and deletes the
-   instant's markers. The operation is `INSERT` when every file group is new
-   and `UPSERT` otherwise.
+   instant's markers. The commit metadata records the operation from the
+   inflight file, and `options.extra_metadata` under its `schema` entry, as
+   `CommitUtils#buildMetadata` orders them. An inflight instant with no
+   recorded operation is refused, and so is one a pending rollback targets.
 4. `pending_commits()` lists inflight commit instants, including those other
    writers left behind.
-5. `recommit(instant, statuses, schema)` completes an inflight instant from
+5. `recommit(instant, statuses, schema, options)` completes an inflight instant from
    the statuses the caller checkpointed (`WriteStatus` serializes), as
    Flink's coordinator recommits an instant on restore. It fails if a
    status's file is missing, before it touches the metadata table. On a
    completed instant, it only deletes the markers. The table lock is
    in-process, so `recommit` requires the writer that started the instant to
    have stopped.
+6. `rollback(instant)` rolls back one pending write instant
+   (`BaseHoodieWriteClient#rollback`): it deletes the files its markers name
+   and its metadata table writes, removes the instant, and completes a
+   rollback instant. Like Java, it returns `false` when no write is pending
+   at the instant. A rollback a crash left pending on the instant is
+   resumed. Other open instants and their rollbacks are left as they are.
+   Unlike Java, a completed instant is not rolled back. The table lock is
+   in-process, so the writer that started the instant must have stopped.
 
 A caller that acknowledges files before the commit keeps their statuses
 durable and calls `recommit` for each instant it checkpointed after a
-restart. Committing an instant with no statuses abandons it. A failed commit
+restart, and rolls back the instants it did not checkpoint once their
+writers have stopped. A failed commit
 leaves the staged files in place. Two open instants that write the same file
 group conflict: the second to commit fails and stays inflight, and the caller
-abandons it and merges again from the first one's output under a newer
+rolls it back and merges again from the first one's output under a newer
 instant, since an instant may only merge from a base file older than itself.
 This check is narrower than Java's OCC conflict resolution: it compares base
 files and replaced file groups only.

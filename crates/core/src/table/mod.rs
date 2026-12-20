@@ -75,7 +75,7 @@ use crate::table::partition::{PartitionPruner, is_table_partitioned, project_par
 use crate::timeline::util::format_timestamp;
 use crate::timeline::view::TimelineView;
 use crate::timeline::{EARLIEST_START_TIMESTAMP, Timeline};
-use crate::write::WriteStatus;
+use crate::write::{CommitOptions, WriteOperationType, WriteStatus};
 use arrow::record_batch::RecordBatch;
 use arrow_schema::{DataType, Field, Schema};
 use std::borrow::Borrow;
@@ -2536,13 +2536,17 @@ impl Table {
         self.end_write(result)
     }
 
-    /// Start a commit for files staged with [`CreateHandle`](crate::write::CreateHandle)
-    /// and [`MergeHandle`](crate::write::MergeHandle), and return its instant
-    /// time (Java `BaseHoodieWriteClient#startCommit`).
+    /// Start a commit of `operation` for files staged with
+    /// [`CreateHandle`](crate::write::CreateHandle) and
+    /// [`MergeHandle`](crate::write::MergeHandle), and return its instant
+    /// time (Java `BaseHoodieWriteClient#startCommit`). The operation is
+    /// recorded on the inflight instant, where [`Self::commit`] reads it.
     ///
     /// Supports COW tables at version 8 or 9 whose metadata table, if any,
-    /// indexes only `files`. Earlier instants stay pending, so a caller may
-    /// start the next commit before completing the last. Any other writer's
+    /// indexes only `files`, and operations that complete as a commit
+    /// action: insert, upsert, bulk insert and delete. Earlier instants stay
+    /// pending, so a caller may start the next commit before completing the
+    /// last. Any other writer's
     /// eager rollback, such as that of [`Self::append`] and the other write
     /// verbs, or of a Java writer with the EAGER failed-writes cleaning
     /// policy, deletes the staged files of every open instant. Metadata table
@@ -2554,7 +2558,7 @@ impl Table {
     /// # use arrow_array::{Array, ArrayRef, Int64Array, RecordBatch, StringArray};
     /// # use arrow_schema::{DataType, Field, Schema};
     /// use hudi_core::table::{ReadOptions, Table};
-    /// use hudi_core::write::CreateHandle;
+    /// use hudi_core::write::{CommitOptions, CreateHandle, WriteOperationType};
     /// # #[tokio::main(flavor = "current_thread")]
     /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
     /// # let dir = tempfile::tempdir()?;
@@ -2571,7 +2575,7 @@ impl Table {
     ///     .create()
     ///     .await?;
     ///
-    /// let instant = table.start_commit().await?;
+    /// let instant = table.start_commit(WriteOperationType::Insert).await?;
     /// let mut handle = CreateHandle::builder(table.base_url().as_str())
     ///     .with_resolved_options(table.hudi_options())
     ///     .with_data_schema(schema.clone())
@@ -2591,7 +2595,9 @@ impl Table {
     /// handle.write(&batch).await?;
     /// // A caller that acks before the commit checkpoints this status.
     /// let status = handle.close().await?;
-    /// table.commit(&instant, vec![status], &schema).await?;
+    /// table
+    ///     .commit(&instant, vec![status], &schema, &CommitOptions::default())
+    ///     .await?;
     ///
     /// let mut values = Vec::new();
     /// for batch in table.read(&ReadOptions::new()).await? {
@@ -2604,22 +2610,24 @@ impl Table {
     /// # Ok(())
     /// # }
     /// ```
-    pub async fn start_commit(&mut self) -> Result<String> {
+    pub async fn start_commit(&mut self, operation: WriteOperationType) -> Result<String> {
         self.validate_for_write(async { Ok(()) }).await?;
-        crate::write::transaction::start_commit(self).await
+        crate::write::transaction::start_commit(self, operation).await
     }
 
     /// Complete the inflight `instant` with the status of every flush it
     /// staged, in flush order, recording `schema`, the data schema the
-    /// handles were built with, as the commit schema.
+    /// handles were built with, as the commit schema, and `options`'
+    /// extra metadata (Java `BaseHoodieWriteClient#commit`).
     ///
     /// Statuses of one file group are merged as Flink's coordinator merges
     /// them, and marked files the merged statuses do not name are deleted
     /// first (Java `HoodieTable#reconcileAgainstMarkers`), then the instant's
-    /// markers after. The operation is `INSERT` when every file group is new,
-    /// and `UPSERT` otherwise. Fails, leaving the instant inflight, unless it
-    /// is inflight, if a status belongs to another instant, if a file group's
-    /// statuses do not chain in flush order, if two different statuses name
+    /// markers after. The operation is the one passed to
+    /// [`Self::start_commit`]. Fails, leaving the instant inflight, unless it
+    /// is inflight, its inflight file records an operation, and no pending
+    /// rollback targets it; and fails if a status belongs to another instant,
+    /// if a file group's statuses do not chain in flush order, if two different statuses name
     /// one file, if a file group was merged from a base file other than its
     /// latest completed one or was retired by a replacecommit, or if a new
     /// file group's ID already has a committed base file. A repeated status
@@ -2627,18 +2635,19 @@ impl Table {
     ///
     /// Call it once every handle of the instant has closed. A failure before
     /// the commit is stored keeps the staged files; complete the instant with
-    /// [`Self::recommit`]. An empty commit also records `schema`, so pass the
-    /// table schema when abandoning an instant.
+    /// [`Self::recommit`]. To abandon an instant, use [`Self::rollback`].
     pub async fn commit(
         &mut self,
         instant: &str,
         statuses: Vec<WriteStatus>,
         schema: &Schema,
+        options: &CommitOptions,
     ) -> Result<WriteResult> {
         self.validate_for_write(async { Ok(()) }).await?;
         let _scope = self.begin_write_scope();
         let result =
-            crate::write::transaction::commit(self, instant, statuses, schema, false).await;
+            crate::write::transaction::commit(self, instant, statuses, schema, options, false)
+                .await;
         self.end_write(result)
     }
 
@@ -2654,17 +2663,42 @@ impl Table {
         instant: &str,
         statuses: Vec<WriteStatus>,
         schema: &Schema,
+        options: &CommitOptions,
     ) -> Result<WriteResult> {
         self.validate_for_write(async { Ok(()) }).await?;
         let _scope = self.begin_write_scope();
-        let result = crate::write::transaction::commit(self, instant, statuses, schema, true).await;
+        let result =
+            crate::write::transaction::commit(self, instant, statuses, schema, options, true).await;
         self.end_write(result)
     }
 
-    /// Inflight commit instants, oldest first. These include instants other
-    /// writers left behind, so a caller recommits only the instants it
-    /// checkpointed. Committing an instant with no statuses abandons it: its
-    /// marked files are deleted and an empty commit completes.
+    /// Roll back the pending write `instant` (Java
+    /// `BaseHoodieWriteClient#rollback`): delete the files its markers name
+    /// and what it wrote to the metadata table, remove the instant, and
+    /// complete a rollback instant. Returns `false`, as Java does, when no
+    /// commit, deltacommit or replacecommit is pending at `instant`, so a
+    /// repeated rollback is not an error. Unlike Java, a completed instant is
+    /// not rolled back: that fails. The table lock is in-process, so the
+    /// writer that started the instant must have stopped.
+    pub async fn rollback(&mut self, instant: &str) -> Result<bool> {
+        self.validate_for_write(async { Ok(()) }).await?;
+        let _scope = self.begin_write_scope();
+        let result = crate::write::transaction::rollback(self, instant).await;
+        // Even a failed rollback may have deleted metadata table files.
+        self.clear_read_caches_for_write();
+        // Best effort: the rollback is done, and a reload failure must not
+        // read as one the caller should retry.
+        if let Err(error) = self.timeline.reload_completed_commits_from(None).await {
+            log::warn!("failed to reload the timeline after rolling back {instant}: {error}");
+        }
+        self.reopen_metadata_table_if_behind();
+        self.end_write(result)
+    }
+
+    /// Inflight instants of the actions [`Self::start_commit`] creates, oldest
+    /// first. These include instants other writers left behind, so a caller recommits only the instants it
+    /// checkpointed, and rolls back with [`Self::rollback`] only instants
+    /// whose writers have stopped.
     pub async fn pending_commits(&self) -> Result<Vec<String>> {
         crate::write::transaction::pending_commits(self).await
     }

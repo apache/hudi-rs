@@ -23,7 +23,8 @@
 //! changes data is one commit, and updates the metadata table (when enabled) in the same
 //! transaction. Merge-on-read tables also compact (experimental) with `compact` and
 //! `await_compaction`. Files staged with [`CreateHandle`] and [`MergeHandle`] are committed
-//! with `start_commit`, `commit`, `recommit` and `pending_commits`. This module holds
+//! with `start_commit`, which takes a [`WriteOperationType`], `commit` and `recommit`, which
+//! take [`CommitOptions`], `rollback` and `pending_commits`. This module holds
 //! [`WriteResult`], [`UpsertOptions`], [`CompactionResult`], the [`TableCreateBuilder`] behind
 //! [`Table::create`](crate::table::Table::create), and the lock provider types. Every write
 //! returns a [`WriteResult`].
@@ -37,6 +38,7 @@ pub mod lock;
 pub(crate) mod markers;
 pub(crate) mod metadata;
 mod metadata_compaction;
+mod operation;
 #[cfg(test)]
 mod request_tests;
 mod rewrite;
@@ -55,6 +57,7 @@ pub(crate) use keygen::{
     ensure_supported_key_generator,
 };
 pub use lock::{InProcessLockProvider, LockLease, LockProvider};
+pub use operation::WriteOperationType;
 pub(crate) use rewrite::ensure_writable_table_version;
 pub use rewrite::handles::{
     AppendHandle, CreateHandle, MergeHandle, WriteHandleBuilder, WriteStatus,
@@ -65,6 +68,7 @@ pub(crate) use rewrite::{
     dynamic_partition_overwrite_batches, maybe_compact_inline, overwrite_batches, update_filter,
     upsert_batches,
 };
+pub use transaction::CommitOptions;
 
 use std::collections::HashMap;
 use std::str::FromStr;
@@ -704,12 +708,33 @@ pub(crate) fn commit_metadata_bytes(
     partition_to_replace_file_ids: Option<HashMap<String, Vec<String>>>,
     schema: &arrow_schema::Schema,
 ) -> Result<Vec<u8>> {
+    commit_metadata_bytes_with_extra(
+        table,
+        operation,
+        partition_to_write_stats,
+        partition_to_replace_file_ids,
+        schema,
+        &HashMap::new(),
+    )
+}
+
+/// [`commit_metadata_bytes`] with caller entries in `extraMetadata`, under
+/// the `schema` entry as Java's `CommitUtils#buildMetadata` adds them.
+pub(crate) fn commit_metadata_bytes_with_extra(
+    table: &crate::table::Table,
+    operation: &str,
+    partition_to_write_stats: HashMap<String, Vec<crate::metadata::commit::HoodieWriteStat>>,
+    partition_to_replace_file_ids: Option<HashMap<String, Vec<String>>>,
+    schema: &arrow_schema::Schema,
+    extra_metadata: &HashMap<String, String>,
+) -> Result<Vec<u8>> {
     data_instant_metadata_bytes(
         table,
         operation,
         partition_to_write_stats,
         partition_to_replace_file_ids,
         schema,
+        extra_metadata,
         false,
     )
 }
@@ -728,6 +753,7 @@ pub(crate) fn compaction_commit_metadata_bytes(
         partition_to_write_stats,
         None,
         schema,
+        &HashMap::new(),
         true,
     )
 }
@@ -738,11 +764,14 @@ fn data_instant_metadata_bytes(
     partition_to_write_stats: HashMap<String, Vec<crate::metadata::commit::HoodieWriteStat>>,
     partition_to_replace_file_ids: Option<HashMap<String, Vec<String>>>,
     schema: &arrow_schema::Schema,
+    extra_metadata: &HashMap<String, String>,
     compacted: bool,
 ) -> Result<Vec<u8>> {
     let schema_json =
         append::arrow_schema_to_avro_json(&append::strip_meta_fields_from_schema(schema))?;
-    let extra_metadata = Some(HashMap::from([("schema".to_string(), schema_json)]));
+    let mut extra_metadata = extra_metadata.clone();
+    extra_metadata.insert("schema".to_string(), schema_json);
+    let extra_metadata = Some(extra_metadata);
     let layout_two = append::is_layout_two(table);
     match partition_to_replace_file_ids {
         Some(partition_to_replace_file_ids) => {
