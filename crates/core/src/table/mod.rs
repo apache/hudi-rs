@@ -2537,15 +2537,17 @@ impl Table {
     }
 
     /// Start a commit of `operation` for files staged with
-    /// [`CreateHandle`](crate::write::CreateHandle) and
-    /// [`MergeHandle`](crate::write::MergeHandle), and return its instant
+    /// [`CreateHandle`](crate::write::CreateHandle),
+    /// [`MergeHandle`](crate::write::MergeHandle) and
+    /// [`AppendHandle`](crate::write::AppendHandle), and return its instant
     /// time (Java `BaseHoodieWriteClient#startCommit`). The operation is
     /// recorded on the inflight instant, where [`Self::commit`] reads it.
     ///
-    /// Supports COW tables at version 8 or 9 whose metadata table, if any,
+    /// Supports tables at version 8 or 9 whose metadata table, if any,
     /// indexes only `files`. The instant's action follows Java
     /// `CommitUtils#getCommitActionType`: insert, upsert, bulk insert and
-    /// delete start a commit; insert overwrite, insert overwrite table and
+    /// delete start a commit on a COW table and a deltacommit on a MOR
+    /// table; insert overwrite, insert overwrite table and
     /// delete partition start a replacecommit, whose requested file names the
     /// operation. Earlier instants stay
     /// pending, so a caller may start the next commit before completing the
@@ -2636,6 +2638,12 @@ impl Table {
     /// file group's ID already has a committed base file. A repeated status
     /// counts once.
     ///
+    /// On a MOR table the statuses are those of create and append handles; a
+    /// merged base file is refused, as is a log file on a COW table. Each log
+    /// keeps its own delta write stat, and is checked only against
+    /// replacecommits, since it attaches to the file slice its completion
+    /// time falls in: narrower than Java's OCC, as under its NBCC.
+    ///
     /// A replacecommit replaces, as Java does, the latest file groups of
     /// [`CommitOptions::partition_paths`](crate::write::CommitOptions::partition_paths),
     /// or without them of the partitions its statuses write (insert
@@ -2647,7 +2655,8 @@ impl Table {
     /// group it replaces. A file group such a commit created in a replaced
     /// partition counts when that commit completed before the listing, and
     /// otherwise survives, as in Java. A replacecommit, or a commit that
-    /// merges into a base file, fails while any clustering is pending.
+    /// merges into a base file or appends a log, fails while any clustering
+    /// is pending.
     ///
     /// Call it once every handle of the instant has closed. A failure before
     /// the commit is stored keeps the staged files; complete the instant with
@@ -2731,8 +2740,8 @@ impl Table {
         .await
     }
 
-    /// Inflight commit and replacecommit instants, the actions
-    /// [`Self::start_commit`] creates, oldest first. These include instants other writers left behind, so a caller recommits only the instants it
+    /// Inflight commit (deltacommit on a MOR table) and replacecommit
+    /// instants, the actions [`Self::start_commit`] creates, oldest first. These include instants other writers left behind, so a caller recommits only the instants it
     /// checkpointed, and rolls back with [`Self::rollback`] only instants
     /// whose writers have stopped.
     pub async fn pending_commits(&self) -> Result<Vec<String>> {

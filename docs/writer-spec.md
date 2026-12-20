@@ -149,8 +149,9 @@ into the same data and delete blocks.
 
 ## Commit
 
-A COW caller that stages files with create and merge handles publishes them
-through `Table`, following Java's write client:
+A caller that stages files with create and merge handles on a COW table, or
+create and append handles on a MOR table, publishes them through `Table`,
+following Java's write client:
 
 1. `start_commit(operation)` mints an instant under the table lock and fences
    it as requested, then inflight (`BaseHoodieWriteClient#startCommit`),
@@ -159,7 +160,7 @@ through `Table`, following Java's write client:
    `INSERT_OVERWRITE_TABLE` and `DELETE_PARTITION` start a replacecommit
    whose requested file is a `HoodieRequestedReplaceMetadata` naming the
    operation, as the overwrite verbs write it, and the other operations a
-   commit. It does
+   commit on a COW table and a deltacommit on a MOR table. It does
    not roll back other pending instants, so the caller can start the next
    instant before it commits the current one. If the inflight file cannot be
    stored, the requested file is deleted.
@@ -173,19 +174,32 @@ through `Table`, following Java's write client:
    instant, two different statuses of one file, statuses of a file group
    that do not chain (each later flush merged from the file the earlier one
    wrote), and a merge from a base file that is not older than the instant.
+   Each log file keeps its own delta write stat, as the append handle
+   reports it (Java's version 8 `HoodieAppendHandle`: `prevCommit` is the
+   instant, `baseFile` is empty, and `logFiles` names the log). On a MOR
+   table it refuses a status merged from a base file: Java merges into a
+   small base file there, but the merge handle rewrites only COW base files.
    Under the table lock it checks that the instant is inflight and, when the
    metadata table is enabled, rolls back whatever an earlier attempt left on
    the metadata table for the instant, fenced or completed, and fences its
    deltacommit anew. It then deletes marked files that no merged status
    names (`HoodieTable#reconcileAgainstMarkers`), writes partition metafiles,
-   and updates the metadata table `files` partition. Under the lock again it
+   and updates the metadata table `files` partition, log files included.
+   Under the lock again it
    checks that the instant is still inflight, that no completed replacecommit
    retired a file group it writes, and that each file group's
    latest completed base file is the status's `prevBaseFile`, or that a new
-   file group has no completed base file. A partition where it merges is
+   file group has no completed base or log file. A log is checked only
+   against replacecommits: on the version 8 timeline it attaches to the file
+   slice its completion time falls in, so a compaction requested or completed
+   since it started does not conflict with it. Nor does another open
+   instant's log in the same file group, as under Java's NBCC; Java's OCC
+   refuses that (`SimpleConcurrentFileWritesConflictResolutionStrategy`).
+   On a COW table a log status is refused. A partition where it merges is
    listed on every commit. The file IDs of a partition where it only creates
    file groups are listed once per `Table` handle, then kept current from the
-   commit metadata of instants that complete later; any other completed
+   base and log files in the commit metadata of commits, deltacommits and
+   replacecommits that complete later; any other completed
    action, or any instant leaving the timeline, makes the next commit list
    again. A file a handle writes under an instant that has already
    completed is not in that commit's metadata, so once a handle has cached
@@ -228,14 +242,15 @@ through `Table`, following Java's write client:
    as with the overwrite verbs.
 
    Under both locks, a replacecommit, or a commit with a status merged from
-   a base file, is refused while any clustering is pending: Java refuses to
-   replace or write a file group a pending clustering plan reads
+   a base file or a log status, is refused while any clustering is pending:
+   Java refuses to replace or write a file group a pending clustering plan
+   reads
    (`DeletePartitionUtils#checkForPendingTableServiceActions` and the
    pending clustering candidates of its conflict resolution), and this
    crate does not read clustering plans. A pending clustering is a
    `.clustering.*` instant.
-5. `pending_commits()` lists inflight commit and replacecommit instants,
-   including those other writers left behind.
+5. `pending_commits()` lists inflight commit or deltacommit, and
+   replacecommit, instants, including those other writers left behind.
 6. `recommit(instant, statuses, schema, options)` completes an inflight instant from
    the statuses the caller checkpointed (`WriteStatus` serializes), as
    Flink's coordinator recommits an instant on restore. It fails if a
@@ -256,12 +271,13 @@ A caller that acknowledges files before the commit keeps their statuses
 durable and calls `recommit` for each instant it checkpointed after a
 restart, and rolls back the instants it did not checkpoint once their
 writers have stopped. A failed commit
-leaves the staged files in place. Two open instants that write the same file
-group conflict: the second to commit fails and stays inflight, and the caller
-rolls it back and merges again from the first one's output under a newer
-instant, since an instant may only merge from a base file older than itself.
-This check is narrower than Java's OCC conflict resolution: it compares base
-files and replaced file groups only.
+leaves the staged files in place. Two open instants that merge into, or
+create, the same file group conflict: the second to commit fails and stays
+inflight, and the caller rolls it back and merges again from the first one's
+output under a newer instant, since an instant may only merge from a base
+file older than itself. Two open instants that append logs to one file group
+do not conflict (step 3). This check is narrower than Java's OCC conflict
+resolution: it compares base files, file IDs and replaced file groups only.
 
 Tables whose metadata table holds `record_index`, `column_stats`, or
 `partition_stats` are refused, since the commit does not derive keys or

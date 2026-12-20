@@ -22,9 +22,10 @@
 //! `update`, `delete`, `delete_keys`, `overwrite`, and `dynamic_partition_overwrite`. A write that
 //! changes data is one commit, and updates the metadata table (when enabled) in the same
 //! transaction. Merge-on-read tables also compact (experimental) with `compact` and
-//! `await_compaction`. Files staged with [`CreateHandle`] and [`MergeHandle`] are committed
-//! with `start_commit`, which takes a [`WriteOperationType`] and starts a commit or, for an
-//! overwrite or partition delete, a replacecommit, `commit` and `recommit`, which take
+//! `await_compaction`. Files staged with [`CreateHandle`], [`MergeHandle`] and [`AppendHandle`]
+//! are committed with `start_commit`, which takes a [`WriteOperationType`] and starts a commit,
+//! a deltacommit on a merge-on-read table, or, for an overwrite or partition delete, a
+//! replacecommit, `commit` and `recommit`, which take
 //! [`CommitOptions`], `rollback` and `pending_commits`. This module holds
 //! [`WriteResult`], [`UpsertOptions`], [`CompactionResult`], the [`TableCreateBuilder`] behind
 //! [`Table::create`](crate::table::Table::create), and the lock provider types. Every write
