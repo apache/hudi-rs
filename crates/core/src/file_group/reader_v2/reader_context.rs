@@ -28,7 +28,7 @@
 use super::record_context::RecordContext;
 use super::schema_handler::FileGroupReaderSchemaHandler;
 use crate::config::table::HudiTableConfig;
-use crate::storage::{RowFilterBuilder, RowGroupSelector};
+use crate::storage::{PageSelector, RowFilterBuilder, RowGroupSelector};
 use crate::timeline::selector::InstantRange;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -66,10 +66,13 @@ pub struct CompletionGateInputs {
 }
 
 /// Config key selecting how a slice's base and log records are combined.
-/// `skip_merge` asks for them unmerged, which this reader does not implement and
-/// refuses in the buffer loader. Hudi's own spelling, so it is looked up by name
+/// `skip_merge` reads them unmerged. Hudi's own spelling is looked up by name
 /// rather than modelled as a [`HudiReadConfig`](crate::config::read::HudiReadConfig).
 pub const CONFIG_MERGE_TYPE: &str = "hoodie.datasource.merge.type";
+
+pub(crate) fn skips_merge(merge_type: Option<&str>) -> bool {
+    merge_type.is_some_and(|value| value.eq_ignore_ascii_case("skip_merge"))
+}
 
 /// Reader context that flows through the file group reader call stack.
 ///
@@ -104,6 +107,9 @@ pub struct ReaderContext {
     pub merge_mode: String,
     pub merge_strategy_id: String,
     pub instant_range: Option<InstantRange>,
+    /// Exact selection for log blocks. Base files keep their separate bounds
+    /// because a compacted file can contain records from earlier instants.
+    pub log_instant_range: Option<InstantRange>,
     /// The engine-specific record context for record-level operations.
     ///
     /// Mirrors Java's `HoodieReaderContext.recordContext` field.
@@ -150,6 +156,14 @@ pub struct ReaderContext {
     /// a row the merge would have updated into a match. The row filter at least
     /// sees every row.
     pub row_group_selector: Option<RowGroupSelector>,
+    /// Optional page selector for pruning the pages of the row groups the
+    /// row-group selector keeps, from the page index; `None` when no caller
+    /// supplied one.
+    ///
+    /// The base reader honours it only beside [`Self::row_group_selector`], so
+    /// it needs no gate of its own: withdrawing the row-group selector
+    /// withdraws this with it.
+    pub page_selector: Option<PageSelector>,
     /// Record keys or key prefixes the read is interested in, pushed into the base
     /// file reader so a key-ordered format seeks instead of scanning.
     ///
@@ -254,6 +268,10 @@ impl std::fmt::Debug for ReaderContext {
                 "row_group_selector",
                 &self.row_group_selector.as_ref().map(|_| "<closure>"),
             )
+            .field(
+                "page_selector",
+                &self.page_selector.as_ref().map(|_| "<closure>"),
+            )
             .field("mor_pk_safe", &self.mor_pk_safe)
             .field("repair_risk_columns", &self.repair_risk_columns)
             .field("completion_gate_inputs", &self.completion_gate_inputs)
@@ -262,6 +280,28 @@ impl std::fmt::Debug for ReaderContext {
 }
 
 impl ReaderContext {
+    // Value-dependent merge rules must see the original Variant, including its nullness.
+    pub(crate) fn can_project_variant(&self, column: &str) -> bool {
+        let uses_column = |name: &str| {
+            name.eq_ignore_ascii_case(column)
+                || name
+                    .split_once('.')
+                    .is_some_and(|(root, _)| root.eq_ignore_ascii_case(column))
+        };
+        matches!(
+            self.merge_mode.as_str(),
+            "COMMIT_TIME_ORDERING" | "EVENT_TIME_ORDERING"
+        ) && self.partial_update_rules() == (None, false)
+            && !self
+                .record_key_fields()
+                .iter()
+                .chain(self.ordering_field_names())
+                .any(|name| uses_column(name))
+            && !super::delete_context::DeleteContext::from_props(&self.table_config)
+                .custom_delete_marker
+                .is_some_and(|(name, _)| uses_column(&name))
+    }
+
     /// Get the record context for record-level operations.
     ///
     /// Mirrors Java's `HoodieReaderContext.getRecordContext()`.
@@ -315,11 +355,12 @@ impl ReaderContext {
         &self.record_context.ordering_field_names
     }
 
-    /// Convenience accessor for the partition path stored on record_context.
-    /// Parity accessor; the merge reads `record_context.partition_path`.
-    #[allow(dead_code)]
-    pub fn partition_path(&self) -> &str {
-        &self.record_context.partition_path
+    pub(crate) fn skips_merge(&self) -> bool {
+        skips_merge(
+            self.hoodie_reader_config
+                .get(CONFIG_MERGE_TYPE)
+                .map(String::as_str),
+        )
     }
 
     /// Get the timeline timezone from table config, defaulting to "utc".
@@ -341,7 +382,7 @@ impl ReaderContext {
     /// Create an empty reader context, for callers that fill the fields in
     /// themselves and for tests.
     /// Builds a context field-by-field for the test harness and for tests.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn empty() -> Self {
         Self {
             table_path: String::new(),
@@ -356,12 +397,14 @@ impl ReaderContext {
             merge_mode: String::new(),
             merge_strategy_id: String::new(),
             instant_range: None,
+            log_instant_range: None,
             record_context: RecordContext::default(),
             schema_handler: FileGroupReaderSchemaHandler::new(),
             table_config: HashMap::new(),
             hoodie_reader_config: HashMap::new(),
             row_filter_builder: None,
             row_group_selector: None,
+            page_selector: None,
             key_predicate: None,
             mor_pk_safe: false,
             repair_risk_columns: Vec::new(),
@@ -424,7 +467,6 @@ mod tests {
 /// The resolver works in this type and converts to the string form
 /// [`ReaderContext::merge_mode`] carries, which matches the merge modes the
 /// Hudi Java reader names.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MergeMode {
     /// Latest commit wins.

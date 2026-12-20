@@ -24,6 +24,7 @@
 //! 1. `new(properties, table_schema)` — in the schema handler
 //! 2. `with_reader_schema(reader_schema)` — in the record buffer
 
+use arrow_array::{Array, BooleanArray, RecordBatch};
 use arrow_schema::SchemaRef;
 use std::collections::HashMap;
 
@@ -113,7 +114,7 @@ impl DeleteContext {
     ///
     /// Used at buffer construction time when the reader schema is not yet
     /// available. Uses conservative defaults for schema-dependent fields
-    /// (`has_built_in_delete_field = true`) so that `is_delete_record` falls
+    /// (`has_built_in_delete_field = true`) so that delete detection falls
     /// through to runtime column lookups rather than skipping checks.
     ///
     /// Call `with_reader_schema()` later to provide actual schema info.
@@ -121,7 +122,7 @@ impl DeleteContext {
         let custom_delete_marker = Self::get_custom_delete_marker(props);
         Self {
             custom_delete_marker,
-            // Conservative: assume field might exist; is_delete_record will
+            // Conservative: assume the field might exist. Delete detection will
             // do a runtime column lookup and handle absence gracefully.
             has_built_in_delete_field: true,
             hoodie_operation_pos: None,
@@ -143,27 +144,6 @@ impl DeleteContext {
         self
     }
 
-    /// Convenience: create from reader schema only (no properties).
-    ///
-    /// Used when properties are not available (e.g., in tests or simple paths).
-    /// Parity with Java's `DeleteContext.fromReaderSchema`; this crate builds the
-    /// context from configs.
-    #[allow(dead_code)]
-    pub fn from_reader_schema(schema: SchemaRef) -> Self {
-        let has_built_in_delete_field = schema.column_with_name("_hoodie_is_deleted").is_some();
-
-        let hoodie_operation_pos = schema
-            .column_with_name("_hoodie_operation")
-            .map(|(idx, _)| idx);
-
-        Self {
-            custom_delete_marker: None,
-            has_built_in_delete_field,
-            hoodie_operation_pos,
-            reader_schema: schema,
-        }
-    }
-
     /// Extract the custom delete marker key-value from the table properties.
     ///
     /// Mirrors Java's `DeleteContext.getCustomDeleteMarkerKeyValue(Properties)` where
@@ -179,7 +159,9 @@ impl DeleteContext {
     ///
     /// Both the key and marker must be present and non-empty (matching Java's
     /// `DELETE_MARKER should be configured with DELETE_KEY` invariant).
-    fn get_custom_delete_marker(props: &HashMap<String, String>) -> Option<(String, String)> {
+    pub(crate) fn get_custom_delete_marker(
+        props: &HashMap<String, String>,
+    ) -> Option<(String, String)> {
         // (1) Prefixed (as persisted) or bare Java delete key/marker.
         let lookup = |suffix: &str| {
             props
@@ -223,6 +205,22 @@ impl DeleteContext {
             None
         }
     }
+}
+
+/// The batch's `_hoodie_is_deleted` column, when it is a boolean and the
+/// context reads it. A context whose reader schema has no such field ignores
+/// one a log block carries. The record map and the vectorized position merge
+/// both decide built-in deletes here, so they cannot disagree.
+pub(crate) fn built_in_delete_column<'a>(
+    batch: &'a RecordBatch,
+    context: Option<&DeleteContext>,
+) -> Option<&'a BooleanArray> {
+    if context.is_some_and(|ctx| !ctx.has_built_in_delete_field) {
+        return None;
+    }
+    batch
+        .column_by_name("_hoodie_is_deleted")
+        .and_then(|array| array.as_any().downcast_ref())
 }
 
 #[cfg(test)]

@@ -22,7 +22,7 @@
 Measures the time, bytes written and peak memory of small upsert and delete
 commits on a large Hudi table, written by one Python process through the
 `hudi` package's write API (`HudiTable.create`, `append`, `upsert`,
-`delete_keys`).
+`delete_records`, or `delete_keys` on builds without it).
 
 | case               | table type    | record-level index |
 |--------------------|---------------|--------------------|
@@ -80,8 +80,9 @@ TPC-DS `web_returns` from DuckDB's `tpcds` extension (downloaded by DuckDB on
 first use), keyed on `(wr_order_number, wr_item_sk)` with no ordering field.
 Each upsert updates `--matched-fraction` of the rows (`wr_return_quantity + 1`,
 so every matched row changes) and inserts `--not-matched-fraction` new ones;
-each delete removes `--delete-fraction`. Deletes pass `f1:v1,f2:v2` record key
-strings, the form the writer stores.
+each delete removes `--delete-fraction`. Deletes pass the key columns, which
+the writer renders as the `f1:v1,f2:v2` record keys it stores (builds without
+`delete_records` get those strings from Python).
 
 | knob | default | smoke |
 |---|---|---|

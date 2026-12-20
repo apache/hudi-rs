@@ -23,24 +23,17 @@
 //! conversion) live in [`RecordContext`](crate::file_group::reader_v2::record_context::RecordContext).
 //!
 //! This module holds Arrow batch-level utilities that don't need RecordContext:
-//! - `slice_row` — zero-copy single-row extraction
 //! - `records_to_batch` — reassemble BufferedRecords into a RecordBatch
 //! - `reconcile_batch_to_schema` — handle Avro/Parquet schema differences
 
 use crate::Result;
 use crate::error::CoreError;
 use crate::file_group::reader_v2::buffered_record::{BufferedRecord, RecordPayload};
-use arrow_array::{ArrayRef, RecordBatch};
+use crate::metadata::meta_field::MetaField;
+use arrow_array::{ArrayRef, RecordBatch, StringArray};
 use arrow_schema::{DataType, SchemaRef};
 use std::collections::HashMap;
 use std::sync::Arc;
-
-/// Slice a single row from a RecordBatch as a new single-row RecordBatch.
-///
-/// This is zero-copy (just adjusts array offsets in Arrow).
-pub fn slice_row(batch: &RecordBatch, row_index: usize) -> RecordBatch {
-    batch.slice(row_index, 1)
-}
 
 /// Reassemble a collection of BufferedRecords back into a single RecordBatch
 /// via the Arrow `interleave` kernel (the drain path).
@@ -65,9 +58,14 @@ pub fn records_to_batch(records: Vec<BufferedRecord>, schema: SchemaRef) -> Resu
     let mut slot_of_ptr: HashMap<*const RecordBatch, usize> = HashMap::new();
     let mut indices: Vec<(usize, usize)> = Vec::with_capacity(records.len());
 
+    let operation_column = schema
+        .index_of(MetaField::Operation.as_ref())
+        .ok()
+        .filter(|_| records.iter().any(|record| record.operation.is_some()));
+    let mut operations = operation_column.map(|_| Vec::with_capacity(records.len()));
     for record in records {
         match record.payload {
-            RecordPayload::Delete => continue,
+            RecordPayload::Delete | RecordPayload::DeleteWithImage(_) => continue,
             RecordPayload::BatchRef { batch, row_idx } => {
                 let ptr = Arc::as_ptr(&batch);
                 let slot = match slot_of_ptr.get(&ptr) {
@@ -94,6 +92,9 @@ pub fn records_to_batch(records: Vec<BufferedRecord>, schema: SchemaRef) -> Resu
                 indices.push((slot, 0));
             }
         }
+        if let Some(operations) = &mut operations {
+            operations.push(record.operation);
+        }
     }
 
     if indices.is_empty() {
@@ -101,9 +102,27 @@ pub fn records_to_batch(records: Vec<BufferedRecord>, schema: SchemaRef) -> Resu
     }
 
     let source_refs: Vec<&RecordBatch> = sources.iter().collect();
-    arrow::compute::interleave_record_batch(&source_refs, &indices).map_err(|e| {
-        CoreError::ReadFileSliceError(format!("Failed to interleave record batches: {e}"))
-    })
+    let mut batch =
+        arrow::compute::interleave_record_batch(&source_refs, &indices).map_err(|e| {
+            CoreError::ReadFileSliceError(format!("Failed to interleave record batches: {e}"))
+        })?;
+    if let (Some(index), Some(operations)) = (operation_column, operations) {
+        let stored = batch
+            .column(index)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or_else(|| CoreError::Schema("changelog operation column must be UTF-8".into()))?;
+        let column = StringArray::from_iter(
+            operations
+                .into_iter()
+                .zip(stored.iter())
+                .map(|(operation, value)| operation.map(|op| op.as_name()).or(value)),
+        );
+        let mut columns = batch.columns().to_vec();
+        columns[index] = Arc::new(column);
+        batch = RecordBatch::try_new(schema, columns)?;
+    }
+    Ok(batch)
 }
 
 /// Reconcile a source batch to the target schema if they differ (Avro vs Parquet
@@ -157,6 +176,11 @@ pub(crate) fn reconcile_batch_to_schema(
             let source_col = batch.column(idx);
             if source_col.data_type() == target_field.data_type() {
                 return Ok(source_col.clone());
+            }
+            // Parquet log batches reach the merge in their physical schema.
+            // Rebuild logical Variant values before any positional metadata rewrite.
+            if crate::schema::variant::contains_variant(target_field) {
+                return crate::schema::batch_evolution::evolve_array(source_col, target_field);
             }
             // A base file written before a column was promoted holds the narrow
             // type, and the target is the table's current one. That is a real
@@ -556,16 +580,6 @@ mod tests {
         .unwrap()
     }
 
-    #[test]
-    fn test_slice_row() {
-        let batch = make_test_batch(3);
-        let row = slice_row(&batch, 1);
-        assert_eq!(row.num_rows(), 1);
-        let ctx = RecordContext::default();
-        let keys = ctx.get_record_keys(&row).unwrap();
-        assert_eq!(keys, vec!["key_1"]);
-    }
-
     /// Extract `(key, value)` tuples from a make_test_batch-shaped batch, in row
     /// order, for full-data assertions.
     fn extract_kv(batch: &RecordBatch) -> Vec<(String, i64)> {
@@ -643,7 +657,7 @@ mod tests {
     fn test_records_to_batch_mixed_payloads_and_deletes() {
         let src_a = Arc::new(make_test_batch(3)); // key_0,key_1,key_2
         let schema = src_a.schema();
-        let owned = slice_row(&make_test_batch(10), 7); // key_7 / value 7
+        let owned = make_test_batch(10).slice(7, 1); // key_7 / value 7
         let records = vec![
             BufferedRecord::new_batch_ref("key_2".into(), src_a.clone(), 2, None),
             BufferedRecord::new_delete("gone".into(), None),

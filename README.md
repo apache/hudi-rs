@@ -63,10 +63,11 @@ bindings. It creates, writes, and reads Hudi tables from Rust and Python in a si
 | Table types       | Copy-on-Write (COW), Merge-on-Read (MOR)                                                                        |
 | Table versions    | Read: 6, 8, 9 (Hudi 0.14 and later). Write: 8, 9 (Hudi 1.0 and later), plus a narrow append path on 6           |
 | Queries           | Snapshot, time travel, incremental, read-optimized (MOR), streaming snapshot reads, column filters with pruning |
-| Writes            | Create, append, upsert, update, delete (by predicate or key), overwrite, dynamic partition overwrite            |
+| Writes            | Create, append, upsert, update, delete (by predicate, key, or key columns), overwrite, dynamic partition overwrite |
 | Table services    | Merge-on-read compaction (experimental: on demand, inline, or in the background), rollback of failed writes, timeline archival |
 | Metadata table    | File listings, column and partition stats, record-level index, kept up to date on every write and compacted as it grows (on by default) |
 | Base file formats | Parquet (read and write), Lance (read), HFile (metadata table)                                                  |
+| Variant columns   | Read, shredded or not, and append and upsert on version 9 tables; see the [reader spec](docs/reader-spec.md#variant-columns) and [writer spec](docs/writer-spec.md#variant-writes) |
 | Storage           | Local file system, Amazon S3, Azure Blob Storage, Google Cloud Storage                                          |
 | APIs              | Rust and Python (read and write); C++ and a C ABI (`hudi-ffi`) for file-slice reads                              |
 | Query engines     | [Apache DataFusion](#apache-datafusion) (`datafusion` feature in Rust, included in Python); see [Other Integrations](#other-integrations) |
@@ -182,7 +183,7 @@ under [Documentation](#documentation).
 ## Requirements
 
 - Python 3.10 or later. Wheels are published to PyPI.
-- Rust 1.94.1 or later.
+- Rust 1.95.0 or later.
 - The `hudi` crate carries two features: `datafusion` (off by default, see
   [Apache DataFusion](#apache-datafusion)) and `spill-rocksdb` (on by default), the merge map's
   on-disk tier, which a merge-on-read merge spills to when a file group's log records exceed
@@ -203,6 +204,7 @@ under [Documentation](#documentation).
 - Runnable Rust example: [`crates/core/examples/table_writes.rs`](https://github.com/apache/hudi-rs/blob/main/crates/core/examples/table_writes.rs).
 - Reader semantics (read options, filters, guarantees): [`docs/reader-spec.md`](https://github.com/apache/hudi-rs/blob/main/docs/reader-spec.md).
 - Writer design: [`docs/writer-design.md`](https://github.com/apache/hudi-rs/blob/main/docs/writer-design.md).
+- Writer spec: [`docs/writer-spec.md`](https://github.com/apache/hudi-rs/blob/main/docs/writer-spec.md).
 - Packages: [PyPI](https://pypi.org/project/hudi/) and [crates.io](https://crates.io/crates/hudi).
   Source: [github.com/apache/hudi-rs](https://github.com/apache/hudi-rs). Contributing: [`CONTRIBUTING.md`](https://github.com/apache/hudi-rs/blob/main/CONTRIBUTING.md).
 - Hudi concepts (timeline, table types, query types): [hudi.apache.org/docs/overview](https://hudi.apache.org/docs/overview).
@@ -589,11 +591,16 @@ and reports zero rows.
 # SQL-style update: each value must fit its column's type exactly.
 table.update("city = 'san_francisco'", {"fare": 99.0})
 
-# Delete by predicate (single comparison, or IN for multiple keys).
+# Three ways to delete the row with key "a"; each call below is an alternative.
+# By predicate (single comparison, or IN for multiple keys).
 table.delete("uuid IN ('a')")
 
-# Delete by key, optionally with the partition path.
-table.delete_keys([("b", "city=san_francisco")])
+# By key, optionally with the partition path.
+table.delete_keys([("a", "city=san_francisco")])
+
+# By the key columns of Arrow data; with the partition column present, each key
+# is deleted in its row's partition.
+table.delete_records(pa.table({"uuid": ["a"], "city": ["san_francisco"]}))
 ```
 
 #### Rust
@@ -613,6 +620,8 @@ table.delete_keys([HoodieKey {
     record_key: "a".to_string(),
     partition_path: "city=san_francisco".to_string(),
 }]).await?;
+// Or delete by the key columns of record batches, e.g. a batch of `uuid` and `city`.
+table.delete_records([keys_batch]).await?;
 ```
 
 ### Overwrite
@@ -776,23 +785,17 @@ bindings) are not tied to these versions. The `hudi[datafusion]` extra first shi
 
 | hudi-rs | DataFusion | arrow | Python `datafusion` package |
 |---------|------------|-------|-----------------------------|
+| 0.7 | 55 | 59 | `>=55.0.0,<56` |
 | 0.6 | 55 | 59 | `>=55.0.0,<56` |
 | 0.5 | 54 | 58 | `>=54.0.0,<55` |
 | 0.4 | 46 | 54 | not available |
 | 0.3 | 43 | 53 | not available |
 
-On macOS arm64, a debug build of an application that links `hudi` with the `datafusion` feature
-can fail with `ld: B/BL out of range ... (max +/-128MB)`: unoptimized dependencies push the
-binary's code section past the arm64 branch range. Optimize dependencies in the dev profile:
-
-```toml
-[profile.dev.package."*"]
-opt-level = 1
-```
-
-This workspace applies the same setting from `build-wrapper.sh` on macOS arm64 only, since it
-slows compilation noticeably. It goes away once a Lance release shares the workspace's arrow major
-([#844](https://github.com/apache/hudi-rs/issues/844)).
+The table provider reads string and binary columns as `Utf8View` / `BinaryView` by default,
+following `datafusion.execution.parquet.schema_force_view_types`. Code that downcasts these
+columns to `StringArray` or `BinaryArray` should set that option to `false` (as a session `SET`
+or a `CREATE EXTERNAL TABLE` option for `HudiTableFactory`, or through `new_with_options` for a
+provider built directly, which does not see a session-level `SET`) or handle both array types.
 
 <details>
 <summary>Add crate hudi with datafusion feature to your application to query a Hudi table.</summary>

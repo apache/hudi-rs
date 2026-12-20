@@ -104,7 +104,10 @@ use crate::file_group::reader_v2::row_serde;
 // plain-smoke and ~9% on churn-smoke (merge-heavy) — and, unlike `ahash`, needs no
 // `target-feature=+aes` to do so. `fast` mode drops DoS protection, which is fine:
 // the keys are our own trusted data within a single read, not adversary-controlled.
-pub type MergeHasher = foldhash::fast::RandomState;
+// The seed is fixed rather than random per map: log-only records are emitted in
+// drain order, so a random seed would let two reads of the same file slice return
+// those rows in different orders.
+pub type MergeHasher = foldhash::fast::FixedState;
 /// Merge map: record key → buffered record, with the configurable [`MergeHasher`].
 pub type MergeMap = std::collections::HashMap<String, BufferedRecord, MergeHasher>;
 
@@ -387,7 +390,9 @@ struct PinnedBatch {
 #[derive(Debug, Default)]
 struct PinnedBatches {
     /// `Arc::as_ptr as usize` → pin record.
-    by_ptr: HashMap<usize, PinnedBatch>,
+    /// Hashed with the merge map's hasher: a probe per log record is a hot
+    /// loop, not a place for SipHash.
+    by_ptr: HashMap<usize, PinnedBatch, MergeHasher>,
     /// Running sum of the DISTINCT batches' `batch_bytes` — the true retained
     /// heap of all pinned source batches.
     total_bytes: u64,
@@ -474,8 +479,16 @@ pub struct SpillableRecordMap {
     /// [`CoreError::MemoryLimitExceeded`] (see [`Self::enforce_peak_cap`]).
     max_peak_in_memory_size: Option<u64>,
     /// Parent dir for the lazily-created per-read spill subdirectory.
+    #[cfg_attr(
+        not(feature = "spill-rocksdb"),
+        expect(dead_code, reason = "only the `spill-rocksdb` disk tier reads it")
+    )]
     spill_path: PathBuf,
     /// Spill backend (always RocksDB once constructed).
+    #[cfg_attr(
+        not(feature = "spill-rocksdb"),
+        expect(dead_code, reason = "only the `spill-rocksdb` disk tier reads it")
+    )]
     diskmap_type: DiskMapType,
     /// True once any entry has spilled to disk. Surfaced
     /// to `HoodieReadStats.merge_map_spilled`.
@@ -541,7 +554,9 @@ impl SpillableRecordMap {
     /// `Delete` charge nothing here.
     fn owned_payload_bytes(record: &BufferedRecord) -> u64 {
         match &record.payload {
-            RecordPayload::Owned(batch) => batch.get_array_memory_size() as u64,
+            RecordPayload::Owned(batch) | RecordPayload::DeleteWithImage(batch) => {
+                batch.get_array_memory_size() as u64
+            }
             RecordPayload::BatchRef { .. } | RecordPayload::Delete => 0,
         }
     }
@@ -578,6 +593,7 @@ impl SpillableRecordMap {
     ///   consumed, so this returns 0). Callers wanting a whole-reader figure must
     ///   add those bounded, separately-documented overheads.
     #[must_use]
+    #[cfg(test)]
     pub fn current_in_memory_bytes(&self) -> u64 {
         self.true_retained_bytes()
     }
@@ -713,6 +729,25 @@ impl SpillableRecordMap {
     where
         F: FnOnce(Option<&BufferedRecord>) -> Result<Option<BufferedRecord>>,
     {
+        self.merge_in_place_with(std::borrow::Cow::Borrowed(key), f)
+    }
+
+    /// [`Self::merge_in_place`] for a caller that already owns the key, so a
+    /// vacant slot takes that string instead of allocating a copy. Ingestion
+    /// owns one key per log record, which makes this the common path.
+    pub fn merge_in_place_owned<F>(&mut self, key: String, f: F) -> Result<bool>
+    where
+        F: FnOnce(Option<&BufferedRecord>) -> Result<Option<BufferedRecord>>,
+    {
+        self.merge_in_place_with(std::borrow::Cow::Owned(key), f)
+    }
+
+    fn merge_in_place_with<F>(&mut self, key: std::borrow::Cow<'_, str>, f: F) -> Result<bool>
+    where
+        F: FnOnce(Option<&BufferedRecord>) -> Result<Option<BufferedRecord>>,
+    {
+        let key_cow = key;
+        let key: &str = &key_cow;
         if self.disk.is_none() {
             if let Some(slot) = self.in_memory.get_mut(key) {
                 if let Some(new) = f(Some(&*slot))? {
@@ -741,7 +776,7 @@ impl SpillableRecordMap {
             }
             // Vacant: no existing record. The get_mut borrow has ended.
             if let Some(new) = f(None)? {
-                self.insert(key.to_string(), new)?;
+                self.insert(key_cow.into_owned(), new)?;
             }
             return Ok(false);
         }
@@ -749,7 +784,7 @@ impl SpillableRecordMap {
         let existing = self.get(key)?;
         let had = existing.is_some();
         if let Some(new) = f(existing.as_ref())? {
-            self.insert(key.to_string(), new)?;
+            self.insert(key_cow.into_owned(), new)?;
         }
         Ok(had)
     }
@@ -804,6 +839,7 @@ impl SpillableRecordMap {
     /// Note: compaction runs end-of-scan (after all inserts, before drain), so
     /// the resulting payload-size shift does not affect any spill decision — the
     /// size estimate no longer drives routing at that point.
+    #[cfg(test)]
     pub fn in_memory_mut(&mut self) -> &mut MergeMap {
         &mut self.in_memory
     }
@@ -821,6 +857,7 @@ impl SpillableRecordMap {
     }
 
     /// Current count of distinct pinned source batches (diagnostic).
+    #[cfg(test)]
     pub fn pinned_batch_count(&self) -> usize {
         self.pinned.by_ptr.len()
     }
@@ -1207,6 +1244,7 @@ impl Iterator for SpillDrainIter {
 /// Rows packed into one spilled Arrow batch (multi-row batching). Amortizes the
 /// per-record RocksDB op + IPC framing/decode over many rows — turning the spill
 /// from N single-row blobs into N/`SPILL_BATCH_ROWS` multi-row blobs.
+#[cfg(feature = "spill-rocksdb")]
 const SPILL_BATCH_ROWS: usize = 1024;
 /// Decoded-batch LRU capacity. A batch-sequential drain (and clustered probes)
 /// then pays one RocksDB get + one decode per batch, shared across its rows.
@@ -1216,18 +1254,23 @@ const SPILL_BATCH_ROWS: usize = 1024;
 /// is a fixed overhead *on top of* `hoodie.memory.merge.max.size` and is not
 /// counted against that budget, so for very wide schemas it is a bounded but
 /// non-trivial RAM spike during drain.
+#[cfg(feature = "spill-rocksdb")]
 const SPILL_BATCH_CACHE: usize = 8;
 /// Batch blob tag: body-only (decode against the cached schema).
+#[cfg(feature = "spill-rocksdb")]
 const SPILL_BATCH_TAG_BODY: u8 = 0x01;
 /// Batch blob tag: self-describing IPC stream (fallback when body-only can't
 /// encode, e.g. dictionary columns).
+#[cfg(feature = "spill-rocksdb")]
 const SPILL_BATCH_TAG_FULL: u8 = 0x02;
 
 /// Location of a flushed record: a row inside a spilled batch, or a delete tombstone.
+#[cfg(feature = "spill-rocksdb")]
 enum DiskLoc {
     Data {
         batch_id: u64,
         row_idx: u32,
+        is_delete_image: bool,
     },
     /// A delete tombstone (no batch row). Carries the record's TRUE `record_key`
     /// so a spilled delete round-trips it faithfully: this map may be keyed by
@@ -1235,13 +1278,12 @@ enum DiskLoc {
     /// `record_from_entry` must NOT reconstruct a delete's key from the map key —
     /// doing so would land the tombstone under a position string and silently fail
     /// to suppress its target row after key-based fallback.
-    Delete {
-        record_key: String,
-    },
+    Delete { record_key: String },
 }
 
 /// Per-key index entry for a flushed (on-disk) record. The ordering value is held
 /// here (not in the batch) so a row can be reconstructed without re-extracting it.
+#[cfg(feature = "spill-rocksdb")]
 struct DiskEntry {
     ordering_value: Option<OrderingValue>,
     loc: DiskLoc,
@@ -1355,7 +1397,7 @@ mod rocksdb_disk_tier {
         /// straight to the index. Overwrites repoint the index (stale rows go dead).
         pub fn put(&mut self, key: &str, value: &BufferedRecord) -> Result<()> {
             let was_present = self.staging.contains_key(key) || self.index.contains_key(key);
-            if value.is_delete() {
+            if value.is_delete() && value.delete_image().is_none() {
                 // Delete tombstone: no batch row. Drop any staged data for the key so
                 // `get` sees the delete (the index Delete also shadows a flushed row).
                 self.staging.remove(key);
@@ -1405,26 +1447,29 @@ mod rocksdb_disk_tier {
             }
             let staged: Vec<(String, BufferedRecord)> = self.staging.drain().collect();
             // Group by interned schema id, preserving first-seen order.
-            #[allow(clippy::type_complexity)]
-            let mut groups: Vec<(
-                u32,
-                Vec<RecordBatch>,
-                Vec<(String, Option<OrderingValue>)>,
-            )> = Vec::new();
+            type StagedKey = (String, Option<OrderingValue>, bool);
+            let mut groups: Vec<(u32, Vec<RecordBatch>, Vec<StagedKey>)> = Vec::new();
             for (k, rec) in staged {
-                // Staging holds data only (deletes go to the index in `put`).
-                let batch = rec.get_record().ok_or_else(|| {
-                    CoreError::ReadFileSliceError(
-                        "spill flush: staged record had no data".to_string(),
-                    )
-                })?;
+                let is_delete_image = rec.is_delete();
+                let batch = rec
+                    .get_record()
+                    .or_else(|| rec.delete_image().cloned())
+                    .ok_or_else(|| {
+                        CoreError::ReadFileSliceError(
+                            "spill flush: staged record had no data".to_string(),
+                        )
+                    })?;
                 let sid = self.intern_schema(&batch.schema());
                 match groups.iter_mut().find(|(g, _, _)| *g == sid) {
                     Some((_, rows, keys)) => {
                         rows.push(batch);
-                        keys.push((k, rec.ordering_value.clone()));
+                        keys.push((k, rec.ordering_value, is_delete_image));
                     }
-                    None => groups.push((sid, vec![batch], vec![(k, rec.ordering_value.clone())])),
+                    None => groups.push((
+                        sid,
+                        vec![batch],
+                        vec![(k, rec.ordering_value, is_delete_image)],
+                    )),
                 }
             }
             for (sid, rows, keys) in groups {
@@ -1460,7 +1505,7 @@ mod rocksdb_disk_tier {
                 self.db.write_opt(wb, &Self::write_options()).map_err(|e| {
                     CoreError::ReadFileSliceError(format!("spill: RocksDB batch write failed: {e}"))
                 })?;
-                for (row_idx, (k, ov)) in keys.into_iter().enumerate() {
+                for (row_idx, (k, ov, is_delete_image)) in keys.into_iter().enumerate() {
                     self.index.insert(
                         k,
                         DiskEntry {
@@ -1468,6 +1513,7 @@ mod rocksdb_disk_tier {
                             loc: DiskLoc::Data {
                                 batch_id,
                                 row_idx: row_idx as u32,
+                                is_delete_image,
                             },
                         },
                     );
@@ -1539,14 +1585,21 @@ mod rocksdb_disk_tier {
                     record_key.clone(),
                     entry.ordering_value.clone(),
                 )),
-                DiskLoc::Data { batch_id, row_idx } => {
+                DiskLoc::Data {
+                    batch_id,
+                    row_idx,
+                    is_delete_image,
+                } => {
                     let batch = self.load_batch(*batch_id)?;
                     let row = batch.slice(*row_idx as usize, 1);
-                    Ok(BufferedRecord::new_data(
-                        key.to_string(),
-                        row,
-                        entry.ordering_value.clone(),
-                    ))
+                    // Images are only retained by the key-based changelog
+                    // reader, so the map key is also the original record key.
+                    Ok(if *is_delete_image {
+                        BufferedRecord::new_delete(key.to_owned(), entry.ordering_value.clone())
+                            .with_delete_image(row)
+                    } else {
+                        BufferedRecord::new_data(key.to_owned(), row, entry.ordering_value.clone())
+                    })
                 }
             }
         }
@@ -1576,6 +1629,7 @@ mod rocksdb_disk_tier {
 
         /// The on-disk directory this tier owns. Exposed so a test can assert
         /// the RAII cleanup actually removes it.
+        #[cfg(test)]
         pub fn dir_path(&self) -> &Path {
             self.dir.path()
         }
@@ -1591,6 +1645,10 @@ mod rocksdb_disk_tier {
         }
 
         /// True if there are no spilled entries.
+        #[expect(
+            dead_code,
+            reason = "Java's `RocksDbDiskMap.isEmpty`; `SpillableRecordMap::is_empty` sums `len` over both tiers instead"
+        )]
         pub fn is_empty(&self) -> bool {
             self.len == 0
         }
@@ -1604,7 +1662,9 @@ mod rocksdb_disk_tier {
             let flush_err = self.flush().err();
             let mut entries: Vec<(String, DiskEntry)> = self.index.drain().collect();
             entries.sort_by_key(|(_, e)| match e.loc {
-                DiskLoc::Data { batch_id, row_idx } => (batch_id, row_idx),
+                DiskLoc::Data {
+                    batch_id, row_idx, ..
+                } => (batch_id, row_idx),
                 DiskLoc::Delete { .. } => (u64::MAX, 0),
             });
             RocksDbDrainIter {
@@ -1756,6 +1816,24 @@ mod tests {
         }
     }
 
+    /// Two maps fed the same inserts drain in the same order. The merge map emits
+    /// log-only records in drain order, so a per-instance hash seed would make two
+    /// reads of the same file slice return those rows in different orders.
+    #[test]
+    fn test_drain_iter_same_inserts_same_order() {
+        let drain_keys = || {
+            let mut map = SpillableRecordMap::with_config(mem_only_config());
+            for i in 0..64 {
+                let key = format!("key-{i}");
+                map.insert(key.clone(), record(&key, i)).unwrap();
+            }
+            map.drain_iter()
+                .map(|r| tuple(&r.unwrap()).0)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(drain_keys(), drain_keys());
+    }
+
     /// A config that forces spilling after a couple of entries.
     fn tiny_budget_config(max_in_memory_size: u64) -> SpillConfig {
         SpillConfig {
@@ -1768,6 +1846,7 @@ mod tests {
 
     /// A single-column (key-only) record — a NARROW schema distinct from the
     /// 2-column `record()` fixture. Stands in for a partial-update log record.
+    #[cfg(feature = "spill-rocksdb")]
     fn narrow_record(key: &str) -> BufferedRecord {
         let s = Arc::new(Schema::new(vec![Field::new("key", DataType::Utf8, false)]));
         let batch =
@@ -2148,6 +2227,27 @@ mod tests {
         assert_eq!(back.ordering_value, Some(OrderingValue::Long(3)));
     }
 
+    #[cfg(feature = "spill-rocksdb")]
+    #[test]
+    fn spilled_delete_preserves_original_image() -> Result<()> {
+        let mut map = SpillableRecordMap::with_config(tiny_budget_config(0));
+        let image = record("del", 3).get_record().unwrap();
+        map.insert(
+            "del".to_owned(),
+            BufferedRecord::new_delete("del".to_owned(), Some(OrderingValue::Long(3)))
+                .with_delete_image(image.clone()),
+        )?;
+        assert!(map.spill_fired());
+        let mut drained = map.drain_iter();
+        let row = drained.next().unwrap()?;
+        assert_eq!(row.record_key, "del");
+        assert!(row.is_delete());
+        assert_eq!(row.delete_image(), Some(&image));
+        assert_eq!(row.ordering_value, Some(OrderingValue::Long(3)));
+        assert!(drained.next().is_none());
+        Ok(())
+    }
+
     // ── Iteration order: memory first, then disk ──────────────────────────
 
     // Exercises the on-disk spill tier, which only exists with the backend.
@@ -2344,7 +2444,7 @@ mod tests {
                     }
                 }
                 RecordPayload::Owned(b) => owned_overhead += b.get_array_memory_size() as u64,
-                RecordPayload::Delete => {}
+                RecordPayload::Delete | RecordPayload::DeleteWithImage(_) => {}
             }
         }
         pinned + owned_overhead
@@ -2508,6 +2608,7 @@ mod tests {
 
     /// A config with a huge soft budget (spill never triggered by the budget) but
     /// an explicit HARD peak cap — isolates the [`CONFIG_MAX_PEAK_MEMORY`] path.
+    #[cfg(feature = "spill-rocksdb")]
     fn capped_config(max_peak: u64) -> SpillConfig {
         SpillConfig {
             max_in_memory_size: u64::MAX,

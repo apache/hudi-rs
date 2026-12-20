@@ -26,6 +26,9 @@
 //!
 use super::buffered_record::BufferedRecord;
 use crate::Result;
+use crate::metadata::meta_field::{MetaField, Operation};
+use arrow_array::{Array, RecordBatch, StringArray, new_null_array};
+use arrow_schema::SchemaRef;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Per-merge counts of insert / update / delete operations.
@@ -81,46 +84,71 @@ pub trait UpdateProcessor: Send + Sync + std::fmt::Debug {
 /// method, matching the way the buffer iterator calls `processUpdate` while
 /// holding the processor by reference.
 ///
-/// NOTE: `emit_delete` row-emission is intentionally NOT implemented here.
-/// Gold's `emitDeletes` path emits a synthesized delete row
-/// (`recordContext.getDeleteRow`) and tags `HoodieOperation`; that is a larger
-/// change (delete-row synthesis + operation tagging) gated loudly at the reader
-/// construction boundary (`HoodieFileGroupReader::new`). See the gaps registry.
 #[derive(Debug, Default)]
 pub struct StandardUpdateProcessor {
     num_inserts: AtomicU64,
     num_updates: AtomicU64,
     num_deletes: AtomicU64,
-}
-
-impl StandardUpdateProcessor {
-    pub fn new() -> Self {
-        Self::default()
-    }
+    changelog_schema: Option<SchemaRef>,
+    record_key_fields: Vec<String>,
+    encoded_single_key: bool,
 }
 
 impl UpdateProcessor for StandardUpdateProcessor {
     fn process_update(
         &self,
-        _record_key: &str,
+        record_key: &str,
         previous_record: Option<&BufferedRecord>,
         merged_record: &BufferedRecord,
         is_delete: bool,
     ) -> Result<Option<BufferedRecord>> {
         // Mirrors gold StandardUpdateProcessor.processUpdate (UpdateProcessor.java:88-119).
         if is_delete {
-            // readStats.incrementNumDeletes(); emitDeletes is gated off upstream,
-            // so a delete is always dropped from the output here.
             self.num_deletes.fetch_add(1, Ordering::Relaxed);
-            return Ok(None);
+            let Some(schema) = &self.changelog_schema else {
+                return Ok(None);
+            };
+            let image = merged_record.delete_image().cloned();
+            let operation = image
+                .as_ref()
+                .and_then(|row| {
+                    let op = row
+                        .column_by_name(MetaField::Operation.as_ref())?
+                        .as_any()
+                        .downcast_ref::<StringArray>()?;
+                    (!op.is_null(0))
+                        .then(|| Operation::from_name(op.value(0)).ok())
+                        .flatten()
+                })
+                .filter(|op| *op == Operation::UpdateBefore)
+                .unwrap_or(Operation::Delete);
+            let row = match image {
+                Some(row) => crate::schema::batch_evolution::project_batch_to_schema(&row, schema)?,
+                None if self.record_key_fields.is_empty() => return Ok(None),
+                None => delete_row(
+                    schema,
+                    record_key,
+                    &self.record_key_fields,
+                    self.encoded_single_key,
+                )?,
+            };
+            let mut record = BufferedRecord::new_data(record_key.to_owned(), row, None);
+            record.operation = Some(operation);
+            return Ok(Some(record));
         }
         // handleNonDeletes: prev present → update; prev absent → insert.
-        if previous_record.is_some() {
+        let operation = if previous_record.is_some() {
             self.num_updates.fetch_add(1, Ordering::Relaxed);
+            Operation::UpdateAfter
         } else {
             self.num_inserts.fetch_add(1, Ordering::Relaxed);
+            Operation::Insert
+        };
+        let mut record = merged_record.clone();
+        if self.changelog_schema.is_some() {
+            record.operation = Some(operation);
         }
-        Ok(Some(merged_record.clone()))
+        Ok(Some(record))
     }
 
     fn read_stats_counts(&self) -> UpdateStats {
@@ -132,20 +160,86 @@ impl UpdateProcessor for StandardUpdateProcessor {
     }
 }
 
-/// Factory for creating `UpdateProcessor` instances.
-///
-/// `emit_deletes` is always false in current execution — `emit_delete=true` is
-/// rejected at buffer/loader.rs before this is reached; the parameter exists for
-/// Java signature parity. The standard processor always drops deletes from the
-/// output, so the `true` branch is not yet implemented and asserted against
-/// rather than silently ignored: a caller that reached here asking for deletes
-/// would otherwise get them dropped and no indication why.
-pub fn create_update_processor(emit_deletes: bool) -> Box<dyn UpdateProcessor> {
-    debug_assert!(
-        !emit_deletes,
-        "emitting deletes is not implemented; buffer/loader.rs rejects it upstream"
-    );
-    Box::new(StandardUpdateProcessor::new())
+fn delete_row(
+    schema: &SchemaRef,
+    key: &str,
+    key_fields: &[String],
+    encoded_single_key: bool,
+) -> Result<RecordBatch> {
+    let mut parts = Vec::with_capacity(key_fields.len());
+    match key_fields {
+        [] => {}
+        [name] => {
+            let value = if encoded_single_key {
+                key.strip_prefix(&format!("{name}:")).unwrap_or(key)
+            } else {
+                key
+            };
+            parts.push((name.as_str(), value));
+        }
+        [first, remaining @ ..] => {
+            let invalid_key = || {
+                crate::error::CoreError::InvalidValue(format!(
+                    "cannot decode composite record key '{key}' for a changelog delete"
+                ))
+            };
+            let mut value = key
+                .strip_prefix(&format!("{first}:"))
+                .ok_or_else(invalid_key)?;
+            let mut name = first;
+            for field in remaining {
+                let (part, rest) = value
+                    .split_once(&format!(",{field}:"))
+                    .ok_or_else(invalid_key)?;
+                parts.push((name.as_str(), part));
+                value = rest;
+                name = field;
+            }
+            parts.push((name.as_str(), value));
+        }
+    }
+    let arrays = schema
+        .fields()
+        .iter()
+        .map(|field| {
+            let value = if field.name() == MetaField::RecordKey.as_ref() {
+                Some(key)
+            } else {
+                parts
+                    .iter()
+                    .find(|(name, _)| *name == field.name())
+                    .map(|(_, value)| *value)
+            };
+            match value {
+                Some("__empty__") if field.name() != MetaField::RecordKey.as_ref() => Ok(
+                    arrow::compute::cast(&StringArray::from(vec![""]), field.data_type())?,
+                ),
+                Some(value)
+                    if value != "__null__" || field.name() == MetaField::RecordKey.as_ref() =>
+                {
+                    Ok(arrow::compute::cast(
+                        &StringArray::from(vec![value]),
+                        field.data_type(),
+                    )?)
+                }
+                _ => Ok(new_null_array(field.data_type(), 1)),
+            }
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(RecordBatch::try_new(schema.clone(), arrays)?)
+}
+
+pub fn create_update_processor(
+    changelog_schema: Option<SchemaRef>,
+    record_key_fields: Vec<String>,
+    encoded_single_key: bool,
+) -> Box<dyn UpdateProcessor> {
+    Box::new(StandardUpdateProcessor {
+        changelog_schema,
+        record_key_fields,
+        encoded_single_key,
+        ..Default::default()
+    })
 }
 
 #[cfg(test)]
@@ -167,7 +261,7 @@ mod tests {
     /// numUpdates (prev=Some), numDeletes (is_delete=true).
     #[test]
     fn test_standard_update_processor_counts_inserts_updates_deletes() {
-        let proc = StandardUpdateProcessor::new();
+        let proc = StandardUpdateProcessor::default();
         let rec = make_record("k1");
 
         // Insert: no previous record.

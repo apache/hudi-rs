@@ -42,7 +42,7 @@
 
 use crate::Result;
 use crate::file_group::log_file::log_block::{BlockMetadataKey, BlockType, LogBlock};
-use crate::file_group::log_file::reader::LogFileReader;
+use crate::file_group::log_file::reader::{LogFileReader, ResidentBudget};
 use crate::file_group::reader_v2::buffer::HoodieFileGroupRecordBuffer;
 use crate::file_group::reader_v2::profiling::{profile_add, profile_once};
 use crate::file_group::reader_v2::reader_context::{CompletionGateInputs, ReaderContext};
@@ -50,6 +50,20 @@ use crate::storage::Storage;
 use crate::timeline::selector::InstantRange;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
+
+use futures::{StreamExt, TryStreamExt};
+
+/// Log files of one slice walked at once. Each walk holds at most one fetch
+/// window while it runs, so this bounds the walk's transient memory to this
+/// many windows; content kept past the walk is bounded by one shared budget.
+const LOG_FILE_WALK_CONCURRENCY: usize = 4;
+
+/// [`LOG_FILE_WALK_CONCURRENCY`] for a slice of the metadata table's `files`
+/// partition. Its logs hold one commit's file listing each, so they are a few
+/// KB, and metadata compaction keeps them few (10 by default), so a plan
+/// waiting on them reads them all at once. Every other slice keeps the default
+/// bound: a record index log, for one, can hold a whole load's keys.
+const FILES_PARTITION_LOG_FILE_WALK_CONCURRENCY: usize = 16;
 
 // =========================================================================
 // Pass 1 result
@@ -302,7 +316,13 @@ pub struct Pass2Result {
     pub current_instant_log_blocks: VecDeque<LogBlock>,
     /// Dedup guard — instants whose blocks are enqueued.
     /// Recorded for parity with Java's scan result; nothing reads it back here.
-    #[allow(dead_code)]
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "Java keeps this dedup guard local to the scan; only the tests read the set back"
+        )
+    )]
     pub instant_times_included: HashSet<String>,
     /// Which instant times actually contributed blocks (ordered output).
     pub valid_block_instants: Vec<String>,
@@ -447,7 +467,10 @@ pub struct BaseHoodieLogRecordReader {
     /// Carried for parity. Nothing reads it, so it is inert — the completion gate
     /// below is what actually decides whether an inflight instant is admitted,
     /// and `ReaderParameters` never sets this true.
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "Java's `allowInflightInstants` escape hatch for the completed/inflight check; `ReaderParameters` never sets it to true"
+    )]
     pub allow_inflight_instants: bool,
     /// Inputs for the Gate-3 completed/inflight check. `Some` only for
     /// table version < 8 (v1 timeline layout); `None` for v8+ and when no timeline is available,
@@ -478,6 +501,121 @@ pub struct BaseHoodieLogRecordReader {
     pub merge_insert_us: u64,
 }
 
+/// Fetch headers in parallel while preserving the caller's log file order.
+pub(crate) async fn walk_log_headers(
+    hudi_configs: Arc<crate::config::HudiConfigs>,
+    storage: Arc<crate::storage::Storage>,
+    paths: Vec<String>,
+) -> Result<Vec<Vec<LogBlock>>> {
+    // Content the walk already fetched may be kept across the whole scan, up to
+    // `LOG_FILE_WALK_CONCURRENCY` windows: whole blocks that fit in the window,
+    // and the start of a block that runs past it (its prefix), so Pass 3 reads
+    // only the rest. Kept bytes cost no second request, but they are memory
+    // that Pass 3's budget does not bound, so every walk reserves from this one
+    // budget. With a single window for the scan, only the first of a slice's
+    // large log files could keep its prefix.
+    let resident_budget = Arc::new(ResidentBudget::new(
+        crate::storage::reader::stream_window_size(&hudi_configs)
+            .unwrap_or(0)
+            .saturating_mul(LOG_FILE_WALK_CONCURRENCY as u64),
+    ));
+    // Walk headers only, out of a bounded fetch window. Passes 1 and 2
+    // read nothing but a block's header, so the gates below decide what is
+    // admitted before any content is fetched or decoded, and Pass 3 reads
+    // each admitted block's own content. A block the gates discard
+    // therefore costs no bytes and cannot fail the read by being
+    // undecodable. No instant range is applied here: the gates decide,
+    // rather than filtering twice with different rules.
+    //
+    // The files are walked concurrently, up to `concurrency` at a time, so
+    // a slice's log GETs overlap instead of queueing; `buffered` returns
+    // the walks in file order whatever order they finish in, so the gates
+    // see the blocks in log order. Each walk holds one fetch window while
+    // it runs, so the transient memory is up to that many windows; what
+    // is kept past the walk stays within the one shared budget.
+    let files_partition = crate::util::path::is_metadata_table_path(storage.base_url.path())
+        && paths.iter().all(|path| path.starts_with("files/"));
+    let concurrency = if files_partition {
+        FILES_PARTITION_LOG_FILE_WALK_CONCURRENCY
+    } else {
+        LOG_FILE_WALK_CONCURRENCY
+    };
+    let walks = paths.into_iter().map(|path: String| {
+        let hudi_configs = hudi_configs.clone();
+        let storage = storage.clone();
+        let resident_budget = resident_budget.clone();
+        async move {
+            let mut reader = LogFileReader::new_streaming(hudi_configs, storage, &path).await?;
+            let blocks = reader
+                .read_all_blocks_metadata_only_within(&resident_budget)
+                .await?;
+            // A file inside one fetch window costs a single request whose
+            // blocking read can complete before this task is ever
+            // suspended, and Pass 3 then decodes resident bytes with no
+            // I/O at all, so nothing in the scan is guaranteed to reach
+            // the scheduler. On a single-worker runtime that starves every
+            // task sharing it for the whole scan; one explicit yield per
+            // file keeps the walk cooperative whatever the I/O timing.
+            tokio::task::yield_now().await;
+            Ok::<_, crate::error::CoreError>(blocks)
+        }
+    });
+    futures::stream::iter(walks)
+        .buffered(concurrency)
+        .try_collect()
+        .await
+}
+
+/// Decode the selected blocks lazily, preserving their data and delete batches.
+pub(crate) fn decode_log_blocks(
+    decoder: crate::file_group::log_file::content::Decoder,
+    blocks: impl Iterator<Item = LogBlock> + Send + 'static,
+) -> futures::stream::BoxStream<'static, Result<(BlockType, arrow_array::RecordBatch)>> {
+    let decoder = Arc::new(decoder);
+    futures::stream::iter(blocks)
+        .then(move |mut block| {
+            let decoder = decoder.clone();
+            async move {
+                block.load_content(&decoder).await?;
+                let block_type = block.block_type;
+                let records = block.content.into_records().ok_or_else(|| {
+                    crate::error::CoreError::LogBlockError(
+                        "changelog block has no Arrow records".into(),
+                    )
+                })?;
+                Ok::<_, crate::error::CoreError>(futures::stream::iter(
+                    records
+                        .data_batches
+                        .into_iter()
+                        .chain(records.delete_batches.into_iter().map(|(batch, _)| batch))
+                        .map(move |batch| Ok((block_type.clone(), batch))),
+                ))
+            }
+        })
+        .try_flatten()
+        .boxed()
+}
+
+/// Apply the same instant, rollback and compaction selection for merged and
+/// unmerged log readers.
+pub(crate) fn select_log_blocks(
+    blocks: Vec<LogBlock>,
+    latest_instant_time: &str,
+    instant_range: &Option<InstantRange>,
+    timezone: &str,
+    completion_gate: Option<&CompletionGate<'_>>,
+) -> Result<(Pass1Result, Pass2Result)> {
+    let mut pass1 = forward_scan_pass1(
+        blocks,
+        latest_instant_time,
+        instant_range,
+        timezone,
+        completion_gate,
+    )?;
+    let pass2 = reverse_scan_pass2(&mut pass1);
+    Ok((pass1, pass2))
+}
+
 impl BaseHoodieLogRecordReader {
     /// Mirrors Java's `scanInternal(Option<KeySpec> keySpecOpt, boolean skipProcessingBlocks)`.
     ///
@@ -497,46 +635,19 @@ impl BaseHoodieLogRecordReader {
 
         let timezone = self.reader_context.timezone();
 
-        // Collect every block from every log file for the Pass-1 gate sweep.
-        let mut all_blocks: Vec<LogBlock> = Vec::new();
         let hudi_configs = Arc::new(crate::config::HudiConfigs::new(
             self.reader_context.table_config.clone(),
         ));
-        // One window's worth of content may be kept from the walk across the whole
-        // scan, not per file. Blocks the walk was already holding bytes for cost no
-        // second request, but keeping them is memory, and Pass 3's budget bounds
-        // only the deferred remainder. Sharing one budget across every log file is
-        // what keeps peak residency at one window, which is the bound the
-        // headers-only walk exists to buy.
-        let mut resident_budget =
-            crate::storage::reader::stream_window_size(&hudi_configs).unwrap_or(0);
-        profile_once!(self.log_block_read_us, {
-            for path in &self.log_file_paths.clone() {
-                // Walk headers only, out of a bounded fetch window. Passes 1 and 2
-                // read nothing but a block's header, so the gates below decide what
-                // is admitted before any content is fetched or decoded, and Pass 3
-                // reads each admitted block's own content. A block the gates discard
-                // therefore costs no bytes and cannot fail the read by being
-                // undecodable. No instant range is applied here: the gates decide,
-                // rather than filtering twice with different rules.
-                let mut reader =
-                    LogFileReader::new_streaming(hudi_configs.clone(), self.storage.clone(), path)
-                        .await?;
-                let blocks = reader
-                    .read_all_blocks_metadata_only(&mut resident_budget)
-                    .await?;
-                self.total_log_files += 1;
-                all_blocks.extend(blocks);
-                // A file inside one fetch window costs a single request whose
-                // blocking read can complete before this task is ever suspended,
-                // and Pass 3 then decodes resident bytes with no I/O at all — so
-                // nothing in the scan is guaranteed to reach the scheduler. On a
-                // single-worker runtime that starves every task sharing it for
-                // the whole scan; one explicit yield per file keeps the walk
-                // cooperative whatever the I/O timing.
-                tokio::task::yield_now().await;
-            }
+        let walked = profile_once!(self.log_block_read_us, {
+            walk_log_headers(
+                hudi_configs.clone(),
+                self.storage.clone(),
+                self.log_file_paths.clone(),
+            )
+            .await?
         });
+        self.total_log_files = walked.len() as u64;
+        let all_blocks = walked.into_iter().flatten().collect();
 
         // Pass 1: Forward scan with 5 gates. The completed/inflight gate (Gate 3)
         // is applied when the caller supplied the timeline sets — a `Table` read of a
@@ -545,7 +656,7 @@ impl BaseHoodieLogRecordReader {
             .completion_gate_inputs
             .as_deref()
             .map(CompletionGate::new);
-        let mut pass1 = forward_scan_pass1(
+        let (pass1, mut pass2) = select_log_blocks(
             all_blocks,
             &self.latest_instant_time,
             &self.instant_range,
@@ -556,9 +667,6 @@ impl BaseHoodieLogRecordReader {
         self.total_log_blocks = pass1.total_log_blocks;
         self.total_corrupt_blocks = pass1.total_corrupt_blocks;
         self.total_rollbacks = pass1.total_rollbacks;
-
-        // Pass 2: Reverse iteration with compaction resolution
-        let mut pass2 = reverse_scan_pass2(&mut pass1);
 
         self.valid_block_instants = pass2.valid_block_instants;
 
@@ -600,54 +708,75 @@ impl BaseHoodieLogRecordReader {
     ///
     /// Point-wise record lookups are only enabled when scanner is NOT in
     /// full-scan mode.
-    /// Java-parity accessors over the scan result; the reader reads the fields it
-    /// owns directly.
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "Java's `shouldLookupRecords`, which tells the log reader to enable point lookups; this reader has no point-lookup path yet"
+    )]
     pub fn should_lookup_records(&self) -> bool {
         !self.force_full_scan
     }
 
     // ── Getters (mirrors Java's getter methods on BaseHoodieLogRecordReader) ──
 
-    /// Java-parity accessors over the scan stats.
-    #[allow(dead_code)]
+    /// Mirrors Java's `getProgress()`.
+    #[expect(
+        dead_code,
+        reason = "Java's `getProgress` (Lombok `@Getter` on `progress`); no caller here reports scan progress yet"
+    )]
     pub fn get_progress(&self) -> f32 {
         self.progress
     }
 
-    /// Java-parity accessors over the scan stats; the loader copies the struct's
-    /// fields into `HoodieReadStats` directly.
-    #[allow(dead_code)]
+    /// Mirrors Java's `getTotalLogFiles()`.
+    #[expect(
+        dead_code,
+        reason = "Java's `getTotalLogFiles`; the loader copies the stats fields into `HoodieReadStats` directly"
+    )]
     pub fn get_total_log_files(&self) -> u64 {
         self.total_log_files
     }
 
-    /// Java-parity accessors; see `get_total_log_files`.
-    #[allow(dead_code)]
+    /// Mirrors Java's `getTotalLogRecords()`.
+    #[expect(
+        dead_code,
+        reason = "Java's `getTotalLogRecords`; the loader copies the stats fields into `HoodieReadStats` directly"
+    )]
     pub fn get_total_log_records(&self) -> u64 {
         self.total_log_records
     }
 
-    /// See `get_total_log_files`.
-    #[allow(dead_code)]
+    /// Mirrors Java's `getTotalLogBlocks()`.
+    #[expect(
+        dead_code,
+        reason = "Java's `getTotalLogBlocks`; the loader copies the stats fields into `HoodieReadStats` directly"
+    )]
     pub fn get_total_log_blocks(&self) -> u64 {
         self.total_log_blocks
     }
 
-    /// See `get_total_log_files`.
-    #[allow(dead_code)]
+    /// Mirrors Java's `getTotalRollbacks()`.
+    #[expect(
+        dead_code,
+        reason = "Java's `getTotalRollbacks`; the loader copies the stats fields into `HoodieReadStats` directly"
+    )]
     pub fn get_total_rollbacks(&self) -> u64 {
         self.total_rollbacks
     }
 
-    /// See `get_total_log_files`.
-    #[allow(dead_code)]
+    /// Mirrors Java's `getTotalCorruptBlocks()`.
+    #[expect(
+        dead_code,
+        reason = "Java's `getTotalCorruptBlocks`; the loader copies the stats fields into `HoodieReadStats` directly"
+    )]
     pub fn get_total_corrupt_blocks(&self) -> u64 {
         self.total_corrupt_blocks
     }
 
-    /// See `get_total_log_files`.
-    #[allow(dead_code)]
+    /// Mirrors Java's `getValidBlockInstants()`.
+    #[expect(
+        dead_code,
+        reason = "Java's `getValidBlockInstants` (Lombok `@Getter`), which `LogScanningRecordBufferLoader` calls; here `HoodieMergedLogRecordReader::into_parts` moves the list out to the loader instead"
+    )]
     pub fn get_valid_block_instants(&self) -> &[String] {
         &self.valid_block_instants
     }
@@ -759,6 +888,18 @@ impl BaseHoodieLogRecordReader {
             let len = location.content_length;
             let file = fetcher.location();
 
+            // A block whose start the walk kept is fetched on its own, so only
+            // its remainder is read.
+            if fetcher.held_prefix().is_some() {
+                if !current.is_empty() {
+                    windows.push(std::mem::take(&mut current));
+                    current_bytes = 0;
+                    current_file = None;
+                }
+                windows.push(vec![idx]);
+                continue;
+            }
+
             let spans_files = current_file.is_some_and(|f| f != file);
             let over_budget = !current.is_empty() && current_bytes.saturating_add(len) > budget;
             if spans_files || over_budget {
@@ -779,17 +920,40 @@ impl BaseHoodieLogRecordReader {
     }
 
     /// Issue one batched read for `window` and record the bytes against each index.
+    /// A block alone in its window is read by itself instead, after any start the
+    /// walk kept of it.
     ///
     /// `get_ranges` coalesces ranges that sit close together, so a run of
     /// adjacent blocks costs one round trip instead of one each; reading them one
     /// at a time is the same bytes and many more round trips, which is what
     /// dominates on object storage.
     async fn fetch_window(
-        blocks: &[LogBlock],
+        blocks: &mut [LogBlock],
         batch: &[usize],
         out: &mut HashMap<usize, bytes::Bytes>,
     ) -> Result<()> {
         use crate::file_group::log_file::log_block::DeferredContent;
+
+        // A block alone in its window is one that is large or whose start the
+        // walk kept: read what it lacks, in parallel parts when that is large.
+        if let [idx] = batch {
+            let Some(DeferredContent { fetcher, location }) =
+                blocks[*idx].deferred_content.as_mut()
+            else {
+                return Ok(());
+            };
+            let prefix = fetcher.take_held_prefix();
+            let bytes = fetcher
+                .read_content_with_prefix(
+                    location.content_position,
+                    location.content_length,
+                    prefix,
+                )
+                .await
+                .map_err(crate::error::CoreError::ReadLogFileError)?;
+            out.insert(*idx, bytes);
+            return Ok(());
+        }
 
         let Some(DeferredContent { fetcher, .. }) = blocks[batch[0]].deferred_content.as_ref()
         else {
@@ -896,6 +1060,37 @@ impl BaseHoodieLogRecordReader {
                 .reader_schema_json
                 .clone(),
         )
+        .with_projection(self.log_projection())
+    }
+
+    /// The columns a full Avro log block is decoded to when there is no reader
+    /// schema: the merge schema, plus the fields that can mark a record deleted,
+    /// which a log record may carry outside it. `None` decodes every column.
+    fn log_projection(&self) -> Option<Arc<Vec<String>>> {
+        let required = self
+            .reader_context
+            .schema_handler
+            .required_schema
+            .as_ref()?;
+        let mut columns: Vec<String> = required.fields().iter().map(|f| f.name().clone()).collect();
+        let mut keep = |name: &str| {
+            if !columns.iter().any(|c| c.eq_ignore_ascii_case(name)) {
+                columns.push(name.to_string());
+            }
+        };
+        keep("_hoodie_is_deleted");
+        keep("_hoodie_operation");
+        // The delete context also synthesizes a legacy payload's marker on tables
+        // below version 9, which no config key names.
+        if let Some((field, _)) = self
+            .reader_context
+            .schema_handler
+            .delete_context()
+            .and_then(|d| d.custom_delete_marker.as_ref())
+        {
+            keep(field);
+        }
+        Some(Arc::new(columns))
     }
 
     /// Merge `range` of the queued blocks, oldest first.
@@ -936,6 +1131,9 @@ impl BaseHoodieLogRecordReader {
                     | BlockType::HfileData
             ) {
                 block.resident_content = None;
+                if let Some(deferred) = block.deferred_content.as_mut() {
+                    deferred.fetcher.take_held_prefix();
+                }
             }
 
             // Decode this block's content now that it is known to be admitted. A
@@ -957,6 +1155,15 @@ impl BaseHoodieLogRecordReader {
 
             match block.block_type {
                 BlockType::AvroData | BlockType::ParquetData | BlockType::HfileData => {
+                    if let Some(projection) = &self.reader_context.schema_handler.variant_projection
+                        && let crate::file_group::log_file::log_block::LogBlockContent::Records(
+                            records,
+                        ) = &mut block.content
+                    {
+                        for batch in &mut records.data_batches {
+                            *batch = projection.project_batch(batch)?;
+                        }
+                    }
                     profile_add!(
                         self.merge_upsert_us,
                         self.record_buffer.process_data_block(block)
@@ -1193,7 +1400,7 @@ mod tests {
         // regime in which the prefetch has anything to do. With a budget the walk
         // keeps both blocks' bytes, `plan_content_windows` returns nothing, and
         // this test would pass without ever calling `fetch_window`.
-        let blocks = reader.read_all_blocks_metadata_only(&mut 0).await.unwrap();
+        let mut blocks = reader.read_all_blocks_metadata_only(&mut 0).await.unwrap();
         let admitted = blocks
             .iter()
             .filter(|b| {
@@ -1208,7 +1415,7 @@ mod tests {
         let budget = crate::storage::reader::stream_window_size(&configs).unwrap();
         let mut fetched: HashMap<usize, bytes::Bytes> = HashMap::new();
         for window in BaseHoodieLogRecordReader::plan_content_windows(&blocks, budget) {
-            BaseHoodieLogRecordReader::fetch_window(&blocks, &window, &mut fetched)
+            BaseHoodieLogRecordReader::fetch_window(&mut blocks, &window, &mut fetched)
                 .await
                 .unwrap();
         }
@@ -1235,6 +1442,98 @@ mod tests {
                 "block {idx} must get exactly its own range"
             );
         }
+    }
+
+    /// A block whose start the walk kept is fetched alone and only past that
+    /// start, and comes back whole. Grouped with a neighbour, the batched read
+    /// would fetch its whole range again.
+    #[tokio::test]
+    async fn test_prefetch_reads_only_what_the_walk_did_not_keep() {
+        use crate::config::HudiConfigs;
+        use crate::storage::counting::CountingObjectStore;
+        use std::path::PathBuf;
+
+        // Two copies of a one-block fixture, each block longer than the window.
+        let dir = PathBuf::from("tests/data/log_files/valid_log_avro_data");
+        let one = std::fs::read(
+            dir.join(".ff32ab89-5ad0-4968-83b4-89a34c95d32f-0_20250316025816068.log.1_0-54-122"),
+        )
+        .unwrap();
+        let mut doubled = one.clone();
+        doubled.extend_from_slice(&one);
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("doubled.log"), &doubled).unwrap();
+        let base_url = url::Url::from_directory_path(tmp.path()).unwrap();
+        let window: u64 = 1024;
+        assert!(
+            one.len() as u64 > window,
+            "each block must outgrow the window"
+        );
+        let configs = Arc::new(HudiConfigs::new([(
+            crate::storage::reader::CONFIG_DFS_BUFFER_MAX_SIZE,
+            window.to_string(),
+        )]));
+        let (store, counts) =
+            CountingObjectStore::new(Arc::new(object_store::local::LocalFileSystem::new()));
+        let storage = Storage::new_with_object_store(base_url, store, configs.clone());
+        let mut reader = LogFileReader::new_streaming(configs, storage, "doubled.log")
+            .await
+            .unwrap();
+        let mut blocks = reader
+            .read_all_blocks_metadata_only_within(&ResidentBudget::new(u64::MAX))
+            .await
+            .unwrap();
+        let kept: Vec<u64> = blocks
+            .iter()
+            .map(|b| {
+                let fetcher = &b.deferred_content.as_ref().unwrap().fetcher;
+                fetcher.held_prefix().map_or(0, |p| p.len() as u64)
+            })
+            .collect();
+        assert_eq!(kept.len(), 2);
+        assert!(
+            kept.iter().all(|k| *k > 0),
+            "the walk keeps each block's start"
+        );
+        let walked = counts.bytes_read() as u64;
+
+        // A budget both blocks fit in, so only the kept start sends each alone.
+        let windows = BaseHoodieLogRecordReader::plan_content_windows(&blocks, u64::MAX);
+        assert_eq!(windows, vec![vec![0], vec![1]]);
+        let mut fetched: HashMap<usize, bytes::Bytes> = HashMap::new();
+        for window in windows {
+            BaseHoodieLogRecordReader::fetch_window(&mut blocks, &window, &mut fetched)
+                .await
+                .unwrap();
+        }
+
+        let mut rest = 0;
+        for (idx, block) in blocks.iter().enumerate() {
+            let loc = &block.deferred_content.as_ref().unwrap().location;
+            rest += loc.content_length - kept[idx];
+            let range =
+                loc.content_position as usize..(loc.content_position + loc.content_length) as usize;
+            assert_eq!(
+                fetched[&idx][..],
+                doubled[range],
+                "block {idx} comes back whole"
+            );
+            assert!(
+                block
+                    .deferred_content
+                    .as_ref()
+                    .unwrap()
+                    .fetcher
+                    .held_prefix()
+                    .is_none(),
+                "block {idx} gives up its start"
+            );
+        }
+        assert_eq!(
+            counts.bytes_read() as u64 - walked,
+            rest,
+            "only what the walk did not keep is read"
+        );
     }
 
     /// Create a data block with given instant time and a tag for identification.
@@ -2430,6 +2729,142 @@ mod tests {
             merge_upsert_us: 0,
             merge_insert_us: 0,
         }
+    }
+
+    /// A v8 table on `AWSDmsAvroPayload` marks deletes with `Op = 'D'`, a marker
+    /// the delete context synthesizes from the payload class. The narrowed decode
+    /// keeps `Op` even when the base file's schema, and so the merge schema,
+    /// lacks it, or a log delete would decode without its marker.
+    #[test]
+    fn log_projection_keeps_the_delete_marker_the_delete_context_resolves() {
+        use crate::file_group::reader_v2::schema_handler::FileGroupReaderSchemaHandler;
+        use arrow_schema::{DataType, Field, Schema};
+
+        let mut ctx = ReaderContext::empty();
+        for (k, v) in [
+            ("hoodie.table.version", "8"),
+            (
+                "hoodie.compaction.payload.class",
+                "org.apache.hudi.common.model.AWSDmsAvroPayload",
+            ),
+            ("hoodie.table.recordkey.fields", "id"),
+            ("hoodie.table.ordering.fields", "ts"),
+        ] {
+            ctx.table_config.insert(k.to_string(), v.to_string());
+        }
+        ctx.rebuild_record_context(String::new());
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("_hoodie_record_key", DataType::Utf8, false),
+            Field::new("id", DataType::Utf8, false),
+            Field::new("ts", DataType::Int64, false),
+            Field::new("val", DataType::Utf8, true),
+        ]));
+        let mut handler = FileGroupReaderSchemaHandler::new()
+            .with_table_schema(schema.clone())
+            .with_data_schema(schema)
+            .with_requested_schema(Arc::new(Schema::new(vec![Field::new(
+                "val",
+                DataType::Utf8,
+                true,
+            )])));
+        let key_field = ctx.record_key_field().to_string();
+        let ordering = ctx.record_context.ordering_field_names.clone();
+        handler
+            .prepare_required_schema(
+                true,
+                &[key_field],
+                &ordering,
+                &ctx.table_config,
+                false,
+                "EVENT_TIME_ORDERING",
+            )
+            .unwrap();
+        ctx.schema_handler = handler;
+        let mut reader = reader_with(false, None);
+        reader.reader_context = Arc::new(ctx);
+
+        let projection = reader
+            .log_projection()
+            .expect("a merge schema narrows the decode");
+        assert!(
+            projection.iter().any(|c| c == "Op"),
+            "projection {projection:?} must keep the delete marker"
+        );
+    }
+
+    /// Log files walked concurrently are gated in file order whatever order
+    /// their walks finish in. The first file holds a data block whose content
+    /// is not decodable; the second holds the rollback of its instant. The
+    /// first file's reads are delayed so the second walk finishes first. The
+    /// rollback must still apply to the first file's block, which is then never
+    /// decoded; applied out of order, the scan would decode it and fail.
+    #[tokio::test]
+    async fn concurrent_walks_apply_a_later_files_rollback_in_order() {
+        use crate::file_group::log_file::writer::write_log_block;
+        use crate::storage::counting::CountingObjectStore;
+        use object_store::{ObjectStoreExt, PutPayload};
+
+        let data_instant = "20250101000001000";
+        let rollback_instant = "20250101000002000";
+        let first = ".fg-0_20250101000000000.log.1_0-1-1";
+        let second = ".fg-0_20250101000000000.log.2_0-1-1";
+        let data = write_log_block(
+            BlockType::AvroData,
+            HashMap::from([
+                (BlockMetadataKey::InstantTime, data_instant.to_string()),
+                (
+                    BlockMetadataKey::Schema,
+                    r#"{"type":"record","name":"r","fields":[{"name":"a","type":"int"}]}"#
+                        .to_string(),
+                ),
+            ]),
+            b"not an avro block",
+        );
+        let rollback = write_log_block(
+            BlockType::Command,
+            HashMap::from([
+                (BlockMetadataKey::InstantTime, rollback_instant.to_string()),
+                (
+                    BlockMetadataKey::TargetInstantTime,
+                    data_instant.to_string(),
+                ),
+                (
+                    BlockMetadataKey::CommandBlockType,
+                    (CommandBlock::Rollback as u32).to_string(),
+                ),
+            ]),
+            b"",
+        );
+        let memory = object_store::memory::InMemory::new();
+        for (name, bytes) in [(first, data), (second, rollback)] {
+            memory
+                .put(
+                    &object_store::path::Path::from(format!("table/{name}")),
+                    PutPayload::from(bytes),
+                )
+                .await
+                .unwrap();
+        }
+        let (store, _) = CountingObjectStore::new(Arc::new(memory));
+        store.delay_reads(first, std::time::Duration::from_millis(300));
+
+        let mut reader = reader_with(false, None);
+        reader.storage = Storage::new_with_object_store(
+            url::Url::parse("memory:///table/").unwrap(),
+            store,
+            Arc::new(crate::config::HudiConfigs::empty()),
+        );
+        reader.log_file_paths = vec![first.to_string(), second.to_string()];
+        reader.scan_internal(false).await.unwrap();
+        assert_eq!(reader.total_log_files, 2);
+        assert_eq!(reader.total_rollbacks, 1);
+        assert!(
+            !reader
+                .valid_block_instants
+                .iter()
+                .any(|i| i == data_instant),
+            "the rolled-back instant is not merged"
+        );
     }
 
     fn a_row_filter_builder() -> crate::storage::RowFilterBuilder {

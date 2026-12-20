@@ -59,8 +59,21 @@ jobs:
     runs-on: ${{ matrix.os }}
     container:
       image: xd009642/tarpaulin:0.37.2
-      options: --security-opt seccomp=unconfined
+      # The host's preinstalled toolchains are bind-mounted in so the first step can delete
+      # them: the container shares the host's disk, and the instrumented test build outgrows
+      # what is left free otherwise.
+      options: >-
+        --security-opt seccomp=unconfined
+        -v /usr/share/dotnet:/host-free/dotnet
+        -v /usr/local/lib/android:/host-free/android
+        -v /opt/ghc:/host-free/ghc
+        -v /usr/local/.ghcup:/host-free/ghcup
     steps:
+      - name: Free host disk
+        run: |
+          find /host-free -mindepth 2 -maxdepth 2 -exec rm -rf {} + || true
+          rm -rf /__t/CodeQL || true
+          df -h /
       - uses: actions/checkout@v7
       - name: Install system dependencies
         # librocksdb-sys generates its bindings with bindgen at build time, which
@@ -68,6 +81,11 @@ jobs:
         run: |
           apt-get update
           apt-get install -y protobuf-compiler clang libclang-dev
+      # Cargo.lock is not committed, and rust-cache hashes it into the key only
+      # when it exists. Resolving it first makes the key follow dependency
+      # releases, so main saves a cache that matches what pull requests build.
+      - name: Resolve dependencies
+        run: cargo generate-lockfile
       - name: Cache dependencies
         uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -87,6 +105,13 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Rust unit tests with coverage report
         run: make coverage-xml
+      # Coverage is complete. Drop the linked test executables before the
+      # uninstrumented doctest build, keeping dependency libraries for the cache.
+      - name: Remove coverage test binaries
+        run: find target/debug/deps -maxdepth 1 -type f -perm -100 ! -name '*.*' -delete
+      # Tarpaulin runs lib, bin and integration test targets only, not doctests.
+      - name: Rust doctests
+        run: make test-rust-doc
       - name: Upload coverage report
         uses: actions/upload-artifact@v7
         with:
@@ -103,6 +128,9 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
+      # Resolved before caching so the key follows dependency releases; see rust-tests.
+      - name: Resolve dependencies
+        run: cargo generate-lockfile
       - name: Cache dependencies
         uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -191,6 +219,9 @@ jobs:
           fi
           rustup toolchain install "$msrv" --profile minimal
           echo "MSRV=$msrv" >> "$GITHUB_ENV"
+      # Resolved before caching so the key follows dependency releases; see rust-tests.
+      - name: Resolve dependencies
+        run: cargo +"$MSRV" generate-lockfile
       - name: Cache dependencies
         uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -239,6 +270,9 @@ jobs:
         if: runner.os == 'macOS'
         run: brew install protobuf
 
+      # Resolved before caching so the key follows dependency releases; see rust-tests.
+      - name: Resolve dependencies
+        run: cargo generate-lockfile
       # Cache Rust dependencies and build artifacts
       - name: Cache Rust dependencies
         uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -249,7 +283,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: install uv and set the python version
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.7.19"
           python-version: ${{ matrix.python-version }}

@@ -321,7 +321,8 @@ pub struct LogBlock {
 #[derive(Debug, Clone)]
 pub struct DeferredContent {
     pub location: LogBlockContentLocation,
-    /// Reads this block's own content range, holding no file bytes.
+    /// Reads this block's own content range. Holds no file bytes, except the
+    /// start of the content when the walk kept it.
     pub fetcher: LogBlockFetcher,
 }
 
@@ -341,14 +342,15 @@ impl LogBlock {
         if let Some(bytes) = self.resident_content.take() {
             return self.decode_fetched(decoder, bytes);
         }
-        let Some(DeferredContent { location, fetcher }) = self.deferred_content.as_ref() else {
+        let Some(DeferredContent { location, fetcher }) = self.deferred_content.as_mut() else {
             return Err(CoreError::LogBlockError(
                 "Cannot load the content of a block that was not read headers-only".to_string(),
             ));
         };
 
+        let prefix = fetcher.take_held_prefix();
         let bytes = fetcher
-            .read_content(location.content_position, location.content_length)
+            .read_content_with_prefix(location.content_position, location.content_length, prefix)
             .await
             .map_err(CoreError::ReadLogFileError)?;
         self.decode_fetched(decoder, bytes)

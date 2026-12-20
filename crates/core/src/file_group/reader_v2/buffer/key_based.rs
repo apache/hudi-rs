@@ -37,6 +37,7 @@
 //! - `hasNextBaseRecord` → `has_next_base_record`
 
 use crate::Result;
+use crate::file_group::log_file::content::PARTIAL_UPDATE_SCHEMA_KEY;
 use crate::file_group::log_file::log_block::{LogBlock, LogBlockContent};
 use crate::file_group::reader_v2::buffer::record_buffer::FileGroupRecordBuffer;
 use crate::file_group::reader_v2::buffer::record_positions::base_row_position_array;
@@ -130,6 +131,7 @@ pub(super) enum BaseMatch {
 pub struct KeyBasedFileGroupRecordBuffer {
     /// Common buffer state.
     pub base: FileGroupRecordBuffer,
+    emit_delete: bool,
 
     /// Reader context (mirrors Java's readerContext).
     pub reader_context: Arc<ReaderContext>,
@@ -162,6 +164,14 @@ pub struct KeyBasedFileGroupRecordBuffer {
     /// back to [`DefaultRetain::OnNull`] (the behavior for a field with no
     /// declared default).
     default_retains: HashMap<String, DefaultRetain>,
+
+    /// Base-file positions that have a buffered log record, kept by the
+    /// position-based buffer while it merges by position. The position merge
+    /// kernel looks a base row up in the merge map only when its position is
+    /// here, so the rows no log record touches (almost all of them) cost a
+    /// bitmap probe instead of a decimal-string key and a hash lookup. `None`
+    /// means every row is looked up.
+    pub(super) position_filter: Option<roaring::RoaringTreemap>,
 }
 
 /// Per-field IGNORE_DEFAULTS retention rule, mirroring Java
@@ -209,6 +219,22 @@ const PARTIAL_UPDATE_MODE: &str = "hoodie.table.partial.update.mode";
 /// column in the incoming record retains the prior value). Mirrors Java
 /// `PartialUpdateMode.IGNORE_DEFAULTS`.
 const PARTIAL_UPDATE_MODE_IGNORE_DEFAULTS: &str = "IGNORE_DEFAULTS";
+
+impl ReaderContext {
+    pub(crate) fn partial_update_rules(&self) -> (Option<&str>, bool) {
+        let config = |key| {
+            self.hoodie_reader_config
+                .get(key)
+                .or_else(|| self.table_config.get(key))
+        };
+        let unavailable = config(PARTIAL_UPDATE_UNAVAILABLE_VALUE)
+            .filter(|v| !v.is_empty())
+            .map(String::as_str);
+        let ignore_defaults = config(PARTIAL_UPDATE_MODE)
+            .is_some_and(|v| v.eq_ignore_ascii_case(PARTIAL_UPDATE_MODE_IGNORE_DEFAULTS));
+        (unavailable, ignore_defaults)
+    }
+}
 
 /// Name prefix of Hudi's writer-managed meta columns (`_hoodie_record_key`,
 /// `_hoodie_commit_time`, ...). Used to exempt meta columns from the
@@ -268,9 +294,17 @@ impl KeyBasedFileGroupRecordBuffer {
         merge_mode: String,
         emit_delete: bool,
     ) -> crate::Result<Self> {
+        Self::new_for_read(reader_context, merge_mode, emit_delete, None)
+    }
+
+    pub(super) fn new_for_read(
+        reader_context: Arc<ReaderContext>,
+        merge_mode: String,
+        emit_delete: bool,
+        changelog_projection: Option<&[String]>,
+    ) -> Result<Self> {
         let merger =
             BufferedRecordMergerFactory::create_with(&merge_mode, &reader_context.table_config)?;
-        let update_processor = create_update_processor(emit_delete);
         // Get the shared RecordContext from ReaderContext (mirrors Java's
         // readerContext.getRecordContext() returning the same instance).
         let record_context = reader_context.get_record_context().clone();
@@ -334,6 +368,42 @@ impl KeyBasedFileGroupRecordBuffer {
         );
         let records = SpillableRecordMap::with_config(spill_config);
 
+        let changelog_schema = if emit_delete {
+            let schema = reader_schema.clone().ok_or_else(|| {
+                crate::error::CoreError::Schema("emitting deletes requires a reader schema".into())
+            })?;
+            if schema
+                .field_with_name(crate::metadata::meta_field::MetaField::Operation.as_ref())
+                .is_err()
+            {
+                return Err(crate::error::CoreError::Schema(
+                    "emitting deletes requires the operation field in the reader schema".into(),
+                ));
+            }
+            Some(schema)
+        } else {
+            None
+        };
+        let mut key_fields = Vec::new();
+        if let Some(schema) = &changelog_schema {
+            key_fields = RecordContext::configured_record_key_fields(&reader_context.table_config);
+            // The merge consumes the full schema. Synthesized deletes must
+            // be usable after the caller's output projection is applied.
+            if key_fields.iter().any(|field| {
+                schema.index_of(field).is_err()
+                    || changelog_projection.is_some_and(|projection| !projection.contains(field))
+            }) {
+                key_fields.clear();
+            }
+        }
+        let encoded_single_key = emit_delete
+            && RecordContext::should_encode_single_complex_key_field(
+                &reader_context.table_config,
+                false,
+                key_fields.len(),
+            );
+        let update_processor =
+            create_update_processor(changelog_schema, key_fields, encoded_single_key);
         let mut base = FileGroupRecordBuffer::new(
             merge_mode,
             merger,
@@ -346,25 +416,8 @@ impl KeyBasedFileGroupRecordBuffer {
         // Partial-update (FILL_UNAVAILABLE) sentinel, if the table's payload
         // configures one (Debezium toasted/unavailable values). Checked in the
         // reader config first, then the table config; empty → disabled.
-        let unavailable_value = reader_context
-            .hoodie_reader_config
-            .get(PARTIAL_UPDATE_UNAVAILABLE_VALUE)
-            .or_else(|| {
-                reader_context
-                    .table_config
-                    .get(PARTIAL_UPDATE_UNAVAILABLE_VALUE)
-            })
-            .filter(|v| !v.is_empty())
-            .cloned();
-
-        // Partial-update IGNORE_DEFAULTS flag, if the table configures it (e.g.
-        // PartialUpdateAvroPayload). Reader config first, then table config —
-        // same precedence as the unavailable-value sentinel above.
-        let ignore_defaults = reader_context
-            .hoodie_reader_config
-            .get(PARTIAL_UPDATE_MODE)
-            .or_else(|| reader_context.table_config.get(PARTIAL_UPDATE_MODE))
-            .is_some_and(|v| v.eq_ignore_ascii_case(PARTIAL_UPDATE_MODE_IGNORE_DEFAULTS));
+        let (unavailable_value, ignore_defaults) = reader_context.partial_update_rules();
+        let unavailable_value = unavailable_value.map(str::to_owned);
 
         // Per-field IGNORE_DEFAULTS retention rules from the table's declared Avro
         // field defaults. Prefer the data (writer/table) schema JSON, which carries
@@ -385,12 +438,21 @@ impl KeyBasedFileGroupRecordBuffer {
 
         Ok(Self {
             base,
+            emit_delete,
             reader_context,
             record_context,
             unavailable_value,
             ignore_defaults,
             default_retains,
+            position_filter: None,
         })
+    }
+
+    /// Whether the table carries a partial-update rule (`IGNORE_DEFAULTS` or an
+    /// unavailable-value sentinel) that reads the prior row when a log record
+    /// wins.
+    pub(super) fn has_partial_update_rules(&self) -> bool {
+        self.ignore_defaults || self.unavailable_value.is_some()
     }
 
     /// Mirrors Java's `KeyBasedFileGroupRecordBuffer.hasNextBaseRecord(T baseRecord)`.
@@ -538,12 +600,64 @@ impl KeyBasedFileGroupRecordBuffer {
             BaseMatch::Position => Some(base_row_position_array(base)?),
             BaseMatch::RecordKey => None,
         };
+        let position_filter = match base_match {
+            BaseMatch::Position => self.position_filter.take(),
+            BaseMatch::RecordKey => None,
+        };
+        let result = self.merge_one_base_batch_kernel_inner(
+            base,
+            target_schema,
+            base_match,
+            key_array.as_ref(),
+            position_array,
+            position_filter.as_ref(),
+        );
+        if position_filter.is_some() {
+            self.position_filter = position_filter;
+        }
+        result
+    }
+
+    /// The body of [`Self::merge_one_base_batch_kernel`], with the per-row key
+    /// sources resolved and the position filter borrowed out of `self`.
+    fn merge_one_base_batch_kernel_inner(
+        &mut self,
+        base: &RecordBatch,
+        target_schema: &SchemaRef,
+        base_match: BaseMatch,
+        key_array: Option<&StringArray>,
+        position_array: Option<&Int64Array>,
+        position_filter: Option<&roaring::RoaringTreemap>,
+    ) -> Result<Option<RecordBatch>> {
+        let num_rows = base.num_rows();
+        // A base batch none of whose positions has a log record merges to
+        // itself: skip the per-row loop.
+        if let (Some(positions), Some(filter)) = (position_array, position_filter)
+            && positions.null_count() == 0
+            && let (Some(lo), Some(hi)) = (
+                arrow::compute::min(positions),
+                arrow::compute::max(positions),
+            )
+            && lo >= 0
+            && filter.range_cardinality(lo as u64..=hi as u64) == 0
+        {
+            return Ok(Some(if base.schema() == *target_schema {
+                base.clone()
+            } else {
+                reconcile_batch_to_schema(base, target_schema)?
+            }));
+        }
         let orderings = self.record_context.ordering_accessor(base)?;
 
         // Bit-packed keep-mask (1 bit/row) built directly, vs a `Vec<bool>`
         // (1 byte/row) that arrow would then re-pack into a bitmap.
         let mut keep = BooleanBufferBuilder::new(num_rows);
         let mut replacements: Vec<BufferedRecord> = Vec::new();
+        // Schema pointer -> whether a log record carrying that schema is
+        // partial. The map keeps the `Arc` alive so the address cannot be
+        // freed and reused by a later record's schema within this call, which a
+        // spilled batch decoded with its own schema would otherwise allow.
+        let mut partial_by_schema: HashMap<usize, (SchemaRef, bool)> = HashMap::new();
         // Tracks whether any base row is actually dropped; drives the all-keep
         // short-circuit below.
         let mut any_dropped = false;
@@ -564,7 +678,14 @@ impl KeyBasedFileGroupRecordBuffer {
             let key: &str = match base_match {
                 BaseMatch::RecordKey => key_array.as_ref().unwrap().value(idx),
                 BaseMatch::Position => {
-                    position_key_buf = position_array.as_ref().unwrap().value(idx).to_string();
+                    let position = position_array.as_ref().unwrap().value(idx);
+                    if let Some(filter) = position_filter
+                        && (position < 0 || !filter.contains(position as u64))
+                    {
+                        keep.append(true);
+                        continue;
+                    }
+                    position_key_buf = position.to_string();
                     position_key_buf.as_str()
                 }
             };
@@ -591,7 +712,7 @@ impl KeyBasedFileGroupRecordBuffer {
                             .base
                             .buffered_record_merger
                             .final_merge(&base_rec, &log_rec)?;
-                        self.base.update_processor.process_update(
+                        let emitted = self.base.update_processor.process_update(
                             key,
                             Some(&base_rec),
                             &merged,
@@ -599,11 +720,7 @@ impl KeyBasedFileGroupRecordBuffer {
                         )?;
                         keep.append(false);
                         any_dropped = true;
-                        // A merged delete drops both rows, matching `Winner::LogDelete`;
-                        // this kernel never emits tombstones.
-                        if !merged.is_delete() {
-                            replacements.push(merged);
-                        }
+                        replacements.extend(emitted);
                         continue;
                     }
 
@@ -613,12 +730,14 @@ impl KeyBasedFileGroupRecordBuffer {
                     // in both base and log is an update unless the merged result is
                     // a delete (`Winner::LogDelete`). Base-only rows (the `None`
                     // arm) are intentionally not counted, matching Java.
-                    self.base.update_processor.process_update(
-                        key,
-                        Some(&log_rec),
-                        &log_rec,
-                        matches!(winner, Winner::LogDelete),
-                    )?;
+                    if !self.emit_delete {
+                        self.base.update_processor.process_update(
+                            key,
+                            Some(&log_rec),
+                            &log_rec,
+                            matches!(winner, Winner::LogDelete),
+                        )?;
+                    }
                     match winner {
                         Winner::Base => {
                             // Base wins the ordering. For a partial-update table
@@ -632,7 +751,16 @@ impl KeyBasedFileGroupRecordBuffer {
                             // tables — and a losing delete tombstone, which has no
                             // columns to fill from — emit the base row unchanged
                             // (the common all-keep fast path).
-                            let filled = match log_rec.get_record() {
+                            //
+                            // Only those two fix-ups look inside the losing record;
+                            // slicing it out of its batch otherwise costs an
+                            // allocation per row for nothing.
+                            let loser = if ignore_defaults || unavailable_value.is_some() {
+                                log_rec.get_record()
+                            } else {
+                                None
+                            };
+                            let filled = match loser {
                                 Some(loser) if ignore_defaults => {
                                     let base_rec = BufferedRecord::new_data(
                                         key.to_string(),
@@ -682,6 +810,13 @@ impl KeyBasedFileGroupRecordBuffer {
                         Winner::LogDelete => {
                             keep.append(false);
                             any_dropped = true;
+                            if self.emit_delete {
+                                replacements.extend(
+                                    self.base
+                                        .update_processor
+                                        .process_update(key, None, &log_rec, true)?,
+                                );
+                            }
                         }
                         Winner::LogData => {
                             keep.append(false);
@@ -692,9 +827,34 @@ impl KeyBasedFileGroupRecordBuffer {
                             // column it omits. Detected by the record's narrow schema.
                             // Falls through to FILL_UNAVAILABLE (below) for full-schema
                             // records carrying the toasted/unavailable sentinel.
-                            let log_batch = log_rec.get_record();
-                            let rec = match log_batch {
-                                Some(lb) if schema_is_partial(&lb.schema(), target_schema) => {
+                            //
+                            // Partiality is a property of the record's source batch,
+                            // shared by every record from that block, so it is read
+                            // off the batch's schema and remembered per schema rather
+                            // than derived from a one-row slice per record.
+                            let is_partial = match log_rec.schema() {
+                                Some(schema) => {
+                                    let ptr = Arc::as_ptr(&schema) as usize;
+                                    partial_by_schema
+                                        .entry(ptr)
+                                        .or_insert_with(|| {
+                                            let partial = schema_is_partial(&schema, target_schema);
+                                            (schema, partial)
+                                        })
+                                        .1
+                                }
+                                None => false,
+                            };
+                            // Only a partial record is read as a row here; slicing a
+                            // full one out of its block batch would cost one `Arc`
+                            // clone per column for every winning log record.
+                            let partial_row = if is_partial {
+                                log_rec.get_record()
+                            } else {
+                                None
+                            };
+                            let rec = match partial_row {
+                                Some(lb) => {
                                     let merged = overlay_partial_over_prior(
                                         &lb,
                                         &base.slice(idx, 1),
@@ -740,7 +900,17 @@ impl KeyBasedFileGroupRecordBuffer {
                                     None => log_rec,
                                 },
                             };
-                            replacements.push(rec);
+                            if self.emit_delete {
+                                // A log winner replaces the base row.
+                                replacements.extend(self.base.update_processor.process_update(
+                                    key,
+                                    Some(&rec),
+                                    &rec,
+                                    false,
+                                )?);
+                            } else {
+                                replacements.push(rec);
+                            }
                         }
                     }
                 }
@@ -799,6 +969,145 @@ impl KeyBasedFileGroupRecordBuffer {
                     "concat_batches failed in merge_one_base_batch_kernel: {e}"
                 ))
             })
+    }
+
+    /// The schema a log record's partiality is judged against: the schema a
+    /// full record arrives at. Without an Avro reader schema a full block is
+    /// decoded at its writer schema, so that is the data schema, and a projected
+    /// read folds the same pairs the full read does. With one, an Avro or HFile
+    /// block not marked partial is resolved to the required schema, which a full
+    /// record then carries in full. A parquet block is still decoded at its
+    /// writer schema, so on this path one written before a column was added is
+    /// judged against the projection.
+    fn log_partial_target(&self) -> Option<&SchemaRef> {
+        let handler = &self.reader_context.schema_handler;
+        if handler.reader_schema_json.is_some() {
+            self.base.reader_schema.as_ref()
+        } else {
+            handler
+                .data_schema
+                .as_ref()
+                .or(self.base.reader_schema.as_ref())
+        }
+    }
+
+    /// One log record into the merge map. `inc_is_partial` says whether the
+    /// record's batch lacks columns of [`Self::log_partial_target`], which the
+    /// caller decides once per batch rather than per record.
+    fn process_data_record(
+        &mut self,
+        record: BufferedRecord,
+        key: String,
+        inc_is_partial: bool,
+    ) -> Result<()> {
+        self.base.total_log_records += 1;
+
+        // Two mutually-exclusive log-vs-log fix-ups can rewrite the incoming record
+        // before the merge — a record is either a narrow KEEP_VALUES record or a
+        // full-schema FILL_UNAVAILABLE one, so partial is checked first and toasted
+        // is the `else`:
+        //
+        // Partial-update (IS_PARTIAL / KEEP_VALUES): the incoming record carries only
+        // a subset of columns; fold it together with the prior buffered record for
+        // this key, producing the UNION of their columns. The result stays narrower
+        // than the reader schema until a base row or later update supplies the rest,
+        // so base-vs-log can still fill the gaps. With no prior data record it stays
+        // narrow and is padded at the base/drain step.
+        if inc_is_partial {
+            // Mirrors Java `DefaultSparkRecordMerger.partialMerge`, which folds in BOTH
+            // directions: the ordering WINNER supplies every column it carries and the
+            // loser only the columns the winner omits. The union takes the winner's
+            // ordering value, so a later update is compared against the winner's
+            // position on the timeline rather than the loser's.
+            //
+            // Single-probe merge (perf): the fold runs inside `merge_in_place`, which
+            // probes `key` once and overwrites the slot in place rather than
+            // get(probe+clone) → merge → insert(probe+clone+probe). A2 semantics
+            // preserved: the merged payload is stored in-memory (IPC serialization
+            // deferred to spill only).
+            let merger = &self.base.buffered_record_merger;
+            let commit_time_ordering = self.base.record_merge_mode == "COMMIT_TIME_ORDERING";
+            self.base.records.merge_in_place_owned(key, |existing| {
+                // Folding needs columns on both sides. With no prior, or a prior that
+                // is a delete tombstone, the ordering comparison alone decides.
+                let Some((prior, prior_batch, ib)) = existing
+                    .and_then(|prior| Some((prior, prior.get_record()?, record.get_record()?)))
+                else {
+                    return merger.delta_merge(&record, existing);
+                };
+                let union = union_schema(&ib.schema(), &prior_batch.schema());
+                let new_wins = commit_time_ordering || should_keep_newer_record(prior, &record);
+                let (winner, loser, ordering_value) = if new_wins {
+                    (&ib, &prior_batch, record.ordering_value.clone())
+                } else {
+                    (&prior_batch, &ib, prior.ordering_value.clone())
+                };
+                Ok(Some(BufferedRecord::new_data(
+                    record.record_key.clone(),
+                    overlay_partial_over_prior(winner, loser, &union)?,
+                    ordering_value,
+                )))
+            })?;
+        } else if self.ignore_defaults || self.unavailable_value.is_some() {
+            // Full-schema partial-update (IGNORE_DEFAULTS or FILL_UNAVAILABLE),
+            // log-vs-log blend. Mirrors Java `EventTimePartialRecordMerger.deltaMerge`,
+            // which fills the merge WINNER from the loser in BOTH directions:
+            //   - new wins      → fill new from the prior (existing), store new.
+            //   - existing wins → fill existing from the new (incoming), store existing.
+            //
+            // Rationale: when ≥2 log updates to a key never touch the base, a
+            // default (IGNORE_DEFAULTS) / sentinel (FILL_UNAVAILABLE) column must be
+            // filled from the OTHER record, or it silently overwrites/retains the
+            // wrong value. Filling only new-from-prior (the
+            // previous behavior) missed the case where the HIGHER-ordering record
+            // arrives FIRST and wins: a later lower-ordering update carrying the real
+            // value was discarded, leaving the winner's default/sentinel column
+            // un-backfilled.
+            //
+            // The fill only rewrites default/sentinel columns and never touches
+            // `ordering_value`, so it cannot change the winner; a same-ordering tie
+            // keeps the incoming (new) as the winner, matching `should_keep_newer_record`.
+            let stored = match self.base.records.get(&key)? {
+                None => record, // no prior: nothing to fill from; store as-is.
+                Some(prior) => {
+                    let new_wins = self.base.record_merge_mode == "COMMIT_TIME_ORDERING"
+                        || should_keep_newer_record(&prior, &record);
+                    if new_wins {
+                        match prior.get_record() {
+                            Some(prior_batch) => self.fill_partial(record, &prior_batch, 0)?.0,
+                            // Prior is a delete tombstone → nothing to fill from.
+                            None => record,
+                        }
+                    } else {
+                        // Existing wins: back-fill existing from the incoming loser.
+                        match record.get_record() {
+                            Some(incoming_batch) => self.fill_partial(prior, &incoming_batch, 0)?.0,
+                            // Incoming is a tombstone (no columns) → keep existing.
+                            None => prior,
+                        }
+                    }
+                }
+            };
+            self.base.records.insert(key, stored)?;
+        } else {
+            // Plain (non-partial) log-vs-log merge. Single-probe merge (perf): probe
+            // `key` once via `merge_in_place` and overwrite in place. The merger only
+            // reads `existing` by reference. A2 semantics preserved: the merged
+            // BatchRef payload is stored in-memory (IPC serialization deferred to
+            // spill only).
+            let merger = &self.base.buffered_record_merger;
+            self.base
+                .records
+                .merge_in_place_owned(key, |existing| merger.delta_merge(&record, existing))?;
+        }
+
+        // Track peak merge-map size.
+        let len = self.base.records.len() as u64;
+        if len > self.base.merge_map_peak_entries {
+            self.base.merge_map_peak_entries = len;
+        }
+
+        Ok(())
     }
 }
 
@@ -1232,9 +1541,14 @@ fn field_is_integer(schema: &apache_avro::Schema) -> bool {
 /// "the record is missing at least one of the reader schema's fields" (it may
 /// still carry extra meta columns the reader projection pruned).
 ///
-/// A non-partial log block is resolved up to the reader schema at decode time, so
-/// only `IS_PARTIAL` blocks (decoded writer-only) reach the merge with a narrow
-/// schema — making this field-set check equivalent to the block's IS_PARTIAL flag.
+/// A record decoded from an `IS_PARTIAL` block is partial whatever columns it
+/// carries: the decoder marks it with [`PARTIAL_UPDATE_SCHEMA_KEY`], because under
+/// a projected read it can hold every requested column and still need the fold
+/// that takes the columns it omits from the record it merges with. The field-set
+/// check below catches records without that mark: a fold's result that still
+/// lacks a column, and a full block written before a column was added, which is
+/// decoded at its writer schema (only an Avro or HFile block is resolved to the
+/// reader schema, and only when the read supplies a data schema).
 ///
 /// Detected by field SET, not field count. An `IS_PARTIAL` block carries Hudi
 /// meta columns (`_hoodie_record_key`, `_hoodie_commit_time`, …) alongside the
@@ -1246,11 +1560,15 @@ fn field_is_integer(schema: &apache_avro::Schema) -> bool {
 /// `reconcile_batch_to_schema` with "column '<x>' missing". The sound check is
 /// simply "any target field absent from the record"; for full records every
 /// target field is present, so it returns false after a bounded name scan.
-fn schema_is_partial(record_schema: &Schema, target_schema: &Schema) -> bool {
-    target_schema
-        .fields()
-        .iter()
-        .any(|f| record_schema.index_of(f.name()).is_err())
+pub(crate) fn schema_is_partial(record_schema: &Schema, target_schema: &Schema) -> bool {
+    record_schema
+        .metadata()
+        .get(PARTIAL_UPDATE_SCHEMA_KEY)
+        .is_some_and(|v| v == "true")
+        || target_schema
+            .fields()
+            .iter()
+            .any(|f| record_schema.index_of(f.name()).is_err())
 }
 
 /// Overlay a partial-update record's present columns onto a prior row, producing
@@ -1262,7 +1580,7 @@ fn schema_is_partial(record_schema: &Schema, target_schema: &Schema) -> bool {
 ///
 /// `partial` and `prior_row` are single-row batches (`prior_row` is the caller's
 /// `prior.slice(idx, 1)`); the result is one row in `target_schema`.
-fn overlay_partial_over_prior(
+pub(crate) fn overlay_partial_over_prior(
     partial: &RecordBatch,
     prior_row: &RecordBatch,
     target_schema: &SchemaRef,
@@ -1388,7 +1706,10 @@ fn reconcile_one_column(
 /// insert touching only a subset of columns) up to the full `target_schema`,
 /// filling every absent field with a typed null. Equivalent to overlaying onto
 /// an all-null prior row.
-fn pad_partial_to_target(partial: &RecordBatch, target_schema: &SchemaRef) -> Result<RecordBatch> {
+pub(crate) fn pad_partial_to_target(
+    partial: &RecordBatch,
+    target_schema: &SchemaRef,
+) -> Result<RecordBatch> {
     let partial_schema = partial.schema();
     let mut cols: Vec<ArrayRef> = Vec::with_capacity(target_schema.fields().len());
     for field in target_schema.fields() {
@@ -1467,11 +1788,23 @@ impl HoodieFileGroupRecordBuffer for KeyBasedFileGroupRecordBuffer {
                 // grouping key. The map then pins only the block batches that
                 // have a surviving key (dropped otherwise when this loop ends).
                 let batch = Arc::new(batch);
-                let records = self
-                    .record_context
-                    .batch_to_buffered_records(&batch, self.base.delete_context.as_ref())?;
+                // Every record of a block batch shares the batch's schema, so
+                // whether the records are partial is one question per batch,
+                // not a one-row slice per record.
+                let is_partial = match self.log_partial_target() {
+                    Some(target) => schema_is_partial(&batch.schema(), target),
+                    None => false,
+                };
+                let records = self.record_context.batch_to_buffered_records_for_merge(
+                    &batch,
+                    self.base.delete_context.as_ref(),
+                    self.emit_delete,
+                )?;
                 for (key, record) in records {
-                    self.process_next_data_record(record, &key)?;
+                    // A delete tombstone carries no columns, so it is never
+                    // partial whatever its block's schema says.
+                    let record_is_partial = is_partial && !record.is_delete();
+                    self.process_data_record(record, key, record_is_partial)?;
                 }
             }
         }
@@ -1490,118 +1823,14 @@ impl HoodieFileGroupRecordBuffer for KeyBasedFileGroupRecordBuffer {
     ///     .ifPresent(merged -> records.put(recordKey, merged.toBinary(recordContext)));
     /// ```
     fn process_next_data_record(&mut self, record: BufferedRecord, key: &str) -> Result<()> {
-        self.base.total_log_records += 1;
-
-        // Two mutually-exclusive log-vs-log fix-ups can rewrite the incoming record
-        // before the merge — a record is either a narrow KEEP_VALUES record or a
-        // full-schema FILL_UNAVAILABLE one, so partial is checked first and toasted
-        // is the `else`:
-        //
-        // Partial-update (IS_PARTIAL / KEEP_VALUES): the incoming record carries only
-        // a subset of columns; fold it together with the prior buffered record for
-        // this key, producing the UNION of their columns. The result stays narrower
-        // than the reader schema until a base row or later update supplies the rest,
-        // so base-vs-log can still fill the gaps. With no prior data record it stays
-        // narrow and is padded at the base/drain step.
-        let inc_is_partial = match (record.get_record(), self.base.reader_schema.as_ref()) {
-            (Some(ib), Some(target)) => schema_is_partial(&ib.schema(), target),
+        // The record's schema is its batch's, read without slicing the record
+        // out of it. The position-based buffer feeds every log record through
+        // here.
+        let inc_is_partial = match (record.schema(), self.log_partial_target()) {
+            (Some(schema), Some(target)) => schema_is_partial(&schema, target),
             _ => false,
         };
-        if inc_is_partial {
-            // Mirrors Java `DefaultSparkRecordMerger.partialMerge`, which folds in BOTH
-            // directions: the ordering WINNER supplies every column it carries and the
-            // loser only the columns the winner omits. The union takes the winner's
-            // ordering value, so a later update is compared against the winner's
-            // position on the timeline rather than the loser's.
-            //
-            // Single-probe merge (perf): the fold runs inside `merge_in_place`, which
-            // probes `key` once and overwrites the slot in place rather than
-            // get(probe+clone) → merge → insert(probe+clone+probe). A2 semantics
-            // preserved: the merged payload is stored in-memory (IPC serialization
-            // deferred to spill only).
-            let merger = &self.base.buffered_record_merger;
-            let commit_time_ordering = self.base.record_merge_mode == "COMMIT_TIME_ORDERING";
-            self.base.records.merge_in_place(key, |existing| {
-                // Folding needs columns on both sides. With no prior, or a prior that
-                // is a delete tombstone, the ordering comparison alone decides.
-                let Some((prior, prior_batch, ib)) = existing
-                    .and_then(|prior| Some((prior, prior.get_record()?, record.get_record()?)))
-                else {
-                    return merger.delta_merge(&record, existing);
-                };
-                let union = union_schema(&ib.schema(), &prior_batch.schema());
-                let new_wins = commit_time_ordering || should_keep_newer_record(prior, &record);
-                let (winner, loser, ordering_value) = if new_wins {
-                    (&ib, &prior_batch, record.ordering_value.clone())
-                } else {
-                    (&prior_batch, &ib, prior.ordering_value.clone())
-                };
-                Ok(Some(BufferedRecord::new_data(
-                    record.record_key.clone(),
-                    overlay_partial_over_prior(winner, loser, &union)?,
-                    ordering_value,
-                )))
-            })?;
-        } else if self.ignore_defaults || self.unavailable_value.is_some() {
-            // Full-schema partial-update (IGNORE_DEFAULTS or FILL_UNAVAILABLE),
-            // log-vs-log blend. Mirrors Java `EventTimePartialRecordMerger.deltaMerge`,
-            // which fills the merge WINNER from the loser in BOTH directions:
-            //   - new wins      → fill new from the prior (existing), store new.
-            //   - existing wins → fill existing from the new (incoming), store existing.
-            //
-            // Rationale: when ≥2 log updates to a key never touch the base, a
-            // default (IGNORE_DEFAULTS) / sentinel (FILL_UNAVAILABLE) column must be
-            // filled from the OTHER record, or it silently overwrites/retains the
-            // wrong value. Filling only new-from-prior (the
-            // previous behavior) missed the case where the HIGHER-ordering record
-            // arrives FIRST and wins: a later lower-ordering update carrying the real
-            // value was discarded, leaving the winner's default/sentinel column
-            // un-backfilled.
-            //
-            // The fill only rewrites default/sentinel columns and never touches
-            // `ordering_value`, so it cannot change the winner; a same-ordering tie
-            // keeps the incoming (new) as the winner, matching `should_keep_newer_record`.
-            let stored = match self.base.records.get(key)? {
-                None => record, // no prior: nothing to fill from; store as-is.
-                Some(prior) => {
-                    let new_wins = self.base.record_merge_mode == "COMMIT_TIME_ORDERING"
-                        || should_keep_newer_record(&prior, &record);
-                    if new_wins {
-                        match prior.get_record() {
-                            Some(prior_batch) => self.fill_partial(record, &prior_batch, 0)?.0,
-                            // Prior is a delete tombstone → nothing to fill from.
-                            None => record,
-                        }
-                    } else {
-                        // Existing wins: back-fill existing from the incoming loser.
-                        match record.get_record() {
-                            Some(incoming_batch) => self.fill_partial(prior, &incoming_batch, 0)?.0,
-                            // Incoming is a tombstone (no columns) → keep existing.
-                            None => prior,
-                        }
-                    }
-                }
-            };
-            self.base.records.insert(key.to_string(), stored)?;
-        } else {
-            // Plain (non-partial) log-vs-log merge. Single-probe merge (perf): probe
-            // `key` once via `merge_in_place` and overwrite in place. The merger only
-            // reads `existing` by reference. A2 semantics preserved: the merged
-            // BatchRef payload is stored in-memory (IPC serialization deferred to
-            // spill only).
-            let merger = &self.base.buffered_record_merger;
-            self.base
-                .records
-                .merge_in_place(key, |existing| merger.delta_merge(&record, existing))?;
-        }
-
-        // Track peak merge-map size.
-        let len = self.base.records.len() as u64;
-        if len > self.base.merge_map_peak_entries {
-            self.base.merge_map_peak_entries = len;
-        }
-
-        Ok(())
+        self.process_data_record(record, key.to_string(), inc_is_partial)
     }
 
     /// Mirrors Java's `KeyBasedFileGroupRecordBuffer.processDeleteBlock(HoodieDeleteBlock)`.
@@ -1673,6 +1902,7 @@ impl HoodieFileGroupRecordBuffer for KeyBasedFileGroupRecordBuffer {
         Ok(())
     }
 
+    #[cfg(test)]
     fn contains_log_record(&self, record_key: &str) -> bool {
         // A spill-backend (RocksDB) error is treated as "not present" for this
         // boolean predicate; the authoritative get/remove on the merge path
@@ -1700,6 +1930,7 @@ impl HoodieFileGroupRecordBuffer for KeyBasedFileGroupRecordBuffer {
         self.base.records.peak_in_memory_size()
     }
 
+    #[cfg(test)]
     fn current_in_memory_bytes(&self) -> u64 {
         self.base.records.current_in_memory_bytes()
     }
@@ -1720,6 +1951,7 @@ impl HoodieFileGroupRecordBuffer for KeyBasedFileGroupRecordBuffer {
         self.base.records.in_memory()
     }
 
+    #[cfg(test)]
     fn set_reader_schema(&mut self, schema: SchemaRef) {
         self.base.reader_schema = Some(schema.clone());
         // Phase 2: Enrich DeleteContext with the reader schema.
@@ -1831,8 +2063,7 @@ impl HoodieFileGroupRecordBuffer for KeyBasedFileGroupRecordBuffer {
         let mut output_records: Vec<BufferedRecord> = Vec::new();
         while self.has_next()? {
             if let Some(record) = self.next() {
-                // Deletes are dropped by the update processor (emit_delete is
-                // gated off), so any record reaching here is a data record.
+                // Emitted deletes already carry a tagged Arrow row image.
                 output_records.push(record);
             }
         }
@@ -1875,8 +2106,8 @@ impl HoodieFileGroupRecordBuffer for KeyBasedFileGroupRecordBuffer {
     }
 
     /// Drain any log records that were never matched by a base row, as one
-    /// final batch of inserts. Deletes are filtered out (they contribute
-    /// no output rows). Idempotent: subsequent calls return `Ok(None)`.
+    /// final batches. The update processor tags or suppresses deletes according
+    /// to the read mode. Idempotent: subsequent calls return `Ok(None)`.
     fn drain_log_only_inserts(&mut self, target_schema: &SchemaRef) -> Result<Option<RecordBatch>> {
         // Lazily start the drain on the first call: move the (possibly-spilled) map
         // into a streaming `SpillDrainIter`. Chunking below bounds drain-time memory
@@ -1914,23 +2145,31 @@ impl HoodieFileGroupRecordBuffer for KeyBasedFileGroupRecordBuffer {
             match next {
                 Some(Ok(r)) => {
                     let is_delete = r.is_delete();
-                    self.base.update_processor.process_update(
+                    let emitted = self.base.update_processor.process_update(
                         &r.record_key,
                         None,
                         &r,
                         is_delete,
                     )?;
-                    if !is_delete {
+                    if let Some(r) = emitted {
                         // A log-only partial-update record (IS_PARTIAL insert with no base
                         // row and no full prior to overlay) is still narrow; pad its absent
                         // columns to typed nulls so it reconciles to the output schema (the
                         // omitted columns have no prior value, so null is correct).
-                        let r = match r.get_record() {
-                            Some(b) if schema_is_partial(&b.schema(), target_schema) => {
-                                let padded = pad_partial_to_target(&b, target_schema)?;
-                                BufferedRecord::new_data(r.record_key, padded, r.ordering_value)
+                        let r = if r
+                            .schema()
+                            .is_some_and(|schema| schema_is_partial(&schema, target_schema))
+                            && let Some(batch) = r.get_record()
+                        {
+                            let padded = pad_partial_to_target(&batch, target_schema)?;
+                            BufferedRecord {
+                                payload: super::super::buffered_record::RecordPayload::Owned(
+                                    padded,
+                                ),
+                                ..r
                             }
-                            _ => r,
+                        } else {
+                            r
                         };
                         records.push(r);
                     }
@@ -4072,6 +4311,7 @@ mod tests {
     /// blocks, then a base file) through the buffer and return the sorted merged
     /// output. `reader_config` lets the caller set `hoodie.memory.merge.max.size`
     /// to force spilling. Also returns whether the merge map spilled.
+    #[cfg(feature = "spill-rocksdb")]
     fn run_churn_merge(reader_config: &[(&str, &str)]) -> (Vec<(String, i32, i64)>, bool) {
         let mut buffer =
             build_key_based_buffer_with_reader_config("COMMIT_TIME_ORDERING", reader_config);
@@ -6581,8 +6821,17 @@ mod tests {
 
     /// A COMMIT_TIME buffer over [`nb_schema`].
     fn build_partial_buffer() -> KeyBasedFileGroupRecordBuffer {
+        build_partial_buffer_with(&[])
+    }
+
+    /// [`build_partial_buffer`] with extra reader config entries.
+    fn build_partial_buffer_with(reader_config: &[(&str, &str)]) -> KeyBasedFileGroupRecordBuffer {
         let merge_mode = "COMMIT_TIME_ORDERING";
         let mut ctx = ReaderContext::empty();
+        for (k, v) in reader_config {
+            ctx.hoodie_reader_config
+                .insert((*k).to_string(), (*v).to_string());
+        }
         ctx.table_config.insert(
             HudiTableConfig::OrderingFields.as_ref().to_string(),
             "a".to_string(),
@@ -6720,6 +6969,14 @@ mod tests {
     }
 
     fn build_pu_buffer(merge_mode: &str) -> KeyBasedFileGroupRecordBuffer {
+        build_pu_buffer_requesting(merge_mode, None)
+    }
+
+    /// [`build_pu_buffer`] for a read that requests `requested` columns.
+    fn build_pu_buffer_requesting(
+        merge_mode: &str,
+        requested: Option<SchemaRef>,
+    ) -> KeyBasedFileGroupRecordBuffer {
         let mut ctx = ReaderContext::empty();
         ctx.table_config.insert(
             HudiTableConfig::OrderingFields.as_ref().to_string(),
@@ -6729,6 +6986,9 @@ mod tests {
         let mut handler = FileGroupReaderSchemaHandler::new()
             .with_table_schema(pu_event_schema())
             .with_data_schema(pu_event_schema());
+        if let Some(requested) = requested {
+            handler = handler.with_requested_schema(requested);
+        }
         let key_field = ctx.record_key_field().to_string();
         let ordering = ctx.record_context.ordering_field_names.clone();
         handler
@@ -6884,6 +7144,143 @@ mod tests {
             (9, 99, Some("late".to_string())),
             "winner keeps a=99 at ts=9; the losing partial still contributes note"
         );
+    }
+
+    /// Whether two log records fold does not depend on the projection. `k1`'s
+    /// later-arriving update carries `note` but not `a` and loses on ordering to
+    /// the earlier one, which carries `a` but not `note`. Against the data schema
+    /// the loser is partial and its `note` folds in, so a read projected to
+    /// `note` returns `late`, as the full read does, not the base file's `keep`.
+    #[test]
+    fn test_projection_does_not_change_whether_log_records_fold() {
+        let note_of = |requested: Option<SchemaRef>| {
+            let mut buffer = build_pu_buffer_requesting("EVENT_TIME_ORDERING", requested);
+            buffer
+                .process_next_data_record(pu_event_partial("k1", 9, 99), "k1")
+                .unwrap();
+            buffer
+                .process_next_data_record(pu_event_partial_note("k1", 2, "late"), "k1")
+                .unwrap();
+            let merge_schema = buffer.base.reader_schema.clone().unwrap();
+            let base = pu_event_base();
+            let columns = merge_schema
+                .fields()
+                .iter()
+                .map(|f| {
+                    base.column(base.schema().index_of(f.name()).unwrap())
+                        .clone()
+                })
+                .collect();
+            let base = RecordBatch::try_new(merge_schema.clone(), columns).unwrap();
+            buffer.set_base_file_source(Box::new(arrow_array::RecordBatchIterator::new(
+                vec![Ok(base)].into_iter(),
+                merge_schema.clone(),
+            )));
+            let iter = new_buffered_test(
+                buffer,
+                merge_schema.clone(),
+                merge_schema.clone(),
+                None,
+                DEFAULT_BATCH_SIZE,
+            );
+            let c = arrow::compute::concat_batches(&merge_schema, &drain_streaming(iter)).unwrap();
+            c.column(c.schema().index_of("note").unwrap())
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap()
+                .value(0)
+                .to_string()
+        };
+        assert_eq!(note_of(None), "late");
+        let projected = Arc::new(Schema::new(vec![
+            Field::new("_hoodie_record_key", DataType::Utf8, false),
+            Field::new("note", DataType::Utf8, true),
+        ]));
+        assert_eq!(note_of(Some(projected)), "late");
+    }
+
+    /// On the Avro JSON read path a full block is resolved to the required
+    /// schema, so a full record lacks the data-schema columns the read leaves
+    /// out. Judged partial against the data schema, it would take the fold and
+    /// skip the IGNORE_DEFAULTS fill, keeping the winner's null `payload`.
+    #[test]
+    fn test_json_path_full_records_under_a_projection_are_not_partial() {
+        let data_json = r#"{"type":"record","name":"rec","fields":[
+            {"name":"_hoodie_record_key","type":"string"},
+            {"name":"payload","type":["null","string"],"default":null},
+            {"name":"ts","type":"long"},
+            {"name":"region","type":["null","string"],"default":null}]}"#;
+        let requested_json = r#"{"type":"record","name":"rec","fields":[
+            {"name":"_hoodie_record_key","type":"string"},
+            {"name":"payload","type":["null","string"],"default":null},
+            {"name":"ts","type":"long"}]}"#;
+        let to_arrow = |json: &str| {
+            Arc::new(crate::schema::resolver::avro_json_to_arrow_schema(json).unwrap())
+        };
+        let merge_mode = "EVENT_TIME_ORDERING";
+        let mut ctx = ReaderContext::empty();
+        ctx.table_config.insert(
+            HudiTableConfig::OrderingFields.as_ref().to_string(),
+            "ts".to_string(),
+        );
+        ctx.table_config.insert(
+            PARTIAL_UPDATE_MODE.to_string(),
+            PARTIAL_UPDATE_MODE_IGNORE_DEFAULTS.to_string(),
+        );
+        ctx.rebuild_record_context(String::new());
+        let mut handler = FileGroupReaderSchemaHandler::new()
+            .with_table_schema(to_arrow(data_json))
+            .with_data_schema(to_arrow(data_json))
+            .with_requested_schema(to_arrow(requested_json))
+            .with_data_schema_json(data_json.to_string())
+            .with_requested_schema_json(requested_json.to_string());
+        let key_field = ctx.record_key_field().to_string();
+        let ordering = ctx.record_context.ordering_field_names.clone();
+        handler
+            .prepare_required_schema(
+                true,
+                &[key_field],
+                &ordering,
+                &ctx.table_config,
+                false,
+                merge_mode,
+            )
+            .unwrap();
+        assert!(handler.reader_schema_json.is_some());
+        ctx.schema_handler = handler;
+        let mut buffer =
+            KeyBasedFileGroupRecordBuffer::new(Arc::new(ctx), merge_mode.to_string(), false)
+                .unwrap();
+        let schema = buffer.base.reader_schema.clone().unwrap();
+        let row = |payload: Option<&str>, ts: i64| {
+            let columns = schema
+                .fields()
+                .iter()
+                .map(|f| -> ArrayRef {
+                    match f.name().as_str() {
+                        "_hoodie_record_key" => Arc::new(StringArray::from(vec!["1"])),
+                        "payload" => Arc::new(StringArray::from(vec![payload])),
+                        "ts" => Arc::new(Int64Array::from(vec![ts])),
+                        other => panic!("unexpected required column {other}"),
+                    }
+                })
+                .collect();
+            let batch = RecordBatch::try_new(schema.clone(), columns).unwrap();
+            BufferedRecord::new_data("1".to_string(), batch, Some(OrderingValue::Long(ts)))
+        };
+        buffer
+            .process_next_data_record(row(Some("full-value"), 1), "1")
+            .unwrap();
+        buffer.process_next_data_record(row(None, 2), "1").unwrap();
+        buffer.set_base_file_iterator(vec![]);
+
+        let out = Box::new(buffer).merge_and_collect().unwrap();
+        let payloads = out
+            .column(out.schema().index_of("payload").unwrap())
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert_eq!(payloads.value(0), "full-value");
     }
 
     /// The folded union carries the WINNER's ordering value: a later update at ts=5
@@ -7121,6 +7518,61 @@ mod tests {
             ],
             "k1: a overlaid from partial log block, b kept from base; k2 passthrough"
         );
+    }
+
+    /// A partial-block record and a full-block record winning rows of the same
+    /// base batch: the partial one keeps the base value of the column it omits
+    /// and the full one replaces its row. Also through the spill tier, where each
+    /// reloaded record carries a schema of its own.
+    #[test]
+    fn test_partial_and_full_records_win_rows_of_one_base_batch() {
+        let mut configs: Vec<&[(&str, &str)]> = vec![&[]];
+        if cfg!(feature = "spill-rocksdb") {
+            configs.push(&[("hoodie.memory.merge.max.size", "1024")]);
+        }
+        for reader_config in configs {
+            let mut buffer = build_partial_buffer_with(reader_config);
+            for (batch, instant) in [
+                (nb_base(&[("k1", 77, Some(88))]), "i1"),
+                (nb_narrow_batch("k2", 99), "i2"),
+                (nb_base(&[("k3", 66, Some(67))]), "i3"),
+                (nb_narrow_batch("k4", 55), "i4"),
+            ] {
+                buffer
+                    .process_data_block(&mut make_data_block(batch, instant))
+                    .unwrap();
+            }
+            assert_eq!(buffer.merge_map_spilled(), !reader_config.is_empty());
+            let schema = nb_schema();
+            buffer.set_base_file_source(Box::new(arrow_array::RecordBatchIterator::new(
+                vec![Ok(nb_base(&[
+                    ("k1", 1, Some(2)),
+                    ("k2", 3, Some(4)),
+                    ("k3", 5, Some(6)),
+                    ("k4", 7, Some(8)),
+                ]))]
+                .into_iter(),
+                schema.clone(),
+            )));
+            let iter = new_buffered_test(
+                buffer,
+                schema.clone(),
+                schema.clone(),
+                None,
+                DEFAULT_BATCH_SIZE,
+            );
+            let c = arrow::compute::concat_batches(&schema, &drain_streaming(iter)).unwrap();
+            assert_eq!(
+                nb_rows(&c),
+                vec![
+                    ("k1".to_string(), Some(77), Some(88)),
+                    ("k2".to_string(), Some(99), Some(4)),
+                    ("k3".to_string(), Some(66), Some(67)),
+                    ("k4".to_string(), Some(55), Some(8)),
+                ],
+                "reader config {reader_config:?}"
+            );
+        }
     }
 
     /// Partial-update + delete: a key with a buffered partial update that then

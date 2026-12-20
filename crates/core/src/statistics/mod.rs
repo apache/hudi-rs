@@ -29,6 +29,8 @@
 //! direct comparison using `arrow_ord::cmp` functions without custom enum types.
 
 pub(crate) mod estimator;
+mod variant;
+pub(crate) use variant::VariantPathStatistics;
 
 use std::collections::HashMap;
 use std::str::FromStr;
@@ -181,6 +183,28 @@ fn is_greater_than(a: &ArrayRef, b: &ArrayRef) -> bool {
     cmp::gt(a, b).map(|result| result.value(0)).unwrap_or(false)
 }
 
+/// One column of one base file, as the metadata table's `column_stats` partition records it.
+///
+/// The values are approximate. The bounds hold for every value in the file but may be
+/// loose, and the null count may undercount. They describe the base file alone: a file
+/// slice's log files can add, change and delete records these statistics do not account for.
+#[derive(Clone, Debug)]
+pub struct BaseFileColumnStats {
+    /// A lower bound of the non-null values, as a single-element array of the column's type.
+    /// The smallest value itself unless the writer truncated it, as parquet writers do with
+    /// long string and binary values.
+    pub min_value: Option<ArrayRef>,
+    /// An upper bound of the non-null values, as a single-element array of the column's
+    /// type. The largest value itself unless the writer truncated it.
+    pub max_value: Option<ArrayRef>,
+    /// Number of values, nulls included.
+    pub value_count: u64,
+    /// Number of nulls, counting none for a column chunk that recorded no null count.
+    pub null_count: u64,
+    /// Uncompressed size of the column's pages in bytes.
+    pub total_uncompressed_size: u64,
+}
+
 /// Container for statistics at a specific granularity level.
 #[derive(Clone, Debug)]
 pub struct StatisticsContainer {
@@ -212,10 +236,14 @@ impl StatisticsContainer {
         // Get total rows directly from file metadata
         container.num_rows = Some(metadata.file_metadata().num_rows());
 
-        // A row group holding only nulls has no min/max to contribute and cannot
-        // widen the file-level bounds, so it is left out of the aggregation; a row
-        // group whose bounds are unknown clears them through `merge`.
+        // A row group with no rows, or holding only nulls, has no min/max to
+        // contribute and cannot widen the file-level bounds, so it is left out
+        // of the aggregation; a row group whose bounds are unknown clears them
+        // through `merge`.
         for row_group in metadata.row_groups() {
+            if row_group.num_rows() == 0 {
+                continue;
+            }
             for (col_name, col_stats, all_null) in row_group_column_stats(row_group, schema) {
                 if all_null {
                     continue;
@@ -584,6 +612,28 @@ pub(crate) mod tests {
         let stats = file_stats(vec![bounded_50_100(), no_null_count]);
         assert!(stats.min_value.is_none());
         assert!(stats.max_value.is_none());
+    }
+
+    #[test]
+    fn test_from_parquet_metadata_empty_row_group_keeps_file_bounds() {
+        let metadata = id_file_metadata(vec![None, bounded_50_100(), None]);
+        let mut row_groups = metadata.row_groups().to_vec();
+        for i in [0, 2] {
+            row_groups[i] = row_groups[i]
+                .clone()
+                .into_builder()
+                .set_num_rows(0)
+                .build()
+                .unwrap();
+        }
+        let metadata = metadata.into_builder().set_row_groups(row_groups).build();
+
+        let stats = StatisticsContainer::from_parquet_metadata(&metadata, &id_schema())
+            .columns
+            .remove("id")
+            .unwrap();
+        assert_eq!(get_int64(stats.min_value.as_ref().unwrap()), 50);
+        assert_eq!(get_int64(stats.max_value.as_ref().unwrap()), 100);
     }
 
     #[test]

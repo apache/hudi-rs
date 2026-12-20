@@ -33,6 +33,7 @@ use crate::Result;
 use crate::config::HudiConfigs;
 use crate::config::read::HudiReadConfig;
 use crate::error::CoreError;
+use crate::expr::variant::VariantProjection;
 use crate::file_group::pushdown::FilterPushdown;
 use crate::file_group::reader_v2::MAX_INSTANT_TIME;
 use crate::file_group::reader_v2::engine::HoodieFileGroupReader;
@@ -56,21 +57,27 @@ pub(crate) async fn read_file_slice(
     hudi_configs: Arc<HudiConfigs>,
     storage: Arc<Storage>,
     base_file_path: &str,
+    base_file_size: Option<u64>,
     log_file_paths: Vec<String>,
     partition_path: String,
     pushdown: Option<FilterPushdown>,
     data_schema: Option<SchemaRef>,
+    requested_schema: Option<SchemaRef>,
     completion_gate_inputs: Option<Arc<CompletionGateInputs>>,
 ) -> Result<RecordBatch> {
     let mut reader = build_reader(
         hudi_configs,
         storage,
         base_file_path,
+        base_file_size,
         log_file_paths,
         partition_path,
         pushdown,
         data_schema,
+        requested_schema,
         completion_gate_inputs,
+        None,
+        ReaderParameters::default(),
     )?;
 
     reader.read().await
@@ -86,24 +93,36 @@ pub(crate) async fn read_file_slice_stream(
     hudi_configs: Arc<HudiConfigs>,
     storage: Arc<Storage>,
     base_file_path: &str,
+    base_file_size: Option<u64>,
     log_file_paths: Vec<String>,
     partition_path: String,
     pushdown: Option<FilterPushdown>,
     data_schema: Option<SchemaRef>,
+    requested_schema: Option<SchemaRef>,
     completion_gate_inputs: Option<Arc<CompletionGateInputs>>,
-) -> Result<futures::stream::BoxStream<'static, Result<RecordBatch>>> {
+    scalar: Option<Arc<VariantProjection>>,
+    parameters: ReaderParameters,
+) -> Result<(
+    futures::stream::BoxStream<'static, Result<RecordBatch>>,
+    bool,
+)> {
     let mut reader = build_reader(
         hudi_configs,
         storage,
         base_file_path,
+        base_file_size,
         log_file_paths,
         partition_path,
         pushdown,
         data_schema,
+        requested_schema,
         completion_gate_inputs,
+        scalar,
+        parameters,
     )?;
 
-    reader.open_stream().await
+    let projected = reader.projects_variant_before_merge();
+    Ok((reader.open_stream().await?, projected))
 }
 
 /// Assemble the reader both entry points use, so the eager and streaming reads
@@ -113,11 +132,15 @@ fn build_reader(
     hudi_configs: Arc<HudiConfigs>,
     storage: Arc<Storage>,
     base_file_path: &str,
+    base_file_size: Option<u64>,
     log_file_paths: Vec<String>,
     partition_path: String,
     pushdown: Option<FilterPushdown>,
     data_schema: Option<SchemaRef>,
+    requested_schema: Option<SchemaRef>,
     completion_gate_inputs: Option<Arc<CompletionGateInputs>>,
+    scalar: Option<Arc<VariantProjection>>,
+    mut parameters: ReaderParameters,
 ) -> Result<HoodieFileGroupReader> {
     let has_log_files = !log_file_paths.is_empty();
     let hudi_configs = with_unbounded_end_timestamp(hudi_configs);
@@ -136,6 +159,7 @@ fn build_reader(
         // every file the logical timestamp repair would reinterpret.
         context.row_filter_builder = Some(pushdown.row_filter);
         context.row_group_selector = Some(pushdown.row_groups);
+        context.page_selector = pushdown.pages;
         // A merge by row position pairs log records with base rows one to one,
         // so nothing may drop records from either side before it.
         context.mor_pk_safe = pushdown.mor_pk_safe && !context.should_merge_use_record_position;
@@ -150,24 +174,25 @@ fn build_reader(
         base_file_commit_time,
         log_file_paths,
         partition_path,
-    );
+    )
+    .with_base_file_size(base_file_size);
 
-    // Defaults chosen to match what the existing reader returns: deletes are
-    // applied but never emitted, output keeps merge order, and only completed
-    // instants are read. Position-based merge is the one flag a caller can turn
-    // on, through `hoodie.merge.use.record.positions`.
-    let reader_parameters = ReaderParameters {
-        use_record_position: context.should_merge_use_record_position,
-        ..ReaderParameters::default()
-    };
+    // Changelog reads opt into delete emission. All other reads retain the
+    // existing snapshot behavior. The engine uses key-based merge when emitting
+    // deletes so it can reconstruct the original primary-key fields.
+    parameters.use_record_position = context.should_merge_use_record_position;
+
+    context.schema_handler.variant_projection = scalar.filter(|projection| {
+        !context.skips_merge() && context.can_project_variant(&projection.column)
+    });
 
     HoodieFileGroupReader::new(
         Arc::new(context),
         storage,
         input_split,
-        reader_parameters,
+        parameters,
         data_schema,
-        None,
+        requested_schema,
     )
 }
 

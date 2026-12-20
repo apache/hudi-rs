@@ -18,6 +18,8 @@
  */
 //! [`FileGroupReader`] reads and merges the records of one file slice.
 
+mod changelog;
+
 use crate::Result;
 use crate::config::HudiConfigs;
 use crate::config::internal::HudiInternalConfig;
@@ -28,34 +30,46 @@ use crate::error::CoreError::ReadFileSliceError;
 use crate::expr::filter::{
     Filter, SchemableFilter, filters_to_row_mask, validate_fields_against_schemas,
 };
+use crate::expr::variant::VariantScan;
 use crate::file_group::base_file::reader::{
     BaseFileReadOptions, BaseFileReader, create_base_file_reader,
 };
 use crate::file_group::file_slice::FileSlice;
+use crate::file_group::incremental::{exact_instant_range, set_instants};
 use crate::file_group::log_file::scanner::{LogFileScanner, ScanResult};
 use crate::file_group::reader_v2::metadata_merger::resolve_custom_merger;
-use crate::file_group::reader_v2::reader_context::CompletionGateInputs;
+use crate::file_group::reader_v2::reader_context::{
+    CONFIG_MERGE_TYPE, CompletionGateInputs, skips_merge,
+};
 use crate::file_group::record_batches::RecordBatches;
 use crate::merge::record_merger::RecordMerger;
 use crate::metadata::meta_field::MetaField;
 use crate::storage::Storage;
 
-use crate::table::ReadOptions;
+use crate::file_group::base_file::BaseFile;
 use crate::table::builder::OptionResolver;
+use crate::table::validation::validate_configs;
+use crate::table::{BOOTSTRAP_BASE_PATH, ReadOptions, is_bootstrap_skeleton};
 use crate::timeline::selector::InstantRange;
+use crate::timeline::util::{format_timestamp, parse_timeline_format};
 use crate::util::arrow::project_batch_by_names;
 use arrow::compute::and;
 use arrow::compute::filter_record_batch;
 use arrow_array::{BooleanArray, RecordBatch};
 use futures::stream::BoxStream;
-use futures::{StreamExt, TryFutureExt};
+use futures::{StreamExt, TryFutureExt, TryStreamExt};
+use object_store::ObjectStore;
 use std::collections::HashMap;
 use std::convert::TryFrom;
+use std::str::FromStr;
 use std::sync::Arc;
+use url::Url;
 
 /// The reader that handles all read operations against a file group.
 #[derive(Clone)]
 pub struct FileGroupReader {
+    emit_delete: bool,
+    variant_scan: VariantScan,
     hudi_configs: Arc<HudiConfigs>,
     storage: Arc<Storage>,
     base_file_format: BaseFileFormatValue,
@@ -65,8 +79,9 @@ pub struct FileGroupReader {
     ///
     /// The base file's own schema is stale whenever a later writer widened a
     /// column or added one: its values would be forced back into the narrower
-    /// base types. A caller holding the timeline knows better; one reading from
-    /// paths alone (the cxx bridge) does not, and falls back to the base file.
+    /// base types. A caller holding the timeline knows better, and so does one
+    /// handed the schema with its paths ([`Self::with_data_schema`]); one
+    /// reading from paths alone (the cxx bridge) falls back to the base file.
     data_schema_override: Option<arrow_schema::SchemaRef>,
     /// The committed/inflight sets the log-block scan gates on.
     ///
@@ -75,7 +90,7 @@ pub struct FileGroupReader {
     /// committed. Without these the scan merges such a block, because it sorts
     /// below the latest instant and passes every other gate. Only a caller
     /// holding the timeline can supply them; one reading from paths alone (the
-    /// cxx bridge) leaves the gate off, as it always was.
+    /// cxx bridge, [`Self::new_with_resolved_options`]) leaves the gate off.
     completion_gate_inputs: Option<Arc<CompletionGateInputs>>,
 }
 
@@ -89,7 +104,107 @@ impl std::fmt::Debug for FileGroupReader {
     }
 }
 
+/// Builds a file-group reader from configuration resolved by the caller.
+pub struct FileGroupReaderBuilder {
+    base_uri: String,
+    hudi_options: HashMap<String, String>,
+    storage_options: HashMap<String, String>,
+    object_store: Option<Arc<dyn ObjectStore>>,
+    data_schema: Option<arrow_schema::SchemaRef>,
+}
+
+impl FileGroupReaderBuilder {
+    /// Set the resolved table and read options.
+    ///
+    /// See [`FileGroupReader::new_with_resolved_options`] for the required
+    /// options and the caller's responsibility for selecting visible files.
+    pub fn with_resolved_options<I, K, V>(mut self, options: I) -> Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: AsRef<str>,
+        V: Into<String>,
+    {
+        self.hudi_options = options
+            .into_iter()
+            .map(|(k, v)| (k.as_ref().to_string(), v.into()))
+            .collect();
+        self
+    }
+
+    /// Set the options used to construct a storage backend.
+    pub fn with_storage_options<I, K, V>(mut self, options: I) -> Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: AsRef<str>,
+        V: Into<String>,
+    {
+        self.storage_options = options
+            .into_iter()
+            .map(|(k, v)| (k.as_ref().to_string(), v.into()))
+            .collect();
+        self
+    }
+
+    /// Use a caller-supplied store for all reads.
+    ///
+    /// The absolute base URI may use any scheme. The store receives the full URL
+    /// path without the leading slash, as with
+    /// [`TableBuilder::with_object_store`](crate::table::builder::TableBuilder::with_object_store).
+    pub fn with_object_store(mut self, store: Arc<dyn ObjectStore>) -> Self {
+        self.object_store = Some(store);
+        self
+    }
+
+    /// Set the table's resolved physical schema for file slices.
+    pub fn with_data_schema(mut self, schema: arrow_schema::SchemaRef) -> Self {
+        self.data_schema = Some(schema);
+        self
+    }
+
+    /// Creates the reader without opening a table or fetching its timeline.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the base URI or resolved options are invalid.
+    pub fn build(self) -> Result<FileGroupReader> {
+        let configs = FileGroupReader::resolved_hudi_configs(&self.base_uri, self.hudi_options)?;
+        let storage = if let Some(store) = self.object_store {
+            let base_url = Url::parse(&self.base_uri).map_err(|e| {
+                CoreError::InvalidValue(format!("invalid table base URI '{}': {e}", self.base_uri))
+            })?;
+            Storage::new_with_object_store(base_url, store, configs.clone())
+        } else {
+            Storage::new(Arc::new(self.storage_options), configs.clone())?
+        };
+        let mut reader = FileGroupReader::from_storage(configs, storage)?;
+        reader.data_schema_override = self.data_schema;
+        Ok(reader)
+    }
+}
+
 impl FileGroupReader {
+    /// Start building a reader for an externally planned file slice.
+    pub fn builder(base_uri: impl Into<String>) -> FileGroupReaderBuilder {
+        FileGroupReaderBuilder {
+            base_uri: base_uri.into(),
+            hudi_options: HashMap::new(),
+            storage_options: HashMap::new(),
+            object_store: None,
+            data_schema: None,
+        }
+    }
+
+    /// Configure typed Variant expressions for slices read by this reader.
+    pub fn with_variant_scan(mut self, scan: VariantScan) -> Self {
+        self.variant_scan = scan;
+        self
+    }
+
+    /// Typed Variant expressions configured on this reader.
+    pub fn variant_scan(&self) -> &VariantScan {
+        &self.variant_scan
+    }
+
     /// Creates a new reader from base Hudi configs plus pre-split per-call
     /// overrides — Hudi configs and storage options live in separate maps so
     /// callers can't accidentally cross the streams.
@@ -100,7 +215,11 @@ impl FileGroupReader {
     ///
     /// This API does **not** use [`OptionResolver`] that loads table properties
     /// from storage to resolve options — callers supply final configs.
+    ///
+    /// The reader's storage is derived from `shared` when given, reusing its
+    /// object store if the options match.
     pub(crate) fn new_with_overrides(
+        shared: Option<&Storage>,
         hudi_configs: Arc<HudiConfigs>,
         extra_hudi_opts: HashMap<String, String>,
         storage_opts: HashMap<String, String>,
@@ -108,11 +227,24 @@ impl FileGroupReader {
         let mut final_opts = hudi_configs.as_options();
         final_opts.extend(extra_hudi_opts);
         let hudi_configs = Arc::new(HudiConfigs::new(final_opts));
-        let storage = Storage::new(Arc::new(storage_opts), hudi_configs.clone())?;
+        let storage_opts = Arc::new(storage_opts);
+        let storage = match shared {
+            Some(shared) => shared.derive(storage_opts, hudi_configs.clone())?,
+            None => Storage::new(storage_opts, hudi_configs.clone())?,
+        };
+        Self::from_storage(hudi_configs, storage)
+    }
+
+    pub(crate) fn from_storage(
+        hudi_configs: Arc<HudiConfigs>,
+        storage: Arc<Storage>,
+    ) -> Result<Self> {
         let format = BaseFileFormatValue::resolve_from_configs(&hudi_configs, None)?;
         let base_file_reader = Self::create_optional_base_file_reader(&storage, &format)?;
 
         Ok(Self {
+            emit_delete: false,
+            variant_scan: VariantScan::default(),
             hudi_configs,
             storage,
             base_file_format: format,
@@ -174,21 +306,156 @@ impl FileGroupReader {
         V: Into<String>,
     {
         let mut resolver = OptionResolver::new_with_options(base_uri, options);
-        resolver.resolve_options().await?;
+        let storage = resolver.resolve_options_with_storage(None).await?;
         let hudi_configs = Arc::new(HudiConfigs::new(resolver.hudi_options));
         Self::reject_scan_budget(&hudi_configs)?;
-        let storage = Storage::new(Arc::new(resolver.storage_options), hudi_configs.clone())?;
-        let format = BaseFileFormatValue::resolve_from_configs(&hudi_configs, None)?;
-        let base_file_reader = Self::create_optional_base_file_reader(&storage, &format)?;
+        let storage = storage.derive(Arc::new(resolver.storage_options), hudi_configs.clone())?;
+        Self::from_storage(hudi_configs, storage)
+    }
 
-        Ok(Self {
-            hudi_configs,
-            storage,
-            base_file_format: format,
-            base_file_reader,
-            data_schema_override: None,
-            completion_gate_inputs: None,
-        })
+    /// Creates a reader from table configuration the caller already holds,
+    /// without reading anything from storage.
+    ///
+    /// `hudi_options` is the table's `hoodie.properties` plus every other
+    /// `hoodie.*` option this read needs: the `hoodie.read.*` options and the
+    /// merge settings (`hoodie.datasource.merge.type`,
+    /// `hoodie.memory.merge.max.size`, `hoodie.memory.merge.max.peak.size`,
+    /// `hoodie.memory.spillable.map.path`,
+    /// `hoodie.common.spillable.diskmap.type`), which take their defaults on
+    /// every task when left out, plus any write config the table was written
+    /// with that the merge reads and `hoodie.properties` may not hold, such as
+    /// a custom delete marker (`hoodie.payload.delete.field`,
+    /// `hoodie.payload.delete.marker`) or `hoodie.datasource.write.payload.class`.
+    /// `storage_options` is the full storage option
+    /// set: nothing is read from environment variables or `hudi-defaults.conf`
+    /// here. The options are validated the way [`Self::new_with_options`]
+    /// validates what it loads. Pair it with [`Self::with_data_schema`] so an evolved
+    /// table reads against its current schema rather than each base file's.
+    ///
+    /// Every `hoodie.read.*` option that steers the merge (the reader version,
+    /// `hoodie.read.start.timestamp`, `hoodie.read.end.timestamp`) goes in
+    /// `hudi_options`; the [`ReadOptions`] of a later read call contribute only
+    /// the projection, filters, batch size and read-optimized mode.
+    ///
+    /// The start and end timestamps here bound *requested* instant times, the
+    /// ones a file name, a log block header and `_hoodie_commit_time` carry,
+    /// and nothing on this path translates them. That is exact on timeline
+    /// layout v1. On layout v2 a [`Table`](crate::table::Table) takes them as
+    /// completion times, and no requested-time range is exact for such a
+    /// window: a commit requested inside the range can complete after the
+    /// window ends, and its rows pass both bounds. Use
+    /// [`Self::with_incremental_instant_times`] to apply the window's exact set to
+    /// log blocks and result rows. A read pinned
+    /// to an instant passes the instant's requested time as
+    /// `hoodie.read.end.timestamp`: `hoodie.read.as.of.timestamp` is resolved
+    /// against the timeline by [`Table`](crate::table::Table) and is rejected
+    /// here, since nothing on this path would honour it. A snapshot read passes
+    /// the latest completed instant the same way, as a `Table` read does;
+    /// without an end bound the log scan admits blocks of a delta commit still
+    /// being written. Both bounds accept the forms a `Table` read accepts and
+    /// are converted to the instant format in the table's timeline timezone.
+    ///
+    /// Below table version 8 a reader built here can return rows of a delta
+    /// commit that never completed: its log-block scan admits that commit's
+    /// blocks, because the committed instant set that gates them comes from the
+    /// timeline. From version 8 the file slice itself excludes such log files,
+    /// so a caller that builds slices from a version 8 or later timeline loses
+    /// nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the options fail validation (for example an
+    /// unsupported table version), if they set `hoodie.read.as.of.timestamp` or
+    /// a scan budget, if a start or end timestamp does not parse, or if the
+    /// storage options cannot build a store for `base_uri`.
+    pub fn new_with_resolved_options<I, K, V, S, SK, SV>(
+        base_uri: &str,
+        hudi_options: I,
+        storage_options: S,
+    ) -> Result<Self>
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: AsRef<str>,
+        V: Into<String>,
+        S: IntoIterator<Item = (SK, SV)>,
+        SK: AsRef<str>,
+        SV: Into<String>,
+    {
+        Self::builder(base_uri)
+            .with_resolved_options(hudi_options)
+            .with_storage_options(storage_options)
+            .build()
+    }
+
+    fn resolved_hudi_configs(
+        base_uri: &str,
+        mut hudi_options: HashMap<String, String>,
+    ) -> Result<Arc<HudiConfigs>> {
+        hudi_options.insert(
+            HudiTableConfig::BasePath.as_ref().to_string(),
+            base_uri.to_string(),
+        );
+        // The bounds are compared against instant times as strings, so they
+        // take the instant format whatever form the caller gave them in, as
+        // they do on a `Table` read.
+        let timezone: String = HudiConfigs::new(hudi_options.clone())
+            .get_or_default(HudiTableConfig::TimelineTimezone)
+            .into();
+        for key in [HudiReadConfig::StartTimestamp, HudiReadConfig::EndTimestamp] {
+            if let Some(value) = hudi_options.get_mut(key.as_ref()) {
+                *value = format_timestamp(value, &timezone)?;
+            }
+        }
+        let hudi_configs = Arc::new(HudiConfigs::new(hudi_options));
+        validate_configs(&hudi_configs)?;
+        Self::reject_scan_budget(&hudi_configs)?;
+        let as_of = HudiReadConfig::AsOfTimestamp.as_ref();
+        if hudi_configs.contains(as_of) {
+            return Err(CoreError::InvalidValue(format!(
+                "{as_of} is resolved against the timeline, which this reader does not \
+                 hold. Pass the instant as {} instead.",
+                HudiReadConfig::EndTimestamp.as_ref()
+            )));
+        }
+        Ok(hudi_configs)
+    }
+
+    /// Returns only rows whose stored commit time matches a requested instant in `instants`.
+    ///
+    /// Use this when the caller has already resolved an incremental window and selected
+    /// the file slices visible at its end. The instants select data and delete log
+    /// blocks before merging, then filter the merged rows by commit time.
+    /// Pass the 14- or 17-digit instant time exactly as stored. An empty set emits no rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if metadata fields are disabled or a value is not a Hudi instant time.
+    pub fn with_incremental_instant_times<I, S>(mut self, instants: I) -> Result<Self>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let instants = instants
+            .into_iter()
+            .map(|instant| parse_timeline_format(instant.as_ref()))
+            .collect::<Result<Vec<_>>>()?;
+        let mut options = self.hudi_configs.as_options();
+        set_instants(
+            &self.hudi_configs,
+            &mut options,
+            instants.iter().map(String::as_str),
+        )?;
+        self.hudi_configs = Arc::new(HudiConfigs::new(options));
+        Ok(self)
+    }
+
+    /// Emit deletes in merged [`Self::read_changelog_stream`] reads.
+    ///
+    /// A delete block without a row image yields its primary-key fields when
+    /// all of them are present in the output projection.
+    pub fn with_emit_delete(mut self, emit_delete: bool) -> Self {
+        self.emit_delete = emit_delete;
+        self
     }
 
     fn resolve_read_options(&self, options: &ReadOptions) -> Result<ReadOptions> {
@@ -239,9 +506,10 @@ impl FileGroupReader {
         apply_commit_time_filter(&self.hudi_configs, records)
     }
 
-    /// Visible to the crate so the merge-on-read context resolver can assert it
-    /// derives the same range; see `reader_v2::resolver`.
     pub(crate) fn create_instant_range_for_log_file_scan(&self) -> Result<InstantRange> {
+        if let Some(range) = exact_instant_range(&self.hudi_configs)? {
+            return Ok(range);
+        }
         let timezone = self
             .hudi_configs
             .get_or_default(HudiTableConfig::TimelineTimezone)
@@ -279,6 +547,23 @@ impl FileGroupReader {
         self.data_schema_override = Some(schema);
     }
 
+    /// Reads slices with `schema`, the table's current one, rather than whatever
+    /// each base file carries: a column added after a base file was written is
+    /// null-filled and a widened one is read at its current width. A reader from
+    /// [`Table`](crate::table::Table) already carries it; one built with
+    /// [`Self::new_with_resolved_options`] supplies it here.
+    ///
+    /// `schema` is the schema the slice's records carry: with the `_hoodie_*`
+    /// meta fields in front when `hoodie.populate.meta.fields` is on (the
+    /// default, and what [`Table::get_schema_with_meta_fields`](crate::table::Table::get_schema_with_meta_fields)
+    /// returns), without them otherwise. The caller owns that shape, and the
+    /// table-level checks a [`Table`](crate::table::Table) read runs, such as
+    /// refusing schema-on-read renames, do not apply here.
+    pub fn with_data_schema(mut self, schema: arrow_schema::SchemaRef) -> Self {
+        self.set_data_schema(schema);
+        self
+    }
+
     /// The schema the merge-on-read reader needs up front.
     ///
     /// The table's own, whenever the caller could supply one — which is every
@@ -288,7 +573,8 @@ impl FileGroupReader {
     /// with it forces the newer records back into the older shape: an i64 read as
     /// i32, an f64 as f32, an added column dropped. Wrong values, not an error.
     ///
-    /// Only a caller reading from paths with no timeline at all — the cxx bridge —
+    /// Only a caller reading from paths with no schema at all (the cxx bridge, or
+    /// [`Self::new_with_resolved_options`] without [`Self::with_data_schema`])
     /// falls back to the base file. Reading its footer costs one request; the
     /// engine reads it again when it opens the file, and collapsing the two
     /// into one request is not yet done.
@@ -311,7 +597,8 @@ impl FileGroupReader {
     /// The schema a streamed base-file batch must be reconciled to, or `None`
     /// when there is nothing to reconcile.
     ///
-    /// `None` for a caller that supplied no table schema (the cxx bridge), and
+    /// `None` for a caller that supplied no table schema (the cxx bridge, a
+    /// paths-only reader without [`Self::with_data_schema`]), and
     /// for a base file whose columns already match it — the overwhelmingly common
     /// case, where reconciliation would be a per-batch no-op.
     ///
@@ -322,26 +609,36 @@ impl FileGroupReader {
         &self,
         base_file_schema: Option<&arrow_schema::SchemaRef>,
         read_projection: &Option<Vec<String>>,
+        physical_variant: Option<&str>,
     ) -> Option<arrow_schema::Schema> {
         let table_schema = self.data_schema_override.as_ref()?;
         let base_file_schema = base_file_schema?;
 
-        let target = match read_projection {
-            None => arrow_schema::Schema::new(table_schema.fields().clone()),
-            Some(cols) => {
-                let fields: Vec<arrow_schema::FieldRef> = cols
-                    .iter()
-                    .filter_map(|name| {
-                        table_schema
-                            .field_with_name(name)
-                            .ok()
-                            .or_else(|| base_file_schema.field_with_name(name).ok())
-                            .map(|field| Arc::new(field.clone()))
-                    })
-                    .collect();
-                arrow_schema::Schema::new(fields)
-            }
+        let mut fields = match read_projection {
+            None => table_schema.fields().to_vec(),
+            Some(cols) => cols
+                .iter()
+                .filter_map(|name| {
+                    table_schema
+                        .column_with_name(name)
+                        .map(|(i, _)| table_schema.fields()[i].clone())
+                        .or_else(|| {
+                            base_file_schema
+                                .column_with_name(name)
+                                .map(|(i, _)| base_file_schema.fields()[i].clone())
+                        })
+                })
+                .collect(),
         };
+        // Keep the physical Variant for scalar extraction in both all-column and subset scans.
+        if let Some(name) = physical_variant
+            && let Some((index, field)) = base_file_schema.column_with_name(name)
+            && field.has_valid_extension_type::<parquet::variant::VariantType>()
+            && let Some(target) = fields.iter_mut().find(|f| f.name() == name)
+        {
+            *target = base_file_schema.fields()[index].clone();
+        }
+        let target = arrow_schema::Schema::new(fields);
 
         // Nothing to do when the base file already presents these columns
         // exactly as the table declares them — skip the per-batch pass entirely.
@@ -361,6 +658,8 @@ impl FileGroupReader {
                 .is_ok_and(|base| {
                     base.data_type() == field.data_type()
                         && base.is_nullable() == field.is_nullable()
+                        && (!field.has_valid_extension_type::<parquet::variant::VariantType>()
+                            || base.extension_type_name() == field.extension_type_name())
                 })
         });
         if unchanged { None } else { Some(target) }
@@ -383,12 +682,145 @@ impl FileGroupReader {
             .flatten()
             .map(Into::into)
             .unwrap_or_default();
-        crate::file_group::pushdown::filter_pushdown(
+        let ordinary = crate::file_group::pushdown::filter_pushdown(
             &options.filters,
             &record_key_fields,
             data_schema,
             merges,
+        );
+        if merges {
+            return ordinary;
+        }
+        crate::file_group::pushdown::with_variant_predicates(
+            ordinary,
+            &self.variant_scan.predicates,
+            data_schema,
         )
+    }
+
+    /// The columns a slice read has to produce before the caller's filters and
+    /// projection run: the projection, plus any filter column it leaves out, plus
+    /// `_hoodie_commit_time` when an incremental read narrows rows by commit time.
+    /// `None` when the caller asked for every column.
+    ///
+    /// Partition filter fields are left out only when the table drops partition
+    /// columns from its files; otherwise they are still in the parquet data (a
+    /// timestamp-based key generator's source column, for one), and leaving them
+    /// out would silently drop a legitimate row filter.
+    fn read_projection(&self, options: &ReadOptions) -> Result<Option<Vec<String>>> {
+        let Some(projection) = options.projection.as_ref() else {
+            return Ok(None);
+        };
+        let drops_partition_columns: bool = self
+            .hudi_configs
+            .get_or_default(HudiTableConfig::DropsPartitionFields)
+            .into();
+        let dropped_partition_columns: Vec<String> = if drops_partition_columns {
+            self.hudi_configs
+                .get_or_default(HudiTableConfig::PartitionFields)
+                .into()
+        } else {
+            Vec::new()
+        };
+        let needs_commit_time_col = commit_time_filter_applies(&self.hudi_configs)?;
+        let mut combined: Vec<String> = projection.clone();
+        for filter in &options.filters {
+            let field = filter.field.as_str();
+            if dropped_partition_columns.iter().any(|p| p == field) {
+                continue;
+            }
+            if !combined.iter().any(|c| c == field) {
+                combined.push(field.to_string());
+            }
+        }
+        for predicate in &self.variant_scan.predicates {
+            if !combined.iter().any(|c| c == predicate.column()) {
+                combined.push(predicate.column().to_owned());
+            }
+        }
+        if needs_commit_time_col {
+            let commit_time = MetaField::CommitTime.as_ref().to_string();
+            if !combined.iter().any(|c| c == &commit_time) {
+                combined.push(commit_time);
+            }
+        }
+        Ok(Some(combined))
+    }
+
+    /// The schema the merge-on-read reader is asked to produce: the table schema
+    /// narrowed to [`Self::read_projection`]. The reader adds whatever the merge
+    /// itself needs (record key, ordering and delete-marker fields) and reads
+    /// only those columns from the base file. `None`, meaning every column, when
+    /// the caller asked for every column or named one the table schema lacks, so
+    /// such a read fails or succeeds exactly as an unprojected one does.
+    fn v2_requested_schema(
+        &self,
+        options: &ReadOptions,
+        data_schema: &arrow_schema::SchemaRef,
+    ) -> Result<Option<arrow_schema::SchemaRef>> {
+        let Some(columns) = self.read_projection(options)? else {
+            return Ok(None);
+        };
+        let projection = options.projection.as_deref().unwrap_or_default();
+        if projection
+            .iter()
+            .any(|name| data_schema.column_with_name(name).is_none())
+        {
+            return Ok(None);
+        }
+        let fields: Vec<_> = data_schema
+            .fields()
+            .iter()
+            .filter(|f| columns.iter().any(|c| c == f.name()))
+            .cloned()
+            .collect();
+        Ok(Some(Arc::new(arrow_schema::Schema::new_with_metadata(
+            fields,
+            data_schema.metadata().clone(),
+        ))))
+    }
+
+    /// The merge-on-read reader's config for this read: a batch size set on
+    /// the read reaches it the way a configured one does. The eager and the
+    /// streaming read both pass it, so a merge that reads the base in that
+    /// batch size reads it in the same batches for both, and the two return
+    /// the rows in the same order.
+    fn v2_reader_configs(&self, options: &ReadOptions) -> Result<Arc<HudiConfigs>> {
+        let batch_size = options.batch_size()?;
+        let merge_type = options.hudi_options.get(CONFIG_MERGE_TYPE);
+        if batch_size.is_none() && merge_type.is_none() {
+            return Ok(self.hudi_configs.clone());
+        }
+        let mut configs = self.hudi_configs.as_options();
+        if let Some(rows) = batch_size {
+            configs.insert(
+                HudiReadConfig::StreamBatchSize.as_ref().into(),
+                rows.to_string(),
+            );
+        }
+        if let Some(merge_type) = merge_type {
+            configs.insert(CONFIG_MERGE_TYPE.into(), merge_type.clone());
+        }
+        Ok(Arc::new(HudiConfigs::new(configs)))
+    }
+
+    fn merge_type<'a>(&'a self, options: &'a ReadOptions) -> Option<&'a str> {
+        options
+            .hudi_options
+            .get(CONFIG_MERGE_TYPE)
+            .map(String::as_str)
+            .or_else(|| self.hudi_configs.get_raw(CONFIG_MERGE_TYPE))
+    }
+
+    async fn v2_slice_schema(
+        &self,
+        base_file_path: &str,
+        options: &ReadOptions,
+    ) -> Result<Option<arrow_schema::SchemaRef>> {
+        if base_file_path.is_empty() && skips_merge(self.merge_type(options)) {
+            return Ok(self.data_schema_override.clone());
+        }
+        self.resolved_data_schema(base_file_path).await.map(Some)
     }
 
     /// Read one slice through the merge-on-read reader.
@@ -400,13 +832,14 @@ impl FileGroupReader {
     async fn read_via_v2(
         &self,
         base_file_path: &str,
+        known_base_file_size: Option<u64>,
         log_file_paths: Vec<String>,
         options: &ReadOptions,
     ) -> Result<RecordBatch> {
-        let data_schema = self.resolved_data_schema(base_file_path).await?;
+        let data_schema = self.v2_slice_schema(base_file_path, options).await?;
         if let Some(reason) = crate::file_group::reader_v2::adapter::refuse_reason(
             self.is_metadata_table(),
-            Some(&data_schema),
+            data_schema.as_ref(),
         ) {
             return Err(reason);
         }
@@ -421,15 +854,24 @@ impl FileGroupReader {
         // Per file slice, so debug: a wide read would repeat this once per
         // slice, and which reader served the table is not news N times over.
         log::debug!("reading '{base_file_path}' with file group reader version 2");
-        let pushdown = self.filter_pushdown(options, &data_schema, !log_file_paths.is_empty());
+        let (pushdown, requested_schema) = if let Some(schema) = &data_schema {
+            (
+                self.filter_pushdown(options, schema, !log_file_paths.is_empty()),
+                self.v2_requested_schema(options, schema)?,
+            )
+        } else {
+            (None, None)
+        };
         let merged = crate::file_group::reader_v2::adapter::read_file_slice(
-            self.hudi_configs.clone(),
+            self.v2_reader_configs(options)?,
             self.storage.clone(),
             base_file_path,
+            known_base_file_size,
             log_file_paths,
             partition_path,
             pushdown,
-            Some(data_schema),
+            data_schema,
+            requested_schema,
             self.completion_gate_inputs.clone(),
         )
         .await?;
@@ -465,12 +907,19 @@ impl FileGroupReader {
         } else {
             vec![]
         };
+        // The size a listing recorded spares the reader asking the store.
+        let known_base_file_size = file_slice
+            .base_file
+            .as_ref()
+            .and_then(|f| f.file_metadata.as_ref())
+            .map(|metadata| metadata.size);
         // A slice with no base file reads entirely from its logs; the engine
         // takes an empty base path for that.
-        self.read_file_slice_from_paths(
+        self.read_file_slice_from_paths_inner(
             base_file_path.as_deref().unwrap_or(""),
             log_file_paths,
             options,
+            known_base_file_size,
         )
         .await
     }
@@ -633,8 +1082,11 @@ impl FileGroupReader {
     ///
     /// `options.filters` are applied as a row-level mask after reading;
     /// `options.projection` selects columns. Both apply to the merged result.
-    /// Other fields (`as_of_timestamp`, `start_timestamp`, `end_timestamp`, `batch_size`)
-    /// are not meaningful for eager reads and are ignored.
+    /// Other fields (`as_of_timestamp`, `start_timestamp`, `end_timestamp`)
+    /// are not meaningful for eager reads and are ignored. `batch_size` does
+    /// not split the result; it reaches the merge as it does for
+    /// [`Self::read_file_slice_from_paths_stream`], so the rows come back in
+    /// the order that read emits them.
     pub async fn read_file_slice_from_paths<I, S>(
         &self,
         base_file_path: &str,
@@ -645,6 +1097,22 @@ impl FileGroupReader {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
+        self.read_file_slice_from_paths_inner(base_file_path, log_file_paths, options, None)
+            .await
+    }
+
+    async fn read_file_slice_from_paths_inner<I, S>(
+        &self,
+        base_file_path: &str,
+        log_file_paths: I,
+        options: &ReadOptions,
+        known_base_file_size: Option<u64>,
+    ) -> Result<RecordBatch>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        self.refuse_bootstrap_skeleton(base_file_path)?;
         let options = self.resolve_read_options(options)?;
         let log_file_paths: Vec<String> = log_file_paths
             .into_iter()
@@ -652,7 +1120,14 @@ impl FileGroupReader {
             .collect();
         let base_file_only = log_file_paths.is_empty() || options.is_read_optimized()?;
 
-        let merged = if self.serve_with_version_two(base_file_path, base_file_only)? {
+        let unmerged = skips_merge(self.merge_type(&options));
+        let use_v2 = self.serve_with_version_two(base_file_path, base_file_only || unmerged)?;
+        if unmerged && !base_file_only && !use_v2 {
+            return Err(CoreError::Unsupported(
+                "skip_merge requires file group reader version 2".into(),
+            ));
+        }
+        let merged = if use_v2 {
             // Read-optimized means the log files are not read at all, so hand the
             // engine none rather than letting it merge them. A slice with no log
             // files reduces to a base file read either way.
@@ -661,8 +1136,13 @@ impl FileGroupReader {
             } else {
                 log_file_paths
             };
-            self.read_via_v2(base_file_path, log_file_paths, &options)
-                .await?
+            self.read_via_v2(
+                base_file_path,
+                known_base_file_size,
+                log_file_paths,
+                &options,
+            )
+            .await?
         } else if base_file_only {
             // Nothing to merge — a copy-on-write slice, or a read-optimized read
             // that ignores the log files. Served by the base file reader, not by
@@ -707,7 +1187,24 @@ impl FileGroupReader {
             apply_commit_time_filter(&self.hudi_configs, merged)?
         };
 
-        apply_eager_options(&options, merged)
+        // The v1 merger rebuilds its output fields from their storage types, dropping
+        // the Variant extension. Restore the table's declared layout before extraction.
+        let merged = if !use_v2
+            && (self.variant_scan.scalar.is_some() || !self.variant_scan.predicates.is_empty())
+            && let Some(target) = self.stream_target_schema(
+                Some(&merged.schema()),
+                &self.read_projection(&options)?,
+                None,
+            ) {
+            crate::schema::batch_evolution::project_batch_to_schema(&merged, &Arc::new(target))?
+        } else {
+            merged
+        };
+        let batch = apply_eager_options(&options, &self.variant_scan.predicates, merged)?;
+        match &self.variant_scan.scalar {
+            Some(scalar) => scalar.finish_batch(batch),
+            None => Ok(batch),
+        }
     }
 
     // =========================================================================
@@ -736,16 +1233,27 @@ impl FileGroupReader {
     /// A stream of record batches. The stream owns all necessary data and is `'static`.
     ///
     /// # Example
-    /// ```ignore
+    /// ```no_run
+    /// # use hudi_core::table::Table;
+    /// # #[tokio::main]
+    /// # async fn main() -> hudi_core::error::Result<()> {
+    /// # let table = Table::new("/tmp/hudi/trips").await?;
+    /// # let reader = table
+    /// #     .create_file_group_reader_with_options(None, std::iter::empty::<(&str, &str)>())
+    /// #     .await?;
+    /// # let file_slice = table.get_file_slices(&ReadOptions::new()).await?.remove(0);
     /// use futures::StreamExt;
+    /// use hudi_core::table::ReadOptions;
     ///
-    /// let options = ReadOptions::new().with_batch_size(4096);
+    /// let options = ReadOptions::new().with_batch_size(4096)?;
     /// let mut stream = reader.read_file_slice_stream(&file_slice, &options).await?;
     ///
     /// while let Some(result) = stream.next().await {
     ///     let batch = result?;
     ///     // Process batch...
     /// }
+    /// # Ok(())
+    /// # }
     /// ```
     pub async fn read_file_slice_stream(
         &self,
@@ -802,6 +1310,49 @@ impl FileGroupReader {
             .await
     }
 
+    /// [`Self::read_file_slice_from_paths_stream`] for a caller that already
+    /// knows the base file's size, as a planner holding the file listing does.
+    ///
+    /// Opening a base file of unknown size costs a metadata request before the
+    /// footer can be fetched; with the size it costs none.
+    #[doc(hidden)]
+    pub async fn read_file_slice_from_paths_stream_with_base_file_size<I, S>(
+        &self,
+        base_file_path: &str,
+        base_file_size: Option<u64>,
+        log_file_paths: I,
+        options: &ReadOptions,
+    ) -> Result<BoxStream<'static, Result<RecordBatch>>>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        self.read_file_slice_from_paths_stream_inner(
+            base_file_path,
+            log_file_paths,
+            options,
+            base_file_size,
+        )
+        .await
+    }
+
+    /// Refuse a METADATA_ONLY bootstrap skeleton base file of a bootstrapped
+    /// table. It holds only the meta fields, and reading it alone returns NULL
+    /// for every data column, which stay in the bootstrap source.
+    fn refuse_bootstrap_skeleton(&self, base_file_path: &str) -> Result<()> {
+        let file_name = base_file_path.rsplit('/').next().unwrap_or(base_file_path);
+        // A name that does not parse is left for the read to report.
+        if BaseFile::from_str(file_name)
+            .is_ok_and(|f| is_bootstrap_skeleton(&self.hudi_configs, &f))
+        {
+            return Err(CoreError::Unsupported(format!(
+                "METADATA_ONLY bootstrap skeleton base files are not yet supported: \
+                 '{base_file_path}' has its data columns under {BOOTSTRAP_BASE_PATH}"
+            )));
+        }
+        Ok(())
+    }
+
     async fn read_file_slice_from_paths_stream_inner<I, S>(
         &self,
         base_file_path: &str,
@@ -813,38 +1364,87 @@ impl FileGroupReader {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
+        self.refuse_bootstrap_skeleton(base_file_path)?;
         let options = self.resolve_read_options(options)?;
-        if options.is_read_optimized()? {
-            return self
-                .read_base_file_stream(base_file_path, &options, known_base_file_size)
-                .await;
+        // Compare a matching predicate against the selected scalar once. Other
+        // predicates still see the complete Variant before output projection.
+        let mut reader = std::borrow::Cow::Borrowed(self);
+        let mut projected = Vec::new();
+        if let Some(scalar) = &self.variant_scan.scalar
+            && options
+                .projection
+                .as_ref()
+                .is_none_or(|fields| fields.contains(&scalar.column))
+            && !self.variant_scan.predicates.is_empty()
+        {
+            let predicates = &mut reader.to_mut().variant_scan.predicates;
+            (projected, *predicates) = std::mem::take(predicates)
+                .into_iter()
+                .partition(|p| p.matches_projection(&scalar.column, &scalar.path));
         }
-
         let log_file_paths: Vec<String> = log_file_paths
             .into_iter()
-            .map(|s| s.as_ref().to_string())
+            .map(|s| s.as_ref().to_owned())
             .collect();
-
-        if log_file_paths.is_empty() {
-            return self
-                .read_base_file_stream(base_file_path, &options, known_base_file_size)
-                .await;
+        let (stream, already_projected) =
+            if log_file_paths.is_empty() || options.is_read_optimized()? {
+                (
+                    reader
+                        .read_base_file_stream(
+                            base_file_path,
+                            &options,
+                            known_base_file_size,
+                            &projected,
+                        )
+                        .await?,
+                    false,
+                )
+            } else if self
+                .serve_with_version_two(base_file_path, skips_merge(self.merge_type(&options)))?
+            {
+                reader
+                    .stream_via_v2(
+                        base_file_path,
+                        known_base_file_size,
+                        log_file_paths,
+                        &options,
+                    )
+                    .await?
+            } else {
+                let batch = reader
+                    .read_file_slice_from_paths(base_file_path, log_file_paths, &options)
+                    .await?;
+                (futures::stream::once(async { Ok(batch) }).boxed(), true)
+            };
+        if already_projected && projected.is_empty() {
+            return Ok(stream);
         }
-
-        // Both early returns above are base-file-only reads served by neither
-        // file group reader, so anything reaching here has log files to merge.
-        if self.serve_with_version_two(base_file_path, false)? {
-            return self
-                .stream_via_v2(base_file_path, log_file_paths, &options)
-                .await;
-        }
-
-        // Version 1's merge sorts and dedups whole batches at once, so it has
-        // no incremental form to stream: collect it and yield the one batch.
-        let batch = self
-            .read_file_slice_from_paths(base_file_path, log_file_paths, &options)
-            .await?;
-        Ok(Box::pin(futures::stream::once(async { Ok(batch) })))
+        Ok(match self.variant_scan.scalar.clone() {
+            Some(scalar) => crate::util::concurrency::map_batches_ordered(stream, move |batch| {
+                let batch = if already_projected {
+                    batch
+                } else {
+                    scalar.finish_batch(batch)?
+                };
+                let Some((first, rest)) = projected.split_first() else {
+                    return Ok(batch);
+                };
+                let values = batch.column(batch.schema().index_of(&scalar.column)?);
+                let mask = rest.iter().try_fold(
+                    first.compare_values(values)?,
+                    |mask, predicate| -> Result<_> {
+                        Ok(arrow::compute::and(
+                            &mask,
+                            &predicate.compare_values(values)?,
+                        )?)
+                    },
+                )?;
+                Ok(arrow::compute::filter_record_batch(&batch, &mask)?)
+            })
+            .try_filter(|batch| futures::future::ready(batch.num_rows() > 0))
+            .boxed(),
+            None => stream,
+        })
     }
 
     /// Stream one merged slice through the merge-on-read reader.
@@ -857,13 +1457,14 @@ impl FileGroupReader {
     async fn stream_via_v2(
         &self,
         base_file_path: &str,
+        known_base_file_size: Option<u64>,
         log_file_paths: Vec<String>,
         options: &ReadOptions,
-    ) -> Result<BoxStream<'static, Result<RecordBatch>>> {
-        let data_schema = self.resolved_data_schema(base_file_path).await?;
+    ) -> Result<(BoxStream<'static, Result<RecordBatch>>, bool)> {
+        let data_schema = self.v2_slice_schema(base_file_path, options).await?;
         if let Some(reason) = crate::file_group::reader_v2::adapter::refuse_reason(
             self.is_metadata_table(),
-            Some(&data_schema),
+            data_schema.as_ref(),
         ) {
             return Err(reason);
         }
@@ -875,16 +1476,41 @@ impl FileGroupReader {
 
         // Per file slice — see the eager sibling.
         log::debug!("streaming '{base_file_path}' with file group reader version 2");
-        let pushdown = self.filter_pushdown(options, &data_schema, !log_file_paths.is_empty());
-        let merged = crate::file_group::reader_v2::adapter::read_file_slice_stream(
-            self.hudi_configs.clone(),
+        let (pushdown, requested_schema) = if let Some(schema) = &data_schema {
+            (
+                self.filter_pushdown(options, schema, !log_file_paths.is_empty()),
+                self.v2_requested_schema(options, schema)?,
+            )
+        } else {
+            (None, None)
+        };
+        let (merged, projected) = crate::file_group::reader_v2::adapter::read_file_slice_stream(
+            self.v2_reader_configs(options)?,
             self.storage.clone(),
             base_file_path,
+            known_base_file_size,
             log_file_paths,
             partition_path,
             pushdown,
-            Some(data_schema),
+            data_schema,
+            requested_schema,
             self.completion_gate_inputs.clone(),
+            self.variant_scan.scalar.clone().filter(|s| {
+                options
+                    .projection
+                    .as_ref()
+                    .is_none_or(|names| names.contains(&s.column))
+                    && !options
+                        .filters
+                        .iter()
+                        .any(|f| f.field.eq_ignore_ascii_case(&s.column))
+                    && !self
+                        .variant_scan
+                        .predicates
+                        .iter()
+                        .any(|p| p.column() == s.column)
+            }),
+            crate::file_group::reader_v2::reader_parameters::ReaderParameters::default(),
         )
         .await?;
 
@@ -894,11 +1520,12 @@ impl FileGroupReader {
         // change what any of the three mean.
         let hudi_configs = self.hudi_configs.clone();
         let options = options.clone();
+        let predicates = self.variant_scan.predicates.clone();
         let stream = merged.map(move |batch| {
             let batch = apply_commit_time_filter(&hudi_configs, batch?)?;
-            apply_eager_options(&options, batch)
+            apply_eager_options(&options, &predicates, batch)
         });
-        Ok(Box::pin(stream))
+        Ok((Box::pin(stream), projected))
     }
 
     /// Reads a base file as a stream of record batches.
@@ -913,7 +1540,9 @@ impl FileGroupReader {
         relative_path: &str,
         options: &ReadOptions,
         known_file_size: Option<u64>,
+        projected_predicates: &[crate::expr::variant::VariantPredicate],
     ) -> Result<BoxStream<'static, Result<RecordBatch>>> {
+        let physical_variant = self.variant_scan.projection().map(|(column, _)| column);
         let default_batch_size: usize = self
             .hudi_configs
             .get_or_default(HudiReadConfig::StreamBatchSize)
@@ -924,95 +1553,25 @@ impl FileGroupReader {
             read_options = read_options.with_known_file_size(size);
         }
 
-        // If projection is set, widen the base file read to also include any columns
-        // we need post-read but the user didn't request:
-        //   - filter fields, so the row-level mask can evaluate them
-        //   - `_hoodie_commit_time`, when commit-time filtering is active
-        //     (PopulatesMetaFields + StartTimestamp)
-        // The widened columns are dropped by the final projection step below.
-        //
-        // We only exclude partition column filter fields from widening when
-        // `hoodie.datasource.write.drop.partition.columns` is enabled — otherwise
-        // partition columns are still present in parquet (e.g. with timestamp-based
-        // keygen, the source data column is also configured as a partition field).
-        // Excluding them unconditionally would silently drop legitimate row filters
-        // on those columns.
-        let drops_partition_columns: bool = self
-            .hudi_configs
-            .get_or_default(HudiTableConfig::DropsPartitionFields)
-            .into();
-        let dropped_partition_columns: Vec<String> = if drops_partition_columns {
-            self.hudi_configs
-                .get_or_default(HudiTableConfig::PartitionFields)
-                .into()
-        } else {
-            Vec::new()
-        };
-        let needs_commit_time_col: bool = {
-            let populates_meta_fields: bool = self
-                .hudi_configs
-                .get_or_default(HudiTableConfig::PopulatesMetaFields)
-                .into();
-            let has_start_ts = self
-                .hudi_configs
-                .try_get(HudiReadConfig::StartTimestamp)?
-                .is_some();
-            populates_meta_fields && has_start_ts
-        };
-        let final_projection = options.projection.clone();
-        let read_projection = options.projection.as_ref().map(|proj| {
-            let mut combined: Vec<String> = proj.clone();
-            for filter in &options.filters {
-                let field = filter.field.as_str();
-                if dropped_partition_columns.iter().any(|p| p == field) {
-                    continue;
-                }
-                if !combined.iter().any(|c| c == field) {
-                    combined.push(field.to_string());
-                }
-            }
-            if needs_commit_time_col {
-                let commit_time = MetaField::CommitTime.as_ref().to_string();
-                if !combined.iter().any(|c| c == &commit_time) {
-                    combined.push(commit_time);
-                }
-            }
-            combined
-        });
-        // The base file's own columns, needed only when this read has to be
-        // reconciled to the table's schema — see `stream_target_schema`. Reading
-        // the footer costs one request; the eager merge-on-read path already pays
-        // the same one for the same reason.
-        let base_file_schema = match (&self.data_schema_override, relative_path.is_empty()) {
-            (Some(_), false) => Some(
-                self.reader_for_path(relative_path)?
-                    .read_stream(relative_path, BaseFileReadOptions::default())
-                    .await
-                    .map_err(|e| {
-                        ReadFileSliceError(format!(
-                            "Failed to read base file schema '{relative_path}': {e:?}"
-                        ))
-                    })?
-                    .schema()
-                    .clone(),
-            ),
-            _ => None,
-        };
-
-        if let Some(ref cols) = read_projection {
-            // A column the table has but this base file does not cannot be
-            // selected from it — the parquet reader rejects an unknown column
-            // outright. It is null-filled by the reconciliation below instead.
-            let selectable: Vec<String> = match &base_file_schema {
-                Some(schema) => cols
-                    .iter()
-                    .filter(|name| schema.index_of(name).is_ok())
-                    .cloned()
-                    .collect(),
-                None => cols.clone(),
-            };
-            read_options = read_options.with_projection(selectable);
+        if !self.variant_scan.predicates.is_empty() || !projected_predicates.is_empty() {
+            let mut pruning = self.variant_scan.predicates.clone();
+            pruning.extend_from_slice(projected_predicates);
+            read_options = read_options.with_row_group_selector(
+                crate::file_group::pushdown::variant_row_groups(pruning, None),
+            );
         }
+
+        let final_projection = options.projection.clone();
+        let read_projection = self.read_projection(options)?;
+        let hudi_configs = self.hudi_configs.clone();
+        let path = relative_path.to_string();
+        let filters = Arc::new(options.filters.clone());
+        let variant_predicates = Arc::new(self.variant_scan.predicates.clone());
+        let final_projection = Arc::new(final_projection);
+        // Validate once on first batch so typoed filter columns surface as errors
+        // rather than silent no-ops in `filters_to_row_mask`.
+        let validated = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader = self.reader_for_path(&path)?;
 
         // What each batch must look like once read: the table's types for the
         // columns this read selected. Without this the streaming path returns the
@@ -1021,24 +1580,58 @@ impl FileGroupReader {
         // `Table::read_stream` gives i32, and a caller that declared the table's
         // schema up front (the DataFusion scan does) is handed batches that do
         // not match it.
-        let target_schema = self
-            .stream_target_schema(base_file_schema.as_ref(), &read_projection)
-            .map(Arc::new);
-
-        let hudi_configs = self.hudi_configs.clone();
-        let path = relative_path.to_string();
-        let filters = Arc::new(options.filters.clone());
-        let final_projection = Arc::new(final_projection);
-        let target_schema = Arc::new(target_schema);
-        // Validate once on first batch so typoed filter columns surface as errors
-        // rather than silent no-ops in `filters_to_row_mask`.
-        let validated = Arc::new(std::sync::atomic::AtomicBool::new(false));
-
-        let reader = self.reader_for_path(&path)?;
-        let base_stream = reader
-            .read_stream(&path, read_options)
-            .map_err(|e| ReadFileSliceError(format!("Failed to read path {path}: {e:?}")))
-            .await?;
+        //
+        // Reconciling needs the base file's own columns, which only its footer
+        // can say. The projection is therefore chosen from inside the open, so
+        // the footer that answers the schema also serves the read.
+        let target_slot: Arc<std::sync::Mutex<Option<Arc<arrow_schema::Schema>>>> = Arc::default();
+        let base_stream = if self.data_schema_override.is_some() && !relative_path.is_empty() {
+            let slot = target_slot.clone();
+            let read_projection = read_projection.clone();
+            let open_options = read_options.clone();
+            reader
+                .read_stream_with_schema(
+                    &path,
+                    open_options,
+                    Box::new(move |schemas| {
+                        let base_file_schema = &schemas.stream;
+                        if let Some(cols) = &read_projection {
+                            // A column the table has but this base file does not
+                            // cannot be selected from it — the parquet reader
+                            // rejects an unknown column outright. It is
+                            // null-filled by the reconciliation below instead.
+                            let selectable: Vec<String> = cols
+                                .iter()
+                                .filter(|name| base_file_schema.index_of(name).is_ok())
+                                .cloned()
+                                .collect();
+                            read_options = read_options.with_projection(selectable);
+                        }
+                        *slot.lock().unwrap_or_else(|p| p.into_inner()) = self
+                            .stream_target_schema(
+                                Some(base_file_schema),
+                                &read_projection,
+                                physical_variant,
+                            )
+                            .map(Arc::new);
+                        Ok(read_options)
+                    }),
+                )
+                .map_err(|e| ReadFileSliceError(format!("Failed to read path {path}: {e:?}")))
+                .await?
+        } else {
+            if let Some(cols) = &read_projection {
+                read_options = read_options.with_projection(cols.clone());
+            }
+            *target_slot.lock().unwrap_or_else(|p| p.into_inner()) = self
+                .stream_target_schema(None, &read_projection, physical_variant)
+                .map(Arc::new);
+            reader
+                .read_stream(&path, read_options)
+                .map_err(|e| ReadFileSliceError(format!("Failed to read path {path}: {e:?}")))
+                .await?
+        };
+        let target_schema = Arc::new(target_slot.lock().unwrap_or_else(|p| p.into_inner()).take());
 
         // Apply: reconcile to the table's schema → commit time → structured
         // filters → final projection. Reconciliation comes first so a filter and
@@ -1047,6 +1640,7 @@ impl FileGroupReader {
         let stream = base_stream.into_stream().filter_map(move |result| {
             let hudi_configs = hudi_configs.clone();
             let filters = filters.clone();
+            let variant_predicates = variant_predicates.clone();
             let final_projection = final_projection.clone();
             let validated = validated.clone();
             let target_schema = target_schema.clone();
@@ -1080,7 +1674,7 @@ impl FileGroupReader {
                             Ok(b) if b.num_rows() == 0 => return None,
                             Ok(b) => b,
                         };
-                        let batch = match apply_filter_mask(&filters, batch) {
+                        let batch = match apply_filter_mask(&filters, &variant_predicates, batch) {
                             Err(e) => return Some(Err(e)),
                             Ok(b) if b.num_rows() == 0 => return None,
                             Ok(b) => b,
@@ -1122,21 +1716,18 @@ impl FileGroupReader {
     }
 }
 
-/// Creates a commit time filtering mask based on the provided configs.
-///
-/// Returns `None` if no filtering is needed (meta fields disabled or no start timestamp).
-/// A mask keeping rows whose `_hoodie_commit_time` is one of `instant_times`
-/// (comma-separated).
-///
-/// An empty list admits nothing, which is correct: it means the window resolved
-/// to no commits, so the read has no changes to report.
-fn commit_time_membership_mask(instant_times: &str, batch: &RecordBatch) -> Result<BooleanArray> {
-    let admitted: std::collections::HashSet<&str> = instant_times
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
+fn commit_time_filter_applies(configs: &HudiConfigs) -> Result<bool> {
+    Ok(
+        bool::from(configs.get_or_default(HudiTableConfig::PopulatesMetaFields))
+            && (configs.contains(HudiInternalConfig::IncrementalInstantTimes.as_ref())
+                || configs.try_get(HudiReadConfig::StartTimestamp)?.is_some()),
+    )
+}
 
+pub(crate) fn commit_time_membership_mask(
+    admitted: &InstantRange,
+    batch: &RecordBatch,
+) -> Result<BooleanArray> {
     let col_name = MetaField::CommitTime.as_ref();
     let column = batch
         .column_by_name(col_name)
@@ -1148,7 +1739,9 @@ fn commit_time_membership_mask(instant_times: &str, batch: &RecordBatch) -> Resu
 
     use arrow_array::Array;
     Ok((0..batch.num_rows())
-        .map(|i| !commit_times.is_null(i) && admitted.contains(commit_times.value(i)))
+        .map(|i| {
+            !commit_times.is_null(i) && admitted.is_in_range_lexicographic(commit_times.value(i))
+        })
         .collect::<BooleanArray>())
 }
 
@@ -1156,22 +1749,12 @@ fn create_commit_time_filter_mask(
     hudi_configs: &HudiConfigs,
     batch: &RecordBatch,
 ) -> Result<Option<BooleanArray>> {
-    let populates_meta_fields: bool = hudi_configs
-        .get_or_default(HudiTableConfig::PopulatesMetaFields)
-        .into();
-    if !populates_meta_fields {
+    if !commit_time_filter_applies(hudi_configs)? {
         return Ok(None);
     }
 
-    // An incremental read that resolved its window against completion times hands
-    // the admitted instant times down explicitly, because `_hoodie_commit_time`
-    // holds the REQUESTED time and comparing that against completion-time bounds
-    // asks a different question. Match by membership instead.
-    if let Some(instant_times) =
-        hudi_configs.try_get(HudiInternalConfig::IncrementalInstantTimes)?
-    {
-        let instant_times: String = instant_times.into();
-        return commit_time_membership_mask(&instant_times, batch).map(Some);
+    if let Some(admitted) = exact_instant_range(hudi_configs)? {
+        return commit_time_membership_mask(&admitted, batch).map(Some);
     }
 
     let start_ts: Option<String> = hudi_configs
@@ -1221,9 +1804,13 @@ fn create_commit_time_filter_mask(
 /// isn't in the batch can never apply and is rejected with a schema error. Callers
 /// going through `Table` strip filters on dropped partition columns before reaching
 /// here; direct `FileGroupReader` callers must not pass such filters.
-fn apply_eager_options(options: &ReadOptions, batch: RecordBatch) -> Result<RecordBatch> {
+fn apply_eager_options(
+    options: &ReadOptions,
+    predicates: &[crate::expr::variant::VariantPredicate],
+    batch: RecordBatch,
+) -> Result<RecordBatch> {
     validate_fields_against_schemas(&options.filters, [batch.schema().as_ref()])?;
-    let batch = apply_filter_mask(&options.filters, batch)?;
+    let batch = apply_filter_mask(&options.filters, predicates, batch)?;
     project_batch_by_names(batch, options.projection.as_deref())
 }
 
@@ -1240,11 +1827,18 @@ fn apply_commit_time_filter(hudi_configs: &HudiConfigs, batch: RecordBatch) -> R
 ///
 /// Filters whose field is not present in the batch (e.g., partition columns already
 /// pruned upstream) are skipped — see [`crate::expr::filter::filters_to_row_mask`].
-fn apply_filter_mask(filters: &[Filter], batch: RecordBatch) -> Result<RecordBatch> {
-    if filters.is_empty() {
+fn apply_filter_mask(
+    filters: &[Filter],
+    predicates: &[crate::expr::variant::VariantPredicate],
+    batch: RecordBatch,
+) -> Result<RecordBatch> {
+    if filters.is_empty() && predicates.is_empty() {
         return Ok(batch);
     }
-    let mask = filters_to_row_mask(filters, &batch)?;
+    let mut mask = filters_to_row_mask(filters, &batch)?;
+    for predicate in predicates {
+        mask = arrow::compute::and(&mask, &predicate.evaluate(&batch)?)?;
+    }
     filter_record_batch(&batch, &mask)
         .map_err(|e| ReadFileSliceError(format!("Failed to apply filter mask: {e:?}")))
 }
@@ -1268,6 +1862,38 @@ mod tests {
 
     /// A filtered slice read reaches the parquet reader: with two rows per
     /// row group, a key filter fetches one row group of the file.
+    #[tokio::test]
+    async fn all_columns_keep_the_physical_variant_for_scalar_extraction() -> Result<()> {
+        use crate::expr::variant::TypedVariantPath;
+        use crate::table::Table;
+        let path = hudi_test::variant::variant_table_path("variant_shredded_cow");
+        let table = Table::new(path.to_str().unwrap()).await?;
+        let options = ReadOptions::new();
+        let file = table
+            .get_file_slices(&options)
+            .await?
+            .remove(0)
+            .base_file_relative_path()?
+            .unwrap();
+        let reader = table
+            .create_file_group_reader_with_options(None, std::iter::empty::<(&str, &str)>())
+            .await?
+            .with_variant_scan(VariantScan::default().with_projection(
+                "v",
+                TypedVariantPath::new("a", arrow_schema::DataType::Int32)?,
+            ));
+        let mut stream = reader
+            .read_base_file_stream(&file, &options, None, &[])
+            .await?;
+        let batch = stream.next().await.unwrap()?;
+        let schema = batch.schema();
+        assert!(schema.field_with_name("id").is_ok());
+        assert!(
+            matches!(schema.field_with_name("v")?.data_type(), arrow_schema::DataType::Struct(fields) if fields.find("typed_value").is_some())
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_filters_prune_row_groups_of_a_slice_read() {
         use crate::table::Table;
@@ -1325,6 +1951,228 @@ mod tests {
         assert_eq!(batch.num_rows(), 1);
         assert_eq!(volume.file_row_groups.load(Relaxed), 5);
         assert_eq!(volume.row_groups_read.load(Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn variant_pruning_keeps_sparse_row_groups() {
+        use crate::expr::{filter::col, variant::VariantPredicate};
+        use crate::table::{AppendOptions, Table};
+        use arrow_array::{ArrayRef, Int32Array, StringArray};
+        use arrow_schema::{DataType, Field, Schema};
+        use parquet::variant::json_to_variant;
+        use std::sync::atomic::Ordering::Relaxed;
+        let dir = tempfile::tempdir().unwrap();
+        let mut table = Table::create(dir.path().to_str().unwrap())
+            .with_table_name("variant_groups")
+            .with_record_key_fields(["id"])
+            .with_option("hoodie.parquet.block.size", "2048")
+            .with_option("hoodie.copyonwrite.record.size.estimate", "1024")
+            .create()
+            .await
+            .unwrap();
+        let json: ArrayRef = Arc::new(StringArray::from(vec![
+            "1", "2", r#""bad""#, "3", "100", "101",
+        ]));
+        let variants = json_to_variant(&json).unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            variants.field("v"),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from_iter_values(0..6)),
+                Arc::new(variants.into_inner()),
+            ],
+        )
+        .unwrap();
+        table
+            .append_with(
+                [batch],
+                AppendOptions {
+                    variant_shredding: [("v".into(), DataType::Int64)].into(),
+                },
+            )
+            .await
+            .unwrap();
+        let file = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .find(|n| n.ends_with(".parquet"))
+            .unwrap();
+        let reader = table
+            .create_file_group_reader_with_options(None, std::iter::empty::<(&str, &str)>())
+            .await
+            .unwrap();
+        let volume = reader.storage.read_volume();
+        let scan = VariantScan::default().with_predicate(
+            VariantPredicate::new(col("v").eq("100"), "", DataType::Int64).unwrap(),
+        );
+        let reader = reader.with_variant_scan(scan.clone());
+        let options = ReadOptions::new();
+        use futures::TryStreamExt;
+        let batches: Vec<_> = reader
+            .read_file_slice_from_paths_stream(&file, Vec::<String>::new(), &options)
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+        assert_eq!(volume.file_row_groups.load(Relaxed), 3);
+        assert_eq!(volume.row_groups_read.load(Relaxed), 2);
+
+        // Table::read builds its own reader and counters. Make decoding the
+        // excluded group fail so the public eager path must actually skip it.
+        use parquet::file::reader::{FileReader, SerializedFileReader};
+        use std::io::{Seek, SeekFrom, Write};
+        let path = dir.path().join(file);
+        let parquet = SerializedFileReader::new(std::fs::File::open(&path).unwrap()).unwrap();
+        let (offset, len) = parquet
+            .metadata()
+            .row_group(0)
+            .columns()
+            .iter()
+            .find(|c| c.column_path().string() == "id")
+            .unwrap()
+            .byte_range();
+        let mut bytes = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        bytes.seek(SeekFrom::Start(offset)).unwrap();
+        bytes.write_all(&vec![0xff; len as usize]).unwrap();
+
+        assert!(table.read(&ReadOptions::new()).await.is_err());
+        let batches = table.read_with_variant(&options, scan).await.unwrap();
+        let ids: Vec<_> = batches
+            .iter()
+            .flat_map(|b| {
+                b.column_by_name("id")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        assert_eq!(ids, [4]);
+    }
+
+    /// A filtered slice read skips the pages of a surviving row group that the
+    /// page index rules out: one row group cut into 1024-row pages, and a key
+    /// filter only one of those pages can match.
+    #[tokio::test]
+    async fn test_filters_prune_pages_of_a_slice_read() {
+        use crate::table::Table;
+        use arrow_array::{Int64Array, StringArray};
+        use arrow_schema::{DataType, Field, Schema};
+        use parquet::arrow::arrow_reader::{ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
+        use parquet::file::metadata::PageIndexPolicy;
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut table = Table::create(dir.path().to_str().unwrap())
+            .with_table_name("t")
+            .with_record_key_fields(["id"])
+            // A page is cut at every write batch once it passes this size.
+            .with_option("hoodie.parquet.page.size", "1")
+            .with_option("hoodie.parquet.dictionary.enabled", "false")
+            .create()
+            .await
+            .unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Utf8, false),
+            Field::new("value", DataType::Int64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(
+                    (0..4096).map(|i| format!("k{i:04}")).collect::<Vec<_>>(),
+                )),
+                Arc::new(Int64Array::from_iter_values(0..4096)),
+            ],
+        )
+        .unwrap();
+        table.append([batch]).await.unwrap();
+        let base_file = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .find(|name| name.ends_with(".parquet"))
+            .unwrap();
+
+        // The file has to have several pages in its one row group for the
+        // read below to have anything to skip.
+        let file = std::fs::File::open(dir.path().join(&base_file)).unwrap();
+        let footer = ParquetRecordBatchReaderBuilder::try_new_with_options(
+            file,
+            ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Required),
+        )
+        .unwrap()
+        .metadata()
+        .clone();
+        assert_eq!(footer.num_row_groups(), 1);
+        let row_group = footer.row_group(0);
+        let id_column = row_group
+            .columns()
+            .iter()
+            .position(|c| c.column_descr().name() == "id")
+            .unwrap();
+        let pages = footer.offset_index().unwrap()[0][id_column].page_locations();
+        assert!(
+            pages.len() > 2,
+            "expected several pages, got {}",
+            pages.len()
+        );
+        // Every row but those of the one page that can hold the key.
+        let rows = row_group.num_rows() as u64;
+        let page = pages
+            .iter()
+            .rposition(|p| p.first_row_index <= 2500)
+            .unwrap();
+        let page_end = pages
+            .get(page + 1)
+            .map_or(rows, |next| next.first_row_index as u64);
+        let skippable = rows - (page_end - pages[page].first_row_index as u64);
+        let row_group_bytes: i64 = row_group
+            .columns()
+            .iter()
+            .map(|c| c.compressed_size())
+            .sum();
+
+        let table = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+        let reader = table
+            .create_file_group_reader_with_options(
+                Some(&ReadOptions::new()),
+                std::iter::empty::<(&str, &str)>(),
+            )
+            .await
+            .unwrap();
+        let volume = reader.storage.read_volume();
+        let options = ReadOptions::new()
+            .with_filters([("id", "=", "k2500")])
+            .unwrap();
+        let batch = reader
+            .read_file_slice_from_paths(&base_file, Vec::<String>::new(), &options)
+            .await
+            .unwrap();
+        assert_eq!(batch.num_rows(), 1);
+        let values = batch
+            .column_by_name("value")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        assert_eq!(values.value(0), 2500);
+        assert_eq!(volume.row_groups_read.load(Relaxed), 1);
+        // Reading the whole row group fetches every column chunk in full.
+        let bytes_read = volume.bytes_read.load(Relaxed);
+        assert!(
+            bytes_read < row_group_bytes as u64,
+            "read {bytes_read} bytes, the whole row group is {row_group_bytes}"
+        );
+        assert_eq!(volume.rows_skipped_by_page_index.load(Relaxed), skippable);
     }
 
     /// On a slice whose log files merge, the record key half of a mixed
@@ -1471,6 +2319,426 @@ mod tests {
         );
     }
 
+    fn table_properties_of(base_uri: &str) -> HashMap<String, String> {
+        let path = Url::parse(base_uri)
+            .unwrap()
+            .to_file_path()
+            .unwrap()
+            .join(".hoodie")
+            .join("hoodie.properties");
+        crate::config::properties::parse_properties(&std::fs::read(path).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn test_new_with_resolved_options_reads_nothing_from_storage() {
+        let props = table_properties_of(&get_base_uri_with_valid_props_minimum());
+        // Nothing exists under this URI, so a constructor that looked would fail.
+        let base_uri = get_non_existent_base_uri();
+        let reader =
+            FileGroupReader::new_with_resolved_options(&base_uri, props.iter(), empty_options())
+                .unwrap();
+        let base_path: String = reader
+            .hudi_configs
+            .get(HudiTableConfig::BasePath)
+            .unwrap()
+            .into();
+        assert_eq!(base_path, base_uri);
+        let table_type: String = reader
+            .hudi_configs
+            .get(HudiTableConfig::TableType)
+            .unwrap()
+            .into();
+        assert_eq!(
+            table_type.to_lowercase(),
+            props[HudiTableConfig::TableType.as_ref()].to_lowercase()
+        );
+    }
+
+    #[test]
+    fn test_new_with_resolved_options_validates_the_given_properties() {
+        let mut props = table_properties_of(&get_base_uri_with_valid_props_minimum());
+        props.insert(
+            HudiTableConfig::TableVersion.as_ref().to_string(),
+            "7".to_string(),
+        );
+        let err = FileGroupReader::new_with_resolved_options(
+            &get_non_existent_base_uri(),
+            props,
+            empty_options(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, CoreError::Unsupported(_)), "{err:?}");
+    }
+
+    /// A reader built from shipped properties reads an evolved table the way a
+    /// table-built one does once it is handed the table's schema: a column added
+    /// after the base file is null-filled for rows from the base file and present
+    /// for rows from the log that wrote it. Without the schema the projection
+    /// names a column the base file lacks, and the read fails rather than
+    /// inventing a value.
+    #[tokio::test]
+    async fn test_with_data_schema_null_fills_a_column_added_after_the_base_file() -> Result<()> {
+        use crate::table::Table;
+        use arrow::array::Array as _;
+        use futures::TryStreamExt;
+        use hudi_test::QuickstartTripsTable;
+
+        let base_uri = QuickstartTripsTable::MorEvoAddCol
+            .url_to_mor_avro()
+            .to_string();
+        let table = Table::new(&base_uri).await?;
+        let slices = table.get_file_slices(&ReadOptions::new()).await?;
+        assert_eq!(slices.len(), 1, "the fixture holds one file slice");
+        let base_file = slices[0].base_file_relative_path()?.unwrap();
+        let log_files = slices[0]
+            .log_files
+            .iter()
+            .map(|log_file| slices[0].log_file_relative_path(log_file))
+            .collect::<Result<Vec<_>>>()?;
+        let schema = Arc::new(table.get_schema_with_meta_fields().await?);
+        let options = ReadOptions::new().with_projection(["key", "extra"]);
+        // The reader version steers the merge, so it travels with the table
+        // properties rather than the per-read options.
+        let mut props = table_properties_of(&base_uri);
+        props.insert(
+            HudiReadConfig::FileGroupReaderVersion.as_ref().to_string(),
+            "2".to_string(),
+        );
+
+        let reader =
+            FileGroupReader::new_with_resolved_options(&base_uri, props.iter(), empty_options())?
+                .with_data_schema(schema);
+        let batches: Vec<RecordBatch> = reader
+            .read_file_slice_from_paths_stream(&base_file, &log_files, &options)
+            .await?
+            .try_collect()
+            .await?;
+        let mut rows: Vec<(String, Option<String>)> = Vec::new();
+        for batch in &batches {
+            let keys = batch
+                .column_by_name("key")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let extras = batch
+                .column_by_name("extra")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            for i in 0..batch.num_rows() {
+                let extra = (!extras.is_null(i)).then(|| extras.value(i).to_string());
+                rows.push((keys.value(i).to_string(), extra));
+            }
+        }
+        rows.sort();
+        assert_eq!(
+            rows,
+            vec![
+                ("k1".to_string(), None),
+                ("k2".to_string(), Some("x2".to_string())),
+                ("k3".to_string(), None),
+                ("k4".to_string(), None),
+            ]
+        );
+
+        let reader =
+            FileGroupReader::new_with_resolved_options(&base_uri, props.iter(), empty_options())?;
+        let read = async {
+            reader
+                .read_file_slice_from_paths_stream(&base_file, &log_files, &options)
+                .await?
+                .try_collect::<Vec<RecordBatch>>()
+                .await
+        }
+        .await;
+        let err = read.expect_err(
+            "without the table schema the projection names a column the base file lacks",
+        );
+        assert!(
+            err.to_string().contains("extra"),
+            "the error must name the missing column, got: {err}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_external_reader_matches_exact_instants_after_merge() -> Result<()> {
+        use hudi_test::QuickstartTripsTable;
+        use object_store::ObjectStoreExt;
+        use object_store::memory::InMemory;
+        use object_store::path::Path as ObjectPath;
+
+        let table_path = QuickstartTripsTable::V9MorCompactedIncremental.path_to_mor_avro();
+        let fixture_uri = Url::from_directory_path(&table_path).unwrap().to_string();
+        let mut props = table_properties_of(&fixture_uri);
+        props.insert(
+            HudiReadConfig::EndTimestamp.as_ref().to_string(),
+            "20260807223531000".to_string(),
+        );
+        let base = "71682de1-30cf-46a9-ae33-f473d7b0960c-0_0-17-24_20260807223529164.parquet";
+        let log = ".71682de1-30cf-46a9-ae33-f473d7b0960c-0_20260807223530452.log.1_0-22-29";
+        let store = Arc::new(InMemory::new());
+        for file in [base, log] {
+            let bytes = tokio::fs::read(std::path::Path::new(&table_path).join(file))
+                .await
+                .unwrap();
+            store
+                .put(&ObjectPath::from(format!("warehouse/{file}")), bytes.into())
+                .await
+                .unwrap();
+        }
+        let reader = FileGroupReader::builder("engine://bucket/warehouse")
+            .with_resolved_options(props)
+            .with_object_store(store)
+            .build()?
+            .with_incremental_instant_times(["20260807223526409", "20260807223530452"])?;
+        let options = ReadOptions::new()
+            .with_projection(["uuid"])
+            .with_batch_size(1)?;
+        let eager = reader
+            .read_file_slice_from_paths(base, [log], &options)
+            .await?;
+        let streamed: Vec<RecordBatch> = reader
+            .read_file_slice_from_paths_stream(base, [log], &options)
+            .await?
+            .try_collect()
+            .await?;
+        let keys = |batches: &[RecordBatch]| {
+            let mut keys = Vec::new();
+            for batch in batches {
+                assert_eq!(batch.num_columns(), 1);
+                let column = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<arrow_array::StringArray>()
+                    .unwrap();
+                keys.extend(column.iter().flatten().map(str::to_owned));
+            }
+            keys.sort_unstable();
+            keys
+        };
+        assert_eq!(keys(&[eager]), ["a", "c"]);
+        assert_eq!(keys(&streamed), ["a", "c"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_external_exact_window_excludes_competing_log_blocks_before_merge() -> Result<()> {
+        use arrow_array::{ArrayRef, Int64Array, StringArray};
+        use object_store::ObjectStoreExt;
+        use object_store::memory::InMemory;
+        use object_store::path::Path as ObjectPath;
+        use parquet::arrow::ArrowWriter;
+
+        use crate::file_group::log_file::writer::LogFileWriter;
+        use crate::file_group::log_file::{BlockMetadataKey, BlockType};
+        use crate::write::{append::arrow_schema_to_avro_json, build_delete_log_block};
+
+        let first = "20260807223510000";
+        let skipped = "20260807223520000";
+        let last = "20260807223530000";
+        let later = "20260807223540000";
+        let batch = |instant: &str, key: &str, ordering| {
+            RecordBatch::try_from_iter([
+                (
+                    MetaField::CommitTime.as_ref(),
+                    Arc::new(StringArray::from(vec![instant])) as ArrayRef,
+                ),
+                (
+                    MetaField::CommitSeqno.as_ref(),
+                    Arc::new(StringArray::from(vec![instant])) as ArrayRef,
+                ),
+                (
+                    MetaField::RecordKey.as_ref(),
+                    Arc::new(StringArray::from(vec![key])) as ArrayRef,
+                ),
+                (
+                    MetaField::PartitionPath.as_ref(),
+                    Arc::new(StringArray::from(vec![""])) as ArrayRef,
+                ),
+                ("uuid", Arc::new(StringArray::from(vec![key])) as ArrayRef),
+                ("ts", Arc::new(Int64Array::from(vec![ordering])) as ArrayRef),
+            ])
+        };
+        let schema = batch(first, "a", 10)?.schema();
+        let schema_json = arrow_schema_to_avro_json(schema.as_ref())?;
+        let mut contents = Vec::new();
+        for (instant, key, ordering) in [(first, "a", 10), (skipped, "a", 99), (last, "b", 30)] {
+            let mut parquet = ArrowWriter::try_new(Vec::new(), schema.clone(), None)?;
+            parquet.write(&batch(instant, key, ordering)?)?;
+            contents.extend(LogFileWriter::write_log_block(
+                BlockType::ParquetData,
+                HashMap::from([
+                    (BlockMetadataKey::InstantTime, instant.to_owned()),
+                    (BlockMetadataKey::Schema, schema_json.clone()),
+                ]),
+                &parquet.into_inner()?,
+            ));
+        }
+        contents.extend(build_delete_log_block(later, &[("b", "")], 100)?);
+        let base_path = format!("group_0-1-1_{first}.parquet");
+        let log_path = format!(".group_{first}.log.1_0-1-1");
+        let mut parquet = ArrowWriter::try_new(Vec::new(), schema.clone(), None)?;
+        parquet.write(&batch(skipped, "excluded-base-row", 50)?)?;
+        let store = Arc::new(InMemory::new());
+        for (path, bytes) in [(&base_path, parquet.into_inner()?), (&log_path, contents)] {
+            store
+                .put(&ObjectPath::from(format!("warehouse/{path}")), bytes.into())
+                .await
+                .unwrap();
+        }
+        let mut props = table_properties_of(&get_base_uri_with_valid_props_minimum());
+        props.insert(
+            HudiTableConfig::TableType.as_ref().into(),
+            "MERGE_ON_READ".into(),
+        );
+        props.insert(HudiTableConfig::OrderingFields.as_ref().into(), "ts".into());
+
+        let options = ReadOptions::new().with_projection(["uuid", "ts"]);
+        for version in ["1", "2"] {
+            let mut props = props.clone();
+            props.insert(
+                HudiReadConfig::FileGroupReaderVersion.as_ref().into(),
+                version.into(),
+            );
+            let reader = FileGroupReader::builder("engine://bucket/warehouse")
+                .with_resolved_options(props)
+                .with_object_store(store.clone())
+                .with_data_schema(schema.clone())
+                .build()?
+                .with_incremental_instant_times([first, last])?;
+            let result = reader
+                .read_file_slice_from_paths(&base_path, [&log_path], &options)
+                .await?;
+            let values = result
+                .column_by_name("ts")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            let mut values = values.iter().flatten().collect::<Vec<_>>();
+            values.sort_unstable();
+            assert_eq!(values, [10, 30], "reader version {version}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_file_group_builder_rejects_invalid_object_store_uri() {
+        let props = table_properties_of(&get_base_uri_with_valid_props_minimum());
+        let error = FileGroupReader::builder("missing-scheme")
+            .with_resolved_options(props)
+            .with_object_store(Arc::new(object_store::memory::InMemory::new()))
+            .build()
+            .unwrap_err();
+        assert!(error.to_string().contains("base URI"), "{error}");
+    }
+
+    #[test]
+    fn test_with_incremental_instant_times_rejects_tables_without_commit_metadata() {
+        let mut props = table_properties_of(&get_base_uri_with_valid_props_minimum());
+        props.insert(
+            HudiTableConfig::PopulatesMetaFields.as_ref().to_string(),
+            "false".to_string(),
+        );
+        let reader = FileGroupReader::new_with_resolved_options(
+            &get_non_existent_base_uri(),
+            props,
+            empty_options(),
+        )
+        .unwrap();
+        let error = reader
+            .with_incremental_instant_times(["20260807223526409"])
+            .unwrap_err();
+        assert!(matches!(error, CoreError::Unsupported(_)), "{error}");
+    }
+
+    #[test]
+    fn test_with_incremental_instant_times_requires_exact_hudi_format() -> Result<()> {
+        let props = table_properties_of(&get_base_uri_with_valid_props_minimum());
+        let reader = FileGroupReader::new_with_resolved_options(
+            &get_non_existent_base_uri(),
+            props,
+            empty_options(),
+        )?;
+        for invalid in ["2024-03-15T14:25:30Z", "1710512730123", "2024031514253x"] {
+            let error = reader
+                .clone()
+                .with_incremental_instant_times([invalid])
+                .unwrap_err();
+            assert!(error.to_string().contains(invalid), "{error}");
+        }
+        reader.with_incremental_instant_times(["20240315142530", "20240315142530001"])?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_new_with_resolved_options_normalizes_the_window_bounds() -> Result<()> {
+        let start = "2024-04-18T17:35:51Z";
+        // The table's timeline timezone decides the conversion; `LOCAL` follows
+        // the host, so its expectation is the host's own conversion.
+        for (timezone, expected_start) in [
+            ("UTC", "20240418173551000".to_string()),
+            ("LOCAL", format_timestamp(start, "LOCAL")?),
+        ] {
+            let mut props = table_properties_of(&get_base_uri_with_valid_props_minimum());
+            props.insert(
+                HudiTableConfig::TimelineTimezone.as_ref().to_string(),
+                timezone.to_string(),
+            );
+            props.insert(
+                HudiReadConfig::StartTimestamp.as_ref().to_string(),
+                start.to_string(),
+            );
+            props.insert(
+                HudiReadConfig::EndTimestamp.as_ref().to_string(),
+                "20240418173551906".to_string(),
+            );
+            let reader = FileGroupReader::new_with_resolved_options(
+                &get_non_existent_base_uri(),
+                props,
+                empty_options(),
+            )?;
+            let bound = |key: HudiReadConfig| -> String {
+                reader.hudi_configs.try_get(key).unwrap().unwrap().into()
+            };
+            assert_eq!(
+                bound(HudiReadConfig::StartTimestamp),
+                expected_start,
+                "{timezone}"
+            );
+            assert_eq!(
+                bound(HudiReadConfig::EndTimestamp),
+                "20240418173551906",
+                "{timezone}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_new_with_resolved_options_rejects_as_of_timestamp() {
+        let mut props = table_properties_of(&get_base_uri_with_valid_props_minimum());
+        props.insert(
+            HudiReadConfig::AsOfTimestamp.as_ref().to_string(),
+            "20240418173551906".to_string(),
+        );
+        let err = FileGroupReader::new_with_resolved_options(
+            &get_non_existent_base_uri(),
+            props,
+            empty_options(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, CoreError::InvalidValue(_)), "{err:?}");
+        assert!(
+            err.to_string()
+                .contains(HudiReadConfig::EndTimestamp.as_ref()),
+            "the error must point at the option this path honours, got: {err}"
+        );
+    }
+
     #[tokio::test]
     async fn test_new_with_options_resolves_table_properties_from_storage() {
         // The minimum-props fixture's hoodie.properties carries TableType,
@@ -1590,6 +2858,24 @@ mod tests {
         Ok(())
     }
 
+    /// A reader opened from a base URI reads the table properties and the slice
+    /// through one object store. The counter is thread-local, which holds on the
+    /// current-thread runtime `#[tokio::test]` uses.
+    #[tokio::test]
+    async fn new_with_options_builds_one_object_store() -> Result<()> {
+        let (base_uri, base_file_name) = v8np_base_uri_and_first_parquet();
+        let before = crate::storage::object_stores_built();
+
+        let reader = FileGroupReader::new_with_options(&base_uri, empty_options()).await?;
+        let batch = reader
+            .read_file_slice_from_paths(&base_file_name, Vec::<&str>::new(), &ReadOptions::new())
+            .await?;
+        assert!(batch.num_rows() > 0);
+
+        assert_eq!(crate::storage::object_stores_built() - before, 1);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_read_file_slice_from_paths_eager_with_real_base_file() -> Result<()> {
         // Real-fixture eager read covers: option resolution, base-file-only branch,
@@ -1693,8 +2979,12 @@ mod tests {
                 BaseFileFormatValue::HFile.as_ref(),
             ),
         ]));
-        let reader =
-            FileGroupReader::new_with_overrides(hudi_configs, HashMap::new(), HashMap::new())?;
+        let reader = FileGroupReader::new_with_overrides(
+            None,
+            hudi_configs,
+            HashMap::new(),
+            HashMap::new(),
+        )?;
 
         let result = reader
             .read_file_slice_from_paths(
@@ -1753,7 +3043,7 @@ mod tests {
     /// Helper to create a FileGroupReader without using block_on (safe for async tests).
     fn create_test_reader(base_uri: &str) -> Result<FileGroupReader> {
         let hudi_configs = Arc::new(HudiConfigs::new([(HudiTableConfig::BasePath, base_uri)]));
-        FileGroupReader::new_with_overrides(hudi_configs, HashMap::new(), HashMap::new())
+        FileGroupReader::new_with_overrides(None, hudi_configs, HashMap::new(), HashMap::new())
     }
 
     /// Returns a (base_uri, base_file_name) tuple for the V8Nonpartitioned
@@ -2108,8 +3398,12 @@ mod tests {
             HudiTableConfig::BasePath,
             get_metadata_table_base_uri().as_str(),
         )]));
-        let metadata_table_reader =
-            FileGroupReader::new_with_overrides(metadata_configs, HashMap::new(), HashMap::new())?;
+        let metadata_table_reader = FileGroupReader::new_with_overrides(
+            None,
+            metadata_configs,
+            HashMap::new(),
+            HashMap::new(),
+        )?;
         assert!(metadata_table_reader.is_metadata_table());
 
         Ok(())
@@ -2375,6 +3669,409 @@ mod tests {
         Ok(())
     }
 
+    const POSITIONED_BASE_INSTANT: &str = "20260816160946106";
+    const POSITIONED_BASE_FILE: &str = "f1-0_0-1-0_20260816160946106.parquet";
+    const POSITIONED_LOG_FILE: &str = ".f1-0_20260816160949986.log.1_0-1-0";
+
+    /// A table directory with one base file holding `k0` and `k1`, and one log
+    /// file whose Avro data block updates `k0`, at base position 0, with
+    /// `payload`. With `deleted`, the log record also carries a set
+    /// `_hoodie_is_deleted`, a field the base file was written without.
+    fn positioned_update_slice(payload: &str, deleted: bool) -> tempfile::TempDir {
+        positioned_update_slice_of(2, payload, deleted)
+    }
+
+    /// [`positioned_update_slice`] over a base file of `k0`..`k{base_rows - 1}`.
+    fn positioned_update_slice_of(
+        base_rows: usize,
+        payload: &str,
+        deleted: bool,
+    ) -> tempfile::TempDir {
+        use crate::file_group::log_file::writer::write_log_block;
+        use crate::file_group::log_file::{BlockMetadataKey, BlockType};
+        use apache_avro::types::Value;
+        use base64::Engine;
+        use hudi_test::QuickstartTripsTable;
+
+        let dir = tempfile::tempdir().unwrap();
+        // Any merge-on-read table's properties serve: the slice is read by path.
+        let props = PathBuf::from(".hoodie").join("hoodie.properties");
+        std::fs::create_dir(dir.path().join(".hoodie")).unwrap();
+        std::fs::copy(
+            PathBuf::from(QuickstartTripsTable::MorPartialUpdateEventTime.path_to_mor_avro())
+                .join(&props),
+            dir.path().join(&props),
+        )
+        .unwrap();
+
+        let key = MetaField::RecordKey.as_ref();
+        let base_schema = Arc::new(Schema::new(vec![
+            Field::new(key, DataType::Utf8, false),
+            Field::new("payload", DataType::Utf8, false),
+            Field::new("ts", DataType::Int64, false),
+        ]));
+        let base = RecordBatch::try_new(
+            base_schema.clone(),
+            vec![
+                Arc::new(StringArray::from_iter_values(
+                    (0..base_rows).map(|i| format!("k{i}")),
+                )),
+                Arc::new(StringArray::from_iter_values(
+                    (0..base_rows).map(|i| format!("base{i}")),
+                )),
+                Arc::new(Int64Array::from(vec![1; base_rows])),
+            ],
+        )
+        .unwrap();
+        let file = std::fs::File::create(dir.path().join(POSITIONED_BASE_FILE)).unwrap();
+        let mut writer = parquet::arrow::ArrowWriter::try_new(file, base_schema, None).unwrap();
+        writer.write(&base).unwrap();
+        writer.close().unwrap();
+
+        let mut schema_fields = vec![
+            serde_json::json!({"name": key, "type": "string"}),
+            serde_json::json!({"name": "payload", "type": "string"}),
+            serde_json::json!({"name": "ts", "type": "long"}),
+        ];
+        let mut record = vec![
+            (key.to_string(), Value::String("k0".to_string())),
+            ("payload".to_string(), Value::String(payload.to_string())),
+            ("ts".to_string(), Value::Long(2)),
+        ];
+        if deleted {
+            schema_fields
+                .push(serde_json::json!({"name": "_hoodie_is_deleted", "type": "boolean"}));
+            record.push(("_hoodie_is_deleted".to_string(), Value::Boolean(true)));
+        }
+        let schema_json =
+            serde_json::json!({"name": "r", "type": "record", "fields": schema_fields}).to_string();
+        let schema = apache_avro::Schema::parse_str(&schema_json).unwrap();
+        let datum = apache_avro::to_avro_datum(&schema, Value::Record(record)).unwrap();
+        // Block version, record count, then the record behind its length.
+        let mut content = Vec::new();
+        content.extend(3u32.to_be_bytes());
+        content.extend(1u32.to_be_bytes());
+        content.extend((datum.len() as u32).to_be_bytes());
+        content.extend(datum);
+        let mut positions = Vec::new();
+        roaring::RoaringTreemap::from_iter([0u64])
+            .serialize_into(&mut positions)
+            .unwrap();
+        let header = HashMap::from([
+            (
+                BlockMetadataKey::InstantTime,
+                "20260816160949986".to_string(),
+            ),
+            (BlockMetadataKey::Schema, schema_json),
+            (
+                BlockMetadataKey::BaseFileInstantTimeOfRecordPositions,
+                POSITIONED_BASE_INSTANT.to_string(),
+            ),
+            (
+                BlockMetadataKey::RecordPositions,
+                base64::engine::general_purpose::STANDARD.encode(&positions),
+            ),
+        ]);
+        std::fs::write(
+            dir.path().join(POSITIONED_LOG_FILE),
+            write_log_block(BlockType::AvroData, header, &content),
+        )
+        .unwrap();
+        dir
+    }
+
+    /// Read [`positioned_update_slice`] merging by position or by record key,
+    /// as `(key, payload length)` rows in key order.
+    async fn read_positioned_update_slice(
+        dir: &tempfile::TempDir,
+        use_positions: bool,
+        extra: &[(&str, &str)],
+    ) -> Result<Vec<(String, usize)>> {
+        let mut options = vec![
+            (
+                HudiReadConfig::FileGroupReaderVersion.as_ref().to_string(),
+                "2".to_string(),
+            ),
+            (
+                HudiReadConfig::MergeUseRecordPositions.as_ref().to_string(),
+                use_positions.to_string(),
+            ),
+        ];
+        options.extend(extra.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+        let reader =
+            FileGroupReader::new_with_options(dir.path().to_str().unwrap(), options).await?;
+        let batch = reader
+            .read_file_slice_from_paths(
+                POSITIONED_BASE_FILE,
+                [POSITIONED_LOG_FILE],
+                &ReadOptions::new(),
+            )
+            .await?;
+        let column = |name: &str| {
+            batch
+                .column_by_name(name)
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap()
+                .clone()
+        };
+        let (keys, payloads) = (column(MetaField::RecordKey.as_ref()), column("payload"));
+        let mut rows: Vec<(String, usize)> = (0..batch.num_rows())
+            .map(|i| (keys.value(i).to_string(), payloads.value(i).len()))
+            .collect();
+        rows.sort();
+        Ok(rows)
+    }
+
+    /// A merge by record key reads the base file's key column along with the
+    /// output columns. The chunks fetched alongside the log scan must include
+    /// it, so a read projecting only `payload` costs the base file as many
+    /// requests as one projecting every merge column: seeding only the output
+    /// column would fetch the key in one more request after the scan.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_key_merge_fetches_its_base_data_in_one_request() -> Result<()> {
+        use crate::storage::counting::CountingObjectStore;
+        use futures::TryStreamExt;
+
+        let dir = positioned_update_slice("changed", false);
+        let base_url = Url::from_directory_path(dir.path()).unwrap();
+        let props = std::fs::read_to_string(dir.path().join(".hoodie").join("hoodie.properties"))?;
+        let mut configs: Vec<(String, String)> = props
+            .lines()
+            .filter(|l| !l.starts_with('#'))
+            .filter_map(|l| l.split_once('='))
+            .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+            .collect();
+        configs.push((
+            HudiTableConfig::BasePath.as_ref().to_string(),
+            base_url.to_string(),
+        ));
+        let base_size = std::fs::metadata(dir.path().join(POSITIONED_BASE_FILE))?.len();
+        // Base file requests of one key-merge read projecting `columns`, and
+        // whether the update reached the output.
+        let read = |columns: &'static [&'static str]| {
+            let (dir_url, configs) = (base_url.clone(), configs.clone());
+            async move {
+                let (storage, counts) = CountingObjectStore::local_storage(dir_url);
+                let reader = FileGroupReader::new_with_overrides(
+                    Some(&storage),
+                    Arc::new(HudiConfigs::new(configs)),
+                    HashMap::from([
+                        (
+                            HudiReadConfig::FileGroupReaderVersion.as_ref().to_string(),
+                            "2".to_string(),
+                        ),
+                        (
+                            HudiReadConfig::MergeUseRecordPositions.as_ref().to_string(),
+                            "false".to_string(),
+                        ),
+                    ]),
+                    HashMap::new(),
+                )?;
+                let batches: Vec<RecordBatch> = reader
+                    .read_file_slice_from_paths_stream_with_base_file_size(
+                        POSITIONED_BASE_FILE,
+                        Some(base_size),
+                        [POSITIONED_LOG_FILE],
+                        &ReadOptions::new().with_projection(columns.iter().copied()),
+                    )
+                    .await?
+                    .try_collect()
+                    .await?;
+                let updated = batches.iter().any(|b| {
+                    b.column_by_name("payload")
+                        .unwrap()
+                        .as_any()
+                        .downcast_ref::<StringArray>()
+                        .unwrap()
+                        .iter()
+                        .any(|v| v == Some("changed"))
+                });
+                Ok::<_, CoreError>((counts.requests_to(POSITIONED_BASE_FILE).1, updated))
+            }
+        };
+        let (output_only, updated) = read(&["payload"]).await?;
+        assert!(updated, "the key merge applied the update");
+        let (all_merge_columns, _) = read(&["_hoodie_record_key", "payload", "ts"]).await?;
+        assert_eq!(
+            output_only, all_merge_columns,
+            "projecting fewer columns cost the base file another request"
+        );
+        Ok(())
+    }
+
+    /// A merged read whose log scan fails returns the error at once, without
+    /// waiting for the base file chunks fetched alongside the scan, which the
+    /// read can no longer use.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_log_scan_does_not_wait_for_the_base_prefetch() -> Result<()> {
+        use crate::storage::counting::CountingObjectStore;
+
+        let dir = positioned_update_slice("changed", false);
+        let base_url = Url::from_directory_path(dir.path()).unwrap();
+        let props = std::fs::read_to_string(dir.path().join(".hoodie").join("hoodie.properties"))?;
+        let mut configs: Vec<(String, String)> = props
+            .lines()
+            .filter(|l| !l.starts_with('#'))
+            .filter_map(|l| l.split_once('='))
+            .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+            .collect();
+        configs.push((
+            HudiTableConfig::BasePath.as_ref().to_string(),
+            base_url.to_string(),
+        ));
+        let (store, _) =
+            CountingObjectStore::new(Arc::new(object_store::local::LocalFileSystem::new()));
+        let delay = std::time::Duration::from_secs(5);
+        store.delay_reads(POSITIONED_BASE_FILE, delay);
+        let storage = crate::storage::Storage::new_with_object_store(
+            base_url,
+            store,
+            Arc::new(HudiConfigs::empty()),
+        );
+        let reader = FileGroupReader::new_with_overrides(
+            Some(&storage),
+            Arc::new(HudiConfigs::new(configs)),
+            HashMap::from([(
+                HudiReadConfig::FileGroupReaderVersion.as_ref().to_string(),
+                "2".to_string(),
+            )]),
+            HashMap::new(),
+        )?
+        // The table schema, as a reader holding a timeline has it, so the read
+        // opens nothing of the base file before its log scan.
+        .with_data_schema(Arc::new(Schema::new(vec![
+            Field::new(MetaField::RecordKey.as_ref(), DataType::Utf8, false),
+            Field::new("payload", DataType::Utf8, false),
+            Field::new("ts", DataType::Int64, false),
+        ])));
+        let base_size = std::fs::metadata(dir.path().join(POSITIONED_BASE_FILE))?.len();
+        let started = std::time::Instant::now();
+        let result = reader
+            .read_file_slice_from_paths_stream_with_base_file_size(
+                POSITIONED_BASE_FILE,
+                Some(base_size),
+                [".f1-0_20260816160949986.log.9_0-1-0"],
+                &ReadOptions::new().with_projection(["payload"]),
+            )
+            .await;
+        assert!(result.is_err(), "the log file does not exist");
+        assert!(
+            started.elapsed() < delay / 2,
+            "the error waited {:?} for the base prefetch",
+            started.elapsed()
+        );
+        Ok(())
+    }
+
+    /// A log record carrying a set `_hoodie_is_deleted` that the reader's
+    /// schema, taken from the base file, does not have. The merge by record key
+    /// keeps the record as an update, and the merge by position must return
+    /// the same rows.
+    #[tokio::test]
+    async fn position_and_key_merges_agree_on_a_delete_field_the_base_file_lacks() -> Result<()> {
+        let dir = positioned_update_slice("changed", true);
+        let by_key = read_positioned_update_slice(&dir, false, &[]).await?;
+        let by_position = read_positioned_update_slice(&dir, true, &[]).await?;
+        assert_eq!(
+            by_key,
+            vec![("k0".to_string(), "changed".len()), ("k1".to_string(), 5)]
+        );
+        assert_eq!(by_position, by_key);
+        Ok(())
+    }
+
+    /// A 4 MiB log record under a 1 MiB hard cap on the merge's memory. The
+    /// merge by record key spills it, or fails the read when the build has no
+    /// spill tier, and the merge by position must end the same way rather than
+    /// hold the record in memory past the cap.
+    #[tokio::test]
+    async fn position_and_key_merges_agree_under_the_hard_memory_cap() -> Result<()> {
+        use crate::file_group::reader_v2::buffer::spillable_map::{
+            CONFIG_MAX_PEAK_MEMORY, CONFIG_SPILLABLE_MAP_PATH,
+        };
+
+        let large = 4 * 1024 * 1024;
+        let dir = positioned_update_slice(&"x".repeat(large), false);
+        let spill_dir = tempfile::tempdir().unwrap();
+        let capped = [
+            (CONFIG_MAX_PEAK_MEMORY, "1048576"),
+            (
+                CONFIG_SPILLABLE_MAP_PATH,
+                spill_dir.path().to_str().unwrap(),
+            ),
+        ];
+        let by_key = read_positioned_update_slice(&dir, false, &capped).await;
+        let by_position = read_positioned_update_slice(&dir, true, &capped).await;
+        #[cfg(feature = "spill-rocksdb")]
+        {
+            let by_key = by_key?;
+            assert_eq!(
+                by_key,
+                vec![("k0".to_string(), large), ("k1".to_string(), 5)]
+            );
+            assert_eq!(by_position?, by_key);
+        }
+        #[cfg(not(feature = "spill-rocksdb"))]
+        {
+            let by_key = by_key.unwrap_err();
+            assert!(matches!(by_key, CoreError::Unsupported(_)), "{by_key}");
+            assert_eq!(by_position.unwrap_err().to_string(), by_key.to_string());
+        }
+        Ok(())
+    }
+
+    /// An eager and a streaming read of a slice merged by position, with the
+    /// same batch size, return the rows in the same order. The merge appends
+    /// the log row that replaces `k0` at the end of the base batch holding
+    /// `k0`, so where that row lands shows the batch size the merge read the
+    /// base in.
+    #[tokio::test]
+    async fn eager_and_stream_reads_return_rows_in_the_same_order() -> Result<()> {
+        use futures::TryStreamExt;
+
+        let dir = positioned_update_slice_of(4096, "changed", false);
+        let reader = FileGroupReader::new_with_options(
+            dir.path().to_str().unwrap(),
+            [
+                (HudiReadConfig::FileGroupReaderVersion.as_ref(), "2"),
+                (HudiReadConfig::MergeUseRecordPositions.as_ref(), "true"),
+            ],
+        )
+        .await?;
+        let options = ReadOptions::new().with_batch_size(2048)?;
+        let eager = reader
+            .read_file_slice_from_paths(POSITIONED_BASE_FILE, [POSITIONED_LOG_FILE], &options)
+            .await?;
+        let streamed: Vec<RecordBatch> = reader
+            .read_file_slice_from_paths_stream(
+                POSITIONED_BASE_FILE,
+                [POSITIONED_LOG_FILE],
+                &options,
+            )
+            .await?
+            .try_collect()
+            .await?;
+        let keys = |batch: &RecordBatch| -> Vec<String> {
+            let column = batch
+                .column_by_name(MetaField::RecordKey.as_ref())
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            (0..batch.num_rows())
+                .map(|i| column.value(i).to_string())
+                .collect()
+        };
+        let streamed: Vec<String> = streamed.iter().flat_map(keys).collect();
+        let eager = keys(&eager);
+        assert_eq!(eager.len(), 4096);
+        assert_eq!(eager.iter().position(|k| k == "k0"), Some(2047));
+        assert_eq!(eager, streamed);
+        Ok(())
+    }
+
     /// Regression test: no row an incremental read returns may sit outside its
     /// window, including a compacted base row that no log record replaces.
     ///
@@ -2509,7 +4206,8 @@ mod file_group_reader_version_tests {
             HudiTableConfig::BasePath.as_ref(),
             super::tests::get_metadata_table_base_uri(),
         )]));
-        let reader = FileGroupReader::new_with_overrides(configs, HashMap::new(), HashMap::new())?;
+        let reader =
+            FileGroupReader::new_with_overrides(None, configs, HashMap::new(), HashMap::new())?;
         let err = reader.version_two_unsupported_reason(false).unwrap_err();
         assert!(
             matches!(err, CoreError::Unsupported(ref m) if m.contains("metadata table")),
@@ -2934,7 +4632,8 @@ mod file_group_reader_version_tests {
                 "true".to_string(),
             ),
         ]));
-        let reader = FileGroupReader::new_with_overrides(configs, HashMap::new(), HashMap::new())?;
+        let reader =
+            FileGroupReader::new_with_overrides(None, configs, HashMap::new(), HashMap::new())?;
 
         assert!(
             reader
@@ -2967,12 +4666,59 @@ mod file_group_reader_version_tests {
                 "2".to_string(),
             ),
         ]));
-        let reader = FileGroupReader::new_with_overrides(configs, HashMap::new(), HashMap::new())?;
+        let reader =
+            FileGroupReader::new_with_overrides(None, configs, HashMap::new(), HashMap::new())?;
         assert!(reader.is_metadata_table());
         assert_eq!(
             reader.file_group_reader_version()?,
             FileGroupReaderVersion::One
         );
+        Ok(())
+    }
+
+    /// A per-slice read, as an engine planning with its own file system view
+    /// makes through the FFI, refuses a bootstrap skeleton base file.
+    #[tokio::test]
+    async fn a_bootstrap_skeleton_is_refused_by_a_per_slice_read() -> Result<()> {
+        let fixture = hudi_test::SampleTable::V9MetadataOnlyBootstrap;
+        for &format in fixture.available_formats() {
+            let path = fixture.path(format);
+            let table = crate::table::Table::new(&path).await?;
+            let skeleton = table
+                .plan_file_slices(&ReadOptions::new())
+                .await?
+                .into_iter()
+                .find(|fs| {
+                    fs.base_file
+                        .as_ref()
+                        .is_some_and(BaseFile::is_metadata_bootstrap_skeleton)
+                })
+                .expect("the fixture keeps a skeleton slice");
+            let base = skeleton.base_file_relative_path()?.unwrap();
+            let reader =
+                FileGroupReader::new_with_options(&path, crate::config::util::empty_options())
+                    .await?;
+            let refused = |result: Result<()>| matches!(result, Err(CoreError::Unsupported(msg)) if msg.contains("bootstrap skeleton"));
+            let no_logs = Vec::<String>::new;
+            assert!(
+                refused(
+                    reader
+                        .read_file_slice_from_paths(&base, no_logs(), &ReadOptions::new())
+                        .await
+                        .map(|_| ())
+                ),
+                "{format:?}: eager read"
+            );
+            assert!(
+                refused(
+                    reader
+                        .read_file_slice_from_paths_stream(&base, no_logs(), &ReadOptions::new())
+                        .await
+                        .map(|_| ())
+                ),
+                "{format:?}: stream read"
+            );
+        }
         Ok(())
     }
 }

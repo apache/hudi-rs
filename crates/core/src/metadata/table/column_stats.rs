@@ -56,8 +56,8 @@ pub struct ColumnRangeStats {
 ///
 /// Covers every top-level column of a type any index version supports; the
 /// metadata writer narrows that to [`columns_to_index`] for the table. Parquet
-/// omits NaN values from float min/max statistics, so batches are read to avoid
-/// publishing incomplete ranges for float columns containing NaN.
+/// omits NaN values from float min/max statistics, so the file's range is
+/// widened with a NaN maximum when the source batches contain one.
 pub fn column_ranges_from_parquet_bytes(bytes: &[u8]) -> Result<Vec<ColumnRangeStats>> {
     let builder = ParquetRecordBatchReaderBuilder::try_new(Bytes::copy_from_slice(bytes))
         .map_err(|e| CoreError::Write(format!("Failed to open Parquet for column stats: {e}")))?;
@@ -80,28 +80,19 @@ pub fn column_ranges_from_parquet_bytes(bytes: &[u8]) -> Result<Vec<ColumnRangeS
     ))
 }
 
-/// Extract footer ranges using the original batches to detect NaNs without
-/// decoding the newly written Parquet file.
-pub(crate) fn column_ranges_from_parquet_bytes_with_batches(
-    bytes: &[u8],
-    batches: &[RecordBatch],
-) -> Result<Vec<ColumnRangeStats>> {
-    let builder = ParquetRecordBatchReaderBuilder::try_new(Bytes::copy_from_slice(bytes))
-        .map_err(|e| CoreError::Write(format!("Failed to open Parquet for column stats: {e}")))?;
-    let schema = builder.schema().clone();
-    let metadata = builder.metadata().clone();
+/// Collect float columns containing NaN values from the original batches.
+pub(crate) fn nan_columns_from_batches(batches: &[RecordBatch]) -> Result<HashSet<String>> {
     let mut nan_columns = HashSet::new();
     for batch in batches {
         add_nan_columns(batch, &mut nan_columns)?;
     }
-    Ok(column_ranges_from_parquet_metadata(
-        metadata.as_ref(),
-        schema.as_ref(),
-        &nan_columns,
-    ))
+    Ok(nan_columns)
 }
 
-fn add_nan_columns(batch: &RecordBatch, nan_columns: &mut HashSet<String>) -> Result<()> {
+pub(crate) fn add_nan_columns(
+    batch: &RecordBatch,
+    nan_columns: &mut HashSet<String>,
+) -> Result<()> {
     for (field, array) in batch.schema().fields().iter().zip(batch.columns()) {
         let has_nan = match field.data_type() {
             DataType::Float32 => {
@@ -137,7 +128,9 @@ fn add_nan_columns(batch: &RecordBatch, nan_columns: &mut HashSet<String>) -> Re
     Ok(())
 }
 
-fn column_ranges_from_parquet_metadata(
+/// File-level column ranges from a Parquet footer and the Arrow schema of
+/// the file it describes.
+pub(crate) fn column_ranges_from_parquet_metadata(
     metadata: &parquet::file::metadata::ParquetMetaData,
     schema: &Schema,
     nan_columns: &HashSet<String>,
@@ -167,6 +160,9 @@ fn column_ranges_from_parquet_metadata(
 
     let mut by_col: HashMap<String, Acc> = HashMap::new();
     for row_group in metadata.row_groups() {
+        // An empty row group adds no values, so its missing statistics do not
+        // leave the range incomplete.
+        let empty = row_group.num_rows() == 0;
         for col_chunk in row_group.columns() {
             let path = col_chunk.column_descr().path();
             if path.parts().len() != 1 {
@@ -188,6 +184,9 @@ fn column_ranges_from_parquet_metadata(
             acc.total_size += col_chunk.compressed_size();
             acc.total_uncompressed_size += col_chunk.uncompressed_size();
 
+            if empty {
+                continue;
+            }
             if let Some(stats) = col_chunk.statistics() {
                 // Null count only when actually recorded; never fabricate
                 // "all null" for chunks with stats disabled.
@@ -216,8 +215,19 @@ fn column_ranges_from_parquet_metadata(
 
     let mut out: Vec<ColumnRangeStats> = by_col
         .into_iter()
-        .map(|(column_name, acc)| {
-            let range_incomplete = acc.range_incomplete || nan_columns.contains(&column_name);
+        .map(|(column_name, mut acc)| {
+            if nan_columns.contains(&column_name) {
+                match type_by_name.get(column_name.as_str()) {
+                    Some(DataType::Float32) => {
+                        acc.max = Some(ColumnStatValue::Float(f32::NAN));
+                    }
+                    Some(DataType::Float64) => {
+                        acc.max = Some(ColumnStatValue::Double(f64::NAN));
+                    }
+                    _ => {}
+                }
+            }
+            let range_incomplete = acc.range_incomplete;
             ColumnRangeStats {
                 column_name,
                 range_known: !range_incomplete,
@@ -613,7 +623,14 @@ fn to_micros(value: i64, unit: TimeUnit) -> Option<i64> {
 
 fn merge_min(a: Option<ColumnStatValue>, b: Option<ColumnStatValue>) -> Option<ColumnStatValue> {
     match (a, b) {
-        (Some(x), Some(y)) => Some(if x <= y { x } else { y }),
+        (Some(x), Some(y)) => {
+            let ordering = compare_stat_values(&x, &y);
+            Some(if ordering.is_some_and(|order| order != std::cmp::Ordering::Greater) {
+                x
+            } else {
+                y
+            })
+        }
         (Some(x), None) => Some(x),
         (None, Some(y)) => Some(y),
         (None, None) => None,
@@ -622,10 +639,44 @@ fn merge_min(a: Option<ColumnStatValue>, b: Option<ColumnStatValue>) -> Option<C
 
 fn merge_max(a: Option<ColumnStatValue>, b: Option<ColumnStatValue>) -> Option<ColumnStatValue> {
     match (a, b) {
-        (Some(x), Some(y)) => Some(if x >= y { x } else { y }),
+        (Some(x), Some(y)) => {
+            let ordering = compare_stat_values(&x, &y);
+            Some(if ordering.is_some_and(|order| order != std::cmp::Ordering::Less) {
+                x
+            } else {
+                y
+            })
+        }
         (Some(x), None) => Some(x),
         (None, Some(y)) => Some(y),
         (None, None) => None,
+    }
+}
+
+fn compare_stat_values(
+    left: &ColumnStatValue,
+    right: &ColumnStatValue,
+) -> Option<std::cmp::Ordering> {
+    let compare_float = |left: f32, right: f32| match (left.is_nan(), right.is_nan()) {
+        (true, true) => std::cmp::Ordering::Equal,
+        (true, false) => std::cmp::Ordering::Greater,
+        (false, true) => std::cmp::Ordering::Less,
+        (false, false) => left.total_cmp(&right),
+    };
+    let compare_double = |left: f64, right: f64| match (left.is_nan(), right.is_nan()) {
+        (true, true) => std::cmp::Ordering::Equal,
+        (true, false) => std::cmp::Ordering::Greater,
+        (false, true) => std::cmp::Ordering::Less,
+        (false, false) => left.total_cmp(&right),
+    };
+    match (left, right) {
+        (ColumnStatValue::Float(left), ColumnStatValue::Float(right)) => {
+            Some(compare_float(*left, *right))
+        }
+        (ColumnStatValue::Double(left), ColumnStatValue::Double(right)) => {
+            Some(compare_double(*left, *right))
+        }
+        _ => left.partial_cmp(right),
     }
 }
 
@@ -788,6 +839,51 @@ mod tests {
             columns_to_index(&schema, StatsIndexVersion::V2, &[], 2),
             expected
         );
+    }
+
+    /// An empty row group without statistics leaves the file's range known.
+    #[test]
+    fn test_column_ranges_ignore_an_empty_row_group() {
+        use arrow_array::{ArrayRef, Int64Array, RecordBatch};
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int64Array::from(vec![50, 100])) as ArrayRef],
+        )
+        .unwrap();
+        let mut bytes = Vec::new();
+        {
+            let mut writer =
+                parquet::arrow::ArrowWriter::try_new(&mut bytes, schema.clone(), None).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+        }
+        let metadata = parquet::file::metadata::ParquetMetaDataReader::new()
+            .parse_and_finish(&bytes::Bytes::from(bytes))
+            .unwrap();
+        let full = metadata.row_groups()[0].clone();
+        let empty = full
+            .clone()
+            .into_builder()
+            .set_num_rows(0)
+            .set_column_metadata(
+                full.columns()
+                    .iter()
+                    .map(|c| c.clone().into_builder().clear_statistics().build().unwrap())
+                    .collect(),
+            )
+            .build()
+            .unwrap();
+        let metadata = metadata
+            .into_builder()
+            .set_row_groups(vec![empty, full])
+            .build();
+
+        let ranges = column_ranges_from_parquet_metadata(&metadata, &schema, &HashSet::new());
+        let id = ranges.iter().find(|r| r.column_name == "id").unwrap();
+        assert!(id.range_known);
+        assert_eq!(id.min_value, Some(ColumnStatValue::Long(50)));
+        assert_eq!(id.max_value, Some(ColumnStatValue::Long(100)));
     }
 
     /// Decimal footer ranges come back as the column's decimal for every
@@ -1132,7 +1228,7 @@ mod tests {
     }
 
     #[test]
-    fn test_column_ranges_from_parquet_nan_values_are_not_prunable() {
+    fn test_column_ranges_from_parquet_nan_values_widen_maximum() {
         use arrow_array::{ArrayRef, Float32Array, Float64Array, RecordBatch};
         use arrow_schema::{DataType, Field, Schema};
 
@@ -1164,22 +1260,59 @@ mod tests {
 
             for name in ["f32", "f64"] {
                 let range = by_name[name];
-                assert!(!range.range_known, "{name}");
-                assert!(range.min_value.is_none(), "{name}");
-                assert!(range.max_value.is_none(), "{name}");
+                assert!(range.range_known, "{name}");
                 assert!(
-                    column_stats_for_file("file.parquet", &[(*range).clone()], false).is_empty()
+                    !column_stats_for_file("file.parquet", &[(*range).clone()], false).is_empty()
                 );
             }
+            assert_eq!(by_name["f32"].min_value, Some(ColumnStatValue::Float(1.0)));
+            assert!(matches!(
+                &by_name["f32"].max_value,
+                Some(ColumnStatValue::Float(value)) if value.is_nan()
+            ));
+            assert_eq!(by_name["f64"].min_value, Some(ColumnStatValue::Double(1.0)));
+            assert!(matches!(
+                &by_name["f64"].max_value,
+                Some(ColumnStatValue::Double(value)) if value.is_nan()
+            ));
             let finite_range = by_name["finite"];
             assert!(finite_range.range_known);
             assert_eq!(finite_range.min_value, Some(ColumnStatValue::Double(2.0)));
             assert_eq!(finite_range.max_value, Some(ColumnStatValue::Double(4.0)));
         };
         assert_nan_ranges(&column_ranges_from_parquet_bytes(&bytes).unwrap());
-        assert_nan_ranges(
-            &column_ranges_from_parquet_bytes_with_batches(&bytes, std::slice::from_ref(&batch))
-                .unwrap(),
+        let nan_columns = nan_columns_from_batches(std::slice::from_ref(&batch)).unwrap();
+        let builder =
+            ParquetRecordBatchReaderBuilder::try_new(Bytes::copy_from_slice(&bytes)).unwrap();
+        assert_nan_ranges(&column_ranges_from_parquet_metadata(
+            builder.metadata().as_ref(),
+            builder.schema().as_ref(),
+            &nan_columns,
+        ));
+    }
+
+    #[test]
+    fn test_partition_stats_keep_nan_as_greatest_float_value() {
+        assert_eq!(
+            merge_max(
+                Some(ColumnStatValue::Double(10.0)),
+                Some(ColumnStatValue::Double(f64::NAN))
+            ),
+            Some(ColumnStatValue::Double(f64::NAN))
+        );
+        assert_eq!(
+            merge_max(
+                Some(ColumnStatValue::Double(f64::NAN)),
+                Some(ColumnStatValue::Double(10.0))
+            ),
+            Some(ColumnStatValue::Double(f64::NAN))
+        );
+        assert_eq!(
+            merge_min(
+                Some(ColumnStatValue::Double(1.0)),
+                Some(ColumnStatValue::Double(f64::NAN))
+            ),
+            Some(ColumnStatValue::Double(1.0))
         );
     }
 }

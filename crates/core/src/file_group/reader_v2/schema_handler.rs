@@ -25,10 +25,12 @@
 
 use crate::Result;
 use crate::error::CoreError;
+use crate::expr::variant::VariantProjection;
 use crate::file_group::reader_v2::delete_context::DeleteContext;
 use crate::file_group::reader_v2::metadata_merger::{CustomMerger, resolve_custom_merger};
 use crate::file_group::reader_v2::output_converter::{OutputConverter, ProjectionConverter};
 use crate::schema::avro_schema_utils::are_schemas_projection_equivalent;
+use crate::util::arrow::nested_field;
 use arrow_schema::{Field, Schema, SchemaRef};
 use std::sync::Arc;
 
@@ -51,6 +53,8 @@ const COMMIT_TIME_FIELD: &str = "_hoodie_commit_time";
 /// That is not yet implemented in hudi-rs.
 #[derive(Debug, Clone, Default)]
 pub struct FileGroupReaderSchemaHandler {
+    /// Extract this scalar from base and log batches before they enter the merger.
+    pub(crate) variant_projection: Option<Arc<VariantProjection>>,
     /// The full table schema.
     pub table_schema: Option<SchemaRef>,
 
@@ -121,16 +125,22 @@ impl FileGroupReaderSchemaHandler {
         self
     }
 
-    /// Builder parity for the FFI path, which supplies Avro JSON; this crate's
+    /// Builder parity for an FFI caller supplying Avro JSON; this crate's
     /// callers supply Arrow schemas.
-    #[allow(dead_code)]
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "no production caller supplies Avro JSON yet, so the Avro-JSON reader-schema path that reads these fields runs only under tests"
+        )
+    )]
     pub fn with_data_schema_json(mut self, json: String) -> Self {
         self.data_schema_json = Some(json);
         self
     }
 
     /// Builder parity for the FFI path — see `with_data_schema_json`.
-    #[allow(dead_code)]
+    #[cfg_attr(not(test), expect(dead_code, reason = "see `with_data_schema_json`"))]
     pub fn with_requested_schema_json(mut self, json: String) -> Self {
         self.requested_schema_json = Some(json);
         self
@@ -149,7 +159,7 @@ impl FileGroupReaderSchemaHandler {
     /// Mirrors Java's `FileGroupReaderSchemaHandler.getSchemaForUpdates()`.
     /// Partial-update surface for the FFI path; the merge resolves the update schema
     /// per block instead.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn schema_for_updates(&self) -> Option<&SchemaRef> {
         self.schema_for_updates.as_ref()
     }
@@ -159,7 +169,10 @@ impl FileGroupReaderSchemaHandler {
     /// Mirrors Java's `FileGroupReaderSchemaHandler.setSchemaForUpdates(Schema)`.
     /// Used by streaming buffer loaders for incoming records without metadata.
     /// See `schema_for_updates`.
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "Java's `setSchemaForUpdates`; the merge resolves the update schema per log block, so nothing sets it"
+    )]
     pub fn set_schema_for_updates(&mut self, schema: SchemaRef) {
         self.schema_for_updates = Some(schema);
     }
@@ -288,16 +301,18 @@ impl FileGroupReaderSchemaHandler {
             mandatory_field_names.extend_from_slice(custom_merger.required_field_names());
         }
 
-        // Append only fields not already in the base schema (Java line 219).
+        // Append only fields not already in the base schema (Java line 219). A
+        // nested field such as an ordering field `meta.ts` is read through its
+        // top-level struct, as Java's `appendFieldsToSchemaDedupNested` does.
         let mut extra_fields: Vec<Arc<Field>> = Vec::new();
         for &field_name in &mandatory_field_names {
-            if base_schema.column_with_name(field_name).is_none()
-                && let Some((_, field)) = field_source.column_with_name(field_name)
+            let Some(field) = top_level_field(field_source, field_name) else {
+                continue;
+            };
+            if base_schema.column_with_name(field.name()).is_none()
+                && !extra_fields.iter().any(|f| f.name() == field.name())
             {
-                // Deduplicate: only add if not already in extra_fields.
-                if !extra_fields.iter().any(|f| f.name() == field_name) {
-                    extra_fields.push(Arc::new(field.clone()));
-                }
+                extra_fields.push(Arc::new(field.clone()));
             }
         }
 
@@ -436,6 +451,17 @@ impl FileGroupReaderSchemaHandler {
 
         Some(Box::new(ProjectionConverter::new(requested)))
     }
+}
+
+/// The top-level field of `schema` that holds `name`: the field itself, or the
+/// struct a dotted path such as `meta.ts` starts from.
+fn top_level_field<'a>(schema: &'a Schema, name: &str) -> Option<&'a Field> {
+    if let Some((_, field)) = schema.column_with_name(name) {
+        return Some(field);
+    }
+    nested_field(schema.fields(), name)?;
+    let (_, field) = schema.column_with_name(name.split('.').next()?)?;
+    Some(field)
 }
 
 #[cfg(test)]
