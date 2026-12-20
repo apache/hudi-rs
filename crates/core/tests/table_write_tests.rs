@@ -5003,6 +5003,121 @@ async fn test_delete_keys_in_wrong_partition_is_noop() {
     }
 }
 
+/// A stale record index names a file group the key is no longer in - files
+/// replaced behind the table, or a copy already deleted. A tombstone written
+/// into that group removes nothing, so the delete must report zero rows and
+/// leave the timeline alone instead of counting the key as deleted.
+#[tokio::test]
+async fn test_mor_delete_keys_skips_a_group_that_lacks_the_key() {
+    let dir = tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let mut table = Table::create(uri)
+        .with_table_name("trips")
+        .with_table_type(TableTypeValue::MergeOnRead)
+        .with_table_version(9)
+        .with_record_key_fields(["id"])
+        .with_ordering_fields(["id"])
+        .create()
+        .await
+        .unwrap();
+    // One row per commit, until two base files of equal length exist, so file
+    // sizes cannot explain anything that follows.
+    let data_files = |base: &std::path::Path| -> Vec<String> {
+        files_under(base, "")
+            .into_iter()
+            .filter(|path| path.ends_with(".parquet") && !path.starts_with(".hoodie/"))
+            .collect()
+    };
+    let mut seen: Vec<String> = data_files(dir.path());
+    let mut by_length: HashMap<u64, (String, String)> = HashMap::new();
+    let mut target = None;
+    for step in 0..40u32 {
+        let id = format!("k{step:02}");
+        table
+            .append([batch(vec![(id.as_str(), i64::from(step))])])
+            .await
+            .unwrap();
+        let listed = data_files(dir.path());
+        let added: Vec<&String> = listed.iter().filter(|path| !seen.contains(path)).collect();
+        assert_eq!(added.len(), 1, "{added:?}");
+        let path = added[0].clone();
+        seen = listed;
+        let length = std::fs::metadata(dir.path().join(&path)).unwrap().len();
+        match by_length.entry(length) {
+            std::collections::hash_map::Entry::Occupied(entry) => {
+                let (older_key, older_path) = entry.get().clone();
+                target = Some((id, path, older_key, older_path));
+                break;
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert((id.clone(), path));
+            }
+        }
+    }
+    let (key, newer, _older_key, older) = target.expect("two base files of equal length");
+    let before = rows_by_id(&table.read(&ReadOptions::new()).await.unwrap());
+    let history = timelines_and_markers(dir.path());
+    drop(table);
+
+    // Exchange the two files: the index still names `newer` for `key`, while
+    // the row now lives in `older`.
+    let scratch = dir.path().join("swap.tmp");
+    std::fs::rename(dir.path().join(&newer), &scratch).unwrap();
+    std::fs::rename(dir.path().join(&older), dir.path().join(&newer)).unwrap();
+    std::fs::rename(scratch, dir.path().join(&older)).unwrap();
+
+    let mut table = Table::new(uri).await.unwrap();
+    // Swapping the files moves commit metadata with them, so compare rows.
+    let after_swap = rows_by_id(&table.read(&ReadOptions::new()).await.unwrap());
+    assert_eq!(after_swap, before);
+    let result = table
+        .delete_keys([HoodieKey {
+            record_key: key.clone(),
+            partition_path: String::new(),
+        }])
+        .await
+        .unwrap();
+    assert_eq!(result.num_deletes, 0, "{key} lives in the other group");
+    assert!(result.requested_time.is_none());
+    assert_eq!(timelines_and_markers(dir.path()), history);
+    let after = rows_by_id(&table.read(&ReadOptions::new()).await.unwrap());
+    assert_eq!(after, before);
+
+    // The same call must still delete a key whose group really holds it: a
+    // filter that dropped every target would pass the assertions above. The
+    // probe row is appended after the exchange, so it is in a group of its own.
+    let intact = "probe".to_string();
+    table
+        .append([batch(vec![(intact.as_str(), 7_777)])])
+        .await
+        .unwrap();
+    let commits = table.timeline.completed_commits.len();
+    let result = table
+        .delete_keys([
+            HoodieKey {
+                record_key: key.clone(),
+                partition_path: String::new(),
+            },
+            HoodieKey {
+                record_key: intact.clone(),
+                partition_path: String::new(),
+            },
+        ])
+        .await
+        .unwrap();
+    assert_eq!(result.num_deletes, 1, "only {intact} was in its group");
+    assert_eq!(table.timeline.completed_commits.len(), commits + 1);
+    let after = rows_by_id(&table.read(&ReadOptions::new()).await.unwrap());
+    assert!(
+        !after.iter().any(|(id, _)| *id == intact),
+        "{intact} should be gone"
+    );
+    assert!(
+        after.iter().any(|(id, _)| *id == key),
+        "{key} should still be there"
+    );
+}
+
 /// A key a non-global index stored in two partitions is deleted from each
 /// partition the delete names, once per stored copy.
 #[tokio::test]

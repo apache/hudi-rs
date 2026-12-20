@@ -30,6 +30,9 @@ pub(super) struct MorFileLocation {
     /// appended logs before any base file existed).
     pub(super) base_file_path: Option<String>,
     pub(super) base_instant: String,
+    /// The planned slice, kept so a delete can read the group it names without
+    /// planning the table a second time.
+    pub(super) slice: Arc<crate::file_group::file_slice::FileSlice>,
 }
 
 /// Locations by record key, for callers whose keys are unique per batch.
@@ -50,16 +53,19 @@ type SliceFiles = HashMap<String, HashMap<String, Arc<MorFileLocation>>>;
 async fn latest_slice_files(table: &Table) -> Result<SliceFiles> {
     let mut slices_by_file_id = SliceFiles::new();
     for slice in table.plan_file_slices(&ReadOptions::new()).await? {
+        let partition_path = slice.partition_path.clone();
+        let file_id = slice.file_id().to_string();
         let location = MorFileLocation {
-            file_id: slice.file_id().to_string(),
-            partition_path: slice.partition_path.clone(),
+            file_id: file_id.clone(),
+            partition_path: partition_path.clone(),
             base_file_path: slice.base_file_relative_path()?,
             base_instant: slice.creation_instant_time().to_string(),
+            slice: Arc::new(slice),
         };
         slices_by_file_id
-            .entry(slice.partition_path.clone())
+            .entry(partition_path)
             .or_default()
-            .insert(slice.file_id().to_string(), Arc::new(location));
+            .insert(file_id, Arc::new(location));
     }
     Ok(slices_by_file_id)
 }
@@ -73,6 +79,56 @@ fn mor_location(
     slices: &SliceFiles,
 ) -> Option<Arc<MorFileLocation>> {
     slices.get(partition_path)?.get(file_id).cloned()
+}
+
+/// Delete targets that really hold at least one of their keys.
+///
+/// The index can name a file group that no longer holds the record key: a group
+/// whose files were replaced behind the table, or a copy another write already
+/// deleted. A tombstone written into that group removes nothing, yet the delete
+/// reports the key removed, so each target group is read back before the instant
+/// is minted. Reads one slice at a time, projected to the record-key column, so
+/// no target's data columns are ever materialized; a group that holds none of
+/// its keys drops out, the way a COW rewrite that matches no row removes nothing.
+async fn delete_targets_holding_a_key<'a>(
+    table: &Table,
+    targets: Vec<(Arc<MorFileLocation>, Vec<&'a str>)>,
+) -> Result<Vec<(Arc<MorFileLocation>, Vec<&'a str>)>> {
+    if targets.is_empty() {
+        return Ok(targets);
+    }
+    let key_field = MetaField::RecordKey.as_ref();
+    let options = ReadOptions::new().with_projection([key_field]);
+    let reader = table
+        .create_file_group_reader_with_options(Some(&options), std::iter::empty::<(&str, String)>())
+        .await?;
+    let mut held = Vec::with_capacity(targets.len());
+    for (location, requested) in targets {
+        let batch = reader
+            .read_file_slice(location.slice.as_ref(), &options)
+            .await?;
+        // A table without populated meta fields has no record key to check
+        // against, so the index stays the only source.
+        if batch.column_by_name(key_field).is_none() {
+            held.push((location, requested));
+            continue;
+        }
+        let asked: HashSet<&str> = requested.iter().copied().collect();
+        let mut found: HashSet<String> = HashSet::new();
+        for stored in keys(&batch, key_field)? {
+            if found.len() < asked.len() && asked.contains(stored.as_str()) {
+                found.insert(stored);
+            }
+        }
+        let present: Vec<&str> = requested
+            .into_iter()
+            .filter(|key| found.contains(*key))
+            .collect();
+        if !present.is_empty() {
+            held.push((location, present));
+        }
+    }
+    Ok(held)
 }
 
 /// Locations by requested key: a key stored in several partitions resolves
@@ -724,6 +780,11 @@ pub(super) async fn mor_delete_keys(
     // requested meanwhile sorts below the delete: once archival drops the
     // delete's completion time, its log attaches to a slice by requested time.
     let index = crate::index::for_table_checked(table).await;
+    // Only the record index can name a file group the key has left: it holds one
+    // location per key, read from the metadata table, while the simple index
+    // scans the slices it then deletes from. Verifying costs one projected read
+    // per target group, so it is paid only where the location is not self-checking.
+    let verify_targets = matches!(index, crate::index::TableIndex::Record(_));
     let (groups, slices) = index
         .lookup_with_plan(
             index.stored_copy_groups(table, delete_keys),
@@ -734,7 +795,7 @@ pub(super) async fn mor_delete_keys(
         .iter()
         .map(|key| key.record_key.as_str())
         .collect();
-    mor_delete_copies(table, &slices, &groups, &record_keys).await
+    mor_delete_copies(table, &slices, &groups, &record_keys, verify_targets).await
 }
 
 /// Deletes each matched row's key only from the file group the row was read
@@ -754,7 +815,9 @@ pub(super) async fn mor_delete_rows(
         .map(|(key, _)| key.record_key.as_str())
         .collect();
     let slices = latest_slice_files(table).await?;
-    mor_delete_copies(table, &slices, &groups, &record_keys).await
+    // The file ids come from the rows just read, so they name the groups the keys
+    // are really in.
+    mor_delete_copies(table, &slices, &groups, &record_keys, false).await
 }
 
 /// Writes one delete log block per file group in `groups` that has a latest
@@ -764,6 +827,7 @@ async fn mor_delete_copies(
     slices: &SliceFiles,
     groups: &[crate::index::CopyGroup],
     record_keys: &[&str],
+    verify_targets: bool,
 ) -> Result<WriteResult> {
     let grouped: Vec<(Arc<MorFileLocation>, Vec<&str>)> = groups
         .iter()
@@ -777,6 +841,14 @@ async fn mor_delete_copies(
             Some((location, keys))
         })
         .collect();
+    // Nothing is published until every target group is known to hold a key it
+    // is asked to delete: a stale index entry would otherwise report a delete
+    // it cannot make.
+    let grouped = if verify_targets {
+        delete_targets_holding_a_key(table, grouped).await?
+    } else {
+        grouped
+    };
     if grouped.is_empty() {
         return Ok(WriteResult::default());
     }

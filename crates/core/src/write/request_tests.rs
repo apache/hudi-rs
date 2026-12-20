@@ -381,6 +381,10 @@ async fn test_merge_on_read_delete_requests() {
         profile(&requests),
         expected(&[
             ("DELETE markers", 2),
+            // The record index names the groups each key is in; the delete reads
+            // their record-key columns back before it writes a tombstone, so a
+            // stale location reports no delete instead of one it cannot make.
+            ("GET data file", 5),
             ("GET metadata .hoodie", 1),
             ("GET metadata files", 4),
             ("GET metadata record_index", 35),
@@ -399,7 +403,7 @@ async fn test_merge_on_read_delete_requests() {
         ]),
         "{report}"
     );
-    assert_eq!(serial_round_trips(&requests), 11, "{report}");
+    assert_eq!(serial_round_trips(&requests), 14, "{report}");
 }
 
 #[tokio::test]
