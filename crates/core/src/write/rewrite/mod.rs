@@ -544,7 +544,6 @@ pub async fn upsert_batches(
                 exact: std::sync::Arc::new(HashMap::new()),
                 keys_only: std::sync::Arc::new(HashSet::new()),
                 evictions: std::sync::Arc::new(evicted),
-                evict_only: true,
             },
         });
     }
@@ -862,7 +861,6 @@ pub async fn delete_keys(table: &mut Table, delete_keys: &[HoodieKey]) -> Result
             exact: requested_exact.clone(),
             keys_only: requested_keys_only.clone(),
             evictions: std::sync::Arc::new(HashMap::new()),
-            evict_only: false,
         },
     )
     .await?;

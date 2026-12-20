@@ -4272,6 +4272,22 @@ async fn test_update_setting_hoodie_is_deleted_removes_row_and_index_entry() {
         assert_eq!(result.num_deletes, 1, "{table_type:?}");
         assert_eq!(result.num_updates, 0, "{table_type:?}");
 
+        if table_type == TableTypeValue::CopyOnWrite {
+            let instant = table.timeline.completed_commits.last().unwrap().clone();
+            let json = table
+                .timeline
+                .get_instant_metadata_in_json(&instant)
+                .await
+                .unwrap();
+            let metadata: serde_json::Value = serde_json::from_str(&json).unwrap();
+            let stats = metadata["partitionToWriteStats"]["city=sf"]
+                .as_array()
+                .unwrap();
+            assert_eq!(stats.len(), 1);
+            assert_eq!(stats[0]["numDeletes"].as_i64(), Some(1));
+            assert_eq!(stats[0]["numUpdateWrites"].as_i64(), Some(0));
+        }
+
         let batches = table.read(&ReadOptions::new()).await.unwrap();
         assert_eq!(
             rows_by_id(&batches),

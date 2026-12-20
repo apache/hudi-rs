@@ -354,13 +354,14 @@ pub(super) struct MergeCtx {
     pub(super) collect_rli_deletes: bool,
 }
 
-/// What a merge worker does to its file group's rows.
+/// Why a row leaves its old partition.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum EvictionKind {
     PartitionMove,
     DeleteMarker,
 }
 
+/// What a merge worker does to a file group's rows.
 pub(super) enum GroupOp {
     /// Merge `incoming` (meta-stamped) rows into the group; `partial_columns`
     /// limits which data columns matched rows take from the input.
@@ -381,8 +382,6 @@ pub(super) enum GroupOp {
         keys_only: std::sync::Arc<HashSet<String>>,
         /// Partition-move evictions, classified to distinguish marker deletes.
         evictions: std::sync::Arc<HashMap<String, EvictionKind>>,
-        /// This op contains only partition-move evictions, not a delete verb.
-        evict_only: bool,
     },
     /// Remove rows matching the filter.
     DeleteWhere { filter: Filter },
@@ -631,6 +630,17 @@ impl MergePlan {
                         }
                     }
                 }
+                // Event-time merging can keep the stored row while rejecting
+                // an incoming delete marker. Java counts that stale marker as
+                // an update of the stored row.
+                for (row, marker) in markers.iter().enumerate() {
+                    if *marker
+                        && matched_keys.contains(incoming_keys.value(row))
+                        && !kept_incoming.contains(&(row as u32))
+                    {
+                        matched += 1;
+                    }
+                }
                 // Stored rows the upsert keeps, then the rows it writes.
                 let (stored, written) = if let Some(columns) = partial_columns {
                     let combined = if old.num_rows() == 0 {
@@ -717,14 +727,14 @@ impl MergePlan {
                 exact,
                 keys_only,
                 evictions,
-                evict_only,
             } => {
-                let old_keys = keys(&old, key_field)?;
-                let old_partitions = string_values(&old, MetaField::PartitionPath.as_ref())?;
+                let old_keys = string_column(&old, key_field)?;
+                let old_partitions = string_column(&old, MetaField::PartitionPath.as_ref())?;
+                let evict_only = !evictions.is_empty();
                 let mut selected = Vec::with_capacity(old.num_rows());
-                for (index, (key, partition)) in
-                    old_keys.iter().zip(old_partitions.iter()).enumerate()
-                {
+                for row in 0..old.num_rows() {
+                    let key = old_keys.value(row);
+                    let partition = old_partitions.value(row);
                     let doomed = keys_only.contains(key)
                         || evictions.contains_key(key)
                         || exact
@@ -742,10 +752,10 @@ impl MergePlan {
                             evicted_deletes += 1;
                         }
                         if ctx.collect_rli_deletes {
-                            rli_deletes.push((key.clone(), partition.clone()));
+                            rli_deletes.push((key.to_string(), partition.to_string()));
                         }
                     } else {
-                        selected.push(index as u32);
+                        selected.push(row as u32);
                     }
                 }
                 let matched = old.num_rows() - selected.len();
@@ -1075,7 +1085,10 @@ pub(super) async fn commit_merge_plans(
                             num_writes: Some(output.num_rows as i64),
                             num_update_writes: Some(match matched_slot {
                                 MatchedSlot::Deletes => 0,
-                                _ => output.matched.saturating_sub(output.marker_deletes) as i64,
+                                MatchedSlot::Updates => {
+                                    output.matched.saturating_sub(output.marker_deletes) as i64
+                                }
+                                MatchedSlot::None => output.matched as i64,
                             }),
                             num_deletes: Some(
                                 match matched_slot {
