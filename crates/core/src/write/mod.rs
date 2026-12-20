@@ -33,6 +33,7 @@ pub(crate) mod append;
 pub(crate) mod archival;
 mod create;
 mod file;
+pub(crate) mod heartbeat;
 mod keygen;
 pub mod lock;
 pub(crate) mod markers;
@@ -346,6 +347,154 @@ pub(crate) async fn fence_timeline_instant_and(
     );
     inflight?;
     beside
+}
+
+/// Delete the requested and inflight files [`fence_timeline_instant`] stored.
+pub(crate) async fn delete_fencing_files(
+    storage: &Storage,
+    timeline_dir: &str,
+    instant: &str,
+    action: Action,
+) -> Result<()> {
+    let requested = format!("{timeline_dir}/{instant}.{}.requested", action.as_ref());
+    let inflight = if action == Action::Commit {
+        format!("{timeline_dir}/{instant}.inflight")
+    } else {
+        format!("{timeline_dir}/{instant}.{}.inflight", action.as_ref())
+    };
+    storage.delete_file(&requested).await?;
+    storage.delete_file(&inflight).await?;
+    Ok(())
+}
+
+/// What a data write needs to fence its instant besides the fencing files:
+/// the heartbeat it starts before them and the snapshot it checks the
+/// timeline against after them.
+///
+/// Together these refuse a second writer without a cross-process lock. A
+/// write that finds another write's instant pending with a live heartbeat
+/// does not roll it back (see `rollback_failed_writes`), and each write lists
+/// the timeline again once its own fencing files are stored, so of two writes
+/// that overlap, at least one sees the other and fails before it writes a data
+/// file.
+pub(crate) struct WriteFence {
+    storage: std::sync::Arc<Storage>,
+    timeline_dir: String,
+    heartbeats: std::sync::Arc<heartbeat::HeartbeatClient>,
+    heartbeat_settings: heartbeat::HeartbeatSettings,
+    scope: Option<std::sync::Weak<()>>,
+    /// Requested times of the completed commits the write plans from.
+    planned_from: std::collections::HashSet<String>,
+    /// Whether a completed `commit` is a compaction, which completes beside a
+    /// write on a merge-on-read table.
+    commit_is_compaction: bool,
+    fences_metadata_commit: bool,
+}
+
+impl WriteFence {
+    /// The fence of a write on `table`, whose timeline was listed for the
+    /// write. `fences_metadata_commit` says whether the fencing stores the
+    /// metadata delta commit's fencing files too.
+    pub(crate) fn new(table: &crate::table::Table, fences_metadata_commit: bool) -> Result<Self> {
+        Ok(Self {
+            storage: table.file_system_view.storage.clone(),
+            timeline_dir: append::timeline_dir(table),
+            heartbeats: table.heartbeats.clone(),
+            heartbeat_settings: heartbeat::HeartbeatSettings::from_configs(&table.hudi_configs)?,
+            scope: table.current_write_scope(),
+            planned_from: table
+                .timeline
+                .completed_commits
+                .iter()
+                .map(|instant| instant.timestamp.clone())
+                .collect(),
+            commit_is_compaction: table.is_mor(),
+            fences_metadata_commit,
+        })
+    }
+
+    /// Start the heartbeat of `instant`, store its fencing files as
+    /// [`fence_timeline_instant_and`] does with `beside`, release
+    /// `critical_section`, then refuse the write if the timeline shows another
+    /// writer, removing the fencing files again.
+    ///
+    /// The heartbeat goes first, as in Java's `startCommit`, so a writer that
+    /// sees the pending instant also sees its heartbeat.
+    pub(crate) async fn fence(
+        self,
+        instant: &str,
+        action: Action,
+        requested_bytes: Vec<u8>,
+        inflight_bytes: Vec<u8>,
+        critical_section: lock::LockLease,
+        beside: impl Future<Output = Result<()>>,
+    ) -> Result<()> {
+        self.heartbeats
+            .start(
+                self.storage.clone(),
+                instant,
+                self.heartbeat_settings,
+                self.scope.clone(),
+            )
+            .await?;
+        fence_timeline_instant_and(
+            self.storage.as_ref(),
+            &self.timeline_dir,
+            instant,
+            action.clone(),
+            requested_bytes,
+            inflight_bytes,
+            beside,
+        )
+        .await?;
+        drop(critical_section);
+        let Some(conflict) = self.find_other_writer(instant).await? else {
+            return Ok(());
+        };
+        if let Err(error) = self.unfence(instant, action).await {
+            log::warn!("removing the fencing files of refused instant {instant} failed: {error}");
+        }
+        Err(CoreError::WriteConflict(format!(
+            "instant {instant} was not committed because {conflict}; the table takes one \
+             writer at a time"
+        )))
+    }
+
+    /// Another writer's instant on the timeline as listed now: a pending data
+    /// write, which started while this one did, or a completed data write the
+    /// plan did not see. A compaction is a table service, not a writer.
+    async fn find_other_writer(&self, instant: &str) -> Result<Option<String>> {
+        let listing = rollback::list_timeline(self.storage.as_ref(), &self.timeline_dir).await?;
+        let is_write = |action: &str| matches!(action, "commit" | "deltacommit" | "replacecommit");
+        if let Some(pending) = listing
+            .pending
+            .iter()
+            .find(|other| other.timestamp != instant && is_write(&other.action))
+        {
+            return Ok(Some(format!(
+                "{} {} of another writer is pending",
+                pending.action, pending.timestamp
+            )));
+        }
+        Ok(listing
+            .completed
+            .iter()
+            .find(|(timestamp, action)| {
+                is_write(action)
+                    && !(self.commit_is_compaction && action == "commit")
+                    && !self.planned_from.contains(timestamp)
+            })
+            .map(|(timestamp, action)| {
+                format!("{action} {timestamp} of another writer completed after this write listed the timeline")
+            }))
+    }
+
+    async fn unfence(&self, instant: &str, action: Action) -> Result<()> {
+        if self.fences_metadata_commit {
+            metadata::abort_metadata_commit(self.storage.as_ref(), instant).await?;
+        }
+        delete_fencing_files(self.storage.as_ref(), &self.timeline_dir, instant, action).await
+    }
 }
 
 /// Concurrent file-write tasks per write (optional
@@ -1004,6 +1153,9 @@ pub(crate) async fn complete_updated_write(
         }
         return Err(error);
     }
+    // A write whose heartbeat expired may be rolled back by another writer
+    // already, so it must not complete.
+    table.heartbeats.ensure_not_expired(instant)?;
     let lock = lock::lock_provider_for(table);
     let critical_section = lock.lock().await?;
     if let Some(stats) = staged_stats {
@@ -1058,7 +1210,10 @@ pub(crate) async fn complete_updated_write(
     let listed_at_start = !(completed.action == Action::Commit && table.is_mor())
         && table.completed_writes_before_listing == Some(completed_before);
     // Bookkeeping retries on the next write. The write's markers, which
-    // nothing below reads, are deleted meanwhile.
+    // nothing below reads, are deleted meanwhile, and so is the heartbeat: it
+    // goes once the commit is durable, so a writer that finds it gone and
+    // lists the timeline after that finds the instant completed.
+    let heartbeats = table.heartbeats.clone();
     let bookkeeping = async {
         if let Err(error) =
             post_complete_bookkeeping(table, storage.as_ref(), listed_at_start).await
@@ -1084,7 +1239,7 @@ pub(crate) async fn complete_updated_write(
             markers::delete_written_markers(storage.as_ref(), instant).await;
         }
     };
-    futures::join!(delete_markers, bookkeeping);
+    futures::join!(delete_markers, heartbeats.stop(instant), bookkeeping);
     table.clear_read_caches();
     Ok(CompletedWrite {
         completion_time: completion,

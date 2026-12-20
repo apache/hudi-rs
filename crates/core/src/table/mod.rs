@@ -130,6 +130,8 @@ pub struct Table {
     /// What staged commits on this handle have learned of committed file IDs.
     pub(crate) committed_file_ids:
         Arc<std::sync::Mutex<Option<crate::write::transaction::CommittedFileIds>>>,
+    /// The heartbeats of the instants this handle writes, shared by its clones.
+    pub(crate) heartbeats: Arc<crate::write::heartbeat::HeartbeatClient>,
 }
 
 /// One listing of a metadata table partition, taken at most once: its files,
@@ -154,9 +156,17 @@ struct WriteReads {
 /// Held by a write verb for as long as it runs. A verb's future that is
 /// dropped before the verb ends never reaches [`Table::end_write`]; dropping
 /// this with it ends the write all the same, so what the write read is not
-/// served to the handle's later reads.
+/// served to the handle's later reads, and the heartbeats it started stop.
 struct WriteScope {
-    _alive: Arc<()>,
+    alive: Arc<()>,
+    heartbeats: Arc<crate::write::heartbeat::HeartbeatClient>,
+}
+
+impl Drop for WriteScope {
+    fn drop(&mut self) {
+        self.heartbeats
+            .abandon_started_in(&Arc::downgrade(&self.alive));
+    }
 }
 
 /// The metadata table as a plan of the whole table read it: the handle, the
@@ -204,6 +214,7 @@ impl Clone for Table {
             completed_writes_before_listing: self.completed_writes_before_listing,
             write_scope: self.write_scope.clone(),
             committed_file_ids: self.committed_file_ids.clone(),
+            heartbeats: self.heartbeats.clone(),
         }
     }
 }
@@ -516,7 +527,7 @@ impl Table {
     /// the clearing that ends the write, a metadata partition is listed once.
     fn clear_read_caches_for_write(&mut self) {
         self.clear_read_caches();
-        let scope = (self.write_scope.strong_count() > 0).then(|| self.write_scope.clone());
+        let scope = self.current_write_scope();
         self.cached_metadata_partition_files = Arc::new(std::sync::Mutex::new(Some(WriteReads {
             scope,
             ..WriteReads::default()
@@ -527,7 +538,15 @@ impl Table {
     fn begin_write_scope(&mut self) -> WriteScope {
         let alive = Arc::new(());
         self.write_scope = Arc::downgrade(&alive);
-        WriteScope { _alive: alive }
+        WriteScope {
+            alive,
+            heartbeats: self.heartbeats.clone(),
+        }
+    }
+
+    /// The scope of the write verb running on this handle, if any.
+    pub(crate) fn current_write_scope(&self) -> Option<std::sync::Weak<()>> {
+        (self.write_scope.strong_count() > 0).then(|| self.write_scope.clone())
     }
 
     /// Run `f` on the reads of the write in progress, or return `None` when
@@ -556,9 +575,11 @@ impl Table {
 
     /// End the write [`Self::reload_timeline_for_write`] started, however it
     /// went: one that failed, or found nothing to do, completed no instant
-    /// and so never dropped what it listed.
-    fn end_write<T>(&mut self, result: Result<T>) -> Result<T> {
+    /// and so never dropped what it listed, nor stopped the heartbeat of the
+    /// instant it started, which the next write then rolls back at once.
+    async fn end_write<T>(&mut self, result: Result<T>) -> Result<T> {
         self.cached_metadata_partition_files = Arc::default();
+        self.heartbeats.stop_started_in(&self.write_scope).await;
         result
     }
 
@@ -757,6 +778,8 @@ impl Table {
         &mut self,
         beside: impl Future<Output = Result<T>>,
     ) -> Result<T> {
+        crate::write::lock::ensure_supported_concurrency(&self.hudi_configs)?;
+        crate::write::heartbeat::HeartbeatSettings::from_configs(&self.hudi_configs)?;
         crate::write::ensure_writable_table_version(self)?;
         crate::write::ensure_complex_keygen_validated(&self.hudi_configs)?;
         crate::index::record_index_lookup_concurrency(&self.hudi_configs)?;
@@ -976,7 +999,7 @@ impl Table {
         let batches: Vec<RecordBatch> = batches.into_iter().collect();
         let _scope = self.begin_write_scope();
         let result = crate::write::upsert_batches(self, &batches, options).await;
-        self.end_write(result)
+        self.end_write(result).await
     }
 
     /// Replaces all data in the table with `batches` (`INSERT_OVERWRITE_TABLE`), as one
@@ -995,7 +1018,7 @@ impl Table {
         let batches: Vec<RecordBatch> = batches.into_iter().collect();
         let _scope = self.begin_write_scope();
         let result = crate::write::overwrite_batches(self, &batches).await;
-        self.end_write(result)
+        self.end_write(result).await
     }
 
     /// Replaces only the partitions present in `batches` (`INSERT_OVERWRITE`), leaving the others
@@ -1015,7 +1038,7 @@ impl Table {
         let batches: Vec<RecordBatch> = batches.into_iter().collect();
         let _scope = self.begin_write_scope();
         let result = crate::write::dynamic_partition_overwrite_batches(self, &batches).await;
-        self.end_write(result)
+        self.end_write(result).await
     }
 
     /// Delete rows matching a single binary filter such as `id = 'a'` or `value = 2`.
@@ -1029,7 +1052,7 @@ impl Table {
         ensure_record_key_list_parsable(&self.hudi_configs, &filter)?;
         let _scope = self.begin_write_scope();
         let result = crate::write::delete_filter(self, filter).await;
-        self.end_write(result)
+        self.end_write(result).await
     }
 
     /// Delete records identified by record key.
@@ -1044,7 +1067,7 @@ impl Table {
         let keys: Vec<crate::index::HoodieKey> = keys.into_iter().collect();
         let _scope = self.begin_write_scope();
         let result = crate::write::delete_keys(self, &keys).await;
-        self.end_write(result)
+        self.end_write(result).await
     }
 
     /// Delete the records whose keys are in `batches`.
@@ -1067,7 +1090,9 @@ impl Table {
         batches: impl IntoIterator<Item = RecordBatch>,
     ) -> Result<WriteResult> {
         let batches: Vec<RecordBatch> = batches.into_iter().collect();
-        crate::write::delete_records(self, &batches).await
+        let _scope = self.begin_write_scope();
+        let result = crate::write::delete_records(self, &batches).await;
+        self.end_write(result).await
     }
 
     /// Compact a merge-on-read table (experimental): every file group whose
@@ -1091,7 +1116,7 @@ impl Table {
     pub async fn compact(&mut self) -> Result<CompactionResult> {
         let _scope = self.begin_write_scope();
         let result = crate::write::compact_table(self).await;
-        self.end_write(result)
+        self.end_write(result).await
     }
 
     /// Wait for a background compaction started by a write of this process
@@ -1118,7 +1143,7 @@ impl Table {
         ensure_record_key_list_parsable(&self.hudi_configs, &filter)?;
         let _scope = self.begin_write_scope();
         let result = crate::write::update_filter(self, filter, updates).await;
-        self.end_write(result)
+        self.end_write(result).await
     }
 
     /// A copy of the resolved Hudi configs as key-value pairs.
@@ -2533,7 +2558,7 @@ impl Table {
         let batches: Vec<RecordBatch> = batches.into_iter().collect();
         let _scope = self.begin_write_scope();
         let result = crate::write::append_batches(self, &batches, options).await;
-        self.end_write(result)
+        self.end_write(result).await
     }
 
     /// Start a commit of `operation` for files staged with
@@ -2648,7 +2673,7 @@ impl Table {
         let result =
             crate::write::transaction::commit(self, instant, statuses, schema, options, false)
                 .await;
-        self.end_write(result)
+        self.end_write(result).await
     }
 
     /// [`Self::commit`] after a restart, from the statuses the caller
@@ -2669,7 +2694,7 @@ impl Table {
         let _scope = self.begin_write_scope();
         let result =
             crate::write::transaction::commit(self, instant, statuses, schema, options, true).await;
-        self.end_write(result)
+        self.end_write(result).await
     }
 
     /// Roll back the pending write `instant` (Java
@@ -2692,7 +2717,7 @@ impl Table {
             log::warn!("failed to reload the timeline after rolling back {instant}: {error}");
         }
         self.reopen_metadata_table_if_behind();
-        self.end_write(result)
+        self.end_write(result).await
     }
 
     /// Inflight instants of the actions [`Self::start_commit`] creates, oldest

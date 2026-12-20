@@ -145,11 +145,37 @@ registry). Two short critical sections per write:
 The data-writing work between the two sections runs outside any lock.
 
 A table supports one writer handle at a time, including across `Table`
-handles in the same process. The lock does not make concurrent writers safe:
-planning reads a snapshot taken before the request section, nothing detects
-conflicts at completion, and eager rollback (§3.4) treats every pending write
-instant as failed, so a second writer can roll back a write that is still
-running.
+handles in the same process. A write refuses `hoodie.write.concurrency.mode`
+other than `SINGLE_WRITER` and `hoodie.write.lock.provider` other than
+`InProcessLockProvider`, which it cannot honor. The lock does not make
+concurrent writers safe, since it spans one process and planning reads a
+snapshot taken before the request section; a second writer is refused instead:
+
+- **Heartbeat.** The request section stores an empty
+  `.hoodie/.heartbeat/{instant}` object before the requested file, as Java's
+  `HoodieHeartbeatClient` does, and a background task stores it again every
+  `hoodie.client.heartbeat.interval_in_ms` (default 60000). The write deletes
+  it once its instant completes, or when it fails. It expires once older than
+  the interval times `hoodie.client.heartbeat.tolerable.misses` (default 10).
+- **Start guard.** Eager rollback (§3.4) does not roll back a pending write
+  whose heartbeat is live; the write that found it fails with
+  `CoreError::WriteConflict`.
+- **Post-fence check.** Once its fencing files are stored, a write lists the
+  timeline again and fails with `WriteConflict` when it shows another pending
+  write, or a completed write the plan did not see (a compaction completing on
+  a merge-on-read table aside), removing its own fencing files. Of two writes
+  that overlap, at least one sees the other this way; both may fail.
+- **Own expiry.** A write whose own heartbeat has not been stored within the
+  expiry fails before the complete section, since another writer may be
+  rolling it back.
+
+This covers the data writes of the verbs above on table version 8 and later.
+It does not cover table services: a compaction of the table, or of its
+metadata table, keeps no heartbeat and makes no post-fence check, so one run
+by another process can still race a write. A writer killed without cleanup
+leaves a heartbeat that blocks other writers until it expires. Writers that
+keep no heartbeat (Java in `EAGER` mode, older hudi-rs) are still rolled back
+by, and still roll back, the writers that do.
 
 ### 3.3 Ordering and fencing
 
@@ -183,8 +209,11 @@ deltacommit source already admits it.
   node): `.hoodie/.temp/{instant}/MARKERS{N}` files listing
   `{partition}/{file}.marker.{CREATE|MERGE}` entries, written before any data
   file.
-- Failed writes are rolled back **eagerly** on the next table load for write:
-  markers identify files to delete, orphan MDT deltacommits are removed, and a
+- Failed writes are rolled back **eagerly** on the next table load for write.
+  A pending write is failed when its heartbeat (§3.2) is missing or expired,
+  checked against a second listing, since a write that completed meanwhile has
+  deleted its heartbeat. Markers identify files to delete, orphan MDT
+  deltacommits are removed, the heartbeat is deleted, and a
   rollback plan + metadata (Avro OCF) are written like the Java writer's
   rollback action. The plan takes Java's table-version-8 marker-based shape
   (one request per file, absolute paths) and is persisted before any delete;
@@ -484,7 +513,8 @@ crates/core/src/write/
   markers.rs    marker files (timeline-server-based format)
   rollback.rs   eager rollback of failed writes
   archival.rs   LSM timeline archival
-  lock.rs       LockProvider + InProcessLockProvider
+  lock.rs       LockProvider + InProcessLockProvider, refused lock settings
+  heartbeat.rs  writer heartbeats (Java HoodieHeartbeatClient)
   keygen.rs     record keys and partition paths for write batches
                 (key encoding shared with readers: crates/core/src/keygen/)
 
