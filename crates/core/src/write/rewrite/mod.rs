@@ -927,6 +927,17 @@ async fn replaced_groups_from_listing(
     ))
 }
 
+/// The (partition, file id) of each latest file slice of the table that
+/// [`replaced_groups_from_listing`] lists: the file groups an overwrite of
+/// the whole table replaces.
+pub(crate) async fn latest_file_groups(table: &Table) -> Result<Vec<(String, String)>> {
+    let (.., slices, _) = replaced_groups_from_listing(table, None).await?;
+    Ok(slices
+        .into_iter()
+        .map(|slice| (slice.partition_path.clone(), slice.file_id().to_string()))
+        .collect())
+}
+
 /// RLI tombstones for keys that a replace commit drops.
 ///
 /// Java emits these at replacecommit time (BaseRecordIndexer's left-anti-join
