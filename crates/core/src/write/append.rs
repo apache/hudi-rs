@@ -62,7 +62,7 @@ pub async fn append_batches(
     options: super::AppendOptions,
 ) -> Result<WriteResult> {
     let version = table_version(table);
-    let batches = &crate::write::normalize_for_append(batches, version)?;
+    let batches = &crate::write::normalize_for_write(table, batches)?;
     if version < 9 && !options.variant_shredding.is_empty() {
         return Err(CoreError::Unsupported(
             "Variant writes require table version 9".into(),
@@ -953,8 +953,9 @@ async fn match_table_schema(table: &Table, batches: &[RecordBatch]) -> Result<Ve
     crate::write::widen_to_table_nullability(batches, &table_schema)
 }
 
-/// The batch's schema matches the table's, allowing string/binary array types
-/// that have the same Avro representation.
+/// The batch is already normalized to the types its commit schema reads back
+/// (see [`crate::write::normalize_for_write`]), so it matches only when its
+/// names and types equal the table's.
 fn ensure_batch_schema_matches(
     table_schema: &arrow_schema::Schema,
     batch_data: &arrow_schema::Schema,
@@ -1066,14 +1067,6 @@ pub(super) fn write_fields_match(a: &arrow_schema::Field, b: &arrow_schema::Fiel
             x.len() == y.len() && x.iter().zip(y).all(|(l, r)| nested(l, r))
         }
         (DataType::List(x), DataType::List(y)) => nested(x, y),
-        (
-            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
-            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
-        )
-        | (
-            DataType::Binary | DataType::LargeBinary | DataType::BinaryView,
-            DataType::Binary | DataType::LargeBinary | DataType::BinaryView,
-        ) => true,
         _ => false,
     }
 }
@@ -1441,20 +1434,6 @@ mod tests {
         assert_eq!(type_of("dec")["logicalType"], "decimal");
         assert_eq!(type_of("dec")["precision"], 10);
         assert_eq!(type_of("list")["type"], "array");
-    }
-
-    #[test]
-    fn test_schema_match_accepts_equivalent_string_binary_types() {
-        let canonical = Schema::new(vec![
-            Field::new("s", DataType::Utf8, false),
-            Field::new("b", DataType::Binary, false),
-        ]);
-        let native = Schema::new(vec![
-            Field::new("s", DataType::Utf8View, false),
-            Field::new("b", DataType::LargeBinary, false),
-        ]);
-
-        assert!(schemas_equal_by_fields(&canonical, &native));
     }
 
     #[test]

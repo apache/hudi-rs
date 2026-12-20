@@ -659,6 +659,135 @@ async fn test_partition_stats_local_timestamp_merge_keeps_min_le_max() {
     }
 }
 
+#[tokio::test]
+async fn test_view_string_append_preserves_stats_and_filtered_rows() {
+    use arrow_array::{LargeStringArray, StringViewArray};
+    use hudi_core::table::ReadOptions;
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+    for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
+        let dir = tempdir().unwrap();
+        let mut table = create_partitioned(dir.path(), table_type.clone()).await;
+        let view_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Utf8, false),
+                Field::new("city", DataType::Utf8, false),
+                Field::new("label", DataType::Utf8View, false),
+            ])),
+            vec![
+                Arc::new(StringArray::from(vec!["view"])),
+                Arc::new(StringArray::from(vec!["sf"])),
+                Arc::new(StringViewArray::from(vec!["aaa"])),
+            ],
+        )
+        .unwrap();
+        let string_batch = |id: &str, label: &str| {
+            RecordBatch::try_new(
+                Arc::new(Schema::new(vec![
+                    Field::new("id", DataType::Utf8, false),
+                    Field::new("city", DataType::Utf8, false),
+                    Field::new("label", DataType::Utf8, false),
+                ])),
+                vec![
+                    Arc::new(StringArray::from(vec![id])),
+                    Arc::new(StringArray::from(vec!["sf"])),
+                    Arc::new(StringArray::from(vec![label])),
+                ],
+            )
+            .unwrap()
+        };
+        let large_string_batch = |id: &str, label: &str| {
+            RecordBatch::try_new(
+                Arc::new(Schema::new(vec![
+                    Field::new("id", DataType::Utf8, false),
+                    Field::new("city", DataType::Utf8, false),
+                    Field::new("label", DataType::LargeUtf8, false),
+                ])),
+                vec![
+                    Arc::new(StringArray::from(vec![id])),
+                    Arc::new(StringArray::from(vec!["sf"])),
+                    Arc::new(LargeStringArray::from(vec![label])),
+                ],
+            )
+            .unwrap()
+        };
+
+        table.append([view_batch]).await.unwrap();
+        table
+            .append([
+                string_batch("string", "zzz"),
+                large_string_batch("large", "mmm"),
+            ])
+            .await
+            .unwrap();
+
+        for file in base_file_names(dir.path(), "city=sf") {
+            let builder = ParquetRecordBatchReaderBuilder::try_new(
+                std::fs::File::open(dir.path().join("city=sf").join(file)).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                builder
+                    .schema()
+                    .field_with_name("label")
+                    .unwrap()
+                    .data_type(),
+                &DataType::Utf8,
+                "{table_type:?}"
+            );
+        }
+
+        let column_stats = read_stats_records(&table, dir.path(), "column_stats").await;
+        let label_stats: Vec<_> = column_stats
+            .values()
+            .filter(|stats| stats.column_name == "label")
+            .collect();
+        assert_eq!(label_stats.len(), 2, "{table_type:?}: {label_stats:?}");
+        assert!(
+            label_stats.iter().any(|stats| {
+                stats.min_value == string_stat("aaa") && stats.max_value == string_stat("aaa")
+            }),
+            "{table_type:?}: {label_stats:?}"
+        );
+        assert!(
+            label_stats.iter().any(|stats| {
+                stats.min_value == string_stat("mmm") && stats.max_value == string_stat("zzz")
+            }),
+            "{table_type:?}: {label_stats:?}"
+        );
+
+        let partition_stats = read_stats_records(&table, dir.path(), "partition_stats").await;
+        let label_partition_stats = partition_stats
+            .get(&partition_stats_index_key("city=sf", "label"))
+            .expect("partition stats for label");
+        assert_eq!(label_partition_stats.min_value, string_stat("aaa"));
+        assert_eq!(label_partition_stats.max_value, string_stat("zzz"));
+
+        let filtered = table
+            .read(
+                &ReadOptions::new()
+                    .with_filters([("label", "=", "aaa")])
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let ids: Vec<_> = filtered
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column_by_name("id")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .unwrap()
+                    .iter()
+                    .flatten()
+            })
+            .collect();
+        assert_eq!(ids, vec!["view"], "{table_type:?}");
+    }
+}
+
 /// Spark lays out column_stats as log-only MDT file groups (no HFile base).
 /// The partition_stats recompute must still read the survivors' stats from
 /// those logs, or the tight bound it writes drops every earlier file.
