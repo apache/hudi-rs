@@ -930,12 +930,23 @@ pub(crate) async fn update_metadata_table(
             if !metadata::is_column_stats_enabled(table) || updates.column_stats.is_empty() {
                 return Ok((HashMap::new(), None));
             }
+            // Readers order metadata table logs by requested instant. An
+            // instant requested earlier and pending in the listing these stats
+            // are computed from may complete later with its records read before
+            // these, so these widen the records before them instead.
+            let tight = !table
+                .timeline
+                .listed
+                .pending_writes
+                .iter()
+                .any(|pending| pending.as_str() < instant);
             metadata::update_column_stats_partitions(
                 table,
                 instant,
                 &updates.column_stats,
                 schema,
                 &updates.replaced_paths,
+                tight,
                 codec,
             )
             .await

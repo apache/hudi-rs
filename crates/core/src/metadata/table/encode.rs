@@ -171,13 +171,18 @@ pub struct FilesMetadataEntry {
 }
 
 /// A comparable column statistic value wrapped for MDT Avro payloads.
-#[derive(Debug, Clone, PartialEq, PartialOrd)]
+///
+/// Its JSON form names the variant, as `{"long": 5}`. A non-finite float is
+/// the string `NaN`, `Infinity` or `-Infinity`, and a decimal's unscaled
+/// value is a string, since JSON numbers hold neither exactly.
+#[derive(Debug, Clone, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ColumnStatValue {
     Boolean(bool),
     Int(i32),
     Long(i64),
-    Float(f32),
-    Double(f64),
+    Float(#[serde(with = "json_float")] f32),
+    Double(#[serde(with = "json_float")] f64),
     Bytes(Vec<u8>),
     String(String),
     Date(i32),
@@ -187,10 +192,107 @@ pub enum ColumnStatValue {
     LocalTimestampMicros(i64),
     /// Decimal as its unscaled value (Java `BigDecimal`).
     Decimal {
+        #[serde(with = "json_i128")]
         unscaled: i128,
         precision: u8,
         scale: i8,
     },
+}
+
+/// Serde for a float that JSON numbers cannot hold when it is not finite.
+mod json_float {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub(super) trait Float: Copy {
+        fn to_f64(self) -> f64;
+        fn from_f64(value: f64) -> Self;
+        fn serialize_finite<S: Serializer>(self, serializer: S) -> Result<S::Ok, S::Error>;
+    }
+
+    impl Float for f32 {
+        fn to_f64(self) -> f64 {
+            f64::from(self)
+        }
+        // Exact: an f64 holds more than twice an f32's precision, so the
+        // shortest f32 decimal read as f64 rounds back to the same f32.
+        fn from_f64(value: f64) -> Self {
+            value as f32
+        }
+        fn serialize_finite<S: Serializer>(self, serializer: S) -> Result<S::Ok, S::Error> {
+            serializer.serialize_f32(self)
+        }
+    }
+
+    impl Float for f64 {
+        fn to_f64(self) -> f64 {
+            self
+        }
+        fn from_f64(value: f64) -> Self {
+            value
+        }
+        fn serialize_finite<S: Serializer>(self, serializer: S) -> Result<S::Ok, S::Error> {
+            serializer.serialize_f64(self)
+        }
+    }
+
+    pub(super) fn serialize<T: Float, S: Serializer>(
+        value: &T,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let float = value.to_f64();
+        if float.is_nan() {
+            serializer.serialize_str("NaN")
+        } else if float == f64::INFINITY {
+            serializer.serialize_str("Infinity")
+        } else if float == f64::NEG_INFINITY {
+            serializer.serialize_str("-Infinity")
+        } else {
+            value.serialize_finite(serializer)
+        }
+    }
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Repr {
+        Number(f64),
+        Text(String),
+    }
+
+    pub(super) fn deserialize<'de, T: Float, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<T, D::Error> {
+        let float = match Repr::deserialize(deserializer)? {
+            Repr::Number(value) => value,
+            Repr::Text(text) => match text.as_str() {
+                "NaN" => f64::NAN,
+                "Infinity" => f64::INFINITY,
+                "-Infinity" => f64::NEG_INFINITY,
+                _ => {
+                    return Err(serde::de::Error::custom(format!(
+                        "invalid float value '{text}'"
+                    )));
+                }
+            },
+        };
+        Ok(T::from_f64(float))
+    }
+}
+
+/// Serde for an `i128` as a decimal string.
+mod json_i128 {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(value: &i128, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(value)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<i128, D::Error> {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(serde::de::Error::custom)
+    }
 }
 
 /// MDT stats index version: V1 (tv8, logical wrappers, no `valueType`) vs V2
@@ -1576,6 +1678,46 @@ mod tests {
                 is_deleted: false,
             },
         ]
+    }
+
+    /// Every value survives a JSON round trip, including the floats and
+    /// decimals a JSON number cannot hold.
+    #[test]
+    fn column_stat_value_json_round_trip() {
+        let values = [
+            ColumnStatValue::Boolean(true),
+            ColumnStatValue::Int(-7),
+            ColumnStatValue::Long(i64::MIN),
+            ColumnStatValue::Float(0.1),
+            ColumnStatValue::Float(-0.0),
+            ColumnStatValue::Float(f32::INFINITY),
+            ColumnStatValue::Float(f32::NAN),
+            ColumnStatValue::Double(f64::MIN_POSITIVE),
+            ColumnStatValue::Double(f64::NEG_INFINITY),
+            ColumnStatValue::Double(f64::NAN),
+            ColumnStatValue::Bytes(vec![0, 255]),
+            ColumnStatValue::String("é".to_string()),
+            ColumnStatValue::Date(-1),
+            ColumnStatValue::TimeMicros(1),
+            ColumnStatValue::TimestampMicros(2),
+            ColumnStatValue::LocalTimestampMicros(3),
+            ColumnStatValue::Decimal {
+                unscaled: i128::MIN,
+                precision: 38,
+                scale: -2,
+            },
+        ];
+        for value in values {
+            let json = serde_json::to_string(&value).unwrap();
+            let back: ColumnStatValue = serde_json::from_str(&json).unwrap();
+            // Debug output tells NaN from NaN and -0.0 from 0.0.
+            assert_eq!(format!("{back:?}"), format!("{value:?}"), "{json}");
+        }
+        assert_eq!(
+            serde_json::to_string(&ColumnStatValue::Double(f64::INFINITY)).unwrap(),
+            r#"{"double":"Infinity"}"#
+        );
+        assert!(serde_json::from_str::<ColumnStatValue>(r#"{"float":"inf"}"#).is_err());
     }
 
     #[test]

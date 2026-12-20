@@ -475,7 +475,7 @@ impl FileGroupReader {
 
     /// Returns the base-file reader for a path, reusing the cached reader when
     /// the path resolves to the same format selected at construction time.
-    fn reader_for_path(&self, relative_path: &str) -> Result<Arc<dyn BaseFileReader>> {
+    pub(crate) fn reader_for_path(&self, relative_path: &str) -> Result<Arc<dyn BaseFileReader>> {
         let format =
             BaseFileFormatValue::resolve_from_configs(&self.hudi_configs, Some(relative_path))?;
 

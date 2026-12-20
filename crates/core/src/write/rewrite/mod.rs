@@ -958,16 +958,14 @@ async fn rli_deletes_for_replaced_groups(
     let millis = crate::write::metadata::instant_millis(&table.hudi_configs, instant);
     let mut entries = Vec::new();
     for slice in replaced {
-        let batch = reader.read_file_slice(slice, &options).await?;
-        if batch.num_rows() == 0 {
-            continue;
-        }
         // A table without populated meta fields has no record keys to index;
         // there is nothing to tombstone and nothing to fail over.
-        if batch.column_by_name(key_field).is_none() {
+        let Some(keys) =
+            crate::write::metadata::record_keys_of_slice(&reader, slice, &options).await?
+        else {
             continue;
-        }
-        for key in keys(&batch, key_field)? {
+        };
+        for key in keys {
             if surviving_keys.contains(&key) {
                 continue;
             }

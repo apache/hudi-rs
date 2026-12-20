@@ -736,6 +736,13 @@ impl Table {
         }
     }
 
+    /// Reload the completed commits for a staged commit, rolling back
+    /// nothing: the caller may keep other instants open.
+    pub(crate) async fn reload_timeline_for_staged_commit(&mut self) -> Result<()> {
+        self.clear_read_caches_for_write();
+        self.timeline.reload_completed_commits().await
+    }
+
     /// [`Self::reload_timeline_for_write`] for a compaction, which rolls back
     /// only a compaction a crash left pending. A compaction may run alongside
     /// a write of this process, whose pending instant is live rather than
@@ -2542,8 +2549,8 @@ impl Table {
     /// time (Java `BaseHoodieWriteClient#startCommit`). The operation is
     /// recorded on the inflight instant, where [`Self::commit`] reads it.
     ///
-    /// Supports COW tables at version 8 or 9 whose metadata table, if any,
-    /// indexes only `files`, and operations that complete as a commit
+    /// Supports COW tables at version 8 or 9, with any metadata table layout
+    /// the write verbs maintain, and operations that complete as a commit
     /// action: insert, upsert, bulk insert and delete. Earlier instants stay
     /// pending, so a caller may start the next commit before completing the
     /// last. Any other writer's
@@ -2629,9 +2636,12 @@ impl Table {
     /// rollback targets it; and fails if a status belongs to another instant,
     /// if a file group's statuses do not chain in flush order, if two different statuses name
     /// one file, if a file group was merged from a base file other than its
-    /// latest completed one or was retired by a replacecommit, or if a new
-    /// file group's ID already has a committed base file. A repeated status
-    /// counts once.
+    /// latest completed one or was retired by a replacecommit, if a new
+    /// file group's ID already has a committed base file, or, with a record
+    /// index, if a record key is inserted into two file groups. A repeated
+    /// status counts once. The metadata table's `record_index`,
+    /// `column_stats` and `partition_stats` partitions are updated as the
+    /// write verbs update them.
     ///
     /// Call it once every handle of the instant has closed. A failure before
     /// the commit is stored keeps the staged files; complete the instant with
