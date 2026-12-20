@@ -26,7 +26,7 @@ use crate::Result;
 use crate::config::table::BaseFileFormatValue;
 use crate::error::CoreError;
 use crate::file_group::base_file::hfile::HFileBaseFileReader;
-use crate::file_group::base_file::parquet::ParquetBaseFileReader;
+use crate::file_group::base_file::parquet::{BinaryViews, ParquetBaseFileReader};
 use crate::file_group::base_file::reader::{
     BaseFileReadOptions, BaseFileReader, create_base_file_reader,
 };
@@ -525,7 +525,13 @@ impl HoodieFileGroupReader {
     ///
     /// Built per call rather than held: the format comes from the reader
     /// context, and constructing one is cheap next to reading a file.
-    fn base_file_reader(&self) -> Result<std::sync::Arc<dyn BaseFileReader>> {
+    /// The reader for this slice's base file format. A parquet reader decodes
+    /// binary columns as views when `binary_views` is set by the time it has
+    /// chosen its options; see [`BinaryViews`].
+    fn base_file_reader(
+        &self,
+        binary_views: Option<BinaryViews>,
+    ) -> Result<std::sync::Arc<dyn BaseFileReader>> {
         // An unset format means the caller did not say; parquet is the default
         // base file format, and is what every non-metadata table uses here.
         let format = if self.reader_context.base_file_format.is_empty() {
@@ -541,7 +547,11 @@ impl HoodieFileGroupReader {
             )));
         }
         if matches!(format, BaseFileFormatValue::Parquet) {
-            return Ok(std::sync::Arc::new(self.parquet_base_file_reader()));
+            let reader = self.parquet_base_file_reader();
+            return Ok(std::sync::Arc::new(match binary_views {
+                Some(views) => reader.with_binary_views(views),
+                None => reader,
+            }));
         }
         Ok(create_base_file_reader(&self.storage, &format)?)
     }
@@ -1157,8 +1167,9 @@ impl HoodieFileGroupReader {
     ///
     /// With `whole_row_groups`, for an eager read that nothing merges with, an
     /// unfiltered parquet read decodes a row group per batch, since the batches
-    /// are joined into one anyway. A filtered read keeps `base_batch_rows`:
-    /// parquet widens a row selection to batch boundaries.
+    /// are joined into one anyway, and its binary values as views copied once.
+    /// A filtered read keeps `base_batch_rows`: parquet widens a row selection
+    /// to batch boundaries.
     async fn open_base_source(
         &self,
         prefetched: Option<BaseFooter>,
@@ -1262,7 +1273,7 @@ impl HoodieFileGroupReader {
                 options = options.with_known_file_size(size);
             }
             let batch = self
-                .base_file_reader()?
+                .base_file_reader(None)?
                 .read_data(&path, options)
                 .await
                 .map_err(|e| {
@@ -1322,6 +1333,8 @@ impl HoodieFileGroupReader {
             *choose_error_slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(e);
             crate::storage::error::StorageError::InvalidColumn(message)
         };
+        let binary_views = BinaryViews::default();
+        let chosen_views = binary_views.clone();
         let choose =
             move |schemas: &crate::file_group::base_file::reader::FooterSchemas|
                   -> crate::storage::error::Result<BaseFileReadOptions> {
@@ -1424,13 +1437,13 @@ impl HoodieFileGroupReader {
                 // evolved/added cols.
                 let unfiltered =
                     row_filter.is_none() && row_group_selector.is_none() && key_predicate.is_none();
-                let batch_rows = match schemas.max_row_group_rows {
-                    Some(rows) if whole_row_groups && unfiltered => rows.max(1),
-                    _ => batch_rows,
-                };
+                let whole = schemas
+                    .max_row_group_rows
+                    .filter(|_| whole_row_groups && unfiltered);
+                chosen_views.set(whole.is_some());
                 Ok(
                     base_read_options(row_filter, row_group_selector, key_predicate, use_position)
-                        .with_batch_size(batch_rows)
+                        .with_batch_size(whole.map_or(batch_rows, |rows| rows.max(1)))
                         .with_projection(present.iter().map(|f| f.name())),
                 )
             };
@@ -1450,6 +1463,7 @@ impl HoodieFileGroupReader {
             // not carry it, so the open needs no lookup of its own either.
             Some((footer, size, seed)) => {
                 self.parquet_base_file_reader()
+                    .with_binary_views(binary_views)
                     .read_stream_with_footer(
                         &path,
                         open_options.with_known_file_size(size),
@@ -1460,7 +1474,7 @@ impl HoodieFileGroupReader {
                     .await
             }
             None => {
-                self.base_file_reader()?
+                self.base_file_reader(Some(binary_views))?
                     .read_stream_with_schema(&path, open_options, Box::new(choose))
                     .await
             }
@@ -3174,6 +3188,67 @@ mod tests {
             batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
             ids.len()
         );
+    }
+
+    /// The eager, unfiltered read of whole row groups copies each binary value
+    /// once, into a buffer of the exact size; a filtered or merging read
+    /// decodes binary values directly.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn eager_base_source_copies_binary_values_once_unless_filtered() {
+        use arrow_array::cast::AsArray;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let schema = Arc::new(arrow_schema::Schema::new(vec![
+            arrow_schema::Field::new("id", arrow_schema::DataType::Int32, false),
+            arrow_schema::Field::new("bytes", arrow_schema::DataType::Binary, true),
+        ]));
+        let rows = 2500;
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(arrow_array::Int32Array::from_iter_values(0..rows)),
+                Arc::new(arrow_array::BinaryArray::from_iter_values(
+                    (0..rows).map(|i| vec![i as u8; 20 + (i % 30) as usize]),
+                )),
+            ],
+        )
+        .unwrap();
+        let base_name = "bytes.parquet";
+        write_parquet_file_in_row_groups(tmp.path(), base_name, &batch, rows as usize);
+        let read = |whole: bool, filtered: bool| {
+            let (dir, schema) = (tmp.path(), schema.clone());
+            async move {
+                let mut reader = test_file_group_reader_for_base_file(dir, base_name, schema).await;
+                if filtered {
+                    let mut context = (*reader.reader_context).clone();
+                    context.row_filter_builder = Some(make_row_filter_builder());
+                    reader.reader_context = Arc::new(context);
+                }
+                let source = reader.open_base_source(None, whole).await.unwrap();
+                source
+                    .batches
+                    .map(|b| b.unwrap())
+                    .collect::<Vec<RecordBatch>>()
+                    .await
+            }
+        };
+        let exact = |batches: &[RecordBatch]| {
+            batches.iter().all(|b| {
+                let bytes = b.column(1).as_binary::<i32>();
+                bytes.values().capacity() < bytes.value_data().len() + 64
+            })
+        };
+
+        let eager = read(true, false).await;
+        assert_eq!(eager, [batch]);
+        assert!(exact(&eager), "the eager read copies binary values once");
+        assert!(
+            !exact(&read(false, false).await),
+            "a merging read decodes them"
+        );
+        let filtered = read(true, true).await;
+        assert!(filtered.iter().all(|b| b.num_rows() <= MERGE_CHUNK_ROWS));
+        assert!(!exact(&filtered), "a filtered read decodes them");
     }
 
     /// The streaming path must return exactly what the single-batch one does.
