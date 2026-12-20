@@ -82,6 +82,9 @@ expected = [
     ("k3", b"whole-file blob", ("OUT_OF_LINE", 100, 3)),
     ("k4", None, None),
     ("k5", b"", None),
+] + [
+    (f"m{i:02}", bytes((i * 7 + j * 13) % 251 for j in range(4096)), None)
+    for i in range(64)
 ]
 assert actual == expected, (kind, actual)
 print(f"PASS: {kind} BLOB type and {len(rows)} rows of read_blob bytes")

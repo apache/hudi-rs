@@ -279,11 +279,384 @@ async fn test_writing_a_blob_type_other_than_inline_or_out_of_line_fails() {
     let payload = columns[2].as_struct().clone();
     let (fields, mut children, nulls) = payload.into_parts();
     children[0] = Arc::new(StringArray::from(vec!["inline"]));
-    columns[2] = Arc::new(StructArray::new(fields, children, nulls));
-    let batch = RecordBatch::try_new(schema, columns).unwrap();
+    let bad: ArrayRef = Arc::new(StructArray::new(fields, children, nulls));
+    columns[2] = bad.clone();
+    let batch = RecordBatch::try_new(schema.clone(), columns).unwrap();
     let error = table.append([batch]).await.unwrap_err().to_string();
     assert!(
         error.contains("has type 'inline' at row 0; expected INLINE or OUT_OF_LINE"),
         "{error}"
     );
+
+    // The same row inside a fixed-size list and as a map value.
+    let blob_field = schema.field_with_name("payload").unwrap().clone();
+    let item = Arc::new(blob_field.clone().with_name("item"));
+    let list = arrow_array::FixedSizeListArray::new(item, 1, bad.clone(), None);
+    let entries = Arc::new(Field::new(
+        "entries",
+        DataType::Struct(
+            vec![
+                Field::new("key", DataType::Utf8, false),
+                blob_field.with_name("value"),
+            ]
+            .into(),
+        ),
+        false,
+    ));
+    let DataType::Struct(entry_fields) = entries.data_type().clone() else {
+        unreachable!()
+    };
+    let map = arrow_array::MapArray::new(
+        entries,
+        arrow_buffer::OffsetBuffer::from_lengths([1]),
+        StructArray::new(
+            entry_fields,
+            vec![Arc::new(StringArray::from(vec!["a"])) as ArrayRef, bad],
+            None,
+        ),
+        None,
+        false,
+    );
+    for wrapped in [Arc::new(list) as ArrayRef, Arc::new(map) as ArrayRef] {
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Utf8, false),
+                Field::new("wrapped", wrapped.data_type().clone(), true),
+            ])),
+            vec![
+                Arc::new(StringArray::from(vec!["k1"])) as ArrayRef,
+                wrapped.clone(),
+            ],
+        )
+        .unwrap();
+        let error = table.append([batch]).await.unwrap_err().to_string();
+        assert!(
+            error.contains("has type 'inline' at row 0; expected INLINE or OUT_OF_LINE"),
+            "{}: {error}",
+            wrapped.data_type()
+        );
+    }
+}
+
+/// Asserts every base file under `root` stores the `data` leaf of both BLOB columns
+/// in pages of at most 64 KiB and one blob, without a dictionary or statistics,
+/// while another column keeps its statistics. Returns the files checked.
+fn assert_blob_data_pages_are_small(root: &std::path::Path, blob: usize) -> usize {
+    use parquet::file::metadata::{PageIndexPolicy, ParquetMetaDataReader};
+    let mut files = 0;
+    for entry in std::fs::read_dir(root).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_none_or(|e| e != "parquet") {
+            continue;
+        }
+        files += 1;
+        let metadata = ParquetMetaDataReader::new()
+            .with_page_index_policy(PageIndexPolicy::Required)
+            .parse_and_finish(&std::fs::File::open(&path).unwrap())
+            .unwrap();
+        let offsets = metadata.offset_index().unwrap();
+        for (rg, group) in metadata.row_groups().iter().enumerate() {
+            for (c, chunk) in group.columns().iter().enumerate() {
+                let name = chunk.column_path().string();
+                if name == "payload.data" || name == "attachment.thumb.data" {
+                    assert_eq!(chunk.dictionary_page_offset(), None, "{name}");
+                    assert!(chunk.statistics().is_none(), "{name}");
+                    let pages = offsets[rg][c].page_locations();
+                    assert!(pages.len() > 1, "{name}: {} pages", pages.len());
+                    for page in pages {
+                        // A page closes once it reaches the limit, so it holds at
+                        // most one blob past it, plus its header.
+                        let size = page.compressed_page_size as usize;
+                        assert!(size <= (64 << 10) + blob + 64, "{name}: page of {size}");
+                    }
+                } else if name == "attachment.name" {
+                    assert!(chunk.statistics().is_some(), "{name}");
+                }
+            }
+        }
+    }
+    files
+}
+
+#[tokio::test]
+async fn test_blob_data_is_written_in_small_plain_pages() {
+    const BLOB: usize = 4096;
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let mut table = Table::create(uri)
+        .with_table_name("blobs")
+        .with_table_type(TableTypeValue::CopyOnWrite)
+        .with_record_key_fields(["id"])
+        .with_ordering_fields(["ts"])
+        .create()
+        .await
+        .unwrap();
+    // Distinct, incompressible blobs, each in one of the payload and thumb columns.
+    let blob = |i: usize| -> &'static [u8] {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64 ^ i as u64;
+        let bytes: Vec<u8> = (0..BLOB)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as u8
+            })
+            .collect();
+        Box::leak(bytes.into_boxed_slice())
+    };
+    let ids: Vec<String> = (0..64).map(|i| format!("k{i:02}")).collect();
+    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let payload: Vec<Blob> = (0..64).map(|i| Blob::Inline(blob(i))).collect();
+    let thumb: Vec<Blob> = (0..64).map(|i| Blob::Inline(blob(100 + i))).collect();
+    table
+        .append([blob_batch("", &ids, 1, &payload, &thumb)])
+        .await
+        .unwrap();
+    assert_eq!(assert_blob_data_pages_are_small(dir.path(), BLOB), 1);
+
+    // The copy-on-write rewrite of an upsert writes the same way.
+    let mut table = Table::new(uri).await.unwrap();
+    table
+        .upsert([blob_batch("", &ids[..8], 2, &payload[8..16], &thumb[8..16])])
+        .await
+        .unwrap();
+    assert_eq!(assert_blob_data_pages_are_small(dir.path(), BLOB), 2);
+    let table = Table::new(uri).await.unwrap();
+    let batch = read_sorted(&table).await;
+    let bytes = blob_bytes(&table, batch.column_by_name("payload").unwrap().as_ref()).await;
+    assert_eq!(bytes[0].as_deref(), Some(blob(8)));
+    assert_eq!(bytes[63].as_deref(), Some(blob(63)));
+}
+
+/// Local file system that counts the bytes its reads return.
+#[derive(Debug)]
+struct ByteCountingStore {
+    inner: object_store::local::LocalFileSystem,
+    bytes: std::sync::atomic::AtomicU64,
+}
+
+impl std::fmt::Display for ByteCountingStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ByteCountingStore")
+    }
+}
+
+#[async_trait::async_trait]
+impl object_store::ObjectStore for ByteCountingStore {
+    async fn put_opts(
+        &self,
+        location: &object_store::path::Path,
+        payload: object_store::PutPayload,
+        opts: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &object_store::path::Path,
+        opts: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &object_store::path::Path,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        let result = self.inner.get_opts(location, options).await?;
+        self.bytes.fetch_add(
+            result.range.end - result.range.start,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        Ok(result)
+    }
+
+    async fn get_ranges(
+        &self,
+        location: &object_store::path::Path,
+        ranges: &[std::ops::Range<u64>],
+    ) -> object_store::Result<Vec<bytes::Bytes>> {
+        let bytes = self.inner.get_ranges(location, ranges).await?;
+        let n: usize = bytes.iter().map(bytes::Bytes::len).sum();
+        self.bytes
+            .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+        Ok(bytes)
+    }
+
+    fn delete_stream(
+        &self,
+        locations: futures::stream::BoxStream<
+            'static,
+            object_store::Result<object_store::path::Path>,
+        >,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &object_store::path::Path,
+        to: &object_store::path::Path,
+        options: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+/// A point read of one inline blob fetches about one small page of the base file,
+/// not a dictionary page and a full-size data page.
+#[tokio::test]
+async fn test_point_read_of_a_written_blob_fetches_one_small_page() {
+    use hudi_core::table::builder::TableBuilder;
+    use std::sync::atomic::Ordering::Relaxed;
+    const ROWS: usize = 1024;
+    const BLOB: usize = 4096;
+    let blob = |i: usize| -> &'static [u8] {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64 ^ i as u64;
+        let bytes: Vec<u8> = (0..BLOB)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as u8
+            })
+            .collect();
+        Box::leak(bytes.into_boxed_slice())
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let mut table = Table::create(uri)
+        .with_table_name("blobs")
+        .with_record_key_fields(["id"])
+        .with_ordering_fields(["ts"])
+        .create()
+        .await
+        .unwrap();
+    let ids: Vec<String> = (0..ROWS).map(|i| format!("k{i:04}")).collect();
+    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let payload: Vec<Blob> = (0..ROWS).map(|i| Blob::Inline(blob(i))).collect();
+    table
+        .append([blob_batch("", &ids, 1, &payload, &vec![Blob::Null; ROWS])])
+        .await
+        .unwrap();
+
+    let store = Arc::new(ByteCountingStore {
+        inner: object_store::local::LocalFileSystem::new(),
+        bytes: 0.into(),
+    });
+    let table = TableBuilder::from_base_uri(uri)
+        .with_object_store(store.clone())
+        .build()
+        .await
+        .unwrap();
+    // The middle row: 2 MiB of blobs from either end of the row group.
+    let options = ReadOptions::new()
+        .with_filters([("id", "=", "k0512")])
+        .unwrap()
+        .with_projection(["id", "payload"]);
+    // The first read also loads the timeline and the metadata table.
+    table.read(&options).await.unwrap();
+    let before = store.bytes.load(Relaxed);
+    let batches = table.read(&options).await.unwrap();
+    let fetched = store.bytes.load(Relaxed) - before;
+    let batch = concat_batches(&batches[0].schema(), &batches).unwrap();
+    assert_eq!(batch.num_rows(), 1);
+    let bytes = blob_bytes(&table, batch.column_by_name("payload").unwrap().as_ref()).await;
+    assert_eq!(bytes, vec![Some(blob(512).to_vec())]);
+    assert!(fetched < 256 * 1024, "a point read fetched {fetched} bytes");
+}
+
+/// A BLOB column as a map value, written through the public Parquet file writer,
+/// stores its bytes in small pages without a dictionary.
+#[test]
+fn test_blob_map_values_are_written_in_small_plain_pages() {
+    use hudi_core::write::ParquetFileWriter;
+    use parquet::file::metadata::{PageIndexPolicy, ParquetMetaDataReader};
+    const ROWS: usize = 128;
+    let blobs: Vec<Vec<u8>> = (0..ROWS)
+        .map(|i| (0..4096).map(|j| ((i * 31 + j * 7) % 251) as u8).collect())
+        .collect();
+    let payload: Vec<Blob> = blobs
+        .iter()
+        .map(|b| Blob::Inline(Box::leak(b.clone().into_boxed_slice())))
+        .collect();
+    let ids: Vec<String> = (0..ROWS).map(|i| format!("k{i:03}")).collect();
+    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let source = blob_batch("", &ids, 1, &payload, &vec![Blob::Null; ROWS]);
+    let value = source.schema().field_with_name("payload").unwrap().clone();
+    let entries = Arc::new(Field::new(
+        "entries",
+        DataType::Struct(
+            vec![
+                Field::new("key", DataType::Utf8, false),
+                value.with_name("value"),
+            ]
+            .into(),
+        ),
+        false,
+    ));
+    let DataType::Struct(entry_fields) = entries.data_type().clone() else {
+        unreachable!()
+    };
+    let map = arrow_array::MapArray::new(
+        entries,
+        arrow_buffer::OffsetBuffer::from_lengths(vec![1; ROWS]),
+        StructArray::new(
+            entry_fields,
+            vec![
+                source.column(0).clone(),
+                source.column_by_name("payload").unwrap().clone(),
+            ],
+            None,
+        ),
+        None,
+        false,
+    );
+    let batch = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![Field::new(
+            "named",
+            map.data_type().clone(),
+            true,
+        )])),
+        vec![Arc::new(map) as ArrayRef],
+    )
+    .unwrap();
+    let mut writer = ParquetFileWriter::for_log_block(batch.schema())
+        .build()
+        .unwrap();
+    writer.write(&batch).unwrap();
+    let bytes = bytes::Bytes::from(writer.finish().unwrap().into_bytes());
+    let metadata = ParquetMetaDataReader::new()
+        .with_page_index_policy(PageIndexPolicy::Required)
+        .parse_and_finish(&bytes)
+        .unwrap();
+    let (c, chunk) = metadata
+        .row_group(0)
+        .columns()
+        .iter()
+        .enumerate()
+        .find(|(_, c)| c.column_path().string() == "named.entries.value.data")
+        .unwrap();
+    assert_eq!(chunk.dictionary_page_offset(), None);
+    let pages = metadata.offset_index().unwrap()[0][c].page_locations();
+    assert!(pages.len() > 1, "{} pages", pages.len());
+    for page in pages {
+        assert!(page.compressed_page_size as usize <= (64 << 10) + 4096 + 64);
+    }
 }

@@ -1600,6 +1600,25 @@ async fn rs_writes_spark_reads_blob() {
             )])
             .await
             .unwrap();
+        // 64 rows of 4 KiB in-line blobs, enough for the blob bytes to span pages.
+        let ids: Vec<String> = (0..64).map(|i| format!("m{i:02}")).collect();
+        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let payload: Vec<Blob> = (0..64)
+            .map(|i| {
+                let bytes: Vec<u8> = (0..4096).map(|j| ((i * 7 + j * 13) % 251) as u8).collect();
+                Blob::Inline(Box::leak(bytes.into_boxed_slice()))
+            })
+            .collect();
+        table
+            .append([blob_batch(
+                &prefix,
+                &ids,
+                1,
+                &payload,
+                &vec![Blob::Null; 64],
+            )])
+            .await
+            .unwrap();
         let mut table = Table::new(uri).await.unwrap();
         table
             .upsert([blob_batch(

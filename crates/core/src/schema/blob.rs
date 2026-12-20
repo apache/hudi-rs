@@ -32,6 +32,8 @@
 //! `hudi_type = BLOB` field metadata, the same marker Java Hudi puts on a
 //! Spark `StructField`.
 
+use std::sync::Arc;
+
 use arrow_array::ArrayRef;
 use arrow_schema::{DataType, Field, Fields};
 
@@ -98,45 +100,90 @@ pub(crate) fn has_blob_write_layout(children: &Fields) -> bool {
         && reference[3].data_type() == &DataType::Boolean
 }
 
+/// A visitor of [`for_each_blob_column`]: a BLOB column, its values when known, and
+/// its Parquet path.
+pub(crate) type BlobColumnVisitor<'a> =
+    dyn FnMut(&Field, Option<&ArrayRef>, &[String]) -> Result<()> + 'a;
+
+/// Calls `visit` with each BLOB column at or below `field`, its values when `column`
+/// holds `field`'s values, and its path in the Parquet schema: through struct
+/// fields, the items of List, LargeList and FixedSizeList, and the entries of a
+/// Map, with the level names parquet-rs writes (`list` above a list item, the
+/// entries field above a map's key and value).
+pub(crate) fn for_each_blob_column(
+    field: &Field,
+    column: Option<&ArrayRef>,
+    path: &mut Vec<String>,
+    visit: &mut BlobColumnVisitor<'_>,
+) -> Result<()> {
+    use arrow_array::cast::AsArray;
+    path.push(field.name().clone());
+    let result = if is_blob_column(field) {
+        visit(field, column, path)
+    } else {
+        match field.data_type() {
+            DataType::Struct(children) => children.iter().enumerate().try_for_each(|(i, child)| {
+                let values = column.map(|c| c.as_struct().column(i));
+                for_each_blob_column(child, values, path, visit)
+            }),
+            DataType::List(item) | DataType::LargeList(item) | DataType::FixedSizeList(item, _) => {
+                let values = column.map(|c| match c.data_type() {
+                    DataType::List(_) => c.as_list::<i32>().values(),
+                    DataType::LargeList(_) => c.as_list::<i64>().values(),
+                    _ => c.as_fixed_size_list().values(),
+                });
+                path.push("list".to_string());
+                let result = for_each_blob_column(item, values, path, visit);
+                path.pop();
+                result
+            }
+            DataType::Map(entries, _) => {
+                let values: Option<ArrayRef> =
+                    column.map(|c| Arc::new(c.as_map().entries().clone()) as ArrayRef);
+                for_each_blob_column(entries, values.as_ref(), path, visit)
+            }
+            _ => Ok(()),
+        }
+    };
+    path.pop();
+    result
+}
+
 /// Refuses a `type` other than `INLINE` or `OUT_OF_LINE` in the BLOB columns of
 /// `field`, at any nesting depth: Java Hudi stores `type` as an Avro enum, whose
 /// readers cannot decode another symbol.
 pub(crate) fn validate_blob_values(field: &Field, column: &ArrayRef) -> Result<()> {
     use arrow_array::Array;
     use arrow_array::cast::AsArray;
-    if is_blob_column(field) {
-        if !matches!(field.data_type(), DataType::Struct(c) if has_blob_write_layout(c)) {
-            return Err(invalid_blob(field));
-        }
-        let types = arrow_cast::cast(column.as_struct().column(0), &DataType::Utf8)?;
-        let types = types.as_string::<i32>();
-        let blobs = column.as_struct();
-        for row in 0..blobs.len() {
-            if blobs.is_valid(row)
-                && types.is_valid(row)
-                && !matches!(types.value(row), INLINE | OUT_OF_LINE)
-            {
-                return Err(CoreError::InvalidValue(format!(
-                    "BLOB column '{}' has type '{}' at row {row}; expected INLINE or OUT_OF_LINE",
-                    field.name(),
-                    types.value(row)
-                )));
+    for_each_blob_column(
+        field,
+        Some(column),
+        &mut Vec::new(),
+        &mut |blob, values, _| {
+            if !matches!(blob.data_type(), DataType::Struct(c) if has_blob_write_layout(c)) {
+                return Err(invalid_blob(blob));
             }
-        }
-        return Ok(());
-    }
-    match field.data_type() {
-        DataType::Struct(children) => {
-            let column = column.as_struct();
-            for (child, array) in children.iter().zip(column.columns()) {
-                validate_blob_values(child, array)?;
+            let Some(values) = values else {
+                return Ok(());
+            };
+            let blobs = values.as_struct();
+            let types = arrow_cast::cast(blobs.column(0), &DataType::Utf8)?;
+            let types = types.as_string::<i32>();
+            for row in 0..blobs.len() {
+                if blobs.is_valid(row)
+                    && types.is_valid(row)
+                    && !matches!(types.value(row), INLINE | OUT_OF_LINE)
+                {
+                    return Err(CoreError::InvalidValue(format!(
+                        "BLOB column '{}' has type '{}' at row {row}; expected INLINE or OUT_OF_LINE",
+                        blob.name(),
+                        types.value(row)
+                    )));
+                }
             }
             Ok(())
-        }
-        DataType::List(item) => validate_blob_values(item, column.as_list::<i32>().values()),
-        DataType::LargeList(item) => validate_blob_values(item, column.as_list::<i64>().values()),
-        _ => Ok(()),
-    }
+        },
+    )
 }
 
 /// Java Hudi's BLOB record (`HoodieSchema.Blob`), with its keys in the order Java
