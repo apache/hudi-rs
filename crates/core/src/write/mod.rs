@@ -389,6 +389,11 @@ pub(crate) struct WriteFence {
     /// write on a merge-on-read table.
     commit_is_compaction: bool,
     fences_metadata_commit: bool,
+    /// For an instant of `Table::start_commit`, the pending writes its start
+    /// found failed. Those, and the open instants this handle keeps, are not
+    /// another writer, and nothing is planned yet, so completed writes are
+    /// not checked. `None` for a write verb.
+    staged_start: Option<std::collections::HashSet<String>>,
 }
 
 impl WriteFence {
@@ -410,6 +415,19 @@ impl WriteFence {
                 .collect(),
             commit_is_compaction: table.is_mor(),
             fences_metadata_commit,
+            staged_start: None,
+        })
+    }
+
+    /// The fence of an instant of `Table::start_commit` on `table`, whose
+    /// start found the pending writes `failed`.
+    pub(crate) fn for_staged_commit(
+        table: &crate::table::Table,
+        failed: std::collections::HashSet<String>,
+    ) -> Result<Self> {
+        Ok(Self {
+            staged_start: Some(failed),
+            ..Self::new(table, false)?
         })
     }
 
@@ -448,6 +466,12 @@ impl WriteFence {
         )
         .await?;
         drop(critical_section);
+        self.refuse_other_writer(instant, action).await
+    }
+
+    /// Refuse the write of `instant`, whose fencing files are stored, if the
+    /// timeline shows another writer, removing those fencing files again.
+    pub(crate) async fn refuse_other_writer(&self, instant: &str, action: Action) -> Result<()> {
         let Some(conflict) = self.find_other_writer(instant).await? else {
             return Ok(());
         };
@@ -466,15 +490,21 @@ impl WriteFence {
     async fn find_other_writer(&self, instant: &str) -> Result<Option<String>> {
         let listing = rollback::list_timeline(self.storage.as_ref(), &self.timeline_dir).await?;
         let is_write = |action: &str| matches!(action, "commit" | "deltacommit" | "replacecommit");
-        if let Some(pending) = listing
-            .pending
-            .iter()
-            .find(|other| other.timestamp != instant && is_write(&other.action))
-        {
+        let not_a_writer = |timestamp: &str| {
+            self.staged_start.as_ref().is_some_and(|failed| {
+                failed.contains(timestamp) || self.heartbeats.runs_unscoped(timestamp)
+            })
+        };
+        if let Some(pending) = listing.pending.iter().find(|other| {
+            other.timestamp != instant && is_write(&other.action) && !not_a_writer(&other.timestamp)
+        }) {
             return Ok(Some(format!(
                 "{} {} of another writer is pending",
                 pending.action, pending.timestamp
             )));
+        }
+        if self.staged_start.is_some() {
+            return Ok(None);
         }
         Ok(listing
             .completed

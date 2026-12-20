@@ -2571,11 +2571,33 @@ impl Table {
     /// indexes only `files`, and operations that complete as a commit
     /// action: insert, upsert, bulk insert and delete. Earlier instants stay
     /// pending, so a caller may start the next commit before completing the
-    /// last. Any other writer's
-    /// eager rollback, such as that of [`Self::append`] and the other write
-    /// verbs, or of a Java writer with the EAGER failed-writes cleaning
-    /// policy, deletes the staged files of every open instant. Metadata table
-    /// compaction is skipped while any instant is pending.
+    /// last. Metadata table compaction is skipped while any instant is
+    /// pending.
+    ///
+    /// The instant keeps a heartbeat at `.hoodie/.heartbeat/<instant>`,
+    /// stored before its requested file and again every
+    /// `hoodie.client.heartbeat.interval_in_ms`, until [`Self::commit`] or
+    /// [`Self::rollback`] ends it. While the heartbeat is live, a write verb
+    /// such as [`Self::append`], on this handle or any other, fails with
+    /// [`CoreError::WriteConflict`] rather than roll the instant back, as does
+    /// a Java writer under the LAZY failed-writes cleaning policy. A Java
+    /// writer under the EAGER policy ignores heartbeats and rolls back every
+    /// open instant. The heartbeat is refreshed by a task on the Tokio runtime
+    /// this call runs on, so that runtime must keep running between calls: a
+    /// current-thread runtime that is idle until the next call refreshes
+    /// nothing, and once the heartbeat is older than the interval times
+    /// `hoodie.client.heartbeat.tolerable.misses`, another writer rolls the
+    /// instant back and its commit fails. Dropping the last clone of this
+    /// `Table` stops the refresh and leaves the instant, its files and its
+    /// heartbeat, which expires the same way.
+    ///
+    /// Like a write verb, it fails with [`CoreError::WriteConflict`] when
+    /// another writer's pending instant has a live heartbeat, and when it
+    /// finds another pending write once the instant's fencing files are
+    /// stored, which it then removes. Unlike a verb, it rolls back no failed
+    /// write, so a caller can start an instant before it recommits those it
+    /// checkpointed: a pending write whose heartbeat is missing or expired,
+    /// and the other open instants of this handle, do not count.
     ///
     /// # Example
     /// ```
@@ -2659,8 +2681,16 @@ impl Table {
     /// counts once.
     ///
     /// Call it once every handle of the instant has closed. A failure before
-    /// the commit is stored keeps the staged files; complete the instant with
-    /// [`Self::recommit`]. To abandon an instant, use [`Self::rollback`].
+    /// the commit is stored keeps the staged files and the heartbeat;
+    /// complete the instant with [`Self::recommit`]. To abandon an instant,
+    /// use [`Self::rollback`]. Fails with [`CoreError::WriteConflict`] before
+    /// any side effect when the heartbeat this handle keeps for the instant
+    /// has expired, since another writer may be rolling it back, and when a
+    /// write verb on this handle, or a clone of it, is still writing the
+    /// instant. A handle that keeps no heartbeat starts it, as
+    /// [`Self::recommit`] does. The heartbeat is deleted once the instant
+    /// completes, or once the commit finds it completed, gone, or targeted by
+    /// a pending rollback.
     pub async fn commit(
         &mut self,
         instant: &str,
@@ -2681,8 +2711,14 @@ impl Table {
     /// its commit and has its markers deleted. Fails if a status's file does
     /// not exist.
     ///
-    /// The table lock is in-process, so recommit an instant only once the
-    /// writer that started it has stopped.
+    /// The instant's heartbeat is restarted on this handle before the
+    /// timeline is read, as Flink's coordinator restarts it on recommit, so
+    /// from then on other writers do not roll the instant back. A writer
+    /// that found the heartbeat expired before the restart may already be
+    /// rolling the instant back: the recommit fails if that rollback shows on
+    /// the timeline when the recommit reads it, and otherwise races it. The
+    /// table lock is in-process, so recommit an instant only once the writer
+    /// that started it has stopped.
     pub async fn recommit(
         &mut self,
         instant: &str,
@@ -2703,8 +2739,12 @@ impl Table {
     /// complete a rollback instant. Returns `false`, as Java does, when no
     /// commit, deltacommit or replacecommit is pending at `instant`, so a
     /// repeated rollback is not an error. Unlike Java, a completed instant is
-    /// not rolled back: that fails. The table lock is in-process, so the
-    /// writer that started the instant must have stopped.
+    /// not rolled back: that fails. The heartbeat this handle keeps for the
+    /// instant is stopped, and the heartbeat is deleted. As in Java, the
+    /// heartbeat is not read: the table lock is in-process, so the writer
+    /// that started the instant must have stopped, as after a restart. An
+    /// instant that a write verb on this handle, or a clone of it, is still
+    /// writing fails with [`CoreError::WriteConflict`].
     pub async fn rollback(&mut self, instant: &str) -> Result<bool> {
         self.validate_for_write(async { Ok(()) }).await?;
         let _scope = self.begin_write_scope();

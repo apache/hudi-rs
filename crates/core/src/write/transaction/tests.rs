@@ -25,6 +25,7 @@ use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use futures::FutureExt;
 
 use crate::config::table::TableTypeValue;
+use crate::error::CoreError;
 use crate::metadata::commit::HoodieCommitMetadata;
 use crate::storage::fault::{BeforeRequestStore, FaultyPutStore, PutFault};
 use crate::table::{ReadOptions, Table};
@@ -606,6 +607,7 @@ async fn test_commit_insert_only_lists_partition_once() {
         let (store, counts) = CountingObjectStore::new(Arc::new(LocalFileSystem::new()));
         let mut table = TableBuilder::from_base_uri(dir.path().to_str().unwrap())
             .with_object_store(store)
+            .with_hudi_options([SLOW_HEARTBEAT])
             .build()
             .await
             .unwrap();
@@ -702,8 +704,12 @@ async fn test_commit_insert_only_lists_partition_once() {
             .unwrap();
         assert!(lists_partition(from), "{ctx}");
 
-        // Another handle's write rolls back the pending instants, which can
-        // remove files, so the next insert-only commit lists again.
+        // Another handle's write rolls back the pending instants once their
+        // heartbeats expire, which can remove files, so the next insert-only
+        // commit lists again.
+        for pending in [&second, &reuse] {
+            age_heartbeat(dir.path(), pending);
+        }
         let rows = RecordBatch::try_from_iter([
             ("id", Arc::new(StringArray::from(vec!["n"])) as ArrayRef),
             ("city", Arc::new(StringArray::from(vec!["nyc"])) as ArrayRef),
@@ -1009,7 +1015,10 @@ async fn test_commit_instant_finished_concurrently_fails() {
         let ctx = format!("{finisher}, metadata table enabled: {metadata}");
         let dir = tempfile::tempdir().unwrap();
         let uri = dir.path().to_str().unwrap().to_string();
-        let mut table = create_table(dir.path(), metadata).await;
+        create_table(dir.path(), metadata).await;
+        let mut table = Table::new_with_options(&uri, [SLOW_HEARTBEAT])
+            .await
+            .unwrap();
         let instant = table
             .start_commit(WriteOperationType::Upsert)
             .await
@@ -1019,6 +1028,11 @@ async fn test_commit_instant_finished_concurrently_fails() {
         let (other_statuses, other_instant) = (statuses.clone(), instant.clone());
         let task = async move {
             let mut other = Table::new(&uri).await.unwrap();
+            if finisher == "rollback" {
+                // Stored late, as by a stalled refresher: other writers see
+                // it expired while this handle's own clock does not.
+                age_heartbeat(Path::new(&uri), &other_instant);
+            }
             if finisher == "commit" {
                 other
                     .commit(
@@ -1072,6 +1086,8 @@ async fn test_commit_instant_finished_concurrently_fails() {
                 "{ctx}"
             );
         }
+        assert_eq!(heartbeat_files(dir.path()), Vec::<String>::new(), "{ctx}");
+        assert!(!table.heartbeats.runs_unscoped(&instant), "{ctx}");
         if finisher == "commit" {
             assert_eq!(rows(dir.path()).await, expected(&[("a", 1)]), "{ctx}");
         }
@@ -1191,6 +1207,7 @@ async fn test_recommit_completed_instant_only_clears_markers() {
         .unwrap();
     assert!(result.completion_time.is_some());
     assert_eq!(markers(&table, &instant).await, Vec::<String>::new());
+    assert_eq!(heartbeat_files(dir.path()), Vec::<String>::new());
     assert_eq!(completed_files(dir.path(), &instant).len(), 1);
     assert!(dir.path().join(&committed).exists());
     assert_eq!(rows(dir.path()).await, expected(&[("a", 1)]));
@@ -1266,6 +1283,9 @@ async fn recommit_after_failed_put(fails: fn(&str) -> bool) {
         assert!(!store.is_armed());
         assert_eq!(table.pending_commits().await.unwrap(), [instant.as_str()]);
 
+        // A restart: the instant's heartbeat is left, still live.
+        drop(table);
+        assert_eq!(heartbeat_files(dir.path()), [instant.as_str()]);
         let mut table = Table::new(dir.path().to_str().unwrap()).await.unwrap();
         let ctx = format!("mode: {mode}");
         let (expected_rows, completed) = match mode {
@@ -1310,6 +1330,7 @@ async fn recommit_after_failed_put(fails: fn(&str) -> bool) {
             "{ctx}"
         );
         assert_eq!(rows(dir.path()).await, expected_rows, "{ctx}");
+        assert_eq!(heartbeat_files(dir.path()), Vec::<String>::new(), "{ctx}");
     }
 }
 
@@ -1337,6 +1358,11 @@ async fn test_start_commit_inflight_put_failure_leaves_no_instant() {
             .filter(|name| name.ends_with(".requested") || name.ends_with(".inflight"))
             .collect();
         assert_eq!(fencing, Vec::<String>::new(), "{fault:?}");
+        assert_eq!(
+            heartbeat_files(dir.path()),
+            Vec::<String>::new(),
+            "{fault:?}"
+        );
     }
 }
 
@@ -1357,6 +1383,8 @@ async fn test_commit_unknown_instant_fails() {
         error.to_string().contains("not an inflight commit"),
         "{error}"
     );
+    assert!(!table.heartbeats.runs_unscoped("20260101000000000"));
+    assert_eq!(heartbeat_files(dir.path()), Vec::<String>::new());
 }
 
 #[tokio::test]
@@ -1382,6 +1410,8 @@ async fn test_commit_completed_instant_fails() {
         .await
         .unwrap_err();
     assert!(error.to_string().contains("already completed"), "{error}");
+    assert!(!table.heartbeats.runs_unscoped(&instant));
+    assert_eq!(heartbeat_files(dir.path()), Vec::<String>::new());
     assert_eq!(completed_files(dir.path(), &instant).len(), 1);
 }
 
@@ -1773,6 +1803,7 @@ async fn test_rollback_pending_rollback_scoped_and_resumed() {
         .await
         .unwrap_err();
     assert!(error.to_string().contains("pending rollback"), "{error}");
+    assert!(!table.heartbeats.runs_unscoped(&failed));
 
     assert!(table.rollback(&other).await.unwrap());
     assert!(!dir.path().join(&other_path).exists());
@@ -1783,4 +1814,623 @@ async fn test_rollback_pending_rollback_scoped_and_resumed() {
     assert_eq!(rollback_plans(), 0);
     assert!(table.pending_commits().await.unwrap().is_empty());
     assert_eq!(rows(dir.path()).await, expected(&[("a", 1), ("b", 2)]));
+}
+
+/// A heartbeat interval no test outlasts, so a heartbeat a test backdates
+/// is not stored again by its refresher.
+const SLOW_HEARTBEAT: (&str, &str) = ("hoodie.client.heartbeat.interval_in_ms", "3600000");
+
+/// File names under `.hoodie/.heartbeat`.
+fn heartbeat_files(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir.join(".hoodie/.heartbeat"))
+        .into_iter()
+        .flatten()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// Sets the heartbeat of `instant` an hour old, past any expiry the tests
+/// use, and returns the time it was set to.
+fn age_heartbeat(dir: &Path, instant: &str) -> std::time::SystemTime {
+    let aged = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    std::fs::File::options()
+        .write(true)
+        .open(dir.join(".hoodie/.heartbeat").join(instant))
+        .unwrap()
+        .set_modified(aged)
+        .unwrap();
+    aged
+}
+
+/// A handle on `dir` as another process opens it: spelled as a file URL, it
+/// shares neither the in-process lock nor the heartbeats of handles opened on
+/// the bare path.
+async fn other_process(dir: &Path) -> Table {
+    Table::new(&format!("file://{}", dir.display()))
+        .await
+        .unwrap()
+}
+
+/// An instant keeps its heartbeat from before its requested file is stored
+/// until it is committed or rolled back.
+#[tokio::test]
+async fn test_staged_heartbeat_lifecycle() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut table = create_table(dir.path(), false).await;
+    let seen = Arc::new(std::sync::Mutex::new(None));
+    let (slot, observed) = (seen.clone(), dir.path().to_path_buf());
+    let store = BeforeRequestStore::before_put(
+        table.file_system_view.storage.object_store.clone(),
+        |path| path.as_ref().ends_with(".commit.requested"),
+        Box::pin(async move {
+            *slot.lock().unwrap() = Some(heartbeat_files(&observed));
+        }),
+    );
+    set_store(&mut table, store.clone());
+    let committed = table
+        .start_commit(WriteOperationType::Upsert)
+        .await
+        .unwrap();
+    assert!(!store.is_armed());
+    assert_eq!(seen.lock().unwrap().take().unwrap(), [committed.as_str()]);
+    let rolled_back = table
+        .start_commit(WriteOperationType::Insert)
+        .await
+        .unwrap();
+    assert_eq!(
+        heartbeat_files(dir.path()),
+        [committed.as_str(), rolled_back.as_str()]
+    );
+
+    let status = stage(&table, &committed, "sf", "group-0", &[("a", 1)]).await;
+    table
+        .commit(
+            &committed,
+            vec![status],
+            &schema(),
+            &CommitOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(heartbeat_files(dir.path()), [rolled_back.as_str()]);
+
+    stage(&table, &rolled_back, "sf", "group-1", &[("b", 2)]).await;
+    assert!(table.rollback(&rolled_back).await.unwrap());
+    assert!(!table.heartbeats.runs_unscoped(&rolled_back));
+    assert_eq!(heartbeat_files(dir.path()), Vec::<String>::new());
+    assert_eq!(rows(dir.path()).await, expected(&[("a", 1)]));
+}
+
+/// While an instant is open, a write verb on another handle, or on the one
+/// that started it, fails with `WriteConflict` and leaves the staged files;
+/// the instant then commits.
+#[tokio::test]
+async fn test_staged_instant_survives_another_writer() {
+    for metadata in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut table = create_table(dir.path(), metadata).await;
+        let instant = table
+            .start_commit(WriteOperationType::Upsert)
+            .await
+            .unwrap();
+        let status = stage(&table, &instant, "sf", "group-0", &[("a", 1)]).await;
+        let staged = path(&status);
+
+        let mut other = other_process(dir.path()).await;
+        let refusals = [
+            (
+                "other append",
+                other.append([batch("nyc", &[("b", 2)])]).await,
+            ),
+            (
+                "other upsert",
+                other.upsert([batch("nyc", &[("b", 2)])]).await,
+            ),
+            (
+                "own append",
+                table.append([batch("nyc", &[("b", 2)])]).await,
+            ),
+        ];
+        for (writer, result) in refusals {
+            let error = result.unwrap_err();
+            assert!(
+                matches!(&error, CoreError::WriteConflict(message) if message.contains(&instant)),
+                "metadata {metadata}, {writer}: {error}"
+            );
+            assert_eq!(
+                error.to_string().contains("open on this table handle"),
+                writer.starts_with("own"),
+                "metadata {metadata}, {writer}: {error}"
+            );
+        }
+        assert!(dir.path().join(&staged).exists(), "metadata {metadata}");
+        assert_eq!(markers(&table, &instant).await.len(), 1);
+
+        table
+            .commit(&instant, vec![status], &schema(), &CommitOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(rows(dir.path()).await, expected(&[("a", 1)]));
+        assert_eq!(heartbeat_files(dir.path()), Vec::<String>::new());
+    }
+}
+
+/// An instant whose own heartbeat expired fails to commit before any side
+/// effect; once another writer, which sees the heartbeat expired too, rolls
+/// it back, its commit still fails. Tokio's clock is paused, so time moves
+/// only when the test moves it.
+#[tokio::test(start_paused = true)]
+async fn test_staged_expired_heartbeat_is_rolled_back_by_another_writer() {
+    let short = [
+        ("hoodie.client.heartbeat.interval_in_ms", "1000"),
+        ("hoodie.client.heartbeat.tolerable.misses", "2"),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    create_table(dir.path(), false).await;
+    let mut table = Table::new_with_options(dir.path().to_str().unwrap(), short)
+        .await
+        .unwrap();
+    let instant = table
+        .start_commit(WriteOperationType::Upsert)
+        .await
+        .unwrap();
+    let status = stage(&table, &instant, "sf", "group-0", &[("a", 1)]).await;
+    let staged = path(&status);
+    assert_eq!(heartbeat_files(dir.path()), [instant.as_str()]);
+    // The stored heartbeat stops being refreshed, as when the runtime stalls.
+    let aged = age_heartbeat(dir.path(), &instant);
+    tokio::time::advance(std::time::Duration::from_secs(3)).await;
+    for _ in 0..10 {
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    let heartbeat = dir.path().join(".hoodie/.heartbeat").join(&instant);
+    assert_eq!(
+        std::fs::metadata(&heartbeat).unwrap().modified().unwrap(),
+        aged
+    );
+
+    let error = table
+        .commit(
+            &instant,
+            vec![status.clone()],
+            &schema(),
+            &CommitOptions::default(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, CoreError::WriteConflict(message) if message.contains("expired")),
+        "{error}"
+    );
+    assert_eq!(table.pending_commits().await.unwrap(), [instant.as_str()]);
+    assert!(dir.path().join(&staged).exists());
+
+    other_process(dir.path())
+        .await
+        .append([batch("nyc", &[("b", 2)])])
+        .await
+        .unwrap();
+    assert!(table.pending_commits().await.unwrap().is_empty());
+    assert!(!dir.path().join(&staged).exists());
+    let error = table
+        .commit(&instant, vec![status], &schema(), &CommitOptions::default())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, CoreError::WriteConflict(message) if message.contains("expired")),
+        "{error}"
+    );
+    assert_eq!(completed_files(dir.path(), &instant), Vec::<String>::new());
+    assert_eq!(rows(dir.path()).await, expected(&[("b", 2)]));
+}
+
+/// A process that stopped with an instant open leaves its heartbeat, no
+/// longer refreshed, and its files. Once the heartbeat has expired, a
+/// recommit from a restarted process restarts it before reading the
+/// timeline, so a writer that comes along meanwhile fails rather than roll
+/// the instant back, and the recommit completes and deletes the heartbeat.
+#[tokio::test(start_paused = true)]
+async fn test_recommit_after_restart_restarts_heartbeat() {
+    for metadata in [false, true] {
+        let ctx = format!("metadata table enabled: {metadata}");
+        let dir = tempfile::tempdir().unwrap();
+        let mut stopped = create_table(dir.path(), metadata).await;
+        let instant = stopped
+            .start_commit(WriteOperationType::Upsert)
+            .await
+            .unwrap();
+        let status = stage(&stopped, &instant, "sf", "group-0", &[("a", 1)]).await;
+        drop(stopped);
+        assert_eq!(heartbeat_files(dir.path()), [instant.as_str()], "{ctx}");
+        let aged = age_heartbeat(dir.path(), &instant);
+        tokio::time::advance(std::time::Duration::from_secs(120)).await;
+        for _ in 0..10 {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        let heartbeat = dir.path().join(".hoodie/.heartbeat").join(&instant);
+        assert_eq!(
+            std::fs::metadata(&heartbeat).unwrap().modified().unwrap(),
+            aged,
+            "{ctx}: a dropped handle refreshed its heartbeat"
+        );
+
+        let mut restarted = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+        let other_result = Arc::new(std::sync::Mutex::new(None));
+        let (slot, other_dir) = (other_result.clone(), dir.path().to_path_buf());
+        let store = BeforeRequestStore::before_list(
+            restarted.file_system_view.storage.object_store.clone(),
+            |prefix| prefix.as_ref().ends_with(".hoodie/timeline"),
+            Box::pin(async move {
+                let mut other = other_process(&other_dir).await;
+                *slot.lock().unwrap() = Some(other.append([batch("nyc", &[("b", 2)])]).await);
+            }),
+        );
+        set_store(&mut restarted, store.clone());
+        restarted
+            .recommit(&instant, vec![status], &schema(), &CommitOptions::default())
+            .await
+            .unwrap();
+        assert!(!store.is_armed(), "{ctx}");
+        let error = other_result.lock().unwrap().take().unwrap().unwrap_err();
+        assert!(
+            matches!(&error, CoreError::WriteConflict(message) if message.contains(&instant)),
+            "{ctx}: {error}"
+        );
+        assert_eq!(completed_files(dir.path(), &instant).len(), 1, "{ctx}");
+        assert_eq!(heartbeat_files(dir.path()), Vec::<String>::new(), "{ctx}");
+        assert_eq!(rows(dir.path()).await, expected(&[("a", 1)]), "{ctx}");
+    }
+}
+
+/// A rollback or a commit of an instant that a write verb on a clone of the
+/// handle is still writing is refused, and the write completes with its rows.
+#[tokio::test]
+async fn test_rollback_and_commit_refuse_an_instant_a_clone_is_writing() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rolling_back = create_table(dir.path(), false).await;
+    let mut writer = rolling_back.clone();
+    let outcome = Arc::new(std::sync::Mutex::new(None));
+    let slot = outcome.clone();
+    let store = BeforeRequestStore::before_put(
+        writer.file_system_view.storage.object_store.clone(),
+        |path| path.as_ref().contains("/.hoodie/.temp/") && !path.as_ref().contains("metadata"),
+        Box::pin(async move {
+            let pending = rolling_back.pending_commits().await.unwrap();
+            let committed = rolling_back
+                .commit(
+                    &pending[0],
+                    Vec::new(),
+                    &schema(),
+                    &CommitOptions::default(),
+                )
+                .await
+                .map(|_| ());
+            let rolled_back = rolling_back.rollback(&pending[0]).await.map(|_| ());
+            *slot.lock().unwrap() = Some((pending[0].clone(), [committed, rolled_back]));
+        }),
+    );
+    set_store(&mut writer, store.clone());
+    let written = writer.upsert([batch("nyc", &[("b", 2)])]).await.unwrap();
+    assert!(!store.is_armed());
+    let (instant, results) = outcome.lock().unwrap().take().unwrap();
+    assert_eq!(written.requested_time, Some(instant));
+    for result in results {
+        let error = result.unwrap_err();
+        assert!(
+            matches!(&error, CoreError::WriteConflict(message) if message.contains("still writing")),
+            "{error}"
+        );
+    }
+    assert_eq!(rows(dir.path()).await, expected(&[("b", 2)]));
+}
+
+/// A `start_commit` dropped after its heartbeat started and before its
+/// inflight file is stored abandons the heartbeat, so the requested-only
+/// instant it leaves refuses no writer: the next start on the handle passes
+/// over it, and a write verb rolls it back.
+#[tokio::test]
+async fn test_start_commit_dropped_mid_fence_abandons_heartbeat() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut table = create_table(dir.path(), false).await;
+    let (reached_tx, reached_rx) = tokio::sync::oneshot::channel::<()>();
+    let store = BeforeRequestStore::before_put(
+        table.file_system_view.storage.object_store.clone(),
+        |path| path.as_ref().ends_with(".inflight"),
+        Box::pin(async move {
+            reached_tx.send(()).unwrap();
+            futures::future::pending::<()>().await;
+        }),
+    );
+    set_store(&mut table, store);
+    {
+        let start = std::pin::pin!(table.start_commit(WriteOperationType::Upsert));
+        match futures::future::select(start, reached_rx).await {
+            futures::future::Either::Right((reached, _)) => reached.unwrap(),
+            futures::future::Either::Left((result, _)) => panic!("not dropped: {result:?}"),
+        }
+    }
+    let requested: Vec<String> = std::fs::read_dir(dir.path().join(".hoodie/timeline"))
+        .unwrap()
+        .filter_map(|entry| {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            name.strip_suffix(".commit.requested").map(str::to_string)
+        })
+        .collect();
+    assert_eq!(requested.len(), 1);
+    assert!(!table.heartbeats.runs_unscoped(&requested[0]));
+    // The abandoned heartbeat is deleted in the background.
+    for _ in 0..1000 {
+        if heartbeat_files(dir.path()).is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    assert_eq!(heartbeat_files(dir.path()), Vec::<String>::new());
+    let next = table
+        .start_commit(WriteOperationType::Upsert)
+        .await
+        .unwrap();
+    let left = dir
+        .path()
+        .join(".hoodie/timeline")
+        .join(format!("{}.commit.requested", requested[0]));
+    assert!(left.exists());
+    assert!(table.rollback(&next).await.unwrap());
+    other_process(dir.path())
+        .await
+        .append([batch("nyc", &[("b", 2)])])
+        .await
+        .unwrap();
+    assert!(!left.exists());
+    assert_eq!(rows(dir.path()).await, expected(&[("b", 2)]));
+}
+
+/// `start_commit` refuses while another handle keeps an instant with a live
+/// heartbeat, before it stores anything, while one handle may keep several
+/// instants open.
+#[tokio::test]
+async fn test_start_commit_refuses_another_live_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut table = create_table(dir.path(), false).await;
+    let first = table
+        .start_commit(WriteOperationType::Upsert)
+        .await
+        .unwrap();
+    let mut other = other_process(dir.path()).await;
+    let error = other
+        .start_commit(WriteOperationType::Upsert)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, CoreError::WriteConflict(message) if message.contains(&first)),
+        "{error}"
+    );
+    assert_eq!(table.pending_commits().await.unwrap(), [first.as_str()]);
+    assert_eq!(heartbeat_files(dir.path()), [first.as_str()]);
+
+    let second = table
+        .start_commit(WriteOperationType::Upsert)
+        .await
+        .unwrap();
+    assert_eq!(
+        table.pending_commits().await.unwrap(),
+        [first.as_str(), second.as_str()]
+    );
+    assert!(table.rollback(&first).await.unwrap());
+    assert!(table.rollback(&second).await.unwrap());
+    other
+        .start_commit(WriteOperationType::Upsert)
+        .await
+        .unwrap();
+}
+
+/// A writer that fences an instant between `start_commit`'s timeline listing
+/// and its requested file is found once `start_commit`'s fencing files are
+/// stored: the start fails and removes its fencing files and heartbeat.
+#[tokio::test]
+async fn test_start_commit_refuses_a_writer_found_after_fencing() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut table = create_table(dir.path(), false).await;
+    let other = Arc::new(std::sync::Mutex::new(None));
+    let (slot, other_dir) = (other.clone(), dir.path().to_path_buf());
+    let store = BeforeRequestStore::before_put(
+        table.file_system_view.storage.object_store.clone(),
+        |path| path.as_ref().ends_with(".commit.requested"),
+        Box::pin(async move {
+            let mut other = other_process(&other_dir).await;
+            let instant = other
+                .start_commit(WriteOperationType::Upsert)
+                .await
+                .unwrap();
+            // Kept, so the other instant's heartbeat keeps refreshing.
+            *slot.lock().unwrap() = Some((instant, other));
+        }),
+    );
+    set_store(&mut table, store.clone());
+    let error = table
+        .start_commit(WriteOperationType::Upsert)
+        .await
+        .unwrap_err();
+    assert!(!store.is_armed());
+    let (other_instant, _other) = other.lock().unwrap().take().unwrap();
+    assert!(
+        matches!(&error, CoreError::WriteConflict(message) if message.contains(&other_instant)),
+        "{error}"
+    );
+    let requested: Vec<String> = std::fs::read_dir(dir.path().join(".hoodie/timeline"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".commit.requested"))
+        .collect();
+    assert_eq!(requested, [format!("{other_instant}.commit.requested")]);
+    assert_eq!(
+        table.pending_commits().await.unwrap(),
+        [other_instant.as_str()]
+    );
+    assert_eq!(heartbeat_files(dir.path()), [other_instant.as_str()]);
+}
+
+/// A failed write found pending at the start, here another process's instant
+/// whose heartbeat expired, is neither rolled back nor taken for another
+/// writer: the start succeeds and leaves it for a write verb or a rollback.
+#[tokio::test]
+async fn test_start_commit_passes_over_a_failed_instant() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut table = create_table(dir.path(), false).await;
+    let crashed = other_process(dir.path())
+        .await
+        .start_commit(WriteOperationType::Upsert)
+        .await
+        .unwrap();
+    age_heartbeat(dir.path(), &crashed);
+    let instant = table
+        .start_commit(WriteOperationType::Upsert)
+        .await
+        .unwrap();
+    assert_eq!(
+        table.pending_commits().await.unwrap(),
+        [crashed.as_str(), instant.as_str()]
+    );
+    assert!(table.rollback(&crashed).await.unwrap());
+    let status = stage(&table, &instant, "sf", "group-0", &[("a", 1)]).await;
+    table
+        .commit(&instant, vec![status], &schema(), &CommitOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(rows(dir.path()).await, expected(&[("a", 1)]));
+}
+
+/// A clone that completes an open instant of the handle while `start_commit`
+/// is between its fencing files and its second timeline listing does not
+/// refuse the start: nothing is planned yet, so a completed write is not
+/// another writer to it.
+#[tokio::test]
+async fn test_start_commit_beside_a_clone_completing_an_instant() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut table = create_table(dir.path(), false).await;
+    let first = table
+        .start_commit(WriteOperationType::Upsert)
+        .await
+        .unwrap();
+    let status = stage(&table, &first, "sf", "group-0", &[("a", 1)]).await;
+    let mut clone = table.clone();
+    let (committed, timeline) = (first.clone(), dir.path().join(".hoodie/timeline"));
+    // The listing after the new instant's requested file is stored.
+    let fenced = move |prefix: &object_store::path::Path| {
+        prefix.as_ref().ends_with(".hoodie/timeline")
+            && std::fs::read_dir(&timeline)
+                .unwrap()
+                .filter(|entry| {
+                    let name = entry.as_ref().unwrap().file_name();
+                    name.to_string_lossy().ends_with(".commit.requested")
+                })
+                .count()
+                == 2
+    };
+    let store = BeforeRequestStore::before_list(
+        table.file_system_view.storage.object_store.clone(),
+        fenced,
+        Box::pin(async move {
+            clone
+                .commit(
+                    &committed,
+                    vec![status],
+                    &schema(),
+                    &CommitOptions::default(),
+                )
+                .await
+                .unwrap();
+        }),
+    );
+    set_store(&mut table, store.clone());
+    let second = table
+        .start_commit(WriteOperationType::Upsert)
+        .await
+        .unwrap();
+    assert!(!store.is_armed());
+    assert_eq!(completed_files(dir.path(), &first).len(), 1);
+    assert_eq!(table.pending_commits().await.unwrap(), [second.as_str()]);
+    assert_eq!(rows(dir.path()).await, expected(&[("a", 1)]));
+}
+
+/// A rollback plan that cannot be read fails the commit, rather than letting
+/// it complete under a rollback it could not see.
+#[tokio::test]
+async fn test_commit_refused_when_a_rollback_plan_cannot_be_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut table = create_table(dir.path(), false).await;
+    let inner = table.file_system_view.storage.object_store.clone();
+    let instant = table
+        .start_commit(WriteOperationType::Upsert)
+        .await
+        .unwrap();
+    let status = stage(&table, &instant, "sf", "group-0", &[("a", 1)]).await;
+    let faulty = FaultyPutStore::new(inner.clone(), PutFault::NotLanded, |path| {
+        path.as_ref().ends_with(".rollback.inflight")
+    });
+    set_store(&mut table, faulty);
+    table.rollback(&instant).await.unwrap_err();
+    set_store(
+        &mut table,
+        Arc::new(crate::storage::fault::GetFails(inner, |path| {
+            path.ends_with(".rollback.requested")
+        })),
+    );
+    let error = table
+        .commit(&instant, vec![status], &schema(), &CommitOptions::default())
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("get failed"), "{error}");
+    assert_eq!(completed_files(dir.path(), &instant), Vec::<String>::new());
+}
+
+/// A rollback plan stored while a recommit does its marker and metadata table
+/// work refuses the completion, and the instant's heartbeat stops, since the
+/// instant can no longer commit.
+#[tokio::test]
+async fn test_recommit_refused_by_a_rollback_planned_meanwhile() {
+    for metadata in [false, true] {
+        let ctx = format!("metadata table enabled: {metadata}");
+        let dir = tempfile::tempdir().unwrap();
+        let mut table = create_table(dir.path(), metadata).await;
+        let instant = table
+            .start_commit(WriteOperationType::Upsert)
+            .await
+            .unwrap();
+        let status = stage(&table, &instant, "sf", "group-0", &[("a", 1)]).await;
+        let (other_dir, target) = (dir.path().to_path_buf(), instant.clone());
+        let marker_dir = format!(".hoodie/.temp/{instant}");
+        let store = BeforeRequestStore::before_list(
+            table.file_system_view.storage.object_store.clone(),
+            move |prefix| prefix.as_ref().ends_with(&marker_dir),
+            Box::pin(async move {
+                let mut other = other_process(&other_dir).await;
+                let faulty = FaultyPutStore::new(
+                    other.file_system_view.storage.object_store.clone(),
+                    PutFault::NotLanded,
+                    |path| path.as_ref().ends_with(".rollback.inflight"),
+                );
+                set_store(&mut other, faulty);
+                other.rollback(&target).await.unwrap_err();
+            }),
+        );
+        set_store(&mut table, store.clone());
+        let error = table
+            .recommit(&instant, vec![status], &schema(), &CommitOptions::default())
+            .await
+            .unwrap_err();
+        assert!(!store.is_armed(), "{ctx}");
+        assert!(
+            error.to_string().contains("pending rollback"),
+            "{ctx}: {error}"
+        );
+        assert!(!table.heartbeats.runs_unscoped(&instant), "{ctx}");
+        assert_eq!(
+            completed_files(dir.path(), &instant),
+            Vec::<String>::new(),
+            "{ctx}"
+        );
+    }
 }

@@ -25,6 +25,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use futures::{StreamExt, TryStreamExt};
 
 use super::append::{generate_instant_time, is_layout_two, timeline_dir};
+use super::heartbeat::HeartbeatSettings;
 use super::markers;
 use super::rollback::{PendingInstant, timeline_listing};
 use super::{
@@ -99,7 +100,20 @@ fn ensure_supported(table: &Table) -> Result<()> {
 }
 
 /// Java `BaseHoodieWriteClient#startCommit` without its eager rollback: the
-/// caller may keep earlier instants open and complete them later.
+/// caller may keep earlier instants open and complete them later. The
+/// instant's heartbeat starts before its requested file, as under Java's LAZY
+/// failed-writes policy, and runs past this call until the instant is
+/// committed or rolled back.
+///
+/// Another writer is refused with the write verbs' start guard and
+/// post-fence check: a pending write with a live heartbeat fails the start,
+/// and so does another pending write found when the timeline is listed again
+/// once the fencing files are stored, which are then removed. Unlike a verb,
+/// the start rolls no failed write back, since a caller may start an instant
+/// before it recommits the ones it checkpointed: pending writes whose
+/// heartbeats were missing or expired at the start, and the other open
+/// instants of this handle, are not another writer. Nothing is planned yet,
+/// so writes completed meanwhile are not checked.
 pub(crate) async fn start_commit(table: &Table, operation: WriteOperationType) -> Result<String> {
     ensure_supported(table)?;
     if operation.is_replace() {
@@ -108,10 +122,60 @@ pub(crate) async fn start_commit(table: &Table, operation: WriteOperationType) -
             operation.as_ref()
         )));
     }
+    let settings = HeartbeatSettings::from_configs(&table.hudi_configs)?;
     let storage = table.file_system_view.storage.clone();
     let lock = super::lock::lock_provider_for(table);
-    let _locked = lock.lock().await?;
+    let locked = lock.lock().await?;
+    let listed = super::rollback::list_timeline(storage.as_ref(), &timeline_dir(table)).await?;
+    let failed = super::rollback::ensure_no_other_live_writer(table, listed).await?;
+    let fence = super::WriteFence::for_staged_commit(table, failed)?;
     let instant = generate_instant_time().await;
+    let mut started = AbandonOnDrop {
+        heartbeats: &table.heartbeats,
+        instant: Some(instant.clone()),
+    };
+    table
+        .heartbeats
+        .start(storage.clone(), &instant, settings, None)
+        .await?;
+    let fenced = match fence_commit(table, storage.as_ref(), &instant, operation).await {
+        Ok(()) => {
+            drop(locked);
+            fence.refuse_other_writer(&instant, Action::Commit).await
+        }
+        error => error,
+    };
+    started.instant = None;
+    if let Err(error) = fenced {
+        table.heartbeats.stop(&instant).await;
+        return Err(error);
+    }
+    Ok(instant)
+}
+
+/// Abandons the heartbeat of `instant` when dropped while still set, as when
+/// the caller drops [`start_commit`]'s future before it returns: nothing
+/// would stop that heartbeat, and its live file would refuse every writer.
+struct AbandonOnDrop<'a> {
+    heartbeats: &'a super::heartbeat::HeartbeatClient,
+    instant: Option<String>,
+}
+
+impl Drop for AbandonOnDrop<'_> {
+    fn drop(&mut self) {
+        if let Some(instant) = self.instant.take() {
+            self.heartbeats.abandon(&instant);
+        }
+    }
+}
+
+/// Store the requested and inflight files of the staged commit `instant`.
+async fn fence_commit(
+    table: &Table,
+    storage: &Storage,
+    instant: &str,
+    operation: WriteOperationType,
+) -> Result<()> {
     let timeline = timeline_dir(table);
     let requested = format!("{timeline}/{instant}.{}.requested", Action::Commit.as_ref());
     let inflight = format!("{timeline}/{instant}.inflight");
@@ -126,7 +190,7 @@ pub(crate) async fn start_commit(table: &Table, operation: WriteOperationType) -
         let _ = storage.delete_file(&requested).await;
         return Err(error.into());
     }
-    Ok(instant)
+    Ok(())
 }
 
 /// The state of a commit instant on the active timeline.
@@ -171,6 +235,36 @@ fn commit_state(files: &[FileMetadata], instant: &str) -> CommitState {
     }
 }
 
+/// [`ensure_inflight`], stopping the heartbeat of an instant that is no
+/// longer open: it guards nothing then.
+async fn ensure_open(table: &Table, state: &CommitState, instant: &str) -> Result<()> {
+    let checked = ensure_inflight(state, instant);
+    if checked.is_err() {
+        table.heartbeats.stop(instant).await;
+    }
+    checked
+}
+
+/// Refuse to commit `instant` when a pending rollback targets it: a rollback
+/// that failed partway may have deleted its files already, so the instant can
+/// never commit, and its heartbeat is stopped.
+async fn ensure_not_rolling_back(
+    table: &Table,
+    files: &[FileMetadata],
+    instant: &str,
+) -> Result<()> {
+    if super::rollback::pending_rollback_targets(table, timeline_listing(files))
+        .await?
+        .contains(instant)
+    {
+        table.heartbeats.stop(instant).await;
+        return Err(CoreError::Write(format!(
+            "cannot commit {instant}: a pending rollback targets it; complete it with rollback"
+        )));
+    }
+    Ok(())
+}
+
 fn ensure_inflight(state: &CommitState, instant: &str) -> Result<()> {
     match state {
         CommitState::Inflight => Ok(()),
@@ -212,6 +306,23 @@ pub(crate) async fn commit(
         .filter_map(|stat| stat.path.as_deref())
         .collect();
     let parallelism = write_task_parallelism(table);
+    if table.heartbeats.runs_scoped(instant) {
+        return Err(CoreError::WriteConflict(format!(
+            "cannot commit {instant}: a write on this table handle is still writing it"
+        )));
+    }
+    // A handle that did not start the instant, as after a restart, runs no
+    // heartbeat for it. Starting one before the timeline is listed keeps other
+    // writers from rolling the instant back from here on (Flink
+    // `restartHeartbeat` on recommit); a heartbeat already running is kept.
+    let settings = HeartbeatSettings::from_configs(&table.hudi_configs)?;
+    table
+        .heartbeats
+        .start(storage.clone(), instant, settings, None)
+        .await?;
+    // Before any side effect, as Java's `commitStats` checks it: another
+    // writer may already be rolling the instant back.
+    table.heartbeats.ensure_not_expired(instant)?;
     let bytes;
     let metadata_commit_fenced = {
         let lock = super::lock::lock_provider_for(table);
@@ -220,20 +331,15 @@ pub(crate) async fn commit(
         match commit_state(&files, instant) {
             CommitState::Completed(completion) if recommit => {
                 drop(locked);
-                markers::delete_marker_dir(storage.as_ref(), instant).await;
+                futures::join!(
+                    markers::delete_marker_dir(storage.as_ref(), instant),
+                    table.heartbeats.stop(instant)
+                );
                 return Ok(write_result(instant, completion, &stats));
             }
-            state => ensure_inflight(&state, instant)?,
+            state => ensure_open(table, &state, instant).await?,
         }
-        // A rollback that failed partway may have deleted the files already.
-        if super::rollback::pending_rollback_targets(table, timeline_listing(&files))
-            .await?
-            .contains(instant)
-        {
-            return Err(CoreError::Write(format!(
-                "cannot commit {instant}: a pending rollback targets it; complete it with rollback"
-            )));
-        }
+        ensure_not_rolling_back(table, &files, instant).await?;
         let operation = started_operation(table, instant).await?;
         bytes = commit_metadata_bytes_with_extra(
             table,
@@ -321,8 +427,17 @@ async fn started_operation(table: &Table, instant: &str) -> Result<WriteOperatio
 /// rollback instant. A rollback that a crash left pending on `instant` is
 /// resumed. Under the table lock, so a commit of the same instant on this
 /// process cannot interleave; the lock is in-process, so the writer that
-/// started the instant must have stopped.
+/// started the instant must have stopped. The heartbeat is not read, as in
+/// Java, except that an instant a write verb of this handle, or of a clone,
+/// is still writing is refused. The heartbeat this handle keeps open for
+/// `instant` is stopped first, and the rollback deletes the heartbeat file.
 pub(crate) async fn rollback(table: &Table, instant: &str) -> Result<bool> {
+    if table.heartbeats.runs_scoped(instant) {
+        return Err(CoreError::WriteConflict(format!(
+            "cannot roll back {instant}: a write on this table handle is still writing it"
+        )));
+    }
+    table.heartbeats.stop(instant).await;
     let lock = super::lock::lock_provider_for(table);
     let _locked = lock.lock().await?;
     let files = timeline_files(table).await?;
@@ -352,9 +467,11 @@ async fn rollback_and_fence_metadata_commit(table: &Table, instant: &str) -> Res
 }
 
 /// Checks run under the table lock before a staged commit completes: the
-/// instant is still inflight, and every file group it writes is still at the
-/// base file it was merged from and not retired by a completed replacecommit,
-/// a narrower check than Java's OCC conflict resolution. A partition with no
+/// instant is still inflight, no pending rollback targets it (one may have
+/// been stored since the commit first checked), and every file group it
+/// writes is still at the base file it was merged from and not retired by a
+/// completed replacecommit, a narrower check than Java's OCC conflict
+/// resolution. A partition with no
 /// merge is checked through `committed_file_ids`. On a refusal of an
 /// instant that has not completed, what this commit wrote to the metadata
 /// table is rolled back.
@@ -366,8 +483,11 @@ pub(crate) async fn ensure_committable(
     let storage = table.file_system_view.storage.as_ref();
     let files = timeline_files(table).await?;
     let state = commit_state(&files, instant);
-    let checked = match ensure_inflight(&state, instant) {
-        Ok(()) => ensure_no_conflict(table, &files, instant, stats).await,
+    let checked = match ensure_open(table, &state, instant).await {
+        Ok(()) => match ensure_not_rolling_back(table, &files, instant).await {
+            Ok(()) => ensure_no_conflict(table, &files, instant, stats).await,
+            error => error,
+        },
         error => error,
     };
     if checked.is_err()

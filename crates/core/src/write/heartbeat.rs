@@ -234,6 +234,25 @@ impl HeartbeatClient {
         Ok(())
     }
 
+    /// Whether this handle runs the heartbeat of `instant` outside any write
+    /// verb, as for an instant started with `Table::start_commit`.
+    pub(crate) fn runs_unscoped(&self, instant: &str) -> bool {
+        self.runs(instant, false)
+    }
+
+    /// Whether a write verb running on this handle, or a clone of it, runs
+    /// the heartbeat of `instant`.
+    pub(crate) fn runs_scoped(&self, instant: &str) -> bool {
+        self.runs(instant, true)
+    }
+
+    fn runs(&self, instant: &str, scoped: bool) -> bool {
+        locked(&self.state)
+            .running
+            .get(instant)
+            .is_some_and(|heartbeat| heartbeat.scope.is_some() == scoped)
+    }
+
     /// Stop refreshing the heartbeat of `instant` and delete it (Java `stop`).
     /// A refresh under way is awaited first, so it cannot store the heartbeat
     /// again after the delete. A failed delete is logged: the heartbeat then
@@ -263,7 +282,17 @@ impl HeartbeatClient {
     /// are gone this handle reads them as expired; without a runtime to
     /// delete them on, they expire on their own.
     pub(crate) fn abandon_started_in(&self, scope: &Weak<()>) {
-        let abandoned = self.take_started_in(scope);
+        self.abandon_all(self.take_started_in(scope));
+    }
+
+    /// [`Self::abandon_started_in`] for the heartbeat of `instant`, whose
+    /// start was dropped before it finished.
+    pub(crate) fn abandon(&self, instant: &str) {
+        let taken = locked(&self.state).running.remove_entry(instant);
+        self.abandon_all(taken.into_iter().collect());
+    }
+
+    fn abandon_all(&self, abandoned: Vec<(String, Heartbeat)>) {
         if abandoned.is_empty() {
             return;
         }
