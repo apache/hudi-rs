@@ -318,7 +318,11 @@ impl TableBuilder {
 /// Also supports standard cloud storage env vars like `AWS_ACCESS_KEY_ID`, `GOOGLE_APPLICATION_CREDENTIALS`, `AZURE_STORAGE_ACCOUNT_KEY`, etc.
 ///
 /// [note] All keys will be converted to lowercase.
-pub(crate) fn resolve_storage_env_vars(storage_options: &mut HashMap<String, String>) {
+///
+/// A [`Table`](crate::table::Table) resolves its storage options this way, so
+/// a caller that builds a store from storage options it was given calls this to
+/// get the store the table would build.
+pub fn resolve_storage_env_vars(storage_options: &mut HashMap<String, String>) {
     for (env_key, env_value) in std::env::vars() {
         let lower_option_key = if let Some(stripped) = env_key.strip_prefix("HOODIE_ENV_") {
             Some(stripped.replace("_DOT_", ".").to_ascii_lowercase())
