@@ -364,7 +364,7 @@ async fn search_slices(scan: Arc<Scan>, slices: Vec<SliceStreamFuture>) -> Resul
         .buffered(SLICES_IN_FLIGHT);
     let mut top = scan.no_rows();
     while let Some(partial) = per_slice.try_next().await? {
-        top = merge_in_read_order(top, partial).await?;
+        top = merge_in_read_order(&scan, top, partial).await?;
     }
     Ok(top)
 }
@@ -381,22 +381,32 @@ async fn search_slice(scan: Arc<Scan>, slice: SliceStreamFuture) -> Result<Vec<T
         .try_buffered(cpu_job_slots());
     let mut top = scan.no_rows();
     while let Some(partial) = partials.try_next().await? {
-        top = merge_in_read_order(top, partial).await?;
+        top = merge_in_read_order(&scan, top, partial).await?;
     }
     Ok(top)
 }
 
-/// Merge `partial`, whose rows follow `top`'s in read order, into `top` as a CPU job.
-async fn merge_in_read_order(top: Vec<TopK>, partial: Vec<TopK>) -> Result<Vec<TopK>> {
-    one_cpu_job(move || {
+/// Merge `partial`, whose rows follow `top`'s in read order, into `top`: on the calling task
+/// when [`Scan::merges_on_task`] says so, as a CPU job otherwise.
+async fn merge_in_read_order(scan: &Scan, top: Vec<TopK>, partial: Vec<TopK>) -> Result<Vec<TopK>> {
+    let on_task = scan.merges_on_task(&top, &partial);
+    let merge = move || {
         let mut top = top;
         for (top, partial) in top.iter_mut().zip(partial) {
             top.merge(partial)?;
         }
         Ok(top)
-    })
-    .await
+    };
+    if on_task {
+        merge()
+    } else {
+        one_cpu_job(merge).await
+    }
 }
+
+/// The most bytes of kept rows a single-query scan merges on its own task: a merge copies
+/// the rows it keeps, and a copy this small takes less time than a CPU job's hand-off.
+const MERGE_ON_TASK_MAX_BYTES: usize = 256 * 1024;
 
 struct Corpus {
     column: String,
@@ -491,6 +501,21 @@ impl Scan {
         self.queries.iter().map(|_| TopK::new(self.k)).collect()
     }
 
+    /// Whether `partial` is merged into `top` on the calling task rather than as a CPU job.
+    /// A scan merges once per batch; for a single query whose two results hold at most
+    /// [`MERGE_ON_TASK_MAX_BYTES`], the merge is less work than handing it to a CPU job.
+    /// With several queries a merge is one per query and stays a CPU job, as does one whose
+    /// rows carry more bytes, such as wide payload columns.
+    fn merges_on_task(&self, top: &[TopK], partial: &[TopK]) -> bool {
+        self.queries.len() == 1
+            && top
+                .iter()
+                .chain(partial)
+                .map(TopK::memory_size)
+                .sum::<usize>()
+                <= MERGE_ON_TASK_MAX_BYTES
+    }
+
     /// The nearest rows of `batch` to each query. One query's distances are alive at a
     /// time; cosine norms of the rows are computed once for several queries.
     fn search(&self, batch: &RecordBatch) -> Result<Vec<TopK>> {
@@ -554,6 +579,77 @@ mod tests {
     use futures::FutureExt;
 
     use super::*;
+
+    fn scan(queries: usize, k: usize) -> Scan {
+        Scan {
+            column: "v".into(),
+            metric: DistanceMetric::L2,
+            max_distance: None,
+            k,
+            queries: (0..queries).map(|_| Query::new(vec![1.0])).collect(),
+        }
+    }
+
+    fn ids(top: TopK) -> Vec<String> {
+        let corpus = Arc::new(Schema::new(vec![Field::new("id", DataType::Utf8, false)]));
+        let result = top
+            .into_batch(&corpus, output_schema(&corpus, &[]), &[])
+            .unwrap();
+        // An id padded to widen its row is named by its first character.
+        result
+            .column(0)
+            .as_string::<i32>()
+            .iter()
+            .flatten()
+            .map(|id| id[..1].to_string())
+            .collect()
+    }
+
+    /// One row whose id is `id` followed by `pad` bytes.
+    fn padded_row(id: &str, pad: usize) -> RecordBatch {
+        one_row(&format!("{id}{}", "x".repeat(pad)))
+    }
+
+    fn kept(rows: &RecordBatch) -> TopK {
+        let mut top = TopK::new(10);
+        top.offer(rows, &[Some(0.0)], None).unwrap();
+        top
+    }
+
+    /// A single query merges on the slice's task while both results stay within the byte
+    /// bound; more queries, or a result past the bound, merge as CPU jobs.
+    #[test]
+    fn test_only_a_single_query_with_small_results_merges_on_task() {
+        let small = [kept(&one_row("a"))];
+        let wide = [kept(&padded_row("a", MERGE_ON_TASK_MAX_BYTES))];
+        assert!(scan(1, 10).merges_on_task(&small, &small));
+        assert!(!scan(1, 10).merges_on_task(&small, &wide));
+        assert!(!scan(1, 10).merges_on_task(&wide, &small));
+        assert!(!scan(2, 10).merges_on_task(&small, &small));
+    }
+
+    /// A slice's batches merge in read order, on the slice's task or as CPU jobs: rows at
+    /// equal distance in later batches lose the tie.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_a_slice_merges_its_batches_in_read_order() {
+        for (queries, pad) in [(1, 0), (2, 0), (1, MERGE_ON_TASK_MAX_BYTES / 2)] {
+            let slice: SliceStreamFuture = async move {
+                let batches = ["a", "b", "c"].map(|id| Ok(padded_row(id, pad)));
+                Ok(futures::stream::iter(batches).boxed())
+            }
+            .boxed();
+            let scan = Arc::new(scan(queries, 2));
+            let top = search_slice(scan, slice).await.unwrap();
+            assert_eq!(top.len(), queries);
+            for top in top {
+                assert_eq!(
+                    ids(top),
+                    ["a", "b"],
+                    "{queries} queries, rows padded by {pad}"
+                );
+            }
+        }
+    }
 
     fn one_row(id: &str) -> RecordBatch {
         let item = Arc::new(Field::new("element", DataType::Float32, false));

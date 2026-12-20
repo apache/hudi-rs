@@ -61,6 +61,14 @@ impl TopK {
         self.distances.len()
     }
 
+    /// The bytes the kept rows and their distances hold.
+    pub(super) fn memory_size(&self) -> usize {
+        self.rows
+            .as_ref()
+            .map_or(0, RecordBatch::get_array_memory_size)
+            + self.distances.len() * std::mem::size_of::<f64>()
+    }
+
     /// Keep the rows of `batch` that are among the `k` nearest so far. `distances` holds
     /// each row's distance, `None` for a null vector.
     pub(super) fn offer(
