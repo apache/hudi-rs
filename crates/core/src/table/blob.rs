@@ -127,6 +127,8 @@ pub(crate) async fn read_blob(storage: &Storage, blobs: &dyn Array) -> Result<La
 
     let mut files: Vec<FileRead> = Vec::new();
     let mut file_index: HashMap<Url, usize> = HashMap::new();
+    // The rows of one file repeat its path, so each distinct path is resolved once.
+    let mut path_index: HashMap<&str, usize> = HashMap::new();
     let mut stores: HashMap<String, Arc<dyn ObjectStore>> = HashMap::new();
     let mut sources = Vec::with_capacity(column.len());
     for row in 0..column.len() {
@@ -155,20 +157,28 @@ pub(crate) async fn read_blob(storage: &Storage, blobs: &dyn Array) -> Result<La
                 }
                 let path = paths.value(row);
                 let range = blob_range(path, offsets, lengths, row)?;
-                let url = resolve_blob_url(&storage.base_url, path)?;
-                let index = match file_index.get(&url) {
+                let index = match path_index.get(path) {
                     Some(&index) => index,
                     None => {
-                        let (store, path) = storage.object_store_for(&url, &mut stores)?;
-                        files.push(FileRead {
-                            url: url.clone(),
-                            store,
-                            path,
-                            whole: false,
-                            ranges: BTreeSet::new(),
-                        });
-                        file_index.insert(url, files.len() - 1);
-                        files.len() - 1
+                        let url = resolve_blob_url(&storage.base_url, path)?;
+                        let index = match file_index.get(&url) {
+                            Some(&index) => index,
+                            None => {
+                                let (store, object) =
+                                    storage.object_store_for(&url, &mut stores)?;
+                                files.push(FileRead {
+                                    url: url.clone(),
+                                    store,
+                                    path: object,
+                                    whole: false,
+                                    ranges: BTreeSet::new(),
+                                });
+                                file_index.insert(url, files.len() - 1);
+                                files.len() - 1
+                            }
+                        };
+                        path_index.insert(path, index);
+                        index
                     }
                 };
                 match &range {
@@ -265,6 +275,8 @@ fn blob_range(
 /// literally, `%`, `?` and `#` included. A leading `/` resolves on the table's
 /// storage, where Java uses the Hadoop default file system.
 fn resolve_blob_url(base_url: &Url, path: &str) -> Result<Url> {
+    #[cfg(test)]
+    tests::RESOLVED.with(|n| n.set(n.get() + 1));
     let invalid =
         |reason: &str| CoreError::InvalidValue(format!("Blob reference '{path}' {reason}"));
     let (mut url, rest, relative) = match split_uri(path)? {
@@ -440,6 +452,11 @@ mod tests {
     use arrow_schema::Field;
     use object_store::memory::InMemory;
 
+    thread_local! {
+        /// Calls of [`resolve_blob_url`] on this thread.
+        pub(super) static RESOLVED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
     #[test]
     fn resolves_relative_absolute_and_qualified_paths() {
         let base = Url::parse("s3://bucket/warehouse/t1").unwrap();
@@ -601,6 +618,29 @@ mod tests {
             .unwrap();
         assert_eq!(empty.value(0), b"");
         assert_eq!(counts.gets(), 0);
+    }
+
+    #[tokio::test]
+    async fn resolves_each_distinct_path_once() {
+        let (storage, counts) = memory_storage().await;
+        let column = references(&[
+            ("f.bin", 0, 10),
+            ("f.bin", 10, 10),
+            ("./f.bin", 20, 10),
+            ("f.bin", 30, 10),
+        ]);
+        RESOLVED.with(|n| n.set(0));
+        let bytes = read_blob(&storage, &column).await.unwrap();
+        assert_eq!(
+            RESOLVED.with(|n| n.get()),
+            2,
+            "one resolution per distinct path"
+        );
+        let actual: Vec<Vec<u8>> = bytes.iter().map(|b| b.unwrap().to_vec()).collect();
+        let expected: Vec<Vec<u8>> = (0..4).map(|i| (i * 10..i * 10 + 10).collect()).collect();
+        assert_eq!(actual, expected);
+        // Both spellings name one file, read with one request.
+        assert_eq!(counts.gets(), 1);
     }
 
     #[tokio::test]
