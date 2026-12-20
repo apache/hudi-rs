@@ -505,7 +505,10 @@ class HudiTable:
         ``reference.external_path``, or the whole file when both are null.
         A path with a URI scheme is read as given, one starting with ``/``
         from the table's storage, and any other path relative to the table
-        base path, which it must not leave.
+        base path, which it must not leave. A column of one chunk without
+        ``OUT_OF_LINE`` rows returns its ``data`` bytes in the column's own
+        buffer, so the result, and any slice of it, keeps that whole buffer
+        alive.
 
         Args:
             blobs: A BLOB column as this table reads it.

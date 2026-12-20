@@ -25,6 +25,8 @@
 //! Parquet blocks. The expected values are the writer's inputs in the fixture's
 //! `generate.py`.
 
+use std::sync::Arc;
+
 use arrow::compute::concat_batches;
 use arrow_array::cast::AsArray;
 use arrow_array::{Array, RecordBatch, StructArray};
@@ -108,13 +110,8 @@ fn blobs(column: &StructArray) -> Vec<Option<Blob>> {
         .collect()
 }
 
-async fn read_sorted(table: &Table, columns: &[&str]) -> RecordBatch {
-    let mut projection = vec!["id"];
-    projection.extend_from_slice(columns);
-    let batches = table
-        .read(&ReadOptions::new().with_projection(projection))
-        .await
-        .unwrap();
+async fn read_sorted_with(table: &Table, options: &ReadOptions) -> RecordBatch {
+    let batches = table.read(options).await.unwrap();
     let batch = concat_batches(&batches[0].schema(), &batches).unwrap();
     let ids = arrow::compute::sort_to_indices(batch.column(0), None, None).unwrap();
     let columns = batch
@@ -123,6 +120,12 @@ async fn read_sorted(table: &Table, columns: &[&str]) -> RecordBatch {
         .map(|c| arrow::compute::take(c, &ids, None).unwrap())
         .collect();
     RecordBatch::try_new(batch.schema(), columns).unwrap()
+}
+
+async fn read_sorted(table: &Table, columns: &[&str]) -> RecordBatch {
+    let mut projection = vec!["id"];
+    projection.extend_from_slice(columns);
+    read_sorted_with(table, &ReadOptions::new().with_projection(projection)).await
 }
 
 fn ids(batch: &RecordBatch) -> Vec<String> {
@@ -293,6 +296,83 @@ async fn test_spark_blob_tables_read_blob_bytes() {
         let actual: Vec<_> = bytes.iter().map(|b| b.map(<[u8]>::to_vec)).collect();
         assert_eq!(actual, expected, "{name}");
     }
+}
+
+/// A read of only in-line and null blobs returns their bytes in the buffer the read
+/// decoded them into, not in a copy.
+#[tokio::test]
+async fn test_read_blob_of_inline_rows_shares_the_read_buffer() {
+    let table = Table::new(blob_table_path("blob_cow").to_str().unwrap())
+        .await
+        .unwrap();
+    let options = ReadOptions::new()
+        .with_filters([("id", "IN", "k1,k2,k6")])
+        .unwrap()
+        .with_projection(["id", "payload"]);
+    let batches = table.read(&options).await.unwrap();
+    assert_eq!(batches.len(), 1);
+    let payload = batches[0].column_by_name("payload").unwrap();
+    let bytes = table.read_blob(payload).await.unwrap();
+    let data = payload
+        .as_struct()
+        .column_by_name("data")
+        .unwrap()
+        .to_data();
+    assert_eq!(bytes.values().as_ptr(), data.buffers()[1].as_ptr());
+    let mut actual: Vec<_> = ids(&batches[0])
+        .into_iter()
+        .zip(bytes.iter().map(|b| b.map(<[u8]>::to_vec)))
+        .collect();
+    actual.sort();
+    assert_eq!(
+        actual,
+        vec![
+            ("k1".to_string(), Some(b"hello".to_vec())),
+            ("k2".to_string(), Some(vec![])),
+            ("k6".to_string(), None),
+        ]
+    );
+}
+
+/// A sliced column, and a null row whose `data` is set, read the same way: the
+/// slice's rows from the shared buffer, and the null row as null.
+#[tokio::test]
+async fn test_read_blob_of_inline_rows_honours_offset_and_struct_nulls() {
+    use arrow_array::{BinaryArray, StringArray};
+    let table = Table::new(blob_table_path("blob_cow").to_str().unwrap())
+        .await
+        .unwrap();
+    let options = ReadOptions::new()
+        .with_filters([("id", "IN", "k1,k2,k6")])
+        .unwrap()
+        .with_projection(["id", "payload"]);
+    let batch = read_sorted_with(&table, &options).await;
+    let payload = batch.column_by_name("payload").unwrap().slice(1, 2);
+    let bytes = table.read_blob(&payload).await.unwrap();
+    let data = payload
+        .as_struct()
+        .column_by_name("data")
+        .unwrap()
+        .to_data();
+    assert_eq!(bytes.values().as_ptr(), data.buffers()[1].as_ptr());
+    let actual: Vec<_> = bytes.iter().map(|b| b.map(<[u8]>::to_vec)).collect();
+    assert_eq!(actual, vec![Some(vec![]), None]);
+
+    let blob = payload.as_struct();
+    let column = StructArray::new(
+        blob.fields().clone(),
+        vec![
+            Arc::new(StringArray::from(vec!["INLINE", "INLINE"])),
+            Arc::new(BinaryArray::from(vec![b"x".as_ref(), b"y".as_ref()])),
+            arrow_array::new_null_array(blob.column(2).data_type(), 2),
+        ],
+        Some(vec![true, false].into()),
+    );
+    let bytes = table.read_blob(&column).await.unwrap();
+    let data = column.column(1).to_data();
+    assert_eq!(bytes.values().as_ptr(), data.buffers()[1].as_ptr());
+    let actual: Vec<_> = bytes.iter().map(|b| b.map(<[u8]>::to_vec)).collect();
+    assert_eq!(actual, vec![Some(b"x".to_vec()), None]);
 }
 
 #[tokio::test]

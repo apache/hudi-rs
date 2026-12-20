@@ -60,6 +60,32 @@ def test_blob_column_is_tagged_and_its_bytes_are_read(blob_mor_table):
     assert blob_mor_table.read_blob(payload.combine_chunks()) == blobs
 
 
+def test_read_blob_of_inline_rows_shares_the_read_buffer(tmp_path):
+    fixtures = Path(__file__).resolve().parents[2] / "crates/test/data/blob"
+    with ZipFile(fixtures / "blob_cow.zip") as archive:
+        archive.extractall(tmp_path)
+    table = HudiTable(str(tmp_path / "blob_cow"))
+    options = HudiReadOptions(
+        filters=[("id", "IN", "k1,k2,k6")], projection=["id", "payload"]
+    )
+    result = pa.Table.from_batches(table.read(options)).sort_by("id")
+    payload = result.column("payload")
+    assert payload.num_chunks == 1
+    blobs = table.read_blob(payload)
+    assert blobs.to_pylist() == [b"hello", b"", None]
+    data = payload.chunk(0).field("data")
+    assert blobs.buffers()[2].address == data.buffers()[2].address
+
+    # A sliced column reads its own rows, from a combined copy.
+    assert table.read_blob(payload.slice(1)).to_pylist() == [b"", None]
+
+    # Several chunks are combined into one column first.
+    chunk = payload.chunk(0)
+    chunked = pa.chunked_array([chunk.slice(0, 1), chunk.slice(1)])
+    assert chunked.num_chunks == 2
+    assert table.read_blob(chunked).to_pylist() == [b"hello", b"", None]
+
+
 def test_read_blob_rejects_a_column_that_is_not_a_blob(blob_mor_table):
     with pytest.raises(HudiCoreError, match="read_blob expects a BLOB column"):
         blob_mor_table.read_blob(pa.array(["x"]))

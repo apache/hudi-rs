@@ -26,6 +26,7 @@ use arrow_array::builder::LargeBinaryBuilder;
 use arrow_array::cast::AsArray;
 use arrow_array::types::Int64Type;
 use arrow_array::{Array, ArrayRef, Int64Array, LargeBinaryArray};
+use arrow_buffer::NullBuffer;
 use arrow_cast::{CastOptions, cast_with_options};
 use arrow_schema::DataType;
 use bytes::Bytes;
@@ -59,7 +60,9 @@ impl Table {
     /// read once for its whole-file rows, or with one request per run of ranges at
     /// most 4 KiB apart, and a file outside the table's storage is read with the
     /// table's storage options. Unlike Java Hudi, overlapping ranges are read rather
-    /// than refused.
+    /// than refused. A column without `OUT_OF_LINE` rows returns its `data` values
+    /// in the column's own buffer, without copying them, so the result, and any
+    /// slice of it, keeps that whole buffer alive.
     ///
     /// # Errors
     ///
@@ -187,6 +190,14 @@ pub(crate) async fn read_blob(storage: &Storage, blobs: &dyn Array) -> Result<La
         }
     }
 
+    if files.is_empty() {
+        let nulls = NullBuffer::union(column.nulls(), data.nulls());
+        return Ok(LargeBinaryArray::new(
+            data.offsets().clone(),
+            data.values().clone(),
+            nulls,
+        ));
+    }
     let fetched = fetch(&files).await?;
     let mut values: Vec<Option<Bytes>> = Vec::with_capacity(sources.len());
     for (row, source) in sources.iter().enumerate() {
