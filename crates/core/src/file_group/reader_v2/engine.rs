@@ -617,9 +617,10 @@ impl HoodieFileGroupReader {
         let base = if self.input_split.has_log_files() {
             None
         } else {
+            let prefetched = self.prefetched_base_footer.take();
             Some(profile_once!(
                 self.read_stats.base_read_us,
-                self.base_file_source().await
+                self.open_base_source(prefetched, true).await
             )?)
         };
         let batch = self
@@ -885,7 +886,7 @@ impl HoodieFileGroupReader {
         let joined = if opens_with_scan {
             let open = async {
                 let start = std::time::Instant::now();
-                let opened = self.open_base_source(prefetched).await?;
+                let opened = self.open_base_source(prefetched, false).await?;
                 Ok((opened, start.elapsed().as_micros() as u64))
             };
             futures::try_join!(scan, open).map(|(scanned, opened)| (scanned, None, Some(opened)))
@@ -1148,12 +1149,21 @@ impl HoodieFileGroupReader {
     /// Mirrors Java's `HoodieFileGroupReader.makeBaseFileIterator()`.
     async fn base_file_source(&mut self) -> Result<BaseSource> {
         let prefetched = self.prefetched_base_footer.take();
-        self.open_base_source(prefetched).await
+        self.open_base_source(prefetched, false).await
     }
 
     /// [`Self::base_file_source`] with the footer prefetch, if any, already
     /// taken, so the open can run while the log scan holds the read stats.
-    async fn open_base_source(&self, prefetched: Option<BaseFooter>) -> Result<BaseSource> {
+    ///
+    /// With `whole_row_groups`, for an eager read that nothing merges with, an
+    /// unfiltered parquet read decodes a row group per batch, since the batches
+    /// are joined into one anyway. A filtered read keeps `base_batch_rows`:
+    /// parquet widens a row selection to batch boundaries.
+    async fn open_base_source(
+        &self,
+        prefetched: Option<BaseFooter>,
+        whole_row_groups: bool,
+    ) -> Result<BaseSource> {
         let Some(path) = self.input_split.base_file_path.clone() else {
             // Log-only file group — empty base. Use the required_schema
             // as the reported schema when available; otherwise an empty
@@ -1412,6 +1422,12 @@ impl HoodieFileGroupReader {
                 // The filter builder resolves predicate columns by name and returns
                 // None when any referenced column is absent — safe even for
                 // evolved/added cols.
+                let unfiltered =
+                    row_filter.is_none() && row_group_selector.is_none() && key_predicate.is_none();
+                let batch_rows = match schemas.max_row_group_rows {
+                    Some(rows) if whole_row_groups && unfiltered => rows.max(1),
+                    _ => batch_rows,
+                };
                 Ok(
                     base_read_options(row_filter, row_group_selector, key_predicate, use_position)
                         .with_batch_size(batch_rows)
@@ -3094,6 +3110,70 @@ mod tests {
             "the fixture must span several row groups for this test to mean anything, got {chunks}"
         );
         assert_eq!(got, ids, "the streamed read must return every row too");
+    }
+
+    /// An eager, unfiltered read of a log-free base file decodes one batch per row group,
+    /// with buffers sized to the largest row group rather than to the file. A filtered one
+    /// keeps merge-sized chunks.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn eager_base_source_decodes_a_row_group_per_batch_unless_filtered() {
+        use arrow_array::cast::AsArray;
+        use arrow_array::types::Int32Type;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+            "id",
+            arrow_schema::DataType::Int32,
+            false,
+        )]));
+        let ids: Vec<i32> = (0..2500).collect();
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(arrow_array::Int32Array::from(ids.clone()))],
+        )
+        .unwrap();
+        let base_name = "groups.parquet";
+        let group_rows = MERGE_CHUNK_ROWS + 176;
+        write_parquet_file_in_row_groups(tmp.path(), base_name, &batch, group_rows);
+        let drain = |source: BaseSource| async move {
+            source
+                .batches
+                .map(|b| b.unwrap())
+                .collect::<Vec<RecordBatch>>()
+                .await
+        };
+
+        let eager = test_file_group_reader_for_base_file(tmp.path(), base_name, schema.clone())
+            .await
+            .open_base_source(None, true)
+            .await
+            .unwrap();
+        let batches = drain(eager).await;
+        let sizes: Vec<usize> = batches.iter().map(RecordBatch::num_rows).collect();
+        assert_eq!(sizes, [group_rows, group_rows, 2500 - 2 * group_rows]);
+        let mut got: Vec<i32> = Vec::new();
+        for batch in &batches {
+            let values = batch.column(0).as_primitive::<Int32Type>().values();
+            assert!(
+                values.inner().capacity() < 2 * group_rows * 4,
+                "{}",
+                values.inner().capacity()
+            );
+            got.extend(values.iter());
+        }
+        assert_eq!(got, ids);
+
+        let mut filtered =
+            test_file_group_reader_for_base_file(tmp.path(), base_name, schema.clone()).await;
+        let mut context = (*filtered.reader_context).clone();
+        context.row_filter_builder = Some(make_row_filter_builder());
+        filtered.reader_context = Arc::new(context);
+        let batches = drain(filtered.open_base_source(None, true).await.unwrap()).await;
+        assert!(batches.iter().all(|b| b.num_rows() <= MERGE_CHUNK_ROWS));
+        assert_eq!(
+            batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+            ids.len()
+        );
     }
 
     /// The streaming path must return exactly what the single-batch one does.

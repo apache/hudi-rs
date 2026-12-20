@@ -258,6 +258,8 @@ pub struct FooterSchemas {
     /// conversion of the file's own parquet schema, without the embedded Arrow
     /// schema.
     pub file: arrow_schema::SchemaRef,
+    /// The most rows a row group of the file holds, for a format with row groups.
+    pub max_row_group_rows: Option<usize>,
 }
 
 /// Decides a read's options once the file's schema is known; see
@@ -344,6 +346,7 @@ pub trait BaseFileReader: Send + Sync {
             let mut options = choose(&FooterSchemas {
                 stream: schema.clone(),
                 file: schema,
+                max_row_group_rows: None,
             })?;
             options.known_file_size = open_options.known_file_size;
             options.row_index_column = open_options.row_index_column;
