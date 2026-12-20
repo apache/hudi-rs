@@ -121,6 +121,11 @@ pub enum CoreError {
     #[error("Write error: {0}")]
     Write(String),
 
+    /// A write overlapped another writer's write on the same table and was not committed (Java
+    /// `HoodieWriteConflictException`). The table supports one writer at a time.
+    #[error("Write conflict: {0}")]
+    WriteConflict(String),
+
     /// Bytes expected to be UTF-8 were not.
     #[error(transparent)]
     Utf8Error(#[from] std::str::Utf8Error),

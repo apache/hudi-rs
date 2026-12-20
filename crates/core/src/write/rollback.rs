@@ -25,6 +25,10 @@
 //! instant's fencing files are deleted, the rollback completes, and the
 //! marker dir is cleaned up. A rollback interrupted after its plan was
 //! persisted is resumed from that plan.
+//!
+//! A pending instant whose heartbeat is live belongs to a write still running
+//! in another handle or process. Nothing is rolled back then, and the write
+//! that found it is refused.
 
 use std::collections::HashMap;
 
@@ -38,6 +42,7 @@ use crate::storage::Storage;
 use crate::storage::file_metadata::FileMetadata;
 use crate::table::Table;
 use crate::write::append::{generate_instant_time, timeline_dir};
+use crate::write::heartbeat::{HeartbeatSettings, heartbeat_age, heartbeat_path};
 use crate::write::markers::{delete_marker_dir, parse_marker_name, read_markers};
 
 const METADATA_BASE: &str = ".hoodie/metadata";
@@ -92,7 +97,10 @@ impl PendingKind {
 
 /// Roll back all pending data instants (Java `rollbackFailedWrites`, EAGER).
 ///
-/// Single-writer: any pending instant belongs to a crashed previous write.
+/// Single-writer: a pending instant whose heartbeat is missing or expired
+/// belongs to a failed write and is rolled back. One whose heartbeat is live
+/// belongs to a write still running, and fails the call with
+/// [`CoreError::WriteConflict`] before anything is rolled back.
 /// A rollback left pending by a crash is resumed on its own instant and plan
 /// (Java `getPendingRollbackInfos`), whether its target is still pending or
 /// already gone; MDT-internal instants are never targets.
@@ -179,6 +187,9 @@ async fn rollback_pending_instants(
         }
         resumable.entry(target.commit_time).or_insert(rollback);
     }
+    if kind == PendingKind::DataWrite {
+        pending = failed_writes(table, storage.as_ref(), &timeline, pending, &resumable).await?;
+    }
     let mut targets: Vec<(String, Option<PendingInstant>)> = pending
         .into_iter()
         .map(|instant| (instant.timestamp.clone(), Some(instant)))
@@ -205,6 +216,62 @@ async fn rollback_pending_instants(
         .await?;
     }
     Ok(rolled_back)
+}
+
+/// The pending data writes among `pending` that failed, judged by their
+/// heartbeats (Java `getInstantsToRollbackForLazyCleanPolicy`). A target of a
+/// rollback being resumed was judged before. One whose heartbeat is live is a
+/// write still running, and refuses the write that found it. The others are
+/// checked against a fresh listing, since a write that completed after
+/// `pending` was listed has deleted its heartbeat by now.
+async fn failed_writes(
+    table: &Table,
+    storage: &Storage,
+    timeline_dir: &str,
+    pending: Vec<PendingInstant>,
+    resumable: &HashMap<String, PendingRollback>,
+) -> Result<Vec<PendingInstant>> {
+    let candidates: Vec<&PendingInstant> = pending
+        .iter()
+        .filter(|instant| !resumable.contains_key(&instant.timestamp))
+        .collect();
+    if candidates.is_empty() {
+        return Ok(pending);
+    }
+    let expiry = HeartbeatSettings::from_configs(&table.hudi_configs)?.expiry();
+    let ages = futures::future::try_join_all(candidates.iter().map(|instant| async {
+        if table.heartbeats.take_abandoned(&instant.timestamp) {
+            return Ok(None);
+        }
+        heartbeat_age(storage, &instant.timestamp).await
+    }))
+    .await?;
+    if let Some((instant, age)) = candidates
+        .iter()
+        .zip(&ages)
+        .find_map(|(instant, age)| age.filter(|age| *age <= expiry).map(|age| (instant, age)))
+    {
+        return Err(CoreError::WriteConflict(format!(
+            "{} {} is pending and its heartbeat is live, last stored {} ms ago (it expires \
+             after {} ms): another writer is writing to the table",
+            instant.action,
+            instant.timestamp,
+            age.as_millis(),
+            expiry.as_millis()
+        )));
+    }
+    let still_pending: std::collections::HashSet<String> = list_timeline(storage, timeline_dir)
+        .await?
+        .pending
+        .into_iter()
+        .map(|instant| instant.timestamp)
+        .collect();
+    Ok(pending
+        .into_iter()
+        .filter(|instant| {
+            resumable.contains_key(&instant.timestamp) || still_pending.contains(&instant.timestamp)
+        })
+        .collect())
 }
 
 /// Reads a pending rollback's plan. An unreadable plan on a rollback that
@@ -591,6 +658,12 @@ async fn rollback_instant(
         .await?;
 
     delete_marker_dir(storage, failed_ts).await;
+    // Java `WriterHeartbeatUtils.deleteHeartbeatFile`: never fatal, since the
+    // rollback is complete and no write reads the heartbeat of an instant that
+    // is not pending.
+    if let Err(error) = storage.delete_file(&heartbeat_path(failed_ts)).await {
+        log::warn!("Unable to delete heartbeat for instant {failed_ts}: {error}");
+    }
     Ok(())
 }
 

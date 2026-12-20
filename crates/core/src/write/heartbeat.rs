@@ -1,0 +1,349 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+//! Writer heartbeats (Java `HoodieHeartbeatClient`).
+//!
+//! A data write keeps an empty object at `.hoodie/.heartbeat/<instant>` from
+//! just before its requested file is stored until its instant completes or the
+//! write fails, and stores it again every
+//! `hoodie.client.heartbeat.interval_in_ms`. Another writer reads the object's
+//! last-modified time: a pending instant whose heartbeat is missing, or older
+//! than the interval times `hoodie.client.heartbeat.tolerable.misses`, belongs
+//! to a failed write; any other belongs to a write still running.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::Duration;
+
+use bytes::Bytes;
+use futures::future::Either;
+use tokio::time::Instant;
+
+use crate::Result;
+use crate::config::HudiConfigs;
+use crate::error::CoreError;
+use crate::storage::Storage;
+use crate::util::concurrency::AbortOnDrop;
+
+/// Java `HoodieTableMetaClient.HEARTBEAT_FOLDER_NAME`.
+const HEARTBEAT_DIR: &str = ".hoodie/.heartbeat";
+
+const INTERVAL_KEY: &str = "hoodie.client.heartbeat.interval_in_ms";
+const DEFAULT_INTERVAL_MS: u32 = 60_000;
+/// Java `HoodieHeartbeatClient` refuses a shorter interval.
+const MIN_INTERVAL_MS: u32 = 1_000;
+const TOLERABLE_MISSES_KEY: &str = "hoodie.client.heartbeat.tolerable.misses";
+const DEFAULT_TOLERABLE_MISSES: u32 = 10;
+
+/// The heartbeat object of `instant`, relative to the table base path.
+pub(crate) fn heartbeat_path(instant: &str) -> String {
+    format!("{HEARTBEAT_DIR}/{instant}")
+}
+
+/// How often a heartbeat is stored, and how many intervals it may miss before
+/// it expires.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HeartbeatSettings {
+    interval: Duration,
+    tolerable_misses: u32,
+}
+
+impl HeartbeatSettings {
+    /// The settings in `configs`, with Java's defaults. Both keys are Java
+    /// `Integer`s. Zero misses is refused: every heartbeat would be expired, so
+    /// every write would fail at its commit.
+    pub(crate) fn from_configs(configs: &HudiConfigs) -> Result<Self> {
+        let options = configs.as_options();
+        let parse = |key: &str, default: u32| match options.get(key) {
+            None => Ok(default),
+            Some(value) => value
+                .parse::<i32>()
+                .ok()
+                .and_then(|value| u32::try_from(value).ok())
+                .ok_or_else(|| {
+                    CoreError::InvalidValue(format!(
+                        "{key} '{value}' is not a non-negative integer"
+                    ))
+                }),
+        };
+        let interval_ms = parse(INTERVAL_KEY, DEFAULT_INTERVAL_MS)?;
+        if interval_ms < MIN_INTERVAL_MS {
+            return Err(CoreError::InvalidValue(format!(
+                "{INTERVAL_KEY} is {interval_ms}: cannot set heartbeat lower than 1 second"
+            )));
+        }
+        let tolerable_misses = parse(TOLERABLE_MISSES_KEY, DEFAULT_TOLERABLE_MISSES)?;
+        if tolerable_misses == 0 {
+            return Err(CoreError::InvalidValue(format!(
+                "{TOLERABLE_MISSES_KEY} is 0: a heartbeat must be allowed at least one miss"
+            )));
+        }
+        Ok(Self {
+            interval: Duration::from_millis(interval_ms.into()),
+            tolerable_misses,
+        })
+    }
+
+    /// How long a heartbeat stays live after it was last stored (Java
+    /// `maxAllowableHeartbeatIntervalInMs`).
+    pub(crate) fn expiry(&self) -> Duration {
+        self.interval.saturating_mul(self.tolerable_misses)
+    }
+}
+
+/// How long ago the heartbeat of `instant` was last stored, from the store's
+/// last-modified time and this host's clock (Java
+/// `HoodieHeartbeatUtils.getLastHeartbeatTime`), or `None` when it has none.
+pub(crate) async fn heartbeat_age(storage: &Storage, instant: &str) -> Result<Option<Duration>> {
+    let Some(stored) = storage.last_modified(&heartbeat_path(instant)).await? else {
+        return Ok(None);
+    };
+    // A store clock ahead of this one makes the heartbeat look fresh, as in Java.
+    Ok(Some(
+        (chrono::Utc::now() - stored)
+            .to_std()
+            .unwrap_or(Duration::ZERO),
+    ))
+}
+
+/// The heartbeats of the instants one table handle writes (Java
+/// `HoodieHeartbeatClient`), shared by its clones.
+///
+/// A heartbeat is started once its instant is minted, before the instant's
+/// requested file is stored, and is refreshed by a background task until it is
+/// stopped or the client is dropped. A write verb stops the heartbeats it
+/// started when it ends, so one that started an instant and failed lets the
+/// next write roll the instant back at once.
+#[derive(Debug, Default)]
+pub(crate) struct HeartbeatClient {
+    state: Mutex<ClientState>,
+}
+
+#[derive(Debug, Default)]
+struct ClientState {
+    running: HashMap<String, Heartbeat>,
+    /// Instants whose write was dropped before it ended. Their heartbeat files
+    /// are deleted in the background; until then this handle reads them as
+    /// expired.
+    abandoned: HashSet<String>,
+}
+
+struct Heartbeat {
+    storage: Arc<Storage>,
+    expiry: Duration,
+    /// When the heartbeat was last stored, on Tokio's clock.
+    last_beat: Arc<Mutex<Instant>>,
+    stop: tokio::sync::watch::Sender<bool>,
+    refresher: AbortOnDrop<()>,
+    /// The write verb that started the heartbeat, if any.
+    scope: Option<Weak<()>>,
+}
+
+impl std::fmt::Debug for Heartbeat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Heartbeat")
+            .field("expiry", &self.expiry)
+            .finish_non_exhaustive()
+    }
+}
+
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl HeartbeatClient {
+    /// Store the heartbeat of `instant` and refresh it every interval (Java
+    /// `start`). A heartbeat already running for `instant` is left as is.
+    /// `scope` is the write verb that owns the instant, which stops the
+    /// heartbeat when it ends; with `None` the heartbeat runs until
+    /// [`Self::stop`] or until the client is dropped, which stops refreshing
+    /// and leaves the file to expire, as Java's `close` does.
+    pub(crate) async fn start(
+        &self,
+        storage: Arc<Storage>,
+        instant: &str,
+        settings: HeartbeatSettings,
+        scope: Option<Weak<()>>,
+    ) -> Result<()> {
+        if locked(&self.state).running.contains_key(instant) {
+            return Ok(());
+        }
+        let path = heartbeat_path(instant);
+        let started = Instant::now();
+        storage.put_file(&path, Bytes::new()).await.map_err(|e| {
+            CoreError::Write(format!(
+                "Unable to generate heartbeat for instant {instant}: {e}"
+            ))
+        })?;
+        let last_beat = Arc::new(Mutex::new(started));
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let refresher = AbortOnDrop(tokio::spawn(refresh(
+            storage.clone(),
+            instant.to_string(),
+            settings,
+            last_beat.clone(),
+            stopped,
+        )));
+        locked(&self.state).running.insert(
+            instant.to_string(),
+            Heartbeat {
+                storage,
+                expiry: settings.expiry(),
+                last_beat,
+                stop,
+                refresher,
+                scope,
+            },
+        );
+        Ok(())
+    }
+
+    /// Fail when the heartbeat this handle runs for `instant` has expired
+    /// (Java `WriterHeartbeatUtils.abortIfHeartbeatExpired`): another writer
+    /// may already be rolling the instant back. An instant with no heartbeat
+    /// here passes. Reads only this handle's record of its last refresh.
+    pub(crate) fn ensure_not_expired(&self, instant: &str) -> Result<()> {
+        let state = locked(&self.state);
+        let Some(heartbeat) = state.running.get(instant) else {
+            return Ok(());
+        };
+        let since = Instant::now().saturating_duration_since(*locked(&heartbeat.last_beat));
+        if since > heartbeat.expiry {
+            return Err(CoreError::WriteConflict(format!(
+                "Heartbeat for instant {instant} has expired, last heartbeat {} ms ago, \
+                 more than the {} ms another writer waits before rolling the instant back",
+                since.as_millis(),
+                heartbeat.expiry.as_millis()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Stop refreshing the heartbeat of `instant` and delete it (Java `stop`).
+    /// A refresh under way is awaited first, so it cannot store the heartbeat
+    /// again after the delete. A failed delete is logged: the heartbeat then
+    /// expires on its own. The stop runs as its own task, so it finishes
+    /// even if the caller is dropped while it waits.
+    pub(crate) async fn stop(&self, instant: &str) {
+        let heartbeat = locked(&self.state).running.remove(instant);
+        if let Some(heartbeat) = heartbeat {
+            let _ = tokio::spawn(heartbeat.stop_and_delete(instant.to_string())).await;
+        }
+    }
+
+    /// [`Self::stop`] for every heartbeat the write verb `scope` started.
+    pub(crate) async fn stop_started_in(&self, scope: &Weak<()>) {
+        let stops: Vec<_> = self
+            .take_started_in(scope)
+            .into_iter()
+            .map(|(instant, heartbeat)| tokio::spawn(heartbeat.stop_and_delete(instant)))
+            .collect();
+        for stop in stops {
+            let _ = stop.await;
+        }
+    }
+
+    /// Stop the heartbeats of a write verb whose future was dropped before it
+    /// ended, in the background, since nothing awaits here. Until their files
+    /// are gone this handle reads them as expired; without a runtime to
+    /// delete them on, they expire on their own.
+    pub(crate) fn abandon_started_in(&self, scope: &Weak<()>) {
+        let abandoned = self.take_started_in(scope);
+        if abandoned.is_empty() {
+            return;
+        }
+        let runtime = tokio::runtime::Handle::try_current().ok();
+        let mut state = locked(&self.state);
+        for (instant, heartbeat) in abandoned {
+            state.abandoned.insert(instant.clone());
+            if let Some(runtime) = &runtime {
+                runtime.spawn(heartbeat.stop_and_delete(instant));
+            }
+        }
+    }
+
+    /// Whether `instant` belongs to a write of this handle that was dropped
+    /// before it ended, forgetting it.
+    pub(crate) fn take_abandoned(&self, instant: &str) -> bool {
+        locked(&self.state).abandoned.remove(instant)
+    }
+
+    fn take_started_in(&self, scope: &Weak<()>) -> Vec<(String, Heartbeat)> {
+        let mut state = locked(&self.state);
+        let instants: Vec<String> = state
+            .running
+            .iter()
+            .filter(|(_, heartbeat)| heartbeat.scope.as_ref().is_some_and(|s| s.ptr_eq(scope)))
+            .map(|(instant, _)| instant.clone())
+            .collect();
+        instants
+            .into_iter()
+            .filter_map(|instant| state.running.remove_entry(&instant))
+            .collect()
+    }
+}
+
+impl Heartbeat {
+    async fn stop_and_delete(self, instant: String) {
+        let _ = self.stop.send(true);
+        let _ = self.refresher.await;
+        if let Err(error) = self.storage.delete_file(&heartbeat_path(&instant)).await {
+            log::warn!("Unable to delete heartbeat for instant {instant}: {error}");
+        }
+    }
+}
+
+/// Store the heartbeat every interval until `stopped` changes. A refresh that
+/// finds the last one older than the expiry stops refreshing, as Java's
+/// `updateHeartbeat` does, but before it stores the heartbeat rather than
+/// after, so a writer another may already be rolling back does not store it
+/// again.
+async fn refresh(
+    storage: Arc<Storage>,
+    instant: String,
+    settings: HeartbeatSettings,
+    last_beat: Arc<Mutex<Instant>>,
+    mut stopped: tokio::sync::watch::Receiver<bool>,
+) {
+    let path = heartbeat_path(&instant);
+    let mut ticks = tokio::time::interval_at(Instant::now() + settings.interval, settings.interval);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        let tick = std::pin::pin!(ticks.tick());
+        let stop = std::pin::pin!(stopped.changed());
+        if let Either::Right(_) = futures::future::select(tick, stop).await {
+            return;
+        }
+        let now = Instant::now();
+        if now.saturating_duration_since(*locked(&last_beat)) > settings.expiry() {
+            log::error!(
+                "Missed generating heartbeat for instant {instant} within allowable interval {} \
+                 ms; stopping heartbeat refresh",
+                settings.expiry().as_millis()
+            );
+            return;
+        }
+        match storage.put_file(&path, Bytes::new()).await {
+            Ok(()) => *locked(&last_beat) = now,
+            Err(error) => log::warn!(
+                "Failed to update heartbeat for instant {instant}; will retry on next tick: \
+                 {error}"
+            ),
+        }
+    }
+}
