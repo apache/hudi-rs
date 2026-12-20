@@ -290,10 +290,11 @@ write verbs use, with records derived from the staged files as Java's
 commit metadata. These records come from base files only, so a MOR table, and
 a replacecommit, are refused before any side effect when the metadata table
 holds any of the three partitions: a deltacommit's log files, and the file
-groups a replacecommit replaces, would leave them stale. A new file group's record keys are inserts. A merged file
-group's inserts and deletes are the keys only its new or only its previous
-base file holds, read from the files' `_hoodie_record_key` columns before any
-side effect; a merge that reports no inserts and no deletes is not read. An
+groups a replacecommit replaces, would leave them stale. A new file group's
+record keys are inserts. A merged file group's inserts and deletes are the
+keys only its new or only its previous base file holds, read from the files'
+`_hoodie_record_key` columns before any side effect; a merge that reports no
+inserts and no deletes is not read. An
 updated key writes no `record_index` record, as in Java, where the write verbs
 write one at its unchanged location. A key deleted from one file group and
 inserted into another keeps the insert, and a key inserted into two file
