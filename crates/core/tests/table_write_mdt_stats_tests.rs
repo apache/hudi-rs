@@ -807,3 +807,36 @@ async fn test_write_rejects_partitioned_record_index() {
     );
     assert_eq!(timeline_file_count(dir.path()), instants);
 }
+
+/// A vector column gets no column stats entry, as Java's column stats index skips it;
+/// the other data columns of the same file do.
+#[tokio::test]
+async fn test_vector_columns_get_no_column_stats() {
+    use arrow_array::{FixedSizeListArray, Float32Array};
+    let dir = tempdir().unwrap();
+    let mut table = create_partitioned(dir.path(), TableTypeValue::CopyOnWrite).await;
+    let item = Arc::new(Field::new("element", DataType::Float32, false));
+    let rows = batch(vec![("a", "sf", 1), ("b", "sf", 3)]);
+    let mut fields = rows.schema().fields().to_vec();
+    fields.push(Arc::new(
+        Field::new("emb", DataType::FixedSizeList(item.clone(), 2), true).with_metadata(
+            HashMap::from([("hudi_type".to_string(), "VECTOR(2)".to_string())]),
+        ),
+    ));
+    let mut columns = rows.columns().to_vec();
+    columns.push(Arc::new(FixedSizeListArray::new(
+        item,
+        2,
+        Arc::new(Float32Array::from(vec![1.0, 2.0, 3.0, 4.0])),
+        None,
+    )));
+    table
+        .append([RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap()])
+        .await
+        .unwrap();
+    let col_stats = read_stats_records(&table, dir.path(), "column_stats").await;
+    let file = &base_file_names(dir.path(), "city=sf")[0];
+    assert!(col_stats.contains_key(&column_stats_index_key("city=sf", file, "value")));
+    assert!(!col_stats.contains_key(&column_stats_index_key("city=sf", file, "emb")));
+    assert!(col_stats.values().all(|stats| stats.column_name != "emb"));
+}

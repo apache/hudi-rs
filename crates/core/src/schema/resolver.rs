@@ -167,19 +167,20 @@ async fn resolve_schema_from_base_file(
 /// path's extension. Returns `Ok(None)` for unrecognized or unsupported
 /// extensions so callers can fall through to the next resolution step.
 async fn read_schema_by_extension(path: &str, storage: &Arc<Storage>) -> Result<Option<Schema>> {
-    match BaseFileFormatValue::from_extension(path) {
-        Some(BaseFileFormatValue::Parquet) => Ok(Some(
+    let schema = match BaseFileFormatValue::from_extension(path) {
+        Some(BaseFileFormatValue::Parquet) => {
             ParquetBaseFileReader::new(storage.clone())
                 .get_schema(path)
-                .await?,
-        )),
-        Some(BaseFileFormatValue::Lance) => Ok(Some(
+                .await?
+        }
+        Some(BaseFileFormatValue::Lance) => {
             LanceBaseFileReader::new(storage.clone())
                 .get_schema(path)
-                .await?,
-        )),
-        _ => Ok(None),
-    }
+                .await?
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(crate::schema::vector::tag_vector_columns(schema)))
 }
 
 pub(crate) fn sanitize_avro_schema_str(avro_schema_str: &str) -> String {
