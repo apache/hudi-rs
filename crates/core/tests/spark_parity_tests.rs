@@ -1568,3 +1568,44 @@ async fn rs_writes_spark_reads_variant() {
         &[temp.path().to_str().unwrap()],
     );
 }
+
+#[path = "common/vector_write.rs"]
+mod vector_write;
+
+/// Spark reads hudi-rs vector writes, in base files, Parquet log blocks and compacted base
+/// files, with their `hudi_type` descriptors and exact values.
+#[tokio::test]
+#[ignore = "requires Spark and a Hudi bundle with the VECTOR type"]
+async fn rs_writes_spark_reads_vector() {
+    if !enabled() {
+        return;
+    }
+    let env = spark_env();
+    for (kind, compact) in [
+        (TableTypeValue::CopyOnWrite, false),
+        (TableTypeValue::MergeOnRead, false),
+        (TableTypeValue::MergeOnRead, true),
+    ] {
+        let temp = tempdir().unwrap();
+        let mut expected = vector_write::write_table(temp.path(), kind).await;
+        if compact {
+            // Base files that a delete and a compaction rewrite.
+            let mut table = Table::new(temp.path().to_str().unwrap()).await.unwrap();
+            table.delete("id > 3").await.unwrap();
+            expected.remove(&4);
+            table.compact().await.unwrap();
+        }
+        let rows: Vec<serde_json::Value> = expected
+            .iter()
+            .map(|(id, (e1, e2, e3))| serde_json::json!([id, e1, e2, e3]))
+            .collect();
+        run_spark(
+            &env,
+            "spark_read_vector.py",
+            &[
+                temp.path().to_str().unwrap(),
+                &serde_json::Value::Array(rows).to_string(),
+            ],
+        );
+    }
+}
