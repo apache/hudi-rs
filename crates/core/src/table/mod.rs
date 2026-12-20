@@ -85,6 +85,12 @@ use std::sync::Arc;
 use tokio::sync::OnceCell;
 use url::Url;
 
+/// Opens one file slice of a snapshot read as a stream of batches.
+pub(crate) type SliceStreamFuture = futures::future::BoxFuture<
+    'static,
+    Result<futures::stream::BoxStream<'static, Result<RecordBatch>>>,
+>;
+
 /// A handle to a Hudi table, with the read and write APIs.
 ///
 /// Clones share configs and caches. Write methods take `&mut self` and refresh
@@ -2410,25 +2416,72 @@ impl Table {
         options: &ReadOptions,
         scan: VariantScan,
     ) -> Result<futures::stream::BoxStream<'static, Result<RecordBatch>>> {
+        use futures::stream::{self, StreamExt};
+
+        let slices = self
+            .read_snapshot_slices_with_variant(options, scan)
+            .await?;
+
+        // Chain all file slice streams together, propagating errors to the caller.
+        // Sequential, and deliberately so: `.then` awaits each slice's future
+        // before starting the next, so exactly one slice is in flight however many
+        // the table has.
+        //
+        // `hoodie.read.file.slice.read.concurrency` therefore does **not** apply
+        // here, unlike [`Self::read`], which fans out through
+        // `read_file_slices_bounded`. That is not an oversight: a streaming read
+        // exists so the whole result is never resident, and fanning out N ways
+        // would hold N slices' batches in flight at once, spending the memory the
+        // caller chose this API to avoid. A caller who wants the slices read
+        // concurrently wants `read`.
+        //
+        // The consequence worth stating: peak memory here does not grow with slice
+        // count, so a scan memory budget has nothing to bound on this path.
+        let combined_stream =
+            stream::iter(slices)
+                .then(|fut| fut)
+                .flat_map(|result| match result {
+                    Ok(file_stream) => file_stream.left_stream(),
+                    Err(e) => stream::once(async move { Err(e) }).right_stream(),
+                });
+
+        Ok(Box::pin(combined_stream))
+    }
+
+    /// One future per file slice of a snapshot read, in read order, each opening the
+    /// slice's stream of batches. The caller decides how many to open at once.
+    pub(crate) async fn read_snapshot_slices(
+        &self,
+        options: &ReadOptions,
+    ) -> Result<Vec<SliceStreamFuture>> {
+        self.read_snapshot_slices_with_variant(options, VariantScan::default())
+            .await
+    }
+
+    async fn read_snapshot_slices_with_variant(
+        &self,
+        options: &ReadOptions,
+        scan: VariantScan,
+    ) -> Result<Vec<SliceStreamFuture>> {
         self.validate_variant_fields(&scan).await?;
         let prepared = self.prepare_reader_options(options)?;
         match prepared.query_type()? {
-            QueryType::Snapshot => self.read_snapshot_stream_inner(&prepared, scan).await,
+            QueryType::Snapshot => self.snapshot_slice_streams(&prepared, scan).await,
             QueryType::Incremental => Err(CoreError::Unsupported(
                 "Streaming for incremental queries is not yet supported".to_string(),
             )),
         }
     }
 
-    async fn read_snapshot_stream_inner(
+    async fn snapshot_slice_streams(
         &self,
         prepared: &ReadOptions,
         scan: VariantScan,
-    ) -> Result<futures::stream::BoxStream<'static, Result<RecordBatch>>> {
-        use futures::stream::{self, StreamExt};
+    ) -> Result<Vec<SliceStreamFuture>> {
+        use futures::FutureExt;
 
         let Some(timestamp) = prepared.end_timestamp() else {
-            return Ok(Box::pin(stream::empty()));
+            return Ok(Vec::new());
         };
 
         let base_file_only = self.is_base_file_only(prepared)?;
@@ -2438,7 +2491,7 @@ impl Table {
         refuse_bootstrap_skeletons(&self.hudi_configs, &file_slices)?;
 
         if file_slices.is_empty() {
-            return Ok(Box::pin(stream::empty()));
+            return Ok(Vec::new());
         }
 
         // The table's current schema, not the base file's: a base file written
@@ -2460,46 +2513,26 @@ impl Table {
             fg_options = fg_options.with_batch_size(rows)?;
         }
 
-        let streams_iter = file_slices.into_iter().map(move |file_slice| {
-            let fg_reader = fg_reader.clone();
-            let options = fg_options.clone();
-            async move {
-                // Every await in a small slice's open can resolve without the
-                // task ever suspending — a cached base file's reads complete on
-                // the blocking pool before their first poll — so opening slice
-                // after slice could run without the scheduler once seeing
-                // another task. One yield per slice keeps the stream cooperative
-                // on a single-worker runtime whatever the I/O timing.
-                tokio::task::yield_now().await;
-                fg_reader
-                    .read_file_slice_stream(&file_slice, &options)
-                    .await
-            }
-        });
-
-        // Chain all file slice streams together, propagating errors to the caller.
-        // Sequential, and deliberately so: `.then` awaits each slice's future
-        // before starting the next, so exactly one slice is in flight however many
-        // the table has.
-        //
-        // `hoodie.read.file.slice.read.concurrency` therefore does **not** apply
-        // here, unlike [`Self::read`], which fans out through
-        // `read_file_slices_bounded`. That is not an oversight: a streaming read
-        // exists so the whole result is never resident, and fanning out N ways
-        // would hold N slices' batches in flight at once — spending the memory the
-        // caller chose this API to avoid. A caller who wants the slices read
-        // concurrently wants `read`.
-        //
-        // The consequence worth stating: peak memory here does not grow with slice
-        // count, so a scan memory budget has nothing to bound on this path.
-        let combined_stream = stream::iter(streams_iter)
-            .then(|fut| fut)
-            .flat_map(|result| match result {
-                Ok(file_stream) => file_stream.left_stream(),
-                Err(e) => stream::once(async move { Err(e) }).right_stream(),
-            });
-
-        Ok(Box::pin(combined_stream))
+        Ok(file_slices
+            .into_iter()
+            .map(move |file_slice| {
+                let fg_reader = fg_reader.clone();
+                let options = fg_options.clone();
+                async move {
+                    // Every await in a small slice's open can resolve without the
+                    // task ever suspending (a cached base file's reads complete on
+                    // the blocking pool before their first poll), so opening slice
+                    // after slice could run without the scheduler once seeing
+                    // another task. One yield per slice keeps the stream cooperative
+                    // on a single-worker runtime whatever the I/O timing.
+                    tokio::task::yield_now().await;
+                    fg_reader
+                        .read_file_slice_stream(&file_slice, &options)
+                        .await
+                }
+                .boxed()
+            })
+            .collect())
     }
 
     /// Append record batches as one new INSERT commit, like Hudi's bulk insert:
@@ -3122,7 +3155,7 @@ mod tests {
     /// concurrency ceiling changes neither.
     ///
     /// The invariant this pins is the documented contract at
-    /// `read_snapshot_stream_inner`: the streaming path reads slices sequentially,
+    /// `read_stream_with_variant`: the streaming path reads slices sequentially,
     /// so `hoodie.read.file.slice.read.concurrency` does not apply to it. Setting
     /// the ceiling to 1 and to 8 must produce the same rows as the eager read —
     /// if a future change made the stream fan out, the row totals would still

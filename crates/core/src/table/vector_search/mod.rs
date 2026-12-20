@@ -19,6 +19,8 @@
 //! Brute-force k-nearest-neighbor search over a vector column, with the results of Hudi
 //! Spark's `hudi_vector_search` and `hudi_vector_search_batch` table-valued functions.
 
+#[cfg(test)]
+mod bench;
 mod distance;
 mod top_k;
 
@@ -29,15 +31,16 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::Float64Type;
 use arrow_array::{Array, ArrayRef, Int64Array, RecordBatch, UInt32Array};
 use arrow_schema::{DataType, Field, FieldRef, Schema, SchemaRef};
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt};
 
 pub use distance::DistanceMetric;
-use distance::{Query, distances};
+use distance::{Query, distances, norms};
 use top_k::TopK;
 
 use crate::Result;
 use crate::error::CoreError;
-use crate::table::{ReadOptions, Table};
+use crate::table::{ReadOptions, SliceStreamFuture, Table};
+use crate::util::concurrency::{cpu_job_slots, run_cpu_jobs, spawn_aborting};
 
 /// The output column holding each row's distance to its query.
 pub const DISTANCE_COLUMN: &str = "_hudi_distance";
@@ -92,7 +95,11 @@ impl Table {
     /// elements, and rows whose vector is null are skipped. Returns at most `k` rows,
     /// nearest first, with every column read except the vector column and a
     /// [`DISTANCE_COLUMN`] of `Float64`; a NaN distance sorts last, and rows at equal
-    /// distance keep read order. Memory holds `k` rows besides the batch being read.
+    /// distance keep read order. Two file slices are read at once, each on its own task, and
+    /// their batches are searched in parallel on the process's CPU job slots. Each slice
+    /// keeps up to as many batches in flight as there are CPU job slots, so memory holds two
+    /// opened slices, up to twice that many batches, and `k` rows per query for the result
+    /// and for each slice and batch in flight.
     ///
     /// Only vector columns, Arrow `FixedSizeList`s, are searched; Spark also searches plain
     /// array columns.
@@ -333,27 +340,62 @@ impl Table {
         if queries.is_empty() {
             return Ok((corpus_schema, Vec::new()));
         }
-        let mut state = Scan {
+        let scan = Arc::new(Scan {
             column: corpus.column.clone(),
             metric: search.metric,
             max_distance: search.max_distance,
-            top: queries.iter().map(|_| TopK::new(search.k)).collect(),
+            k: search.k,
             queries,
-        };
-        let mut stream = self.read_stream(&read).await?;
-        while let Some(batch) = stream.try_next().await? {
-            // Distances cost a pass over every element of the batch.
-            state = tokio::task::spawn_blocking(move || state.add(&batch).map(|()| state))
-                .await
-                .map_err(|e| match e.try_into_panic() {
-                    Ok(panic) => std::panic::resume_unwind(panic),
-                    Err(e) => {
-                        CoreError::ReadFileSliceError(format!("vector search task failed: {e}"))
-                    }
-                })??;
-        }
-        Ok((corpus_schema, state.top))
+        });
+        let slices = self.read_snapshot_slices(&read).await?;
+        Ok((corpus_schema, search_slices(scan, slices).await?))
     }
+}
+
+/// How many file slices a search reads at once.
+const SLICES_IN_FLIGHT: usize = 2;
+
+/// Search `slices`, [`SLICES_IN_FLIGHT`] at a time, each read on its own task so that
+/// decoding one slice does not wait for another. Partial results merge in read order, so
+/// rows at equal distance keep the order a sequential scan gives them.
+async fn search_slices(scan: Arc<Scan>, slices: Vec<SliceStreamFuture>) -> Result<Vec<TopK>> {
+    let mut per_slice = futures::stream::iter(slices)
+        .map(|slice| spawn_aborting(search_slice(scan.clone(), slice)))
+        .buffered(SLICES_IN_FLIGHT);
+    let mut top = scan.no_rows();
+    while let Some(partial) = per_slice.try_next().await? {
+        top = merge_in_read_order(top, partial).await?;
+    }
+    Ok(top)
+}
+
+/// The nearest rows of one slice. Batches are searched side by side as CPU jobs while the
+/// next ones are read, up to [`cpu_job_slots`] batches at a time.
+async fn search_slice(scan: Arc<Scan>, slice: SliceStreamFuture) -> Result<Vec<TopK>> {
+    let mut partials = slice
+        .await?
+        .map_ok(|batch| {
+            let scan = scan.clone();
+            async move { one_cpu_job(move || scan.search(&batch)).await }
+        })
+        .try_buffered(cpu_job_slots());
+    let mut top = scan.no_rows();
+    while let Some(partial) = partials.try_next().await? {
+        top = merge_in_read_order(top, partial).await?;
+    }
+    Ok(top)
+}
+
+/// Merge `partial`, whose rows follow `top`'s in read order, into `top` as a CPU job.
+async fn merge_in_read_order(top: Vec<TopK>, partial: Vec<TopK>) -> Result<Vec<TopK>> {
+    one_cpu_job(move || {
+        let mut top = top;
+        for (top, partial) in top.iter_mut().zip(partial) {
+            top.merge(partial)?;
+        }
+        Ok(top)
+    })
+    .await
 }
 
 struct Corpus {
@@ -434,17 +476,24 @@ fn query_vectors(
     Ok((index, vectors))
 }
 
-/// The search state carried across the batches of one scan.
+/// What a scan searches every batch for.
 struct Scan {
     column: String,
     metric: DistanceMetric,
     max_distance: Option<f64>,
+    k: usize,
     queries: Vec<Query>,
-    top: Vec<TopK>,
 }
 
 impl Scan {
-    fn add(&mut self, batch: &RecordBatch) -> Result<()> {
+    /// An empty result for each query.
+    fn no_rows(&self) -> Vec<TopK> {
+        self.queries.iter().map(|_| TopK::new(self.k)).collect()
+    }
+
+    /// The nearest rows of `batch` to each query. One query's distances are alive at a
+    /// time; cosine norms of the rows are computed once for several queries.
+    fn search(&self, batch: &RecordBatch) -> Result<Vec<TopK>> {
         let index = batch.schema().index_of(&self.column)?;
         let list = batch
             .column(index)
@@ -458,12 +507,31 @@ impl Scan {
             })?;
         let keep: Vec<usize> = (0..batch.num_columns()).filter(|i| *i != index).collect();
         let rows = batch.project(&keep)?;
-        for (query, top) in self.queries.iter().zip(&mut self.top) {
-            let distances = distances(self.metric, list, query)?;
-            top.offer(&rows, &distances, self.max_distance)?;
-        }
-        Ok(())
+        let shared = (self.metric == DistanceMetric::Cosine && self.queries.len() > 1)
+            .then(|| norms(list))
+            .transpose()?;
+        self.queries
+            .iter()
+            .map(|query| {
+                let distances = distances(self.metric, list, query, shared.as_deref())?;
+                let mut top = TopK::new(self.k);
+                top.offer(&rows, &distances, self.max_distance)?;
+                Ok(top)
+            })
+            .collect()
     }
+}
+
+/// Run `job` as a CPU job on the process's shared job slots.
+async fn one_cpu_job<T, F>(job: F) -> Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T> + Send + 'static,
+{
+    run_cpu_jobs(vec![job])
+        .await?
+        .pop()
+        .ok_or_else(|| CoreError::ReadFileSliceError("vector search job returned nothing".into()))
 }
 
 /// The corpus columns, then `extra`, then the distance.
@@ -476,4 +544,82 @@ fn output_schema(corpus: &SchemaRef, extra: &[FieldRef]) -> SchemaRef {
         false,
     )));
     Arc::new(Schema::new(fields))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use arrow_array::{FixedSizeListArray, Float32Array, StringArray};
+    use futures::FutureExt;
+
+    use super::*;
+
+    fn one_row(id: &str) -> RecordBatch {
+        let item = Arc::new(Field::new("element", DataType::Float32, false));
+        let schema = Schema::new(vec![
+            Field::new("id", DataType::Utf8, false),
+            Field::new("v", DataType::FixedSizeList(item.clone(), 1), false),
+        ]);
+        let vectors =
+            FixedSizeListArray::new(item, 1, Arc::new(Float32Array::from(vec![1.0])), None);
+        RecordBatch::try_new(
+            Arc::new(schema),
+            vec![Arc::new(StringArray::from(vec![id])), Arc::new(vectors)],
+        )
+        .unwrap()
+    }
+
+    /// The second slice is read while the first is still being read: the first slice's
+    /// only batch arrives after the second slice yields one, which a scan reading one slice
+    /// after the other never gets to. The first slice's row still comes first on the tie.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_slices_are_read_side_by_side_and_merged_in_read_order() {
+        let (sent, received) = tokio::sync::oneshot::channel::<()>();
+        let first: SliceStreamFuture = async move {
+            let batch = async move {
+                received
+                    .await
+                    .map_err(|e| CoreError::ReadFileSliceError(e.to_string()))?;
+                Ok(one_row("first"))
+            };
+            Ok(futures::stream::once(batch).boxed())
+        }
+        .boxed();
+        let second: SliceStreamFuture = async move {
+            let batch = async move {
+                let _ = sent.send(());
+                Ok(one_row("second"))
+            };
+            Ok(futures::stream::once(batch).boxed())
+        }
+        .boxed();
+        let scan = Arc::new(Scan {
+            column: "v".into(),
+            metric: DistanceMetric::L2,
+            max_distance: None,
+            k: 2,
+            queries: vec![Query::new(vec![1.0])],
+        });
+        let mut top = tokio::time::timeout(
+            Duration::from_secs(30),
+            search_slices(scan, vec![first, second]),
+        )
+        .await
+        .expect("the second slice was not read until the first one ended")
+        .unwrap();
+        let corpus = Arc::new(Schema::new(vec![Field::new("id", DataType::Utf8, false)]));
+        let result = top
+            .pop()
+            .unwrap()
+            .into_batch(&corpus, output_schema(&corpus, &[]), &[])
+            .unwrap();
+        let ids: Vec<&str> = result
+            .column(0)
+            .as_string::<i32>()
+            .iter()
+            .flatten()
+            .collect();
+        assert_eq!(ids, ["first", "second"]);
+    }
 }

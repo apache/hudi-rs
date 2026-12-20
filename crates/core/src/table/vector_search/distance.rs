@@ -98,12 +98,16 @@ impl Element for i8 {
     }
 }
 
-/// Sums `term(a[i], b[i])` over four lanes, so the loop vectorizes.
+/// Independent accumulators per sum, so the loops vectorize; the order of additions is
+/// fixed, so a distance does not depend on the batch it is computed in.
+const LANES: usize = 8;
+
+/// Sums `term(a[i], b[i])`.
 #[inline]
 fn sum<T: Element>(a: &[T], b: &[f64], term: impl Fn(f64, f64) -> f64) -> f64 {
-    let mut lanes = [0.0_f64; 4];
-    let mut a_chunks = a.chunks_exact(4);
-    let mut b_chunks = b.chunks_exact(4);
+    let mut lanes = [0.0_f64; LANES];
+    let mut a_chunks = a.chunks_exact(LANES);
+    let mut b_chunks = b.chunks_exact(LANES);
     for (x, y) in a_chunks.by_ref().zip(b_chunks.by_ref()) {
         for (lane, (x, y)) in lanes.iter_mut().zip(x.iter().zip(y)) {
             *lane += term(x.widen(), *y);
@@ -115,60 +119,140 @@ fn sum<T: Element>(a: &[T], b: &[f64], term: impl Fn(f64, f64) -> f64) -> f64 {
         .zip(b_chunks.remainder())
         .map(|(x, y)| term(x.widen(), *y))
         .sum();
-    (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]) + tail
+    lanes.iter().sum::<f64>() + tail
 }
 
-fn distance<T: Element>(metric: DistanceMetric, vector: &[T], query: &Query) -> f64 {
-    match metric {
-        DistanceMetric::Cosine => {
-            let dot = sum(vector, &query.values, |x, y| x * y);
-            let norm = sum(vector, &query.values, |x, _| x * x).sqrt();
-            let denominator = norm * query.norm;
-            if denominator == 0.0 {
-                1.0
-            } else {
-                let distance = 1.0 - dot / denominator;
-                // `f64::clamp` keeps NaN, as Java's `Math.min(2, Math.max(0, x))` does.
-                distance.clamp(0.0, 2.0)
-            }
+/// Sums `a[i] * b[i]` and `a[i] * a[i]` in one pass.
+#[inline]
+fn dot_and_norm_squared<T: Element>(a: &[T], b: &[f64]) -> (f64, f64) {
+    let mut dots = [0.0_f64; LANES];
+    let mut squares = [0.0_f64; LANES];
+    let mut a_chunks = a.chunks_exact(LANES);
+    let mut b_chunks = b.chunks_exact(LANES);
+    for (x, y) in a_chunks.by_ref().zip(b_chunks.by_ref()) {
+        for (((dot, square), x), y) in dots.iter_mut().zip(squares.iter_mut()).zip(x).zip(y) {
+            let x = x.widen();
+            *dot += x * y;
+            *square += x * x;
         }
-        DistanceMetric::L2 => sum(vector, &query.values, |x, y| (x - y) * (x - y)).sqrt(),
-        DistanceMetric::DotProduct => -sum(vector, &query.values, |x, y| x * y),
+    }
+    let (mut dot, mut square) = (0.0, 0.0);
+    for (x, y) in a_chunks.remainder().iter().zip(b_chunks.remainder()) {
+        let x = x.widen();
+        dot += x * y;
+        square += x * x;
+    }
+    (
+        dots.iter().sum::<f64>() + dot,
+        squares.iter().sum::<f64>() + square,
+    )
+}
+
+/// Java's cosine distance from the dot product and the two norms.
+fn cosine(dot: f64, norm: f64, query_norm: f64) -> f64 {
+    let denominator = norm * query_norm;
+    if denominator == 0.0 {
+        1.0
+    } else {
+        // `f64::clamp` keeps NaN, as Java's `Math.min(2, Math.max(0, x))` does.
+        (1.0 - dot / denominator).clamp(0.0, 2.0)
+    }
+}
+
+/// The distance from every row of `values` to `query`, `None` for a null vector. With
+/// `norms`, each row's norm comes from there rather than from another pass.
+fn each<T: Element>(
+    metric: DistanceMetric,
+    list: &FixedSizeListArray,
+    values: &[T],
+    query: &Query,
+    norms: Option<&[Option<f64>]>,
+) -> Vec<Option<f64>> {
+    let dimension = list.value_length() as usize;
+    let rows = values.chunks_exact(dimension).take(list.len()).enumerate();
+    let valid = |row: usize| list.is_valid(row);
+    match (metric, norms) {
+        (DistanceMetric::Cosine, Some(norms)) => rows
+            .zip(norms)
+            .map(|((_, vector), norm)| {
+                norm.map(|norm| cosine(sum(vector, &query.values, |x, y| x * y), norm, query.norm))
+            })
+            .collect(),
+        (DistanceMetric::Cosine, None) => rows
+            .map(|(row, vector)| {
+                valid(row).then(|| {
+                    let (dot, square) = dot_and_norm_squared(vector, &query.values);
+                    cosine(dot, square.sqrt(), query.norm)
+                })
+            })
+            .collect(),
+        (DistanceMetric::L2, _) => rows
+            .map(|(row, vector)| {
+                valid(row).then(|| sum(vector, &query.values, |x, y| (x - y) * (x - y)).sqrt())
+            })
+            .collect(),
+        (DistanceMetric::DotProduct, _) => rows
+            .map(|(row, vector)| valid(row).then(|| -sum(vector, &query.values, |x, y| x * y)))
+            .collect(),
+    }
+}
+
+/// Sums `a[i] * a[i]`.
+#[inline]
+fn norm_squared<T: Element>(a: &[T]) -> f64 {
+    let mut lanes = [0.0_f64; LANES];
+    let mut chunks = a.chunks_exact(LANES);
+    for x in chunks.by_ref() {
+        for (lane, x) in lanes.iter_mut().zip(x) {
+            let x = x.widen();
+            *lane += x * x;
+        }
+    }
+    let tail: f64 = chunks
+        .remainder()
+        .iter()
+        .map(|x| x.widen() * x.widen())
+        .sum();
+    lanes.iter().sum::<f64>() + tail
+}
+
+/// The norm of each non-null vector of `list`, `None` for a null vector, for cosine
+/// distances to several queries.
+pub(super) fn norms(list: &FixedSizeListArray) -> Result<Vec<Option<f64>>> {
+    fn each<T: Element>(list: &FixedSizeListArray, values: &[T]) -> Vec<Option<f64>> {
+        values
+            .chunks_exact(list.value_length() as usize)
+            .take(list.len())
+            .enumerate()
+            .map(|(row, vector)| list.is_valid(row).then(|| norm_squared(vector).sqrt()))
+            .collect()
+    }
+    let values = list.values();
+    match values.data_type() {
+        DataType::Float32 => Ok(each(list, values.as_primitive::<Float32Type>().values())),
+        DataType::Float64 => Ok(each(list, values.as_primitive::<Float64Type>().values())),
+        DataType::Int8 => Ok(each(list, values.as_primitive::<Int8Type>().values())),
+        other => Err(CoreError::Schema(format!(
+            "vector elements of type {other} cannot be searched"
+        ))),
     }
 }
 
 /// The distance from each non-null vector of `list` to `query`, `None` for a null vector.
-/// `list` must hold `Float32`, `Float64` or `Int8` vectors of the query's dimension.
+/// `list` must hold `Float32`, `Float64` or `Int8` vectors of the query's dimension; with
+/// `norms` from [`norms`], cosine reads each row's norm from there.
 pub(super) fn distances(
     metric: DistanceMetric,
     list: &FixedSizeListArray,
     query: &Query,
+    norms: Option<&[Option<f64>]>,
 ) -> Result<Vec<Option<f64>>> {
-    let dimension = query.dimension();
-    if list.value_length() as usize != dimension {
+    if list.value_length() as usize != query.dimension() {
         return Err(CoreError::Schema(format!(
-            "Query vector dimension ({dimension}) does not match corpus embedding dimension ({})",
+            "Query vector dimension ({}) does not match corpus embedding dimension ({})",
+            query.dimension(),
             list.value_length()
         )));
-    }
-    fn each<T: Element>(
-        metric: DistanceMetric,
-        list: &FixedSizeListArray,
-        values: &[T],
-        query: &Query,
-    ) -> Vec<Option<f64>> {
-        let dimension = query.dimension();
-        (0..list.len())
-            .map(|row| {
-                list.is_valid(row).then(|| {
-                    distance(
-                        metric,
-                        &values[row * dimension..(row + 1) * dimension],
-                        query,
-                    )
-                })
-            })
-            .collect()
     }
     let values = list.values();
     match values.data_type() {
@@ -177,18 +261,21 @@ pub(super) fn distances(
             list,
             values.as_primitive::<Float32Type>().values(),
             query,
+            norms,
         )),
         DataType::Float64 => Ok(each(
             metric,
             list,
             values.as_primitive::<Float64Type>().values(),
             query,
+            norms,
         )),
         DataType::Int8 => Ok(each(
             metric,
             list,
             values.as_primitive::<Int8Type>().values(),
             query,
+            norms,
         )),
         other => Err(CoreError::Schema(format!(
             "vector elements of type {other} cannot be searched"
@@ -236,7 +323,7 @@ mod tests {
     }
 
     fn all(metric: DistanceMetric, corpus: &FixedSizeListArray, query: &[f64]) -> Vec<f64> {
-        distances(metric, corpus, &Query::new(query.to_vec()))
+        distances(metric, corpus, &Query::new(query.to_vec()), None)
             .unwrap()
             .into_iter()
             .map(|d| d.unwrap())
@@ -280,7 +367,7 @@ mod tests {
             Some(vec![true, true, true, false]),
         );
         let query = Query::new(vec![1.0, 0.0]);
-        let cosine = distances(DistanceMetric::Cosine, &corpus, &query).unwrap();
+        let cosine = distances(DistanceMetric::Cosine, &corpus, &query, None).unwrap();
         assert_eq!(cosine[0], Some(1.0));
         assert_eq!(cosine[1], Some(2.0));
         assert!(cosine[2].unwrap().is_nan());
@@ -288,7 +375,7 @@ mod tests {
         // A zero query is at cosine distance 1 from every vector.
         let zero = all(DistanceMetric::Cosine, &spark_corpus(), &[0.0, 0.0, 0.0]);
         assert_eq!(zero, [1.0; 5]);
-        let l2 = distances(DistanceMetric::L2, &corpus, &query).unwrap();
+        let l2 = distances(DistanceMetric::L2, &corpus, &query, None).unwrap();
         assert!(l2[2].unwrap().is_nan());
     }
 
@@ -317,9 +404,154 @@ mod tests {
             DistanceMetric::L2,
             &spark_corpus(),
             &Query::new(vec![1.0, 0.0]),
+            None,
         )
         .unwrap_err();
         assert!(error.to_string().contains("dimension (2)"), "{error}");
+    }
+
+    /// The distance Spark computes for `vector` and `query`, naively in `f64`.
+    fn oracle(metric: DistanceMetric, vector: &[f64], query: &[f64]) -> f64 {
+        let dot: f64 = vector.iter().zip(query).map(|(a, b)| a * b).sum();
+        let norm = |v: &[f64]| v.iter().map(|x| x * x).sum::<f64>().sqrt();
+        match metric {
+            DistanceMetric::Cosine => {
+                let denominator = norm(vector) * norm(query);
+                if denominator == 0.0 {
+                    1.0
+                } else {
+                    (1.0 - dot / denominator).clamp(0.0, 2.0)
+                }
+            }
+            DistanceMetric::L2 => vector
+                .iter()
+                .zip(query)
+                .map(|(a, b)| (a - b) * (a - b))
+                .sum::<f64>()
+                .sqrt(),
+            DistanceMetric::DotProduct => -dot,
+        }
+    }
+
+    /// Every kernel, for one query and with the row norms a search of several queries
+    /// shares, against the naive formulas, over dimensions on both sides of the lane width
+    /// and with zero, NaN and infinite rows and queries.
+    #[test]
+    fn test_kernels_match_a_naive_oracle() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % 2001) as f64 / 100.0 - 10.0
+        };
+        for dimension in [1_usize, 3, 8, 13, 64] {
+            let mut raw: Vec<f64> = (0..9 * dimension).map(|_| next().round()).collect();
+            let special = |first: f64, second: f64| {
+                let mut row = vec![0.0; dimension];
+                row[0] = first;
+                if dimension > 1 {
+                    row[1] = second;
+                }
+                row
+            };
+            let mut queries: Vec<Vec<f64>> = (0..3)
+                .map(|_| (0..dimension).map(|_| next()).collect())
+                .collect();
+            queries.push(vec![0.0; dimension]);
+            queries.push(special(f64::NAN, 1.0));
+            raw.extend(special(0.0, 0.0));
+            let floats = {
+                let mut raw = raw.clone();
+                raw.extend(special(f64::NAN, 1.0));
+                raw.extend(special(1e200, 0.0));
+                raw.extend(special(f64::INFINITY, 0.0));
+                raw
+            };
+            let corpora: [ArrayRef; 3] = [
+                Arc::new(Float32Array::from_iter_values(
+                    floats.iter().map(|v| *v as f32),
+                )),
+                Arc::new(Float64Array::from(floats.clone())),
+                Arc::new(Int8Array::from_iter_values(raw.iter().map(|v| *v as i8))),
+            ];
+            for values in corpora {
+                let widened: Vec<f64> = arrow::compute::cast(&values, &DataType::Float64)
+                    .unwrap()
+                    .as_primitive::<Float64Type>()
+                    .values()
+                    .to_vec();
+                let corpus = list(values, dimension as i32, None);
+                let shared = norms(&corpus).unwrap();
+                for metric in [
+                    DistanceMetric::Cosine,
+                    DistanceMetric::L2,
+                    DistanceMetric::DotProduct,
+                ] {
+                    for (q, query) in queries.iter().enumerate() {
+                        let query_values = Query::new(query.clone());
+                        let alone = distances(metric, &corpus, &query_values, None).unwrap();
+                        let together =
+                            distances(metric, &corpus, &query_values, Some(&shared)).unwrap();
+                        for (row, vector) in widened.chunks_exact(dimension).enumerate() {
+                            let expected = oracle(metric, vector, query);
+                            for actual in [alone[row], together[row]] {
+                                let actual = actual.unwrap();
+                                let tolerance = 1e-12 * expected.abs().max(1.0);
+                                assert!(
+                                    if expected.is_nan() {
+                                        actual.is_nan()
+                                    } else {
+                                        actual == expected || (actual - expected).abs() <= tolerance
+                                    },
+                                    "{metric:?} d={dimension} q={q} row={row}: {actual} vs \
+                                     {expected}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Cosine is 1 only when the product of the norms is zero, as in Spark: a zero vector
+    /// against a NaN or infinite one has a NaN distance, the same with or without shared
+    /// row norms.
+    #[test]
+    fn test_cosine_with_zero_nan_and_infinite_norms() {
+        let corpus = list(
+            Arc::new(Float64Array::from(vec![
+                f64::NAN,
+                1.0,
+                1e200,
+                0.0,
+                0.0,
+                0.0,
+            ])),
+            2,
+            None,
+        );
+        let shared = norms(&corpus).unwrap();
+        for (query, expected) in [
+            (vec![0.0, 0.0], [f64::NAN, f64::NAN, 1.0]),
+            (vec![f64::NAN, 1.0], [f64::NAN, f64::NAN, f64::NAN]),
+        ] {
+            let query = Query::new(query);
+            for norms in [None, Some(shared.as_slice())] {
+                let actual: Vec<f64> = distances(DistanceMetric::Cosine, &corpus, &query, norms)
+                    .unwrap()
+                    .into_iter()
+                    .map(Option::unwrap)
+                    .collect();
+                for (actual, expected) in actual.iter().zip(expected) {
+                    assert_eq!(actual.is_nan(), expected.is_nan(), "{actual:?}");
+                    if !expected.is_nan() {
+                        assert_eq!(*actual, expected);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

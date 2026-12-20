@@ -46,6 +46,16 @@ impl TopK {
         }
     }
 
+    /// Keep the rows of `other`, which follow this one's in read order, that are among
+    /// the `k` nearest of both.
+    pub(super) fn merge(&mut self, other: TopK) -> Result<()> {
+        let Some(rows) = other.rows else {
+            return Ok(());
+        };
+        let distances: Vec<Option<f64>> = other.distances.into_iter().map(Some).collect();
+        self.offer(&rows, &distances, None)
+    }
+
     /// The number of rows kept.
     pub(super) fn kept(&self) -> usize {
         self.distances.len()
@@ -80,9 +90,14 @@ impl TopK {
         if candidates.is_empty() {
             return Ok(());
         }
-        // A stable sort keeps rows of equal distance in read order.
-        candidates.sort_by(|a, b| compare(a.0, b.0));
-        candidates.truncate(self.k);
+        // Rows are unique, so ordering ties by row keeps them in read order without a
+        // stable sort, and only the `k` nearest need sorting.
+        let nearest = |a: &(f64, usize), b: &(f64, usize)| compare(a.0, b.0).then(a.1.cmp(&b.1));
+        if candidates.len() > self.k {
+            candidates.select_nth_unstable_by(self.k, nearest);
+            candidates.truncate(self.k);
+        }
+        candidates.sort_unstable_by(nearest);
 
         let kept = self.distances.len();
         let mut merged = Vec::with_capacity(self.k.min(kept + candidates.len()));
@@ -215,5 +230,31 @@ mod tests {
                 assert!(compare(*kept, *expected) == Ordering::Equal, "k={k}");
             }
         }
+    }
+
+    /// Merging partial results in read order keeps the `k` nearest, the earlier part's row
+    /// ahead on a tie, whatever order the parts were computed in.
+    #[test]
+    fn test_merge_keeps_read_order_on_ties() {
+        let schema = Arc::new(Schema::new(vec![Field::new("row", DataType::Int64, false)]));
+        let part = |rows: Vec<i64>, distances: Vec<f64>| {
+            let batch =
+                RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(rows))])
+                    .unwrap();
+            let mut top = TopK::new(3);
+            let distances: Vec<Option<f64>> = distances.into_iter().map(Some).collect();
+            top.offer(&batch, &distances, None).unwrap();
+            top
+        };
+        let mut merged = part(vec![0, 1, 2], vec![2.0, 1.0, f64::NAN]);
+        merged.merge(part(vec![3, 4], vec![1.0, 0.5])).unwrap();
+        merged.merge(TopK::new(3)).unwrap();
+        merged.merge(part(vec![5], vec![1.0])).unwrap();
+        let rows = merged.rows.as_ref().unwrap();
+        let ids = rows
+            .column(0)
+            .as_primitive::<arrow_array::types::Int64Type>();
+        assert_eq!(ids.values().to_vec(), [4, 1, 3]);
+        assert_eq!(merged.distances, [0.5, 1.0, 1.0]);
     }
 }

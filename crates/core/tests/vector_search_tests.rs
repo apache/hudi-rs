@@ -520,7 +520,7 @@ async fn test_empty_result_has_the_schema_of_a_full_one() {
 /// Through the real read, over several file slices read in small batches, the result is a
 /// stable sort of every row's distance in read order, so ties across batches and slices
 /// keep the rows read first.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_ties_across_batches_and_slices_keep_read_order() {
     let dir = tempfile::tempdir().unwrap();
     let mut table = Table::create(dir.path().to_str().unwrap())
@@ -789,4 +789,41 @@ async fn test_batch_search_reads_a_sliced_list_query_column() {
         .await
         .unwrap();
     assert_hits(&hits(&result), &[("doc_1", 0.0), ("doc_3", 0.0)]);
+}
+
+/// As in Spark, cosine is 1 only when the product of the norms is zero: a zero query
+/// against a vector with a NaN element has a NaN distance, which sorts last and fails any
+/// threshold, and so does one against a vector whose norm overflows.
+#[tokio::test]
+async fn test_zero_query_against_nan_and_infinite_norms() {
+    let dir = tempfile::tempdir().unwrap();
+    let table = table_with(
+        dir.path(),
+        TableTypeValue::CopyOnWrite,
+        corpus_batch(
+            DataType::Float64,
+            2,
+            &[
+                ("nan", Some(vec![f64::NAN, 1.0]), "a"),
+                ("huge", Some(vec![1e200, 0.0]), "b"),
+                ("zero", Some(vec![0.0, 0.0]), "c"),
+            ],
+        ),
+    )
+    .await;
+    let search = VectorSearch::new("embedding", 5);
+    let result = table
+        .vector_search(&search, &[0.0, 0.0], &ReadOptions::new())
+        .await
+        .unwrap();
+    let rows = hits(&result);
+    assert_eq!(rows[0], ("zero".to_string(), 1.0));
+    assert_eq!(rows.len(), 3);
+    assert!(rows[1..].iter().all(|(_, d)| d.is_nan()), "{rows:?}");
+    let within = search.with_max_distance(5.0);
+    let result = table
+        .vector_search(&within, &[0.0, 0.0], &ReadOptions::new())
+        .await
+        .unwrap();
+    assert_eq!(hits(&result), [("zero".to_string(), 1.0)]);
 }
