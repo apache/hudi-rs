@@ -272,9 +272,36 @@ pub(crate) fn normalize_write_batch(
         .map_err(|e| CoreError::Schema(format!("cannot rebuild batch for writing: {e}")))
 }
 
-/// Java-style data file id used by FSUtils.createNewFileId.
-pub(crate) fn new_file_id() -> String {
+/// A file ID for a new file group, as Java's create handles name one: a random
+/// UUID prefix (`FSUtils.createNewFileIdPfx`) with the `-0` suffix
+/// `FSUtils.createNewFileId(prefix, 0)` appends for the first file written
+/// under it. Pass it to [`WriteHandleBuilder::with_file_id`].
+///
+/// # Example
+///
+/// ```
+/// let file_id = hudi_core::write::new_file_id();
+/// assert_eq!(file_id.len(), 38);
+/// assert!(file_id.ends_with("-0"));
+/// ```
+pub fn new_file_id() -> String {
     format!("{}-0", uuid::Uuid::new_v4())
+}
+
+/// The write token of one attempt at a handle, Java
+/// `FSUtils.makeWriteToken(taskPartitionId, stageId, taskAttemptId)`:
+/// `{task_partition_id}-{stage_id}-{task_attempt_id}`. It names the handle's
+/// output file, so a retried attempt takes a new token. Pass it to
+/// [`WriteHandleBuilder::with_write_token`], with the same task partition ID
+/// passed to [`WriteHandleBuilder::with_task_partition_id`].
+///
+/// # Example
+///
+/// ```
+/// assert_eq!(hudi_core::write::make_write_token(3, 1, 12), "3-1-12");
+/// ```
+pub fn make_write_token(task_partition_id: u32, stage_id: u32, task_attempt_id: u64) -> String {
+    format!("{task_partition_id}-{stage_id}-{task_attempt_id}")
 }
 
 /// Write `{ts}.{action}.requested` then inflight markers (Java ActiveTimeline fencing).

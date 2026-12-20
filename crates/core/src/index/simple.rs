@@ -74,9 +74,11 @@ impl SimpleIndex {
             .await?;
         for slice in slices {
             let batch = reader.read_file_slice(&slice, &ReadOptions::new()).await?;
+            // Java `HoodieKeyLocationFetchHandle` tags a key with its base
+            // file's commit time, which is the slice's base instant.
             let location = RecordLocation {
                 file_id: slice.file_id().to_string(),
-                instant_time: table.timeline.get_latest_commit_timestamp()?,
+                instant_time: slice.creation_instant_time().to_string(),
                 partition_path: slice.partition_path.clone(),
             };
             let mut tag = |key: &str| {

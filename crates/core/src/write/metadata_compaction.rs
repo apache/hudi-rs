@@ -1303,7 +1303,8 @@ mod tests {
                     partition_path: String::new(),
                 })
                 .collect();
-            let located = crate::index::for_table(&table)
+            let located = crate::index::for_table_checked(&table)
+                .await
                 .tag_location(&table, &keys)
                 .await
                 .unwrap();
