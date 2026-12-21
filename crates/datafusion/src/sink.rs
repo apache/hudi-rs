@@ -21,7 +21,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use arrow::compute::{CastOptions, cast_with_options};
@@ -98,7 +98,8 @@ fn sink_schema(table_schema: &Schema, input: &Schema) -> Result<SchemaRef> {
 }
 
 /// Writes its input to the table as one commit, then points the provider and
-/// its clones at a snapshot that includes it.
+/// its clones at a snapshot that includes it, or marks them stale when that
+/// reload does not happen.
 #[derive(Debug)]
 struct HudiSink {
     provider: HudiDataSource,
@@ -181,7 +182,8 @@ fn cast_to_schema(schema: &SchemaRef, batch: RecordBatch) -> Result<RecordBatch>
 
 impl HudiDataSource {
     /// Commits `batches` and replaces the snapshot with one that includes the
-    /// commit.
+    /// commit. When the snapshot is not replaced, the provider is left stale
+    /// and its next scan reloads the table.
     async fn write(&self, batches: Vec<RecordBatch>, overwrite: bool) -> Result<()> {
         let base_url = self.snapshot().table.base_url();
         let _writer = table_write_lock(&base_url).lock_owned().await;
@@ -191,6 +193,10 @@ impl HudiDataSource {
         let mut table = HudiTable::new_with_options(base_url.as_str(), self.options.clone())
             .await
             .map_err(|e| external_error("Failed to open the Hudi table to write", e))?;
+        // From here the write may commit: a write error can follow a stored
+        // instant, and a cancelled query drops this future at any await. Only
+        // a successful reload disarms it.
+        let stale = StaleOnDrop(Some(self.stale.as_ref()));
         let written = if overwrite {
             table.overwrite(batches).await
         } else {
@@ -199,12 +205,12 @@ impl HudiDataSource {
         .map_err(|e| external_error("Failed to write to the Hudi table", e))?;
         // The commit is durable, so the write succeeds; a scan reloads the
         // table before it reads.
-        if let Err(e) = self.reload_snapshot(&base_url).await {
-            self.stale.store(true, Ordering::SeqCst);
-            warn!(
+        match self.reload_snapshot(&base_url).await {
+            Ok(()) => stale.disarm(),
+            Err(e) => warn!(
                 "Committed instant {} to the Hudi table, but could not reload the table: {e}",
                 written.requested_time.as_deref().unwrap_or_default()
-            );
+            ),
         }
         Ok(())
     }
@@ -224,13 +230,34 @@ impl HudiDataSource {
     }
 
     async fn reload_snapshot(&self, base_url: &Url) -> Result<()> {
-        let reloaded =
-            TableSnapshot::new_with_options(base_url.as_str(), self.options.clone()).await?;
+        let reloaded = TableSnapshot::reopen(base_url.as_str(), self.options.clone()).await?;
         *self
             .snapshot
             .write()
             .unwrap_or_else(PoisonError::into_inner) = Arc::new(reloaded);
         Ok(())
+    }
+}
+
+/// Marks a provider stale when dropped, unless disarmed. Dropped before the
+/// writer lock it is created under, so the flag is set while the lock is held.
+struct StaleOnDrop<'a>(Option<&'a AtomicBool>);
+
+impl StaleOnDrop<'_> {
+    /// The snapshot was replaced, so it is current, whatever an earlier write
+    /// left the flag at.
+    fn disarm(mut self) {
+        if let Some(stale) = self.0.take() {
+            stale.store(false, Ordering::SeqCst);
+        }
+    }
+}
+
+impl Drop for StaleOnDrop<'_> {
+    fn drop(&mut self) {
+        if let Some(stale) = self.0 {
+            stale.store(true, Ordering::SeqCst);
+        }
     }
 }
 
@@ -360,5 +387,67 @@ mod tests {
             .collect();
         assert_eq!(read, ["a", "b"]);
         assert!(!provider.stale.load(Ordering::SeqCst));
+    }
+
+    /// A write that fails once it has started may have stored its instant, so
+    /// it leaves the provider stale; a later write that reloads the table
+    /// leaves it current again.
+    #[tokio::test]
+    async fn a_failed_write_marks_the_provider_stale_until_a_reload() {
+        use arrow_array::{Int64Array, StringArray};
+
+        let dir = tempfile::tempdir().unwrap();
+        let base_uri = dir.path().to_str().unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Utf8, false)]));
+        let ids = |ids: &[&str]| {
+            let column = Arc::new(StringArray::from_iter_values(ids.iter().copied()));
+            RecordBatch::try_new(Arc::clone(&schema), vec![column]).unwrap()
+        };
+        let mut table = HudiTable::create(base_uri)
+            .with_table_name("t")
+            .with_record_key_fields(["id"])
+            .create()
+            .await
+            .unwrap();
+        table.append([ids(&["a"])]).await.unwrap();
+        let provider = HudiDataSource::new(base_uri).await.unwrap();
+        let mismatched = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("n", DataType::Int64, false)])),
+            vec![Arc::new(Int64Array::from(vec![1]))],
+        )
+        .unwrap();
+
+        provider.write(vec![mismatched], false).await.unwrap_err();
+
+        assert!(provider.stale.load(Ordering::SeqCst));
+        provider.write(vec![ids(&["b"])], false).await.unwrap();
+        assert!(!provider.stale.load(Ordering::SeqCst));
+    }
+
+    /// A reload that cannot read the table schema is a failed reload: the
+    /// provider stays stale and the scan reports the error, rather than
+    /// declaring an empty schema that no later statement can plan against.
+    #[tokio::test]
+    async fn a_reload_that_cannot_read_the_schema_keeps_the_provider_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let base_uri = dir.path().to_str().unwrap();
+        // A table that was never written has no schema to read.
+        HudiTable::create(base_uri)
+            .with_table_name("t")
+            .with_record_key_fields(["id"])
+            .create()
+            .await
+            .unwrap();
+        let provider = HudiDataSource::new(base_uri).await.unwrap();
+        assert!(provider.schema().fields().is_empty());
+        provider.stale.store(true, Ordering::SeqCst);
+
+        let error = provider.current_snapshot().await.unwrap_err().to_string();
+
+        assert!(
+            error.contains("Failed to read the Hudi table schema"),
+            "{error}"
+        );
+        assert!(provider.stale.load(Ordering::SeqCst));
     }
 }

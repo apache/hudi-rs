@@ -218,7 +218,10 @@ fn filter_field_matches_partition_column(filter_field: &str, partition_column: &
 ///
 /// The provider reads the table as of its creation or of its latest `INSERT INTO` or
 /// `INSERT OVERWRITE`, including its schema and statistics; create a new provider to see commits
-/// made by other writers.
+/// made by other writers. A write that may have committed without reloading the table, because
+/// the reload failed or the write failed or was cancelled after it started, marks the provider
+/// stale: its next scan reloads the table first, and fails if the reload does. Until then the
+/// schema and statistics are the ones loaded before the write.
 ///
 /// `INSERT INTO` writes its rows into new file groups with
 /// [`Table::append`](hudi_core::table::Table::append), with no index lookup or deduplication, and
@@ -462,6 +465,22 @@ impl TableSnapshot {
         K: AsRef<str>,
         V: Into<String>,
     {
+        Self::open(base_uri, options, false).await
+    }
+
+    /// Opens the table again after a write. A failed schema read fails the
+    /// reopen rather than declaring an empty schema, since the table has a
+    /// commit and the failure is a read that can be retried.
+    pub(crate) async fn reopen(base_uri: &str, options: HashMap<String, String>) -> Result<Self> {
+        Self::open(base_uri, options, true).await
+    }
+
+    async fn open<I, K, V>(base_uri: &str, options: I, schema_required: bool) -> Result<Self>
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: AsRef<str>,
+        V: Into<String>,
+    {
         let all_options: Vec<(String, String)> = options
             .into_iter()
             .map(|(k, v)| (k.as_ref().to_string(), v.into()))
@@ -544,14 +563,16 @@ impl TableSnapshot {
         }
 
         // Cache schema with meta fields at construction for synchronous access
-        let schema = table
-            .get_schema_with_meta_fields()
-            .await
-            .map(SchemaRef::from)
-            .unwrap_or_else(|e| {
+        let schema = match table.get_schema_with_meta_fields().await {
+            Ok(schema) => SchemaRef::from(schema),
+            Err(e) if schema_required => {
+                return Err(external_error("Failed to read the Hudi table schema", e));
+            }
+            Err(e) => {
                 warn!("Failed to get table schema, using empty schema: {e}");
                 SchemaRef::from(Schema::empty())
-            });
+            }
+        };
         let schema = if view_types {
             Arc::new(schema_with_view_types(&schema))
         } else {
@@ -561,6 +582,12 @@ impl TableSnapshot {
         // Cache partition schema at construction for use in supports_filters_pushdown
         let partition_schema = match table.get_partition_schema().await {
             Ok(s) => s,
+            Err(e) if schema_required => {
+                return Err(external_error(
+                    "Failed to read the Hudi table partition schema",
+                    e,
+                ));
+            }
             Err(e) => {
                 warn!("Failed to get partition schema, using empty schema: {e}");
                 Schema::empty()

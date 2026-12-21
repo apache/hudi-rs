@@ -575,27 +575,35 @@ async fn insert_reads_the_table_configs_another_writer_changed() {
     assert_eq!(latest_commit(base_uri).await, before);
 }
 
-/// A write charges the input it holds to the session's memory pool, so an
-/// input over the pool's limit fails before anything is committed.
+/// A write charges the input it holds to the session's memory pool as it
+/// accumulates: one batch fits the pool and commits, while many batches that
+/// each fit but together exceed it fail before anything is committed.
 #[tokio::test]
 async fn insert_over_the_memory_limit_commits_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let base_uri = dir.path().to_str().unwrap();
     create_table(base_uri, TableTypeValue::CopyOnWrite, true).await;
-    let before = latest_commit(base_uri).await;
     let runtime = RuntimeEnvBuilder::new()
         .with_memory_limit(64 * 1024, 1.0)
         .build_arc()
         .unwrap();
-    let config = SessionConfig::new().with_target_partitions(1);
+    let config = SessionConfig::new()
+        .with_target_partitions(1)
+        .with_batch_size(256);
     let ctx = SessionContext::new_with_config_rt(config, runtime);
     let provider = HudiDataSource::new(base_uri).await.unwrap();
     ctx.register_table("t", Arc::new(provider)).unwrap();
+    let sql = |rows: usize| {
+        format!(
+            "INSERT INTO t (id, city, seq) SELECT concat('k', CAST(value AS VARCHAR)), 'sf', value \
+             FROM generate_series(1, {rows})"
+        )
+    };
 
-    let sql = "INSERT INTO t (id, city, seq) \
-               SELECT concat('k', CAST(value AS VARCHAR)), 'sf', value FROM generate_series(1, 100000)";
+    assert_eq!(insert(&ctx, &sql(256)).await, 256);
+    let before = latest_commit(base_uri).await;
     let error = ctx
-        .sql(sql)
+        .sql(&sql(100_000))
         .await
         .unwrap()
         .collect()
@@ -608,6 +616,37 @@ async fn insert_over_the_memory_limit_commits_nothing() {
         "{error}"
     );
     assert_eq!(latest_commit(base_uri).await, before);
+}
+
+/// A write that cannot open the table reports it and commits nothing.
+#[tokio::test]
+async fn insert_reports_a_table_it_cannot_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let base_uri = dir.path().to_str().unwrap();
+    create_table(base_uri, TableTypeValue::CopyOnWrite, true).await;
+    let before = latest_commit(base_uri).await;
+    let ctx = session(base_uri).await;
+    let properties = dir.path().join(".hoodie/hoodie.properties");
+    let moved = dir.path().join("hoodie.properties.moved");
+    std::fs::rename(&properties, &moved).unwrap();
+
+    let sql = "INSERT INTO t (id, city, seq) VALUES ('h', 'sf', 8)";
+    let error = ctx
+        .sql(sql)
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap_err()
+        .to_string();
+    std::fs::rename(&moved, &properties).unwrap();
+
+    assert!(
+        error.contains("Failed to open the Hudi table to write"),
+        "{error}"
+    );
+    assert_eq!(latest_commit(base_uri).await, before);
+    assert_eq!(rows(&ctx).await, ["a|sf|1", "b|nyc|2"]);
 }
 
 /// The provider's location, options, table type, debug form and statistics
