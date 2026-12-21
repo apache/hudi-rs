@@ -129,9 +129,12 @@ impl<'a> CopyGrouper<'a> {
 #[allow(async_fn_in_trait)]
 pub trait HoodieIndex {
     /// Java `HoodieIndex#tagLocation`: the location of each of `keys`, `None`
-    /// for a key the table does not hold. A key stored in several partitions
-    /// resolves to the copy in its own partition, and a key with no copy there
-    /// to the copy in another partition, as a global index tags it.
+    /// for a key the table does not hold. Both indexes look a key up by its
+    /// record key in every partition. The simple index resolves a key stored in
+    /// several partitions to the copy in the key's own partition, or with no
+    /// copy there to a copy in another partition. The record index is global
+    /// and holds one location per record key, which it returns whatever
+    /// partition the key names.
     async fn tag_location(
         &self,
         table: &Table,
