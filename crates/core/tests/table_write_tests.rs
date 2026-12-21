@@ -4679,7 +4679,9 @@ async fn test_empty_record_key_rejected() {
 
 /// The writer writes Parquet base files only, which a Lance table never lists,
 /// so every write verb is refused before it requests an instant, on COW and on
-/// MOR, and the table reads as it did.
+/// MOR, and the table reads as it did. Reading the Lance fixtures needs the
+/// `lance` feature.
+#[cfg(feature = "lance")]
 #[tokio::test]
 async fn writes_to_a_lance_table_are_refused() {
     use hudi_test::{QuickstartTripsTable, SampleTable, TableFormat};

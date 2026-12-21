@@ -1228,8 +1228,9 @@ mod tests {
         );
     }
 
-    /// Without the `lance` feature compaction of a Lance table is refused before
-    /// it schedules anything, so no pending compaction instant is left behind.
+    /// Compaction of a Lance table is refused before it schedules anything, so
+    /// no pending compaction instant is left behind: the writer produces Parquet
+    /// base files only, whether or not the `lance` feature is built.
     #[cfg(not(feature = "lance"))]
     #[tokio::test]
     async fn lance_compaction_is_refused_before_scheduling_without_the_lance_feature() {
@@ -1242,7 +1243,8 @@ mod tests {
             .await
             .expect_err("compacting Lance base files needs the feature");
         assert!(
-            err.to_string().contains("Unsupported base file format: lance (hudi-core was built without its `lance` feature"),
+            err.to_string()
+                .contains("writing a table whose base file format is lance is not supported"),
             "{err}"
         );
 
