@@ -1806,6 +1806,55 @@ async fn test_delete_with_no_keys_is_noop() {
     }
 }
 
+/// An empty delete is refused on a table that refuses a delete of a missing key, with the
+/// same error, and neither leaves anything on the timelines.
+#[tokio::test]
+async fn test_delete_with_no_keys_refuses_what_a_delete_refuses() {
+    for (table_type, key, value) in [
+        (TableTypeValue::CopyOnWrite, "hoodie.keep.min.commits", "0"),
+        (TableTypeValue::MergeOnRead, "hoodie.keep.min.commits", "0"),
+        (
+            TableTypeValue::CopyOnWrite,
+            "hoodie.record.merge.mode",
+            "CUSTOM",
+        ),
+        (
+            TableTypeValue::MergeOnRead,
+            "hoodie.populate.meta.fields",
+            "false",
+        ),
+    ] {
+        let dir = tempdir().unwrap();
+        let mut table = Table::create(dir.path().to_str().unwrap())
+            .with_table_name("trips")
+            .with_table_type(table_type.clone())
+            .with_record_key_fields(["id"])
+            .create()
+            .await
+            .unwrap();
+        table.upsert([sample_batch()]).await.unwrap();
+        rewrite_table_props(dir.path(), &[], &[(key, value)]);
+        let mut table = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+
+        let before = timelines_and_markers(dir.path());
+        let missing = table
+            .delete_keys([HoodieKey {
+                record_key: "missing".to_string(),
+                partition_path: String::new(),
+            }])
+            .await
+            .unwrap_err();
+        let empty = table
+            .delete_keys(Vec::<HoodieKey>::new())
+            .await
+            .unwrap_err();
+        let case = format!("{table_type:?} {key}={value}");
+        assert!(missing.to_string().contains(key), "{case}: {missing}");
+        assert_eq!(empty.to_string(), missing.to_string(), "{case}");
+        assert_eq!(timelines_and_markers(dir.path()), before, "{case}");
+    }
+}
+
 #[tokio::test]
 async fn test_upsert_deduplicates_keys_and_delete_missing_key_is_noop() {
     let dir = tempdir().unwrap();

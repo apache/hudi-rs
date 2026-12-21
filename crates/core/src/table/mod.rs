@@ -752,11 +752,7 @@ impl Table {
         &mut self,
         beside: impl Future<Output = Result<T>>,
     ) -> Result<T> {
-        crate::write::ensure_writable_table_version(self)?;
-        crate::write::ensure_complex_keygen_validated(&self.hudi_configs)?;
-        crate::index::record_index_lookup_concurrency(&self.hudi_configs)?;
-        crate::write::archival::validated_keep_range(&self.hudi_configs)?;
-        crate::write::metadata::metadata_hfile_codec_for(self)?;
+        self.validate_configs_for_write()?;
         let (layout, beside) = futures::join!(
             crate::write::metadata::ensure_supported_metadata_layout(self),
             beside
@@ -772,6 +768,16 @@ impl Table {
         // future's layout past the compiler's query depth limit.
         Box::pin(self.refuse_write_to_bootstrap_skeletons()).await?;
         Ok(beside)
+    }
+
+    /// The checks of [`Self::validate_for_write`] that read only the table's configs.
+    pub(crate) fn validate_configs_for_write(&self) -> Result<()> {
+        crate::write::ensure_writable_table_version(self)?;
+        crate::write::ensure_complex_keygen_validated(&self.hudi_configs)?;
+        crate::index::record_index_lookup_concurrency(&self.hudi_configs)?;
+        crate::write::archival::validated_keep_range(&self.hudi_configs)?;
+        crate::write::metadata::metadata_hfile_codec_for(self)?;
+        Ok(())
     }
 
     /// Refuse a write to a table that still holds a METADATA_ONLY bootstrap skeleton.
