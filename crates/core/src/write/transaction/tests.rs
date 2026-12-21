@@ -112,8 +112,15 @@ async fn merge_with_token(
     token: &str,
     rows: &[(&str, i64)],
 ) -> WriteStatus {
+    let mut handle = merge_handle(table, instant, city, base, token);
+    handle.create_marker().await.unwrap();
+    handle.write(&batch(city, rows)).await.unwrap();
+    handle.close().await.unwrap().unwrap()
+}
+
+fn merge_handle(table: &Table, instant: &str, city: &str, base: &str, token: &str) -> MergeHandle {
     let file_id = base.rsplit_once('/').unwrap().1.split('_').next().unwrap();
-    let mut handle = MergeHandle::builder(table.base_url().as_str())
+    MergeHandle::builder(table.base_url().as_str())
         .with_resolved_options(table.hudi_options())
         .with_data_schema(schema())
         .with_instant_time(instant)
@@ -123,10 +130,7 @@ async fn merge_with_token(
         .with_task_partition_id(0)
         .with_file_slice(Some(base), &[])
         .build()
-        .unwrap();
-    handle.create_marker().await.unwrap();
-    handle.write(&batch(city, rows)).await.unwrap();
-    handle.close().await.unwrap().unwrap()
+        .unwrap()
 }
 
 fn path(status: &WriteStatus) -> String {
@@ -2084,5 +2088,118 @@ async fn test_rollback_failed_data_file_delete_resumed() {
             expected(&[("a", 1), ("b", 2)]),
             "{ctx}"
         );
+    }
+}
+
+/// A handle closed without `create_marker` marks its file, so rolling its
+/// instant back deletes the file, which then never reads as committed once
+/// the next commit leaves no older active instant.
+#[tokio::test]
+async fn test_rollback_deletes_file_closed_without_create_marker() {
+    for metadata in [false, true] {
+        let ctx = format!("metadata table enabled: {metadata}");
+        let dir = tempfile::tempdir().unwrap();
+        let mut table = create_table(dir.path(), metadata).await;
+        let instant = table
+            .start_commit(WriteOperationType::Insert)
+            .await
+            .unwrap();
+        let mut handle = create_handle(&table, &instant, "sf", "group-x");
+        handle.write(&batch("sf", &[("x", 1)])).await.unwrap();
+        let staged = path(&handle.close().await.unwrap());
+
+        assert!(table.rollback(&instant).await.unwrap(), "{ctx}");
+        commit_file(&mut table, "sf", "group-y", &[("y", 2)]).await;
+        assert_eq!(rows(dir.path()).await, expected(&[("y", 2)]), "{ctx}");
+        assert!(!dir.path().join(&staged).exists(), "{ctx}");
+    }
+}
+
+/// A merge flush closed without `create_marker` and superseded by a later
+/// flush is deleted by the commit, so a listing read sees one base file of
+/// the instant in the group.
+#[tokio::test]
+async fn test_commit_deletes_superseded_flush_closed_without_create_marker() {
+    for metadata in [false, true] {
+        let ctx = format!("metadata table enabled: {metadata}");
+        let dir = tempfile::tempdir().unwrap();
+        let mut table = create_table(dir.path(), metadata).await;
+        let base = commit_base(&mut table).await;
+        let instant = table
+            .start_commit(WriteOperationType::Upsert)
+            .await
+            .unwrap();
+        let mut handle = merge_handle(&table, &instant, "sf", &base, "0-1-0");
+        handle.write(&batch("sf", &[("a", 10)])).await.unwrap();
+        let first = handle.close().await.unwrap().unwrap();
+        let superseded = path(&first);
+        let second = merge(&table, &instant, "sf", &superseded, &[("b", 20)]).await;
+
+        table
+            .commit(
+                &instant,
+                vec![first, second],
+                &schema(),
+                &CommitOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            rows(dir.path()).await,
+            expected(&[("a", 10), ("b", 20)]),
+            "{ctx}"
+        );
+        assert!(!dir.path().join(&superseded).exists(), "{ctx}");
+    }
+}
+
+/// Each handle stores its marker with one PUT, before the PUT of its file,
+/// whether or not `create_marker` was awaited first: CREATE for a create
+/// handle, MERGE for a merge handle.
+#[tokio::test]
+async fn test_handle_marker_put_once_before_file() {
+    use crate::storage::recording::{RequestKind, record_all_storage_requests};
+    for marked_first in [false, true] {
+        let ctx = format!("create_marker awaited first: {marked_first}");
+        let dir = tempfile::tempdir().unwrap();
+        let mut table = create_table(dir.path(), false).await;
+        let base = commit_base(&mut table).await;
+        let instant = table
+            .start_commit(WriteOperationType::Upsert)
+            .await
+            .unwrap();
+
+        let recording = record_all_storage_requests(std::time::Duration::ZERO);
+        let mut create = create_handle(&table, &instant, "nyc", "group-1");
+        let mut merge = merge_handle(&table, &instant, "sf", &base, "0-1-0");
+        if marked_first {
+            create.create_marker().await.unwrap();
+            merge.create_marker().await.unwrap();
+        }
+        create.write(&batch("nyc", &[("c", 3)])).await.unwrap();
+        let created = path(&create.close().await.unwrap());
+        merge.write(&batch("sf", &[("a", 10)])).await.unwrap();
+        let merged = path(&merge.close().await.unwrap().unwrap());
+
+        let puts: Vec<String> = recording
+            .log
+            .all_requests()
+            .into_iter()
+            .filter(|request| request.kind == RequestKind::Put)
+            .map(|request| request.path)
+            .collect();
+        let temp = format!(".hoodie/.temp/{instant}");
+        let position = |suffix: &str| {
+            let found: Vec<usize> = (0..puts.len())
+                .filter(|i| puts[*i].ends_with(suffix))
+                .collect();
+            assert_eq!(found.len(), 1, "{ctx}: {suffix} in {puts:?}");
+            found[0]
+        };
+        for (file, io_type) in [(&created, "CREATE"), (&merged, "MERGE")] {
+            let marker = position(&format!("{temp}/{file}.marker.{io_type}"));
+            assert!(marker < position(file), "{ctx}: {puts:?}");
+        }
+        assert_eq!(puts.len(), 4, "{ctx}: {puts:?}");
     }
 }
