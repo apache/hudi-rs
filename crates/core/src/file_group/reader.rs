@@ -1104,7 +1104,9 @@ impl FileGroupReader {
     /// each log block completed. From table version 8, passing a file slice's
     /// log files leaves out those of a commit that never completed. Below
     /// version 8 the check is per block and needs the timeline, so it also
-    /// needs a reader from the table, with file group reader version 2.
+    /// needs a reader from the table, and a read that file group reader version 2
+    /// serves, which a metadata table read or one of a table that drops its
+    /// partition fields is not.
     pub async fn read_file_slice_from_paths<I, S>(
         &self,
         base_file_path: &str,
