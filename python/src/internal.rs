@@ -336,12 +336,7 @@ impl HudiRecordBatchStream {
 
     fn __next__(slf: PyRef<'_, Self>, py: Python) -> PyResult<Option<Py<PyAny>>> {
         let stream = slf.inner.clone();
-        let result = py.detach(|| {
-            rt().block_on(async move {
-                let mut stream = stream.lock().await;
-                stream.next().await
-            })
-        });
+        let result = py.detach(|| next_batch(&stream));
 
         match result {
             Some(Ok(batch)) => Ok(Some(batch.to_pyarrow(py)?.unbind())),
@@ -422,7 +417,7 @@ fn next_batch(stream: &Arc<Mutex<RecordBatchBoxStream>>) -> Option<HudiResult<Re
 /// reading only its schema loses no rows. A stream without batches has no columns.
 fn peek_schema(stream: &Arc<Mutex<RecordBatchBoxStream>>) -> HudiResult<SchemaRef> {
     let stream = stream.clone();
-    run_on_runtime(async move {
+    try_on_runtime(async move {
         let mut stream = stream.lock().await;
         match stream.next().await {
             None => Ok(Arc::new(Schema::empty())),
@@ -434,7 +429,7 @@ fn peek_schema(stream: &Arc<Mutex<RecordBatchBoxStream>>) -> HudiResult<SchemaRe
                 Ok(schema)
             }
         }
-    })?
+    })
 }
 
 /// Runs `future` as a task on the binding's runtime and waits for it.
@@ -450,6 +445,15 @@ where
 {
     futures::executor::block_on(rt().spawn(future))
         .map_err(|e| CoreError::ReadFileSliceError(format!("the read task failed: {e}")))
+}
+
+/// [`run_on_runtime`] for a future that returns a Hudi result itself.
+fn try_on_runtime<F, T>(future: F) -> HudiResult<T>
+where
+    F: std::future::Future<Output = HudiResult<T>> + Send + 'static,
+    T: Send + 'static,
+{
+    run_on_runtime(future)?
 }
 
 fn export_stream<'py>(
@@ -982,12 +986,11 @@ impl HudiTable {
         let read_options = options.unwrap_or_default().to_inner();
         let table = self.inner.clone();
         let (stream, schema) = py.detach(|| {
-            run_on_runtime(async move {
+            try_on_runtime(async move {
                 let stream = table.read_stream(&read_options).await?;
                 let schema = table.get_read_schema(&read_options).await?;
-                Ok::<_, CoreError>((stream, schema))
+                Ok((stream, schema))
             })
-            .and_then(|result| result)
             .map_err(PythonError::from)
         })?;
         Ok(HudiRecordBatchStream::from_stream(
@@ -1011,8 +1014,7 @@ impl HudiTable {
         let read_options = options.unwrap_or_default().to_inner();
         let table = self.inner.clone();
         py.detach(|| {
-            run_on_runtime(async move { table.get_read_schema(&read_options).await })
-                .and_then(|result| result)
+            try_on_runtime(async move { table.get_read_schema(&read_options).await })
                 .map_err(PythonError::from)
         })?
         .to_pyarrow(py)
@@ -1035,12 +1037,11 @@ impl HudiTable {
         let read_options = options.unwrap_or_default().to_inner();
         let table = self.inner.clone();
         let (batches, schema) = py.detach(|| {
-            run_on_runtime(async move {
+            try_on_runtime(async move {
                 let batches = table.read(&read_options).await?;
                 let schema = table.get_read_schema(&read_options).await?;
-                Ok::<_, CoreError>((batches, Arc::new(schema)))
+                Ok((batches, Arc::new(schema)))
             })
-            .and_then(|result| result)
             .map_err(PythonError::from)
         })?;
         let batches = batches

@@ -167,6 +167,10 @@ def test_read_stream_exports_an_arrow_c_stream(trips_table):
     cast = pa.RecordBatchReader.from_stream(stream, schema=requested).read_all()
     assert cast.schema == requested
     assert fares(cast) == LATEST
+    dataset = table.to_dataset(HudiReadOptions(projection=["id", "fare"]))
+    cast = pa.RecordBatchReader.from_stream(dataset, schema=requested).read_all()
+    assert cast.schema == requested
+    assert fares(cast) == LATEST
 
 
 def test_file_group_reader_stream_exports_the_schema_of_its_first_batch(trips_table):
@@ -257,6 +261,7 @@ def test_dataset_reads_from_a_thread_with_a_small_stack(trips_table):
             rows.append(pa.RecordBatchReader.from_stream(dataset).read_all().num_rows)
             rows.append(dataset.to_table(columns=["id"]).num_rows)
             rows.append(table.to_pyarrow_table(HudiReadOptions(projection=["id"])).num_rows)
+            rows.append(sum(batch.num_rows for batch in table.read_stream()))
 
         threading.stack_size(256 * 1024)
         thread = threading.Thread(target=scan)
@@ -269,7 +274,7 @@ def test_dataset_reads_from_a_thread_with_a_small_stack(trips_table):
         [sys.executable, "-c", script], capture_output=True, text=True, timeout=120
     )
     assert run.returncode == 0, run.stderr[-2000:]
-    assert run.stdout.strip() == "[3, 3, 3]"
+    assert run.stdout.strip() == "[3, 3, 3, 3]"
 
 
 def test_dataset_refuses_pyarrow_older_than_15(trips_table, monkeypatch):

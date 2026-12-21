@@ -160,7 +160,17 @@ class HudiDataset:
 
     def __arrow_c_stream__(self, requested_schema: Optional[object] = None) -> object:
         """Export a new read of every column as an Arrow C stream."""
-        return self._reader(self._options).__arrow_c_stream__(requested_schema)
+        if self._options.query_type() != HudiQueryType.Incremental:
+            return self._table.read_stream(self._options).__arrow_c_stream__(
+                requested_schema
+            )
+        reader = self._reader(self._options)
+        try:
+            return reader.__arrow_c_stream__(requested_schema)
+        except NotImplementedError:
+            # pyarrow 15 cannot cast to a requested schema, which the capsule protocol
+            # treats as best effort, so the read's own schema is exported.
+            return reader.__arrow_c_stream__()
 
     def _reader(self, options: HudiReadOptions) -> pa.RecordBatchReader:
         if options.query_type() == HudiQueryType.Incremental:
