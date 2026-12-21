@@ -338,6 +338,39 @@ def test_dataset_options_pass_through(trips_table):
     assert sorted(changed["id"].to_pylist()) == ["t2", "t4"]
 
 
+def test_incremental_dataset_export_falls_back_to_its_own_schema(
+    trips_table, monkeypatch
+):
+    """A reader that cannot cast, as on pyarrow 15, exports the read's own schema."""
+    asked = []
+
+    class NoCasts:
+        def __init__(self, reader):
+            self.reader = reader
+
+        def __arrow_c_stream__(self, requested_schema=None):
+            asked.append(requested_schema is not None)
+            if requested_schema is not None:
+                raise NotImplementedError("Casting to requested_schema")
+            return self.reader.__arrow_c_stream__()
+
+    reader = HudiDataset._reader
+    monkeypatch.setattr(
+        HudiDataset, "_reader", lambda self, options: NoCasts(reader(self, options))
+    )
+    incremental = (
+        HudiReadOptions(projection=["id", "fare"])
+        .with_query_type(HudiQueryType.Incremental)
+        .with_start_timestamp(trips_table.first.completion_time)
+    )
+    dataset = trips_table.table.to_dataset(incremental)
+    requested = pa.schema([("id", pa.large_string()), ("fare", pa.float64())])
+    exported = pa.RecordBatchReader.from_stream(dataset, schema=requested).read_all()
+    assert asked == [True, False]
+    assert exported.schema == pa.schema([("id", pa.string()), ("fare", pa.float64())])
+    assert fares(exported) == {"t2": 50.0, "t4": 10.0}
+
+
 def test_polars_scans_the_dataset_with_pushdown(trips_table):
     table = trips_table.table
     pl = pytest.importorskip("polars")
