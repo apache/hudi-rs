@@ -58,7 +58,11 @@ apache-avro = { version = "0.21", features = ["derive"] }
 apache-avro-derive = { version = "0.21" }
 
 # datafusion
-datafusion = { version = "55.2" }
+# Without its defaults, so building hudi does not force DataFusion's stack
+# overflow protection, CSV/JSON compression codecs or crypto and nested function
+# registrations on a consumer. Each crate names the features it uses; tests and
+# benchmarks turn the defaults back on.
+datafusion = { version = "55.2", default-features = false }
 datafusion-expr = { version = "55.2" }
 datafusion-common = { version = "55.2" }
 datafusion-physical-expr = { version = "55.2" }
