@@ -34,6 +34,9 @@ pub struct ReaderParameters {
     /// Whether to emit delete records in the output.
     pub emit_delete: bool,
 
+    /// Requested changelog columns. When unset, the caller requests every column.
+    pub changelog_projection: Option<Vec<String>>,
+
     /// Whether to sort the output records.
     pub sort_output: bool,
 

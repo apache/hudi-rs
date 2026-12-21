@@ -228,6 +228,38 @@ async fn test_v9_txns_cow_tables() {
     }
 }
 
+#[tokio::test]
+async fn test_cow_partition_not_in_preserves_literal_whitespace() {
+    let base_url = SampleTable::V9TxnsSimpleMeta.url_to_cow();
+    let ctx = SessionContext::new();
+    let hudi = HudiDataSource::new(base_url.as_str()).await.unwrap();
+    ctx.register_table("txns", Arc::new(hudi)).unwrap();
+
+    // Four literals keep the predicate as an InList during optimization.
+    let batches = ctx
+        .sql(
+            "SELECT txn_id FROM txns \
+             WHERE region NOT IN (' us ', 'no-such-region-1', 'no-such-region-2', 'no-such-region-3') \
+             ORDER BY txn_id",
+        )
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let ids: Vec<_> = batches
+        .iter()
+        .flat_map(|batch| get_str_column(batch, "txn_id"))
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            "TXN-001", "TXN-003", "TXN-007", "TXN-008", "TXN-011", "TXN-012", "TXN-013", "TXN-014",
+            "TXN-015", "TXN-016", "TXN-017", "TXN-018",
+        ]
+    );
+}
+
 // ============================================================================
 // MOR tests (read-optimized mode, after compaction + clustering)
 // ============================================================================
