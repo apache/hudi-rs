@@ -104,17 +104,19 @@ print(rows)
 ```
 
 The end above is in local time, matching the `LOCAL` timeline time zone hudi-rs gives new
-tables; for a table whose `HudiTable.timezone` is `utc` (`hoodie.table.timeline.timezone`),
-take the time in UTC. The first checkpoint can be the `completion_time` of the write the
+tables, so the consumer must run in the writer's time zone; for a table whose
+`HudiTable.timezone` is `utc` (`hoodie.table.timeline.timezone`), take the time in UTC. The first checkpoint can be the `completion_time` of the write the
 consumer starts after, or `"0"` to start from the beginning of the active timeline.
 
 The lag must exceed the time a writer takes to store its completed instant after minting the
-completion time. A commit that becomes visible later than that, with a completion time at or
-before a stored end, is skipped by every later window. Where storage writes can stall for
+completion time, plus any amount by which the consumer's clock runs ahead of the writer's. A
+commit that becomes visible later than that, with a completion time at or before a stored end,
+is skipped by every later window. Where storage writes can stall for
 longer, start each window some time before the stored checkpoint and drop the rows already
 processed, by `_hoodie_record_key` and `_hoodie_commit_time`. On version 6 tables the window
-bounds requested times, so a commit still running when the end was fixed is skipped the same
-way; overlap the windows there too.
+bounds requested times, so a commit requested at or before the end and still running when the
+handle lists the timeline is skipped the same way; overlap the windows there by more than the
+longest commit takes.
 
 The Python timeline exposes each instant's requested time only (`HudiInstant.timestamp`),
 not its completion time, so a consumer cannot take its checkpoint from the timeline; use an

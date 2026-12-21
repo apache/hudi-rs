@@ -76,7 +76,7 @@ print(con.sql(f"SELECT city, sum(fare) AS total FROM read_hudi('{base_uri}') GRO
 ```
 
 The extension is maintained outside hudi-rs and carries its own copy of it. Checked with
-DuckDB 2.0.1, it reads the copy-on-write and merge-on-read tables hudi-rs writes at table
+DuckDB 2.0.1 and extension build `bdd19db0e3`, it reads the copy-on-write and merge-on-read tables hudi-rs writes at table
 versions 8 and 9, except a merge-on-read table in which a file group's log files delete every
 row of the group: that read fails with an internal error. Read such a table through Arrow as
 above, or compact it first.
