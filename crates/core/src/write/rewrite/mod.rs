@@ -66,8 +66,8 @@ pub(crate) use compaction::{await_async_compaction, compact_table, maybe_compact
 use cow::*;
 use mor::*;
 use rows::*;
-pub(crate) use validate::ensure_writable_table_version;
 use validate::*;
+pub(crate) use validate::{ensure_parquet_base_file_format, ensure_writable_table_version};
 
 /// Options controlling an upsert.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

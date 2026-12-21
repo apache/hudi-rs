@@ -45,6 +45,22 @@ pub(crate) fn ensure_writable_table_version(table: &Table) -> Result<()> {
     Ok(())
 }
 
+/// The writer produces Parquet base files only. A table configured for another
+/// base file format lists only files of that format, so Parquet files written
+/// to it would never be read.
+pub(crate) fn ensure_parquet_base_file_format(table: &Table) -> Result<()> {
+    use crate::config::table::BaseFileFormatValue;
+
+    match BaseFileFormatValue::from_configs(&table.hudi_configs)? {
+        None | Some(BaseFileFormatValue::Parquet) => Ok(()),
+        Some(format) => Err(CoreError::Unsupported(format!(
+            "writing a table whose base file format is {} is not supported; only parquet \
+             base files are written",
+            format.as_ref()
+        ))),
+    }
+}
+
 /// SET may not target record-key or partition columns: changing a row's
 /// identity would strand its index entry and diverge the partition value from
 /// the path it physically lives in.

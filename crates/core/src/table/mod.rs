@@ -753,6 +753,7 @@ impl Table {
         beside: impl Future<Output = Result<T>>,
     ) -> Result<T> {
         crate::write::ensure_writable_table_version(self)?;
+        crate::write::ensure_parquet_base_file_format(self)?;
         crate::write::ensure_complex_keygen_validated(&self.hudi_configs)?;
         crate::index::record_index_lookup_concurrency(&self.hudi_configs)?;
         crate::write::archival::validated_keep_range(&self.hudi_configs)?;

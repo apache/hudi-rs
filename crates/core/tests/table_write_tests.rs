@@ -4677,6 +4677,81 @@ async fn test_empty_record_key_rejected() {
     );
 }
 
+/// The writer writes Parquet base files only, which a Lance table never lists,
+/// so every write verb is refused before it requests an instant, on COW and on
+/// MOR, and the table reads as it did.
+#[tokio::test]
+async fn writes_to_a_lance_table_are_refused() {
+    use hudi_test::{QuickstartTripsTable, SampleTable, TableFormat};
+
+    let cow = SampleTable::V9LanceTxnsSimple.path_fresh(TableFormat::Cow);
+    let mor = QuickstartTripsTable::V9TripsLance.path_fresh(TableFormat::MorAvro);
+    for (path, is_mor) in [(cow, false), (mor, true)] {
+        let mut table = Table::new(&path).await.unwrap();
+        let batches = table.read(&ReadOptions::new()).await.unwrap();
+        let rows = arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap();
+        let meta_value = |name: &str| {
+            let column = rows.column_by_name(name).unwrap();
+            hudi_test::util::str_values(column.as_ref())[0].to_string()
+        };
+        let key = HoodieKey {
+            record_key: meta_value("_hoodie_record_key"),
+            partition_path: meta_value("_hoodie_partition_path"),
+        };
+        let listed = hoodie_listing(&path);
+        let refused = |verb: &str, result: hudi_core::error::Result<()>| {
+            let error = result.unwrap_err();
+            assert!(
+                matches!(&error, CoreError::Unsupported(message)
+                    if message.contains("base file format is lance")),
+                "{path} {verb}: {error}"
+            );
+            assert_eq!(hoodie_listing(&path), listed, "{path} {verb}");
+        };
+
+        refused("append", table.append([rows.clone()]).await.map(|_| ()));
+        refused(
+            "overwrite",
+            table.overwrite([rows.clone()]).await.map(|_| ()),
+        );
+        refused("upsert", table.upsert([rows.clone()]).await.map(|_| ()));
+        refused("delete_keys", table.delete_keys([key]).await.map(|_| ()));
+        if is_mor {
+            refused("compact", table.compact().await.map(|_| ()));
+        }
+
+        let after = Table::new(&path)
+            .await
+            .unwrap()
+            .read(&ReadOptions::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            after.iter().map(RecordBatch::num_rows).sum::<usize>(),
+            rows.num_rows(),
+            "{path}"
+        );
+    }
+}
+
+/// Every path under the table's `.hoodie`, pending instants included.
+fn hoodie_listing(base_path: &str) -> Vec<String> {
+    let root = std::path::Path::new(base_path).join(".hoodie");
+    let mut dirs = vec![root.clone()];
+    let mut listed = Vec::new();
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path.clone());
+            }
+            listed.push(path.strip_prefix(&root).unwrap().display().to_string());
+        }
+    }
+    listed.sort();
+    listed
+}
+
 /// Spark writes its metadata table files with the `_hoodie_*` meta fields, and
 /// readers merge a metadata file slice to its base file's schema, so rs blocks
 /// appended to Spark's base files must carry those fields too.
