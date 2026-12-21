@@ -331,8 +331,8 @@ class HudiLogBlock:
             does not record one, as for a corrupt block.
         target_instant_time (Optional[str]): The instant a rollback block rolls back.
         record_count (Optional[int]): The records a block declares: rows of a data block,
-            deleted keys of a delete block, and 0 for a command block. Read from the block
-            without decoding its records. ``None`` for a corrupt block, and for a block whose content
+            deleted keys of a delete block, and 0 for a command block. Data blocks are
+            not decoded to count them; a delete block is. ``None`` for a corrupt block, and for a block whose content
             is in a version that cannot be counted, such as the delete blocks of Hudi 0.13 and
             earlier.
         header (Dict[str, str]): The block's header, keyed by the names Hudi's Java

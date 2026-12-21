@@ -74,26 +74,17 @@ impl ResidentBudget {
             .is_ok()
     }
 
-    /// Give back `bytes` taken by [`Self::try_reserve`].
-    pub(crate) fn release(&self, bytes: u64) {
-        self.0.fetch_add(bytes, std::sync::atomic::Ordering::AcqRel);
-    }
-
     /// Bytes not reserved yet.
     pub(crate) fn remaining(&self) -> u64 {
         self.0.load(std::sync::atomic::Ordering::Acquire)
     }
 }
 
-/// `None` when the read ran out of file. Any other error, a failed read of
-/// storage or a footer this reader cannot parse, is returned as it is, so a
-/// footer key from a newer writer fails the read rather than dropping the block.
-fn eof_as_none<T>(result: Result<T>) -> Result<Option<T>> {
-    match result {
-        Ok(value) => Ok(Some(value)),
-        Err(CoreError::ReadLogFileError(e)) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(None),
-        Err(e) => Err(e),
-    }
+fn content_length_disagrees(magic_pos: u64, content_length: u64, block_length: u64) -> CoreError {
+    CoreError::LogFormatError(format!(
+        "Block at offset {magic_pos} has a content length of {content_length} bytes that \
+         disagrees with its block length of {block_length}"
+    ))
 }
 
 pub struct LogFileReader {
@@ -717,8 +708,14 @@ impl LogFileReader {
             .ok_or_else(|| CoreError::LogFormatError("Content length overflow".to_string()))?;
         // The content length is not checked by `is_block_corrupted`, and one that
         // runs past the block would read the next block as this one's content.
+        // The block's span is sound, so it is not skipped as corrupt: that would
+        // drop its records, or bring back the rows a delete block removes.
         if after_content > block_end {
-            return Ok(Some(self.create_corrupted_block(magic_pos).await?));
+            return Err(content_length_disagrees(
+                magic_pos,
+                content_length,
+                block_length,
+            ));
         }
         let resident_content = if self.reader.has_resident(content_position, after_content)
             && resident_budget.try_reserve(content_length)
@@ -753,24 +750,17 @@ impl LogFileReader {
             None
         };
         self.reader.seek_to(after_content);
-        // A content length that disagrees with the block points the footer at other
-        // bytes. Where those parse, the block ends in the wrong place and is
-        // corrupt; where they do not, the read fails.
-        let footer = eof_as_none(
-            self.read_block_metadata(BlockMetadataType::Footer, &format_version)
-                .await,
-        )?;
-        let ends_at_block_end = footer.is_some()
-            && eof_as_none(self.read_total_block_length(&format_version).await)?.is_some()
-            && self.reader.position() == block_end;
-        let Some(footer) = footer.filter(|_| ends_at_block_end) else {
-            let kept = resident_content
-                .as_ref()
-                .or(resident_prefix.as_ref())
-                .map_or(0, |bytes| bytes.len() as u64);
-            resident_budget.release(kept);
-            return Ok(Some(self.create_corrupted_block(magic_pos).await?));
-        };
+        let footer = self
+            .read_block_metadata(BlockMetadataType::Footer, &format_version)
+            .await?;
+        let _ = self.read_total_block_length(&format_version).await?;
+        if self.reader.position() != block_end {
+            return Err(content_length_disagrees(
+                magic_pos,
+                content_length,
+                block_length,
+            ));
+        }
 
         let mut block = LogBlock::new(
             format_version,
@@ -1290,13 +1280,11 @@ mod tests {
         Ok(())
     }
 
-    /// A content length that disagrees with the block's own length never lets the
-    /// headers-only walk read the next block as this one's content. Where the
-    /// footer it then points at still parses, the block is corrupt and the walk
-    /// goes on to the next one, giving back what the block had reserved of the
-    /// residency budget. Where that footer cannot be parsed, the walk fails.
+    /// A content length that disagrees with the block's own length fails the
+    /// headers-only walk, rather than reading the next block as this one's
+    /// content or skipping the block and its records.
     #[tokio::test]
-    async fn test_content_length_that_disagrees_with_the_block_is_not_read_through() -> Result<()> {
+    async fn test_content_length_that_disagrees_with_the_block_is_an_error() -> Result<()> {
         let (avro_dir, avro_name) = get_valid_log_avro_data();
         let (rollback_dir, rollback_name) = get_valid_log_rollback();
         let avro = std::fs::read(PathBuf::from(&avro_dir).join(&avro_name)).unwrap();
@@ -1310,50 +1298,37 @@ mod tests {
             .collect();
         assert_eq!(at.len(), 1, "the fixture's content length is found once");
         let tmp = tempfile::tempdir().unwrap();
-        let file_budget = (avro.len() + rollback.len()) as u64;
         let walk = |bytes: Vec<u8>| {
             std::fs::write(tmp.path().join(&avro_name), &bytes).unwrap();
             async {
-                let mut budget = file_budget;
-                let blocks = create_log_file_reader(tmp.path().to_str().unwrap(), &avro_name)
+                create_log_file_reader(tmp.path().to_str().unwrap(), &avro_name)
                     .await?
-                    .read_all_blocks_metadata_only(&mut budget)
-                    .await?;
-                let kept: Vec<u64> = blocks
-                    .iter()
-                    .map(|b| b.resident_content.as_ref().map_or(0, |c| c.len() as u64))
-                    .collect();
-                let types: Vec<BlockType> = blocks.into_iter().map(|b| b.block_type).collect();
-                assert_eq!(budget, file_budget - kept.iter().sum::<u64>());
-                Ok::<_, CoreError>((types, kept))
+                    .read_all_blocks_metadata_only_unbounded()
+                    .await
             }
         };
 
-        let intact = [avro.clone(), rollback].concat();
-        let (types, kept) = walk(intact.clone()).await?;
-        assert_eq!(types, vec![BlockType::AvroData, BlockType::Command]);
-        assert!(kept[0] > 0, "the intact data block is kept");
-        let damaged = |length: u64| {
-            let mut damaged = intact.clone();
-            damaged[at[0]..at[0] + 8].copy_from_slice(&length.to_be_bytes());
-            damaged
-        };
-        for length in [0u64, 239] {
-            let err = walk(damaged(length)).await.unwrap_err();
-            assert!(
-                matches!(err, CoreError::Utf8Error(_) | CoreError::LogFormatError(_)),
-                "content length {length}: {err:?}"
-            );
-        }
-        // 241 and 245 end inside the block, after the content was reserved.
-        for length in [241u64, 245, 345] {
-            let (types, kept_after) = walk(damaged(length)).await?;
-            assert_eq!(
-                types,
-                vec![BlockType::Corrupted, BlockType::Command],
-                "content length {length}"
-            );
-            assert_eq!(kept_after, vec![0, kept[1]], "content length {length}");
+        // The damaged block is followed by another one, and then on its own.
+        for (place, tail) in [("first", rollback), ("last", Vec::new())] {
+            let intact = [avro.clone(), tail].concat();
+            let blocks = walk(intact.clone()).await?;
+            assert_eq!(blocks[0].block_type, BlockType::AvroData, "{place}");
+            // Shorter lengths point the footer inside the content; longer ones
+            // into the footer or past the block.
+            for length in [0u64, 239, 241, 245, 252, 345] {
+                let mut damaged = intact.clone();
+                damaged[at[0]..at[0] + 8].copy_from_slice(&length.to_be_bytes());
+                let err = walk(damaged).await.unwrap_err();
+                assert!(
+                    matches!(
+                        err,
+                        CoreError::LogFormatError(_)
+                            | CoreError::Utf8Error(_)
+                            | CoreError::ReadLogFileError(_)
+                    ),
+                    "{place} block, content length {length}: {err:?}"
+                );
+            }
         }
         Ok(())
     }

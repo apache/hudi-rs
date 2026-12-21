@@ -494,22 +494,24 @@ mod tests {
     /// A declared count larger than the content can hold, at four bytes a record,
     /// is an error rather than a count.
     #[tokio::test]
-    async fn test_avro_count_larger_than_the_content_is_an_error() -> Result<()> {
+    async fn test_avro_or_cdc_count_larger_than_the_content_is_an_error() -> Result<()> {
         let payload = |count: u32| {
             let mut payload = 3u32.to_be_bytes().to_vec();
             payload.extend_from_slice(&count.to_be_bytes());
             payload.extend_from_slice(&[0; 20]);
             payload
         };
-        let block = block_of(BlockType::AvroData, &payload(5));
-        assert_eq!(count_records(&block).await?, Some(5));
-        for count in [6, u32::MAX] {
-            let block = block_of(BlockType::AvroData, &payload(count));
-            let err = count_records(&block).await.unwrap_err();
-            assert!(
-                err.to_string().contains("holds at most 5"),
-                "{count}: {err}"
-            );
+        for block_type in [BlockType::AvroData, BlockType::CdcData] {
+            let block = block_of(block_type.clone(), &payload(5));
+            assert_eq!(count_records(&block).await?, Some(5), "{block_type:?}");
+            for count in [6, u32::MAX] {
+                let block = block_of(block_type.clone(), &payload(count));
+                let err = count_records(&block).await.unwrap_err();
+                assert!(
+                    err.to_string().contains("holds at most 5"),
+                    "{block_type:?} {count}: {err}"
+                );
+            }
         }
         Ok(())
     }
