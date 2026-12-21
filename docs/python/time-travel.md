@@ -119,6 +119,8 @@ completion time, reading by a version number, and reading by a named tag or save
 - hudi-rs does not clean old file versions, so on a table only hudi-rs writes, every past
   commit's files stay on storage. A table that Spark cleans loses the file versions the cleaner
   removed; since 0.7.0 a time-travel read to a timestamp older than the latest clean retains
-  fails instead of returning a partial table.
+  fails instead of returning a partial table. A cleaner that keeps a number of file versions
+  (`KEEP_LATEST_FILE_VERSIONS`) records no such timestamp, so only a timestamp before the
+  first active commit fails, and a read at a later one can return a partial table.
 - A handle reads the timeline it loaded when it was opened, plus its own writes. Open a new
   handle to see commits made elsewhere.
