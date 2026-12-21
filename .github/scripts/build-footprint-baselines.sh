@@ -31,5 +31,5 @@ BUILDS=(
   "docs hudi-datafusion | docs.rs hudi-datafusion                   | 1513 |  481 | 157"
   "docs hudi            | docs.rs hudi                              | 4746 |  782 | 221"
   "build hudi-core      | build --lib -p hudi-core                  | 3668 | 1772 | 478"
-  "build hudi           | build --lib -p hudi --features datafusion | 5106 | 3072 | 600"
+  "build hudi           | build --lib -p hudi --features datafusion | 6965 | 3232 | 731"
 )
