@@ -71,7 +71,9 @@ mod ffi {
 
         type HudiFileSlice;
         /// Builds a file slice from file names within `partition_path`, with no
-        /// base file when `base_file_name` is empty.
+        /// base file when `base_file_name` is empty. Reading a slice with no base
+        /// file is not yet supported here: this bridge's reader takes the data
+        /// schema from the base file.
         ///
         /// Throws `rust::Error` on failure, including a panic inside the library.
         fn new_file_slice_from_file_names(
@@ -483,6 +485,22 @@ mod tests {
             .unwrap_err();
         assert!(
             err.starts_with("Failed to create file slice"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// An empty base file name asks for a slice with no base file, which then
+    /// needs a log file.
+    #[test]
+    fn test_new_file_slice_from_file_names_without_base_file_or_log_file_is_error() {
+        let_cxx_string!(partition_path = "");
+        let_cxx_string!(base_file_name = "");
+        let log_file_names = CxxVector::<CxxString>::new();
+        let err = new_file_slice_from_file_names(&partition_path, &base_file_name, &log_file_names)
+            .unwrap_err();
+        assert!(
+            err.starts_with("Failed to create file slice")
+                && err.contains("needs a base file or a log file"),
             "unexpected error: {err}"
         );
     }

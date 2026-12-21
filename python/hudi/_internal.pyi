@@ -279,7 +279,7 @@ class HudiFileSlice:
         file_id (str): The id of the file group this file slice belongs to.
         partition_path (str): The path of the partition containing this file slice.
         creation_instant_time (str): The creation instant time of this file slice.
-        base_file_name (str): The name of the base file.
+        base_file_name (str): The name of the base file, or an empty string when the slice has none.
         base_file_size (int): The on-disk size of the base file in bytes.
         base_file_byte_size (int): The in-memory size of the base file in bytes.
         log_file_names (List[str]): The names of the ordered log files.

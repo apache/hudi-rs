@@ -437,7 +437,7 @@ impl HudiFileGroupReader {
         py: Python,
     ) -> PyResult<Py<PyAny>> {
         let read_options = options.unwrap_or_default().to_inner();
-        let file_slice = file_slice.to_file_slice()?;
+        let file_slice = file_slice.to_file_slice().map_err(PythonError::from)?;
         py.detach(|| {
             rt().block_on(self.inner.read_file_slice(&file_slice, &read_options))
                 .map_err(PythonError::from)
@@ -482,7 +482,7 @@ impl HudiFileGroupReader {
         py: Python,
     ) -> PyResult<HudiRecordBatchStream> {
         let read_options = options.unwrap_or_default().to_inner();
-        let file_slice = file_slice.to_file_slice()?;
+        let file_slice = file_slice.to_file_slice().map_err(PythonError::from)?;
         let stream = py.detach(|| {
             rt().block_on(
                 self.inner
@@ -528,7 +528,7 @@ impl HudiFileGroupReader {
 ///     file_id (str): The id of the file group this file slice belongs to.
 ///     partition_path (str): The path of the partition containing this file slice.
 ///     creation_instant_time (str): The creation instant time of this file slice.
-///     base_file_name (str): The name of the base file.
+///     base_file_name (str): The name of the base file, or an empty string when the slice has none.
 ///     base_file_size (int): The on-disk size of the base file in bytes.
 ///     base_file_byte_size (int): The in-memory size of the base file in bytes.
 ///     log_file_names (List[str]): The names of the ordered log files.
@@ -561,13 +561,12 @@ pub struct HudiFileSlice {
 
 #[cfg(not(tarpaulin_include))]
 impl HudiFileSlice {
-    fn to_file_slice(&self) -> PyResult<FileSlice> {
-        Ok(FileSlice::from_file_names(
+    fn to_file_slice(&self) -> HudiResult<FileSlice> {
+        FileSlice::from_file_names(
             &self.partition_path,
             &self.base_file_name,
             &self.log_file_names,
         )
-        .map_err(PythonError::from)?)
     }
 }
 
