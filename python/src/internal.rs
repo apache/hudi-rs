@@ -747,6 +747,39 @@ impl HudiTable {
         .map(|b| b.unbind())
     }
 
+    fn read_blob(&self, blobs: &Bound<'_, PyAny>, py: Python) -> PyResult<Py<PyAny>> {
+        // A table column arrives as a ChunkedArray; the read takes one array.
+        // `combine_chunks` copies even a single chunk, which is taken as is unless
+        // it is a slice: importing a sliced struct whose children are structs
+        // fails, while the combined copy starts at offset zero.
+        let blobs = if !blobs.hasattr(intern!(py, "combine_chunks"))? {
+            blobs.clone()
+        } else {
+            let single = (blobs
+                .getattr(intern!(py, "num_chunks"))?
+                .extract::<usize>()?
+                == 1)
+                .then(|| blobs.call_method1(intern!(py, "chunk"), (0,)))
+                .transpose()?
+                .filter(|chunk| {
+                    chunk
+                        .getattr(intern!(py, "offset"))
+                        .and_then(|offset| offset.extract::<usize>())
+                        .is_ok_and(|offset| offset == 0)
+                });
+            match single {
+                Some(chunk) => chunk,
+                None => blobs.call_method0(intern!(py, "combine_chunks"))?,
+            }
+        };
+        let blobs = make_array(ArrayData::from_pyarrow_bound(&blobs)?);
+        let bytes = py.detach(|| {
+            rt().block_on(self.inner.read_blob(blobs.as_ref()))
+                .map_err(PythonError::from)
+        })?;
+        bytes.to_data().to_pyarrow(py).map(|b| b.unbind())
+    }
+
     fn get_partition_schema(&self, py: Python) -> PyResult<Py<PyAny>> {
         py.detach(|| {
             rt().block_on(self.inner.get_partition_schema())
