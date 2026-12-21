@@ -342,6 +342,33 @@ impl Table {
             .await
     }
 
+    /// The partition paths the `__all_partitions__` record of the `files`
+    /// partition lists, as of this data table's snapshot.
+    ///
+    /// # Note
+    /// Must be called on a DATA table, not a METADATA table.
+    pub(crate) async fn metadata_table_partition_paths(&self) -> Result<Vec<String>> {
+        let (mdt, valid) = self.metadata_table_as_of_snapshot().await?;
+        let Some((reader, file_slices)) = mdt.files_partition_reader(None).await? else {
+            return Ok(Vec::new());
+        };
+        let reader = reader.with_valid_instants(valid);
+        let key = FilesPartitionRecord::ALL_PARTITIONS_KEY;
+        let records = mdt
+            .read_files_partition(&reader, &file_slices, &[key])
+            .await?;
+        Ok(records
+            .get(key)
+            .map(|record| {
+                record
+                    .partition_names()
+                    .into_iter()
+                    .map(String::from)
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
     /// Read records from the `files` partition's `file_slices` with `reader`.
     ///
     /// If keys is empty, reads all records. Otherwise, reads only the specified keys.
