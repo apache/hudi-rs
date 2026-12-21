@@ -29,9 +29,10 @@ use arrow_schema::{DataType, Field, Schema};
 use datafusion::catalog::TableProvider;
 use datafusion::common::stats::Precision;
 use datafusion::dataframe::DataFrameWriteOptions;
+use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::logical_expr::TableType;
 use datafusion::logical_expr::dml::InsertOp;
-use datafusion::prelude::SessionContext;
+use datafusion::prelude::{SessionConfig, SessionContext};
 use hudi_core::config::read::HudiReadConfig;
 use hudi_core::config::table::TableTypeValue;
 use hudi_core::table::{ReadOptions, Table};
@@ -540,20 +541,22 @@ async fn explain_insert_names_the_write_verb() {
     assert_eq!(rows(&ctx).await, ["a|sf|1", "b|nyc|2"]);
 }
 
-/// A write whose commit lands but whose reload of the table fails reports
-/// the committed instant, and the provider keeps the snapshot it had.
+/// A write reads the table configs as they are when it starts, not as the
+/// provider loaded them: a metadata partition another writer added after the
+/// provider opened, which this writer cannot maintain, refuses the write.
 #[tokio::test]
-async fn insert_reports_a_commit_it_cannot_reload() {
+async fn insert_reads_the_table_configs_another_writer_changed() {
     let dir = tempfile::tempdir().unwrap();
     let base_uri = dir.path().to_str().unwrap();
     create_table(base_uri, TableTypeValue::CopyOnWrite, true).await;
     let before = latest_commit(base_uri).await;
     let ctx = session(base_uri).await;
-    // The write runs on the provider's loaded table configs; only the reload
-    // reads the properties file again.
     let properties = dir.path().join(".hoodie/hoodie.properties");
-    let moved = dir.path().join("hoodie.properties.moved");
-    std::fs::rename(&properties, &moved).unwrap();
+    let text = std::fs::read_to_string(&properties).unwrap();
+    let key = "hoodie.table.metadata.partitions=";
+    assert!(text.contains(key), "{text}");
+    let text = text.replace(key, &format!("{key}secondary_index_city,"));
+    std::fs::write(&properties, text).unwrap();
 
     let sql = "INSERT INTO t (id, city, seq) VALUES ('h', 'sf', 8)";
     let error = ctx
@@ -564,17 +567,47 @@ async fn insert_reports_a_commit_it_cannot_reload() {
         .await
         .unwrap_err()
         .to_string();
-    std::fs::rename(&moved, &properties).unwrap();
 
-    let committed = latest_commit(base_uri).await;
-    assert_ne!(committed, before);
-    let expected = format!(
-        "Committed instant {committed} to the Hudi table, but could not reload the table to read it"
+    assert!(
+        error.contains("'secondary_index_city' partition"),
+        "{error}"
     );
-    assert!(error.contains(&expected), "{error}");
-    assert_eq!(rows(&ctx).await, ["a|sf|1", "b|nyc|2"]);
-    let reopened = session(base_uri).await;
-    assert_eq!(rows(&reopened).await, ["a|sf|1", "b|nyc|2", "h|sf|8"]);
+    assert_eq!(latest_commit(base_uri).await, before);
+}
+
+/// A write charges the input it holds to the session's memory pool, so an
+/// input over the pool's limit fails before anything is committed.
+#[tokio::test]
+async fn insert_over_the_memory_limit_commits_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let base_uri = dir.path().to_str().unwrap();
+    create_table(base_uri, TableTypeValue::CopyOnWrite, true).await;
+    let before = latest_commit(base_uri).await;
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_limit(64 * 1024, 1.0)
+        .build_arc()
+        .unwrap();
+    let config = SessionConfig::new().with_target_partitions(1);
+    let ctx = SessionContext::new_with_config_rt(config, runtime);
+    let provider = HudiDataSource::new(base_uri).await.unwrap();
+    ctx.register_table("t", Arc::new(provider)).unwrap();
+
+    let sql = "INSERT INTO t (id, city, seq) \
+               SELECT concat('k', CAST(value AS VARCHAR)), 'sf', value FROM generate_series(1, 100000)";
+    let error = ctx
+        .sql(sql)
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap_err()
+        .to_string();
+
+    assert!(
+        error.contains("Resources exhausted") && error.contains("HudiSink"),
+        "{error}"
+    );
+    assert_eq!(latest_commit(base_uri).await, before);
 }
 
 /// The provider's location, options, table type, debug form and statistics

@@ -775,7 +775,9 @@ Create a Hudi file group reader instance using its constructor or the Hudi table
 ### Apache DataFusion
 
 Enabling the `hudi` crate with `datafusion` feature will provide a [DataFusion](https://datafusion.apache.org/)
-extension to query Hudi tables.
+extension to query Hudi tables. Its table provider also runs `INSERT INTO` and `INSERT OVERWRITE`;
+name the data columns (`INSERT INTO t (id, city) VALUES ...`), since the writer assigns the
+`_hoodie_*` meta columns.
 
 Each hudi-rs release targets one DataFusion major, and with it one arrow major. The Rust `hudi`
 crate's `TableProvider` and the Python `hudi[datafusion]` extra both have to match the DataFusion

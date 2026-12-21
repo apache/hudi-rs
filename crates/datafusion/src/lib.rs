@@ -21,7 +21,8 @@
 //!
 //! [`HudiDataSource`] is a DataFusion `TableProvider` to register with a `SessionContext`;
 //! [`HudiTableFactory`] serves `CREATE EXTERNAL TABLE ... STORED AS HUDI`. Both read through
-//! `hudi-core` and accept the same table options.
+//! `hudi-core` and accept the same table options, and both run `INSERT INTO` and
+//! `INSERT OVERWRITE` (see [`HudiDataSource`]).
 //!
 //! Top-level string and binary columns are declared as `Utf8View` and `BinaryView`, following
 //! [`SCHEMA_FORCE_VIEW_TYPES`] (on by default, as in DataFusion). Setting it to `false` keeps the
@@ -222,7 +223,9 @@ fn filter_field_matches_partition_column(filter_field: &str, partition_column: &
 /// `INSERT INTO` writes its rows into new file groups with
 /// [`Table::append`](hudi_core::table::Table::append), with no index lookup or deduplication, and
 /// `INSERT OVERWRITE` replaces every row of the table with
-/// [`Table::overwrite`](hudi_core::table::Table::overwrite), each as one commit. Writes through
+/// [`Table::overwrite`](hudi_core::table::Table::overwrite), each as one commit. A write holds its
+/// whole input in memory, charged to the session's memory pool, so an input larger than the
+/// pool's limit fails with `ResourcesExhausted` before anything is committed. Writes through
 /// every provider for one table in this process run one at a time; writers in other processes
 /// are not yet coordinated. DataFusion matches an `INSERT` without a column list against every
 /// column of the provider's schema, the `_hoodie_*` meta columns included, so name the data
@@ -268,6 +271,9 @@ pub struct HudiDataSource {
     /// The snapshot scans read, replaced after each write through this
     /// provider. Clones share it, so each clone sees the same commits.
     snapshot: Arc<std::sync::RwLock<Arc<TableSnapshot>>>,
+    /// Set when a write committed but could not reload the table, so the
+    /// next scan reloads it first.
+    stale: Arc<std::sync::atomic::AtomicBool>,
     options: HashMap<String, String>,
 }
 
@@ -424,6 +430,7 @@ impl HudiDataSource {
         let snapshot = TableSnapshot::new_with_options(base_uri, options.iter().cloned()).await?;
         Ok(Self {
             snapshot: Arc::new(std::sync::RwLock::new(Arc::new(snapshot))),
+            stale: Arc::default(),
             options: options.into_iter().collect(),
         })
     }
@@ -1475,7 +1482,8 @@ impl TableProvider for HudiDataSource {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        self.snapshot()
+        self.current_snapshot()
+            .await?
             .scan(state, projection, filters, limit)
             .await
     }
@@ -2260,12 +2268,9 @@ mod tests {
                 config.options_mut().execution.parquet.reorder_filters = enabled;
             }
             let ctx = SessionContext::new_with_config(config);
-            let hudi = TableSnapshot::new_with_options(
-                V6Nonpartitioned.path_to_cow().as_str(),
-                empty_options(),
-            )
-            .await
-            .unwrap();
+            let hudi = HudiDataSource::new(V6Nonpartitioned.path_to_cow().as_str())
+                .await
+                .unwrap();
             ctx.register_table("t", Arc::new(hudi)).unwrap();
             let df = ctx.sql("SELECT id FROM t WHERE id > 1").await.unwrap();
             let plan = df.create_physical_plan().await.unwrap();
@@ -3168,9 +3173,7 @@ mod tests {
     #[tokio::test]
     async fn string_columns_follow_the_sessions_view_type_setting() {
         let path = V6Nonpartitioned.path_to_cow();
-        let by_default = TableSnapshot::new_with_options(&path, empty_options())
-            .await
-            .unwrap();
+        let by_default = HudiDataSource::new(&path).await.unwrap();
         assert_eq!(
             by_default
                 .schema()
@@ -3188,14 +3191,14 @@ mod tests {
             &DataType::Utf8View
         );
 
-        let off = TableSnapshot::new_with_options(&path, [(SCHEMA_FORCE_VIEW_TYPES, "false")])
+        let off = HudiDataSource::new_with_options(&path, [(SCHEMA_FORCE_VIEW_TYPES, "false")])
             .await
             .unwrap();
         assert_eq!(
             off.schema().field_with_name("name").unwrap().data_type(),
             &DataType::Utf8
         );
-        let upper = TableSnapshot::new_with_options(&path, [(SCHEMA_FORCE_VIEW_TYPES, "TRUE")])
+        let upper = HudiDataSource::new_with_options(&path, [(SCHEMA_FORCE_VIEW_TYPES, "TRUE")])
             .await
             .unwrap();
         assert_eq!(
@@ -3203,7 +3206,7 @@ mod tests {
             &DataType::Utf8View
         );
         let invalid =
-            TableSnapshot::new_with_options(&path, [(SCHEMA_FORCE_VIEW_TYPES, "maybe")]).await;
+            HudiDataSource::new_with_options(&path, [(SCHEMA_FORCE_VIEW_TYPES, "maybe")]).await;
         assert!(invalid.is_err());
 
         for (setting, expected) in [("true", DataType::Utf8View), ("false", DataType::Utf8)] {
@@ -3238,7 +3241,7 @@ mod tests {
         use hudi_test::SampleTable::V9TxnsSimpleMeta;
         async fn render(path: &str, view: bool, sql: &str) -> String {
             let ctx = SessionContext::new();
-            let ds = TableSnapshot::new_with_options(
+            let ds = HudiDataSource::new_with_options(
                 path,
                 [(SCHEMA_FORCE_VIEW_TYPES, if view { "true" } else { "false" })],
             )
@@ -3275,7 +3278,7 @@ mod tests {
         async fn names(view: bool) -> (DataType, Vec<String>) {
             let path = V6SimplekeygenNonhivestyle.path_to_mor_parquet();
             let ctx = SessionContext::new();
-            let ds = TableSnapshot::new_with_options(
+            let ds = HudiDataSource::new_with_options(
                 &path,
                 [(SCHEMA_FORCE_VIEW_TYPES, if view { "true" } else { "false" })],
             )
@@ -3308,12 +3311,9 @@ mod tests {
         assert!(!view_values.is_empty());
         assert_eq!(view_values, utf8_values);
 
-        let ds = TableSnapshot::new_with_options(
-            &V6SimplekeygenNonhivestyle.path_to_mor_parquet(),
-            empty_options(),
-        )
-        .await
-        .unwrap();
+        let ds = HudiDataSource::new(&V6SimplekeygenNonhivestyle.path_to_mor_parquet())
+            .await
+            .unwrap();
         let declared = ds.schema();
         assert_eq!(
             declared.field_with_name("binaryField").unwrap().data_type(),

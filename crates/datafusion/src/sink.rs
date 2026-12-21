@@ -21,6 +21,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use arrow::compute::{CastOptions, cast_with_options};
@@ -30,12 +31,16 @@ use async_trait::async_trait;
 use datafusion::datasource::TableProvider;
 use datafusion::datasource::sink::{DataSink, DataSinkExec};
 use datafusion::error::Result;
+use datafusion::execution::memory_pool::MemoryConsumer;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan};
 use datafusion_common::{SchemaExt, exec_err, not_impl_err};
 use datafusion_expr::dml::InsertOp;
 use futures::{TryStreamExt, future};
 use hudi_core::metadata::meta_field::MetaField;
+use hudi_core::table::Table as HudiTable;
+use log::warn;
+use url::Url;
 
 use crate::{HudiDataSource, TableSnapshot, external_error};
 
@@ -127,11 +132,18 @@ impl DataSink for HudiSink {
     async fn write_all(
         &self,
         data: SendableRecordBatchStream,
-        _context: &Arc<TaskContext>,
+        context: &Arc<TaskContext>,
     ) -> Result<u64> {
+        // The whole input is held until the write ends, charged to the
+        // session's memory pool.
+        let reservation = MemoryConsumer::new("HudiSink").register(context.memory_pool());
         let batches: Vec<RecordBatch> = data
             .try_filter(|batch| future::ready(batch.num_rows() > 0))
             .and_then(|batch| future::ready(cast_to_schema(&self.schema, batch)))
+            .and_then(|batch| {
+                let charged = reservation.try_grow(batch.get_array_memory_size());
+                future::ready(charged.map(|()| batch))
+            })
             .try_collect()
             .await?;
         let num_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
@@ -171,29 +183,53 @@ impl HudiDataSource {
     /// Commits `batches` and replaces the snapshot with one that includes the
     /// commit.
     async fn write(&self, batches: Vec<RecordBatch>, overwrite: bool) -> Result<()> {
-        let base_url = self.snapshot().table.base_url().to_string();
+        let base_url = self.snapshot().table.base_url();
         let _writer = table_write_lock(&base_url).lock_owned().await;
-        // Writing on a clone of the handle leaves the snapshot that running
-        // scans hold as it was.
-        let mut table = self.snapshot().table.as_ref().clone();
+        // Opened under the lock rather than taken from the snapshot, so the
+        // write's checks and index maintenance read the table configs as they
+        // are now; the snapshot that running scans hold stays as it was.
+        let mut table = HudiTable::new_with_options(base_url.as_str(), self.options.clone())
+            .await
+            .map_err(|e| external_error("Failed to open the Hudi table to write", e))?;
         let written = if overwrite {
             table.overwrite(batches).await
         } else {
             table.append(batches).await
         }
         .map_err(|e| external_error("Failed to write to the Hudi table", e))?;
-        let refreshed = TableSnapshot::new_with_options(&base_url, self.options.clone())
-            .await
-            .map_err(|e| {
-                e.context(format!(
-                    "Committed instant {} to the Hudi table, but could not reload the table to read it",
-                    written.requested_time.as_deref().unwrap_or_default()
-                ))
-            })?;
+        // The commit is durable, so the write succeeds; a scan reloads the
+        // table before it reads.
+        if let Err(e) = self.reload_snapshot(&base_url).await {
+            self.stale.store(true, Ordering::SeqCst);
+            warn!(
+                "Committed instant {} to the Hudi table, but could not reload the table: {e}",
+                written.requested_time.as_deref().unwrap_or_default()
+            );
+        }
+        Ok(())
+    }
+
+    /// The snapshot to scan, reloaded first when a write committed without
+    /// reloading it.
+    pub(crate) async fn current_snapshot(&self) -> Result<Arc<TableSnapshot>> {
+        if self.stale.load(Ordering::SeqCst) {
+            let base_url = self.snapshot().table.base_url();
+            let _writer = table_write_lock(&base_url).lock_owned().await;
+            if self.stale.load(Ordering::SeqCst) {
+                self.reload_snapshot(&base_url).await?;
+                self.stale.store(false, Ordering::SeqCst);
+            }
+        }
+        Ok(self.snapshot())
+    }
+
+    async fn reload_snapshot(&self, base_url: &Url) -> Result<()> {
+        let reloaded =
+            TableSnapshot::new_with_options(base_url.as_str(), self.options.clone()).await?;
         *self
             .snapshot
             .write()
-            .unwrap_or_else(PoisonError::into_inner) = Arc::new(refreshed);
+            .unwrap_or_else(PoisonError::into_inner) = Arc::new(reloaded);
         Ok(())
     }
 }
@@ -203,14 +239,20 @@ impl HudiDataSource {
 /// write's eager rollback of pending instants never reaches another write
 /// still running in this process. Core's in-process table lock cannot serve: the
 /// write takes it itself, for shorter sections inside the verb. Writers in
-/// other processes are not yet coordinated.
-fn table_write_lock(base_url: &str) -> Arc<tokio::sync::Mutex<()>> {
+/// other processes are not yet coordinated. A local table is keyed by its
+/// canonical path, so every alias of its directory shares one lock.
+fn table_write_lock(base_url: &Url) -> Arc<tokio::sync::Mutex<()>> {
     static LOCKS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
+    let key = match base_url.to_file_path() {
+        Ok(path) => std::fs::canonicalize(path)
+            .map_or_else(|_| base_url.to_string(), |path| path.display().to_string()),
+        Err(()) => base_url.to_string(),
+    };
     let mut locks = LOCKS
         .get_or_init(Mutex::default)
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    Arc::clone(locks.entry(base_url.to_string()).or_default())
+    Arc::clone(locks.entry(key).or_default())
 }
 
 #[cfg(test)]
@@ -219,14 +261,104 @@ mod tests {
 
     #[test]
     fn table_write_lock_is_shared_per_table() {
-        let first = table_write_lock("file:///tmp/lock_registry_a/");
+        let url = |path: &str| Url::parse(path).unwrap();
+        let first = table_write_lock(&url("file:///tmp/lock_registry_a/"));
         assert!(Arc::ptr_eq(
             &first,
-            &table_write_lock("file:///tmp/lock_registry_a/")
+            &table_write_lock(&url("file:///tmp/lock_registry_a/"))
         ));
         assert!(!Arc::ptr_eq(
             &first,
-            &table_write_lock("file:///tmp/lock_registry_b/")
+            &table_write_lock(&url("file:///tmp/lock_registry_b/"))
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn table_write_lock_is_shared_by_aliases_of_a_local_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let table = dir.path().join("table");
+        std::fs::create_dir(&table).unwrap();
+        let alias = dir.path().join("alias");
+        std::os::unix::fs::symlink(&table, &alias).unwrap();
+
+        let lock = table_write_lock(&Url::from_directory_path(&table).unwrap());
+        let aliased = table_write_lock(&Url::from_directory_path(&alias).unwrap());
+
+        assert!(Arc::ptr_eq(&lock, &aliased));
+    }
+
+    /// A write whose commit lands but whose reload of the table fails reports
+    /// the rows it committed, and the provider reloads the table before its
+    /// next scan rather than scanning the snapshot without the commit.
+    #[tokio::test]
+    async fn a_commit_the_write_cannot_reload_is_reloaded_by_the_next_scan() {
+        use arrow_array::StringArray;
+        use datafusion::prelude::SessionContext;
+
+        let dir = tempfile::tempdir().unwrap();
+        let base_uri = dir.path().to_str().unwrap();
+        let ids = |ids: &[&str]| {
+            let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Utf8, false)]));
+            let column = Arc::new(StringArray::from_iter_values(ids.iter().copied()));
+            RecordBatch::try_new(schema, vec![column]).unwrap()
+        };
+        let mut table = HudiTable::create(base_uri)
+            .with_table_name("t")
+            .with_record_key_fields(["id"])
+            .create()
+            .await
+            .unwrap();
+        table.append([ids(&["a"])]).await.unwrap();
+        let provider = HudiDataSource::new(base_uri).await.unwrap();
+        // The table ignores this option and the snapshot rejects it, so the
+        // write succeeds and only its reload fails.
+        let mut failing = provider.clone();
+        failing.options.insert(
+            crate::SCHEMA_FORCE_VIEW_TYPES.to_string(),
+            "maybe".to_string(),
+        );
+        let session = |provider: HudiDataSource| {
+            let ctx = SessionContext::new();
+            ctx.register_table("t", Arc::new(provider)).unwrap();
+            ctx
+        };
+        let failing_ctx = session(failing);
+
+        let inserted = failing_ctx
+            .sql("INSERT INTO t (id) VALUES ('b')")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+
+        assert_eq!(inserted[0].num_rows(), 1);
+        let count = inserted[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow_array::UInt64Array>();
+        assert_eq!(count.unwrap().value(0), 1);
+        let scan = failing_ctx
+            .sql("SELECT id FROM t")
+            .await
+            .unwrap()
+            .collect()
+            .await;
+        let error = scan.unwrap_err().to_string();
+        assert!(error.contains("Invalid value 'maybe'"), "{error}");
+        let batches = session(provider.clone())
+            .sql("SELECT id FROM t ORDER BY id")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let read: Vec<&str> = batches
+            .iter()
+            .flat_map(|batch| hudi_test::util::str_values(batch.column(0)))
+            .collect();
+        assert_eq!(read, ["a", "b"]);
+        assert!(!provider.stale.load(Ordering::SeqCst));
     }
 }
