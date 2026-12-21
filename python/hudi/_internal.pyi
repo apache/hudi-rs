@@ -1050,8 +1050,9 @@ class HudiCreateHandle:
     :meth:`HudiTable.start_commit`. It needs no :class:`HudiTable`, so a worker
     builds it from what the driver sends.
 
-    Call :meth:`create_marker` before the first :meth:`write`, then :meth:`close`
-    and send the status to the driver. Delete-marked rows are counted and skipped.
+    Call :meth:`write`, then :meth:`close` and send the status to the driver;
+    :meth:`close` stores the handle's marker before the file unless
+    :meth:`create_marker` already did. Delete-marked rows are counted and skipped.
     A handle is invalidated by a failed write; retry the task with a new write
     token. A handle serializes calls from several threads.
 
@@ -1102,7 +1103,8 @@ class HudiCreateHandle:
         """The output path relative to the table root."""
         ...
     def create_marker(self) -> None:
-        """Create the CREATE marker for :meth:`path`."""
+        """Create the CREATE marker for :meth:`path` now, to fail before encoding
+        rows. Optional: :meth:`close` stores it otherwise."""
         ...
     def can_write(self) -> bool:
         """
@@ -1183,7 +1185,8 @@ class HudiMergeHandle:
         """The output path relative to the table root."""
         ...
     def create_marker(self) -> None:
-        """Create the MERGE marker for :meth:`path`."""
+        """Create the MERGE marker for :meth:`path` now, to fail before encoding
+        rows. Optional: :meth:`close` stores it otherwise."""
         ...
     def write(self, data: WriteData) -> None:
         """
@@ -1251,7 +1254,8 @@ class HudiAppendHandle:
         """The log file path relative to the table root."""
         ...
     def create_marker(self) -> None:
-        """Create the CREATE marker for :meth:`path`."""
+        """Create the CREATE marker for :meth:`path` now, to fail before encoding
+        rows. Optional: :meth:`close` stores it otherwise."""
         ...
     def can_write(self) -> bool:
         """Whether the buffered rows are below ``hoodie.logfile.max.size``."""
