@@ -140,13 +140,14 @@ impl ReadOptions {
     /// On timeline layout 2 (table versions 8 and 9) commits are numbered in the
     /// order they completed, and the read sees exactly the commits up to version
     /// `n`, so a version keeps its number until the table is restored, its
-    /// latest commit is rolled back, or its commits are archived. Layout 1 (table version 6) records no
-    /// completion times: commits are numbered in requested-time order, the read
-    /// is the one [`Self::with_as_of_timestamp`] makes at version `n`'s requested
-    /// time, and a version at or after the earliest pending instant is refused,
-    /// since that instant takes a version below it when it completes. A pending
-    /// log compaction is not counted as pending: it completes as a deltacommit
-    /// at its requested time, which renumbers the versions after it.
+    /// latest commit is rolled back, or its commits are archived. Layout 1
+    /// (table version 6) records no completion times: commits are numbered in
+    /// requested-time order, the read plans what [`Self::with_as_of_timestamp`]
+    /// plans at version `n`'s requested time but is refused in more cases (see
+    /// below), and a version at or after the earliest pending instant is
+    /// refused, since that instant takes a version below it when it completes.
+    /// A pending log compaction is not counted as pending: it completes as a
+    /// deltacommit at its requested time, which renumbers the versions after it.
     ///
     /// The read also fails when the table has archived commits, since the count
     /// of commits before the active timeline is then unknown (read as of a
@@ -155,7 +156,9 @@ impl ReadOptions {
     /// slice from before a commit requested before the version's that
     /// completed after it. A clean that keeps the latest file versions records
     /// no commit to retain, so after one, a version that leaves out a commit
-    /// requested before that clean is refused. Incremental queries ignore it.
+    /// requested before that clean is refused, on either layout, where a read
+    /// as of a timestamp is checked only against the first active commit.
+    /// Incremental queries ignore it.
     pub fn with_as_of_version(mut self, version: usize) -> Self {
         self.as_of_version = Some(version);
         self

@@ -1393,18 +1393,26 @@ impl Table {
         (commits, numbered)
     }
 
-    /// The timeline with only the commits up to `version`, numbered as
+    /// The version `value`, the [`HudiInternalConfig::AsOfVersion`] option,
+    /// names, and the timeline with only the commits up to it, numbered as
     /// [`Self::commits_in_version_order`] numbers them, counted as completed.
-    fn timeline_as_of_version(&self, version: usize) -> Result<Timeline> {
+    ///
+    /// Only [`Self::resolve_as_of_version`] sets the option, after checking
+    /// that the version exists, and [`Self::prepare_reader_options`] drops a
+    /// caller's, so the error marks a broken invariant, not a caller's mistake.
+    fn timeline_as_of_version(&self, value: &str) -> Result<(usize, Timeline)> {
         let (commits, _) = self.commits_in_version_order();
-        let kept: HashSet<&str> = commits
-            .get(..=version)
+        let version = value
+            .parse::<usize>()
+            .ok()
+            .filter(|version| *version < commits.len())
             .ok_or_else(|| {
                 CoreError::InvalidValue(format!(
-                    "version {version} does not exist: the table has {} versions",
-                    commits.len()
+                    "{}={value} names no version of this table",
+                    HudiInternalConfig::AsOfVersion.as_ref()
                 ))
-            })?
+            })?;
+        let kept: HashSet<&str> = commits[..=version]
             .iter()
             .map(|commit| commit.timestamp.as_str())
             .collect();
@@ -1415,7 +1423,7 @@ impl Table {
             .filter(|commit| kept.contains(commit.timestamp.as_str()))
             .cloned()
             .collect();
-        Ok(self.timeline.with_completed_commits(completed))
+        Ok((version, self.timeline.with_completed_commits(completed)))
     }
 
     /// Get the [FileSlice]s the read targets, dispatching on `options.query_type`.
@@ -1506,18 +1514,15 @@ impl Table {
         base_file_only: bool,
         file_stats: FileStats,
     ) -> Result<Vec<FileSlice>> {
-        let version = prepared
+        let (version, planning) = match prepared
             .hudi_options
             .get(HudiInternalConfig::AsOfVersion.as_ref())
-            .map(|version| {
-                version.parse::<usize>().map_err(|e| {
-                    CoreError::InvalidValue(format!("invalid version '{version}': {e}"))
-                })
-            })
-            .transpose()?;
-        let planning = match version {
-            Some(version) => Some(self.timeline_as_of_version(version)?),
-            None => None,
+        {
+            Some(value) => {
+                let (version, planning) = self.timeline_as_of_version(value)?;
+                (Some(version), Some(planning))
+            }
+            None => (None, None),
         };
         let left_out = planning
             .as_ref()
@@ -1525,7 +1530,7 @@ impl Table {
         if prepared.as_of_timestamp().is_some() {
             // The cleaner keeps each file group's newest slice from before its
             // earliest commit to retain, so a read missing only `commit` needs
-            // that commit to be no later than the one retained.
+            // that commit to be no earlier than the one retained.
             let bound = match left_out {
                 Some(commit) if commit < timestamp => commit,
                 _ => timestamp,
@@ -1538,8 +1543,8 @@ impl Table {
                         let left_out = match left_out {
                             Some(commit) if bound != timestamp => format!(
                                 " It leaves out commit {commit}, which was requested before \
-                                 it and completed after it, so it needs the file slices from \
-                                 before that commit."
+                                 it and completed no earlier than it, so it needs the file \
+                                 slices from before that commit."
                             ),
                             _ => String::new(),
                         };
@@ -2497,11 +2502,13 @@ impl Table {
     /// table after that version's commit, numbering commits as
     /// [`Self::get_history`] does.
     ///
-    /// On layout 2 the timestamp is the latest requested time among the
-    /// versions up to it, and [`HudiInternalConfig::AsOfVersion`] holds the
-    /// version, so planning counts exactly the commits up to it as completed: a
-    /// commit that completed after it, or in the same millisecond with a later
-    /// requested time, is left out even when it was requested before.
+    /// The timestamp is the latest requested time among the versions up to
+    /// it, which on layout 1 is the version's own, and
+    /// [`HudiInternalConfig::AsOfVersion`] holds the version, so planning
+    /// counts exactly the commits up to it as completed. On layout 2 a commit
+    /// that completed after it, or in the same millisecond with a later
+    /// requested time, is therefore left out even when it was requested
+    /// before.
     async fn resolve_as_of_version(&self, mut options: ReadOptions) -> Result<ReadOptions> {
         let Some(version) = options.as_of_version.take() else {
             return Ok(options);

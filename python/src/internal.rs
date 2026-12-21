@@ -242,14 +242,16 @@ impl HudiReadOptions {
     /// sees exactly the commits up to version ``n``, so a version keeps its number and its
     /// rows until the table is restored, its latest commit is rolled back, or it is
     /// archived. On table version 6, which records no completion times, commits are
-    /// numbered in requested order and the read is the one :meth:`with_as_of_timestamp`
-    /// makes at the version's ``requested_time``; a pending log compaction is not counted
-    /// as pending there, and renumbers the versions after it when it completes. The
-    /// cleaner limits it as it limits a read as of a timestamp; from table version 8 the
-    /// read is also refused when the cleaner may have removed the files from before a
-    /// commit that was requested before the version's commit and completed after it. After
-    /// a clean that keeps the latest file versions, which records no commit to retain, a
-    /// version that leaves out a commit requested before that clean is refused.
+    /// numbered in requested order and the read plans what :meth:`with_as_of_timestamp`
+    /// plans at the version's ``requested_time``, though it is refused in more cases; a
+    /// pending log compaction is not counted as pending there, and renumbers the versions
+    /// after it when it completes. The cleaner limits it as it limits a read as of a
+    /// timestamp; from table version 8 the read is also refused when the cleaner may have
+    /// removed the files from before a commit that was requested before the version's
+    /// commit and completed after it. After a clean that keeps the latest file versions,
+    /// which records no commit to retain, a version that leaves out a commit requested
+    /// before that clean is refused on any table version, where a read as of a timestamp
+    /// is checked only against the first active commit.
     ///
     /// The read raises ``HudiCoreError`` when the version does not exist, when
     /// ``as_of_timestamp`` is also set, when the table has archived commits (by default

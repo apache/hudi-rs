@@ -4661,7 +4661,9 @@ mod time_travel_over_cleaned_commits {
     /// File-version cleaning records no earliest commit to retain, so only an
     /// instant before the active timeline's first commit is refused. Hudi admits
     /// the first commit itself and returns only id 2, whose base file from it
-    /// survived the clean.
+    /// survived the clean. A read as of a version is refused instead when it
+    /// leaves out a commit requested before the clean, and reads in full
+    /// otherwise, including a version that leaves out only a later commit.
     #[tokio::test]
     async fn test_time_travel_under_file_version_cleaning_checks_first_active_commit() -> Result<()>
     {
@@ -4693,9 +4695,61 @@ mod time_travel_over_cleaned_commits {
                 &format!("version {version}"),
             );
         }
+        let latest = vec![
+            (1, "Alicia".to_string(), false),
+            (2, "Bob".to_string(), false),
+        ];
         assert_eq!(
             rows_of(&hudi_table, &ReadOptions::new().with_as_of_version(last)).await?,
-            rows_of(&hudi_table, &ReadOptions::new()).await?
+            latest
+        );
+
+        // A commit requested after the clean leaves the version before it
+        // readable, since the clean saw that version's slices as the latest.
+        let path = SampleTable::V9CleanKeepLatestFileVersions.path_to_cow_fresh();
+        let mut writer = Table::new(&path).await?;
+        let schema = std::sync::Arc::new(arrow_schema::Schema::new(vec![
+            arrow_schema::Field::new("id", arrow_schema::DataType::Int32, true),
+            arrow_schema::Field::new("name", arrow_schema::DataType::Utf8, true),
+            arrow_schema::Field::new("isActive", arrow_schema::DataType::Boolean, true),
+            arrow_schema::Field::new("longField", arrow_schema::DataType::Int64, true),
+            arrow_schema::Field::new("byteField", arrow_schema::DataType::Int32, true),
+        ]));
+        let carol = RecordBatch::try_new(
+            schema,
+            vec![
+                std::sync::Arc::new(arrow_array::Int32Array::from(vec![3])),
+                std::sync::Arc::new(StringArray::from(vec!["Carol"])),
+                std::sync::Arc::new(arrow_array::BooleanArray::from(vec![true])),
+                std::sync::Arc::new(Int64Array::from(vec![3000])),
+                std::sync::Arc::new(arrow_array::Int32Array::from(vec![30])),
+            ],
+        )
+        .unwrap();
+        writer.append([carol]).await?;
+        let hudi_table = Table::new(&path).await?;
+        for version in 0..last {
+            assert_refused(
+                hudi_table
+                    .read(&ReadOptions::new().with_as_of_version(version))
+                    .await,
+                "Cleaner may have cleaned up the file versions of interest",
+                &format!("version {version} after an append"),
+            );
+        }
+        assert_eq!(
+            rows_of(&hudi_table, &ReadOptions::new().with_as_of_version(last)).await?,
+            latest
+        );
+        let mut all = latest;
+        all.push((3, "Carol".to_string(), true));
+        assert_eq!(
+            rows_of(
+                &hudi_table,
+                &ReadOptions::new().with_as_of_version(last + 1)
+            )
+            .await?,
+            all
         );
         Ok(())
     }

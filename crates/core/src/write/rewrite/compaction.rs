@@ -1294,8 +1294,10 @@ mod tests {
         let reader = Table::new(dir.path().to_str().unwrap()).await.unwrap();
         match reader.read(&ReadOptions::new().with_as_of_version(2)).await {
             Err(CoreError::InvalidValue(message)) => assert!(
-                message.starts_with("Cannot read as of version 2.")
-                    && message.contains(&compaction),
+                message.starts_with(&format!(
+                    "Cannot read as of version 2. It leaves out commit {compaction}, which \
+                     was requested before it and completed no earlier than it"
+                )),
                 "{message}"
             ),
             Ok(batches) => panic!(
