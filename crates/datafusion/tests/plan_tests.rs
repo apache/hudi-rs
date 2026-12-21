@@ -502,6 +502,7 @@ mod v8_tests {
 
 mod dispatch_tests {
     use super::*;
+    #[cfg(feature = "lance")]
     use hudi_test::QuickstartTripsTable;
     use hudi_test::SampleTable::{V6Nonpartitioned, V6SimplekeygenNonhivestyle};
 
