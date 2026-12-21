@@ -274,6 +274,13 @@ def test_in_filter_list_rejects_bad_cardinality():
         HudiReadOptions(filters=[("id", "IN", [])])
 
 
+def test_in_filter_list_items_must_be_strings():
+    with pytest.raises(TypeError):
+        HudiReadOptions(filters=[("id", "IN", [1, 2])])
+    with pytest.raises(TypeError):
+        HudiReadOptions().with_filters([("id", "IN", ["a", None])])
+
+
 @pytest.mark.parametrize("op", ["=", "!=", "<", ">="])
 @pytest.mark.parametrize("value", [["a"], ["a", "b"]])
 def test_list_filter_value_is_rejected_for_single_value_operators(op, value):

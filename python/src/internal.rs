@@ -150,7 +150,7 @@ impl HudiQueryType {
 ///
 /// Attributes:
 ///     filters (List[Tuple[str, str, Union[str, List[str]]]]): Column filters as ``(field, op, value)``
-///         tuples. ``IN`` and ``NOT IN`` values are returned as a list.
+///         tuples. ``IN`` and ``NOT IN`` values are returned as a list, also when set as a string.
 ///     projection (Optional[List[str]]): Column names to read. If None, all columns are read.
 ///     hudi_options (Dict[str, str]): Per-read Hudi configs (``hoodie.*``).
 #[cfg(not(tarpaulin_include))]
@@ -179,7 +179,7 @@ impl HudiReadOptions {
     #[new]
     #[pyo3(signature = (filters=None, projection=None, hudi_options=None))]
     fn new(
-        filters: Option<Vec<(String, String, FilterValue)>>,
+        filters: Option<Vec<(String, String, OneOrMany)>>,
         projection: Option<Vec<String>>,
         hudi_options: Option<HashMap<String, String>>,
     ) -> PyResult<Self> {
@@ -201,15 +201,15 @@ impl HudiReadOptions {
     }
 
     #[getter]
-    fn filters(&self) -> Vec<(String, String, FilterValue)> {
+    fn filters(&self) -> Vec<(String, String, OneOrMany)> {
         self.inner
             .filters
             .iter()
             .map(|f| {
                 let value = if f.operator.is_multi_value() {
-                    FilterValue::Many(f.values.clone())
+                    OneOrMany::Many(f.values.clone())
                 } else {
-                    FilterValue::One(f.values.first().cloned().unwrap_or_default())
+                    OneOrMany::One(f.values.first().cloned().unwrap_or_default())
                 };
                 (f.field.clone(), f.operator.to_string(), value)
             })
@@ -294,12 +294,13 @@ impl HudiReadOptions {
     /// immediately; an unrecognized operator or empty ``IN`` / ``NOT IN`` value list raises
     /// ``HudiCoreError``.
     ///
-    /// For ``IN`` and ``NOT IN``, each item of a list ``value`` is matched exactly:
-    /// ``("id", "IN", [" a", "c,d"])`` matches the keys ``" a"`` and ``"c,d"``. A string
-    /// ``value`` is split on commas and each item is trimmed of surrounding whitespace;
-    /// ``\,`` is a literal comma and ``\\`` a literal backslash. Other operators take a
-    /// string ``value``; a list raises ``HudiCoreError``.
-    fn with_filters(&self, filters: Vec<(String, String, FilterValue)>) -> PyResult<Self> {
+    /// For ``IN`` and ``NOT IN``, each item of a list or tuple ``value`` is matched exactly:
+    /// ``("id", "IN", [" a", "c,d"])`` matches the keys ``" a"`` and ``"c,d"``. The items must
+    /// be ``str``; any other item raises ``TypeError``. A string ``value`` is split on commas
+    /// and each item is trimmed of surrounding whitespace; ``\,`` is a literal comma and ``\\``
+    /// a literal backslash. Other operators take a string ``value``; a list raises
+    /// ``HudiCoreError``.
+    fn with_filters(&self, filters: Vec<(String, String, OneOrMany)>) -> PyResult<Self> {
         let mut inner = self.inner.clone();
         inner.filters = to_filters(filters)?;
         Ok(Self { inner })
@@ -361,32 +362,17 @@ impl HudiReadOptions {
     }
 }
 
-/// The value of a `(field, op, value)` filter tuple: a string, or a list of values that
-/// `IN` / `NOT IN` match exactly, without the string form's splitting and trimming.
-#[derive(FromPyObject, IntoPyObject)]
-enum FilterValue {
-    One(String),
-    Many(Vec<String>),
-}
-
-impl std::fmt::Debug for FilterValue {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            FilterValue::One(value) => value.fmt(f),
-            FilterValue::Many(values) => values.fmt(f),
-        }
-    }
-}
-
-fn to_filters(filters: Vec<(String, String, FilterValue)>) -> PyResult<Vec<Filter>> {
+/// Filters from `(field, op, value)` tuples. A list value is matched exactly by `IN` /
+/// `NOT IN`, without the string form's splitting and trimming.
+fn to_filters(filters: Vec<(String, String, OneOrMany)>) -> PyResult<Vec<Filter>> {
     filters
         .into_iter()
         .map(|(field, op, value)| {
             let filter = match value {
-                FilterValue::One(value) => {
+                OneOrMany::One(value) => {
                     Filter::try_from((field.as_str(), op.as_str(), value.as_str()))
                 }
-                FilterValue::Many(values) => ExprOperator::from_str(&op).and_then(|op| {
+                OneOrMany::Many(values) => ExprOperator::from_str(&op).and_then(|op| {
                     if !op.is_multi_value() {
                         return Err(CoreError::Schema(format!(
                             "Operator {op} takes a single string value for field '{field}', \
@@ -1539,12 +1525,22 @@ impl From<WriteResult> for HudiWriteResult {
     }
 }
 
-/// A Python argument that is either one string or a list of strings.
+/// A Python value that is either one string or a list of strings.
 #[cfg(not(tarpaulin_include))]
-#[derive(FromPyObject)]
+#[derive(FromPyObject, IntoPyObject)]
 enum OneOrMany {
     One(String),
     Many(Vec<String>),
+}
+
+#[cfg(not(tarpaulin_include))]
+impl std::fmt::Debug for OneOrMany {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            OneOrMany::One(value) => value.fmt(f),
+            OneOrMany::Many(values) => values.fmt(f),
+        }
+    }
 }
 
 #[cfg(not(tarpaulin_include))]
