@@ -48,6 +48,7 @@ pub mod error;
 #[cfg(test)]
 pub(crate) mod fault;
 pub mod file_metadata;
+pub(crate) mod footer_cache;
 pub mod reader;
 #[cfg(test)]
 pub(crate) mod recording;
@@ -124,6 +125,9 @@ pub struct Storage {
     /// Whether `object_store` was supplied by the caller rather than built from
     /// `options`, in which case `options` say nothing about the store.
     pub(crate) object_store_injected: bool,
+    /// Parsed footers of the Parquet files read through `object_store`, shared
+    /// by every `Storage` [`Self::derive`]d over the same store.
+    pub(crate) footers: Arc<footer_cache::FooterCache>,
 }
 
 /// Read-volume counters for one [`Storage`]'s lifetime.
@@ -365,6 +369,7 @@ impl Storage {
             false,
             options,
             hudi_configs,
+            Arc::default(),
         ))
     }
 
@@ -389,10 +394,18 @@ impl Storage {
                 && store_root(&self.base_url)
                     .is_some_and(|root| store_root(&base_url) == Some(root))
         };
-        let (object_store, injected) = if same_store {
-            (self.object_store.clone(), self.object_store_injected)
+        let (object_store, injected, footers) = if same_store {
+            (
+                self.object_store.clone(),
+                self.object_store_injected,
+                self.footers.clone(),
+            )
         } else {
-            (Self::build_object_store(&base_url, &options)?, false)
+            (
+                Self::build_object_store(&base_url, &options)?,
+                false,
+                Arc::default(),
+            )
         };
         Ok(Self::from_parts(
             base_url,
@@ -400,6 +413,7 @@ impl Storage {
             injected,
             options,
             hudi_configs,
+            footers,
         ))
     }
 
@@ -439,6 +453,7 @@ impl Storage {
         object_store_injected: bool,
         options: Arc<HashMap<String, String>>,
         hudi_configs: Arc<HudiConfigs>,
+        footers: Arc<footer_cache::FooterCache>,
     ) -> Arc<Storage> {
         Arc::new(Storage {
             base_url: Arc::new(base_url),
@@ -447,6 +462,7 @@ impl Storage {
             hudi_configs,
             read_volume: Arc::new(ReadVolume::default()),
             object_store_injected,
+            footers,
         })
     }
 
@@ -475,6 +491,7 @@ impl Storage {
             true,
             Arc::new(HashMap::new()),
             hudi_configs,
+            Arc::default(),
         )
     }
 
@@ -1028,6 +1045,7 @@ mod tests {
             &table.object_store,
             &metadata_table.object_store
         ));
+        assert!(Arc::ptr_eq(&table.footers, &same_path.footers));
         assert_eq!(object_stores_built(), before, "no store is built to share");
         assert_eq!(
             metadata_table.base_url.as_str(),
@@ -1061,6 +1079,7 @@ mod tests {
                 derived.base_url,
                 table.base_url
             );
+            assert!(!Arc::ptr_eq(&table.footers, &derived.footers));
         }
     }
 

@@ -335,14 +335,17 @@ mod tests {
     #[tokio::test]
     async fn test_from_parquet_footer_of_size_reads_the_footer_without_a_lookup() {
         let temp_dir = tempdir().unwrap();
-        let (storage, counts) =
-            CountingObjectStore::local_storage(Url::from_directory_path(temp_dir.path()).unwrap());
+        let url = Url::from_directory_path(temp_dir.path()).unwrap();
+        let (storage, counts) = CountingObjectStore::local_storage(url.clone());
+        // A storage of its own for the lookup, so its footer cache does not serve
+        // the footer the read under test must fetch.
+        let (lookup_storage, _) = CountingObjectStore::local_storage(url);
         write_parquet_file_with_footer(&temp_dir.path().join("small.parquet"), 10_000, 1_000);
         write_parquet_file_with_footer(&temp_dir.path().join("large.parquet"), 1_000_000, 860_000);
 
         for (name, footer_gets) in [("small.parquet", 2), ("large.parquet", 1)] {
             let size = std::fs::metadata(temp_dir.path().join(name)).unwrap().len();
-            let looked_up = FileStatsEstimator::from_parquet_footer(&storage, name)
+            let looked_up = FileStatsEstimator::from_parquet_footer(&lookup_storage, name)
                 .await
                 .unwrap();
 

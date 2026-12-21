@@ -4469,3 +4469,251 @@ mod custom_keygen_partition_paths {
         Ok(())
     }
 }
+
+/// Local file system that counts the reads made of `.parquet` files.
+#[derive(Debug)]
+struct ParquetGetCounter {
+    inner: object_store::local::LocalFileSystem,
+    gets: std::sync::atomic::AtomicUsize,
+}
+
+impl ParquetGetCounter {
+    fn count(&self, location: &object_store::path::Path, n: usize) {
+        if location.as_ref().ends_with(".parquet") {
+            self.gets.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+impl std::fmt::Display for ParquetGetCounter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ParquetGetCounter")
+    }
+}
+
+#[async_trait::async_trait]
+impl object_store::ObjectStore for ParquetGetCounter {
+    async fn put_opts(
+        &self,
+        location: &object_store::path::Path,
+        payload: object_store::PutPayload,
+        opts: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &object_store::path::Path,
+        opts: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &object_store::path::Path,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        if !options.head {
+            self.count(location, 1);
+        }
+        self.inner.get_opts(location, options).await
+    }
+
+    async fn get_ranges(
+        &self,
+        location: &object_store::path::Path,
+        ranges: &[std::ops::Range<u64>],
+    ) -> object_store::Result<Vec<bytes::Bytes>> {
+        self.count(location, ranges.len());
+        self.inner.get_ranges(location, ranges).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, object_store::Result<object_store::path::Path>>,
+    ) -> BoxStream<'static, object_store::Result<object_store::path::Path>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &object_store::path::Path,
+        to: &object_store::path::Path,
+        options: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+/// Rows of `id` and `value`, the value of `id` i being `i * version`; `pad`
+/// bytes of incompressible padding per row when given.
+fn footer_case_batch(ids: std::ops::Range<usize>, version: i64, pad: usize) -> RecordBatch {
+    use arrow_schema::{DataType, Field, Schema};
+    let mut fields = vec![
+        Field::new("id", DataType::Utf8, false),
+        Field::new("value", DataType::Int64, false),
+    ];
+    let mut columns: Vec<arrow_array::ArrayRef> = vec![
+        std::sync::Arc::new(StringArray::from_iter_values(
+            ids.clone().map(|i| format!("k{i:06}")),
+        )),
+        std::sync::Arc::new(Int64Array::from_iter_values(
+            ids.clone().map(|i| i as i64 * version),
+        )),
+    ];
+    if pad > 0 {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let pads: Vec<Vec<u8>> = ids
+            .map(|_| {
+                (0..pad)
+                    .map(|_| {
+                        state ^= state << 13;
+                        state ^= state >> 7;
+                        state ^= state << 17;
+                        state as u8
+                    })
+                    .collect()
+            })
+            .collect();
+        fields.push(Field::new("pad", DataType::Binary, false));
+        columns.push(std::sync::Arc::new(
+            arrow_array::BinaryArray::from_iter_values(pads.iter()),
+        ));
+    }
+    RecordBatch::try_new(std::sync::Arc::new(Schema::new(fields)), columns).unwrap()
+}
+
+/// A table's later reads of its base files take their footers from memory, and
+/// return the same rows: a copy-on-write file read whole; 150 files whose footers
+/// carry a record-key bloom filter of about 430 KB, more than the cache would
+/// hold with the filters; a file of 6 MiB or more, whose footer and page index
+/// come in one hinted fetch, read with a key filter; and a merge-on-read file group with a log file, whose base
+/// footer the merge fetches alongside its log scan. Each case lists the base-file
+/// reads of three table reads: the first fetches footers, the later ones do not.
+#[tokio::test]
+async fn test_later_reads_take_base_file_footers_from_memory() -> Result<()> {
+    use hudi_core::config::table::TableTypeValue;
+    use std::sync::atomic::Ordering::Relaxed;
+    struct Case {
+        name: &'static str,
+        table_type: TableTypeValue,
+        options: Vec<(&'static str, &'static str)>,
+        rows: usize,
+        pad: usize,
+        upsert: bool,
+        filter: Option<&'static str>,
+        gets: [usize; 3],
+    }
+    let cases = [
+        // The footer, by its length and then whole, and the two column chunks.
+        Case {
+            name: "cow",
+            table_type: TableTypeValue::CopyOnWrite,
+            options: vec![],
+            rows: 3,
+            pad: 0,
+            upsert: false,
+            filter: None,
+            gets: [4, 2, 2],
+        },
+        Case {
+            name: "bloom filters",
+            table_type: TableTypeValue::CopyOnWrite,
+            options: vec![
+                ("hoodie.parquet.bloom.filter.enabled", "true"),
+                ("hoodie.parquet.max.file.size", "1024"),
+                ("hoodie.copyonwrite.record.size.estimate", "1024"),
+                ("hoodie.parquet.small.file.limit", "0"),
+            ],
+            rows: 150,
+            pad: 0,
+            upsert: false,
+            filter: None,
+            gets: [600, 300, 300],
+        },
+        Case {
+            name: "hinted footer",
+            table_type: TableTypeValue::CopyOnWrite,
+            options: vec![],
+            rows: 100_000,
+            pad: 80,
+            upsert: false,
+            filter: Some("k050000"),
+            gets: [5, 3, 3],
+        },
+        Case {
+            name: "mor",
+            table_type: TableTypeValue::MergeOnRead,
+            options: vec![],
+            rows: 3,
+            pad: 0,
+            upsert: true,
+            filter: None,
+            gets: [5, 3, 3],
+        },
+    ];
+    for case in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let mut builder = Table::create(uri)
+            .with_table_name("footers")
+            .with_table_type(case.table_type)
+            .with_record_key_fields(["id"])
+            .with_ordering_fields(["value"]);
+        for (key, value) in &case.options {
+            builder = builder.with_option(*key, *value);
+        }
+        let mut table = builder.create().await?;
+        table
+            .append([footer_case_batch(0..case.rows, 1, case.pad)])
+            .await?;
+        if case.upsert {
+            let mut table = Table::new(uri).await?;
+            table.upsert([footer_case_batch(0..1, 2, case.pad)]).await?;
+        }
+
+        let store = std::sync::Arc::new(ParquetGetCounter {
+            inner: object_store::local::LocalFileSystem::new(),
+            gets: 0.into(),
+        });
+        let table = hudi_core::table::builder::TableBuilder::from_base_uri(uri)
+            .with_object_store(store.clone())
+            .build()
+            .await?;
+        let mut options = ReadOptions::new().with_projection(["id", "value"]);
+        if let Some(key) = case.filter {
+            options = options.with_filters([("id", "=", key)])?;
+        }
+        let expected_rows = if case.filter.is_some() { 1 } else { case.rows };
+        let mut gets = [0; 3];
+        for reads in gets.iter_mut() {
+            let before = store.gets.load(Relaxed);
+            let batches = table.read(&options).await?;
+            *reads = store.gets.load(Relaxed) - before;
+            let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+            assert_eq!(rows, expected_rows, "{}", case.name);
+        }
+        assert_eq!(
+            gets, case.gets,
+            "{}: base-file reads per table read",
+            case.name
+        );
+    }
+    Ok(())
+}

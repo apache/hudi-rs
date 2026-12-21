@@ -835,11 +835,13 @@ where
 }
 
 /// How [`ParquetBaseFileReader::open_file`] fetches a footer: with the size
-/// hint, and with the page index alongside.
+/// hint, with the page index alongside, and through the footer cache, which
+/// keeps footers without their bloom filter, or as stored.
 #[derive(Clone, Copy)]
 struct FooterFetch {
     hint: bool,
     page_index: bool,
+    cached: bool,
 }
 
 /// A file whose footer is open, before a stream is built over it.
@@ -934,7 +936,9 @@ impl ParquetBaseFileReader {
             .object_path_knowing(relative_path, known_file_size)
             .await?;
         let mut reader = Self::object_reader(&self.storage, obj_path, file_size, true);
-        let metadata = Self::load_footer(&mut reader, self.page_selector.is_some()).await?;
+        let metadata = self
+            .load_footer(&mut reader, self.page_selector.is_some(), true)
+            .await?;
         Ok((metadata, file_size))
     }
 
@@ -1035,26 +1039,46 @@ impl ParquetBaseFileReader {
     /// loads it only once the row-group selector has kept some row group. A
     /// page index that does not load leaves the footer to be read without it,
     /// so the read goes unpruned rather than failing.
+    ///
+    /// With `cached`, a footer this storage loaded the same way before comes from
+    /// its footer cache, with no request, and a footer loaded here is kept there;
+    /// either way it comes without its bloom filter. Without, the footer is
+    /// fetched and returned as stored.
     async fn load_footer(
+        &self,
         reader: &mut ObjectStoreReader,
         page_index: bool,
+        cached: bool,
     ) -> Result<Arc<ParquetMetaData>> {
-        if !page_index || reader.footer_size_hint.is_none() {
-            return Ok(reader.get_metadata(None).await?);
+        let page_index = page_index && reader.footer_size_hint.is_some();
+        let footers = &self.storage.footers;
+        if let Some(footer) = cached
+            .then(|| footers.get(&reader.path, reader.file_size, page_index))
+            .flatten()
+        {
+            return Ok(footer);
         }
-        let with_index =
-            ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Optional);
-        match reader.get_metadata(Some(&with_index)).await {
-            Ok(metadata) => Ok(metadata),
-            Err(e) => {
-                log::debug!(
-                    "loading the footer of '{}' with its page index failed ({e}); \
-                     loading it without",
-                    reader.path
-                );
-                Ok(reader.get_metadata(None).await?)
+        let footer = if page_index {
+            let with_index =
+                ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Optional);
+            match reader.get_metadata(Some(&with_index)).await {
+                Ok(metadata) => metadata,
+                Err(e) => {
+                    log::debug!(
+                        "loading the footer of '{}' with its page index failed ({e}); \
+                         loading it without",
+                        reader.path
+                    );
+                    reader.get_metadata(None).await?
+                }
             }
+        } else {
+            reader.get_metadata(None).await?
+        };
+        if !cached {
+            return Ok(footer);
         }
+        Ok(footers.insert(&reader.path, reader.file_size, page_index, footer))
     }
 
     fn object_reader(
@@ -1091,6 +1115,7 @@ impl ParquetBaseFileReader {
         file_size: u64,
         row_index_column: Option<&str>,
         footer_hint: bool,
+        cached: bool,
         prefetched: Option<Arc<ParquetMetaData>>,
     ) -> Result<(CountedBuilder, ReadPlanCell)> {
         let file = self
@@ -1101,6 +1126,7 @@ impl ParquetBaseFileReader {
                 FooterFetch {
                     hint: footer_hint,
                     page_index: false,
+                    cached,
                 },
                 prefetched,
             )
@@ -1124,7 +1150,10 @@ impl ParquetBaseFileReader {
         // back unchanged.
         let normalized = match prefetched {
             Some(metadata) => normalize_parquet_metadata(metadata),
-            None => Self::load_footer(&mut reader, footer.page_index).await?,
+            None => {
+                self.load_footer(&mut reader, footer.page_index, footer.cached)
+                    .await?
+            }
         };
         let metadata = ArrowReaderMetadata::try_new(
             normalized,
@@ -1199,7 +1228,7 @@ impl ParquetBaseFileReader {
         row_index_column: Option<&str>,
     ) -> Result<(CountedBuilder, ReadPlanCell)> {
         let (obj_path, file_size) = self.object_path_and_size(relative_path).await?;
-        self.open_builder_with_size(obj_path, file_size, row_index_column, false, None)
+        self.open_builder_with_size(obj_path, file_size, row_index_column, false, true, None)
             .await
     }
 
@@ -1503,18 +1532,27 @@ impl ParquetBaseFileReader {
     /// Exposed for callers that need format-specific details such as row group
     /// compressed sizes for statistics estimation.
     pub async fn get_parquet_metadata(&self, relative_path: &str) -> Result<ParquetMetaData> {
-        let (metadata, _) = self.get_parquet_metadata_and_size(relative_path).await?;
+        let (metadata, _) = self.footer_and_size(relative_path, false).await?;
         Ok(metadata)
     }
 
-    /// Read the raw Parquet footer metadata together with the file's size in bytes.
+    /// The Parquet footer metadata together with the file's size in bytes, from
+    /// the footer cache, which keeps no bloom filter.
     pub(crate) async fn get_parquet_metadata_and_size(
         &self,
         relative_path: &str,
     ) -> Result<(ParquetMetaData, u64)> {
+        self.footer_and_size(relative_path, true).await
+    }
+
+    async fn footer_and_size(
+        &self,
+        relative_path: &str,
+        cached: bool,
+    ) -> Result<(ParquetMetaData, u64)> {
         let (obj_path, file_size) = self.object_path_and_size(relative_path).await?;
         let (builder, _) = self
-            .open_builder_with_size(obj_path, file_size, None, false, None)
+            .open_builder_with_size(obj_path, file_size, None, false, cached, None)
             .await?;
         Ok((builder.metadata().as_ref().clone(), file_size))
     }
@@ -1535,6 +1573,7 @@ impl ParquetBaseFileReader {
                 FooterFetch {
                     hint: false,
                     page_index: false,
+                    cached: true,
                 },
                 None,
             )
@@ -1610,6 +1649,7 @@ impl ParquetBaseFileReader {
                 FooterFetch {
                     hint: true,
                     page_index: self.page_selector.is_some(),
+                    cached: true,
                 },
                 prefetched,
             )
@@ -1646,6 +1686,7 @@ impl BaseFileReader for ParquetBaseFileReader {
                     FooterFetch {
                         hint: true,
                         page_index: self.selects_pages(&options),
+                        cached: true,
                     },
                     None,
                 )
@@ -1870,6 +1911,9 @@ mod tests {
             }
         };
 
+        // The first read leaves the footer in the cache; the second counts the
+        // requests of a read that finds it there, as the reads below do.
+        gets(BaseFileReadOptions::default()).await;
         let (unpruned, plain_gets) = gets(BaseFileReadOptions::default()).await;
         assert_eq!(unpruned, (0..40).collect::<Vec<_>>());
 
@@ -3661,6 +3705,143 @@ mod tests {
         assert_eq!(heads, 1, "the retry looks the size up once");
     }
 
+    /// A footer whose page index fails to load is cached as loaded, without the
+    /// page index: a later filtered read takes it from memory and reads the same
+    /// row, unpruned as the first.
+    #[tokio::test]
+    async fn test_a_footer_whose_page_index_fails_to_load_is_cached_without_it() {
+        use crate::expr::filter::col;
+        use crate::file_group::pushdown::filter_pushdown;
+        use crate::storage::counting::CountingObjectStore;
+        use arrow_array::Int64Array;
+        #[allow(unused_imports)]
+        use object_store::ObjectStore;
+        use object_store::PutPayload;
+        use parquet::file::metadata::{PageIndexPolicy, ParquetMetaDataReader};
+        use parquet::file::properties::WriterProperties;
+
+        let schema = arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+            "id",
+            arrow_schema::DataType::Int64,
+            false,
+        )]);
+        let batch = RecordBatch::try_new(
+            Arc::new(schema.clone()),
+            vec![Arc::new(Int64Array::from_iter_values(0..1_000_000)) as ArrayRef],
+        )
+        .unwrap();
+        let props = WriterProperties::builder()
+            .set_dictionary_enabled(false)
+            .build();
+        let mut bytes = Vec::new();
+        let mut writer =
+            ArrowWriter::try_new(&mut bytes, Arc::new(schema.clone()), Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let file_size = bytes.len() as u64;
+        assert!(file_size >= FOOTER_HINT_MIN_FILE_SIZE, "{file_size} bytes");
+        // Garble the column index, which the footer still points at.
+        let footer = ParquetMetaDataReader::new()
+            .with_page_index_policy(PageIndexPolicy::Skip)
+            .parse_and_finish(&bytes::Bytes::from(bytes.clone()))
+            .unwrap();
+        let chunk = footer.row_group(0).column(0);
+        let start = chunk.column_index_offset().unwrap() as usize;
+        let len = chunk.column_index_length().unwrap() as usize;
+        bytes[start..start + len].fill(0xff);
+
+        let memory = object_store::memory::InMemory::new();
+        memory
+            .put(
+                &ObjPath::from("table/paged.parquet"),
+                PutPayload::from(bytes),
+            )
+            .await
+            .unwrap();
+        let (store, counts) = CountingObjectStore::new(Arc::new(memory));
+        let storage = Storage::new_with_object_store(
+            Url::parse("memory:///table/").unwrap(),
+            store,
+            Arc::new(crate::config::HudiConfigs::empty()),
+        );
+        let pushdown = filter_pushdown(&[col("id").eq("500000")], &[], &schema, false).unwrap();
+        let reader =
+            ParquetBaseFileReader::new(storage).with_page_selector(pushdown.pages.unwrap());
+        let mut gets = Vec::new();
+        for _ in 0..2 {
+            let options = BaseFileReadOptions::default()
+                .with_known_file_size(file_size)
+                .with_row_group_selector(pushdown.row_groups.clone())
+                .with_row_filter(pushdown.row_filter.clone());
+            let before = counts.gets();
+            let read = reader.read_data("paged.parquet", options).await.unwrap();
+            assert_eq!(read.num_rows(), 1);
+            gets.push(counts.gets() - before);
+        }
+        // The first read fetches the footer twice, with the page index and then
+        // without, besides the page index and the data; a later one makes no
+        // footer fetch.
+        assert_eq!(gets, [4, 2], "requests per read");
+    }
+
+    /// The public footer read returns the footer as stored, bloom filter
+    /// included, even after a read has cached that footer without it.
+    #[tokio::test]
+    async fn test_get_parquet_metadata_keeps_the_bloom_filter_the_cache_drops() {
+        use crate::storage::counting::CountingObjectStore;
+        use parquet::file::metadata::KeyValue;
+        use parquet::file::properties::WriterProperties;
+        let dir = TempDir::new().unwrap();
+        let schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+            "id",
+            arrow_schema::DataType::Int64,
+            false,
+        )]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(arrow_array::Int64Array::from(vec![1, 2])) as ArrayRef],
+        )
+        .unwrap();
+        let bloom = KeyValue::new(
+            crate::bloom::BLOOM_FILTER_FOOTER_KEY.to_string(),
+            "0".repeat(100_000),
+        );
+        let props = WriterProperties::builder()
+            .set_key_value_metadata(Some(vec![bloom]))
+            .build();
+        let file = File::create(dir.path().join("f.parquet")).unwrap();
+        let mut writer = ArrowWriter::try_new(file, schema, Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+
+        let (storage, counts) =
+            CountingObjectStore::local_storage(Url::from_directory_path(dir.path()).unwrap());
+        let reader = ParquetBaseFileReader::new(storage);
+        let has_bloom = |footer: &ParquetMetaData| {
+            footer
+                .file_metadata()
+                .key_value_metadata()
+                .is_some_and(|kvs| {
+                    kvs.iter()
+                        .any(|kv| kv.key == crate::bloom::BLOOM_FILTER_FOOTER_KEY)
+                })
+        };
+        let read = reader
+            .read_data("f.parquet", BaseFileReadOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(read.num_rows(), 2);
+        let (cached, _) = reader
+            .get_parquet_metadata_and_size("f.parquet")
+            .await
+            .unwrap();
+        assert!(!has_bloom(&cached));
+        let before = counts.gets();
+        let stored = reader.get_parquet_metadata("f.parquet").await.unwrap();
+        assert!(has_bloom(&stored));
+        assert!(counts.gets() > before, "fetched, not served from the cache");
+    }
+
     /// A filtered read of a file large enough for the footer hint parses the
     /// page index out of the footer's fetch rather than fetching it again, and
     /// the footer a merging read prefetches carries it too.
@@ -3707,11 +3888,14 @@ mod tests {
             .await
             .unwrap();
         let (store, counts) = CountingObjectStore::new(Arc::new(memory));
-        let storage = Storage::new_with_object_store(
-            Url::parse("memory:///table/").unwrap(),
-            store,
-            Arc::new(crate::config::HudiConfigs::empty()),
-        );
+        let storage_over = |store: Arc<CountingObjectStore>| {
+            Storage::new_with_object_store(
+                Url::parse("memory:///table/").unwrap(),
+                store,
+                Arc::new(crate::config::HudiConfigs::empty()),
+            )
+        };
+        let storage = storage_over(store.clone());
         let volume = storage.read_volume();
         let pushdown = filter_pushdown(&[col("id").eq("500000")], &[], &schema, false).unwrap();
         let reader =
@@ -3729,6 +3913,13 @@ mod tests {
             "one fetch for the footer and its page index, one for the matching page"
         );
 
+        // A storage of its own, whose footer cache does not hold this footer yet.
+        let reader = ParquetBaseFileReader::new(storage_over(store)).with_page_selector(
+            filter_pushdown(&[col("id").eq("500000")], &[], &schema, false)
+                .unwrap()
+                .pages
+                .unwrap(),
+        );
         let before = counts.gets();
         let (footer, _) = reader
             .fetch_metadata("paged.parquet", Some(file_size))

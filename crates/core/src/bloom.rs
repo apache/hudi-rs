@@ -25,7 +25,7 @@ use base64::engine::general_purpose::STANDARD;
 use crate::Result;
 use crate::error::CoreError;
 
-const BLOOM_FILTER_FOOTER_KEY: &str = "org.apache.hudi.bloomfilter";
+pub(crate) const BLOOM_FILTER_FOOTER_KEY: &str = "org.apache.hudi.bloomfilter";
 const BLOOM_FILTER_TYPE_CODE_FOOTER_KEY: &str = "hoodie_bloom_filter_type_code";
 const MIN_RECORD_KEY_FOOTER_KEY: &str = "hoodie_min_record_key";
 const MAX_RECORD_KEY_FOOTER_KEY: &str = "hoodie_max_record_key";
