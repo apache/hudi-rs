@@ -34,8 +34,11 @@ use crate::config::HudiConfigs;
 use crate::config::table::HudiTableConfig::TimelineLayoutVersion;
 use crate::file_group::FileGroup;
 use crate::file_group::log_file::LogFile;
-use crate::timeline::completion_time::{CompactedLogFiles, CompletionTimeView, LogPlacementReader};
+use crate::timeline::completion_time::CompletionTimeView;
 use crate::timeline::instant::Instant;
+use crate::timeline::log_placement::{
+    LogPlacementReader, PlanEntry, PlanKey, PlanVerdict, slice_by_compaction_plans,
+};
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -190,12 +193,10 @@ impl TimelineView {
     ///
     /// Only a log file with no completion time, below the archival boundary,
     /// and followed by a slice with a base file can move. The plans of the
-    /// compactions after it decide first, read in order until one does: a compaction lists the log files of
-    /// the slice it compacts, and Java's plan generator lists exactly those
-    /// that completed before the compaction was requested
-    /// (`BaseHoodieCompactionPlanGenerator`). The LSM history is read only for
-    /// a log file a later base did not come from a compaction still on the
-    /// active timeline.
+    /// compactions after it decide first, read in order until one does
+    /// ([`slice_by_compaction_plans`]). The LSM history is read only for the
+    /// completion times of the log files the plans cannot place, and only the
+    /// history files that hold those instants.
     pub(crate) async fn place_archived_log_files<'a>(
         &self,
         file_groups: impl IntoIterator<Item = &'a mut FileGroup>,
@@ -215,29 +216,29 @@ impl TimelineView {
         // Plans are read in rounds, each compaction only once some log file
         // needs it: one that the first later compaction lists, or proves
         // moved past it, stops there.
-        let mut plans: HashMap<String, Option<Arc<CompactedLogFiles>>> = HashMap::new();
+        let is_active_compaction = |instant: &str| reader.is_active_compaction(instant);
+        let mut plans: HashMap<PlanKey, PlanEntry> = HashMap::new();
         let mut moves: Vec<(usize, LogFile, String)> = Vec::new();
         let mut undecided: Vec<(usize, LogFile)> = Vec::new();
         loop {
             let mut needed = BTreeSet::new();
             for fg in &file_groups {
                 for log_file in fg.archived_log_files_to_place(boundary) {
-                    if let PlanVerdict::Read(instant) =
-                        slice_by_compaction_plans(fg, log_file, &plans, reader)
+                    if let PlanVerdict::Read(key) =
+                        slice_by_compaction_plans(fg, log_file, &plans, is_active_compaction)
                     {
-                        needed.insert(instant);
+                        needed.insert(key);
                     }
                 }
             }
             if needed.is_empty() {
                 break;
             }
-            let needed: Vec<String> = needed.into_iter().collect();
-            plans.extend(reader.compacted_log_files(&needed).await?);
+            plans.extend(reader.plan_entries(&needed).await?);
         }
         for (index, fg) in file_groups.iter().enumerate() {
             for log_file in fg.archived_log_files_to_place(boundary) {
-                match slice_by_compaction_plans(fg, log_file, &plans, reader) {
+                match slice_by_compaction_plans(fg, log_file, &plans, is_active_compaction) {
                     PlanVerdict::Slice(Some(slice)) => moves.push((index, log_file.clone(), slice)),
                     PlanVerdict::Slice(None) => {}
                     PlanVerdict::History | PlanVerdict::Read(_) => {
@@ -246,12 +247,16 @@ impl TimelineView {
                 }
             }
         }
-        if let Some(from) = undecided.iter().map(|(_, lf)| lf.timestamp.as_str()).min() {
-            let archived = reader.archived_completion_times(from, boundary).await?;
+        if !undecided.is_empty() {
+            let requested: BTreeSet<String> = undecided
+                .iter()
+                .map(|(_, log_file)| log_file.timestamp.clone())
+                .collect();
+            let archived = reader.archived_completion_times(&requested).await?;
             for (index, log_file) in undecided {
                 if let Some(slice) = archived
-                    .times()
                     .get(&log_file.timestamp)
+                    .and_then(Option::as_deref)
                     .and_then(|completion| file_groups[index].slice_starting_by(completion))
                 {
                     let slice = slice.to_string();
@@ -305,46 +310,6 @@ impl CompletionTimeView for TimelineView {
     fn is_pending_compaction(&self, request_timestamp: &str) -> bool {
         self.pending_compactions.contains(request_timestamp)
     }
-}
-
-/// What the compaction plans of the slices after a log file say about it.
-enum PlanVerdict {
-    /// The slice it belongs to; `None` leaves it where its requested time put
-    /// it.
-    Slice(Option<String>),
-    /// This compaction's plan is needed to decide.
-    Read(String),
-    /// A later base did not come from a compaction whose plan names the file
-    /// group, so only the log file's completion time can place it.
-    History,
-}
-
-fn slice_by_compaction_plans(
-    file_group: &FileGroup,
-    log_file: &LogFile,
-    plans: &HashMap<String, Option<Arc<CompactedLogFiles>>>,
-    reader: &LogPlacementReader,
-) -> PlanVerdict {
-    let name = log_file.file_name();
-    let mut slice = None;
-    for instant in file_group.base_instants_after(&log_file.timestamp) {
-        if !reader.is_active_compaction(instant) {
-            return PlanVerdict::History;
-        }
-        let compacted = match plans.get(instant) {
-            None => return PlanVerdict::Read(instant.to_string()),
-            Some(None) => return PlanVerdict::History,
-            Some(Some(plan)) => match plan.get(&file_group.file_id) {
-                Some(compacted) => compacted,
-                None => return PlanVerdict::History,
-            },
-        };
-        if compacted.contains(&name) {
-            break;
-        }
-        slice = Some(instant.to_string());
-    }
-    PlanVerdict::Slice(slice)
 }
 
 #[cfg(test)]

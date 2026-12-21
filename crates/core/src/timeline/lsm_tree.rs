@@ -36,7 +36,8 @@ use object_store::path::Path as ObjPath;
 use parquet::arrow::ParquetRecordBatchStreamBuilder;
 use parquet::arrow::ProjectionMask;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+use std::ops::Bound;
 use std::sync::Arc;
 
 #[cfg(not(tarpaulin_include))]
@@ -160,6 +161,10 @@ pub(crate) fn lsm_instant_schema() -> Arc<Schema> {
 }
 
 /// The version `_version_` names, 0 when nothing has been published.
+///
+/// Java's archiver publishes a version by deleting `_version_` and writing it
+/// again, so a missing one falls back to the latest `manifest_N` listed, as
+/// Java's `LSMTimeline.latestSnapshotVersion` does.
 async fn read_version(storage: &Storage, history_dir: &str) -> Result<i64> {
     match storage
         .get_file_data(&format!("{history_dir}/_version_"))
@@ -171,7 +176,13 @@ async fn read_version(storage: &Storage, history_dir: &str) -> Result<i64> {
             .map_err(|e| CoreError::Timeline(format!("invalid LSM _version_: {e}"))),
         Err(crate::storage::error::StorageError::ObjectStoreError(
             object_store::Error::NotFound { .. },
-        )) => Ok(0),
+        )) => Ok(storage
+            .list_files(Some(history_dir))
+            .await?
+            .iter()
+            .filter_map(|file| file.name.strip_prefix("manifest_")?.parse().ok())
+            .max()
+            .unwrap_or(0)),
         Err(error) => Err(error.into()),
     }
 }
@@ -203,9 +214,10 @@ pub(crate) async fn read_manifest(
     ))
 }
 
-/// Completion times, keyed by requested time, of the archived instants in the
-/// current history files whose name range overlaps `[min, max]`. No history
-/// reads as none.
+/// Completion times, keyed by requested time, of the archived instants in
+/// `requested`, read from the current history files whose name range holds
+/// one of them. An instant the history does not hold, or no history, is left
+/// out.
 ///
 /// A manifest or file that the current version names can be gone by the time
 /// it is read, when another writer publishes a newer version and removes what
@@ -214,15 +226,28 @@ pub(crate) async fn read_manifest(
 pub(crate) async fn read_archived_completion_times(
     storage: &Storage,
     history_dir: &str,
-    min: &str,
-    max: &str,
+    requested: &BTreeSet<String>,
 ) -> Result<HashMap<String, String>> {
     let mut version = read_version(storage, history_dir).await?;
     let mut retried = false;
     loop {
         let read = async {
             let manifest = read_manifest_at(storage, history_dir, version).await?;
-            archived_completion_times(storage, history_dir, &manifest, min, max).await
+            let files: Vec<&LsmFileEntry> = manifest
+                .files
+                .iter()
+                .filter(|entry| {
+                    file_range(entry).is_some_and(|(file_min, file_max)| {
+                        requested
+                            .range::<str, _>((Bound::Included(file_min), Bound::Included(file_max)))
+                            .next()
+                            .is_some()
+                    })
+                })
+                .collect();
+            let mut times = completion_times_in_files(storage, history_dir, &files).await?;
+            times.retain(|instant, _| requested.contains(instant));
+            Ok(times)
         };
         match read.await {
             Err(error) if !retried => {
@@ -257,14 +282,24 @@ pub(crate) async fn archived_completion_times(
         .files
         .iter()
         .filter(|entry| {
-            let mut range = entry.file_name.splitn(3, '_');
-            match (range.next(), range.next()) {
-                (Some(file_min), Some(file_max)) => file_max >= min && file_min <= max,
-                _ => false,
-            }
+            file_range(entry).is_some_and(|(file_min, file_max)| file_max >= min && file_min <= max)
         })
         .collect();
-    let per_file = bounded_in_order(&files, TIMELINE_READ_CONCURRENCY, |entry| {
+    completion_times_in_files(storage, history_dir, &files).await
+}
+
+/// The `{min}_{max}` instant range a history file's name gives.
+fn file_range(entry: &LsmFileEntry) -> Option<(&str, &str)> {
+    let mut range = entry.file_name.splitn(3, '_');
+    Some((range.next()?, range.next()?))
+}
+
+async fn completion_times_in_files(
+    storage: &Storage,
+    history_dir: &str,
+    files: &[&LsmFileEntry],
+) -> Result<HashMap<String, String>> {
+    let per_file = bounded_in_order(files, TIMELINE_READ_CONCURRENCY, |entry| {
         completion_times_in(storage, history_dir, entry)
     })
     .await?;
@@ -397,7 +432,11 @@ mod tests {
     const A: &str = "20260101000000100_20260101000000100_0.parquet";
     const B: &str = "20260101000000200_20260101000000300_0.parquet";
 
-    /// Completion times come from the files whose range overlaps the one
+    fn instants(instants: &[&str]) -> BTreeSet<String> {
+        instants.iter().map(|i| i.to_string()).collect()
+    }
+
+    /// Completion times come from the files whose range holds an instant
     /// asked for, and an instant archived without one maps to its requested
     /// time.
     #[tokio::test]
@@ -425,8 +464,11 @@ mod tests {
         let times = read_archived_completion_times(
             &storage,
             HISTORY,
-            "20260101000000150",
-            "20260101000000300",
+            &instants(&[
+                "20260101000000200",
+                "20260101000000250",
+                "20260101000000300",
+            ]),
         )
         .await
         .unwrap();
@@ -444,11 +486,21 @@ mod tests {
             ])
         );
         assert!(
-            read_archived_completion_times(&storage, "missing", "0", "9")
+            read_archived_completion_times(&storage, "missing", &instants(&["20260101000000100"]))
                 .await
                 .unwrap()
                 .is_empty(),
             "no history reads as none"
+        );
+
+        std::fs::remove_file(dir.path().join(HISTORY).join(B)).unwrap();
+        assert_eq!(
+            read_archived_completion_times(&storage, HISTORY, &instants(&["20260101000000100"]))
+                .await
+                .unwrap()
+                .len(),
+            1,
+            "a file whose range holds no instant asked for is not read"
         );
     }
 
@@ -484,9 +536,13 @@ mod tests {
                 }),
             );
             let storage = storage_over(dir.path(), store.clone());
-            let times = read_archived_completion_times(&storage, HISTORY, "0", "9")
-                .await
-                .unwrap();
+            let times = read_archived_completion_times(
+                &storage,
+                HISTORY,
+                &instants(&["20260101000000100", "20260101000000200"]),
+            )
+            .await
+            .unwrap();
             assert!(!store.is_armed(), "{gone} was read");
             assert_eq!(times.len(), 2, "{gone}: {times:?}");
         }
@@ -501,7 +557,7 @@ mod tests {
         std::fs::remove_file(dir.path().join(HISTORY).join(A)).unwrap();
         let storage = storage_over(dir.path(), Arc::new(LocalFileSystem::new()));
         assert!(
-            read_archived_completion_times(&storage, HISTORY, "0", "9")
+            read_archived_completion_times(&storage, HISTORY, &instants(&["20260101000000100"]))
                 .await
                 .is_err()
         );

@@ -20,6 +20,7 @@ pub mod builder;
 pub mod completion_time;
 pub mod instant;
 pub mod loader;
+pub(crate) mod log_placement;
 pub mod lsm_tree;
 pub(crate) mod selector;
 pub(crate) mod util;
@@ -42,9 +43,9 @@ use crate::schema::resolver::{
 use crate::statistics::estimator::FileStatsEstimator;
 use crate::storage::Storage;
 use crate::timeline::builder::TimelineBuilder;
-use crate::timeline::completion_time::{LogPlacementCache, LogPlacementReader};
 use crate::timeline::instant::{Action, State};
 use crate::timeline::loader::{PrelistedTimeline, TimelineLoader};
+use crate::timeline::log_placement::{LogPlacementCache, LogPlacementReader};
 use crate::timeline::selector::TimelineSelector;
 use crate::timeline::view::TimelineView;
 use arrow_schema::{Schema, SchemaRef};

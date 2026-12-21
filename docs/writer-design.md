@@ -200,11 +200,14 @@ instants move into `.hoodie/timeline/history/` as `HoodieLSMTimelineInstant`
 parquet files tracked by `manifest_N` + `_version_` files. Archival keeps
 the last completed commit before the earliest pending write instant (including
 Spark-scheduled compaction and clustering), so the reader's archival boundary
-never passes a pending instant. Reads never open the history: an instant below
-the earliest active instant counts as committed (Java's
+never passes a pending instant. Commit visibility never opens the history: an
+instant below the earliest active instant counts as committed (Java's
 `isBeforeTimelineStarts`), since archival only moves completed instants, and
 the same rule admits MDT base files whose instant the MDT timeline has
-archived. The MDT's own timeline is *not* archived yet. Java's archiver also
+archived. Slice planning on layout 2 reads it only to place the log file of an
+archived delta commit that a later base slice follows, when the plans of the
+active compactions after it cannot: it then reads the completion times of those
+instants from the history files whose range holds them. The MDT's own timeline is *not* archived yet. Java's archiver also
 holds data archival behind the latest MDT compaction; this one does not, since
 an archived instant's MDT log blocks stay readable through its active MDT
 deltacommit (§3.3).
