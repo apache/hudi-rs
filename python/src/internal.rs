@@ -130,6 +130,20 @@ impl HudiQueryType {
     }
 }
 
+/// Options for all Hudi read APIs (snapshot, time-travel, incremental, eager and streaming).
+///
+/// Mirrors the Rust ``ReadOptions`` struct shape: three stored attributes,
+/// ``filters``, ``projection`` and ``hudi_options``, plus the version set with
+/// ``with_as_of_version`` and read back with ``as_of_version()``. All other knobs
+/// (query type, timestamps, batch size) are set via the chainable ``with_*``
+/// builders, which insert into ``hudi_options`` under the matching
+/// ``HudiReadConfig`` key. Typed accessors (``query_type()``, ``as_of_timestamp()``,
+/// etc.) read back from the bag.
+///
+/// Attributes:
+///     filters (List[Tuple[str, str, str]]): Column filters as ``(field, op, value)`` tuples.
+///     projection (Optional[List[str]]): Column names to read. If None, all columns are read.
+///     hudi_options (Dict[str, str]): Per-read Hudi configs (``hoodie.*``).
 #[cfg(not(tarpaulin_include))]
 #[derive(Clone, Debug, Default)]
 #[pyclass(from_py_object)]
@@ -146,10 +160,10 @@ impl From<QueryType> for HudiQueryType {
 #[cfg(not(tarpaulin_include))]
 #[pymethods]
 impl HudiReadOptions {
-    /// Construct read options. Mirrors the Rust `ReadOptions` struct shape:
-    /// only the three stored fields are accepted directly. All other knobs
-    /// (`query_type`, timestamps, `batch_size`) are set via the chainable
-    /// `with_*` builders, matching the Rust API.
+    /// Construct read options. Only `filters`, `projection` and `hudi_options`
+    /// are accepted directly. All other knobs (`query_type`, timestamps, the
+    /// version, `batch_size`) are set via the chainable `with_*` builders,
+    /// matching the Rust API.
     ///
     /// `filters` are parsed and cardinality-validated here; an unrecognized
     /// operator or empty `IN`/`NOT IN` value list raises immediately.
@@ -219,7 +233,30 @@ impl HudiReadOptions {
         }
     }
 
-    /// Sets the version a snapshot query reads as of.
+    /// Set the version a snapshot (time-travel) read reads as of.
+    ///
+    /// Version ``n`` is the table after its ``n``-th completed commit, counting from 0 at
+    /// the first. Every commit counts, compactions and clustering included, as
+    /// :meth:`HudiTable.get_history` numbers them; each entry there carries its ``version``.
+    /// From table version 8, commits are numbered in the order they completed and the read
+    /// sees exactly the commits up to version ``n``, so a version keeps its number and its
+    /// rows until the table is restored, its latest commit is rolled back, or it is
+    /// archived. On table version 6, which records no completion times, commits are
+    /// numbered in requested order and the read is the one :meth:`with_as_of_timestamp`
+    /// makes at the version's ``requested_time``; a pending log compaction is not counted
+    /// as pending there, and renumbers the versions after it when it completes. The
+    /// cleaner limits it as it limits a read as of a timestamp; from table version 8 the
+    /// read is also refused when the cleaner may have removed the files from before a
+    /// commit that was requested before the version's commit and completed after it. After
+    /// a clean that keeps the latest file versions, which records no commit to retain, a
+    /// version that leaves out a commit requested before that clean is refused.
+    ///
+    /// The read raises ``HudiCoreError`` when the version does not exist, when
+    /// ``as_of_timestamp`` is also set, when the table has archived commits (by default
+    /// once it has more than 30), since the commits before the active timeline then cannot
+    /// be counted, or, on table version 6, when the version's commit was requested after
+    /// an instant that is still pending; read as of a timestamp instead. Incremental
+    /// queries ignore it.
     fn with_as_of_version(&self, version: usize) -> Self {
         Self {
             inner: self.inner.clone().with_as_of_version(version),
@@ -302,7 +339,7 @@ impl HudiReadOptions {
         self.inner.as_of_timestamp().map(String::from)
     }
 
-    /// The version a snapshot query reads as of, if set.
+    /// The snapshot (time-travel) version, or ``None`` if unset.
     fn as_of_version(&self) -> Option<usize> {
         self.inner.as_of_version
     }
@@ -779,8 +816,38 @@ impl HudiTable {
         })
     }
 
+    /// The table's completed commits, newest version first, at most ``limit`` of them.
+    ///
+    /// Every commit, deltacommit and replacecommit on the active timeline is listed,
+    /// compactions and clustering included, with totals over its commit metadata. Each
+    /// entry is a dict with these keys:
+    ///
+    /// - ``version`` (Optional[int]): what :meth:`HudiReadOptions.with_as_of_version` takes
+    ///   to read the table as of this commit; 0 is the first commit. ``None`` when the
+    ///   table has archived commits, so versions cannot be counted, or, on table version
+    ///   6, when the commit was requested after an instant that is still pending.
+    /// - ``requested_time`` (str): the commit's instant time; ``with_as_of_timestamp``
+    ///   reads as of it.
+    /// - ``completion_time`` (Optional[str]): when it completed; ``None`` on tables whose
+    ///   timeline records no completion times (before table version 8).
+    /// - ``action`` (str): ``commit``, ``deltacommit`` or ``replacecommit``.
+    /// - ``operation_type`` (Optional[str]): as Hudi records it, such as ``INSERT``,
+    ///   ``UPSERT``, ``DELETE``, ``COMPACT`` or ``INSERT_OVERWRITE``.
+    /// - ``num_writes``, ``num_inserts``, ``num_updates``, ``num_deletes`` (int): rows
+    ///   written, inserted, updated and deleted, from the write stats.
+    /// - ``files_added`` (int): files written for new file groups.
+    /// - ``files_updated`` (int): files written onto existing file groups.
+    /// - ``file_groups_replaced`` (int): file groups a replacecommit replaced.
+    /// - ``bytes_written`` (int): bytes written.
+    ///
+    /// ``pyarrow.Table.from_pylist(table.get_history())`` turns it into a table.
+    /// Commits archived out of the active timeline are not listed.
     #[pyo3(signature = (limit=None))]
-    fn history<'py>(&self, limit: Option<usize>, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+    fn get_history<'py>(
+        &self,
+        limit: Option<usize>,
+        py: Python<'py>,
+    ) -> PyResult<Bound<'py, PyList>> {
         let entries = py.detach(|| {
             rt().block_on(self.inner.get_history(limit))
                 .map_err(PythonError::from)

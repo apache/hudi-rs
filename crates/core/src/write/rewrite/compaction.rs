@@ -1222,8 +1222,9 @@ mod tests {
     /// A clean that retains from the delta commit completed during a late
     /// compaction keeps only the compaction's slice, so the delta commit's
     /// version, which reads the slice before the compaction, is refused rather
-    /// than read without the rows the clean removed. hudi-rs writes no clean, so
-    /// the test writes the clean instant and deletes the slice as
+    /// than read without the rows the clean removed; one retaining from the
+    /// compaction keeps that slice, so the version reads. hudi-rs writes no
+    /// clean, so the test writes the clean instants and deletes the slice as
     /// `KEEP_LATEST_COMMITS` does.
     #[tokio::test]
     async fn test_a_version_whose_slice_a_clean_removed_is_refused() {
@@ -1256,10 +1257,26 @@ mod tests {
                 .format("%Y%m%d%H%M%S%3f")
                 .to_string()
         };
+        let rows = vec![
+            ("a".into(), "sf".into(), 2, 11),
+            ("b".into(), "sf".into(), 2, 21),
+        ];
+        // A clean retaining from the compaction itself keeps the slice before
+        // it, the newest one older than the commit it retains from.
         std::fs::write(
             dir.path()
                 .join(".hoodie/timeline")
                 .join(format!("{}_{}.clean", at(1), at(2))),
+            crate::metadata::clean::tests::encode(&compaction),
+        )
+        .unwrap();
+        let reader = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+        assert_eq!(as_of_version(&reader, 2).await, rows);
+
+        std::fs::write(
+            dir.path()
+                .join(".hoodie/timeline")
+                .join(format!("{}_{}.clean", at(3), at(4))),
             crate::metadata::clean::tests::encode(&during),
         )
         .unwrap();
@@ -1276,22 +1293,18 @@ mod tests {
 
         let reader = Table::new(dir.path().to_str().unwrap()).await.unwrap();
         match reader.read(&ReadOptions::new().with_as_of_version(2)).await {
-            Err(CoreError::InvalidValue(message)) => {
-                assert!(message.contains(&compaction), "{message}")
-            }
+            Err(CoreError::InvalidValue(message)) => assert!(
+                message.starts_with("Cannot read as of version 2.")
+                    && message.contains(&compaction),
+                "{message}"
+            ),
             Ok(batches) => panic!(
                 "version 2 read {} of its 2 rows",
                 batches.iter().map(RecordBatch::num_rows).sum::<usize>()
             ),
             Err(e) => panic!("{e}"),
         }
-        assert_eq!(
-            as_of_version(&reader, 3).await,
-            vec![
-                ("a".into(), "sf".into(), 2, 11),
-                ("b".into(), "sf".into(), 2, 21)
-            ]
-        );
+        assert_eq!(as_of_version(&reader, 3).await, rows);
     }
 
     /// A delta commit requested before another and completing after it takes

@@ -76,7 +76,7 @@ def written_table(path, table_type, hudi_options=None):
 @pytest.mark.parametrize("table_type", ["cow", "mor"])
 def test_history_lists_each_commit_newest_first(tmp_path, table_type):
     table, results = written_table(tmp_path / "trips", table_type)
-    history = table.history()
+    history = table.get_history()
 
     assert [entry["version"] for entry in history] == [2, 1, 0]
     action = "commit" if table_type == "cow" else "deltacommit"
@@ -103,15 +103,15 @@ def test_history_lists_each_commit_newest_first(tmp_path, table_type):
     assert history[0]["files_updated"] > 0
     assert history[0]["file_groups_replaced"] == 0
 
-    assert table.history(limit=1) == history[:1]
-    assert table.history(limit=10) == history
+    assert table.get_history(limit=1) == history[:1]
+    assert table.get_history(limit=10) == history
     assert pa.Table.from_pylist(history).num_rows == 3
 
 
 @pytest.mark.parametrize("table_type", ["cow", "mor"])
 def test_versions_read_what_their_timestamps_read(tmp_path, table_type):
     table, _ = written_table(tmp_path / "trips", table_type)
-    for entry in table.history():
+    for entry in table.get_history():
         version = entry["version"]
         by_version = HudiReadOptions().with_as_of_version(version)
         by_time = HudiReadOptions().with_as_of_timestamp(entry["requested_time"])
@@ -134,7 +134,7 @@ def test_versions_read_what_their_timestamps_read(tmp_path, table_type):
 def test_compaction_is_a_version(tmp_path):
     table, _ = written_table(tmp_path / "trips", "mor")
     compaction = table.compact()
-    history = table.history()
+    history = table.get_history()
 
     assert len(history) == 4
     latest = history[0]
@@ -168,7 +168,7 @@ def test_bad_versions_raise(tmp_path):
 def test_archived_commits_leave_versions_uncounted(tmp_path):
     keep = {"hoodie.keep.min.commits": "1", "hoodie.keep.max.commits": "2"}
     table, results = written_table(tmp_path / "trips", "cow", keep)
-    history = table.history()
+    history = table.get_history()
 
     assert len(history) < 3
     assert history[0]["requested_time"] == results[-1].requested_time
@@ -181,7 +181,7 @@ def test_archived_commits_leave_versions_uncounted(tmp_path):
 
 def test_history_of_a_table_without_commits(tmp_path):
     table = HudiTable.create(str(tmp_path / "empty"), record_key="id")
-    assert table.history() == []
+    assert table.get_history() == []
     with pytest.raises(HudiCoreError, match="0 versions"):
         table.read(HudiReadOptions().with_as_of_version(0))
 
@@ -190,7 +190,7 @@ def test_version_6_archived_commits_leave_versions_uncounted(tmp_path):
     path = tmp_path / "v6"
     shutil.copytree(get_test_table_path("v6_nonpartitioned", "cow"), path)
     table = HudiTable(str(path))
-    history = table.history()
+    history = table.get_history()
     assert [entry["version"] for entry in history] == list(range(len(history)))[::-1]
     oldest = history[-1]
     by_version = table.read(HudiReadOptions().with_as_of_version(0))
@@ -206,6 +206,6 @@ def test_version_6_archived_commits_leave_versions_uncounted(tmp_path):
     archived.mkdir(exist_ok=True)
     (archived / ".commits_.archive.1_1-0-1").write_bytes(b"")
     table = HudiTable(str(path))
-    assert [entry["version"] for entry in table.history()] == [None] * len(history)
+    assert [entry["version"] for entry in table.get_history()] == [None] * len(history)
     with pytest.raises(HudiCoreError, match="archived commits"):
         table.read(HudiReadOptions().with_as_of_version(0))

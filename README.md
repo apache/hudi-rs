@@ -294,7 +294,7 @@ batches = hudi_table.read(
 )
 
 # Each completed commit, newest first, with its version and row counts.
-for entry in hudi_table.history(limit=5):
+for entry in hudi_table.get_history(limit=5):
     print(entry["version"], entry["requested_time"], entry["operation_type"], entry["num_writes"])
 
 # The table after its first commit.
@@ -303,10 +303,11 @@ first = hudi_table.read(HudiReadOptions().with_as_of_version(0))
 
 A version counts the table's completed commits from 0, compactions and clustering included.
 From table version 8 commits are numbered in the order they completed, so a version keeps its
-number and its rows until the table is restored or archived. Table version 6 records no completion times, so its commits
-are numbered in requested order, and commits requested after a still-pending one get no version
-until it completes. A table whose old commits were archived (by default once it has more than
-30) cannot count them, and is read as of a timestamp instead.
+number and its rows until the table is restored, its latest commit is rolled back, or it is
+archived. Table version 6 records no completion times, so its commits are numbered in requested
+order, and commits requested after a still-pending one get no version until it completes. A
+table whose old commits were archived (by default once it has more than 30) cannot count them,
+and is read as of a timestamp instead.
 
 #### Rust
 
@@ -736,7 +737,7 @@ All read APIs accept a `ReadOptions` (Rust) / `HudiReadOptions` (Python) value. 
 - `projection` — columns to return. Streaming pushes the projection down to the parquet reader; eager reads project after merging.
 - `batch_size` (`with_batch_size`) — rows per batch (streaming only; eager reads return one batch per file slice).
 - `as_of_timestamp` (`with_as_of_timestamp`) — snapshot/time-travel timestamp (defaults to latest commit).
-- `as_of_version` (`with_as_of_version`): the snapshot/time-travel version, the table after its `n`-th completed commit, numbered as `history()` / `get_history` number them.
+- `as_of_version` (`with_as_of_version`): the snapshot/time-travel version, the table after its `n`-th completed commit, numbered as `get_history` numbers them.
 - `start_timestamp` / `end_timestamp` (`with_start_timestamp` / `with_end_timestamp`) — incremental range, bounding completion times on table version 8 and later (defaults to the beginning of the timeline…everything committed so far).
 - `hudi_options` — Hudi configs for this read (e.g. `hoodie.read.use.read_optimized.mode`). A config that selects *which* read to perform — `hoodie.read.query.type` and the as-of/start/end timestamps — is per-read only and is dropped when set on the table. The rest describe *how* to read: set them on the table and override them here. See [Read configs](#read-configs).
 

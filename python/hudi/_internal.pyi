@@ -76,12 +76,13 @@ class HudiReadOptions:
     """
     Options for all Hudi read APIs (snapshot, time-travel, incremental, eager and streaming).
 
-    Mirrors the Rust ``ReadOptions`` struct shape: only three stored attributes —
-    ``filters``, ``projection``, ``hudi_options``. All other knobs (query type,
-    timestamps, batch size) are set via the chainable ``with_*`` builders, which
-    insert into ``hudi_options`` under the matching ``HudiReadConfig`` key.
-    Typed accessors (``query_type()``, ``as_of_timestamp()``, etc.) read back
-    from the bag.
+    Mirrors the Rust ``ReadOptions`` struct shape: three stored attributes,
+    ``filters``, ``projection`` and ``hudi_options``, plus the version set with
+    ``with_as_of_version`` and read back with ``as_of_version()``. All other knobs
+    (query type, timestamps, batch size) are set via the chainable ``with_*``
+    builders, which insert into ``hudi_options`` under the matching
+    ``HudiReadConfig`` key. Typed accessors (``query_type()``, ``as_of_timestamp()``,
+    etc.) read back from the bag.
 
     Attributes:
         filters (List[Tuple[str, str, str]]): Column filters as ``(field, op, value)`` tuples.
@@ -138,17 +139,19 @@ class HudiReadOptions:
 
         Version ``n`` is the table after its ``n``-th completed commit, counting from 0 at
         the first. Every commit counts, compactions and clustering included, as
-        :meth:`HudiTable.history` numbers them; each entry there carries its ``version``.
+        :meth:`HudiTable.get_history` numbers them; each entry there carries its ``version``.
         From table version 8, commits are numbered in the order they completed and the read
-        sees exactly the commits completed up to version ``n``'s, so a version keeps its
-        number and its rows until the table is restored or archived. On table version 6,
-        which records no completion times, commits are numbered in requested order and the
-        read is the one :meth:`with_as_of_timestamp` makes at the version's
-        ``requested_time``; a pending log compaction is not counted as pending there, and
-        renumbers the versions after it when it completes. The cleaner limits it as it
-        limits a read as of a timestamp; from table version 8 the read is also refused when
-        the cleaner may have removed the files from before a commit that was requested
-        before the version's commit and completed after it.
+        sees exactly the commits up to version ``n``, so a version keeps its number and its
+        rows until the table is restored, its latest commit is rolled back, or it is
+        archived. On table version 6, which records no completion times, commits are
+        numbered in requested order and the read is the one :meth:`with_as_of_timestamp`
+        makes at the version's ``requested_time``; a pending log compaction is not counted
+        as pending there, and renumbers the versions after it when it completes. The
+        cleaner limits it as it limits a read as of a timestamp; from table version 8 the
+        read is also refused when the cleaner may have removed the files from before a
+        commit that was requested before the version's commit and completed after it. After
+        a clean that keeps the latest file versions, which records no commit to retain, a
+        version that leaves out a commit requested before that clean is refused.
 
         The read raises ``HudiCoreError`` when the version does not exist, when
         ``as_of_timestamp`` is also set, when the table has archived commits (by default
@@ -536,7 +539,7 @@ class HudiTable:
             pyarrow.Schema: The schema used for partitioning the table.
         """
         ...
-    def history(self, limit: Optional[int] = None) -> List[Dict[str, Any]]:
+    def get_history(self, limit: Optional[int] = None) -> List[Dict[str, Any]]:
         """
         The table's completed commits, newest version first, at most ``limit`` of them.
 
@@ -562,7 +565,7 @@ class HudiTable:
         - ``file_groups_replaced`` (int): file groups a replacecommit replaced.
         - ``bytes_written`` (int): bytes written.
 
-        ``pyarrow.Table.from_pylist(table.history())`` turns it into a table.
+        ``pyarrow.Table.from_pylist(table.get_history())`` turns it into a table.
         Commits archived out of the active timeline are not listed.
         """
         ...

@@ -1393,6 +1393,31 @@ impl Table {
         (commits, numbered)
     }
 
+    /// The timeline with only the commits up to `version`, numbered as
+    /// [`Self::commits_in_version_order`] numbers them, counted as completed.
+    fn timeline_as_of_version(&self, version: usize) -> Result<Timeline> {
+        let (commits, _) = self.commits_in_version_order();
+        let kept: HashSet<&str> = commits
+            .get(..=version)
+            .ok_or_else(|| {
+                CoreError::InvalidValue(format!(
+                    "version {version} does not exist: the table has {} versions",
+                    commits.len()
+                ))
+            })?
+            .iter()
+            .map(|commit| commit.timestamp.as_str())
+            .collect();
+        let completed = self
+            .timeline
+            .completed_commits
+            .iter()
+            .filter(|commit| kept.contains(commit.timestamp.as_str()))
+            .cloned()
+            .collect();
+        Ok(self.timeline.with_completed_commits(completed))
+    }
+
     /// Get the [FileSlice]s the read targets, dispatching on `options.query_type`.
     ///
     /// - [`QueryType::Snapshot`]: returns slices visible at `options.as_of_timestamp`,
@@ -1468,12 +1493,12 @@ impl Table {
     /// targets the latest commit, which a clean always retains, so it skips
     /// reading the clean metadata.
     ///
-    /// A read as of a version plans on the timeline as of that version's
-    /// completion, which can leave out a commit requested before `timestamp`.
-    /// Such a read needs the file slices from before that commit, which a clean
-    /// retaining from it on may have deleted, and the record-level index
-    /// already reflects it, so the clean bound moves below it and the index is
-    /// not used.
+    /// A read as of a version plans on exactly the commits up to it in version
+    /// order, which on layout 2 can leave out a commit requested before
+    /// `timestamp`. Such a read needs the file slices from before that commit,
+    /// which a clean retaining from after it may have deleted, and the
+    /// record-level index already reflects it, so the clean bound moves down to
+    /// it and the index is not used.
     async fn get_snapshot_file_slices(
         &self,
         prepared: &ReadOptions,
@@ -1481,29 +1506,45 @@ impl Table {
         base_file_only: bool,
         file_stats: FileStats,
     ) -> Result<Vec<FileSlice>> {
-        let completed_by = prepared
+        let version = prepared
             .hudi_options
-            .get(HudiInternalConfig::AsOfCompletionTime.as_ref());
-        let planning = match completed_by {
-            Some(completed_by) => Some(self.timeline.as_of_completion_time(completed_by)?),
+            .get(HudiInternalConfig::AsOfVersion.as_ref())
+            .map(|version| {
+                version.parse::<usize>().map_err(|e| {
+                    CoreError::InvalidValue(format!("invalid version '{version}': {e}"))
+                })
+            })
+            .transpose()?;
+        let planning = match version {
+            Some(version) => Some(self.timeline_as_of_version(version)?),
             None => None,
         };
         let left_out = planning
             .as_ref()
             .and_then(|planning| self.timeline.earliest_commit_left_out_of(planning));
         if prepared.as_of_timestamp().is_some() {
+            // The cleaner keeps each file group's newest slice from before its
+            // earliest commit to retain, so a read missing only `commit` needs
+            // that commit to be no later than the one retained.
             let bound = match left_out {
-                Some(commit) if commit < timestamp => instant_time_minus_one(commit),
-                _ => timestamp.to_string(),
+                Some(commit) if commit < timestamp => commit,
+                _ => timestamp,
             };
             self.timeline
-                .validate_timestamp_as_of(&bound)
+                .validate_timestamp_as_of(bound, left_out)
                 .await
-                .map_err(|e| match (e, left_out) {
-                    (CoreError::InvalidValue(message), Some(commit)) if bound != timestamp => {
+                .map_err(|e| match (e, version) {
+                    (CoreError::InvalidValue(message), Some(version)) => {
+                        let left_out = match left_out {
+                            Some(commit) if bound != timestamp => format!(
+                                " It leaves out commit {commit}, which was requested before \
+                                 it and completed after it, so it needs the file slices from \
+                                 before that commit."
+                            ),
+                            _ => String::new(),
+                        };
                         CoreError::InvalidValue(format!(
-                            "{message} The read leaves out commit {commit}, which completed \
-                             after it, so it needs the file slices from before that commit."
+                            "Cannot read as of version {version}.{left_out} {message}"
                         ))
                     }
                     (e, _) => e,
@@ -2037,7 +2078,7 @@ impl Table {
         // Only `resolve_as_of_version` sets it.
         options
             .hudi_options
-            .remove(HudiInternalConfig::AsOfCompletionTime.as_ref());
+            .remove(HudiInternalConfig::AsOfVersion.as_ref());
         match options.query_type()? {
             QueryType::Snapshot => {
                 let options = self.resolve_as_of_version(options).await?;
@@ -2457,9 +2498,10 @@ impl Table {
     /// [`Self::get_history`] does.
     ///
     /// On layout 2 the timestamp is the latest requested time among the
-    /// versions up to it, and [`HudiInternalConfig::AsOfCompletionTime`] holds
-    /// the version's completion time, so a commit that completed after it is
-    /// left out even when it was requested before.
+    /// versions up to it, and [`HudiInternalConfig::AsOfVersion`] holds the
+    /// version, so planning counts exactly the commits up to it as completed: a
+    /// commit that completed after it, or in the same millisecond with a later
+    /// requested time, is left out even when it was requested before.
     async fn resolve_as_of_version(&self, mut options: ReadOptions) -> Result<ReadOptions> {
         let Some(version) = options.as_of_version.take() else {
             return Ok(options);
@@ -2489,21 +2531,16 @@ impl Table {
                 self.timeline.earliest_pending_instant().unwrap_or_default()
             )));
         }
-        if !self.timeline.is_layout_two() {
-            return Ok(options.with_as_of_timestamp(&instant.timestamp));
-        }
         let as_of = commits[..=version]
             .iter()
             .map(|commit| commit.timestamp.as_str())
             .max()
             .unwrap_or(&instant.timestamp)
             .to_string();
-        if let Some(completed) = &instant.completion_timestamp {
-            options.hudi_options.insert(
-                HudiInternalConfig::AsOfCompletionTime.as_ref().to_string(),
-                completed.clone(),
-            );
-        }
+        options.hudi_options.insert(
+            HudiInternalConfig::AsOfVersion.as_ref().to_string(),
+            version.to_string(),
+        );
         Ok(options.with_as_of_timestamp(as_of))
     }
 

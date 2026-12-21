@@ -240,10 +240,8 @@ async fn history_versions_read_as_their_requested_times() -> Result<()> {
         .unwrap_err();
     assert!(matches!(err, CoreError::InvalidValue(_)), "{err}");
 
-    // The completion time a version read plans at is not a caller's option.
-    let first = history[count - 1].completion_time.clone().unwrap();
-    let with_key =
-        ReadOptions::new().with_hudi_option("hoodie.internal.read.as.of.completion.time", first);
+    // The version a read plans at is not a caller's option.
+    let with_key = ReadOptions::new().with_hudi_option("hoodie.internal.read.as.of.version", "0");
     assert_eq!(
         sorted_uuid_fares(&table.read(&with_key).await?),
         sorted_uuid_fares(&table.read(&ReadOptions::new()).await?)
@@ -362,6 +360,112 @@ async fn v6_archived_commits_leave_versions_uncounted() -> Result<()> {
         matches!(err, CoreError::Unsupported(_)) && err.to_string().contains("archived commits"),
         "{err}"
     );
+    Ok(())
+}
+
+/// Two commits that completed in the same millisecond take consecutive
+/// versions in requested order, and the earlier of those versions leaves the
+/// later commit out even though both completed at its completion time.
+#[tokio::test]
+async fn versions_sharing_a_completion_time_read_apart() -> Result<()> {
+    use hudi_core::config::table::TableTypeValue;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_str().unwrap();
+    let mut table = Table::create(path)
+        .with_table_name("t")
+        .with_table_type(TableTypeValue::CopyOnWrite)
+        .with_record_key_fields(["id"])
+        .with_metadata_table_enabled(false)
+        // One file group per append, so no commit rewrites another's rows.
+        .with_option("hoodie.parquet.small.file.limit", "0")
+        .create()
+        .await?;
+    let schema = std::sync::Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+        "id",
+        arrow_schema::DataType::Utf8,
+        false,
+    )]));
+    for id in ["a", "b", "c"] {
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![std::sync::Arc::new(StringArray::from(vec![id]))],
+        )
+        .unwrap();
+        table.append([batch]).await?;
+    }
+
+    // `(requested, completion)` of each commit, in requested order. Complete
+    // the third at its requested time, and the first two together after it.
+    let timeline = dir.path().join(".hoodie/timeline");
+    let mut completed: Vec<(String, String)> = std::fs::read_dir(&timeline)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+        .filter_map(|name| {
+            let (times, action) = name.split_once('.')?;
+            let (requested, completion) = times.split_once('_')?;
+            (action == "commit").then(|| (requested.to_string(), completion.to_string()))
+        })
+        .collect();
+    completed.sort();
+    assert_eq!(completed.len(), 3, "{completed:?}");
+    let shared = completed[2].1.clone();
+    let renamed = [
+        (&completed[0], shared.clone()),
+        (&completed[1], shared),
+        (&completed[2], completed[2].0.clone()),
+    ];
+    for ((requested, completion), new_completion) in renamed {
+        std::fs::rename(
+            timeline.join(format!("{requested}_{completion}.commit")),
+            timeline.join(format!("{requested}_{new_completion}.commit")),
+        )
+        .unwrap();
+    }
+
+    let table = Table::new(path).await?;
+    let history: Vec<(Option<usize>, String)> = table
+        .get_history(None)
+        .await?
+        .into_iter()
+        .map(|entry| (entry.version, entry.requested_time))
+        .collect();
+    assert_eq!(
+        history,
+        vec![
+            (Some(2), completed[1].0.clone()),
+            (Some(1), completed[0].0.clone()),
+            (Some(0), completed[2].0.clone()),
+        ]
+    );
+    let ids = |batches: Vec<RecordBatch>| {
+        let mut ids: Vec<String> = batches
+            .iter()
+            .flat_map(|batch| {
+                let ids = batch
+                    .column_by_name("id")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .unwrap();
+                ids.iter()
+                    .map(|id| id.unwrap().to_string())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        ids.sort();
+        ids
+    };
+    for (version, expected) in [
+        (0, vec!["c"]),
+        (1, vec!["a", "c"]),
+        (2, vec!["a", "b", "c"]),
+    ] {
+        let batches = table
+            .read(&ReadOptions::new().with_as_of_version(version))
+            .await?;
+        assert_eq!(ids(batches), expected, "version {version}");
+    }
     Ok(())
 }
 
@@ -4473,9 +4577,18 @@ mod time_travel_over_cleaned_commits {
     }
 
     async fn rows_as_of(hudi_table: &Table, timestamp: &str) -> Result<Vec<(i32, String, bool)>> {
-        let batches = hudi_table
-            .read(&ReadOptions::new().with_as_of_timestamp(timestamp))
-            .await?;
+        rows_of(
+            hudi_table,
+            &ReadOptions::new().with_as_of_timestamp(timestamp),
+        )
+        .await
+    }
+
+    async fn rows_of(
+        hudi_table: &Table,
+        options: &ReadOptions,
+    ) -> Result<Vec<(i32, String, bool)>> {
+        let batches = hudi_table.read(options).await?;
         let batch = concat_batches(&batches[0].schema(), &batches)?;
         Ok(SampleTable::sample_data_order_by_id(&batch)
             .into_iter()
@@ -4526,6 +4639,21 @@ mod time_travel_over_cleaned_commits {
                 ],
                 "{table:?}"
             );
+            // A version is held to the same bound as its requested time, even
+            // when the clean retains from the very next commit.
+            for version in 0..2 {
+                let options = ReadOptions::new().with_as_of_version(version);
+                assert_refused(
+                    hudi_table.read(&options).await,
+                    CLEANED,
+                    &format!("version {version}"),
+                );
+            }
+            assert_eq!(
+                rows_of(&hudi_table, &ReadOptions::new().with_as_of_version(2)).await?,
+                rows_as_of(&hudi_table, &commits[2]).await?,
+                "{table:?}"
+            );
         }
         Ok(())
     }
@@ -4551,6 +4679,23 @@ mod time_travel_over_cleaned_commits {
         assert_eq!(
             rows_as_of(&hudi_table, &commits[0]).await?,
             vec![(2, "Bob".to_string(), false)]
+        );
+
+        // A version is not read partially: one that leaves out a commit
+        // requested before the clean is refused, and the latest reads in full.
+        let last = commits.len() - 1;
+        for version in 0..last {
+            assert_refused(
+                hudi_table
+                    .read(&ReadOptions::new().with_as_of_version(version))
+                    .await,
+                "Cleaner may have cleaned up the file versions of interest",
+                &format!("version {version}"),
+            );
+        }
+        assert_eq!(
+            rows_of(&hudi_table, &ReadOptions::new().with_as_of_version(last)).await?,
+            rows_of(&hudi_table, &ReadOptions::new()).await?
         );
         Ok(())
     }
