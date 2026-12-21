@@ -55,7 +55,7 @@ use hudi::timeline::Timeline;
 use hudi::timeline::instant::Instant;
 use hudi::{HoodieKey, UpsertOptions, WriteResult};
 use pyo3::exceptions::PyException;
-use pyo3::exceptions::{PyTypeError, PyValueError};
+use pyo3::exceptions::{PyAttributeError, PyNotImplementedError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyCapsule, PyDict, PyList, PyString, PyTuple};
 use pyo3::{PyErr, PyResult, Python, create_exception, intern, pyclass, pyfunction, pymethods};
@@ -350,6 +350,17 @@ impl HudiRecordBatchStream {
         }
     }
 
+    /// Export the rest of the stream as an Arrow C stream (the Arrow PyCapsule interface),
+    /// so ``pyarrow.RecordBatchReader.from_stream``, ``duckdb.from_arrow`` and
+    /// ``polars.from_arrow`` consume it without copying.
+    ///
+    /// A stream from :meth:`HudiTable.read_stream` declares
+    /// :meth:`HudiTable.get_read_schema` of its options, also when no row matches. A stream
+    /// from :class:`HudiFileGroupReader` reads its first batch here to learn the schema and
+    /// keeps that batch on the stream; it has no columns when it has no batch.
+    /// Exporting consumes the stream like iterating does. A ``requested_schema`` is applied
+    /// with pyarrow's casts; a pyarrow too old to cast to it exports the declared schema,
+    /// which the capsule protocol allows.
     #[pyo3(signature = (requested_schema=None))]
     fn __arrow_c_stream__<'py>(
         &self,
@@ -357,34 +368,31 @@ impl HudiRecordBatchStream {
         requested_schema: Option<Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let stream = self.inner.clone();
-        let (schema, first) = match &self.schema {
-            Some(schema) => (schema.clone(), None),
-            None => {
-                // A file group reader's stream has no schema until its first batch.
-                let first = py
-                    .detach(|| next_batch(&stream))
-                    .transpose()
-                    .map_err(|e| PyErr::from(PythonError::from(e)))?;
-                let schema = first
-                    .as_ref()
-                    .map_or_else(|| Arc::new(Schema::empty()), RecordBatch::schema);
-                (schema, first)
-            }
+        let schema = match &self.schema {
+            Some(schema) => schema.clone(),
+            None => py
+                .detach(|| peek_schema(&stream))
+                .map_err(|e| PyErr::from(PythonError::from(e)))?,
         };
-        let reader: Box<dyn RecordBatchReader + Send> = Box::new(StreamReader {
-            stream,
-            schema,
-            first,
-        });
-        match requested_schema {
-            None => {
-                let stream = FFI_ArrowArrayStream::new(reader);
-                Ok(PyCapsule::new_with_value(py, stream, c"arrow_array_stream")?.into_any())
+        let reader: Box<dyn RecordBatchReader + Send> = Box::new(StreamReader { stream, schema });
+        let Some(requested) = requested_schema else {
+            return export_stream(py, reader);
+        };
+        // pyarrow's reader casts to the requested schema. The request is best effort in
+        // the capsule protocol, so a pyarrow too old to cast exports the declared schema.
+        let exported = reader.into_pyarrow(py)?;
+        match exported.call_method1(intern!(py, "__arrow_c_stream__"), (requested,)) {
+            Ok(capsule) if capsule.is_instance_of::<PyCapsule>() => Ok(capsule),
+            Err(e)
+                if !e.is_instance_of::<PyNotImplementedError>(py)
+                    && !e.is_instance_of::<PyAttributeError>(py) =>
+            {
+                Err(e)
             }
-            // pyarrow's reader casts to the requested schema.
-            Some(requested) => reader
-                .into_pyarrow(py)?
-                .call_method1(intern!(py, "__arrow_c_stream__"), (requested,)),
+            _ => export_stream(
+                py,
+                Box::new(ArrowArrayStreamReader::from_pyarrow_bound(&exported)?),
+            ),
         }
     }
 }
@@ -406,30 +414,63 @@ impl HudiRecordBatchStream {
 /// boundary, so the pull runs as a task and this thread only waits for it.
 fn next_batch(stream: &Arc<Mutex<RecordBatchBoxStream>>) -> Option<HudiResult<RecordBatch>> {
     let stream = stream.clone();
-    let pull = rt().spawn(async move { stream.lock().await.next().await });
-    futures::executor::block_on(pull).unwrap_or_else(|e| {
-        Some(Err(CoreError::ReadFileSliceError(format!(
-            "reading the next batch failed: {e}"
-        ))))
-    })
+    run_on_runtime(async move { stream.lock().await.next().await }).unwrap_or_else(|e| Some(Err(e)))
+}
+
+/// The schema of a file group reader's stream, which it has only once its first
+/// batch is read. The batch goes back on the stream, so an export dropped after
+/// reading only its schema loses no rows. A stream without batches has no columns.
+fn peek_schema(stream: &Arc<Mutex<RecordBatchBoxStream>>) -> HudiResult<SchemaRef> {
+    let stream = stream.clone();
+    run_on_runtime(async move {
+        let mut stream = stream.lock().await;
+        match stream.next().await {
+            None => Ok(Arc::new(Schema::empty())),
+            Some(Err(e)) => Err(e),
+            Some(Ok(batch)) => {
+                let schema = batch.schema();
+                let rest = std::mem::replace(&mut *stream, Box::pin(futures::stream::empty()));
+                *stream = Box::pin(futures::stream::iter([Ok(batch)]).chain(rest));
+                Ok(schema)
+            }
+        }
+    })?
+}
+
+/// Runs `future` as a task on the binding's runtime and waits for it.
+///
+/// A read's future is deep enough to overflow a small stack if polled on the
+/// calling thread, and a caller may be a scan thread of another library: DuckDB
+/// starts a dataset's read on one with 512 KiB of stack on macOS. Such a thread may
+/// also belong to another Tokio runtime, where blocking on this one would panic.
+fn run_on_runtime<F>(future: F) -> HudiResult<F::Output>
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    futures::executor::block_on(rt().spawn(future))
+        .map_err(|e| CoreError::ReadFileSliceError(format!("the read task failed: {e}")))
+}
+
+fn export_stream<'py>(
+    py: Python<'py>,
+    reader: Box<dyn RecordBatchReader + Send>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let stream = FFI_ArrowArrayStream::new(reader);
+    Ok(PyCapsule::new_with_value(py, stream, c"arrow_array_stream")?.into_any())
 }
 
 /// The Arrow C stream a [`HudiRecordBatchStream`] exports.
 struct StreamReader {
     stream: Arc<Mutex<RecordBatchBoxStream>>,
     schema: SchemaRef,
-    /// The batch read to learn the schema, handed out before the rest.
-    first: Option<RecordBatch>,
 }
 
 impl Iterator for StreamReader {
     type Item = Result<RecordBatch, ArrowError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let batch = match self.first.take() {
-            Some(batch) => Ok(batch),
-            None => next_batch(&self.stream)?.map_err(|e| ArrowError::ExternalError(Box::new(e))),
-        };
+        let batch = next_batch(&self.stream)?.map_err(|e| ArrowError::ExternalError(Box::new(e)));
         Some(batch.and_then(|batch| conform_batch(batch, &self.schema)))
     }
 }
@@ -902,6 +943,10 @@ impl HudiTable {
         Ok(HudiFileGroupReader { inner: fg_reader })
     }
 
+    /// Read records, dispatching on ``options.query_type``.
+    ///
+    /// A read that matches no rows returns an empty list; :meth:`to_pyarrow_table`
+    /// returns a table with the read's schema instead.
     #[pyo3(signature = (options=None))]
     fn read(&self, options: Option<HudiReadOptions>, py: Python) -> PyResult<Py<PyAny>> {
         let read_options = options.unwrap_or_default().to_inner();
@@ -935,12 +980,14 @@ impl HudiTable {
         py: Python,
     ) -> PyResult<HudiRecordBatchStream> {
         let read_options = options.unwrap_or_default().to_inner();
+        let table = self.inner.clone();
         let (stream, schema) = py.detach(|| {
-            rt().block_on(async {
-                let stream = self.inner.read_stream(&read_options).await?;
-                let schema = self.inner.get_read_schema(&read_options).await?;
+            run_on_runtime(async move {
+                let stream = table.read_stream(&read_options).await?;
+                let schema = table.get_read_schema(&read_options).await?;
                 Ok::<_, CoreError>((stream, schema))
             })
+            .and_then(|result| result)
             .map_err(PythonError::from)
         })?;
         Ok(HudiRecordBatchStream::from_stream(
@@ -949,17 +996,36 @@ impl HudiTable {
         ))
     }
 
+    /// The schema of the batches a read with ``options`` returns, known before reading.
+    ///
+    /// It is the table's current schema, with the ``_hoodie_*`` meta fields in front when
+    /// the table populates them, narrowed to ``options.projection`` in its order. A table
+    /// with no commit and no create schema has an empty read schema. Raises
+    /// ``HudiCoreError`` when the projection names a column the table does not have.
+    ///
+    /// This holds for file group reader version 2, the default. With
+    /// ``hoodie.read.file.group.reader.version=1`` a read can return a base file's own
+    /// columns, which :meth:`to_pyarrow_table` and the stream export then refuse.
     #[pyo3(signature = (options=None))]
     fn get_read_schema(&self, options: Option<HudiReadOptions>, py: Python) -> PyResult<Py<PyAny>> {
         let read_options = options.unwrap_or_default().to_inner();
+        let table = self.inner.clone();
         py.detach(|| {
-            rt().block_on(self.inner.get_read_schema(&read_options))
+            run_on_runtime(async move { table.get_read_schema(&read_options).await })
+                .and_then(|result| result)
                 .map_err(PythonError::from)
         })?
         .to_pyarrow(py)
         .map(|b| b.unbind())
     }
 
+    /// Read records into a ``pyarrow.Table``, dispatching on ``options.query_type``
+    /// like :meth:`read`.
+    ///
+    /// The table's schema is :meth:`get_read_schema` of ``options`` whether or not any
+    /// row matches, so an empty result is an empty table with the read's columns.
+    /// The whole result is held in memory; :meth:`to_dataset` and
+    /// :meth:`read_stream` read it lazily.
     #[pyo3(signature = (options=None))]
     fn to_pyarrow_table(
         &self,
@@ -967,12 +1033,14 @@ impl HudiTable {
         py: Python,
     ) -> PyResult<Py<PyAny>> {
         let read_options = options.unwrap_or_default().to_inner();
+        let table = self.inner.clone();
         let (batches, schema) = py.detach(|| {
-            rt().block_on(async {
-                let batches = self.inner.read(&read_options).await?;
-                let schema = self.inner.get_read_schema(&read_options).await?;
+            run_on_runtime(async move {
+                let batches = table.read(&read_options).await?;
+                let schema = table.get_read_schema(&read_options).await?;
                 Ok::<_, CoreError>((batches, Arc::new(schema)))
             })
+            .and_then(|result| result)
             .map_err(PythonError::from)
         })?;
         let batches = batches
@@ -985,12 +1053,25 @@ impl HudiTable {
         table.into_pyarrow(py).map(|t| t.unbind())
     }
 
+    /// Read records into a ``pandas.DataFrame``: :meth:`to_pyarrow_table` converted by
+    /// ``pyarrow.Table.to_pandas``. Requires pandas.
     #[pyo3(signature = (options=None))]
     fn to_pandas(&self, options: Option<HudiReadOptions>, py: Python) -> PyResult<Py<PyAny>> {
         self.to_pyarrow_table(options, py)?
             .call_method0(py, intern!(py, "to_pandas"))
     }
 
+    /// A lazy, re-scannable :class:`HudiDataset` over reads with ``options``.
+    ///
+    /// It is not a ``pyarrow.dataset.Dataset``; it provides that class's scanning
+    /// methods (``schema``, ``scanner``, ``to_batches``, ``to_table``, ``head``,
+    /// ``count_rows``) and an Arrow C stream. Each scan runs a Hudi read, so a
+    /// merge-on-read snapshot returns its merged rows, never base-file rows a log file
+    /// updated or deleted. Polars scans it with ``polars.scan_pyarrow_dataset``, pushing
+    /// its projection and predicate into the scan; DuckDB scans it as an Arrow stream,
+    /// or ``dataset.scanner(columns=..., filter=...)`` to read only some columns.
+    /// ``options.filters`` prune partitions and files as they do for :meth:`read`.
+    /// Needs pyarrow 15 or later.
     #[pyo3(signature = (options=None))]
     fn to_dataset(
         slf: Bound<'_, Self>,

@@ -17,12 +17,16 @@
 
 """A lazy view of a Hudi table read that engines scan through pyarrow-dataset-style methods."""
 
-from typing import Any, Iterator, List, Optional
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any, Iterator, List, Optional
 
 import pyarrow as pa  # type: ignore[import-untyped]
-import pyarrow.dataset as ds  # type: ignore[import-untyped]
 
 from hudi._internal import HudiQueryType, HudiReadOptions, HudiTable
+
+if TYPE_CHECKING:
+    import pyarrow.dataset as ds  # type: ignore[import-untyped]
 
 
 class HudiDataset:
@@ -38,7 +42,7 @@ class HudiDataset:
     Hudi read with the options the dataset was made with, so a merge-on-read snapshot
     returns merged rows. Each scan reads the table as of the timeline its
     :class:`HudiTable` holds when the scan starts, unless the options set
-    ``as_of_timestamp``.
+    ``as_of_timestamp``, and :attr:`schema` follows that timeline.
 
     A scan reads only the ``columns`` it returns, or every column when its ``filter``
     names one it does not return. The ``filter`` is applied to the rows Hudi returns;
@@ -56,7 +60,8 @@ class HudiDataset:
     example ``pyarrow.ArrowInvalid``), carrying Hudi's message.
 
     Raises:
-        ImportError: If the installed pyarrow is older than 15, which scanning needs.
+        ImportError: If the installed pyarrow is older than 15 or has no
+            ``pyarrow.dataset`` module, which scanning needs.
     """
 
     def __init__(
@@ -66,14 +71,20 @@ class HudiDataset:
             raise ImportError(
                 f"HudiDataset needs pyarrow 15 or later; pyarrow {pa.__version__} is installed"
             )
+        import pyarrow.dataset  # noqa: F401
+
         self._table = table
         self._options = options if options is not None else HudiReadOptions()
-        self._schema = table.get_read_schema(self._options)
+        # A projection naming a column the table lacks fails when the dataset is made.
+        table.get_read_schema(self._options)
 
     @property
     def schema(self) -> pa.Schema:
-        """The schema of a scan without ``columns``: :meth:`HudiTable.get_read_schema` of the options."""
-        return self._schema
+        """
+        The schema of a scan without ``columns``: :meth:`HudiTable.get_read_schema` of the
+        options, as the table's timeline stands now.
+        """
+        return self._table.get_read_schema(self._options)
 
     def scanner(
         self,
@@ -92,8 +103,10 @@ class HudiDataset:
             batch_size (Optional[int]): Target rows per batch of the Hudi read.
             **kwargs: Passed to ``pyarrow.dataset.Scanner.from_batches``.
         """
+        import pyarrow.dataset as ds
+
         options = self._options
-        projection = self._projection(columns, filter)
+        projection = self._projection(columns, filter, self.schema)
         if projection is not None:
             options = options.with_projection(projection)
         if batch_size is not None:
@@ -156,19 +169,22 @@ class HudiDataset:
         return pa.RecordBatchReader.from_stream(self._table.read_stream(options))
 
     def _projection(
-        self, columns: Optional[List[str]], filter: Optional[ds.Expression]
+        self,
+        columns: Optional[List[str]],
+        filter: Optional[ds.Expression],
+        schema: pa.Schema,
     ) -> Optional[List[str]]:
         """The columns the Hudi read needs for a scan, or None to keep the options' projection."""
+        import pyarrow.dataset as ds
+
         if not isinstance(columns, list):
             return None
         # Unknown columns fail here, as they do on any pyarrow dataset.
-        ds.Scanner.from_batches(
-            iter(()), schema=self._schema, columns=columns, filter=filter
-        )
+        ds.Scanner.from_batches(iter(()), schema=schema, columns=columns, filter=filter)
         # A scan of no columns still needs one to carry the row count.
-        names = list(dict.fromkeys(columns)) or self._schema.names[:1]
+        names = list(dict.fromkeys(columns)) or schema.names[:1]
         if filter is not None:
-            narrowed = pa.schema([self._schema.field(name) for name in names])
+            narrowed = pa.schema([schema.field(name) for name in names])
             try:
                 ds.Scanner.from_batches(iter(()), schema=narrowed, filter=filter)
             except pa.ArrowInvalid:

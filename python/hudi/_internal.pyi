@@ -206,10 +206,11 @@ class HudiRecordBatchStream:
 
         A stream from :meth:`HudiTable.read_stream` declares
         :meth:`HudiTable.get_read_schema` of its options, also when no row matches. A stream
-        from :class:`HudiFileGroupReader` reads its first batch here to learn the schema, and
-        has no columns when it has no batch.
+        from :class:`HudiFileGroupReader` reads its first batch here to learn the schema and
+        keeps that batch on the stream; it has no columns when it has no batch.
         Exporting consumes the stream like iterating does. A ``requested_schema`` is applied
-        with pyarrow's casts.
+        with pyarrow's casts; a pyarrow too old to cast to it exports the declared schema,
+        which the capsule protocol allows.
         """
         ...
 
@@ -591,6 +592,10 @@ class HudiTable:
         the table populates them, narrowed to ``options.projection`` in its order. A table
         with no commit and no create schema has an empty read schema. Raises
         ``HudiCoreError`` when the projection names a column the table does not have.
+
+        This holds for file group reader version 2, the default. With
+        ``hoodie.read.file.group.reader.version=1`` a read can return a base file's own
+        columns, which :meth:`to_pyarrow_table` and the stream export then refuse.
         """
         ...
     def to_pyarrow_table(

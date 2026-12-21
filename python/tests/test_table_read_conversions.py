@@ -17,6 +17,10 @@
 
 """Reads converted to Arrow tables, pandas, lazy datasets and Arrow C streams."""
 
+import subprocess
+import sys
+import textwrap
+
 import pyarrow as pa
 import pyarrow.compute as pc
 import pytest
@@ -171,6 +175,8 @@ def test_file_group_reader_stream_exports_the_schema_of_its_first_batch(trips_ta
     exported_rows = 0
     for file_slice in table.get_file_slices():
         stream = reader.read_file_slice_stream(file_slice)
+        # An export dropped after reading only its schema leaves every batch on the stream.
+        pa.RecordBatchReader.from_stream(stream).schema
         exported = pa.RecordBatchReader.from_stream(stream).read_all()
         # The export consumed the stream; asking again ends at once.
         assert list(stream) == []
@@ -232,6 +238,38 @@ def test_dataset_is_lazy_and_rescannable(trips_table):
     assert fares(dataset.to_table()) == LATEST
     assert len(recording.reads) == 2
     assert isinstance(table.to_dataset(), HudiDataset)
+
+
+def test_dataset_reads_from_a_thread_with_a_small_stack(trips_table):
+    """DuckDB starts a dataset's read on one of its scan threads, which have 512 KiB of
+    stack on macOS; the read must not run on that stack."""
+    script = textwrap.dedent(
+        f"""
+        import threading
+        import pyarrow as pa
+        from hudi import HudiReadOptions, HudiTable
+
+        table = HudiTable({trips_table.table.base_url!r})
+        rows = []
+
+        def scan():
+            dataset = table.to_dataset()
+            rows.append(pa.RecordBatchReader.from_stream(dataset).read_all().num_rows)
+            rows.append(dataset.to_table(columns=["id"]).num_rows)
+            rows.append(table.to_pyarrow_table(HudiReadOptions(projection=["id"])).num_rows)
+
+        threading.stack_size(256 * 1024)
+        thread = threading.Thread(target=scan)
+        thread.start()
+        thread.join()
+        print(rows)
+        """
+    )
+    run = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, timeout=120
+    )
+    assert run.returncode == 0, run.stderr[-2000:]
+    assert run.stdout.strip() == "[3, 3, 3]"
 
 
 def test_dataset_refuses_pyarrow_older_than_15(trips_table, monkeypatch):
@@ -340,3 +378,32 @@ def test_duckdb_queries_the_dataset(trips_table):
 
     con.register("empty", table.to_dataset(NO_MATCH))
     assert con.sql("select count(*) from empty").fetchall() == [(0,)]
+
+
+def test_dataset_schema_follows_writes_through_its_table(tmp_path):
+    table = HudiTable.create(str(tmp_path / "t"), record_key="id")
+    dataset = table.to_dataset()
+    assert dataset.schema == pa.schema([])
+
+    table.append(trips(("t1", "sf", 1, 30.0)))
+    assert dataset.schema == table.get_read_schema()
+    assert dataset.to_table(columns=["id"])["id"].to_pylist() == ["t1"]
+
+
+def test_import_hudi_without_the_pyarrow_dataset_module():
+    script = textwrap.dedent(
+        """
+        import sys
+        sys.modules["pyarrow.dataset"] = None
+        import hudi
+        try:
+            hudi.HudiDataset(None)
+        except ImportError:
+            print("to_dataset needs pyarrow.dataset")
+        """
+    )
+    run = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, timeout=120
+    )
+    assert run.returncode == 0, run.stderr[-2000:]
+    assert run.stdout.strip() == "to_dataset needs pyarrow.dataset"

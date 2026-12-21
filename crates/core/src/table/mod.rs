@@ -1248,6 +1248,10 @@ impl Table {
     /// columns. A table with no completed commit and no create schema has no columns
     /// yet, and its read schema is empty.
     ///
+    /// This holds for file group reader version 2, the default. With
+    /// `hoodie.read.file.group.reader.version=1` a read can return a base file's own
+    /// columns instead.
+    ///
     /// # Errors
     ///
     /// Returns [`CoreError::Schema`] when `options.projection` names a column the

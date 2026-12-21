@@ -363,7 +363,7 @@ A timezone offset (`Z` or `±HH:MM`) is required for RFC 3339 inputs — naive `
 
 A table with no completed commits yields empty `Vec` / `List` for eager reads and `get_file_slices`, and an empty stream for `read_stream`.
 
-`get_read_schema` gives the schema a read's batches carry before any is read: the table's current schema, with meta fields when the table populates them, narrowed to the projection in its order. It is empty for a table with no commit and no create schema. Python's `to_pyarrow_table` and the stream export use it, so a read that matches no rows still has its columns.
+`get_read_schema` gives the schema a read's batches carry before any is read: the table's current schema, with meta fields when the table populates them, narrowed to the projection in its order. It is empty for a table with no commit and no create schema. Python's `to_pyarrow_table` and the stream export use it, so a read that matches no rows still has its columns. This holds for file group reader version 2, the default; with `hoodie.read.file.group.reader.version=1` a read can return a base file's own columns, which `to_pyarrow_table` and the stream export refuse.
 
 ### Errors
 
