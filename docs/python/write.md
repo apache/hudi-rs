@@ -46,8 +46,8 @@ table = HudiTable.create(f"{tempfile.mkdtemp()}/trips", record_key="uuid", parti
 
 ## Append
 
-`append` adds rows without looking up their keys, which makes it the fastest write. It does
-not check for keys already in the table: appending a key twice stores two rows with that key.
+`append` adds rows without looking up their keys. It does not check for keys already in the
+table: appending a key twice stores two rows with that key.
 Use [`upsert`](merge-by-key.md) when the input may hold keys the table already has.
 
 ```python

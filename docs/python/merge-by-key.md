@@ -59,8 +59,8 @@ partition and inserted into the new one.
 
 With `ordering_fields`, the row with the highest ordering value wins, whether the competing
 rows arrive in one batch or in different commits. An input row with a lower value than the
-stored row is dropped. `num_updates` counts the input rows that matched a stored key, including
-ones that lost to the stored row.
+stored row is dropped. The input is deduplicated by key first, so `num_updates` counts the
+distinct input keys that matched a stored key, including ones that lost to the stored row.
 
 ```python
 result = table.upsert(pa.table({

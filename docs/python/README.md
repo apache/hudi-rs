@@ -19,7 +19,7 @@
 
 # hudi-rs Python user guide
 
-hudi-rs (`pip install hudi` / `cargo add hudi`) reads and writes Apache Hudi tables from Python and Rust without a JVM: upserts, deletes, time travel and incremental reads, readable by Spark and DuckDB.
+hudi-rs (`pip install hudi` / `cargo add hudi`) reads and writes Apache Hudi tables from Python and Rust without a JVM: upserts, deletes, time travel and incremental reads, readable by Spark, and by DuckDB through Arrow.
 
 This guide is organized by task: each page covers one operation, with code that runs as shown
 and the output it prints. The Python blocks run in CI, which checks their output
