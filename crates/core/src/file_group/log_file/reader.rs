@@ -652,7 +652,7 @@ impl LogFileReader {
         if after_content > block_end {
             return Err(content_length_disagrees(
                 magic_pos,
-                content_length,
+                payload_length,
                 block_length,
             ));
         }
@@ -689,14 +689,26 @@ impl LogFileReader {
             None
         };
         self.reader.seek_to(after_content);
+        // The block's span lies within the file, so running out of file here means
+        // the footer was read from past the block.
+        let past_the_block = |e: CoreError| match e {
+            CoreError::ReadLogFileError(io) if io.kind() == io::ErrorKind::UnexpectedEof => {
+                content_length_disagrees(magic_pos, payload_length, block_length)
+            }
+            e => e,
+        };
         let footer = self
             .read_block_metadata(BlockMetadataType::Footer, &format_version)
-            .await?;
-        let _ = self.read_total_block_length(&format_version).await?;
+            .await
+            .map_err(past_the_block)?;
+        let _ = self
+            .read_total_block_length(&format_version)
+            .await
+            .map_err(past_the_block)?;
         if self.reader.position() != block_end {
             return Err(content_length_disagrees(
                 magic_pos,
-                content_length,
+                payload_length,
                 block_length,
             ));
         }
@@ -1258,15 +1270,22 @@ mod tests {
                 let mut damaged = intact.clone();
                 damaged[at[0]..at[0] + 8].copy_from_slice(&length.to_be_bytes());
                 let err = walk(damaged).await.unwrap_err();
-                assert!(
-                    matches!(
-                        err,
-                        CoreError::LogFormatError(_)
-                            | CoreError::Utf8Error(_)
-                            | CoreError::ReadLogFileError(_)
-                    ),
-                    "{place} block, content length {length}: {err:?}"
-                );
+                // Where the bytes the footer is read from cannot be a footer, the
+                // read fails on them first.
+                let named = place == "last" && length != 0 || [241, 245, 345].contains(&length);
+                if named {
+                    assert!(
+                        err.to_string().contains(&format!(
+                            "has a content length of {length} bytes that disagrees"
+                        )),
+                        "{place} block, content length {length}: {err}"
+                    );
+                } else {
+                    assert!(
+                        matches!(err, CoreError::LogFormatError(_) | CoreError::Utf8Error(_)),
+                        "{place} block, content length {length}: {err:?}"
+                    );
+                }
             }
         }
         Ok(())
