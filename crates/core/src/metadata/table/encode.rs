@@ -172,9 +172,8 @@ pub struct FilesMetadataEntry {
 
 /// A comparable column statistic value wrapped for MDT Avro payloads.
 ///
-/// Its JSON form names the variant, as `{"long": 5}`. A non-finite float is
-/// the string `NaN`, `Infinity` or `-Infinity`, and a decimal's unscaled
-/// value is a string, since JSON numbers hold neither exactly.
+/// Its JSON form names the variant, as `{"long": 5}`. A float and a decimal's
+/// unscaled value are strings, since JSON numbers do not hold them exactly.
 #[derive(Debug, Clone, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ColumnStatValue {
@@ -199,47 +198,20 @@ pub enum ColumnStatValue {
     },
 }
 
-/// Serde for a float that JSON numbers cannot hold when it is not finite.
+/// Serde for a float as a string: its shortest round-trip form, or `NaN`,
+/// `Infinity` or `-Infinity`. `serde_json` rounds some 17-digit numbers when
+/// it parses them, which would narrow a column's bounds.
 mod json_float {
+    use std::fmt::Debug;
+    use std::str::FromStr;
+
     use serde::{Deserialize, Deserializer, Serializer};
 
-    pub(super) trait Float: Copy {
-        fn to_f64(self) -> f64;
-        fn from_f64(value: f64) -> Self;
-        fn serialize_finite<S: Serializer>(self, serializer: S) -> Result<S::Ok, S::Error>;
-    }
-
-    impl Float for f32 {
-        fn to_f64(self) -> f64 {
-            f64::from(self)
-        }
-        // Exact: an f64 holds more than twice an f32's precision, so the
-        // shortest f32 decimal read as f64 rounds back to the same f32.
-        fn from_f64(value: f64) -> Self {
-            value as f32
-        }
-        fn serialize_finite<S: Serializer>(self, serializer: S) -> Result<S::Ok, S::Error> {
-            serializer.serialize_f32(self)
-        }
-    }
-
-    impl Float for f64 {
-        fn to_f64(self) -> f64 {
-            self
-        }
-        fn from_f64(value: f64) -> Self {
-            value
-        }
-        fn serialize_finite<S: Serializer>(self, serializer: S) -> Result<S::Ok, S::Error> {
-            serializer.serialize_f64(self)
-        }
-    }
-
-    pub(super) fn serialize<T: Float, S: Serializer>(
+    pub(super) fn serialize<T: Debug + Into<f64> + Copy, S: Serializer>(
         value: &T,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
-        let float = value.to_f64();
+        let float: f64 = (*value).into();
         if float.is_nan() {
             serializer.serialize_str("NaN")
         } else if float == f64::INFINITY {
@@ -247,34 +219,24 @@ mod json_float {
         } else if float == f64::NEG_INFINITY {
             serializer.serialize_str("-Infinity")
         } else {
-            value.serialize_finite(serializer)
+            serializer.collect_str(&format_args!("{value:?}"))
         }
     }
 
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Repr {
-        Number(f64),
-        Text(String),
-    }
-
-    pub(super) fn deserialize<'de, T: Float, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<T, D::Error> {
-        let float = match Repr::deserialize(deserializer)? {
-            Repr::Number(value) => value,
-            Repr::Text(text) => match text.as_str() {
-                "NaN" => f64::NAN,
-                "Infinity" => f64::INFINITY,
-                "-Infinity" => f64::NEG_INFINITY,
-                _ => {
-                    return Err(serde::de::Error::custom(format!(
-                        "invalid float value '{text}'"
-                    )));
-                }
-            },
-        };
-        Ok(T::from_f64(float))
+    pub(super) fn deserialize<'de, T, D>(deserializer: D) -> Result<T, D::Error>
+    where
+        T: FromStr + Into<f64> + Copy,
+        D: Deserializer<'de>,
+    {
+        let text = String::deserialize(deserializer)?;
+        // `str::parse` also takes `inf` and `nan`; only these spellings are written.
+        let non_finite = matches!(text.as_str(), "NaN" | "Infinity" | "-Infinity");
+        match text.parse::<T>() {
+            Ok(value) if non_finite || Into::<f64>::into(value).is_finite() => Ok(value),
+            _ => Err(serde::de::Error::custom(format!(
+                "invalid float value '{text}'"
+            ))),
+        }
     }
 }
 
@@ -1680,8 +1642,9 @@ mod tests {
         ]
     }
 
-    /// Every value survives a JSON round trip, including the floats and
-    /// decimals a JSON number cannot hold.
+    /// Every value survives a JSON round trip, also through
+    /// `serde_json::Value` as a checkpointed `WriteStatus` does, including
+    /// the floats and decimals a JSON number cannot hold.
     #[test]
     fn column_stat_value_json_round_trip() {
         let values = [
@@ -1690,9 +1653,17 @@ mod tests {
             ColumnStatValue::Long(i64::MIN),
             ColumnStatValue::Float(0.1),
             ColumnStatValue::Float(-0.0),
+            ColumnStatValue::Float(f32::MAX),
+            ColumnStatValue::Float(f32::MIN_POSITIVE),
+            ColumnStatValue::Float(f32::from_bits(1)),
+            ColumnStatValue::Float(16_777_215.0),
             ColumnStatValue::Float(f32::INFINITY),
             ColumnStatValue::Float(f32::NAN),
             ColumnStatValue::Double(f64::MIN_POSITIVE),
+            ColumnStatValue::Double(f64::from_bits(1)),
+            ColumnStatValue::Double(f64::MAX),
+            ColumnStatValue::Double(1.1234567890123461),
+            ColumnStatValue::Double(0.1 + 0.2),
             ColumnStatValue::Double(f64::NEG_INFINITY),
             ColumnStatValue::Double(f64::NAN),
             ColumnStatValue::Bytes(vec![0, 255]),
@@ -1710,14 +1681,40 @@ mod tests {
         for value in values {
             let json = serde_json::to_string(&value).unwrap();
             let back: ColumnStatValue = serde_json::from_str(&json).unwrap();
+            let tree = serde_json::from_str::<serde_json::Value>(&json).unwrap();
+            let via_tree: ColumnStatValue = serde_json::from_value(tree).unwrap();
             // Debug output tells NaN from NaN and -0.0 from 0.0.
-            assert_eq!(format!("{back:?}"), format!("{value:?}"), "{json}");
+            for back in [back, via_tree] {
+                assert_eq!(format!("{back:?}"), format!("{value:?}"), "{json}");
+            }
         }
-        assert_eq!(
-            serde_json::to_string(&ColumnStatValue::Double(f64::INFINITY)).unwrap(),
-            r#"{"double":"Infinity"}"#
-        );
-        assert!(serde_json::from_str::<ColumnStatValue>(r#"{"float":"inf"}"#).is_err());
+        for (value, json) in [
+            (
+                ColumnStatValue::Double(f64::INFINITY),
+                r#"{"double":"Infinity"}"#,
+            ),
+            (
+                ColumnStatValue::Double(1.1234567890123461),
+                r#"{"double":"1.1234567890123461"}"#,
+            ),
+            (ColumnStatValue::Float(0.1), r#"{"float":"0.1"}"#),
+        ] {
+            assert_eq!(serde_json::to_string(&value).unwrap(), json);
+        }
+        // Other spellings `str::parse` accepts, and JSON numbers, which do
+        // not parse exactly, are refused.
+        for json in [
+            r#"{"float":"inf"}"#,
+            r#"{"double":"nan"}"#,
+            r#"{"double":"1e999"}"#,
+            r#"{"double":1.5}"#,
+            r#"{"float":1}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<ColumnStatValue>(json).is_err(),
+                "{json}"
+            );
+        }
     }
 
     #[test]
