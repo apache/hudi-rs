@@ -57,9 +57,35 @@ A write that fails before its last step leaves no commit behind: readers keep se
 as before, and the next write rolls back the partial files (see
 [Maintenance](maintenance.md#failed-writes)). The last step stores the completed instant, and
 storage can report that write as failed after keeping it, so the commit may be visible after
-all. Retrying an `upsert`, an overwrite or a delete leaves the same rows, but retrying an
-`append` stores its rows twice: before retrying one, open a new handle and check whether
-`get_timeline().get_latest_commit_timestamp()` moved past its value before the failed write.
+all. Retrying an `upsert`, an `update`, an overwrite or a delete leaves the same rows, but
+retrying an `append` stores its rows twice. Before each append, note the table's newest data
+write; after a failed one, retry only if a new handle shows no newer one. On a merge-on-read
+table, data writes complete as delta commits and compactions as commits, so count only the
+delta commits there:
+
+```python
+def newest_data_write(base_uri):
+    handle = HudiTable(base_uri)  # a new handle lists every stored commit
+    timeline = handle.get_timeline()
+    if handle.table_type == "MERGE_ON_READ":
+        writes = timeline.get_completed_deltacommits()
+    else:
+        writes = timeline.get_completed_commits()
+    return max((instant.timestamp for instant in writes), default=None)  # None on a new table
+
+rows = pa.table({"uuid": ["a"]})
+before = newest_data_write(table.base_url)
+try:
+    table.append(rows)
+except HudiCoreError:
+    if newest_data_write(table.base_url) == before:
+        table.append(rows)
+print(before, newest_data_write(table.base_url) != before)
+```
+
+```text
+None True
+```
 
 ## Configuration
 
@@ -125,7 +151,7 @@ or as options when opening it. The main ones hudi-rs reads:
 |---|---|---|
 | `hoodie.parquet.max.file.size` | 120 MB | largest Parquet file a write produces |
 | `hoodie.parquet.small.file.limit` | 100 MB | upserts add new rows to files smaller than this first |
-| `hoodie.parquet.compression.codec` | `zstd` | Parquet compression: `zstd`, `snappy`, `gzip`, `lz4`, `brotli`, `uncompressed`; any other value writes `zstd` without an error |
+| `hoodie.parquet.compression.codec` | `zstd` | Parquet compression: `zstd`, `snappy`, `gzip`, `lz4`, `brotli`, `uncompressed`, in any case; an unrecognized value writes `zstd` without an error |
 | `hoodie.write.task.parallelism` | twice the CPU count | data files encoded and stored at once |
 | `hoodie.compact.inline` | `false` | compact a merge-on-read table in the write call |
 | `hoodie.datasource.compaction.async.enable` | `false` | compact a merge-on-read table on a background task |
