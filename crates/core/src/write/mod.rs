@@ -499,7 +499,7 @@ pub(crate) async fn post_complete_bookkeeping(
     archival::archive_timeline_if_needed(
         storage,
         &crate::write::append::timeline_dir(table),
-        &crate::timeline::loader::lsm_history_dir(&table.hudi_configs),
+        &crate::timeline::lsm_tree::history_dir(&table.hudi_configs),
         min_keep,
         max_keep,
     )

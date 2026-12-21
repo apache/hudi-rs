@@ -34,12 +34,13 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow_array::{ArrayRef, BinaryArray, Int32Array, RecordBatch, StringArray};
-use arrow_schema::{DataType, Field, Schema};
-use serde::{Deserialize, Serialize};
 
 use crate::Result;
 use crate::error::CoreError;
 use crate::storage::Storage;
+use crate::timeline::lsm_tree::{
+    LsmFileEntry, LsmManifest, archived_completion_times, lsm_instant_schema, read_manifest,
+};
 use crate::util::concurrency::{TIMELINE_READ_CONCURRENCY, bounded_in_order};
 use crate::write::rollback::action_from_fencing_name;
 
@@ -74,19 +75,6 @@ pub(crate) fn validated_keep_range(
 
 /// Java `hoodie.timeline.manifest.retained.versions` default.
 const RETAINED_MANIFEST_VERSIONS: i64 = 3;
-
-/// Java `HoodieLSMTimelineManifest`: `{"files":[{"fileName":..,"fileLen":..}]}`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct LsmManifest {
-    files: Vec<LsmFileEntry>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct LsmFileEntry {
-    file_name: String,
-    file_len: i64,
-}
 
 #[derive(Debug, Clone)]
 struct CompletedInstant {
@@ -261,7 +249,7 @@ pub(crate) async fn archive_timeline_if_needed(
     // A retry after the active files failed to go finds some of its instants
     // already in the history; publish only the rest, so none appears twice.
     let (current_version, mut manifest) = read_manifest(storage, history_dir).await?;
-    let archived = archived_instant_times(
+    let archived = archived_completion_times(
         storage,
         history_dir,
         &manifest,
@@ -271,7 +259,7 @@ pub(crate) async fn archive_timeline_if_needed(
     .await?;
     let to_publish: Vec<&CompletedInstant> = to_archive
         .iter()
-        .filter(|instant| !archived.contains(&instant.requested))
+        .filter(|instant| !archived.contains_key(&instant.requested))
         .collect();
 
     // The reads run under the commit lock. Bound the in-flight requests while
@@ -387,50 +375,6 @@ async fn read_archival_instant(
     Ok((metadata.to_vec(), plan))
 }
 
-/// Instant times held by the published history files whose name range
-/// (`{min}_{max}_{level}.parquet`) overlaps `[min, max]`.
-async fn archived_instant_times(
-    storage: &Storage,
-    history_dir: &str,
-    manifest: &LsmManifest,
-    min: &str,
-    max: &str,
-) -> Result<std::collections::HashSet<String>> {
-    let mut archived = std::collections::HashSet::new();
-    for entry in &manifest.files {
-        let mut range = entry.file_name.splitn(3, '_');
-        let (Some(file_min), Some(file_max)) = (range.next(), range.next()) else {
-            continue;
-        };
-        if file_max < min || file_min > max {
-            continue;
-        }
-        let bytes = storage
-            .get_file_data(&format!("{history_dir}/{}", entry.file_name))
-            .await?;
-        let reader = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes)
-            .and_then(|builder| {
-                let instant_time = parquet::arrow::ProjectionMask::columns(
-                    builder.parquet_schema(),
-                    ["instantTime"],
-                );
-                builder.with_projection(instant_time).build()
-            })
-            .map_err(|e| CoreError::Timeline(format!("read LSM file {}: {e}", entry.file_name)))?;
-        for batch in reader {
-            let batch = batch.map_err(CoreError::ArrowError)?;
-            let Some(times) = batch
-                .column_by_name("instantTime")
-                .and_then(|c| c.as_any().downcast_ref::<arrow_array::StringArray>())
-            else {
-                continue;
-            };
-            archived.extend(times.iter().flatten().map(str::to_string));
-        }
-    }
-    Ok(archived)
-}
-
 /// Writes one level-0 file, then publishes it: manifest_{N+1}, then
 /// `_version_` (Java order).
 async fn publish_lsm_file(
@@ -474,40 +418,6 @@ async fn publish_lsm_file(
             .await;
     }
     Ok(())
-}
-
-async fn read_manifest(storage: &Storage, history_dir: &str) -> Result<(i64, LsmManifest)> {
-    let version_path = format!("{history_dir}/_version_");
-    match storage.get_file_data(&version_path).await {
-        Ok(bytes) => {
-            let version: i64 = String::from_utf8_lossy(&bytes)
-                .trim()
-                .parse()
-                .map_err(|e| CoreError::Timeline(format!("invalid LSM _version_: {e}")))?;
-            let manifest_bytes = storage
-                .get_file_data(&format!("{history_dir}/manifest_{version}"))
-                .await?;
-            let manifest: LsmManifest = serde_json::from_slice(&manifest_bytes)
-                .map_err(|e| CoreError::Timeline(format!("invalid LSM manifest: {e}")))?;
-            Ok((version, manifest))
-        }
-        Err(crate::storage::error::StorageError::ObjectStoreError(
-            object_store::Error::NotFound { .. },
-        )) => Ok((0, LsmManifest::default())),
-        Err(error) => Err(error.into()),
-    }
-}
-
-/// Arrow shape of Java `HoodieLSMTimelineInstant.avsc`.
-fn lsm_instant_schema() -> Arc<Schema> {
-    Arc::new(Schema::new(vec![
-        Field::new("instantTime", DataType::Utf8, true),
-        Field::new("completionTime", DataType::Utf8, true),
-        Field::new("action", DataType::Utf8, true),
-        Field::new("metadata", DataType::Binary, true),
-        Field::new("plan", DataType::Binary, true),
-        Field::new("version", DataType::Int32, false),
-    ]))
 }
 
 fn write_lsm_parquet(
