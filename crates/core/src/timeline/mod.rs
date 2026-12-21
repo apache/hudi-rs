@@ -108,6 +108,10 @@ pub(crate) struct ListedInstants {
     /// [`Timeline::pending_instants`], which covers only
     /// [`DEFAULT_LOADING_ACTIONS`].
     pub pending: HashSet<String>,
+    /// Request times of [`Self::pending`] instants of the actions that write
+    /// metadata table index records: commits, delta commits, replace commits,
+    /// compactions, clusterings and log compactions.
+    pub pending_writes: HashSet<String>,
     /// Completed rollback and restore instants.
     pub rollbacks_and_restores: Vec<Instant>,
     /// The greatest requested or completion time listed, across every action.
@@ -227,8 +231,10 @@ impl Timeline {
             None,
         )?;
         let admitted = TimelineLoader::instants_from_files(&files, selector, false);
+        let pending = TimelineLoader::pending_instant_times(&files);
         self.listed = Arc::new(ListedInstants {
-            pending: TimelineLoader::pending_instant_times(&files),
+            pending_writes: TimelineLoader::pending_write_instant_times(&files, &pending),
+            pending,
             rollbacks_and_restores: TimelineLoader::instants_from_files(
                 &files,
                 &rollbacks_and_restores,

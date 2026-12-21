@@ -89,17 +89,20 @@ and append uses the existing log block framing. Runnable examples are in
   size estimate before the next batch. The caller opens and marks a new
   handle when rolling over. `close().await` finalizes the file and returns
   a `WriteStatus` that wraps the existing Java-compatible `HoodieWriteStat`
-  and exposes it through `stat()`. The wrapper leaves room to add per-record
-  index changes later. A write failure invalidates the handle and fails the
-  flush.
+  and exposes it through `stat()`. When the handle's options list the
+  `column_stats` metadata table partition, create and merge statuses also
+  carry the file's footer column ranges through `column_ranges()`, as Java's
+  `HoodieWriteStat#getColumnStats`. A write failure invalidates the handle and
+  fails the flush.
 - The caller owns checkpoint recovery, index updates, and commit publication.
   A COW caller can publish through the `Table` commit API below, which
   reconciles abandoned files against markers; a caller that commits on its
   own reconciles them itself. A retried flush uses a new write token.
   For overwrite it sends the replacement scope to the coordinator separately
   from the stats, so a replace commit can retire file groups with zero new
-  files. If the coordinator needs per-record index updates from the handle,
-  those require a separate result contract.
+  files. A status carries no record keys; a coordinator that updates a
+  record index itself reads them from the staged files, as `Table::commit`
+  does.
 
 ## Create
 
@@ -149,15 +152,18 @@ into the same data and delete blocks.
 
 ## Commit
 
-A COW caller that stages files with create and merge handles publishes them
-through `Table`, following Java's write client:
+A caller that stages files with create and merge handles on a COW table, or
+create and append handles on a MOR table, publishes them through `Table`,
+following Java's write client:
 
 1. `start_commit(operation)` mints an instant under the table lock and fences
    it as requested, then inflight (`BaseHoodieWriteClient#startCommit`),
    recording the `WriteOperationType` in the inflight commit metadata. The
-   action follows `CommitUtils#getCommitActionType`; operations that complete
-   as a replacecommit (`INSERT_OVERWRITE`, `INSERT_OVERWRITE_TABLE`,
-   `DELETE_PARTITION`) are refused before the instant is created. It does
+   action follows `CommitUtils#getCommitActionType`: `INSERT_OVERWRITE`,
+   `INSERT_OVERWRITE_TABLE` and `DELETE_PARTITION` start a replacecommit
+   whose requested file is a `HoodieRequestedReplaceMetadata` naming the
+   operation, as the overwrite verbs write it, and the other operations a
+   commit on a COW table and a deltacommit on a MOR table. It does
    not roll back other pending instants, so the caller can start the next
    instant before it commits the current one. Before the requested file it
    stores the instant's heartbeat, `.hoodie/.heartbeat/<instant>`, as Java
@@ -184,6 +190,11 @@ through `Table`, following Java's write client:
    instant, two different statuses of one file, statuses of a file group
    that do not chain (each later flush merged from the file the earlier one
    wrote), and a merge from a base file that is not older than the instant.
+   Each log file keeps its own delta write stat, as the append handle
+   reports it (Java's version 8 `HoodieAppendHandle`: `prevCommit` is the
+   instant, `baseFile` is empty, and `logFiles` names the log). On a MOR
+   table it refuses a status merged from a base file: Java merges into a
+   small base file there, but the merge handle rewrites only COW base files.
    It then starts the instant's heartbeat if this `Table` handle keeps none,
    and fails with `WriteConflict` if the heartbeat it keeps has expired
    (`WriterHeartbeatUtils#abortIfHeartbeatExpired`).
@@ -192,14 +203,23 @@ through `Table`, following Java's write client:
    the metadata table for the instant, fenced or completed, and fences its
    deltacommit anew. It then deletes marked files that no merged status
    names (`HoodieTable#reconcileAgainstMarkers`), writes partition metafiles,
-   and updates the metadata table `files` partition. Under the lock again it
+   and updates the metadata table `files` partition, log files included,
+   and the other partitions the table keeps, as described below. Under the
+   lock again it
    checks that the instant is still inflight, that no completed replacecommit
    retired a file group it writes, and that each file group's
    latest completed base file is the status's `prevBaseFile`, or that a new
-   file group has no completed base file. A partition where it merges is
+   file group has no completed base or log file. A log is checked only
+   against replacecommits: on the version 8 timeline it attaches to the file
+   slice its completion time falls in, so a compaction requested or completed
+   since it started does not conflict with it. Nor does another open
+   instant's log in the same file group, as under Java's NBCC; Java's OCC
+   refuses that (`SimpleConcurrentFileWritesConflictResolutionStrategy`).
+   On a COW table a log status is refused. A partition where it merges is
    listed on every commit. The file IDs of a partition where it only creates
    file groups are listed once per `Table` handle, then kept current from the
-   commit metadata of instants that complete later; any other completed
+   base and log files in the commit metadata of commits, deltacommits and
+   replacecommits that complete later; any other completed
    action, or any instant leaving the timeline, makes the next commit list
    again. A file a handle writes under an instant that has already
    completed is not in that commit's metadata, so once a handle has cached
@@ -217,9 +237,47 @@ through `Table`, following Java's write client:
    rollback plan that cannot be read fails the commit. An instant that a
    write verb on the same handle, or a clone of it, is still writing is
    refused with `WriteConflict`.
-4. `pending_commits()` lists inflight commit instants, including those other
-   writers left behind.
-5. `recommit(instant, statuses, schema, options)` completes an inflight instant from
+4. A replacecommit records `partitionToReplaceFileIds`, read under the
+   first table lock before the metadata table is touched, from the timeline
+   as it is then: for `INSERT_OVERWRITE` the latest file groups of
+   `options.partition_paths` when given (Java's static overwrite,
+   `SparkInsertOverwriteCommitActionExecutor#getPartitionToReplacedFileIds`),
+   so an overwrite with no statuses still replaces them and a status in
+   another partition stays a plain insert, and otherwise of the partitions
+   the statuses write; for `INSERT_OVERWRITE_TABLE` those of every
+   partition the table lists, from the metadata table when it is enabled
+   and from storage otherwise (`FSUtils#getAllPartitionPaths`); and for
+   `DELETE_PARTITION` those of `options.partition_paths`
+   (`SparkDeletePartitionCommitActionExecutor`). Only the named partitions
+   are listed, except for `INSERT_OVERWRITE_TABLE`. Every such partition
+   keeps an entry when it has no file group, as in Java. Before any side
+   effect it refuses a status merged from a base file (an overwrite writes
+   only new file groups), any status of a `DELETE_PARTITION`, a
+   `DELETE_PARTITION` with no partition paths, partition paths for any
+   other operation, and a partition path with an empty, `.` or `..`
+   segment, an empty one on a partitioned table, or a non-empty one on an
+   unpartitioned table. Under the second lock it refuses the commit when a
+   commit, deltacommit or replacecommit that completed after the instant
+   was requested wrote or replaced a file group it replaces
+   (`SimpleConcurrentFileWritesConflictResolutionStrategy`, with compactions
+   left out on a merge-on-read table). A file group such a commit created in
+   a replaced partition before the first lock is among the replaced ones, so
+   that commit conflicts, which is stricter than Java; one created between
+   the two locks is not, and survives the overwrite, as in Java. Replaced
+   files stay listed in the metadata table's `files` partition until clean,
+   as with the overwrite verbs.
+
+   Under both locks, a replacecommit, or a commit with a status merged from
+   a base file or a log status, is refused while any clustering is pending:
+   Java refuses to replace or write a file group a pending clustering plan
+   reads
+   (`DeletePartitionUtils#checkForPendingTableServiceActions` and the
+   pending clustering candidates of its conflict resolution), and this
+   crate does not read clustering plans. A pending clustering is a
+   `.clustering.*` instant.
+5. `pending_commits()` lists inflight commit or deltacommit, and
+   replacecommit, instants, including those other writers left behind.
+6. `recommit(instant, statuses, schema, options)` completes an inflight instant from
    the statuses the caller checkpointed (`WriteStatus` serializes), as
    Flink's coordinator recommits an instant on restore. It first restarts the
    instant's heartbeat, as the coordinator does (`restartHeartbeat`), so no
@@ -228,7 +286,7 @@ through `Table`, following Java's write client:
    completed instant, it only deletes the markers and the heartbeat. The table
    lock is in-process, so `recommit` requires the writer that started the
    instant to have stopped.
-6. `rollback(instant)` rolls back one pending write instant
+7. `rollback(instant)` rolls back one pending write instant
    (`BaseHoodieWriteClient#rollback`): it deletes the files its markers name
    and its metadata table writes, removes the instant, and completes a
    rollback instant. Like Java, it returns `false` when no write is pending
@@ -246,16 +304,46 @@ A caller that acknowledges files before the commit keeps their statuses
 durable and calls `recommit` for each instant it checkpointed after a
 restart, and rolls back the instants it did not checkpoint once their
 writers have stopped. A failed commit
-leaves the staged files in place. Two open instants that write the same file
-group conflict: the second to commit fails and stays inflight, and the caller
-rolls it back and merges again from the first one's output under a newer
-instant, since an instant may only merge from a base file older than itself.
-This check is narrower than Java's OCC conflict resolution: it compares base
-files and replaced file groups only.
+leaves the staged files in place. Two open instants that merge into, or
+create, the same file group conflict: the second to commit fails and stays
+inflight, and the caller rolls it back and merges again from the first one's
+output under a newer instant, since an instant may only merge from a base
+file older than itself. Two open instants that append logs to one file group
+do not conflict (step 3). This check is narrower than Java's OCC conflict
+resolution: it compares base files, file IDs and replaced file groups only.
 
-Tables whose metadata table holds `record_index`, `column_stats`, or
-`partition_stats` are refused, since the commit does not derive keys or
-column ranges. While an open instant's heartbeat is live, the Rust write
+Besides `files`, a commit on a COW table updates `record_index`,
+`column_stats` and `partition_stats` through the metadata table writer the
+write verbs use, with records derived from the staged files as Java's
+`BaseRecordIndexer#convertMetadataToRecordIndexRecords` derives them from
+commit metadata. These records come from base files only, so a MOR table, and
+a replacecommit, are refused before any side effect when the metadata table
+holds any of the three partitions: a deltacommit's log files, and the file
+groups a replacecommit replaces, would leave them stale. A new file group's
+record keys are inserts. A merged file group's inserts and deletes are the
+keys only its new or only its previous base file holds, read from the files'
+`_hoodie_record_key` columns before any side effect; a merge that reports no
+inserts and no deletes is not read. An
+updated key writes no `record_index` record, as in Java, where the write verbs
+write one at its unchanged location. A key deleted from one file group and
+inserted into another keeps the insert, and a key inserted into two file
+groups fails the commit. A key's delete and its insert elsewhere belong in one
+commit: split over two instants that complete out of order, the delete wins.
+Each file's column ranges come from its status, or from its footer for a
+status whose ranges are missing, do not parse, or leave out an indexed column.
+Partition stats are recomputed over the latest file slices once the commit
+has reloaded its timeline, leaving out the base files the merges replaced.
+Readers order metadata table records by requested instant, so a write that
+completes while an earlier-requested commit, delta commit, replace commit,
+compaction, clustering or log compaction is pending writes partition stats
+that widen the records before them instead of replacing them. A staged commit
+decides from the timeline it lists after fencing its metadata table
+deltacommit; the write verbs and compaction decide from the timeline they list
+as they start, before minting their instant, so an instant another writer
+mints in between is not seen. Concurrent writers on one table are outside the
+single-writer model (#1294).
+
+While an open instant's heartbeat is live, the Rust write
 verbs such as `append`, on any `Table` handle including the one that started
 the instant, fail with `WriteConflict` rather than roll it back, so the table
 keeps one writer at a time. A Java writer with the EAGER failed-writes

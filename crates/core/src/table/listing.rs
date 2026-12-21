@@ -167,7 +167,7 @@ impl FileLister {
         assemble_file_groups(partition_path, file_id_to_base_files, file_id_to_log_files)
     }
 
-    async fn list_relevant_partition_paths(&self) -> Result<Vec<String>> {
+    pub(crate) async fn list_relevant_partition_paths(&self) -> Result<Vec<String>> {
         if !is_table_partitioned(&self.hudi_configs)? {
             return Ok(vec![EMPTY_PARTITION_PATH.to_string()]);
         }

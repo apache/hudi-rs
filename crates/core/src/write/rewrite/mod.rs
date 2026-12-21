@@ -927,6 +927,17 @@ async fn replaced_groups_from_listing(
     ))
 }
 
+/// The (partition, file id) of each latest file slice of the table that
+/// [`replaced_groups_from_listing`] lists: the file groups an overwrite of
+/// the whole table replaces.
+pub(crate) async fn latest_file_groups(table: &Table) -> Result<Vec<(String, String)>> {
+    let (.., slices, _) = replaced_groups_from_listing(table, None).await?;
+    Ok(slices
+        .into_iter()
+        .map(|slice| (slice.partition_path.clone(), slice.file_id().to_string()))
+        .collect())
+}
+
 /// RLI tombstones for keys that a replace commit drops.
 ///
 /// Java emits these at replacecommit time (BaseRecordIndexer's left-anti-join
@@ -958,16 +969,14 @@ async fn rli_deletes_for_replaced_groups(
     let millis = crate::write::metadata::instant_millis(&table.hudi_configs, instant);
     let mut entries = Vec::new();
     for slice in replaced {
-        let batch = reader.read_file_slice(slice, &options).await?;
-        if batch.num_rows() == 0 {
-            continue;
-        }
         // A table without populated meta fields has no record keys to index;
         // there is nothing to tombstone and nothing to fail over.
-        if batch.column_by_name(key_field).is_none() {
+        let Some(keys) =
+            crate::write::metadata::record_keys_of_slice(&reader, slice, &options).await?
+        else {
             continue;
-        }
-        for key in keys(&batch, key_field)? {
+        };
+        for key in keys {
             if surviving_keys.contains(&key) {
                 continue;
             }

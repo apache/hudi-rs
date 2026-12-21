@@ -757,6 +757,13 @@ impl Table {
         }
     }
 
+    /// Reload the completed commits for a staged commit, rolling back
+    /// nothing: the caller may keep other instants open.
+    pub(crate) async fn reload_timeline_for_staged_commit(&mut self) -> Result<()> {
+        self.clear_read_caches_for_write();
+        self.timeline.reload_completed_commits().await
+    }
+
     /// [`Self::reload_timeline_for_write`] for a compaction, which rolls back
     /// only a compaction a crash left pending. A compaction may run alongside
     /// a write of this process, whose pending instant is live rather than
@@ -2562,14 +2569,20 @@ impl Table {
     }
 
     /// Start a commit of `operation` for files staged with
-    /// [`CreateHandle`](crate::write::CreateHandle) and
-    /// [`MergeHandle`](crate::write::MergeHandle), and return its instant
+    /// [`CreateHandle`](crate::write::CreateHandle),
+    /// [`MergeHandle`](crate::write::MergeHandle) and
+    /// [`AppendHandle`](crate::write::AppendHandle), and return its instant
     /// time (Java `BaseHoodieWriteClient#startCommit`). The operation is
     /// recorded on the inflight instant, where [`Self::commit`] reads it.
     ///
-    /// Supports COW tables at version 8 or 9 whose metadata table, if any,
-    /// indexes only `files`, and operations that complete as a commit
-    /// action: insert, upsert, bulk insert and delete. Earlier instants stay
+    /// Supports tables at version 8 or 9. The instant's action follows Java
+    /// `CommitUtils#getCommitActionType`: insert, upsert, bulk insert and
+    /// delete start a commit on a COW table and a deltacommit on a MOR
+    /// table; insert overwrite, insert overwrite table and
+    /// delete partition start a replacecommit, whose requested file names the
+    /// operation. A metadata table that indexes `record_index`,
+    /// `column_stats` or `partition_stats` is refused on a MOR table and for
+    /// a replacecommit. Earlier instants stay
     /// pending, so a caller may start the next commit before completing the
     /// last. Metadata table compaction is skipped while any instant is
     /// pending.
@@ -2676,9 +2689,34 @@ impl Table {
     /// rollback targets it; and fails if a status belongs to another instant,
     /// if a file group's statuses do not chain in flush order, if two different statuses name
     /// one file, if a file group was merged from a base file other than its
-    /// latest completed one or was retired by a replacecommit, or if a new
-    /// file group's ID already has a committed base file. A repeated status
-    /// counts once.
+    /// latest completed one or was retired by a replacecommit, if a new
+    /// file group's ID already has a committed base file, or, with a record
+    /// index, if a record key is inserted into two file groups. A repeated
+    /// status counts once. A commit on a COW table updates the metadata
+    /// table's `record_index`, `column_stats` and `partition_stats`
+    /// partitions as the write verbs update them; a replacecommit, or any
+    /// commit on a MOR table, fails before any side effect when the metadata
+    /// table holds one of them.
+    ///
+    /// On a MOR table the statuses are those of create and append handles; a
+    /// merged base file is refused, as is a log file on a COW table. Each log
+    /// keeps its own delta write stat, and is checked only against
+    /// replacecommits, since it attaches to the file slice its completion
+    /// time falls in: narrower than Java's OCC, as under its NBCC.
+    ///
+    /// A replacecommit replaces, as Java does, the latest file groups of
+    /// [`CommitOptions::partition_paths`](crate::write::CommitOptions::partition_paths),
+    /// or without them of the partitions its statuses write (insert
+    /// overwrite), of every partition the table lists (insert overwrite
+    /// table), or of the partition paths (delete partition, which takes no
+    /// statuses), listed when it commits. It fails if a status was merged
+    /// from a base file, if a partition path is malformed, and if a commit
+    /// that completed after the instant started wrote or replaced a file
+    /// group it replaces. A file group such a commit created in a replaced
+    /// partition counts when that commit completed before the listing, and
+    /// otherwise survives, as in Java. A replacecommit, or a commit that
+    /// merges into a base file or appends a log, fails while any clustering
+    /// is pending.
     ///
     /// Call it once every handle of the instant has closed. A failure before
     /// the commit is stored keeps the staged files and the heartbeat;
@@ -2760,8 +2798,28 @@ impl Table {
         self.end_write(result).await
     }
 
-    /// Inflight instants of the actions [`Self::start_commit`] creates, oldest
-    /// first. These include instants other writers left behind, so a caller recommits only the instants it
+    /// Every partition path of the table, as Java's
+    /// `FSUtils#getAllPartitionPaths` lists them: from the metadata table
+    /// when it is enabled, else from storage. An unpartitioned table has the
+    /// one partition `""`.
+    pub(crate) async fn all_partition_paths(&self) -> Result<Vec<String>> {
+        if !is_table_partitioned(&self.hudi_configs)? {
+            return Ok(vec![String::new()]);
+        }
+        if self.is_metadata_table_enabled() {
+            return self.metadata_table_partition_paths().await;
+        }
+        listing::FileLister::new(
+            self.hudi_configs.clone(),
+            self.file_system_view.storage.clone(),
+            PartitionPruner::empty(),
+        )
+        .list_relevant_partition_paths()
+        .await
+    }
+
+    /// Inflight commit (deltacommit on a MOR table) and replacecommit
+    /// instants, the actions [`Self::start_commit`] creates, oldest first. These include instants other writers left behind, so a caller recommits only the instants it
     /// checkpointed, and rolls back with [`Self::rollback`] only instants
     /// whose writers have stopped.
     pub async fn pending_commits(&self) -> Result<Vec<String>> {

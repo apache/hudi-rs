@@ -22,9 +22,11 @@
 //! `update`, `delete`, `delete_keys`, `overwrite`, and `dynamic_partition_overwrite`. A write that
 //! changes data is one commit, and updates the metadata table (when enabled) in the same
 //! transaction. Merge-on-read tables also compact (experimental) with `compact` and
-//! `await_compaction`. Files staged with [`CreateHandle`] and [`MergeHandle`] are committed
-//! with `start_commit`, which takes a [`WriteOperationType`], `commit` and `recommit`, which
-//! take [`CommitOptions`], `rollback` and `pending_commits`. This module holds
+//! `await_compaction`. Files staged with [`CreateHandle`], [`MergeHandle`] and [`AppendHandle`]
+//! are committed with `start_commit`, which takes a [`WriteOperationType`] and starts a commit,
+//! a deltacommit on a merge-on-read table, or, for an overwrite or partition delete, a
+//! replacecommit, `commit` and `recommit`, which take
+//! [`CommitOptions`], `rollback` and `pending_commits`. This module holds
 //! [`WriteResult`], [`UpsertOptions`], [`CompactionResult`], the [`TableCreateBuilder`] behind
 //! [`Table::create`](crate::table::Table::create), and the lock provider types. Every write
 //! returns a [`WriteResult`].
@@ -1109,12 +1111,23 @@ pub(crate) async fn update_metadata_table(
             if !metadata::is_column_stats_enabled(table) || updates.column_stats.is_empty() {
                 return Ok((HashMap::new(), None));
             }
+            // Readers order metadata table logs by requested instant. An
+            // instant requested earlier and pending in the listing these stats
+            // are computed from may complete later with its records read before
+            // these, so these widen the records before them instead.
+            let tight = !table
+                .timeline
+                .listed
+                .pending_writes
+                .iter()
+                .any(|pending| pending.as_str() < instant);
             metadata::update_column_stats_partitions(
                 table,
                 instant,
                 &updates.column_stats,
                 schema,
                 &updates.replaced_paths,
+                tight,
                 codec,
             )
             .await
@@ -1156,7 +1169,7 @@ pub(crate) async fn update_metadata_table(
 /// The second half of [`complete_write`], after [`update_metadata_table`]:
 /// the index definitions, then under the lock the metadata delta commit, the
 /// completed data instant and post-commit bookkeeping, then a reload of this
-/// handle's timeline. `staged_stats` are a staged commit's, checked under the
+/// handle's timeline. `staged` is a staged commit's, checked under the
 /// lock before anything completes; its markers are direct.
 pub(crate) async fn complete_updated_write(
     table: &mut crate::table::Table,
@@ -1165,7 +1178,7 @@ pub(crate) async fn complete_updated_write(
     commit_bytes: Vec<u8>,
     updated: UpdatedMetadataTable,
     written_paths: &[String],
-    staged_stats: Option<&[crate::metadata::commit::HoodieWriteStat]>,
+    staged: Option<transaction::StagedCommit<'_>>,
 ) -> Result<CompletedWrite> {
     let storage = table.file_system_view.storage.clone();
     let UpdatedMetadataTable {
@@ -1188,8 +1201,8 @@ pub(crate) async fn complete_updated_write(
     table.heartbeats.ensure_not_expired(instant)?;
     let lock = lock::lock_provider_for(table);
     let critical_section = lock.lock().await?;
-    if let Some(stats) = staged_stats {
-        transaction::ensure_committable(table, instant, stats).await?;
+    if let Some(staged) = staged {
+        transaction::ensure_committable(table, instant, staged).await?;
     }
     let metadata_commit = async {
         if fences_metadata_commit || fenced_with_instant {
@@ -1263,7 +1276,7 @@ pub(crate) async fn complete_updated_write(
         let _ = table.timeline.reload_completed_commits().await;
     };
     let delete_markers = async {
-        if staged_stats.is_some() {
+        if staged.is_some() {
             markers::delete_marker_dir(storage.as_ref(), instant).await;
         } else {
             markers::delete_written_markers(storage.as_ref(), instant).await;

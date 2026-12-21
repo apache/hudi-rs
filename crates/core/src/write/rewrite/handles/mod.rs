@@ -45,11 +45,13 @@ use crate::file_group::file_slice::FileSlice;
 use crate::file_group::reader::FileGroupReader;
 use crate::metadata::commit::HoodieWriteStat;
 use crate::metadata::meta_field::MetaField;
+use crate::metadata::table::column_stats::ColumnRangeStats;
 use crate::storage::Storage;
 use crate::table::ReadOptions;
 use crate::write::append::{arrow_schema_to_avro_json, with_meta_columns};
 use crate::write::file::{base_file_bloom_filter_config, parquet_writer_props};
 use crate::write::markers::{self, Marker, MarkerIoType};
+use crate::write::metadata::is_column_stats_listed;
 use crate::write::{ParquetFileWriter, align_batch_to_schema};
 
 const DELETE_FIELD: &str = "_hoodie_is_deleted";
@@ -65,12 +67,36 @@ static NEXT_SEQUENCE: AtomicUsize = AtomicUsize::new(0);
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct WriteStatus {
     stat: HoodieWriteStat,
+    #[serde(
+        rename = "columnRanges",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "column_ranges_or_none"
+    )]
+    column_ranges: Option<Vec<ColumnRangeStats>>,
+}
+
+/// Checkpointed column ranges, or `None` when they do not parse, as in a
+/// form a later release writes, so the commit reads the file's footer.
+fn column_ranges_or_none<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<Vec<ColumnRangeStats>>, D::Error> {
+    let value = <serde_json::Value as serde::Deserialize>::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).ok())
 }
 
 impl WriteStatus {
     /// Borrow the file statistics to send to the caller's commit coordinator.
     pub fn stat(&self) -> &HoodieWriteStat {
         &self.stat
+    }
+
+    /// The column ranges of the staged base file, from its Parquet footer
+    /// (Java `HoodieWriteStat#getColumnStats`). Present when the handle's
+    /// table options list the `column_stats` metadata table partition; a
+    /// commit reads the footer of a file whose status has none.
+    pub fn column_ranges(&self) -> Option<&[ColumnRangeStats]> {
+        self.column_ranges.as_deref()
     }
 }
 
@@ -94,6 +120,7 @@ impl StagedWrite {
     fn base_writer(&self) -> Result<ParquetFileWriter> {
         ParquetFileWriter::for_base_file(self.physical_schema())
             .with_resolved_options(self.configs.as_options())
+            .with_column_ranges(is_column_stats_listed(&self.configs))
             .build()
     }
 
@@ -441,10 +468,11 @@ impl CreateHandle {
     pub async fn close(self) -> Result<WriteStatus> {
         let writer = self.writer.ok_or_else(invalid_handle)?;
         let deletes = self.deletes;
-        let encoded = tokio::task::spawn_blocking(move || writer.finish_parquet(deletes == 0))
+        let mut encoded = tokio::task::spawn_blocking(move || writer.finish_parquet(deletes == 0))
             .await
             .map_err(|e| write_error(format!("create footer task failed: {e}")))??;
         let rows = encoded.num_records() as i64;
+        let column_ranges = encoded.column_ranges.take();
         let mut stat = self.staged.put(encoded.into_bytes()).await?;
         stat.base_file = Some(self.staged.file_name);
         stat.prev_commit = Some("null".into());
@@ -452,7 +480,10 @@ impl CreateHandle {
         stat.num_inserts = Some(rows);
         stat.num_update_writes = Some(0);
         stat.num_deletes = Some(deletes);
-        Ok(WriteStatus { stat })
+        Ok(WriteStatus {
+            stat,
+            column_ranges,
+        })
     }
 }
 
@@ -617,7 +648,7 @@ impl MergeHandle {
             .map(|batch| staged.output_batch(batch))
             .collect::<Result<Vec<_>>>()?;
         let mut writer = staged.base_writer()?;
-        let encoded = tokio::task::spawn_blocking(move || {
+        let mut encoded = tokio::task::spawn_blocking(move || {
             for batch in batches {
                 writer.write(&batch)?;
             }
@@ -625,6 +656,7 @@ impl MergeHandle {
         })
         .await
         .map_err(|e| write_error(format!("merge encoding task failed: {e}")))??;
+        let column_ranges = encoded.column_ranges.take();
         let mut stat = staged.put(encoded.into_bytes()).await?;
         if let Some(base) = staged.base {
             stat.prev_base_file = Some(base.file_name());
@@ -635,7 +667,10 @@ impl MergeHandle {
         stat.num_inserts = Some(output.inserted as i64);
         stat.num_update_writes = Some(output.matched as i64);
         stat.num_deletes = Some(output.marker_deletes as i64);
-        Ok(Some(WriteStatus { stat }))
+        Ok(Some(WriteStatus {
+            stat,
+            column_ranges,
+        }))
     }
 }
 
@@ -798,7 +833,10 @@ impl AppendHandle {
         stat.total_log_records = Some(data_rows + deleted_rows);
         stat.total_log_files = Some(1);
         stat.total_log_blocks = Some(i64::from(!data.is_empty()) + i64::from(!deletes.is_empty()));
-        Ok(WriteStatus { stat })
+        Ok(WriteStatus {
+            stat,
+            column_ranges: None,
+        })
     }
 }
 
