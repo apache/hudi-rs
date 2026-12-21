@@ -243,6 +243,30 @@ jobs:
             fi
           done
 
+  # Peak memory, target dir size and time of the docs.rs builds and of the
+  # default library builds, each from scratch at a fixed job count, against the
+  # baselines in .github/scripts/build-footprint-baselines.sh. A change that
+  # grows one past its tolerance fails here, so the growth is reviewed with the
+  # PR that causes it rather than found by docs.rs or a downstream build.
+  build-footprint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - name: Measure the build footprint against its baselines
+        env:
+          FOOTPRINT_LOCKFILE: ${{ runner.temp }}/footprint-Cargo.lock
+        run: .github/scripts/build-footprint.sh
+      # The dependency versions the numbers were measured with, for telling a
+      # dependency release apart from a change in this repository.
+      - name: Upload the resolved lockfile
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: build-footprint-lockfile
+          path: ${{ runner.temp }}/footprint-Cargo.lock
+          if-no-files-found: ignore
+
   # Every other job builds with the rust-toolchain.toml dev pin; this job
   # compiles with the MSRV that Cargo.toml declares (read at run time so it
   # follows bumps), keeping the declared floor buildable once the two diverge.
