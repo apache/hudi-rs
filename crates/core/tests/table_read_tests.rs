@@ -4654,6 +4654,7 @@ mod streams_polled_past_their_end {
 
     /// Lance base files, alone under copy-on-write and with logs under
     /// merge-on-read.
+    #[cfg(feature = "lance")]
     #[tokio::test]
     async fn lance_base_files() -> Result<()> {
         let fixture = QuickstartTripsTable::V9TripsLance;
