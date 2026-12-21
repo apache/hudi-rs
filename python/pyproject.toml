@@ -21,7 +21,7 @@ build-backend = "maturin"
 
 [project]
 name = "hudi"
-description = "Reads and writes Apache Hudi tables from Python and Rust without a JVM: upserts, deletes, time travel and incremental reads, readable by Spark and DuckDB."
+description = "Reads and writes Apache Hudi tables from Python and Rust without a JVM: upserts, deletes, time travel and incremental reads, readable by Spark, and by DuckDB through Arrow."
 readme = "../README.md"
 urls = { repository = "https://github.com/apache/hudi-rs/tree/main/python/" }
 requires-python = ">=3.10"
