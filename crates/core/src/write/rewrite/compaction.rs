@@ -1228,6 +1228,35 @@ mod tests {
         );
     }
 
+    /// Without the `lance` feature compaction of a Lance table is refused before
+    /// it schedules anything, so no pending compaction instant is left behind.
+    #[cfg(not(feature = "lance"))]
+    #[tokio::test]
+    async fn lance_compaction_is_refused_before_scheduling_without_the_lance_feature() {
+        use hudi_test::{SampleTable, TableFormat};
+
+        let path = SampleTable::V9LanceNonhivestyle.path_fresh(TableFormat::MorAvro);
+        let mut table = Table::new(&path).await.unwrap();
+        let err = table
+            .compact()
+            .await
+            .expect_err("compacting Lance base files needs the feature");
+        assert!(
+            err.to_string().contains("Unsupported base file format: lance (hudi-core was built without its `lance` feature"),
+            "{err}"
+        );
+
+        let hoodie = Path::new(&path).join(".hoodie");
+        let pending: Vec<String> = [hoodie.clone(), hoodie.join("timeline")]
+            .iter()
+            .filter_map(|dir| std::fs::read_dir(dir).ok())
+            .flatten()
+            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+            .filter(|name| name.contains(".compaction."))
+            .collect();
+        assert!(pending.is_empty(), "left behind: {pending:?}");
+    }
+
     /// Two handles over different injected stores at one URI are different
     /// tables to this process: the background compaction one starts is awaited
     /// through that handle, never handed to the other.
@@ -1377,34 +1406,5 @@ mod tests {
             before,
             "a table with an injected store builds no store of its own"
         );
-    }
-
-    /// Without the `lance` feature compaction of a Lance table is refused before
-    /// it schedules anything, so no pending compaction instant is left behind.
-    #[cfg(not(feature = "lance"))]
-    #[tokio::test]
-    async fn lance_compaction_is_refused_before_scheduling_without_the_lance_feature() {
-        use hudi_test::{SampleTable, TableFormat};
-
-        let path = SampleTable::V9LanceNonhivestyle.path_fresh(TableFormat::MorAvro);
-        let mut table = Table::new(&path).await.unwrap();
-        let err = table
-            .compact()
-            .await
-            .expect_err("compacting Lance base files needs the feature");
-        assert!(
-            err.to_string().contains("Unsupported base file format: lance (hudi-core was built without its `lance` feature"),
-            "{err}"
-        );
-
-        let hoodie = Path::new(&path).join(".hoodie");
-        let pending: Vec<String> = [hoodie.clone(), hoodie.join("timeline")]
-            .iter()
-            .filter_map(|dir| std::fs::read_dir(dir).ok())
-            .flatten()
-            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
-            .filter(|name| name.contains(".compaction."))
-            .collect();
-        assert!(pending.is_empty(), "left behind: {pending:?}");
     }
 }
