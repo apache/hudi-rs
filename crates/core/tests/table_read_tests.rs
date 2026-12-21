@@ -2854,6 +2854,7 @@ mod manual_reader_matches_table_read {
     }
 }
 
+#[cfg(feature = "lance")]
 mod lance_tables {
     use super::*;
     use arrow_array::{Float64Array, Int32Array, Int64Array, StringArray};
@@ -4017,9 +4018,8 @@ mod hive_style_keygen_partition_pruning {
     }
 
     /// `output.dateformat` of `yyyy/MM/dd/HH` produces ONE hive prefix followed by nested
-    /// directories, i.e. `ts_str=2024/03/01/08`. The reader previously invented a column
-    /// name per format token and produced `year=2024/month=03/day=01/hour=08`, which no
-    /// writer emits.
+    /// directories, i.e. `ts_str=2024/03/01/08`: the declared field once, over the whole
+    /// formatted value, and no column name derived from the format tokens.
     #[tokio::test]
     async fn hour_granularity_keeps_one_hive_prefix_over_nested_directories() -> Result<()> {
         let base_url = SampleTable::V6TimebasedkeygenHivestyleHour.url_to_cow();
