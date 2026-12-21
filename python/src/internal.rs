@@ -669,7 +669,8 @@ impl From<&Instant> for HudiInstant {
 /// register DataFusion table providers again there. Fork only while no hudi call or
 /// record batch stream is in progress and no background compaction is running: a
 /// background compaction started in the parent never completes in the child, so
-/// :meth:`await_compaction` there does not return.
+/// :meth:`await_compaction` there does not return, and writes to that table there
+/// do not start a background compaction either.
 ///
 /// Attributes:
 ///     base_uri (str): The base URI of the Hudi table.
