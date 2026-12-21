@@ -57,9 +57,10 @@ and append uses the existing log block framing. Runnable examples are in
   attempt-specific write token, and task partition ID. The task partition ID
   feeds `_hoodie_commit_seqno`.
 - `build()` validates the inputs and derives the table-relative `path()` using
-  Java Hudi naming rules. It does not create the output. The caller creates
-  the marker before calling `write` or `close`, with `create_marker()` on
-  any handle. `Table::commit` writes the partition metafile; a
+  Java Hudi naming rules. It does not create the output. `close` stores the
+  handle's marker before the file, unless `create_marker()`, which any
+  handle offers to fail before encoding, already stored it. `Table::commit`
+  writes the partition metafile; a
   caller that commits on its own writes it too. `build()` rejects an output
   path that matches any path in the supplied slice.
 - The merge and append builders accept
@@ -86,8 +87,8 @@ and append uses the existing log block framing. Runnable examples are in
   Otherwise it is a control column and is removed from rows written to base
   files and data log blocks. Table merge settings govern which operation wins.
 - `can_write()` on create and append uses the configured size limit and a
-  size estimate before the next batch. The caller opens and marks a new
-  handle when rolling over. `close().await` finalizes the file and returns
+  size estimate before the next batch. The caller opens a new handle
+  when rolling over. `close().await` finalizes the file and returns
   a `WriteStatus` that wraps the existing Java-compatible `HoodieWriteStat`
   and exposes it through `stat()`. The wrapper leaves room to add per-record
   index changes later. A write failure invalidates the handle and fails the
@@ -164,10 +165,10 @@ following Java's write client:
    not roll back other pending instants, so the caller can start the next
    instant before it commits the current one. If the inflight file cannot be
    stored, the requested file is deleted.
-2. Each handle's `create_marker()` stores a direct marker for its `path()`
-   before the handle writes: CREATE for create and append handles (Java
-   `WriteMarkers#createLogMarkerIfNotExists` for log files), MERGE for merge
-   handles.
+2. Each handle stores a direct marker for its `path()` before the file, in
+   `close` unless `create_marker()` already did: CREATE for create and append
+   handles (Java `WriteMarkers#createLogMarkerIfNotExists` for log files),
+   MERGE for merge handles.
 3. `commit(instant, statuses, schema, options)` takes every flush's `WriteStatus` in
    flush order and merges a file group's statuses as above. Before any side
    effect it drops a repeated status and refuses a status of another
@@ -186,8 +187,9 @@ following Java's write client:
    names (`HoodieTable#reconcileAgainstMarkers`), writes partition metafiles,
    and updates the metadata table `files` partition, log files included.
    Under the lock again it
-   checks that the instant is still inflight, that no completed replacecommit
-   retired a file group it writes, and that each file group's
+   checks that the instant is still inflight, that no pending rollback
+   targets it, that no completed replacecommit retired a file group it
+   writes, and that each file group's
    latest completed base file is the status's `prevBaseFile`, or that a new
    file group has no completed base or log file. A log is checked only
    against replacecommits: on the version 8 timeline it attaches to the file

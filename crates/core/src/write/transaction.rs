@@ -232,6 +232,25 @@ fn ensure_inflight<'a>(state: &'a CommitState, instant: &str) -> Result<(&'a Act
     }
 }
 
+/// Refuse to commit `instant` when a pending rollback targets it: a rollback
+/// that failed partway may have deleted its files already, so the instant can
+/// never commit.
+async fn ensure_not_rolling_back(
+    table: &Table,
+    files: &[FileMetadata],
+    instant: &str,
+) -> Result<()> {
+    if super::rollback::pending_rollback_targets(table, timeline_listing(files))
+        .await?
+        .contains(instant)
+    {
+        return Err(CoreError::Write(format!(
+            "cannot commit {instant}: a pending rollback targets it; complete it with rollback"
+        )));
+    }
+    Ok(())
+}
+
 /// Inflight instants of the actions [`start_commit`] creates, oldest first.
 pub(crate) async fn pending_commits(table: &Table) -> Result<Vec<String>> {
     Ok(timeline_listing(&timeline_files(table).await?)
@@ -278,15 +297,7 @@ pub(crate) async fn commit(
         }
         let (started_action, inflight) = ensure_inflight(&state, instant)?;
         action = started_action.clone();
-        // A rollback that failed partway may have deleted the files already.
-        if super::rollback::pending_rollback_targets(table, timeline_listing(&files))
-            .await?
-            .contains(instant)
-        {
-            return Err(CoreError::Write(format!(
-                "cannot commit {instant}: a pending rollback targets it; complete it with rollback"
-            )));
-        }
+        ensure_not_rolling_back(table, &files, instant).await?;
         let operation = started_operation(table, instant, inflight).await?;
         ensure_operation_input(table, instant, operation, &stats, options)?;
         ensure_no_pending_clustering(&files, instant, action == Action::ReplaceCommit, &stats)?;
@@ -603,13 +614,14 @@ pub(crate) struct StagedCommit<'a> {
 }
 
 /// Checks run under the table lock before a staged commit completes: the
-/// instant is still inflight, and every file group it writes is still at the
-/// base file it was merged from and not retired by a completed replacecommit,
-/// a narrower check than Java's OCC conflict resolution. A partition with no
-/// merge is checked through `committed_file_ids`. A replacecommit is also
-/// checked against the commits that completed since it was requested. On a
-/// refusal of an instant that has not completed, what this commit wrote to
-/// the metadata table is rolled back.
+/// instant is still inflight, no pending rollback targets it (one may have
+/// been stored since the commit first checked), and every file group it
+/// writes is still at the base file it was merged from and not retired by a
+/// completed replacecommit, a narrower check than Java's OCC conflict
+/// resolution. A partition with no merge is checked through
+/// `committed_file_ids`. A replacecommit is also checked against the commits
+/// that completed since it was requested. On a refusal of an instant that has
+/// not completed, what this commit wrote to the metadata table is rolled back.
 pub(crate) async fn ensure_committable(
     table: &Table,
     instant: &str,
@@ -619,18 +631,21 @@ pub(crate) async fn ensure_committable(
     let files = timeline_files(table).await?;
     let state = commit_state(table, &files, instant);
     let checked = match ensure_inflight(&state, instant) {
-        Ok(_) => match ensure_no_conflict(table, &files, instant, staged.stats).await {
-            Ok(()) => match ensure_no_pending_clustering(
-                &files,
-                instant,
-                staged.partition_to_replace_file_ids.is_some(),
-                staged.stats,
-            ) {
-                Ok(()) => match staged.partition_to_replace_file_ids {
-                    Some(replaced) => {
-                        ensure_no_replace_conflict(table, &files, instant, replaced).await
-                    }
-                    None => Ok(()),
+        Ok(_) => match ensure_not_rolling_back(table, &files, instant).await {
+            Ok(()) => match ensure_no_conflict(table, &files, instant, staged.stats).await {
+                Ok(()) => match ensure_no_pending_clustering(
+                    &files,
+                    instant,
+                    staged.partition_to_replace_file_ids.is_some(),
+                    staged.stats,
+                ) {
+                    Ok(()) => match staged.partition_to_replace_file_ids {
+                        Some(replaced) => {
+                            ensure_no_replace_conflict(table, &files, instant, replaced).await
+                        }
+                        None => Ok(()),
+                    },
+                    error => error,
                 },
                 error => error,
             },
