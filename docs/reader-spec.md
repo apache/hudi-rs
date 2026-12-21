@@ -209,7 +209,7 @@ let table = HudiTableBuilder::from_base_uri("/tmp/trips_table")
     .await?;
 ```
 
-Available pairs: `with_hudi_option` / `with_hudi_options`, `with_storage_option` / `with_storage_options`, `with_option` / `with_options` (the generic forms route by key prefix). A read config passed at table construction is kept when its scope is `TableOrRead` (`hoodie.read.file.group.reader.version`, `hoodie.read.use.read_optimized.mode`, `hoodie.read.stream.batch_size`, `hoodie.read.file.slice.read.concurrency`, `hoodie.read.scan.max.memory.size`, `hoodie.read.input.partitions`, `hoodie.merge.use.record.positions`) and dropped when it is `ReadOnly` (`hoodie.read.query.type`, `hoodie.read.as.of.timestamp`, `hoodie.read.start.timestamp`, `hoodie.read.end.timestamp`) — those belong in `ReadOptions` per-call.
+Available pairs: `with_hudi_option` / `with_hudi_options`, `with_storage_option` / `with_storage_options`, `with_option` / `with_options` (the generic forms route by key prefix). A read config passed at table construction is kept when its scope is `TableOrRead` (`hoodie.read.file.group.reader.version`, `hoodie.read.use.read_optimized.mode`, `hoodie.read.stream.batch_size`, `hoodie.read.file.slice.read.concurrency`, `hoodie.read.scan.max.memory.size`, `hoodie.read.input.partitions`, `hoodie.merge.use.record.positions`, `hoodie.blob.batching.max.gap.bytes`, `hoodie.blob.batching.lookahead.size`) and dropped when it is `ReadOnly` (`hoodie.read.query.type`, `hoodie.read.as.of.timestamp`, `hoodie.read.start.timestamp`, `hoodie.read.end.timestamp`); those belong in `ReadOptions` per call.
 
 `with_object_store(Arc<dyn ObjectStore>)` routes all of the table's reads and writes through a caller-supplied store instead of one built from the storage options. Only the Rust API exposes it.
 
@@ -386,3 +386,9 @@ Out of scope for this version: writer APIs, internal architecture (timeline pars
 COW and MOR reads reconstruct shredded values as Arrow `arrow.parquet.variant` structs and preserve the distinction between SQL null and Variant null.
 
 Pass a `VariantScan` alongside `ReadOptions` in Rust, or register the DataFusion functions to query paths such as `variant_get_int64(v, 'price')`. Missing paths and failed casts return SQL null. MOR predicates evaluate the winning rows.
+
+## Blob columns
+
+A column of the Hudi BLOB logical type reads as its struct of `type` (`INLINE` or `OUT_OF_LINE`), `data` and `reference` (`external_path`, `offset`, `length`, `managed`). When the table schema declares it, the field carries the metadata `hudi_type = BLOB`; a schema read from a base file has no such marker. Reading the column never fetches out-of-line bytes.
+
+`Table::read_blob` (Python `HudiTable.read_blob`) returns each row's bytes as a `LargeBinary` array, with the semantics of Java Hudi's `read_blob()`: inline rows return `data`; out-of-line rows read `length` bytes at `offset` of `external_path`, or the whole file when both are null. A path with a URI scheme is read as given and any path without a leading `/` relative to the table base path, which it may not leave. Two differences from Java: a leading `/` resolves on the table's storage rather than a Hadoop default file system, and overlapping ranges are read rather than refused. A file's whole-file rows share one read and its ranges are read in runs at most `hoodie.blob.batching.max.gap.bytes` apart (4096 by default) of at most `hoodie.blob.batching.lookahead.size` ranges (50 by default), Java's keys and defaults. Malformed rows fail the call.

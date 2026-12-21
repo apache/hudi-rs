@@ -68,6 +68,7 @@ bindings. It creates, writes, and reads Hudi tables from Rust and Python in a si
 | Metadata table    | File listings, column and partition stats, record-level index, kept up to date on every write and compacted as it grows (on by default) |
 | Base file formats | Parquet (read and write), Lance (read, `lance` feature), HFile (metadata table)                                 |
 | Variant columns   | Read, shredded or not, and append and upsert on version 9 tables; see the [reader spec](docs/reader-spec.md#variant-columns) and [writer spec](docs/writer-spec.md#variant-writes) |
+| Blob columns      | Read, with `read_blob` to fetch inline and out-of-line bytes; see the [reader spec](docs/reader-spec.md#blob-columns) |
 | Storage           | Local file system, Amazon S3, Azure Blob Storage, Google Cloud Storage                                          |
 | APIs              | Rust and Python (read and write); C++ and a C ABI (`hudi-ffi`) for file-slice reads                              |
 | Query engines     | [Apache DataFusion](#apache-datafusion) (`datafusion` feature in Rust, included in Python); see [Other Integrations](#other-integrations) |
@@ -753,6 +754,8 @@ silently redirect every later read.
 | `hoodie.read.scan.max.memory.size`                              | unset         | table or read | Total bytes a whole scan may use for concurrent slice reads; when set, the concurrency is derived from it. Reaching the limit lowers throughput, it never fails the read. |
 | `hoodie.read.input.partitions`                                  | `0`           | table or read | How many partitions the DataFusion table provider buckets the file slices into. `0` defers to DataFusion's `target_partitions`. On the parquet-source path (copy-on-write, read-optimized merge-on-read) DataFusion may split a bucket further once it exceeds `datafusion.optimizer.repartition_file_min_size`, unless `datafusion.optimizer.repartition_file_scans` is off. |
 | `hoodie.merge.use.record.positions`                             | `false`       | table or read | Match a log record to the base row it updates by position rather than by record key. Honored by reader version 2 only; a log block written without positions is merged by key regardless. |
+| `hoodie.blob.batching.max.gap.bytes`                            | `4096`        | table         | `read_blob` reads the ranges of one file that are at most this many bytes apart with one request. |
+| `hoodie.blob.batching.lookahead.size`                           | `50`          | table         | The most ranges of one file `read_blob` reads with one request. |
 
 A table whose `hoodie.record.merge.mode` is `CUSTOM` needs a merger for its payload class. When
 neither reader has one, the read fails rather than returning wrong rows; set

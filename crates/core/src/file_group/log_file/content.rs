@@ -249,7 +249,8 @@ pub struct Decoder {
     /// it is safe to evaluate before the merge. See
     /// [`Decoder::with_row_filter`].
     row_filter: Option<RowFilterBuilder>,
-    /// Table schema for logical Variant reconstruction and row-filter safety. See [`Decoder::with_repair_table_schema`].
+    /// Table schema for logical Variant reconstruction, promoted columns and
+    /// row-filter safety. See [`Decoder::with_repair_table_schema`].
     table_schema: Option<arrow_schema::SchemaRef>,
     /// Schema an Avro block is resolved up to, as Avro JSON. See
     /// [`Decoder::with_reader_schema`].
@@ -279,7 +280,8 @@ impl Decoder {
     }
 
     /// The schema a parquet block is read as, for deciding whether the row filter
-    /// may be pushed into it and restoring logical Variant columns before merging.
+    /// may be pushed into it, and for restoring logical Variant columns and
+    /// converting promoted columns to the table's types before merging.
     ///
     /// A pushed predicate sees the block's physical values. A block whose footer
     /// needs the logical timestamp repair against this schema stores values its
@@ -722,14 +724,20 @@ impl Decoder {
             builder = builder.with_row_filter(row_filter);
         }
         // The merge compares log and base columns when retaining a prior value.
-        // Align Variant layouts while preserving columns omitted by partial updates.
+        // Align Variant layouts, and columns the table reads through promotions
+        // (an Avro enum the parquet reader returns as Binary, possibly nested), while
+        // preserving columns omitted by partial updates.
         let source = builder.schema();
         let logical = self.table_schema.as_ref().and_then(|table| {
             let mut fields = None;
             for (i, field) in source.fields().iter().enumerate() {
                 if let Ok(target) = table.field_with_name(field.name())
-                    && target.has_valid_extension_type::<parquet::variant::VariantType>()
                     && target.data_type() != field.data_type()
+                    && (target.has_valid_extension_type::<parquet::variant::VariantType>()
+                        || crate::schema::batch_evolution::promotion_only(
+                            field.data_type(),
+                            target.data_type(),
+                        ) == Some(true))
                 {
                     fields.get_or_insert_with(|| source.fields().to_vec())[i] =
                         Arc::new(target.clone().with_nullable(field.is_nullable()));
@@ -2580,6 +2588,78 @@ mod tests {
             Field::new("key", DataType::Utf8, false),
             Field::new("ts", ts_type, false),
         ]))
+    }
+
+    fn one_row_parquet_block(column: ArrayRef) -> Bytes {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("key", DataType::Utf8, false),
+            Field::new("c", column.data_type().clone(), true),
+        ]));
+        let key: ArrayRef = Arc::new(StringArray::from(vec!["k"]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![key, column]).unwrap();
+        let mut buf = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut buf, schema, None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        Bytes::from(buf)
+    }
+
+    /// The parquet reader returns an ENUM-annotated column as Binary where the table
+    /// reads the Avro enum as Utf8. Inside a struct that promotion must still bring
+    /// the block to the table's type, while a difference that is not a promotion is
+    /// left for the merge to refuse rather than cast here.
+    #[test]
+    fn parquet_log_block_promotes_a_nested_column_to_the_table_type() {
+        use arrow_array::cast::AsArray;
+        use arrow_array::{BinaryArray, StructArray};
+        let child = |name: &str, data_type| Arc::new(Field::new(name, data_type, true));
+        let decode = |column: ArrayRef, table_children: Vec<Arc<Field>>| {
+            let table = Arc::new(Schema::new(vec![
+                Field::new("key", DataType::Utf8, false),
+                Field::new("c", DataType::Struct(table_children.into()), true),
+            ]));
+            let batches = Decoder::new(Arc::new(HudiConfigs::empty()))
+                .with_repair_table_schema(Some(table))
+                .decode_parquet_record_content(one_row_parquet_block(column).as_ref())
+                .unwrap();
+            batches.data_batches[0].column(1).clone()
+        };
+
+        // The sibling ahead of the enum checks children are matched by name.
+        let enum_struct: ArrayRef = Arc::new(StructArray::from(vec![
+            (
+                child("n", DataType::Int64),
+                Arc::new(Int64Array::from(vec![7])) as ArrayRef,
+            ),
+            (
+                child("type", DataType::Binary),
+                Arc::new(BinaryArray::from(vec![b"INLINE".as_ref()])) as ArrayRef,
+            ),
+        ]));
+        let promoted = decode(
+            enum_struct,
+            vec![child("n", DataType::Int64), child("type", DataType::Utf8)],
+        );
+        let promoted = promoted.as_struct();
+        assert_eq!(
+            promoted
+                .column(0)
+                .as_primitive::<arrow_array::types::Int64Type>()
+                .value(0),
+            7
+        );
+        assert_eq!(promoted.column(1).as_string::<i32>().value(0), "INLINE");
+
+        let wide_struct: ArrayRef = Arc::new(StructArray::from(vec![(
+            child("n", DataType::Int64),
+            Arc::new(Int64Array::from(vec![5_000_000_000])) as ArrayRef,
+        )]));
+        let narrowed = decode(wide_struct, vec![child("n", DataType::Int32)]);
+        assert_eq!(
+            narrowed.as_struct().column(0).data_type(),
+            &DataType::Int64,
+            "a narrowing is not converted at decode time"
+        );
     }
 
     /// A predicate pushed into a parquet log block that needs the logical
