@@ -184,10 +184,13 @@ snapshot taken before the request section; a second writer is refused instead:
 - **Completion check.** In the complete section, right before it stores its
   completed instant, a write verb or staged commit lists the timeline and
   fails with `WriteConflict` when its inflight file is gone or a pending
-  rollback targets it. It rolls back what it wrote to the metadata table and
-  leaves its data files to the rollback. The check narrows the window rather
-  than closing it: completion and rollback in different processes are not
-  mutually excluded.
+  rollback targets it. It rolls back what it wrote to the metadata table, and
+  a write verb deletes the data files it stored, since a rollback planned from
+  the markers before a file was stored does not delete it; a staged commit
+  leaves its files to the caller's rollback. An instant another commit
+  completed meanwhile is refused too, with the metadata table left as that
+  commit wrote it. The check narrows the window rather than closing it:
+  completion and rollback in different processes are not mutually excluded.
 
 This covers the data writes of the verbs above on table version 8 and later.
 It does not cover table services: a compaction of the table, or of its

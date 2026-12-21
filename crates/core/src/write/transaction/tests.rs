@@ -1118,6 +1118,76 @@ async fn test_commit_instant_finished_concurrently_fails() {
     }
 }
 
+/// A commit whose instant another process completes after this commit's
+/// first check, while this commit completes its metadata table delta commit,
+/// is refused right before it stores the completed instant, and leaves the
+/// metadata table writes of the other completion in place.
+#[tokio::test]
+async fn test_commit_completed_meanwhile_keeps_its_metadata_table_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut table = create_table(dir.path(), true).await;
+    let instant = table
+        .start_commit(WriteOperationType::Upsert)
+        .await
+        .unwrap();
+    let statuses = vec![stage(&table, &instant, "sf", "group-0", &[("a", 1)]).await];
+    let kept = Arc::new(std::sync::Mutex::new(None));
+    let (slot, other_dir, other_instant, other_statuses) = (
+        kept.clone(),
+        dir.path().to_path_buf(),
+        instant.clone(),
+        statuses.clone(),
+    );
+    // Spelled as a file URL, the other handle does not share this one's lock.
+    let task = async move {
+        let mut other = Table::new(&format!("file://{}", other_dir.display()))
+            .await
+            .unwrap();
+        other
+            .commit(
+                &other_instant,
+                other_statuses,
+                &schema(),
+                &CommitOptions::default(),
+            )
+            .await
+            .unwrap();
+        *slot.lock().unwrap() = Some(metadata_writes(&other_dir, &other_instant));
+    };
+    let store = BeforeRequestStore::before_put(
+        table.file_system_view.storage.object_store.clone(),
+        |path| {
+            path.as_ref().contains("/metadata/.hoodie/timeline/")
+                && path.as_ref().ends_with(".deltacommit")
+        },
+        task.boxed(),
+    );
+    set_store(&mut table, store.clone());
+    let error = table
+        .commit(&instant, statuses, &schema(), &CommitOptions::default())
+        .await
+        .unwrap_err();
+    assert!(!store.is_armed());
+    let kept = kept.lock().unwrap().take().unwrap();
+    assert!(
+        kept.iter().any(|name| name.ends_with(".deltacommit")),
+        "{kept:?}"
+    );
+    let left = metadata_writes(dir.path(), &instant);
+    let missing: Vec<&String> = kept.iter().filter(|name| !left.contains(name)).collect();
+    assert_eq!(
+        missing,
+        Vec::<&String>::new(),
+        "metadata table writes removed"
+    );
+    assert!(
+        matches!(&error, crate::error::CoreError::WriteConflict(message) if message.contains("completed")),
+        "{error}"
+    );
+    assert_eq!(completed_files(dir.path(), &instant).len(), 1);
+    assert_eq!(rows(dir.path()).await, expected(&[("a", 1)]));
+}
+
 /// A writer that stops after staging files completes their instant from the
 /// statuses it checkpointed: the rows are exact, an unkept marked file is
 /// deleted, and no marker remains.

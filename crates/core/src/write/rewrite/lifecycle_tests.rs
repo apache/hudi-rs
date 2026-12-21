@@ -1932,56 +1932,84 @@ async fn test_single_writer_same_instant_time_keeps_the_running_writers_heartbea
     }
 }
 
-/// A write that another writer rolled back while it updated the metadata
-/// table, judging its heartbeat expired, fails at its completion instead of
-/// completing an instant whose data files the rollback deleted.
+/// A write that another writer rolled back, judging its heartbeat expired,
+/// fails at its completion instead of completing an instant whose data files
+/// the rollback deleted, and deletes the data files it stored after the
+/// rollback was planned. The other writer runs before the write stores its
+/// data file, or later, while it updates the metadata table.
 #[tokio::test]
 async fn test_single_writer_rolled_back_write_does_not_complete() {
     use crate::storage::fault::BeforeRequestStore;
-    let dir = tempfile::tempdir().unwrap();
-    let mut table = seeded_table(dir.path(), TableTypeValue::CopyOnWrite).await;
-    let other = Arc::new(std::sync::Mutex::new(None));
-    let (slot, other_dir) = (other.clone(), dir.path().to_path_buf());
-    wrap_store(&mut table, |inner| {
-        BeforeRequestStore::before_put(
-            inner,
-            |path| {
-                path.as_ref().contains("/metadata/.hoodie/timeline/")
-                    && path.as_ref().ends_with(".deltacommit")
-            },
-            Box::pin(async move {
-                // Age the heartbeat past every expiry, as a writer with a
-                // shorter one would judge it.
-                let name = heartbeat_files(&other_dir).pop().unwrap();
-                std::fs::File::options()
-                    .write(true)
-                    .open(other_dir.join(".hoodie/.heartbeat").join(name))
-                    .unwrap()
-                    .set_modified(std::time::SystemTime::UNIX_EPOCH)
-                    .unwrap();
-                let result = other_process(&other_dir)
-                    .await
-                    .upsert([writer_rows("b")])
-                    .await;
-                *slot.lock().unwrap() = Some(result);
-            }),
-        )
-    });
-    let result = table.upsert([writer_rows("a")]).await;
-    other.lock().unwrap().take().unwrap().unwrap();
-    let error = result.expect_err("the write another writer rolled back completed");
-    assert!(
-        matches!(&error, CoreError::WriteConflict(message) if message.contains("rolled it back")),
-        "{error}"
-    );
-    assert_eq!(
-        rolled_back_completed_instants(dir.path()).await,
-        Vec::<String>::new()
-    );
-    assert!(data_timeline(dir.path()).await.pending.is_empty());
-    assert_eq!(heartbeat_files(dir.path()), Vec::<String>::new());
-    let reader = Table::new(dir.path().to_str().unwrap()).await.unwrap();
-    assert_eq!(rows(&reader).await, 4);
+    let before_data_file = |path: &object_store::path::Path| {
+        path.as_ref().ends_with(".parquet") && !path.as_ref().contains("/.hoodie/")
+    };
+    let before_metadata_completion = |path: &object_store::path::Path| {
+        path.as_ref().contains("/metadata/.hoodie/timeline/")
+            && path.as_ref().ends_with(".deltacommit")
+    };
+    type Matches = fn(&object_store::path::Path) -> bool;
+    let pauses: [(&str, Matches); 2] = [
+        ("data file", before_data_file),
+        ("metadata completion", before_metadata_completion),
+    ];
+    for (pause, matches) in pauses {
+        let dir = tempfile::tempdir().unwrap();
+        let mut table = seeded_table(dir.path(), TableTypeValue::CopyOnWrite).await;
+        let other = Arc::new(std::sync::Mutex::new(None));
+        let (slot, other_dir) = (other.clone(), dir.path().to_path_buf());
+        wrap_store(&mut table, |inner| {
+            BeforeRequestStore::before_put(
+                inner,
+                matches,
+                Box::pin(async move {
+                    // Age the heartbeat past every expiry, as a writer with a
+                    // shorter one would judge it.
+                    let instant = heartbeat_files(&other_dir).pop().unwrap();
+                    std::fs::File::options()
+                        .write(true)
+                        .open(other_dir.join(".hoodie/.heartbeat").join(&instant))
+                        .unwrap()
+                        .set_modified(std::time::SystemTime::UNIX_EPOCH)
+                        .unwrap();
+                    let result = other_process(&other_dir)
+                        .await
+                        .upsert([writer_rows("b")])
+                        .await;
+                    *slot.lock().unwrap() = Some((instant, result));
+                }),
+            )
+        });
+        let result = table.upsert([writer_rows("a")]).await;
+        let (instant, other_result) = other.lock().unwrap().take().unwrap();
+        other_result.unwrap();
+        let error = result.expect_err(&format!(
+            "{pause}: the write another writer rolled back completed"
+        ));
+        assert!(
+            matches!(&error, CoreError::WriteConflict(message) if message.contains("rolled it back")),
+            "{pause}: {error}"
+        );
+        assert_eq!(
+            data_files(dir.path())
+                .into_iter()
+                .filter(|name| name.contains(&instant))
+                .collect::<Vec<_>>(),
+            Vec::<String>::new(),
+            "{pause}"
+        );
+        assert_eq!(
+            rolled_back_completed_instants(dir.path()).await,
+            Vec::<String>::new(),
+            "{pause}"
+        );
+        assert!(
+            data_timeline(dir.path()).await.pending.is_empty(),
+            "{pause}"
+        );
+        assert_eq!(heartbeat_files(dir.path()), Vec::<String>::new(), "{pause}");
+        let reader = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+        assert_eq!(rows(&reader).await, 4, "{pause}");
+    }
 }
 
 /// With one tolerable miss the expiry is a single interval, so the heartbeat

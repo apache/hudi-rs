@@ -387,6 +387,13 @@ async fn store_fencing_files(
         storage.put_file_if_absent(&inflight_path, inflight_bytes),
         beside
     );
+    // A metadata table fencing file another writer stored says it holds the
+    // instant time, whatever became of the inflight put.
+    if let Err(error @ CoreError::Storage(crate::storage::error::StorageError::AlreadyExists(..))) =
+        beside
+    {
+        return Err(failed(true)(error));
+    }
     inflight.map_err(|e| failed(true)(e.into()))?;
     beside.map_err(failed(true))
 }
@@ -548,51 +555,57 @@ impl WriteFence {
         let listing = rollback::list_timeline(self.storage.as_ref(), &self.timeline_dir).await?;
         let is_write = |action: &str| matches!(action, "commit" | "deltacommit" | "replacecommit");
         // The timeline groups fencing files by instant time, so another
-        // action's files at this instant time are told apart by name.
+        // action's files at this instant time are told apart by name. Any
+        // other action at this instant time collides with this write.
         let other_action_at_instant_time = |pending: &rollback::PendingInstant| {
             pending.fencing_files.iter().find_map(|name| {
                 let found = match rollback::action_from_fencing_name(name, instant) {
                     found if found.is_empty() => "commit".to_string(),
                     found => found,
                 };
-                (found != action.as_ref() && is_write(&found)).then_some(found)
+                (found != action.as_ref()).then_some(found)
             })
+        };
+        // Whatever conflict is reported, another instant at this instant time
+        // holds the heartbeat too.
+        let same_instant_time = listing.pending.iter().any(|pending| {
+            pending.timestamp == instant && other_action_at_instant_time(pending).is_some()
+        }) || listing
+            .completed
+            .iter()
+            .any(|(timestamp, _)| timestamp == instant);
+        let conflict = |description: String| {
+            Ok(Some(OtherWriter {
+                description,
+                same_instant_time,
+            }))
         };
         for pending in &listing.pending {
             if pending.timestamp != instant {
                 if is_write(&pending.action) {
-                    return Ok(Some(OtherWriter {
-                        description: format!(
-                            "{} {} of another writer is pending",
-                            pending.action, pending.timestamp
-                        ),
-                        same_instant_time: false,
-                    }));
+                    return conflict(format!(
+                        "{} {} of another writer is pending",
+                        pending.action, pending.timestamp
+                    ));
                 }
             } else if let Some(other) = other_action_at_instant_time(pending) {
-                return Ok(Some(OtherWriter {
-                    description: format!(
-                        "{other} {instant} of another writer is pending at the same instant time"
-                    ),
-                    same_instant_time: true,
-                }));
+                return conflict(format!(
+                    "{other} {instant} of another writer is pending at the same instant time"
+                ));
             }
         }
-        Ok(listing
-            .completed
-            .iter()
-            .find(|(timestamp, action)| {
-                is_write(action)
+        match listing.completed.iter().find(|(timestamp, action)| {
+            timestamp == instant
+                || (is_write(action)
                     && !(self.commit_is_compaction && action == "commit")
-                    && !self.planned_from.contains(timestamp)
-            })
-            .map(|(timestamp, action)| OtherWriter {
-                description: format!(
-                    "{action} {timestamp} of another writer completed after this write listed \
-                     the timeline"
-                ),
-                same_instant_time: timestamp == instant,
-            }))
+                    && !self.planned_from.contains(timestamp))
+        }) {
+            Some((timestamp, action)) => conflict(format!(
+                "{action} {timestamp} of another writer completed after this write listed the \
+                 timeline"
+            )),
+            None => Ok(None),
+        }
     }
 
     async fn unfence(&self, instant: &str, action: Action) -> Result<()> {
@@ -606,7 +619,8 @@ impl WriteFence {
 /// Another writer [`WriteFence::find_other_writer`] found.
 struct OtherWriter {
     description: String,
-    /// Whether it holds this write's instant time, and so its heartbeat too.
+    /// Whether the timeline holds another instant at this write's instant
+    /// time, which then holds its heartbeat too.
     same_instant_time: bool,
 }
 
@@ -1305,7 +1319,7 @@ pub(crate) async fn complete_updated_write(
     } else {
         None
     };
-    transaction::ensure_not_rolled_back(table, instant, &action).await?;
+    transaction::ensure_not_rolled_back(table, instant, &action, written_paths).await?;
     let completed = Instant::new_completed(instant.to_string(), action, completion.clone())?;
     let commit_relative_path = completed.relative_path_with_base(&append::timeline_dir(table))?;
     let commit_bytes = bytes::Bytes::from(commit_bytes);
@@ -1428,6 +1442,137 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    /// The post-fence check of a write at `T`: an instant of another action
+    /// at `T`, a compaction included, and any instant completed at `T` are
+    /// another writer's. With one at `T`, the heartbeat is shared whichever
+    /// conflict is reported, as when an earlier pending write is reported.
+    #[tokio::test]
+    async fn test_find_other_writer_at_the_same_instant_time() {
+        use crate::config::table::TableTypeValue::{CopyOnWrite, MergeOnRead};
+        const T: &str = "20260101000000500";
+        const EARLIER: &str = "20260101000000100";
+        let earlier = [
+            "20260101000000100.commit.requested",
+            "20260101000000100.inflight",
+        ];
+        let cases: [(&[&str], _, Option<&str>, bool); 6] = [
+            (&[], CopyOnWrite, None, false),
+            (&earlier, CopyOnWrite, Some(EARLIER), false),
+            (
+                &[
+                    earlier[0],
+                    earlier[1],
+                    "20260101000000500.replacecommit.requested",
+                ],
+                CopyOnWrite,
+                Some(EARLIER),
+                true,
+            ),
+            (
+                &["20260101000000500.replacecommit.requested"],
+                CopyOnWrite,
+                Some("replacecommit"),
+                true,
+            ),
+            (
+                &["20260101000000500.compaction.requested"],
+                MergeOnRead,
+                Some("compaction"),
+                true,
+            ),
+            (
+                &["20260101000000500_20260101000000600.commit"],
+                MergeOnRead,
+                Some("completed"),
+                true,
+            ),
+        ];
+        for (others, table_type, conflict, same_instant_time) in cases {
+            let case = format!("{others:?} on {table_type:?}");
+            let dir = tempfile::tempdir().unwrap();
+            let table = crate::table::Table::create(dir.path().to_str().unwrap())
+                .with_table_name("t")
+                .with_table_type(table_type.clone())
+                .with_record_key_fields(["id"])
+                .with_metadata_table_enabled(false)
+                .create()
+                .await
+                .unwrap();
+            let action = if table_type == MergeOnRead {
+                Action::DeltaCommit
+            } else {
+                Action::Commit
+            };
+            let fence = WriteFence::new(&table, false).unwrap();
+            let own = match action {
+                Action::Commit => [format!("{T}.commit.requested"), format!("{T}.inflight")],
+                _ => [
+                    format!("{T}.deltacommit.requested"),
+                    format!("{T}.deltacommit.inflight"),
+                ],
+            };
+            let timeline = dir.path().join(".hoodie/timeline");
+            for name in own.iter().map(String::as_str).chain(others.iter().copied()) {
+                std::fs::write(timeline.join(name), b"").unwrap();
+            }
+            let found = fence.find_other_writer(T, &action).await.unwrap();
+            match conflict {
+                None => assert!(found.is_none(), "{case}"),
+                Some(expected) => {
+                    let found = found.unwrap_or_else(|| panic!("{case}: no conflict found"));
+                    assert!(
+                        found.description.contains(expected),
+                        "{case}: {}",
+                        found.description
+                    );
+                    assert_eq!(found.same_instant_time, same_instant_time, "{case}");
+                }
+            }
+        }
+    }
+
+    /// A metadata table fencing file another writer stored first is reported,
+    /// so the write knows it lost its instant time, even when its inflight put
+    /// failed too.
+    #[tokio::test]
+    async fn test_store_fencing_files_reports_a_lost_metadata_fencing_file() {
+        use crate::storage::error::StorageError;
+        use crate::storage::fault::{FaultyPutStore, PutFault};
+        let dir = tempfile::tempdir().unwrap();
+        let base_url = url::Url::from_directory_path(dir.path()).unwrap();
+        let local = Storage::new_with_base_url(base_url.clone()).unwrap();
+        let store = FaultyPutStore::new(local.object_store.clone(), PutFault::NotLanded, |path| {
+            path.as_ref().ends_with(".inflight")
+        });
+        let storage = Storage::new_with_object_store(base_url, store, local.hudi_configs.clone());
+        let failure = store_fencing_files(
+            &storage,
+            ".hoodie/timeline",
+            "20260101000000000",
+            Action::Commit,
+            Vec::new(),
+            Vec::new(),
+            async {
+                Err(CoreError::Storage(StorageError::AlreadyExists(
+                    "metadata requested file".to_string(),
+                    "stored by another writer".into(),
+                )))
+            },
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(
+            matches!(
+                failure.error,
+                CoreError::Storage(StorageError::AlreadyExists(..))
+            ),
+            "{}",
+            failure.error
+        );
+        assert!(failure.requested_stored);
     }
 
     /// Two writers fencing the same instant: the second must get a conflict,
