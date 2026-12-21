@@ -274,8 +274,9 @@ pub struct HudiDataSource {
     /// The snapshot scans read, replaced after each write through this
     /// provider. Clones share it, so each clone sees the same commits.
     snapshot: Arc<std::sync::RwLock<Arc<TableSnapshot>>>,
-    /// Set when a write committed but could not reload the table, so the
-    /// next scan reloads it first.
+    /// Set when a write may have committed without reloading the table: its
+    /// reload failed, or it failed or was cancelled after its verb started.
+    /// The next scan reloads the table first.
     stale: Arc<std::sync::atomic::AtomicBool>,
     options: HashMap<String, String>,
 }
