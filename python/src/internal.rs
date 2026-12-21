@@ -658,6 +658,22 @@ impl From<&Instant> for HudiInstant {
     }
 }
 
+/// Represents a Hudi table and provides methods to interact with it.
+///
+/// A ``HudiTable`` must not be shared across threads while a write is running:
+/// each write method takes exclusive access to the instance, so a concurrent
+/// call on it raises ``RuntimeError``. Use one instance per thread.
+///
+/// A child process started with ``fork`` can keep using a ``HudiTable`` the parent
+/// opened on local storage. On cloud storage, open the table again in the child, and
+/// register DataFusion table providers again there. Fork only while no hudi call or
+/// record batch stream is in progress and no background compaction is running: a
+/// background compaction started in the parent never completes in the child, so
+/// :meth:`await_compaction` there does not return.
+///
+/// Attributes:
+///     base_uri (str): The base URI of the Hudi table.
+///     options (Optional[Dict[str, str]]): Additional options for table operations.
 #[cfg(not(tarpaulin_include))]
 #[pyclass]
 pub struct HudiTable {
@@ -1843,6 +1859,25 @@ mod tests {
         assert!(std::ptr::eq(child, runtime_for_process(&SLOT, 2)));
         let spawned = child.block_on(async { tokio::spawn(async { 7 }).await });
         assert_eq!(spawned.unwrap(), 7);
+    }
+
+    #[test]
+    fn runtime_for_process_is_shared_by_threads_racing_to_build_it() {
+        static SLOT: AtomicPtr<ProcessRuntime> = AtomicPtr::new(std::ptr::null_mut());
+        let start = std::sync::Barrier::new(8);
+        let runtimes: Vec<_> = std::thread::scope(|s| {
+            let racers: Vec<_> = (0..8)
+                .map(|_| {
+                    s.spawn(|| {
+                        start.wait();
+                        runtime_for_process(&SLOT, 1)
+                    })
+                })
+                .collect();
+            racers.into_iter().map(|r| r.join().unwrap()).collect()
+        });
+        assert!(runtimes.iter().all(|r| std::ptr::eq(*r, runtimes[0])));
+        assert!(std::ptr::eq(runtimes[0], runtime_for_process(&SLOT, 1)));
     }
 
     #[test]
