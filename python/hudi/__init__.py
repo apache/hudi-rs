@@ -40,6 +40,7 @@ Resources:
 
 from hudi._config import HudiPlanConfig, HudiReadConfig, HudiTableConfig
 from hudi._internal import (
+    SUPPORTED_TABLE_VERSIONS,
     HudiCompactionResult,
     HudiCoreError,
     HudiDataFusionDataSource,
@@ -52,11 +53,14 @@ from hudi._internal import (
     HudiTable,
     HudiTimeline,
     HudiWriteResult,
+    is_table_version_supported,
+    read_table_version,
 )
 from hudi._internal import __version__ as __version__
 from hudi.table.builder import HudiTableBuilder
 
 __all__ = [
+    "SUPPORTED_TABLE_VERSIONS",
     "HudiCompactionResult",
     "HudiCoreError",
     "HudiDataFusionDataSource",
@@ -73,4 +77,6 @@ __all__ = [
     "HudiTableConfig",
     "HudiTimeline",
     "HudiWriteResult",
+    "is_table_version_supported",
+    "read_table_version",
 ]
