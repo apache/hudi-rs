@@ -1334,26 +1334,14 @@ mod tests {
     }
 
     /// A delete block whose content length runs through the data block after it
-    /// does not hide that block's records.
+    /// fails both reads, naming the block's offset, rather than leaving the delete
+    /// out or reading the data block as its content.
     #[tokio::test]
-    async fn test_records_after_a_block_whose_content_runs_past_it_are_read() -> Result<()> {
+    async fn test_a_block_whose_content_runs_past_it_fails_the_read() -> Result<()> {
         let (delete_dir, delete_name) = get_valid_log_delete();
         let (avro_dir, avro_name) = get_valid_log_avro_data();
         let delete = std::fs::read(PathBuf::from(&delete_dir).join(&delete_name)).unwrap();
         let avro = std::fs::read(PathBuf::from(&avro_dir).join(&avro_name)).unwrap();
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().to_str().unwrap();
-        let batches = |bytes: Vec<u8>| {
-            std::fs::write(tmp.path().join(&avro_name), bytes).unwrap();
-            async {
-                create_log_file_reader(dir, &avro_name)
-                    .await?
-                    .read_data_batches(usize::MAX)
-                    .await
-            }
-        };
-        let expected = batches(avro.clone()).await?;
-        assert!(expected.iter().map(RecordBatch::num_rows).sum::<usize>() > 0);
 
         // The delete block's content length sits right after its header.
         let mut reader = create_log_file_reader(&delete_dir, &delete_name).await?;
@@ -1365,16 +1353,27 @@ mod tests {
         let mut damaged = [delete, avro].concat();
         let length = u64::from_be_bytes(damaged[at..at + 8].try_into().unwrap());
         damaged[at..at + 8].copy_from_slice(&(length + 100).to_be_bytes());
-        assert_eq!(batches(damaged.clone()).await?, expected);
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_str().unwrap();
         std::fs::write(tmp.path().join(&avro_name), damaged).unwrap();
-        let types: Vec<BlockType> = create_log_file_reader(dir, &avro_name)
+
+        let records = create_log_file_reader(dir, &avro_name)
+            .await?
+            .read_data_batches(usize::MAX)
+            .await
+            .unwrap_err();
+        let blocks = create_log_file_reader(dir, &avro_name)
             .await?
             .read_block_summaries()
-            .await?
-            .into_iter()
-            .map(|summary| summary.block_type)
-            .collect();
-        assert_eq!(types, vec![BlockType::Corrupted, BlockType::AvroData]);
+            .await
+            .unwrap_err();
+        for err in [records, blocks] {
+            assert!(
+                err.to_string()
+                    .starts_with("block at offset 0: Block at offset 0 has a content length"),
+                "{err}"
+            );
+        }
         Ok(())
     }
 
