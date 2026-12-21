@@ -154,20 +154,40 @@ snapshot taken before the request section; a second writer is refused instead:
 - **Heartbeat.** The request section stores an empty
   `.hoodie/.heartbeat/{instant}` object before the requested file, as Java's
   `HoodieHeartbeatClient` does, and a background task stores it again every
-  `hoodie.client.heartbeat.interval_in_ms` (default 60000). The write deletes
-  it once its instant completes, or when it fails. It expires once older than
-  the interval times `hoodie.client.heartbeat.tolerable.misses` (default 10).
+  `hoodie.client.heartbeat.interval_in_ms` (default 60000), or every half
+  expiry when one tolerable miss makes the expiry a single interval. The write
+  deletes it once its instant completes, or when it fails. It expires once
+  older than the interval times `hoodie.client.heartbeat.tolerable.misses`
+  (default 10). A writer judges another writer's heartbeat by its own
+  settings, as Java does, so every writer of a table must use the same
+  interval and tolerable misses: a writer with a shorter expiry rolls back a
+  write that is still running.
 - **Start guard.** Eager rollback (§3.4) does not roll back a pending write
   whose heartbeat is live; the write that found it fails with
   `CoreError::WriteConflict`.
 - **Post-fence check.** Once its fencing files are stored, a write lists the
   timeline again and fails with `WriteConflict` when it shows another pending
   write, or a completed write the plan did not see (a compaction completing on
-  a merge-on-read table aside), removing its own fencing files. Of two writes
-  that overlap, at least one sees the other this way; both may fail.
+  a merge-on-read table aside), removing its own fencing files. An instant of
+  another action at the write's own instant time is another write's. Of two
+  writes that overlap, at least one sees the other this way; both may fail.
+- **Same instant time.** Two processes can mint the same instant time, and
+  the heartbeat is named by the instant time alone. A write that loses a
+  fencing file to another write of the same instant time (the requested file
+  to one of its action, the metadata table's to one of another), or that the
+  post-fence check refuses for one, fails with `WriteConflict`, stops
+  refreshing the heartbeat without deleting it, and removes only the fencing
+  files it stored.
 - **Own expiry.** A write whose own heartbeat has not been stored within the
   expiry fails before the complete section, since another writer may be
   rolling it back.
+- **Completion check.** In the complete section, right before it stores its
+  completed instant, a write verb or staged commit lists the timeline and
+  fails with `WriteConflict` when its inflight file is gone or a pending
+  rollback targets it. It rolls back what it wrote to the metadata table and
+  leaves its data files to the rollback. The check narrows the window rather
+  than closing it: completion and rollback in different processes are not
+  mutually excluded.
 
 This covers the data writes of the verbs above on table version 8 and later.
 It does not cover table services: a compaction of the table, or of its

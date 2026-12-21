@@ -367,7 +367,7 @@ async fn test_merge_on_read_upsert_requests() {
             ("LIST metadata record_index", 1),
             ("LIST metadata timeline", 1),
             ("LIST schema history", 1),
-            ("LIST timeline", 3),
+            ("LIST timeline", 4),
             ("PUT data file", 2),
             ("PUT heartbeat", 1),
             ("PUT markers", 2),
@@ -379,7 +379,7 @@ async fn test_merge_on_read_upsert_requests() {
         ]),
         "{report}"
     );
-    assert_eq!(serial_round_trips(&requests), 11, "{report}");
+    assert_eq!(serial_round_trips(&requests), 12, "{report}");
     // Each shard holds a base file and two or three logs. With a lookup
     // concurrency of one per core, every shard reads all its logs at once.
     assert_eq!(record_index_shard_round_trips(&requests), 2, "{report}");
@@ -402,7 +402,7 @@ async fn test_merge_on_read_delete_requests() {
             ("LIST metadata record_index", 1),
             ("LIST metadata timeline", 1),
             ("LIST schema history", 1),
-            ("LIST timeline", 3),
+            ("LIST timeline", 4),
             ("PUT data file", 1),
             ("PUT heartbeat", 1),
             ("PUT markers", 2),
@@ -413,7 +413,7 @@ async fn test_merge_on_read_delete_requests() {
         ]),
         "{report}"
     );
-    assert_eq!(serial_round_trips(&requests), 13, "{report}");
+    assert_eq!(serial_round_trips(&requests), 14, "{report}");
 }
 
 #[tokio::test]
@@ -435,7 +435,7 @@ async fn test_copy_on_write_upsert_requests() {
             ("LIST metadata record_index", 1),
             ("LIST metadata timeline", 1),
             ("LIST schema history", 1),
-            ("LIST timeline", 3),
+            ("LIST timeline", 4),
             ("PUT data file", 1),
             ("PUT heartbeat", 1),
             ("PUT markers", 2),
@@ -447,7 +447,7 @@ async fn test_copy_on_write_upsert_requests() {
         ]),
         "{report}"
     );
-    assert_eq!(serial_round_trips(&requests), 14, "{report}");
+    assert_eq!(serial_round_trips(&requests), 15, "{report}");
 }
 
 #[tokio::test]
@@ -469,7 +469,7 @@ async fn test_copy_on_write_delete_requests() {
             ("LIST metadata record_index", 1),
             ("LIST metadata timeline", 1),
             ("LIST schema history", 1),
-            ("LIST timeline", 3),
+            ("LIST timeline", 4),
             ("PUT data file", 1),
             ("PUT heartbeat", 1),
             ("PUT markers", 2),
@@ -481,7 +481,7 @@ async fn test_copy_on_write_delete_requests() {
         ]),
         "{report}"
     );
-    assert_eq!(serial_round_trips(&requests), 14, "{report}");
+    assert_eq!(serial_round_trips(&requests), 15, "{report}");
 }
 
 /// A delete that reaches two file groups puts their delete logs together.
@@ -827,7 +827,7 @@ async fn test_partitioned_append_requests() {
             ("LIST metadata record_index", 1),
             ("LIST metadata timeline", 1),
             ("LIST schema history", 1),
-            ("LIST timeline", 3),
+            ("LIST timeline", 4),
             ("PUT data file", 1),
             ("PUT heartbeat", 1),
             ("PUT markers", 2),
@@ -840,7 +840,7 @@ async fn test_partitioned_append_requests() {
         ]),
         "{report}"
     );
-    assert_eq!(serial_round_trips(&requests), 18, "{report}");
+    assert_eq!(serial_round_trips(&requests), 19, "{report}");
 }
 
 async fn partitioned_upsert(table: &mut Table) {
@@ -895,7 +895,7 @@ async fn test_partitioned_merge_on_read_upsert_requests() {
             ("LIST metadata record_index", 1),
             ("LIST metadata timeline", 1),
             ("LIST schema history", 1),
-            ("LIST timeline", 3),
+            ("LIST timeline", 4),
             ("PUT data file", 4),
             ("PUT heartbeat", 1),
             ("PUT markers", 2),
@@ -908,7 +908,7 @@ async fn test_partitioned_merge_on_read_upsert_requests() {
         ]),
         "{report}"
     );
-    assert_eq!(serial_round_trips(&requests), 19, "{report}");
+    assert_eq!(serial_round_trips(&requests), 20, "{report}");
 }
 
 /// The copy-on-write counterpart of
@@ -943,7 +943,7 @@ async fn test_partitioned_copy_on_write_upsert_requests() {
             ("LIST metadata record_index", 1),
             ("LIST metadata timeline", 1),
             ("LIST schema history", 1),
-            ("LIST timeline", 3),
+            ("LIST timeline", 4),
             ("PUT data file", 2),
             ("PUT heartbeat", 1),
             ("PUT markers", 2),
@@ -956,5 +956,5 @@ async fn test_partitioned_copy_on_write_upsert_requests() {
         ]),
         "{report}"
     );
-    assert_eq!(serial_round_trips(&requests), 17, "{report}");
+    assert_eq!(serial_round_trips(&requests), 18, "{report}");
 }

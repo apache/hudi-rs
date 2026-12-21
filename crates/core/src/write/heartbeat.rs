@@ -21,7 +21,8 @@
 //! A data write keeps an empty object at `.hoodie/.heartbeat/<instant>` from
 //! just before its requested file is stored until its instant completes or the
 //! write fails, and stores it again every
-//! `hoodie.client.heartbeat.interval_in_ms`. Another writer reads the object's
+//! `hoodie.client.heartbeat.interval_in_ms`, or twice per expiry when that is
+//! sooner. Another writer reads the object's
 //! last-modified time: a pending instant whose heartbeat is missing, or older
 //! than the interval times `hoodie.client.heartbeat.tolerable.misses`, belongs
 //! to a failed write; any other belongs to a write still running.
@@ -104,6 +105,13 @@ impl HeartbeatSettings {
     pub(crate) fn expiry(&self) -> Duration {
         self.interval.saturating_mul(self.tolerable_misses)
     }
+
+    /// How often a running heartbeat is stored: every interval, or every half
+    /// expiry when one tolerable miss makes the expiry a single interval, so
+    /// a refresh that runs late still lands before the writer's own expiry.
+    fn refresh_period(&self) -> Duration {
+        self.interval.min(self.expiry() / 2)
+    }
 }
 
 /// How long ago the heartbeat of `instant` was last stored, from the store's
@@ -168,20 +176,21 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl HeartbeatClient {
     /// Store the heartbeat of `instant` and refresh it every interval (Java
-    /// `start`). A heartbeat already running for `instant` is left as is.
-    /// `scope` is the write verb that owns the instant, which stops the
-    /// heartbeat when it ends; with `None` the heartbeat runs until
-    /// [`Self::stop`] or until the client is dropped, which stops refreshing
-    /// and leaves the file to expire, as Java's `close` does.
+    /// `start`), returning whether this call started it. A heartbeat already
+    /// running for `instant` is left as is. `scope` is the write verb that owns
+    /// the instant, which stops the heartbeat when it ends; with `None` the
+    /// heartbeat runs until [`Self::stop`] or until the client is dropped,
+    /// which stops refreshing and leaves the file to expire, as Java's `close`
+    /// does.
     pub(crate) async fn start(
         &self,
         storage: Arc<Storage>,
         instant: &str,
         settings: HeartbeatSettings,
         scope: Option<Weak<()>>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if locked(&self.state).running.contains_key(instant) {
-            return Ok(());
+            return Ok(false);
         }
         let path = heartbeat_path(instant);
         let started = Instant::now();
@@ -210,7 +219,17 @@ impl HeartbeatClient {
                 scope,
             },
         );
-        Ok(())
+        Ok(true)
+    }
+
+    /// Stop refreshing the heartbeat of `instant` and leave its file, for a
+    /// write that lost its instant time to another writer: the file is the
+    /// other writer's heartbeat too, since it is named by the instant time
+    /// alone.
+    pub(crate) fn release(&self, instant: &str) {
+        if let Some(heartbeat) = locked(&self.state).running.remove(instant) {
+            let _ = heartbeat.stop.send(true);
+        }
     }
 
     /// Fail when the heartbeat this handle runs for `instant` has expired
@@ -321,7 +340,8 @@ async fn refresh(
     mut stopped: tokio::sync::watch::Receiver<bool>,
 ) {
     let path = heartbeat_path(&instant);
-    let mut ticks = tokio::time::interval_at(Instant::now() + settings.interval, settings.interval);
+    let period = settings.refresh_period();
+    let mut ticks = tokio::time::interval_at(Instant::now() + period, period);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         let tick = std::pin::pin!(ticks.tick());
