@@ -348,6 +348,10 @@ verbs such as `append`, on any `Table` handle including the one that started
 the instant, fail with `WriteConflict` rather than roll it back, so the table
 keeps one writer at a time. A Java writer with the EAGER failed-writes
 cleaning policy ignores heartbeats and still rolls back every open instant.
+A writer judges a heartbeat by its own `hoodie.client.heartbeat.interval_in_ms`
+and `hoodie.client.heartbeat.tolerable.misses`, so every writer of a table must
+use the same values; one with a shorter expiry rolls back a write that is still
+running.
 The heartbeat is refreshed on the Tokio runtime that started it: a
 current-thread runtime left idle between calls refreshes nothing, so the
 heartbeat expires, other writers roll the instant back, and its commit

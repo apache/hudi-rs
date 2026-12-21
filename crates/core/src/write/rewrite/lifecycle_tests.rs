@@ -1543,12 +1543,22 @@ fn wrap_store<S: object_store::ObjectStore>(
 
 /// A seeded single-partition table of `table_type` on `dir`.
 async fn seeded_table(dir: &std::path::Path, table_type: TableTypeValue) -> Table {
+    seeded_table_with(dir, table_type, true).await
+}
+
+/// [`seeded_table`] with or without a metadata table.
+async fn seeded_table_with(
+    dir: &std::path::Path,
+    table_type: TableTypeValue,
+    metadata: bool,
+) -> Table {
     let mut table = Table::create(dir.to_str().unwrap())
         .with_table_name("t")
         .with_table_type(table_type)
         .with_record_key_fields(["id"])
         .with_partition_fields(["city"])
         .with_ordering_fields(["ts"])
+        .with_metadata_table_enabled(metadata)
         .create()
         .await
         .unwrap();
@@ -1787,6 +1797,224 @@ async fn test_single_writer_refuses_a_writer_whose_plan_predates_a_commit() {
         let reader = Table::new(dir.path().to_str().unwrap()).await.unwrap();
         assert_eq!(rows(&reader).await, 4, "{table_type:?}");
     }
+}
+
+/// A write that mints the instant time another write already fenced, as two
+/// processes can within one millisecond, is refused without stopping or
+/// deleting the heartbeat, which is the other write's too, so a writer that
+/// starts meanwhile does not roll the running write back. It loses the
+/// requested file to a write of the same action, the metadata table's fencing
+/// files to one of another action, and without a metadata table finds the
+/// other action's instant when it lists the timeline. It succeeds once the
+/// other write completed.
+#[tokio::test]
+async fn test_single_writer_same_instant_time_keeps_the_running_writers_heartbeat() {
+    use crate::storage::fault::{BeforeRequestStore, SameInstantTimeStore};
+    // (the loser overwrites, metadata table, rows once the loser's retry completes)
+    let cases = [(false, true, 7), (true, true, 3), (true, false, 3)];
+    for (overwrite, metadata, rows_after_retry) in cases {
+        let case = format!("overwrite: {overwrite}, metadata: {metadata}");
+        let dir = tempfile::tempdir().unwrap();
+        let mut running =
+            seeded_table_with(dir.path(), TableTypeValue::CopyOnWrite, metadata).await;
+        let instant_time = Arc::new(std::sync::Mutex::new(None::<String>));
+        let is_requested = |path: &object_store::path::Path| {
+            path.as_ref().contains("/.hoodie/timeline/")
+                && path.as_ref().ends_with(".requested")
+                && !path.as_ref().contains("metadata")
+        };
+
+        // The loser: another process whose instant time is the running write's.
+        let mut loser = other_process(dir.path()).await;
+        let target = instant_time.clone();
+        wrap_store(&mut loser, |inner| SameInstantTimeStore::new(inner, target));
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+        let (go_tx, go_rx) = tokio::sync::oneshot::channel::<()>();
+        wrap_store(&mut loser, |inner| {
+            BeforeRequestStore::before_put(
+                inner,
+                is_requested,
+                Box::pin(async move {
+                    ready_tx.send(()).unwrap();
+                    go_rx.await.unwrap();
+                }),
+            )
+        });
+        let loser_write = move |mut loser: Table| async move {
+            if overwrite {
+                loser.overwrite([writer_rows("b")]).await
+            } else {
+                loser.upsert([writer_rows("b")]).await
+            }
+        };
+
+        // Both list the timeline before either fences: the loser runs up to its
+        // requested file while the running write is about to store its own.
+        let loser_task = Arc::new(std::sync::Mutex::new(None));
+        let task_slot = loser_task.clone();
+        let recorded = instant_time.clone();
+        wrap_store(&mut running, |inner| {
+            BeforeRequestStore::before_put(
+                inner,
+                move |path| {
+                    let matched = is_requested(path);
+                    if matched {
+                        let name = path.as_ref().rsplit('/').next().unwrap();
+                        let instant: String =
+                            name.chars().take_while(char::is_ascii_digit).collect();
+                        *recorded.lock().unwrap() = Some(instant);
+                    }
+                    matched
+                },
+                Box::pin(async move {
+                    *task_slot.lock().unwrap() = Some(tokio::spawn(loser_write(loser)));
+                    ready_rx.await.unwrap();
+                }),
+            )
+        });
+        // Once the running write is fenced, the loser goes on, and then
+        // another writer starts while the running write has written nothing.
+        let results = Arc::new(std::sync::Mutex::new(None));
+        let slot = results.clone();
+        let other_dir = dir.path().to_path_buf();
+        wrap_store(&mut running, |inner| {
+            BeforeRequestStore::before_put(
+                inner,
+                |path| {
+                    path.as_ref().contains("/.hoodie/.temp/") && !path.as_ref().contains("metadata")
+                },
+                Box::pin(async move {
+                    go_tx.send(()).unwrap();
+                    let loser_task = loser_task.lock().unwrap().take().unwrap();
+                    let lost = loser_task.await.unwrap();
+                    let started = other_process(&other_dir)
+                        .await
+                        .upsert([writer_rows("c")])
+                        .await;
+                    *slot.lock().unwrap() = Some((lost, started));
+                }),
+            )
+        });
+
+        let written = running.upsert([writer_rows("a")]).await;
+        let instant = instant_time.lock().unwrap().clone().unwrap();
+        let (lost, started) = results.lock().unwrap().take().unwrap();
+        let error = started.expect_err(&format!(
+            "{case}: the writer that started meanwhile rolled the running write back"
+        ));
+        assert!(
+            matches!(&error, CoreError::WriteConflict(message) if message.contains(&instant)),
+            "{case}: the writer that started meanwhile: {error}"
+        );
+        assert_eq!(
+            written.unwrap().requested_time,
+            Some(instant.clone()),
+            "{case}"
+        );
+        let error = lost.unwrap_err();
+        assert!(
+            matches!(&error, CoreError::WriteConflict(message) if message.contains("same")),
+            "{case}: the loser: {error}"
+        );
+        assert_eq!(
+            rolled_back_completed_instants(dir.path()).await,
+            Vec::<String>::new(),
+            "{case}"
+        );
+        assert!(data_timeline(dir.path()).await.pending.is_empty(), "{case}");
+        assert_eq!(heartbeat_files(dir.path()), Vec::<String>::new(), "{case}");
+        let reader = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+        assert_eq!(rows(&reader).await, 4, "{case}");
+
+        loser_write(other_process(dir.path()).await).await.unwrap();
+        let reader = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+        assert_eq!(rows(&reader).await, rows_after_retry, "{case}");
+    }
+}
+
+/// A write that another writer rolled back while it updated the metadata
+/// table, judging its heartbeat expired, fails at its completion instead of
+/// completing an instant whose data files the rollback deleted.
+#[tokio::test]
+async fn test_single_writer_rolled_back_write_does_not_complete() {
+    use crate::storage::fault::BeforeRequestStore;
+    let dir = tempfile::tempdir().unwrap();
+    let mut table = seeded_table(dir.path(), TableTypeValue::CopyOnWrite).await;
+    let other = Arc::new(std::sync::Mutex::new(None));
+    let (slot, other_dir) = (other.clone(), dir.path().to_path_buf());
+    wrap_store(&mut table, |inner| {
+        BeforeRequestStore::before_put(
+            inner,
+            |path| {
+                path.as_ref().contains("/metadata/.hoodie/timeline/")
+                    && path.as_ref().ends_with(".deltacommit")
+            },
+            Box::pin(async move {
+                // Age the heartbeat past every expiry, as a writer with a
+                // shorter one would judge it.
+                let name = heartbeat_files(&other_dir).pop().unwrap();
+                std::fs::File::options()
+                    .write(true)
+                    .open(other_dir.join(".hoodie/.heartbeat").join(name))
+                    .unwrap()
+                    .set_modified(std::time::SystemTime::UNIX_EPOCH)
+                    .unwrap();
+                let result = other_process(&other_dir)
+                    .await
+                    .upsert([writer_rows("b")])
+                    .await;
+                *slot.lock().unwrap() = Some(result);
+            }),
+        )
+    });
+    let result = table.upsert([writer_rows("a")]).await;
+    other.lock().unwrap().take().unwrap().unwrap();
+    let error = result.expect_err("the write another writer rolled back completed");
+    assert!(
+        matches!(&error, CoreError::WriteConflict(message) if message.contains("rolled it back")),
+        "{error}"
+    );
+    assert_eq!(
+        rolled_back_completed_instants(dir.path()).await,
+        Vec::<String>::new()
+    );
+    assert!(data_timeline(dir.path()).await.pending.is_empty());
+    assert_eq!(heartbeat_files(dir.path()), Vec::<String>::new());
+    let reader = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+    assert_eq!(rows(&reader).await, 4);
+}
+
+/// With one tolerable miss the expiry is a single interval, so the heartbeat
+/// is stored twice per interval: a write that outlasts the interval, with
+/// refreshes that run up to 300 ms late, still commits. Tokio's clock is
+/// paused, so time moves only when the test moves it.
+#[tokio::test(start_paused = true)]
+async fn test_single_writer_heartbeat_with_one_tolerable_miss_outlasts_its_interval() {
+    use crate::storage::fault::BeforeRequestStore;
+    let dir = tempfile::tempdir().unwrap();
+    seeded_table(dir.path(), TableTypeValue::CopyOnWrite).await;
+    let options = [
+        ("hoodie.client.heartbeat.interval_in_ms", "1000"),
+        ("hoodie.client.heartbeat.tolerable.misses", "1"),
+    ];
+    let mut table = Table::new_with_options(dir.path().to_str().unwrap(), options)
+        .await
+        .unwrap();
+    wrap_store(&mut table, |inner| {
+        BeforeRequestStore::before_put(
+            inner,
+            |path| path.as_ref().contains("/.hoodie/.temp/") && !path.as_ref().contains("metadata"),
+            Box::pin(async {
+                // 1.5 s of writing in 300 ms steps; each refresh due in a
+                // step runs, late, at its end.
+                for _ in 0..5 {
+                    tokio::time::advance(std::time::Duration::from_millis(300)).await;
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+            }),
+        )
+    });
+    table.upsert([writer_rows("a")]).await.unwrap();
 }
 
 /// A pending instant another writer left, with a heartbeat at Java's path

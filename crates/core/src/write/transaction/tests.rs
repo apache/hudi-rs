@@ -2439,6 +2439,84 @@ mod index {
         }
     }
 
+    /// A double bound survives the checkpoint's JSON exactly, so an equality
+    /// filter on the file's only value still plans it after a recommit. A
+    /// bound written as a JSON number does not parse exactly, so the commit
+    /// reads the file's footer instead.
+    #[tokio::test]
+    async fn test_index_recommit_keeps_exact_double_bounds() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Utf8, false),
+            Field::new("city", DataType::Utf8, false),
+            Field::new("value", DataType::Float64, false),
+        ]));
+        let value = 1.1234567890123461_f64;
+        for numeric in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut table = index_table(dir.path()).await;
+            let instant = table
+                .start_commit(WriteOperationType::Insert)
+                .await
+                .unwrap();
+            let mut handle = CreateHandle::builder(table.base_url().as_str())
+                .with_resolved_options(table.hudi_options())
+                .with_data_schema(schema.clone())
+                .with_instant_time(&instant)
+                .with_partition_path(partition("sf"))
+                .with_file_id("group-0")
+                .with_write_token("0-1-0")
+                .with_task_partition_id(0)
+                .build()
+                .unwrap();
+            handle.create_marker().await.unwrap();
+            let ids = Arc::new(StringArray::from(vec!["a"])) as ArrayRef;
+            let rows = RecordBatch::try_from_iter([
+                ("_hoodie_record_key", ids.clone()),
+                ("id", ids),
+                ("city", Arc::new(StringArray::from(vec!["sf"])) as ArrayRef),
+                (
+                    "value",
+                    Arc::new(arrow_array::Float64Array::from(vec![value])),
+                ),
+            ])
+            .unwrap();
+            handle.write(&rows).await.unwrap();
+            let status = handle.close().await.unwrap();
+            let mut json = serde_json::to_value(&status).unwrap();
+            if numeric {
+                let items = json["columnRanges"].as_array_mut().unwrap();
+                let item = items
+                    .iter_mut()
+                    .find(|item| item["columnName"] == "value")
+                    .unwrap();
+                for bound in ["minValue", "maxValue"] {
+                    item[bound] = serde_json::json!({ "double": value });
+                }
+            }
+            let checkpoint = json.to_string();
+            drop(table);
+
+            let mut restarted = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+            let status: WriteStatus = serde_json::from_str(&checkpoint).unwrap();
+            assert_eq!(status.column_ranges().is_some(), !numeric, "{checkpoint}");
+            restarted
+                .recommit(&instant, vec![status], &schema, &CommitOptions::default())
+                .await
+                .unwrap();
+            let options = ReadOptions::new()
+                .with_filters([("value", "=", "1.1234567890123461")])
+                .unwrap();
+            let rows: usize = restarted
+                .read(&options)
+                .await
+                .unwrap()
+                .iter()
+                .map(RecordBatch::num_rows)
+                .sum();
+            assert_eq!(rows, 1, "numeric: {numeric}");
+        }
+    }
+
     /// A commit refused for a conflict after its metadata table updates, then
     /// rolled back, leaves the index partitions as the other commit left them.
     #[tokio::test]
