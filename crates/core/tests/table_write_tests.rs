@@ -4737,6 +4737,7 @@ async fn writes_to_a_lance_table_are_refused() {
 }
 
 /// Every path under the table's `.hoodie`, pending instants included.
+#[cfg(feature = "lance")]
 fn hoodie_listing(base_path: &str) -> Vec<String> {
     let root = std::path::Path::new(base_path).join(".hoodie");
     let mut dirs = vec![root.clone()];
