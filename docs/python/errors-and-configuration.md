@@ -53,8 +53,13 @@ The binding raises built-in exceptions for invalid Python arguments:
 
 Subclasses of `HudiCoreError` per kind of failure are not yet available.
 
-A write that fails leaves no commit behind: readers keep seeing the table as before, and the
-next write rolls back the partial files (see [Maintenance](maintenance.md#failed-writes)).
+A write that fails before its last step leaves no commit behind: readers keep seeing the table
+as before, and the next write rolls back the partial files (see
+[Maintenance](maintenance.md#failed-writes)). The last step stores the completed instant, and
+storage can report that write as failed after keeping it, so the commit may be visible after
+all. Retrying an `upsert`, an overwrite or a delete leaves the same rows, but retrying an
+`append` stores its rows twice: before retrying one, open a new handle and check whether
+`get_timeline().get_latest_commit_timestamp()` moved past its value before the failed write.
 
 ## Configuration
 
@@ -114,13 +119,13 @@ table. The rest can be set on the table and overridden per read.
 ### Write configs
 
 Write configs have no enum yet; pass them as strings in `hudi_options` when creating the table,
-or as options when opening it. The ones hudi-rs reads:
+or as options when opening it. The main ones hudi-rs reads:
 
 | Key | Default | Effect |
 |---|---|---|
 | `hoodie.parquet.max.file.size` | 120 MB | largest Parquet file a write produces |
 | `hoodie.parquet.small.file.limit` | 100 MB | upserts add new rows to files smaller than this first |
-| `hoodie.parquet.compression.codec` | `zstd` | Parquet compression: `zstd`, `snappy`, `gzip`, `lz4`, `brotli`, `uncompressed` |
+| `hoodie.parquet.compression.codec` | `zstd` | Parquet compression: `zstd`, `snappy`, `gzip`, `lz4`, `brotli`, `uncompressed`; any other value writes `zstd` without an error |
 | `hoodie.write.task.parallelism` | twice the CPU count | data files encoded and stored at once |
 | `hoodie.compact.inline` | `false` | compact a merge-on-read table in the write call |
 | `hoodie.datasource.compaction.async.enable` | `false` | compact a merge-on-read table on a background task |

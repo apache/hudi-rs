@@ -115,8 +115,17 @@ None
 ## Timeline archival
 
 Every write ends by archiving the oldest completed instants once the active timeline holds more
-than `hoodie.keep.max.commits` (default 30) completed commits, keeping the newest
-`hoodie.keep.min.commits` (default 20). Archived instants move to the timeline history under
+than `hoodie.keep.max.commits` (default 30) completed commits, down to the newest
+`hoodie.keep.min.commits` (default 20). Archival stops earlier in three cases:
+
+- At the earliest replace commit, which `overwrite()`, `dynamic_partition_overwrite()` and
+  Spark clustering write. hudi-rs has no cleaner to delete the files a replace commit retires,
+  so once a table has one, its active timeline keeps growing until Spark cleans and archives
+  the table.
+- Before a write that is still pending, keeping the last completed commit before it.
+- At a savepoint.
+
+Archived instants move to the timeline history under
 `.hoodie/timeline/history`, in the format Spark writes. Archival keeps the active timeline,
 which every handle lists when it opens, short, and it bounds two features:
 
