@@ -2655,7 +2655,9 @@ mod tests {
     #[test]
     fn test_file_group_builder_rejects_invalid_object_store_uri() {
         let props = table_properties_of(&get_base_uri_with_valid_props_minimum());
-        let error = FileGroupReader::builder("missing-scheme")
+        // A relative path is a local directory, so only a URL that fails to
+        // parse is rejected.
+        let error = FileGroupReader::builder("s3://bucket:bad/t")
             .with_resolved_options(props)
             .with_object_store(Arc::new(object_store::memory::InMemory::new()))
             .build()
