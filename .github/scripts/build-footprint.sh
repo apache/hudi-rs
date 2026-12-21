@@ -20,8 +20,9 @@
 # Measure what building the crates costs, and fail when a change grows it.
 #
 # Each build in build-footprint-baselines.sh runs from scratch in its own
-# container with no network, capped at the 6 GiB docs.rs gives a crate, with a
-# fixed number of jobs. For each one this records peak anonymous memory (what an
+# container with no network and a fixed number of jobs. A docs.rs build is
+# capped at the 6 GiB docs.rs gives a crate; any other build at what the runner
+# can spare, since there the cap only stops a runaway build. For each one this records peak anonymous memory (what an
 # OOM kill is decided on; the cgroup total also counts page cache, which the
 # kernel reclaims first), the size of the target directory, and the wall time of
 # the cargo command. A build that fails or is OOM-killed fails the check, and so
@@ -51,7 +52,8 @@ source "$here/build-footprint-baselines.sh"
 
 filter=${1:-}
 record=${FOOTPRINT_RECORD:-0}
-cap_mib=${FOOTPRINT_CAP_MIB:-6144}
+docs_cap_mib=${FOOTPRINT_DOCS_CAP_MIB:-6144}
+build_cap_mib=${FOOTPRINT_BUILD_CAP_MIB:-12288}
 jobs=${FOOTPRINT_JOBS:-8}
 memory_tolerance=${FOOTPRINT_MEMORY_TOLERANCE_PCT:-20}
 disk_tolerance=${FOOTPRINT_DISK_TOLERANCE_PCT:-20}
@@ -111,7 +113,9 @@ for entry in "${BUILDS[@]}"; do
   if [ -n "$filter" ] && [[ "$name" != *"$filter"* ]]; then continue; fi
 
   envs=()
+  cap_mib=$build_cap_mib
   if [[ "$build" == docs.rs\ * ]]; then
+    cap_mib=$docs_cap_mib
     crate=${build#docs.rs }
     cmd="doc --lib --no-deps -p $crate $(docs_rs_flags "$crate")"
     envs=(-e "RUSTDOCFLAGS=--cfg docsrs" -e DOCS_RS=1)
@@ -200,7 +204,7 @@ table="| Build | Result | Peak memory MiB (now / baseline) | Target dir MiB | Ti
 if [ "${#rows[@]}" -ne 0 ]; then table+=$'\n'$(printf '%s\n' "${rows[@]}"); fi
 table+="
 
-Tolerance over baseline: memory ${memory_tolerance}%, disk ${disk_tolerance}%, time ${time_tolerance}%. ${jobs} jobs, ${cap_mib} MiB cap."
+Tolerance over baseline: memory ${memory_tolerance}%, disk ${disk_tolerance}%, time ${time_tolerance}%. ${jobs} jobs; ${docs_cap_mib} MiB cap for docs.rs builds, ${build_cap_mib} MiB for others."
 echo
 echo "$table"
 if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
