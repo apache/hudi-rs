@@ -292,7 +292,7 @@ impl TimelineLoader {
 
     /// Returns the directory for archived timeline instants.
     ///
-    /// - Layout One (v6-v8): `.hoodie/{hoodie.archivelog.folder}` (default: `.hoodie/archived`)
+    /// - Layout One (v6-v8): `hoodie.archivelog.folder` under `.hoodie/` (resolves to `.hoodie/archived` by default)
     /// - Layout Two (v8+): `.hoodie/{timeline_path}/{history_path}` (LSM history)
     fn get_archived_timeline_dir(&self) -> String {
         match self.layout {
