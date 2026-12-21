@@ -2724,7 +2724,8 @@ mod tests {
         assert_eq!(panic_as_error(|| Ok(1)).unwrap(), 1);
     }
 
-    /// Decoding a damaged parquet block returns, whatever the damage.
+    /// Damage to any byte of a parquet block returns, as data or an error, and
+    /// never lets a panic out. Which damage reaches a panic is not checked.
     #[test]
     fn test_decoding_a_damaged_parquet_block_returns() {
         let good = one_ts_row_parquet_block(DataType::Int64, 1);
@@ -2761,7 +2762,8 @@ mod tests {
         );
 
         // A pushed filter drops rows on purpose, so the count is not checked, even
-        // for a filter that keeps every row.
+        // for a filter that keeps every row: a filtered read of a block missing
+        // rows returns what it can read.
         let filtered = Decoder::new(Arc::new(HudiConfigs::empty()))
             .with_row_filter(Some(ts_at_least(i64::MIN)))
             .with_repair_table_schema(Some(table_with_ts(DataType::Int64)))
