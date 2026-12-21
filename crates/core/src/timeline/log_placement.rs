@@ -195,7 +195,7 @@ impl LogPlacementReader {
             ))) => return Ok(None),
             Err(error) => return Err(error),
         };
-        Ok(Some(plan_entries(
+        Ok(Some(entries_of_plan(
             CompactionPlan::from_avro_bytes(&bytes)?,
             file_groups,
         )))
@@ -235,7 +235,7 @@ impl LogPlacementReader {
 
 /// What `plan` says about each of `file_groups`, by partition and file id, in
 /// order.
-fn plan_entries(plan: CompactionPlan, file_groups: &[(String, String)]) -> Vec<PlanEntry> {
+fn entries_of_plan(plan: CompactionPlan, file_groups: &[(String, String)]) -> Vec<PlanEntry> {
     let mut operations: HashMap<(String, String), CompactedSlice> = HashMap::new();
     for operation in plan.operations.unwrap_or_default() {
         let Some(file_id) = operation.file_id else {
@@ -356,7 +356,7 @@ mod tests {
     /// A plan's operations are told apart by partition and file id, as the
     /// file groups of a bucket index share file ids across partitions.
     #[test]
-    fn test_plan_entries_by_partition_and_file_id() {
+    fn test_entries_of_plan_by_partition_and_file_id() {
         use crate::metadata::compaction::CompactionOperation;
         let operation = |partition: &str, base: u32, log_files: &[u32]| CompactionOperation {
             base_instant_time: Some(instant(base)),
@@ -378,7 +378,7 @@ mod tests {
             ..Default::default()
         };
         let file_group = |partition: &str| (partition.to_string(), FILE_ID.to_string());
-        let entries = plan_entries(
+        let entries = entries_of_plan(
             plan,
             &[
                 file_group(PARTITION),

@@ -27,6 +27,7 @@ use crate::error::CoreError;
 use crate::file_group::base_file::parquet::ObjectStoreReader;
 use crate::metadata::HUDI_METADATA_DIR;
 use crate::storage::Storage;
+use crate::storage::error::StorageError;
 use crate::storage::util::join_url_segments;
 use crate::util::concurrency::{TIMELINE_READ_CONCURRENCY, bounded_in_order};
 use arrow_array::{Array, StringArray};
@@ -167,13 +168,14 @@ pub(crate) fn lsm_instant_schema() -> Arc<Schema> {
 /// latest `manifest_N` listed, as Java's `LSMTimeline.latestSnapshotVersion`
 /// does.
 async fn read_version(storage: &Storage, history_dir: &str) -> Result<i64> {
-    let named = storage
-        .get_file_data(&format!("{history_dir}/_version_"))
-        .await
-        .ok()
-        .and_then(|bytes| String::from_utf8_lossy(&bytes).trim().parse().ok());
-    if let Some(version) = named {
-        return Ok(version);
+    let path = format!("{history_dir}/_version_");
+    match storage.get_file_data(&path).await {
+        Ok(bytes) => match String::from_utf8_lossy(&bytes).trim().parse() {
+            Ok(version) => return Ok(version),
+            Err(error) => log::warn!("Error parsing version file {path}: {error}"),
+        },
+        Err(StorageError::ObjectStoreError(object_store::Error::NotFound { .. })) => {}
+        Err(error) => log::warn!("Error reading version file {path}: {error}"),
     }
     Ok(storage
         .list_files(Some(history_dir))
