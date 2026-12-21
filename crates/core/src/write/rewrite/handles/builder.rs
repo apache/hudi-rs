@@ -53,6 +53,8 @@ pub struct WriteHandleBuilder<H> {
     task_partition: Option<u32>,
     slice: InputSlice,
     log_version: Option<i32>,
+    empty_group: bool,
+    precombine: bool,
     handle: PhantomData<fn() -> H>,
 }
 
@@ -77,6 +79,8 @@ impl<H> WriteHandleBuilder<H> {
             task_partition: None,
             slice: InputSlice::default(),
             log_version: None,
+            empty_group: false,
+            precombine: true,
             handle: PhantomData,
         }
     }
@@ -270,16 +274,25 @@ impl<H> WriteHandleBuilder<H> {
                         "MergeHandle requires a COW base slice without log files".into(),
                     ));
                 }
-                let base = base
-                    .as_ref()
-                    .ok_or_else(|| write_error("MergeHandle requires a base file"))?;
-                if base.commit_timestamp > self.instant {
-                    return Err(write_error(format!(
-                        "base file from instant '{}' is newer than write instant '{}'",
-                        base.commit_timestamp, self.instant
-                    )));
-                }
-                let token = merge_token(base, &self.instant, &self.token)?;
+                let token = if self.empty_group {
+                    if base.is_some() {
+                        return Err(write_error(
+                            "MergeHandle for an empty file group takes no base file",
+                        ));
+                    }
+                    self.token.clone()
+                } else {
+                    let base = base
+                        .as_ref()
+                        .ok_or_else(|| write_error("MergeHandle requires a base file"))?;
+                    if base.commit_timestamp > self.instant {
+                        return Err(write_error(format!(
+                            "base file from instant '{}' is newer than write instant '{}'",
+                            base.commit_timestamp, self.instant
+                        )));
+                    }
+                    merge_token(base, &self.instant, &self.token)?
+                };
                 format!("{}_{token}_{}.parquet", self.file_id, self.instant)
             }
             HandleKind::Append(version) => {
@@ -356,6 +369,18 @@ impl WriteHandleBuilder<CreateHandle> {
 }
 
 impl WriteHandleBuilder<MergeHandle> {
+    /// Apply upserts and deletes to a COW file group with no committed base
+    /// file, instead of rewriting a supplied slice. Use it for the group's first
+    /// flush of the instant; a later flush passes this output as its base file.
+    /// The output is the group's first base file under the supplied write token,
+    /// so the caller creates a CREATE marker for `path()`, as Java's
+    /// `FlinkCreateHandle` does for a new bucket. Each key keeps its winning
+    /// operation, and winning deletes are counted but write nothing.
+    pub fn with_empty_file_group(mut self) -> Self {
+        self.empty_group = true;
+        self
+    }
+
     /// Supply a table-relative base-file path. COW rewrites require an empty log list.
     pub fn with_file_slice(
         mut self,
@@ -376,6 +401,19 @@ impl WriteHandleBuilder<MergeHandle> {
 }
 
 impl WriteHandleBuilder<AppendHandle> {
+    /// Whether to reduce each key to its winning operation before writing the
+    /// blocks. On by default, which keeps the handle's behavior; off matches
+    /// Flink's `write.precombine=false`, Flink's own default outside COW upserts.
+    /// When off, every data row goes to the data block and every delete to the
+    /// delete block, in input order, and readers merge them. Because the delete
+    /// block follows the data block, a key's delete beats its upserts from the
+    /// same flush under commit-time ordering, and under event-time ordering
+    /// when its ordering value ties a later upsert's or is null.
+    pub fn with_precombine(mut self, enabled: bool) -> Self {
+        self.precombine = enabled;
+        self
+    }
+
     /// Supply table-relative input paths. Omit this for the first log file of a group.
     pub fn with_file_slice(
         mut self,
@@ -401,8 +439,9 @@ impl WriteHandleBuilder<AppendHandle> {
             .log_version
             .filter(|v| *v > 0)
             .ok_or_else(|| write_error("a positive log version is required"))?;
+        let precombine = self.precombine;
         let staged = self.resolve(HandleKind::Append(version))?;
-        Ok(AppendHandle::new(staged, version))
+        Ok(AppendHandle::new(staged, version, precombine))
     }
 }
 

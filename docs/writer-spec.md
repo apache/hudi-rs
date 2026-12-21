@@ -44,7 +44,7 @@ and append uses the existing log block framing. Runnable examples are in
 | Handle | Output | Flink operations |
 |---|---|---|
 | `CreateHandle` | New Parquet base file | Plain inserts, inserts into new groups during upsert, and partition or table overwrite |
-| `MergeHandle` | A base file rewritten from a caller-selected slice | COW upsert, `UPDATE`, and `DELETE` |
+| `MergeHandle` | A base file for a caller-selected slice or a new COW group | COW upsert, `UPDATE`, and `DELETE` |
 | `AppendHandle` | New log file with data and delete blocks | MOR inserts into log files, `UPDATE`, and `DELETE` |
 
 ## Shared contract
@@ -109,8 +109,9 @@ rows needs no create handle.
 
 ## Merge
 
-A merge handle requires a base-file path and rejects a slice with log files.
-The base may come from an earlier committed instant or from an earlier flush
+A merge handle rewrites a supplied base file and rejects a slice with log
+files; `with_empty_file_group()` below covers a group with no base file. The
+base may come from an earlier committed instant or from an earlier flush
 in the same instant. For a same-instant rewrite, `build()` derives the
 next output token from the base filename. A matching bare token becomes
 `writeToken-0`. A matching `writeToken-N` becomes `writeToken-(N+1)`.
@@ -128,6 +129,22 @@ and sums the insert, update, and delete counts.
 `close().await` returns `Option<WriteStatus>`, with `None` for a no-op.
 Deleting the last row is a rewrite and produces a status.
 
+`with_empty_file_group()` applies the first flush of an instant to a COW group
+with no committed base file, as Flink does for the first write into a new
+bucket. The builder then rejects a base file and uses the supplied write token
+as-is. The output is the group's first base file, so the caller creates a
+CREATE marker for `path()`, matching the IOType of Java's `FlinkCreateHandle`.
+Each key keeps its winning operation under the table's merge mode and
+ordering rules. Winning deletes write nothing and are counted in `numDeletes`,
+as with a create handle. A flush whose every key ends deleted returns `None`
+with no file. The status reports every written row as an insert with
+`prevCommit` `null` and no `prevBaseFile`. A later flush in the same instant
+passes this output as its base file.
+
+For a new group, use a create handle when the flush holds plain inserts, at
+most one per key. Use `with_empty_file_group()` when it can hold several
+mutations of a key or deletes, which it reduces to one winner per key.
+
 ## Append
 
 An append handle can open a new log file from a base-and-log slice, a
@@ -138,8 +155,19 @@ the log version and advances it when rolling over within the same instant.
 Data blocks use Parquet. The caller chooses a create handle for inserts that
 must land in a base file.
 
-Across all batches in one handle, append reduces each key to its winning
-operation using the table's merge mode and ordering rules, including
-tie-breaking. It then emits at most one data block followed by at most one
-delete block for the flush. Alternating operations on different keys go
-into the same data and delete blocks.
+By default, append reduces each key to its winning operation across all
+batches using the table's merge mode and ordering rules, including
+tie-breaking. `with_precombine(false)` keeps every input mutation instead and
+leaves the merge to readers, as Flink does with `write.precombine=false`.
+That is Flink's default except for COW upserts; the handle keeps precombine on
+by default. Either way a flush emits at most one data block followed by at
+most one delete block, and the data and delete rows keep their input order.
+Alternating operations on different keys go into the same data and delete
+blocks.
+
+Without precombine, a key's upserts and deletes in one flush land in
+different blocks, and readers apply the delete block last, as with Java's
+`HoodieAppendHandle`. Under commit-time ordering the key's delete wins over
+its upserts from that flush. Under event-time ordering it also wins when its
+ordering value equals a later upsert's, or when it has no ordering value,
+where precombine would have kept the later upsert.
