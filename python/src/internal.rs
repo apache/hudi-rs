@@ -46,7 +46,7 @@ use hudi::error::Result as HudiResult;
 use hudi::file_group::FileGroup;
 use hudi::file_group::file_slice::FileSlice;
 use hudi::file_group::reader::FileGroupReader;
-use hudi::storage::util::{absolute_base_uri, join_path_segments};
+use hudi::storage::util::{absolute_base_uri, join_path_segments, parse_uri};
 use hudi::table::CompactionResult;
 use hudi::table::builder::TableBuilder;
 use hudi::table::{QueryType, ReadOptions, Table};
@@ -916,8 +916,7 @@ impl HudiTable {
                 "invalid table_type '{table_type}': expected 'cow' (COPY_ON_WRITE) or 'mor' (MERGE_ON_READ)"
             ))
         })?;
-        let table_name =
-            table_name.unwrap_or_else(|| last_path_segment(&absolute_base_uri(base_uri)));
+        let table_name = table_name.unwrap_or_else(|| default_table_name(base_uri));
         let mut builder = Table::create(base_uri)
             .with_table_name(table_name)
             .with_table_type(table_type)
@@ -1184,6 +1183,18 @@ impl OneOrMany {
             OneOrMany::Many(v) => v,
         }
     }
+}
+
+/// The name of the directory `base_uri` resolves to. A local path resolves to a
+/// percent-encoded `file://` URL, so its name is read back from the decoded path.
+fn default_table_name(base_uri: &str) -> String {
+    let resolved = absolute_base_uri(base_uri);
+    parse_uri(&resolved)
+        .ok()
+        .filter(|url| url.scheme() == "file")
+        .and_then(|url| url.to_file_path().ok())
+        .and_then(|path| path.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| last_path_segment(&resolved))
 }
 
 fn last_path_segment(base_uri: &str) -> String {

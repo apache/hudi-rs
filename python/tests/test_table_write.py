@@ -165,14 +165,23 @@ def test_relative_path_table_keeps_its_location_after_chdir(
     assert list(elsewhere.iterdir()) == []
 
 
-@pytest.mark.parametrize("base_uri", [".", "./", "../trips/x/.."])
+@pytest.mark.parametrize(
+    "base_uri, name",
+    [
+        (".", "trips"),
+        ("./", "trips"),
+        ("../trips/x/..", "trips"),
+        ("my trips", "my trips"),
+        ("données", "données"),
+    ],
+)
 def test_create_names_the_table_after_its_resolved_directory(
-    tmp_path, monkeypatch, base_uri
+    tmp_path, monkeypatch, base_uri, name
 ):
     work = tmp_path / "trips"
     work.mkdir()
     monkeypatch.chdir(work)
-    assert HudiTable.create(base_uri, record_key="id").table_name == "trips"
+    assert HudiTable.create(base_uri, record_key="id").table_name == name
 
 
 def test_create_rejects_bad_table_type(tmp_path):
