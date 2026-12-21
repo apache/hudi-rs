@@ -258,6 +258,7 @@ impl FileGroupReader {
         Ok(scan.current_instant_log_blocks.into_iter().rev().collect())
     }
 
+    /// Fused, like a slice stream: a poll after the end returns `None`.
     fn finish_changelog(
         &self,
         changes: BoxStream<'static, Result<ChangelogBatch>>,
@@ -296,6 +297,7 @@ impl FileGroupReader {
                 Ok::<_, CoreError>(stream::iter(parts))
             })
             .try_flatten()
+            .fuse()
             .boxed())
     }
 
