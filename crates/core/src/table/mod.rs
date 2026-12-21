@@ -2543,8 +2543,11 @@ impl Table {
     /// recorded on the inflight instant, where [`Self::commit`] reads it.
     ///
     /// Supports COW tables at version 8 or 9 whose metadata table, if any,
-    /// indexes only `files`, and operations that complete as a commit
-    /// action: insert, upsert, bulk insert and delete. Earlier instants stay
+    /// indexes only `files`. The instant's action follows Java
+    /// `CommitUtils#getCommitActionType`: insert, upsert, bulk insert and
+    /// delete start a commit; insert overwrite, insert overwrite table and
+    /// delete partition start a replacecommit, whose requested file names the
+    /// operation. Earlier instants stay
     /// pending, so a caller may start the next commit before completing the
     /// last. Any other writer's
     /// eager rollback, such as that of [`Self::append`] and the other write
@@ -2633,6 +2636,19 @@ impl Table {
     /// file group's ID already has a committed base file. A repeated status
     /// counts once.
     ///
+    /// A replacecommit replaces, as Java does, the latest file groups of
+    /// [`CommitOptions::partition_paths`](crate::write::CommitOptions::partition_paths),
+    /// or without them of the partitions its statuses write (insert
+    /// overwrite), of every partition the table lists (insert overwrite
+    /// table), or of the partition paths (delete partition, which takes no
+    /// statuses), listed when it commits. It fails if a status was merged
+    /// from a base file, if a partition path is malformed, and if a commit
+    /// that completed after the instant started wrote or replaced a file
+    /// group it replaces. A file group such a commit created in a replaced
+    /// partition counts when that commit completed before the listing, and
+    /// otherwise survives, as in Java. A replacecommit, or a commit that
+    /// merges into a base file, fails while any clustering is pending.
+    ///
     /// Call it once every handle of the instant has closed. A failure before
     /// the commit is stored keeps the staged files; complete the instant with
     /// [`Self::recommit`]. To abandon an instant, use [`Self::rollback`].
@@ -2695,8 +2711,28 @@ impl Table {
         self.end_write(result)
     }
 
-    /// Inflight instants of the actions [`Self::start_commit`] creates, oldest
-    /// first. These include instants other writers left behind, so a caller recommits only the instants it
+    /// Every partition path of the table, as Java's
+    /// `FSUtils#getAllPartitionPaths` lists them: from the metadata table
+    /// when it is enabled, else from storage. An unpartitioned table has the
+    /// one partition `""`.
+    pub(crate) async fn all_partition_paths(&self) -> Result<Vec<String>> {
+        if !is_table_partitioned(&self.hudi_configs)? {
+            return Ok(vec![String::new()]);
+        }
+        if self.is_metadata_table_enabled() {
+            return self.metadata_table_partition_paths().await;
+        }
+        listing::FileLister::new(
+            self.hudi_configs.clone(),
+            self.file_system_view.storage.clone(),
+            PartitionPruner::empty(),
+        )
+        .list_relevant_partition_paths()
+        .await
+    }
+
+    /// Inflight commit and replacecommit instants, the actions
+    /// [`Self::start_commit`] creates, oldest first. These include instants other writers left behind, so a caller recommits only the instants it
     /// checkpointed, and rolls back with [`Self::rollback`] only instants
     /// whose writers have stopped.
     pub async fn pending_commits(&self) -> Result<Vec<String>> {
