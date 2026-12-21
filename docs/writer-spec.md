@@ -235,8 +235,10 @@ following Java's write client:
    inflight file, and `options.extra_metadata` under its `schema` entry, as
    `CommitUtils#buildMetadata` orders them. An inflight instant with no
    recorded operation is refused, and so is one a pending rollback targets,
-   checked again under the lock before the commit completes; that refusal
-   also deletes the heartbeat, since the instant can no longer commit. A
+   checked again under the lock before the commit completes and once more
+   right before the completed instant is stored; that refusal fails with
+   `WriteConflict` and also deletes the heartbeat, since the instant can no
+   longer commit. A
    rollback plan that cannot be read fails the commit. An instant that a
    write verb on the same handle, or a clone of it, is still writing is
    refused with `WriteConflict`.

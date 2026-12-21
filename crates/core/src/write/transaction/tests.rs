@@ -1136,8 +1136,9 @@ async fn test_commit_instant_finished_concurrently_fails() {
 
 /// A commit whose instant another process completes after this commit's
 /// first check, while this commit completes its metadata table delta commit,
-/// is refused right before it stores the completed instant, and leaves the
-/// metadata table writes of the other completion in place.
+/// is refused right before it stores the completed instant, leaves the
+/// metadata table writes of the other completion in place, and stops the
+/// heartbeat it kept for the instant.
 #[tokio::test]
 async fn test_commit_completed_meanwhile_keeps_its_metadata_table_writes() {
     let dir = tempfile::tempdir().unwrap();
@@ -1200,8 +1201,55 @@ async fn test_commit_completed_meanwhile_keeps_its_metadata_table_writes() {
         matches!(&error, crate::error::CoreError::WriteConflict(message) if message.contains("completed")),
         "{error}"
     );
+    assert!(!table.heartbeats.runs_unscoped(&instant));
     assert_eq!(completed_files(dir.path(), &instant).len(), 1);
     assert_eq!(rows(dir.path()).await, expected(&[("a", 1)]));
+}
+
+/// A commit whose instant another process rolls back while this commit
+/// completes its metadata table delta commit is refused right before it
+/// stores the completed instant, and stops the heartbeat it kept for the
+/// instant, which guards nothing then.
+#[tokio::test]
+async fn test_commit_rolled_back_meanwhile_stops_its_heartbeat() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut table = create_table(dir.path(), true).await;
+    let instant = table
+        .start_commit(WriteOperationType::Upsert)
+        .await
+        .unwrap();
+    let statuses = vec![stage(&table, &instant, "sf", "group-0", &[("a", 1)]).await];
+    let (other_dir, other_instant) = (dir.path().to_path_buf(), instant.clone());
+    let task = async move {
+        let mut other = other_process(&other_dir).await;
+        assert!(other.rollback(&other_instant).await.unwrap());
+    };
+    let store = BeforeRequestStore::before_put(
+        table.file_system_view.storage.object_store.clone(),
+        |path| {
+            path.as_ref().contains("/metadata/.hoodie/timeline/")
+                && path.as_ref().ends_with(".deltacommit")
+        },
+        task.boxed(),
+    );
+    set_store(&mut table, store.clone());
+    let error = table
+        .commit(&instant, statuses, &schema(), &CommitOptions::default())
+        .await
+        .unwrap_err();
+    assert!(!store.is_armed());
+    assert!(
+        !table.heartbeats.runs_unscoped(&instant),
+        "the refused commit keeps refreshing its heartbeat"
+    );
+    assert!(
+        matches!(&error, CoreError::WriteConflict(message) if message.contains("rolled it back")),
+        "{error}"
+    );
+    assert_eq!(heartbeat_files(dir.path()), Vec::<String>::new());
+    assert_eq!(completed_files(dir.path(), &instant), Vec::<String>::new());
+    assert_eq!(table.pending_commits().await.unwrap(), Vec::<String>::new());
+    assert_eq!(metadata_writes(dir.path(), &instant), Vec::<String>::new());
 }
 
 /// A writer that stops after staging files completes their instant from the
@@ -1866,7 +1914,10 @@ async fn test_rollback_pending_rollback_scoped_and_resumed() {
         )
         .await
         .unwrap_err();
-    assert!(error.to_string().contains("pending rollback"), "{error}");
+    assert!(
+        matches!(&error, CoreError::WriteConflict(message) if message.contains("pending rollback")),
+        "{error}"
+    );
     assert!(!table.heartbeats.runs_unscoped(&failed));
 
     assert!(table.rollback(&other).await.unwrap());
@@ -5147,7 +5198,7 @@ async fn test_recommit_refused_by_a_rollback_planned_meanwhile() {
             .unwrap_err();
         assert!(!store.is_armed(), "{ctx}");
         assert!(
-            error.to_string().contains("pending rollback"),
+            matches!(&error, CoreError::WriteConflict(message) if message.contains("pending rollback")),
             "{ctx}: {error}"
         );
         assert!(!table.heartbeats.runs_unscoped(&instant), "{ctx}");

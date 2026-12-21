@@ -363,7 +363,7 @@ async fn ensure_not_rolling_back(
         .contains(instant)
     {
         table.heartbeats.stop(instant).await;
-        return Err(CoreError::Write(format!(
+        return Err(CoreError::WriteConflict(format!(
             "cannot commit {instant}: a pending rollback targets it; complete it with rollback"
         )));
     }
@@ -889,7 +889,8 @@ pub(crate) async fn ensure_committable(
 /// before a file was stored does not delete it. A staged commit passes none
 /// and leaves its files to its caller's rollback. An instant another commit
 /// completed meanwhile is refused with its metadata table writes left as they
-/// are. An action that is not a data write of the table, as a compaction
+/// are. Either refusal stops the instant's heartbeat, which guards nothing
+/// then. An action that is not a data write of the table, as a compaction
 /// completing as a `commit`, is not checked.
 pub(crate) async fn ensure_not_rolled_back(
     table: &Table,
@@ -903,6 +904,7 @@ pub(crate) async fn ensure_not_rolled_back(
     let files = timeline_files(table).await?;
     let refusal = match commit_state(table, &files, instant) {
         CommitState::Completed(_) => {
+            table.heartbeats.stop(instant).await;
             return Err(CoreError::WriteConflict(format!(
                 "instant {instant} was not committed because another commit completed it"
             )));
@@ -918,6 +920,7 @@ pub(crate) async fn ensure_not_rolled_back(
             "a pending rollback of another writer targets it"
         }
     };
+    table.heartbeats.stop(instant).await;
     let storage = table.file_system_view.storage.as_ref();
     for path in written_paths {
         let _ = storage.delete_file(path).await;
