@@ -212,3 +212,21 @@ fn table_write_lock(base_url: &str) -> Arc<tokio::sync::Mutex<()>> {
         .unwrap_or_else(PoisonError::into_inner);
     Arc::clone(locks.entry(base_url.to_string()).or_default())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn table_write_lock_is_shared_per_table() {
+        let first = table_write_lock("file:///tmp/lock_registry_a/");
+        assert!(Arc::ptr_eq(
+            &first,
+            &table_write_lock("file:///tmp/lock_registry_a/")
+        ));
+        assert!(!Arc::ptr_eq(
+            &first,
+            &table_write_lock("file:///tmp/lock_registry_b/")
+        ));
+    }
+}
