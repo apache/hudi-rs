@@ -728,6 +728,7 @@ impl Decoder {
         // (an Avro enum the parquet reader returns as Binary, possibly nested), while
         // preserving columns omitted by partial updates.
         let source = builder.schema();
+        let mut promoted = Vec::new();
         let logical = self.table_schema.as_ref().and_then(|table| {
             let mut fields = None;
             for (i, field) in source.fields().iter().enumerate() {
@@ -739,6 +740,9 @@ impl Decoder {
                             target.data_type(),
                         ) == Some(true))
                 {
+                    if !target.has_valid_extension_type::<parquet::variant::VariantType>() {
+                        promoted.push(i);
+                    }
                     fields.get_or_insert_with(|| source.fields().to_vec())[i] =
                         Arc::new(target.clone().with_nullable(field.is_nullable()));
                 }
@@ -756,7 +760,10 @@ impl Decoder {
             let batch = item.map_err(CoreError::ArrowError)?;
             batches.push_data_batch(match &logical {
                 Some(target) => {
-                    crate::schema::batch_evolution::project_batch_to_schema(&batch, target)?
+                    let projected =
+                        crate::schema::batch_evolution::project_batch_to_schema(&batch, target)?;
+                    ensure_promotions_kept_values(&batch, &projected, &promoted)?;
+                    projected
                 }
                 None => batch,
             });
@@ -1188,6 +1195,29 @@ fn hoist_avro_definitions(
         }
         _ => {}
     }
+}
+
+/// A promotion keeps every value, so a null it adds at any depth is a value the
+/// table type cannot represent, such as bytes that are not UTF-8 read as text.
+fn ensure_promotions_kept_values(
+    file: &RecordBatch,
+    table: &RecordBatch,
+    columns: &[usize],
+) -> Result<()> {
+    fn nulls(data: &arrow::array::ArrayData) -> usize {
+        data.null_count() + data.child_data().iter().map(nulls).sum::<usize>()
+    }
+    for &i in columns {
+        if nulls(&file.column(i).to_data()) != nulls(&table.column(i).to_data()) {
+            let field = table.schema_ref().field(i).clone();
+            return Err(CoreError::Schema(format!(
+                "parquet log block column '{}' holds a value its table type {} cannot represent",
+                field.name(),
+                field.data_type()
+            )));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2618,11 +2648,10 @@ mod tests {
                 Field::new("key", DataType::Utf8, false),
                 Field::new("c", DataType::Struct(table_children.into()), true),
             ]));
-            let batches = Decoder::new(Arc::new(HudiConfigs::empty()))
+            Decoder::new(Arc::new(HudiConfigs::empty()))
                 .with_repair_table_schema(Some(table))
                 .decode_parquet_record_content(one_row_parquet_block(column).as_ref())
-                .unwrap();
-            batches.data_batches[0].column(1).clone()
+                .map(|batches| batches.data_batches[0].column(1).clone())
         };
 
         // The sibling ahead of the enum checks children are matched by name.
@@ -2639,7 +2668,8 @@ mod tests {
         let promoted = decode(
             enum_struct,
             vec![child("n", DataType::Int64), child("type", DataType::Utf8)],
-        );
+        )
+        .unwrap();
         let promoted = promoted.as_struct();
         assert_eq!(
             promoted
@@ -2654,12 +2684,27 @@ mod tests {
             child("n", DataType::Int64),
             Arc::new(Int64Array::from(vec![5_000_000_000])) as ArrayRef,
         )]));
-        let narrowed = decode(wide_struct, vec![child("n", DataType::Int32)]);
+        let narrowed = decode(wide_struct, vec![child("n", DataType::Int32)]).unwrap();
         assert_eq!(
             narrowed.as_struct().column(0).data_type(),
             &DataType::Int64,
             "a narrowing is not converted at decode time"
         );
+
+        // Bytes that are not UTF-8 are refused rather than read as a null string,
+        // and a null stays null.
+        let types = |value: Option<&[u8]>| -> ArrayRef {
+            Arc::new(StructArray::from(vec![(
+                child("type", DataType::Binary),
+                Arc::new(BinaryArray::from(vec![value])) as ArrayRef,
+            )]))
+        };
+        let err = decode(types(Some(&[0xFF])), vec![child("type", DataType::Utf8)]).unwrap_err();
+        assert!(err.to_string().contains("cannot represent"), "{err}");
+        let null = decode(types(None), vec![child("type", DataType::Utf8)]).unwrap();
+        let null = null.as_struct().column(0);
+        assert_eq!(null.data_type(), &DataType::Utf8);
+        assert!(null.is_null(0));
     }
 
     /// A predicate pushed into a parquet log block that needs the logical
