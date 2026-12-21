@@ -1353,7 +1353,31 @@ impl FileGroupReader {
         Ok(())
     }
 
+    /// Every slice stream is fused, so a poll after its end returns `None`
+    /// whichever base file or merge stream produced it.
     async fn read_file_slice_from_paths_stream_inner<I, S>(
+        &self,
+        base_file_path: &str,
+        log_file_paths: I,
+        options: &ReadOptions,
+        known_base_file_size: Option<u64>,
+    ) -> Result<BoxStream<'static, Result<RecordBatch>>>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let stream = self
+            .read_file_slice_from_paths_stream_unfused(
+                base_file_path,
+                log_file_paths,
+                options,
+                known_base_file_size,
+            )
+            .await?;
+        Ok(stream.fuse().boxed())
+    }
+
+    async fn read_file_slice_from_paths_stream_unfused<I, S>(
         &self,
         base_file_path: &str,
         log_file_paths: I,
