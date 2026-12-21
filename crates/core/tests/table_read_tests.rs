@@ -4473,6 +4473,7 @@ mod custom_keygen_partition_paths {
 /// whose children are all null, which a non-nullable child cannot hold. In this
 /// Java-written table the null `reference` of an inline BLOB row is such a struct
 /// over the non-nullable `external_path`; it must read as null.
+#[cfg(feature = "lance")]
 #[tokio::test]
 async fn test_lance_base_file_restores_null_structs() {
     use arrow_array::Array;
