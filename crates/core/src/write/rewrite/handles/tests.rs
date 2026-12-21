@@ -855,3 +855,96 @@ async fn test_append_handle_logs_map_columns_as_append_stores_them() -> Result<(
     );
     Ok(())
 }
+
+/// `id`, a `counts` map whose Int64 values are required, and `v`.
+fn required_value_map_rows(ids: &[&str], with_key: bool) -> RecordBatch {
+    use arrow_array::builder::{Int64Builder, MapBuilder, StringBuilder};
+    let mut counts = MapBuilder::new(None, StringBuilder::new(), Int64Builder::new())
+        .with_values_field(Field::new("values", DataType::Int64, false));
+    for _ in ids {
+        counts.keys().append_value("k");
+        counts.values().append_value(1);
+        counts.append(true).unwrap();
+    }
+    let ids: ArrayRef = Arc::new(StringArray::from_iter_values(ids.iter().copied()));
+    let v: ArrayRef = Arc::new(Int64Array::from(vec![1; ids.len()]));
+    let mut columns = vec![
+        ("id", ids.clone()),
+        ("counts", Arc::new(counts.finish()) as ArrayRef),
+        ("v", v),
+    ];
+    if with_key {
+        columns.insert(0, ("_hoodie_record_key", ids));
+    }
+    RecordBatch::try_from_iter_with_nullable(
+        columns
+            .into_iter()
+            .map(|(name, array)| (name, array, name == "counts")),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn test_handles_keep_required_map_values_required() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut table = Table::create(dir.path().to_str().unwrap())
+        .with_table_name("maps")
+        .with_table_type(crate::config::table::TableTypeValue::MergeOnRead)
+        .with_record_key_fields(["id"])
+        .with_ordering_fields(["v"])
+        .create()
+        .await?;
+    table
+        .append([required_value_map_rows(&["z"], false)])
+        .await?;
+    let required_values = serde_json::json!({"type": "map", "values": "long"});
+    let counts_type = |avro: &str| {
+        let avro: serde_json::Value = serde_json::from_str(avro).unwrap();
+        let fields = avro["fields"].as_array().unwrap().clone();
+        let counts = fields.into_iter().find(|f| f["name"] == "counts").unwrap();
+        counts["type"][1].clone()
+    };
+    assert_eq!(
+        counts_type(&table.get_schema_in_avro_str().await?),
+        required_values
+    );
+
+    let schema = required_value_map_rows(&[], false).schema();
+    let mut base = map_handle(&table, CreateHandle::builder(table.base_url()))
+        .with_data_schema(schema.clone())
+        .with_file_id("group-0")
+        .build()?;
+    let base_path = base.path().to_owned();
+    base.write(&required_value_map_rows(&["a"], true)).await?;
+    base.close().await?;
+    let file = file_fields(&dir, &base_path);
+    let DataType::Map(entries, _) = file.find("counts").unwrap().1.data_type() else {
+        panic!("counts must be a map");
+    };
+    let DataType::Struct(kv) = entries.data_type() else {
+        panic!("map entries must be a struct");
+    };
+    assert!(
+        !kv[1].is_nullable(),
+        "the base file keeps the value required"
+    );
+
+    let mut log = map_handle(&table, AppendHandle::builder(table.base_url()))
+        .with_data_schema(schema)
+        .with_file_id("group-0")
+        .with_instant_time("29991231000000001")
+        .with_log_version(1)
+        .with_file_slice(Some(&base_path), &[])
+        .build()?;
+    let log_path = log.path().to_owned();
+    log.write(&required_value_map_rows(&["b"], true)).await?;
+    log.close().await?;
+    let storage = Storage::new(Arc::default(), table.hudi_configs.clone())?;
+    let mut log = LogFileReader::new(table.hudi_configs.clone(), storage, &log_path).await?;
+    let blocks = log
+        .read_all_blocks(&InstantRange::up_to("30001231000000000", "UTC"))
+        .await?;
+    let header = &blocks[0].header[&crate::file_group::log_file::BlockMetadataKey::Schema];
+    assert_eq!(counts_type(header), required_values);
+    Ok(())
+}

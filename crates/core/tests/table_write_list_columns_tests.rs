@@ -740,6 +740,83 @@ async fn test_append_map_column_and_append_again_from_a_new_handle() {
     assert_parquet_map_layout(dir.path());
 }
 
+/// `id`, `counts: map<utf8, int64>` whose values are required, and `v`.
+fn required_value_map_batch(rows: &[(&str, &[(&str, i64)])], version: i64) -> RecordBatch {
+    use arrow::array::{Int64Builder, MapBuilder, StringBuilder};
+    let mut counts = MapBuilder::new(None, StringBuilder::new(), Int64Builder::new())
+        .with_values_field(Field::new("values", DataType::Int64, false));
+    for (_, entries) in rows {
+        for (k, v) in *entries {
+            counts.keys().append_value(k);
+            counts.values().append_value(*v);
+        }
+        counts.append(true).unwrap();
+    }
+    let counts = counts.finish();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Utf8, false),
+        Field::new("counts", counts.data_type().clone(), true),
+        Field::new("v", DataType::Int64, false),
+    ]));
+    let ids: Vec<_> = rows.iter().map(|(id, _)| *id).collect();
+    RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(StringArray::from(ids)),
+            Arc::new(counts) as ArrayRef,
+            Arc::new(Int64Array::from(vec![version; rows.len()])),
+        ],
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn test_append_keeps_required_map_values_required() {
+    let dir = tempdir().unwrap();
+    let mut table = new_table(&dir, TableTypeValue::CopyOnWrite).await;
+    table
+        .append([required_value_map_batch(&[("a", &[("k", 1)])], 1)])
+        .await
+        .unwrap();
+    let avro: serde_json::Value =
+        serde_json::from_str(&table.get_schema_in_avro_str().await.unwrap()).unwrap();
+    let counts = avro["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["name"] == "counts")
+        .unwrap();
+    assert_eq!(
+        counts["type"],
+        serde_json::json!(["null", {"type": "map", "values": "long"}])
+    );
+    let stored = table.get_schema().await.unwrap();
+    let DataType::Map(entries, false) = stored.field_with_name("counts").unwrap().data_type()
+    else {
+        panic!("counts must be an unsorted map");
+    };
+    let DataType::Struct(kv) = entries.data_type() else {
+        panic!("map entries must be a struct");
+    };
+    assert_eq!(kv[1].data_type(), &DataType::Int64);
+    assert!(!kv[1].is_nullable(), "a required map value stays required");
+
+    // The same input schema still matches the table it created.
+    let mut reopened = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+    reopened
+        .append([required_value_map_batch(&[("b", &[("k", 2), ("j", 3)])], 2)])
+        .await
+        .unwrap();
+    let rows: usize = reopened
+        .read(&ReadOptions::new())
+        .await
+        .unwrap()
+        .iter()
+        .map(RecordBatch::num_rows)
+        .sum();
+    assert_eq!(rows, 2);
+}
+
 #[tokio::test]
 async fn test_upsert_and_update_map_column() {
     for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
