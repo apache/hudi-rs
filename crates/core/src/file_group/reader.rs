@@ -168,11 +168,7 @@ impl FileGroupReaderBuilder {
     ///
     /// Returns an error if the base URI or resolved options are invalid.
     pub fn build(self) -> Result<FileGroupReader> {
-        // An injected store takes the base URI as a URL; a local path is resolved once, here.
-        let base_uri = match self.object_store {
-            Some(_) => self.base_uri,
-            None => absolute_base_uri(&self.base_uri),
-        };
+        let base_uri = absolute_base_uri(&self.base_uri);
         let configs = FileGroupReader::resolved_hudi_configs(&base_uri, self.hudi_options)?;
         let storage = if let Some(store) = self.object_store {
             let base_url = Url::parse(&base_uri).map_err(|e| {
@@ -2358,6 +2354,31 @@ mod tests {
             table_type.to_lowercase(),
             props[HudiTableConfig::TableType.as_ref()].to_lowercase()
         );
+    }
+
+    #[test]
+    fn test_builder_resolves_a_relative_base_path_with_or_without_a_store() {
+        use object_store::memory::InMemory;
+
+        let props = table_properties_of(&get_base_uri_with_valid_props_minimum());
+        let expected = absolute_base_uri("lake/t");
+        assert!(expected.starts_with("file:///"), "{expected}");
+        for store in [
+            None,
+            Some(Arc::new(InMemory::new()) as Arc<dyn ObjectStore>),
+        ] {
+            let mut builder = FileGroupReader::builder("lake/t").with_resolved_options(&props);
+            if let Some(store) = store {
+                builder = builder.with_object_store(store);
+            }
+            let reader = builder.build().unwrap();
+            let base_path: String = reader
+                .hudi_configs
+                .get(HudiTableConfig::BasePath)
+                .unwrap()
+                .into();
+            assert_eq!(base_path, expected);
+        }
     }
 
     #[test]

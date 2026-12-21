@@ -46,7 +46,7 @@ use hudi::error::Result as HudiResult;
 use hudi::file_group::FileGroup;
 use hudi::file_group::file_slice::FileSlice;
 use hudi::file_group::reader::FileGroupReader;
-use hudi::storage::util::join_path_segments;
+use hudi::storage::util::{absolute_base_uri, join_path_segments};
 use hudi::table::CompactionResult;
 use hudi::table::builder::TableBuilder;
 use hudi::table::{QueryType, ReadOptions, Table};
@@ -838,6 +838,43 @@ impl HudiTable {
         Ok(HudiRecordBatchStream::from_stream(stream))
     }
 
+    /// Create a new Hudi table at ``base_uri`` and open it for reads and writes.
+    ///
+    /// Arguments left as ``None`` keep the native defaults: table version 9,
+    /// metadata table on with the record index, column stats and partition
+    /// stats, and hive-style partition paths. Turning ``metadata_table_enabled`` off also
+    /// turns off the indexes that live in it.
+    ///
+    /// Parameters:
+    ///     base_uri (str): Location of the new table. A relative local path is resolved against
+    ///         the current directory, folding ``..`` lexically without following symbolic links.
+    ///     record_key (Union[str, List[str]]): Record key field(s).
+    ///     partition_by (Optional[Union[str, List[str]]]): Partition field(s); unpartitioned if omitted.
+    ///     ordering_fields (Optional[Union[str, List[str]]]): Field(s) that pick the winning
+    ///         record when a key is written more than once; commit order if omitted.
+    ///     table_type (str): ``"cow"``/``"COPY_ON_WRITE"`` or ``"mor"``/``"MERGE_ON_READ"``,
+    ///         case-insensitive.
+    ///     table_name (Optional[str]): Defaults to the last path segment of the resolved
+    ///         ``base_uri``.
+    ///     table_version (Optional[int]): Table version to write, 8 or 9.
+    ///     metadata_table_enabled (Optional[bool]): Metadata table.
+    ///     record_index_enabled (Optional[bool]): Record-level index in the metadata table.
+    ///     column_stats_enabled (Optional[bool]): Column stats index in the metadata table.
+    ///     partition_stats_enabled (Optional[bool]): Partition stats index in the metadata table.
+    ///     hive_style_partitioning (Optional[bool]): Use ``field=value`` partition paths.
+    ///     hudi_options (Optional[Dict[str, str]]): Extra ``hoodie.*`` table configs, written into
+    ///         ``hoodie.properties``. Read options belong on the reader, not here. The write
+    ///         option ``hoodie.hfile.compression.algorithm`` is not stored; it applies to the
+    ///         metadata table's initial files and to writes through the returned table.
+    ///     storage_options (Optional[Dict[str, str]]): Storage options such as cloud credentials.
+    ///
+    /// Returns:
+    ///     HudiTable: The new table.
+    ///
+    /// Raises:
+    ///     ValueError: If ``table_type`` is not recognized.
+    ///     HudiCoreError: If a table already exists at ``base_uri`` or the
+    ///         options are inconsistent.
     #[staticmethod]
     #[pyo3(signature = (
         base_uri,
@@ -879,7 +916,8 @@ impl HudiTable {
                 "invalid table_type '{table_type}': expected 'cow' (COPY_ON_WRITE) or 'mor' (MERGE_ON_READ)"
             ))
         })?;
-        let table_name = table_name.unwrap_or_else(|| last_path_segment(base_uri));
+        let table_name =
+            table_name.unwrap_or_else(|| last_path_segment(&absolute_base_uri(base_uri)));
         let mut builder = Table::create(base_uri)
             .with_table_name(table_name)
             .with_table_type(table_type)

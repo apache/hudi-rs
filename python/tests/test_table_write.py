@@ -165,6 +165,16 @@ def test_relative_path_table_keeps_its_location_after_chdir(
     assert list(elsewhere.iterdir()) == []
 
 
+@pytest.mark.parametrize("base_uri", [".", "./", "../trips/x/.."])
+def test_create_names_the_table_after_its_resolved_directory(
+    tmp_path, monkeypatch, base_uri
+):
+    work = tmp_path / "trips"
+    work.mkdir()
+    monkeypatch.chdir(work)
+    assert HudiTable.create(base_uri, record_key="id").table_name == "trips"
+
+
 def test_create_rejects_bad_table_type(tmp_path):
     with pytest.raises(ValueError, match="invalid table_type 'parquet'"):
         HudiTable.create(str(tmp_path / "t"), record_key="id", table_type="parquet")

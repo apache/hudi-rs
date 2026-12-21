@@ -29,11 +29,16 @@ use crate::storage::error::StorageError::{InvalidPath, UrlParseError};
 ///
 /// A string that is not a URL is taken as a local directory path. A relative one is resolved
 /// against the current directory, and `.` and `..` are folded lexically without touching the
-/// file system, so `lake/t`, `./lake/t` and `../lake/t` work like an absolute path.
+/// file system, so `lake/t`, `./lake/t` and `../lake/t` work like an absolute path. Folding is
+/// lexical: `link/..` is the current directory even when `link` is a symbolic link. A string
+/// with a scheme that fails to parse, such as `s3://bucket:bad/t`, is an error, not a path.
 pub fn parse_uri(uri: &str) -> Result<Url> {
     let mut url = match Url::parse(uri) {
         Ok(url) => url,
-        Err(e) => local_directory_url(uri).ok_or(UrlParseError(e))?,
+        Err(e @ url::ParseError::RelativeUrlWithoutBase) => {
+            local_directory_url(uri).ok_or(UrlParseError(e))?
+        }
+        Err(e) => return Err(UrlParseError(e)),
     };
 
     if url.path().ends_with('/') {
@@ -171,6 +176,25 @@ mod tests {
         let url = parse_uri("/lake/x/../t").unwrap();
         assert_eq!(url.as_str(), "file:///lake/t");
         assert_eq!(parse_uri("/../lake/t").unwrap().as_str(), "file:///lake/t");
+    }
+
+    #[test]
+    fn parse_malformed_url_is_an_error_not_a_local_path() {
+        for malformed in ["s3://bucket:bad/t", "http://[::1/t"] {
+            assert!(parse_uri(malformed).is_err(), "{malformed}");
+            assert_eq!(absolute_base_uri(malformed), malformed);
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn parse_parent_dir_through_symlink_lexically() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("a/b")).unwrap();
+        std::os::unix::fs::symlink(root.join("a/b"), root.join("link")).unwrap();
+        let url = parse_uri(root.join("link/../t").to_str().unwrap()).unwrap();
+        assert_eq!(url.to_file_path().unwrap(), root.join("t"));
     }
 
     #[cfg(not(windows))]
