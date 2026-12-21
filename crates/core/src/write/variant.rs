@@ -20,7 +20,7 @@
 
 use crate::error::{CoreError, Result};
 use crate::schema::variant::contains_variant;
-use arrow_array::{ArrayRef, RecordBatch, cast::AsArray};
+use arrow_array::{Array, ArrayRef, RecordBatch, cast::AsArray};
 use arrow_schema::{DataType, Field, Schema};
 use parquet::arrow::{ArrowSchemaConverter, arrow_writer::ArrowWriterOptions};
 use parquet::basic::LogicalType;
@@ -147,8 +147,19 @@ pub(super) fn validate(field: &Field, column: &ArrayRef) -> Result<()> {
         DataType::LargeList(child) => validate(child, column.as_list::<i64>().values())?,
         DataType::FixedSizeList(child, _) => validate(child, column.as_fixed_size_list().values())?,
         DataType::Map(entries, _) => {
-            let values: ArrayRef = Arc::new(column.as_map().entries().clone());
-            validate(entries, &values)?
+            // A sliced map keeps every entry of its parent; check only those that
+            // its own non-null rows reference.
+            let map = column.as_map();
+            let offsets = map.value_offsets();
+            let rows = match map.nulls() {
+                Some(nulls) => nulls.valid_slices().collect(),
+                None => vec![(0, map.len())],
+            };
+            for (start, end) in rows {
+                let (from, to) = (offsets[start] as usize, offsets[end] as usize);
+                let visible: ArrayRef = Arc::new(map.entries().slice(from, to - from));
+                validate(entries, &visible)?;
+            }
         }
         _ => {}
     }

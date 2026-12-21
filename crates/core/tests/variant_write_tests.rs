@@ -203,6 +203,87 @@ async fn invalid_variant_is_rejected_before_fencing() {
     }
 }
 
+/// Only the entries a map's visible, non-null rows reference are validated: a
+/// zero-copy slice keeps its parent's entries, and a null row may still span some.
+#[tokio::test]
+async fn invalid_variant_outside_visible_map_rows_is_not_validated() {
+    use arrow_array::{MapArray, StringArray};
+    let invalid = StructArray::from(vec![
+        (
+            Arc::new(Field::new("metadata", DataType::Binary, false)),
+            Arc::new(BinaryArray::from_vec(vec![&[255, 255], &[255, 255]])) as ArrayRef,
+        ),
+        (
+            Arc::new(Field::new("value", DataType::Binary, false)),
+            Arc::new(BinaryArray::from_vec(vec![&[0], &[0]])) as ArrayRef,
+        ),
+    ]);
+    let variant =
+        Field::new("values", invalid.data_type().clone(), false).with_extension_type(VariantType);
+    let entries = StructArray::from(vec![
+        (
+            Arc::new(Field::new("keys", DataType::Utf8, false)),
+            Arc::new(StringArray::from(vec!["k", "k"])) as ArrayRef,
+        ),
+        (Arc::new(variant), Arc::new(invalid) as ArrayRef),
+    ]);
+    // Row 0 holds entry 0, row 1 is empty, and the null row 2 spans entry 1.
+    let map = MapArray::try_new(
+        Arc::new(Field::new("entries", entries.data_type().clone(), false)),
+        arrow_buffer::OffsetBuffer::new(vec![0, 1, 1, 2].into()),
+        entries,
+        Some(vec![true, true, false].into()),
+        false,
+    )
+    .unwrap();
+    let schema = Arc::new(arrow_schema::Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("m", map.data_type().clone(), true),
+    ]));
+    let batch = |ids: Vec<i32>, map: MapArray| {
+        RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int32Array::from(ids)), Arc::new(map)],
+        )
+        .unwrap()
+    };
+    for (rows, visible) in [
+        (batch(vec![1, 2, 3], map.clone()), true),
+        (batch(vec![2, 3], map.slice(1, 2)), false),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut table = Table::create(temp.path().to_str().unwrap())
+            .with_table_name("variants")
+            .with_record_key_fields(["id"])
+            .create()
+            .await
+            .unwrap();
+        let result = table.append([rows]).await;
+        if visible {
+            let err = result.unwrap_err();
+            assert!(err.to_string().contains("invalid Variant"), "{err}");
+            continue;
+        }
+        result.unwrap();
+        let read = table.read(&ReadOptions::new()).await.unwrap();
+        let ids = arrow::compute::concat(
+            &read
+                .iter()
+                .map(|b| b.column_by_name("id").unwrap().as_ref())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let mut ids: Vec<i32> = ids
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap()
+            .values()
+            .to_vec();
+        ids.sort();
+        assert_eq!(ids, [2, 3]);
+    }
+}
+
 #[tokio::test]
 async fn native_append_preserves_nested_variant_schema() {
     use arrow_array::{ListArray, StringArray, cast::AsArray};
