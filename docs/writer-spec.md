@@ -179,7 +179,10 @@ following Java's write client:
    checkpointed: pending writes whose heartbeats were missing or expired at
    the start, and the other open instants of the same `Table` handle, do not
    count, and as nothing is planned yet, writes completed meanwhile are not
-   checked.
+   checked, except one at the call's own instant time. A call that loses its
+   instant time to another writer that minted the same one, as two processes
+   can, fails with `WriteConflict` and leaves the heartbeat, which is named by
+   the instant time alone, to that writer.
 2. Each handle's `create_marker()` stores a direct marker for its `path()`
    before the handle writes: CREATE for create and append handles (Java
    `WriteMarkers#createLogMarkerIfNotExists` for log files), MERGE for merge

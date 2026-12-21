@@ -433,8 +433,8 @@ pub(crate) struct WriteFence {
     fences_metadata_commit: bool,
     /// For an instant of `Table::start_commit`, the pending writes its start
     /// found failed. Those, and the open instants this handle keeps, are not
-    /// another writer, and nothing is planned yet, so completed writes are
-    /// not checked. `None` for a write verb.
+    /// another writer, and nothing is planned yet, so only a write completed
+    /// at the start's own instant time is checked. `None` for a write verb.
     staged_start: Option<std::collections::HashSet<String>>,
 }
 
@@ -509,15 +509,11 @@ impl WriteFence {
         )
         .await
         {
-            if !matches!(
-                failure.error,
-                CoreError::Storage(crate::storage::error::StorageError::AlreadyExists(..))
-            ) {
+            let Some(conflict) = same_instant_time_conflict(instant, &failure.error) else {
                 return Err(failure.error);
-            }
-            // Another writer minted the same instant time and stored a fencing
-            // file first. The heartbeat, named by the instant time alone, is
-            // its heartbeat too; only the files this write stored are its own.
+            };
+            // The heartbeat, named by the instant time alone, is the other
+            // writer's too; only the files this write stored are its own.
             if started {
                 self.heartbeats.release(instant);
             }
@@ -530,11 +526,7 @@ impl WriteFence {
                     "removing the fencing files of refused instant {instant} failed: {error}"
                 );
             }
-            return Err(CoreError::WriteConflict(format!(
-                "instant {instant} was not committed because another writer started an \
-                 instant at the same time ({}); the table takes one writer at a time",
-                failure.error
-            )));
+            return Err(conflict);
         }
         drop(critical_section);
         self.refuse_other_writer(instant, action, started).await
@@ -615,16 +607,17 @@ impl WriteFence {
                 }));
             }
         }
-        if self.staged_start.is_some() {
-            return Ok(None);
-        }
+        let unplanned = |timestamp: &String| match self.staged_start {
+            Some(_) => timestamp == instant,
+            None => !self.planned_from.contains(timestamp),
+        };
         Ok(listing
             .completed
             .iter()
             .find(|(timestamp, action)| {
                 is_write(action)
                     && !(self.commit_is_compaction && action == "commit")
-                    && !self.planned_from.contains(timestamp)
+                    && unplanned(timestamp)
             })
             .map(|(timestamp, action)| OtherWriter {
                 description: format!(
@@ -641,6 +634,22 @@ impl WriteFence {
         }
         delete_fencing_files(self.storage.as_ref(), &self.timeline_dir, instant, action).await
     }
+}
+
+/// The refusal of a write that lost a fencing file of `instant` to another
+/// writer that minted the same instant time, as two processes can, or `None`
+/// when `error` is not that.
+pub(crate) fn same_instant_time_conflict(instant: &str, error: &CoreError) -> Option<CoreError> {
+    matches!(
+        error,
+        CoreError::Storage(crate::storage::error::StorageError::AlreadyExists(..))
+    )
+    .then(|| {
+        CoreError::WriteConflict(format!(
+            "instant {instant} was not committed because another writer started an instant \
+             at the same time ({error}); the table takes one writer at a time"
+        ))
+    })
 }
 
 /// Another writer [`WriteFence::find_other_writer`] found.

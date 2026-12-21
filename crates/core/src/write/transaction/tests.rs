@@ -4771,6 +4771,161 @@ async fn test_start_commit_refuses_a_writer_found_after_fencing() {
     assert_eq!(heartbeat_files(dir.path()), [other_instant.as_str()]);
 }
 
+/// Starts an instant on a new table in `dir`, and a start of `operation` in
+/// another process that mints the same instant time, as two processes can
+/// within one millisecond: both list the timeline before either fences, and
+/// the other start waits before its requested file until `go` is sent.
+async fn same_instant_time_starts(
+    dir: &Path,
+    operation: WriteOperationType,
+) -> (
+    Table,
+    String,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<crate::Result<String>>,
+) {
+    use crate::storage::fault::SameInstantTimeStore;
+    let is_requested = |path: &object_store::path::Path| {
+        path.as_ref().contains("/.hoodie/timeline/") && path.as_ref().ends_with(".requested")
+    };
+    let mut table = create_table(dir, false).await;
+    let instant_time = Arc::new(std::sync::Mutex::new(None::<String>));
+    let mut other = other_process(dir).await;
+    let store = SameInstantTimeStore::new(
+        other.file_system_view.storage.object_store.clone(),
+        instant_time.clone(),
+    );
+    set_store(&mut other, store);
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+    let (go_tx, go_rx) = tokio::sync::oneshot::channel::<()>();
+    let store = BeforeRequestStore::before_put(
+        other.file_system_view.storage.object_store.clone(),
+        is_requested,
+        Box::pin(async move {
+            ready_tx.send(()).unwrap();
+            go_rx.await.unwrap();
+        }),
+    );
+    set_store(&mut other, store);
+    let other_task = Arc::new(std::sync::Mutex::new(None));
+    let task_slot = other_task.clone();
+    let recorded = instant_time.clone();
+    let store = BeforeRequestStore::before_put(
+        table.file_system_view.storage.object_store.clone(),
+        move |path| {
+            let matched = is_requested(path);
+            if matched {
+                let name = path.as_ref().rsplit('/').next().unwrap();
+                *recorded.lock().unwrap() =
+                    Some(name.chars().take_while(char::is_ascii_digit).collect());
+            }
+            matched
+        },
+        Box::pin(async move {
+            *task_slot.lock().unwrap() = Some(tokio::spawn(async move {
+                let mut other = other;
+                other.start_commit(operation).await
+            }));
+            ready_rx.await.unwrap();
+        }),
+    );
+    set_store(&mut table, store);
+    let instant = table
+        .start_commit(WriteOperationType::Upsert)
+        .await
+        .unwrap();
+    assert_eq!(
+        instant_time.lock().unwrap().as_deref(),
+        Some(instant.as_str())
+    );
+    let other_task = other_task.lock().unwrap().take().unwrap();
+    (table, instant, go_tx, other_task)
+}
+
+/// A start that mints the instant time of an instant another start keeps
+/// open is refused and leaves the heartbeat, which is the open instant's too:
+/// it loses the requested file to a start of the same action, and finds a
+/// start of another action when it lists the timeline. A start that comes
+/// next is refused while the instant is open, and succeeds once it is rolled
+/// back.
+#[tokio::test]
+async fn test_start_commit_same_instant_time_keeps_the_open_instants_heartbeat() {
+    for operation in [
+        WriteOperationType::Upsert,
+        WriteOperationType::InsertOverwrite,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut table, instant, go, lost) = same_instant_time_starts(dir.path(), operation).await;
+        go.send(()).unwrap();
+        let error = lost.await.unwrap().unwrap_err();
+
+        let next = other_process(dir.path())
+            .await
+            .start_commit(WriteOperationType::Upsert)
+            .await;
+        let next_error = next.expect_err(&format!(
+            "{operation:?}: the next start took the open instant for a failed write"
+        ));
+        assert!(
+            matches!(&next_error, CoreError::WriteConflict(message) if message.contains(&instant)),
+            "{operation:?}: {next_error}"
+        );
+        assert!(
+            matches!(&error, CoreError::WriteConflict(message) if message.contains("same")),
+            "{operation:?}: {error}"
+        );
+        assert_eq!(
+            heartbeat_files(dir.path()),
+            [instant.as_str()],
+            "{operation:?}"
+        );
+        assert_eq!(
+            table.pending_commits().await.unwrap(),
+            [instant.as_str()],
+            "{operation:?}"
+        );
+
+        assert!(table.rollback(&instant).await.unwrap());
+        other_process(dir.path())
+            .await
+            .start_commit(operation)
+            .await
+            .unwrap();
+    }
+}
+
+/// A start whose instant time another write completed under before the start
+/// fenced it is refused: the timeline lists no pending instant at a completed
+/// instant's time, so the start's own instant would never be seen.
+#[tokio::test]
+async fn test_start_commit_refuses_the_instant_time_of_a_completed_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut table, instant, go, lost) =
+        same_instant_time_starts(dir.path(), WriteOperationType::InsertOverwrite).await;
+    let status = stage(&table, &instant, "sf", "group-0", &[("a", 1)]).await;
+    table
+        .commit(&instant, vec![status], &schema(), &CommitOptions::default())
+        .await
+        .unwrap();
+    go.send(()).unwrap();
+    let error = lost
+        .await
+        .unwrap()
+        .expect_err("a start at a completed write's instant time");
+    assert!(
+        matches!(&error, CoreError::WriteConflict(message) if message.contains("completed")),
+        "{error}"
+    );
+    let replace_files: Vec<String> = std::fs::read_dir(dir.path().join(".hoodie/timeline"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains("replacecommit"))
+        .collect();
+    assert_eq!(replace_files, Vec::<String>::new());
+    assert_eq!(heartbeat_files(dir.path()), Vec::<String>::new());
+    assert_eq!(rows(dir.path()).await, expected(&[("a", 1)]));
+}
+
 /// A failed write found pending at the start, here another process's instant
 /// whose heartbeat expired, is neither rolled back nor taken for another
 /// writer: the start succeeds and leaves it for a write verb or a rollback.

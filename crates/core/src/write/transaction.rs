@@ -166,7 +166,9 @@ fn ensure_indexes_from_base_files_only(table: &Table, commits: &str) -> Result<(
 /// before it recommits the ones it checkpointed: pending writes whose
 /// heartbeats were missing or expired at the start, and the other open
 /// instants of this handle, are not another writer. Nothing is planned yet,
-/// so writes completed meanwhile are not checked.
+/// so only a write completed at the start's own instant time is checked. A
+/// start that loses its instant time to another writer leaves the heartbeat,
+/// named by the instant time alone, to that writer.
 pub(crate) async fn start_commit(table: &Table, operation: WriteOperationType) -> Result<String> {
     ensure_supported(table)?;
     let action = operation.commit_action_type(table.is_mor());
@@ -188,7 +190,7 @@ pub(crate) async fn start_commit(table: &Table, operation: WriteOperationType) -
         heartbeats: &table.heartbeats,
         instant: Some(instant.clone()),
     };
-    table
+    let heartbeat_started = table
         .heartbeats
         .start(storage.clone(), &instant, settings, None)
         .await?;
@@ -204,12 +206,24 @@ pub(crate) async fn start_commit(table: &Table, operation: WriteOperationType) -
     {
         Ok(()) => {
             drop(locked);
-            fence.refuse_other_writer(&instant, action, false).await
+            fence
+                .refuse_other_writer(&instant, action, heartbeat_started)
+                .await
         }
-        error => error,
+        Err(error) => match super::same_instant_time_conflict(&instant, &error) {
+            Some(conflict) => {
+                if heartbeat_started {
+                    table.heartbeats.release(&instant);
+                }
+                Err(conflict)
+            }
+            None => Err(error),
+        },
     };
     started.instant = None;
     if let Err(error) = fenced {
+        // Does nothing for a heartbeat left to another writer, which is no
+        // longer this handle's.
         table.heartbeats.stop(&instant).await;
         return Err(error);
     }
