@@ -18,7 +18,7 @@
  */
 
 //! Object stores that fail chosen puts, deletes or multipart uploads, act
-//! before a put or LIST, or truncate a file under a read.
+//! before a put, GET or LIST, or truncate a file under a read.
 //!
 //! Test-only. It models the ambiguous outcomes of a cloud PUT: the request
 //! times out after the object landed, or a retried `If-None-Match` request

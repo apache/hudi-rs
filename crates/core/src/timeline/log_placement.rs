@@ -195,37 +195,10 @@ impl LogPlacementReader {
             ))) => return Ok(None),
             Err(error) => return Err(error),
         };
-        let mut operations: HashMap<(String, String), CompactedSlice> = HashMap::new();
-        for operation in CompactionPlan::from_avro_bytes(&bytes)?
-            .operations
-            .unwrap_or_default()
-        {
-            let Some(file_id) = operation.file_id else {
-                continue;
-            };
-            let log_files = operation
-                .delta_file_paths
-                .unwrap_or_default()
-                .iter()
-                .map(|path| path.rsplit('/').next().unwrap_or(path).to_string())
-                .collect();
-            operations.insert(
-                (operation.partition_path.unwrap_or_default(), file_id),
-                CompactedSlice {
-                    base_instant: operation.base_instant_time,
-                    log_files,
-                },
-            );
-        }
-        Ok(Some(
-            file_groups
-                .iter()
-                .map(|file_group| match operations.remove(file_group) {
-                    Some(compacted) => PlanEntry::Compacted(Arc::new(compacted)),
-                    None => PlanEntry::NoOperation,
-                })
-                .collect(),
-        ))
+        Ok(Some(plan_entries(
+            CompactionPlan::from_avro_bytes(&bytes)?,
+            file_groups,
+        )))
     }
 
     /// The completion times of the archived instants requested at `requested`,
@@ -258,6 +231,37 @@ impl LogPlacementReader {
             .map(|instant| (instant.clone(), cache.get(instant).cloned().flatten()))
             .collect())
     }
+}
+
+/// What `plan` says about each of `file_groups`, by partition and file id, in
+/// order.
+fn plan_entries(plan: CompactionPlan, file_groups: &[(String, String)]) -> Vec<PlanEntry> {
+    let mut operations: HashMap<(String, String), CompactedSlice> = HashMap::new();
+    for operation in plan.operations.unwrap_or_default() {
+        let Some(file_id) = operation.file_id else {
+            continue;
+        };
+        let log_files = operation
+            .delta_file_paths
+            .unwrap_or_default()
+            .iter()
+            .map(|path| path.rsplit('/').next().unwrap_or(path).to_string())
+            .collect();
+        operations.insert(
+            (operation.partition_path.unwrap_or_default(), file_id),
+            CompactedSlice {
+                base_instant: operation.base_instant_time,
+                log_files,
+            },
+        );
+    }
+    file_groups
+        .iter()
+        .map(|file_group| match operations.remove(file_group) {
+            Some(compacted) => PlanEntry::Compacted(Arc::new(compacted)),
+            None => PlanEntry::NoOperation,
+        })
+        .collect()
 }
 
 /// What the compaction plans of the slices after a log file say about it.
@@ -349,6 +353,56 @@ mod tests {
         (instant(millis), PARTITION.to_string(), FILE_ID.to_string())
     }
 
+    /// A plan's operations are told apart by partition and file id, as the
+    /// file groups of a bucket index share file ids across partitions.
+    #[test]
+    fn test_plan_entries_by_partition_and_file_id() {
+        use crate::metadata::compaction::CompactionOperation;
+        let operation = |partition: &str, base: u32, log_files: &[u32]| CompactionOperation {
+            base_instant_time: Some(instant(base)),
+            delta_file_paths: Some(
+                log_files
+                    .iter()
+                    .map(|millis| format!("{partition}/{}", log_file(*millis).file_name()))
+                    .collect(),
+            ),
+            file_id: Some(FILE_ID.to_string()),
+            partition_path: Some(partition.to_string()),
+            ..Default::default()
+        };
+        let plan = CompactionPlan {
+            operations: Some(vec![
+                operation("city=ny", 300, &[]),
+                operation(PARTITION, 100, &[200]),
+            ]),
+            ..Default::default()
+        };
+        let file_group = |partition: &str| (partition.to_string(), FILE_ID.to_string());
+        let entries = plan_entries(
+            plan,
+            &[
+                file_group(PARTITION),
+                file_group("city=ny"),
+                file_group("city=la"),
+            ],
+        );
+        let compacted = |entry: &PlanEntry| match entry {
+            PlanEntry::Compacted(compacted) => {
+                let mut log_files: Vec<String> = compacted.log_files.iter().cloned().collect();
+                log_files.sort();
+                Some((compacted.base_instant.clone().unwrap(), log_files))
+            }
+            _ => None,
+        };
+        assert_eq!(
+            compacted(&entries[0]),
+            Some((instant(100), vec![log_file(200).file_name()])),
+            "log file paths are kept by name"
+        );
+        assert_eq!(compacted(&entries[1]), Some((instant(300), vec![])));
+        assert!(matches!(entries[2], PlanEntry::NoOperation));
+    }
+
     /// The plans of the slices after an archived log file at 200, in a file
     /// group with base files at 100, 300 and 500, decide its slice only while
     /// each compacted the slice the walk is at and names the file group.
@@ -372,6 +426,17 @@ mod tests {
         let both = [300, 500];
 
         assert_eq!(verdict(vec![], &both), PlanVerdict::Read(key(300)));
+        let same_file_id_elsewhere = HashMap::from([(
+            (instant(300), "city=ny".to_string(), FILE_ID.to_string()),
+            compacted(100, &[200]),
+        )]);
+        assert_eq!(
+            slice_by_compaction_plans(&file_group, &log_file(200), &same_file_id_elsewhere, |_| {
+                true
+            }),
+            PlanVerdict::Read(key(300)),
+            "another partition's file group of the same id"
+        );
         assert_eq!(
             verdict(vec![(300, compacted(100, &[200]))], &both),
             PlanVerdict::Slice(None),

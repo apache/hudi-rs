@@ -1737,7 +1737,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         table_with_archived_compaction(dir.path()).await;
         let history = dir.path().join(".hoodie/timeline/history");
+        let latest = std::fs::read_to_string(history.join("_version_")).unwrap();
         std::fs::remove_file(history.join("_version_")).unwrap();
+        // Only the latest manifest names D's history file.
+        for version in 1..latest.trim().parse::<i64>().unwrap() {
+            std::fs::write(
+                history.join(format!("manifest_{version}")),
+                r#"{"files":[]}"#,
+            )
+            .unwrap();
+        }
         let table = Table::new(dir.path().to_str().unwrap()).await.unwrap();
         assert_eq!(
             data_only(&snapshot(&table).await),

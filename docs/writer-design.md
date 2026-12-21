@@ -207,10 +207,10 @@ the same rule admits MDT base files whose instant the MDT timeline has
 archived. Slice planning on layout 2 reads it only to place the log file of an
 archived delta commit that a later base slice follows, when the plans of the
 active compactions after it cannot: it then reads the completion times of those
-instants from the history files whose range holds them. The MDT's own timeline is *not* archived yet. Java's archiver also
-holds data archival behind the latest MDT compaction; this one does not, since
-an archived instant's MDT log blocks stay readable through its active MDT
-deltacommit (§3.3).
+instants from the history files whose range holds them. The MDT's own
+timeline is *not* archived yet. Java's archiver also holds data archival behind
+the latest MDT compaction; this one does not, since an archived instant's MDT
+log blocks stay readable through its active MDT deltacommit (§3.3).
 
 ## 4. Writing data
 

@@ -578,6 +578,59 @@ mod lifecycle_tests {
             .sum();
         assert_eq!(rows, 12);
     }
+
+    /// Archival that finds `_version_` missing, as a Java archiver leaves it
+    /// between deleting and writing it again, continues from the latest
+    /// manifest: the next one keeps every history file and adds its own.
+    #[tokio::test]
+    async fn test_archival_without_version_file_continues_from_the_latest_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut table = Table::create(dir.path().to_str().unwrap())
+            .with_table_name("t")
+            .with_record_key_fields(["id"])
+            .with_option("hoodie.keep.min.commits", "2")
+            .with_option("hoodie.keep.max.commits", "3")
+            .create()
+            .await
+            .unwrap();
+        let history = dir.path().join(".hoodie/timeline/history");
+        let version = || {
+            std::fs::read_to_string(history.join("_version_"))
+                .ok()
+                .map(|v| v.trim().parse::<i64>().unwrap())
+        };
+        let files = |version: i64| -> Vec<String> {
+            let manifest: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(history.join(format!("manifest_{version}"))).unwrap(),
+            )
+            .unwrap();
+            manifest["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|entry| entry["fileName"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let mut i = 0;
+        while version().is_none_or(|v| v < 2) {
+            assert!(i < 20, "archival must publish twice");
+            table.append([batch(&format!("k{i}"), i)]).await.unwrap();
+            i += 1;
+        }
+        let published = version().unwrap();
+        let earlier = files(published);
+        std::fs::remove_file(history.join("_version_")).unwrap();
+
+        while version().is_none() {
+            assert!(i < 40, "archival must publish again");
+            table.append([batch(&format!("k{i}"), i)]).await.unwrap();
+            i += 1;
+        }
+        assert_eq!(version(), Some(published + 1));
+        let next = files(published + 1);
+        assert_eq!(next.len(), earlier.len() + 1, "{next:?}");
+        assert!(earlier.iter().all(|file| next.contains(file)), "{next:?}");
+    }
 }
 
 #[cfg(test)]

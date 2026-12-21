@@ -163,28 +163,25 @@ pub(crate) fn lsm_instant_schema() -> Arc<Schema> {
 /// The version `_version_` names, 0 when nothing has been published.
 ///
 /// Java's archiver publishes a version by deleting `_version_` and writing it
-/// again, so a missing one falls back to the latest `manifest_N` listed, as
-/// Java's `LSMTimeline.latestSnapshotVersion` does.
+/// again, so a `_version_` that cannot be read or parsed falls back to the
+/// latest `manifest_N` listed, as Java's `LSMTimeline.latestSnapshotVersion`
+/// does.
 async fn read_version(storage: &Storage, history_dir: &str) -> Result<i64> {
-    match storage
+    let named = storage
         .get_file_data(&format!("{history_dir}/_version_"))
         .await
-    {
-        Ok(bytes) => String::from_utf8_lossy(&bytes)
-            .trim()
-            .parse()
-            .map_err(|e| CoreError::Timeline(format!("invalid LSM _version_: {e}"))),
-        Err(crate::storage::error::StorageError::ObjectStoreError(
-            object_store::Error::NotFound { .. },
-        )) => Ok(storage
-            .list_files(Some(history_dir))
-            .await?
-            .iter()
-            .filter_map(|file| file.name.strip_prefix("manifest_")?.parse().ok())
-            .max()
-            .unwrap_or(0)),
-        Err(error) => Err(error.into()),
+        .ok()
+        .and_then(|bytes| String::from_utf8_lossy(&bytes).trim().parse().ok());
+    if let Some(version) = named {
+        return Ok(version);
     }
+    Ok(storage
+        .list_files(Some(history_dir))
+        .await?
+        .iter()
+        .filter_map(|file| file.name.strip_prefix("manifest_")?.parse().ok())
+        .max()
+        .unwrap_or(0))
 }
 
 async fn read_manifest_at(
@@ -493,15 +490,49 @@ mod tests {
             "no history reads as none"
         );
 
+        assert_eq!(
+            read_archived_completion_times(&storage, HISTORY, &instants(&["20260101000000200"]))
+                .await
+                .unwrap(),
+            HashMap::from([(
+                "20260101000000200".to_string(),
+                "20260101000000200".to_string()
+            )]),
+            "only the instants asked for"
+        );
+
         std::fs::remove_file(dir.path().join(HISTORY).join(B)).unwrap();
         assert_eq!(
-            read_archived_completion_times(&storage, HISTORY, &instants(&["20260101000000100"]))
-                .await
-                .unwrap()
-                .len(),
+            read_archived_completion_times(
+                &storage,
+                HISTORY,
+                &instants(&["20260101000000100", "20260101000000400"])
+            )
+            .await
+            .unwrap()
+            .len(),
             1,
-            "a file whose range holds no instant asked for is not read"
+            "a file whose range holds no instant asked for is not read, though it lies between them"
         );
+    }
+
+    /// A `_version_` that is missing or does not parse, as a Java archiver can
+    /// leave it while it publishes, reads as the highest `manifest_N` listed.
+    #[tokio::test]
+    async fn test_read_manifest_without_a_readable_version_takes_the_latest_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = history_file(&[("20260101000000100", None)]);
+        for version in [1, 2, 10] {
+            publish(dir.path(), version, &[(A, a.clone())], &[A]);
+        }
+        let storage = storage_over(dir.path(), Arc::new(LocalFileSystem::new()));
+        let version_file = dir.path().join(HISTORY).join("_version_");
+        std::fs::write(&version_file, "2").unwrap();
+        assert_eq!(read_manifest(&storage, HISTORY).await.unwrap().0, 2);
+        std::fs::write(&version_file, "not a version").unwrap();
+        assert_eq!(read_manifest(&storage, HISTORY).await.unwrap().0, 10);
+        std::fs::remove_file(&version_file).unwrap();
+        assert_eq!(read_manifest(&storage, HISTORY).await.unwrap().0, 10);
     }
 
     /// A manifest or file the current version names that another writer
