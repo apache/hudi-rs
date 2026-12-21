@@ -1032,6 +1032,15 @@ impl Table {
     /// Uses the table index (RLI when enabled, otherwise SimpleIndex) to locate
     /// affected file groups. The input must contain at least one key. Unknown keys
     /// succeed without creating a commit and report zero deletes.
+    ///
+    /// The index is the source of truth for where a key lives. A single-writer
+    /// table keeps it in step with the data: every write updates the index in the
+    /// same commit as the data it names, so a key resolves to the file group that
+    /// holds it. `num_deletes` is counted against that location — one tombstone
+    /// per key on merge-on-read, the rewritten rows on copy-on-write — so it
+    /// equals the rows a later scan removes while the index is accurate. It is a
+    /// contract with a trustworthy index, not a guarantee of the rows a later
+    /// scan will return.
     pub async fn delete_keys(
         &mut self,
         keys: impl IntoIterator<Item = crate::index::HoodieKey>,
