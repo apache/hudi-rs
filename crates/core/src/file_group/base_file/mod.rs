@@ -17,7 +17,9 @@
  * under the License.
  */
 pub mod hfile;
+#[cfg(feature = "lance")]
 pub mod lance;
+#[cfg(feature = "lance")]
 mod lance_object_store;
 pub mod parquet;
 pub mod reader;
