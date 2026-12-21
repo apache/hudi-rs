@@ -40,14 +40,14 @@ pub use log_block::{BlockMetadataKey, BlockType};
 /// - For v6 tables: base commit timestamp (matches the base file's commit timestamp).
 /// - For v8+ tables: request instant timestamp of the deltacommit.
 ///
-/// The `completion_timestamp` field is used to determine the correct ordering and
-/// file slice association:
+/// The `completion_timestamp` field is used for file slice association on v8+ tables:
 /// - For v6 tables: This is always `None` (v6 does not track completion timestamps).
-/// - For v8+ tables: Set from the timeline when the commit is completed.
-///   If `None`, the commit is still pending and the file should not be included in queries.
+/// - For v8+ tables: Set from the active timeline when the commit is completed;
+///   `None` if the commit is pending or has been archived.
 ///
-/// Ordering is based on `completion_timestamp` (if available), falling back to `timestamp`
-/// for uncommitted files. Completed files are ordered before uncommitted ones.
+/// Ordering uses `timestamp`, then `version`, then `write_token` (with `extension`
+/// and `file_id` as tie-breakers), ignoring `completion_timestamp` so archived
+/// deltacommit logs sort in instant order alongside active ones.
 #[derive(Clone, Debug)]
 pub struct LogFile {
     pub file_id: String,
@@ -56,7 +56,8 @@ pub struct LogFile {
     /// The completion timestamp of the commit that wrote this log file.
     ///
     /// For v6 tables: This is always `None` (v6 does not track completion timestamps).
-    /// For v8+ tables: Set from the timeline; `None` if commit is pending.
+    /// For v8+ tables: Set from the active timeline; `None` if the commit is pending
+    /// or archived.
     pub completion_timestamp: Option<String>,
     pub extension: String,
     /// Log file version number. Starts at 1 and increments when the log file rolls over
@@ -149,7 +150,10 @@ impl LogFile {
         )
     }
 
-    /// Returns true if this log file has a completion timestamp (i.e., the commit is completed).
+    /// Returns true if `completion_timestamp` has been populated from the active timeline.
+    ///
+    /// This is `false` for v6 tables and for commits that are pending or archived;
+    /// check [`CompletionTimeView::is_committed`] for commit visibility.
     #[inline]
     pub fn is_completed(&self) -> bool {
         self.completion_timestamp.is_some()
@@ -161,7 +165,7 @@ impl LogFile {
     /// (request time) and sets `completion_timestamp` if found.
     ///
     /// For v6 tables, the view returns `None` and this is a no-op.
-    /// For v8+ tables, this sets the completion timestamp for completed commits.
+    /// For v8+ tables, this sets the completion timestamp for completed commits on the active timeline.
     pub fn set_completion_time<V: CompletionTimeView>(&mut self, view: &V) {
         self.completion_timestamp = view
             .get_completion_time(&self.timestamp)
@@ -235,7 +239,7 @@ impl Display for LogFile {
 
 impl PartialEq for LogFile {
     fn eq(&self, other: &Self) -> bool {
-        self.file_name() == other.file_name()
+        self.cmp(other) == Ordering::Equal
     }
 }
 
@@ -249,35 +253,13 @@ impl PartialOrd for LogFile {
 
 impl Ord for LogFile {
     fn cmp(&self, other: &Self) -> Ordering {
-        // For ordering, use completion_timestamp when available.
-        // Files with completion_timestamp are considered earlier than those without.
-        // If both have completion_timestamp, compare by completion_timestamp.
-        // If both lack completion_timestamp, compare by request timestamp.
         // TODO support `.cdc` suffix
-        match (&self.completion_timestamp, &other.completion_timestamp) {
-            (Some(ct1), Some(ct2)) => {
-                // Both completed: compare by completion timestamp, then version, then write_token
-                ct1.cmp(ct2)
-                    .then(self.version.cmp(&other.version))
-                    .then(self.write_token.cmp(&other.write_token))
-            }
-            (Some(_), None) => {
-                // Self is completed, other is pending: self comes first
-                Ordering::Less
-            }
-            (None, Some(_)) => {
-                // Self is pending, other is completed: other comes first
-                Ordering::Greater
-            }
-            (None, None) => {
-                // Both pending or both v6 (no completion_timestamp set yet):
-                // compare by request timestamp for deterministic ordering
-                self.timestamp
-                    .cmp(&other.timestamp)
-                    .then(self.version.cmp(&other.version))
-                    .then(self.write_token.cmp(&other.write_token))
-            }
-        }
+        self.timestamp
+            .cmp(&other.timestamp)
+            .then_with(|| self.version.cmp(&other.version))
+            .then_with(|| self.write_token.cmp(&other.write_token))
+            .then_with(|| self.extension.cmp(&other.extension))
+            .then_with(|| self.file_id.cmp(&other.file_id))
     }
 }
 
@@ -370,8 +352,7 @@ mod tests {
 
     #[test]
     fn test_log_file_ordering_no_completion_timestamp() {
-        // When no completion_timestamp is set, ordering falls back to request timestamp
-        // This simulates v6 table behavior or uncommitted files in v8+ tables
+        // Verify timestamp -> version -> write_token ordering and integer version comparison.
         let log1 = LogFile {
             file_id: "ee2ace10-7667-40f5-9848-0a144b5ea064-0".to_string(),
             timestamp: "20250113230302428".to_string(),
@@ -453,9 +434,32 @@ mod tests {
     }
 
     #[test]
-    fn test_log_file_ordering_by_completion_time() {
-        // Log file with earlier completion timestamp
-        let log1 = LogFile {
+    fn test_log_file_ordering_ignores_completion_time() {
+        // Archived deltacommit log (no completion timestamp on active timeline,
+        // earliest request instant)
+        let archived = LogFile {
+            file_id: "file-0".to_string(),
+            timestamp: "20250113230300000".to_string(),
+            completion_timestamp: None,
+            extension: "log".to_string(),
+            version: 1,
+            write_token: "0-188-387".to_string(),
+            file_metadata: None,
+        };
+
+        // Active log with earlier request time but later completion time
+        let active_earlier_request = LogFile {
+            file_id: "file-0".to_string(),
+            timestamp: "20250113230301000".to_string(),
+            completion_timestamp: Some("20250113230320000".to_string()),
+            extension: "log".to_string(),
+            version: 1,
+            write_token: "0-188-387".to_string(),
+            file_metadata: None,
+        };
+
+        // Active log with later request time but earlier completion time
+        let active_later_request = LogFile {
             file_id: "file-0".to_string(),
             timestamp: "20250113230302428".to_string(),
             completion_timestamp: Some("20250113230310000".to_string()),
@@ -465,46 +469,107 @@ mod tests {
             file_metadata: None,
         };
 
-        // Log file with later completion timestamp (but earlier request timestamp)
-        let log2 = LogFile {
-            file_id: "file-0".to_string(),
-            timestamp: "20250113230300000".to_string(), // Earlier request time
-            completion_timestamp: Some("20250113230320000".to_string()), // Later completion time
-            extension: "log".to_string(),
-            version: 1,
-            write_token: "0-188-387".to_string(),
-            file_metadata: None,
-        };
+        assert!(archived < active_earlier_request);
+        assert!(archived < active_later_request);
+        assert!(active_earlier_request < active_later_request);
 
-        // Uncommitted log file (no completion timestamp)
-        let log3 = LogFile {
+        let mut logs = vec![
+            active_later_request.clone(),
+            archived.clone(),
+            active_earlier_request.clone(),
+        ];
+        logs.sort();
+        assert_eq!(
+            logs,
+            vec![
+                archived.clone(),
+                active_earlier_request.clone(),
+                active_later_request.clone(),
+            ]
+        );
+
+        let set: std::collections::BTreeSet<LogFile> =
+            [active_later_request, archived, active_earlier_request]
+                .into_iter()
+                .collect();
+        assert_eq!(set.into_iter().collect::<Vec<_>>(), logs);
+    }
+
+    #[test]
+    fn test_log_file_ord_eq_consistency_and_total_order() {
+        let base = LogFile {
             file_id: "file-0".to_string(),
-            timestamp: "20250113230305000".to_string(),
+            timestamp: "20250113230300000".to_string(),
             completion_timestamp: None,
             extension: "log".to_string(),
             version: 1,
             write_token: "0-188-387".to_string(),
             file_metadata: None,
         };
+        let same_with_completion = LogFile {
+            completion_timestamp: Some("20250113230310000".to_string()),
+            ..base.clone()
+        };
+        assert_eq!(base, same_with_completion);
+        assert_eq!(base.cmp(&same_with_completion), Ordering::Equal);
+        let mut set = std::collections::BTreeSet::from([base.clone()]);
+        assert!(set.contains(&same_with_completion));
+        assert!(!set.insert(same_with_completion.clone()));
 
-        // Test ordering: completed files come before uncommitted, ordered by completion time
-        assert!(
-            log1 < log2,
-            "log1 should be before log2 (earlier completion)"
-        );
-        assert!(
-            log1 < log3,
-            "completed log1 should be before uncommitted log3"
-        );
-        assert!(
-            log2 < log3,
-            "completed log2 should be before uncommitted log3"
-        );
+        let diff_file_id = LogFile {
+            file_id: "file-1".to_string(),
+            ..base.clone()
+        };
+        let diff_extension = LogFile {
+            extension: "log2".to_string(),
+            ..base.clone()
+        };
+        let diff_token = LogFile {
+            write_token: "1-188-387".to_string(),
+            ..base.clone()
+        };
+        let diff_version = LogFile {
+            version: 2,
+            ..base.clone()
+        };
+        let diff_timestamp = LogFile {
+            timestamp: "20250113230301000".to_string(),
+            completion_timestamp: Some("20250113230305000".to_string()),
+            ..base.clone()
+        };
 
-        // Test sorting
-        let mut logs = vec![log3.clone(), log1.clone(), log2.clone()];
-        logs.sort();
-        assert_eq!(logs, vec![log1, log2, log3]);
+        assert!(base < diff_file_id);
+        assert!(base < diff_extension);
+        assert!(diff_file_id < diff_extension);
+        assert!(diff_extension < diff_token);
+        assert!(diff_token < diff_version);
+        assert!(diff_version < diff_timestamp);
+
+        let samples = [
+            base,
+            same_with_completion,
+            diff_file_id,
+            diff_extension,
+            diff_token,
+            diff_version,
+            diff_timestamp,
+        ];
+        let deduped: std::collections::BTreeSet<LogFile> = samples.iter().cloned().collect();
+        assert_eq!(deduped.len(), 6);
+
+        for a in &samples {
+            assert_eq!(a.cmp(a), Ordering::Equal);
+            for b in &samples {
+                assert_eq!(a == b, a.file_name() == b.file_name());
+                assert_eq!(a == b, a.cmp(b) == Ordering::Equal);
+                assert_eq!(a.cmp(b), b.cmp(a).reverse());
+                for c in &samples {
+                    if a <= b && b <= c {
+                        assert!(a <= c);
+                    }
+                }
+            }
+        }
     }
 }
 
