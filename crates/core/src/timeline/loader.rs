@@ -679,8 +679,6 @@ mod tests {
     /// file format.
     #[tokio::test]
     async fn test_archived_instants_are_enumerated_from_the_archive_folder() {
-        use crate::timeline::selector::TimelineSelector;
-
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path();
         std::fs::create_dir_all(base.join(".hoodie/archived")).unwrap();
@@ -689,10 +687,26 @@ mod tests {
         std::fs::write(base.join(".hoodie/archived/20240101000000000.commit"), "{}").unwrap();
         std::fs::write(base.join(".hoodie/20240301000000000.commit"), "{}").unwrap();
 
-        let configs = Arc::new(HudiConfigs::new([(
-            HudiTableConfig::BasePath.as_ref().to_string(),
-            format!("file://{}", base.display()),
-        )]));
+        // The crate's default and Java's `archived`, which every version-6
+        // `hoodie.properties` carries, name the same folder.
+        for folder in [None, Some("archived")] {
+            let mut options = vec![(
+                HudiTableConfig::BasePath.as_ref().to_string(),
+                format!("file://{}", base.display()),
+            )];
+            if let Some(folder) = folder {
+                options.push((
+                    HudiTableConfig::ArchiveLogFolder.as_ref().to_string(),
+                    folder.to_string(),
+                ));
+            }
+            assert_archived_instants_enumerated(Arc::new(HudiConfigs::new(options)), folder).await;
+        }
+    }
+
+    async fn assert_archived_instants_enumerated(configs: Arc<HudiConfigs>, folder: Option<&str>) {
+        use crate::timeline::selector::TimelineSelector;
+
         let storage = Storage::new(Arc::new(HashMap::new()), configs.clone()).unwrap();
 
         // A window covering both instants, so exclusion cannot be an artifact of
@@ -717,7 +731,7 @@ mod tests {
         assert_eq!(
             timestamps,
             vec!["20240101000000000"],
-            "the archived loader must return the archived instant and only that"
+            "the archived loader must return the archived instant and only that ({folder:?})"
         );
 
         // An ACTIVE loader has no archived part and must return nothing, which is
