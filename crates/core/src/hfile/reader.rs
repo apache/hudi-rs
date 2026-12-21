@@ -2020,6 +2020,29 @@ mod tests {
         assert!(err.to_string().contains("overlaps"), "{err}");
     }
 
+    /// Each index level is checked against the file: an entry must end within it
+    /// and start after the entry before it ends, gaps allowed.
+    #[test]
+    fn test_check_index_level_bounds_and_order() {
+        let bytes = read_test_hfile("hudi_1_0_hbase_2_4_9_16KB_NONE_5000.hfile");
+        let len = bytes.len() as u32;
+        let reader = HFileReader::new(bytes).unwrap();
+        let entry = |offset: u64, size: u32| {
+            BlockIndexEntry::new(Key::from_bytes(vec![0, 1, b'a']), None, offset, size)
+        };
+        let check = |entries: Vec<BlockIndexEntry>| reader.check_index_level(&entries);
+        assert!(check(vec![entry(0, 10), entry(10, 10), entry(30, len - 30)]).is_ok());
+        for (entries, expected) in [
+            (vec![entry(0, len + 1)], "-byte file"),
+            (vec![entry(u64::MAX, 1)], "-byte file"),
+            (vec![entry(0, 10), entry(9, 10)], "overlaps"),
+            (vec![entry(20, 10), entry(0, 10)], "precedes"),
+        ] {
+            let err = check(entries).unwrap_err();
+            assert!(err.to_string().contains(expected), "{err}");
+        }
+    }
+
     /// A leaf index block whose counts and offsets point outside it is an error.
     #[test]
     fn test_parsing_a_damaged_leaf_index_does_not_panic() {
