@@ -401,29 +401,49 @@ fn drops_struct_nulls(metadata: &CachedFileMetadata) -> bool {
     metadata.version == lance_file::version::ConcreteFileVersion::V2_0
 }
 
-/// Marks a row of a nullable struct null wherever all of its children are null,
-/// restoring the struct nulls a Lance 2.0 file cannot store, in structs nested in
-/// structs too. A BLOB written by Java Hudi relies on this: an `INLINE` row's null
-/// `reference` would otherwise read as a reference with a null, non-nullable
-/// `external_path`. A non-nullable struct is left valid.
+/// Marks a struct row null where a non-nullable child is null, which a valid
+/// struct cannot hold, restoring the struct nulls a Lance 2.0 file cannot store.
+/// A non-nullable struct marked this way passes the null up to its parent.
+///
+/// Java Hudi writes every field under a BLOB column (`hudi_type` `BLOB`) to a
+/// Lance file as nullable, so there the rule cannot see the required fields, and
+/// a struct whose children are all null is null instead: a valid BLOB has a
+/// `type`, and a valid `reference` an `external_path`. An `INLINE` row's null
+/// `reference` relies on this. Elsewhere a struct whose children are all
+/// nullable is left as read, since a null struct and a valid one holding only
+/// nulls look the same in the file.
 fn restore_struct_nulls(batch: RecordBatch) -> std::result::Result<RecordBatch, StorageError> {
     use arrow_array::{Array, ArrayRef, StructArray};
     use arrow_buffer::{BooleanBuffer, NullBuffer};
     use arrow_schema::{ArrowError, DataType, Field};
-    fn restore(field: &Field, array: &ArrayRef) -> std::result::Result<ArrayRef, ArrowError> {
+    fn restore(
+        field: &Field,
+        array: &ArrayRef,
+        in_blob: bool,
+    ) -> std::result::Result<ArrayRef, ArrowError> {
         let (DataType::Struct(fields), Some(structs)) = (
             field.data_type(),
             array.as_any().downcast_ref::<StructArray>(),
         ) else {
             return Ok(array.clone());
         };
+        let in_blob = in_blob
+            || field
+                .metadata()
+                .get("hudi_type")
+                .is_some_and(|t| t.eq_ignore_ascii_case("BLOB"));
         let children = fields
             .iter()
             .zip(structs.columns())
-            .map(|(child, column)| restore(child, column))
+            .map(|(child, column)| restore(child, column, in_blob))
             .collect::<std::result::Result<Vec<_>, _>>()?;
         let mut nulls = structs.nulls().cloned();
-        if field.is_nullable() && !children.is_empty() {
+        for (child, column) in fields.iter().zip(&children) {
+            if !child.is_nullable() {
+                nulls = NullBuffer::union(nulls.as_ref(), column.logical_nulls().as_ref());
+            }
+        }
+        if in_blob && field.is_nullable() && !children.is_empty() {
             // A row is valid where any child is; a child without nulls makes all valid.
             let mut any_valid = Some(BooleanBuffer::new_unset(structs.len()));
             for child in &children {
@@ -457,7 +477,7 @@ fn restore_struct_nulls(batch: RecordBatch) -> std::result::Result<RecordBatch, 
         .fields()
         .iter()
         .zip(batch.columns())
-        .map(|(field, column)| restore(field, column))
+        .map(|(field, column)| restore(field, column, false))
         .collect::<std::result::Result<Vec<_>, _>>()?;
     Ok(RecordBatch::try_new(schema, columns)?)
 }
@@ -474,55 +494,96 @@ mod tests {
     use url::Url;
 
     #[test]
-    fn restores_null_structs_at_every_depth() {
+    fn restores_null_structs_only_where_a_required_child_is_null() {
         use arrow_array::cast::AsArray;
-        use arrow_array::{Array, ArrayRef, Int32Array, StructArray};
-        use arrow_schema::{DataType, Field, Schema};
-        // Row 0 is valid, row 1 holds a struct of nulls inside a valid outer struct,
-        // row 2 a struct of nulls all the way down.
-        let inner = StructArray::from(vec![(
-            Arc::new(Field::new("a", DataType::Int32, true)),
-            Arc::new(Int32Array::from(vec![Some(1), None, None])) as ArrayRef,
-        )]);
-        let outer = StructArray::from(vec![
-            (
-                Arc::new(Field::new("inner", inner.data_type().clone(), true)),
-                Arc::new(inner) as ArrayRef,
-            ),
-            (
-                Arc::new(Field::new("b", DataType::Int32, true)),
-                Arc::new(Int32Array::from(vec![Some(1), Some(2), None])) as ArrayRef,
-            ),
-        ]);
-        let schema = Schema::new(vec![Field::new("s", outer.data_type().clone(), true)]);
-        let batch = RecordBatch::try_new(Arc::new(schema), vec![Arc::new(outer)]).unwrap();
-        let restored = restore_struct_nulls(batch).unwrap();
-        let outer = restored.column(0).as_struct();
+        use arrow_array::{Array, ArrayRef, Int32Array, StringArray, StructArray};
+        use arrow_buffer::NullBuffer;
+        use arrow_schema::{DataType, Field, Fields, Schema};
+        // A Lance 2.0 file returns a null struct as a valid one holding nulls, even in
+        // a non-nullable child, so the inputs are built the way it returns them.
+        fn read_as(fields: Vec<Field>, columns: Vec<ArrayRef>) -> ArrayRef {
+            // SAFETY: test input only; restore_struct_nulls validates its output.
+            Arc::new(unsafe { StructArray::new_unchecked(Fields::from(fields), columns, None) })
+        }
         let valid = |a: &dyn Array| (0..a.len()).map(|i| a.is_valid(i)).collect::<Vec<_>>();
-        assert_eq!(valid(outer), [true, true, false]);
-        assert_eq!(valid(outer.column(0).as_ref()), [true, false, false]);
 
-        // A non-nullable struct of nulls stays valid; its nullable parent is restored.
-        let required = StructArray::from(vec![(
-            Arc::new(Field::new("x", DataType::Int32, true)),
-            Arc::new(Int32Array::from(vec![None, Some(1)])) as ArrayRef,
-        )]);
-        let parent = StructArray::from(vec![
-            (
-                Arc::new(Field::new("i", required.data_type().clone(), false)),
-                Arc::new(required) as ArrayRef,
-            ),
-            (
-                Arc::new(Field::new("b", DataType::Int32, true)),
-                Arc::new(Int32Array::from(vec![Some(1), Some(2)])) as ArrayRef,
-            ),
+        // A struct whose required `path` is null in row 1, inside a valid outer struct.
+        let reference = read_as(
+            vec![
+                Field::new("path", DataType::Utf8, false),
+                Field::new("n", DataType::Int32, true),
+            ],
+            vec![
+                Arc::new(StringArray::from(vec![Some("p"), None])),
+                Arc::new(Int32Array::from(vec![Some(1), None])),
+            ],
+        );
+        let holder = read_as(
+            vec![
+                Field::new("reference", reference.data_type().clone(), true),
+                Field::new("t", DataType::Int32, true),
+            ],
+            vec![
+                reference,
+                Arc::new(Int32Array::from(vec![Some(1), Some(2)])),
+            ],
+        );
+        // A BLOB as Java writes it to Lance, every field nullable: row 0 inline (null
+        // `reference`), row 1 a null BLOB.
+        let blob_reference = read_as(
+            vec![Field::new("external_path", DataType::Utf8, true)],
+            vec![Arc::new(StringArray::from(vec![None::<&str>, None]))],
+        );
+        let blob = read_as(
+            vec![
+                Field::new("type", DataType::Utf8, true),
+                Field::new("reference", blob_reference.data_type().clone(), true),
+            ],
+            vec![
+                Arc::new(StringArray::from(vec![Some("INLINE"), None])),
+                blob_reference,
+            ],
+        );
+        // All-nullable children: a null struct and a valid one of nulls look the same.
+        let optional = read_as(
+            vec![Field::new("a", DataType::Int32, true)],
+            vec![Arc::new(Int32Array::from(vec![Some(1), None]))],
+        );
+        // A nullable struct over a non-nullable struct over a non-nullable leaf.
+        let required = read_as(
+            vec![Field::new("x", DataType::Int32, false)],
+            vec![Arc::new(Int32Array::from(vec![Some(1), None]))],
+        );
+        let outer = read_as(
+            vec![Field::new("required", required.data_type().clone(), false)],
+            vec![required],
+        );
+        let blob_field = Field::new("blob", blob.data_type().clone(), true).with_metadata(
+            std::collections::HashMap::from([("hudi_type".to_string(), "BLOB".to_string())]),
+        );
+        let schema = Schema::new(vec![
+            Field::new("holder", holder.data_type().clone(), true),
+            Field::new("optional", optional.data_type().clone(), true),
+            Field::new("outer", outer.data_type().clone(), true),
+            blob_field,
         ]);
-        let schema = Schema::new(vec![Field::new("o", parent.data_type().clone(), false)]);
-        let batch = RecordBatch::try_new(Arc::new(schema), vec![Arc::new(parent)]).unwrap();
+        let columns = vec![holder, optional, outer, blob];
+        let batch = RecordBatch::try_new(Arc::new(schema), columns).unwrap();
+
         let restored = restore_struct_nulls(batch).unwrap();
-        let parent = restored.column(0).as_struct();
-        assert_eq!(valid(parent), [true, true]);
-        assert_eq!(valid(parent.column(0).as_ref()), [true, true]);
+        let holder = restored.column(0).as_struct();
+        assert_eq!(valid(holder), [true, true]);
+        assert_eq!(valid(holder.column(0).as_ref()), [true, false]);
+        assert_eq!(valid(restored.column(1).as_ref()), [true, true]);
+        let blob = restored.column(3).as_struct();
+        assert_eq!(valid(blob), [true, false]);
+        assert_eq!(valid(blob.column(1).as_ref()), [false, false]);
+        let outer = restored.column(2).as_struct();
+        assert_eq!(valid(outer), [true, false]);
+        assert_eq!(
+            outer.column(0).logical_nulls(),
+            Some(NullBuffer::from(vec![true, false]))
+        );
     }
 
     fn lance_test_storage() -> Arc<Storage> {
