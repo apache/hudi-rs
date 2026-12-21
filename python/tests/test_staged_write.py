@@ -247,11 +247,12 @@ def test_start_commit_rejects_an_unknown_operation(tmp_path):
     table = new_table(tmp_path)
     with pytest.raises(ValueError, match="unknown write operation type 'merge'"):
         table.start_commit("merge")
-    with pytest.raises(
-        HudiCoreError, match="do not support the INSERT_OVERWRITE operation"
-    ):
-        table.start_commit("insert_overwrite")
     assert table.pending_commits() == []
+
+    mor = new_table(tmp_path / "mor", table_type="mor")
+    with pytest.raises(HudiCoreError, match="support COPY_ON_WRITE tables"):
+        mor.start_commit("insert_overwrite")
+    assert mor.pending_commits() == []
 
 
 def test_write_status_json_round_trip(tmp_path):
@@ -380,3 +381,117 @@ def test_pandas_index_is_dropped_from_schema_and_rows(tmp_path):
     table.commit(instant, [status], schema)
     assert snapshot(table) == {"seed": 0, "a": 1, "b": 2}
     assert "__index_level_0__" not in table.get_schema().names
+
+
+CITY_SCHEMA = pa.schema(
+    [("id", pa.string()), ("city", pa.string()), ("value", pa.int64())]
+)
+
+
+def city_rows(city, *pairs):
+    ids = [k for k, _ in pairs]
+    return pa.table(
+        {
+            "_hoodie_record_key": pa.array(ids, pa.string()),
+            "id": pa.array(ids, pa.string()),
+            "city": pa.array([city] * len(pairs), pa.string()),
+            "value": pa.array([v for _, v in pairs], pa.int64()),
+        }
+    )
+
+
+def stage_city(table, instant, city, file_id, *pairs):
+    args = dict(
+        hudi_options=table.hudi_options(),
+        storage_options=table.storage_options(),
+        data_schema=CITY_SCHEMA,
+        instant=instant,
+        partition_path=f"city={city}",
+        file_id=file_id,
+        write_token="0-1-0",
+        task_partition_id=0,
+    )
+    return stage_file(table.base_url, args, city_rows(city, *pairs))
+
+
+def city_table(tmp_path):
+    """sf, nyc and la each hold one file group: group-0, group-1 and group-2."""
+    table = HudiTable.create(
+        str(tmp_path / "cities"),
+        record_key="id",
+        partition_by="city",
+        ordering_fields="value",
+        record_index_enabled=False,
+        column_stats_enabled=False,
+    )
+    instant = table.start_commit("insert")
+    statuses = [
+        stage_city(table, instant, "sf", "group-0", ("a", 1), ("b", 2)),
+        stage_city(table, instant, "nyc", "group-1", ("c", 3)),
+        stage_city(table, instant, "la", "group-2", ("d", 4)),
+    ]
+    table.commit(instant, statuses, CITY_SCHEMA)
+    return table
+
+
+def replaced_file_groups(table, instant):
+    timeline = table.get_timeline()
+    commit = timeline.get_completed_replacecommits(desc=True)[0]
+    assert commit.timestamp == instant
+    metadata = json.loads(timeline.get_instant_metadata_in_json(commit))
+    return metadata["operationType"], metadata["partitionToReplaceFileIds"]
+
+
+def test_insert_overwrite_replaces_written_or_named_partitions(tmp_path):
+    table = city_table(tmp_path)
+
+    instant = table.start_commit("insert_overwrite")
+    assert table.pending_commits() == [instant]
+    status = stage_city(table, instant, "sf", "group-3", ("a", 10), ("e", 5))
+    table.commit(instant, [status], CITY_SCHEMA)
+    assert replaced_file_groups(table, instant) == (
+        "INSERT_OVERWRITE",
+        {"city=sf": ["group-0"]},
+    )
+    assert snapshot(table) == {"a": 10, "e": 5, "c": 3, "d": 4}
+
+    # A static overwrite replaces only nyc; its sf file is a plain insert.
+    instant = table.start_commit("insert_overwrite")
+    status = stage_city(table, instant, "sf", "group-4", ("q", 8))
+    table.commit(instant, [status], CITY_SCHEMA, partition_paths=["city=nyc"])
+    assert replaced_file_groups(table, instant) == (
+        "INSERT_OVERWRITE",
+        {"city=nyc": ["group-1"]},
+    )
+    assert snapshot(table) == {"a": 10, "e": 5, "q": 8, "d": 4}
+
+
+def test_delete_partition_commits_named_partitions_without_statuses(tmp_path):
+    table = city_table(tmp_path)
+    instant = table.start_commit("delete_partition")
+    with pytest.raises(HudiCoreError, match="names no partitions to delete"):
+        table.commit(instant, [], CITY_SCHEMA)
+    assert table.pending_commits() == [instant]
+
+    table.recommit(instant, [], CITY_SCHEMA, partition_paths=["city=la", "city=sf"])
+    assert table.pending_commits() == []
+    assert replaced_file_groups(table, instant) == (
+        "DELETE_PARTITION",
+        {"city=la": ["group-2"], "city=sf": ["group-0"]},
+    )
+    assert snapshot(table) == {"c": 3}
+
+
+def test_partition_paths_refused_for_other_operations(tmp_path):
+    table = city_table(tmp_path)
+    instant = table.start_commit("upsert")
+    status = stage_city(table, instant, "sf", "group-3", ("f", 6))
+    with pytest.raises(
+        HudiCoreError,
+        match="partition paths are for INSERT_OVERWRITE and DELETE_PARTITION, not UPSERT",
+    ):
+        table.commit(instant, [status], CITY_SCHEMA, partition_paths=["city=sf"])
+    assert table.pending_commits() == [instant]
+
+    table.commit(instant, [status], CITY_SCHEMA)
+    assert snapshot(table) == {"a": 1, "b": 2, "c": 3, "d": 4, "f": 6}

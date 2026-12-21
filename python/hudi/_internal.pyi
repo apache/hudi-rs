@@ -807,7 +807,9 @@ class HudiTable:
         processes or machines, and return its instant time.
 
         The instant is created as requested, then inflight, with ``operation``
-        recorded on it for :meth:`commit`. Other pending instants stay pending, so
+        recorded on it for :meth:`commit`. An insert overwrite, insert overwrite
+        table or partition delete starts a replacecommit; the other operations
+        start a commit. Other pending instants stay pending, so
         the next instant can start before this one commits, but the eager rollback
         of any other write, such as :meth:`append` and the other write methods,
         deletes the staged files of every pending instant. Supports copy-on-write
@@ -822,17 +824,17 @@ class HudiTable:
 
         Parameters:
             operation (str): The Java ``WriteOperationType`` name or its lower-case
-                value, case-insensitive: ``"insert"``, ``"upsert"``, ``"bulk_insert"`` or
-                ``"delete"``.
+                value, case-insensitive: ``"insert"``, ``"upsert"``, ``"bulk_insert"``,
+                ``"delete"``, ``"insert_overwrite"``, ``"insert_overwrite_table"`` or
+                ``"delete_partition"``.
 
         Returns:
             str: The instant time to pass to each handle and to :meth:`commit`.
 
         Raises:
             ValueError: If ``operation`` is not a write operation.
-            HudiCoreError: If the table or the operation is not supported, such as an
-                overwrite, which completes as a replacecommit, or the metadata table
-                index above. No instant is created.
+            HudiCoreError: If the table is not supported, such as a merge-on-read
+                table or the metadata table index above. No instant is created.
         """
         ...
     def commit(
@@ -842,6 +844,7 @@ class HudiTable:
         schema: "pyarrow.Schema",
         *,
         extra_metadata: Optional[Dict[str, str]] = None,
+        partition_paths: Optional[List[str]] = None,
     ) -> "HudiWriteResult":
         """
         Complete the inflight ``instant`` from the statuses of every handle that
@@ -849,6 +852,11 @@ class HudiTable:
 
         Statuses of one file group are merged in flush order. Marked files that no
         status names, such as those of a failed task attempt, are deleted first.
+
+        A replacecommit replaces the latest file groups, listed when it commits,
+        of ``partition_paths``, or without them of the partitions its statuses
+        write (insert overwrite) or of every partition of the table (insert
+        overwrite table). Its statuses may only name new file groups.
 
         Parameters:
             instant (str): The instant from :meth:`start_commit`.
@@ -859,6 +867,13 @@ class HudiTable:
             extra_metadata (Optional[Dict[str, str]]): Entries for the commit
                 metadata's ``extraMetadata``, such as an engine checkpoint. A
                 ``"schema"`` entry is replaced by ``schema``.
+            partition_paths (Optional[List[str]]): Relative partition paths, such as
+                ``"city=sf"``, or ``""`` on an unpartitioned table. For
+                ``"insert_overwrite"``, the only partitions it replaces (a static
+                overwrite): a status in another partition is a plain insert, and an
+                overwrite with no statuses empties the partitions. For
+                ``"delete_partition"``, the partitions it deletes; required, and the
+                commit takes no statuses. Refused for every other operation.
 
         Returns:
             HudiWriteResult: The completed commit and its counts.
@@ -866,9 +881,10 @@ class HudiTable:
         Raises:
             HudiCoreError: If the instant is not inflight, a status belongs to another
                 instant, a file group's statuses do not chain, or a merged file group
-                changed since its base file was read. The instant stays inflight and
-                its staged files stay in place: retry with :meth:`recommit` or abandon
-                it with :meth:`rollback`.
+                changed since its base file was read, or if ``partition_paths`` or the
+                statuses do not fit the operation. The instant stays inflight and its
+                staged files stay in place: retry with :meth:`recommit` or abandon it
+                with :meth:`rollback`.
         """
         ...
     def recommit(
@@ -878,6 +894,7 @@ class HudiTable:
         schema: "pyarrow.Schema",
         *,
         extra_metadata: Optional[Dict[str, str]] = None,
+        partition_paths: Optional[List[str]] = None,
     ) -> "HudiWriteResult":
         """
         :meth:`commit` after a restart, from the statuses the caller kept for
@@ -892,6 +909,7 @@ class HudiTable:
             statuses (List[HudiWriteStatus]): Every flush's status, in flush order.
             schema (pyarrow.Schema): The data schema the handles were built with.
             extra_metadata (Optional[Dict[str, str]]): Entries for ``extraMetadata``.
+            partition_paths (Optional[List[str]]): As for :meth:`commit`.
 
         Returns:
             HudiWriteResult: The completed commit and its counts.

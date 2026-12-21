@@ -1055,28 +1055,32 @@ impl HudiTable {
         Ok(instant)
     }
 
-    #[pyo3(signature = (instant, statuses, schema, *, extra_metadata=None))]
+    #[pyo3(signature = (instant, statuses, schema, *, extra_metadata=None, partition_paths=None))]
     fn commit(
         &mut self,
         instant: &str,
         statuses: Vec<HudiWriteStatus>,
         schema: &Bound<'_, PyAny>,
         extra_metadata: Option<HashMap<String, String>>,
+        partition_paths: Option<Vec<String>>,
         py: Python,
     ) -> PyResult<HudiWriteResult> {
-        self.complete(py, instant, statuses, schema, extra_metadata, false)
+        let options = commit_options(extra_metadata, partition_paths);
+        self.complete(py, instant, statuses, schema, &options, false)
     }
 
-    #[pyo3(signature = (instant, statuses, schema, *, extra_metadata=None))]
+    #[pyo3(signature = (instant, statuses, schema, *, extra_metadata=None, partition_paths=None))]
     fn recommit(
         &mut self,
         instant: &str,
         statuses: Vec<HudiWriteStatus>,
         schema: &Bound<'_, PyAny>,
         extra_metadata: Option<HashMap<String, String>>,
+        partition_paths: Option<Vec<String>>,
         py: Python,
     ) -> PyResult<HudiWriteResult> {
-        self.complete(py, instant, statuses, schema, extra_metadata, true)
+        let options = commit_options(extra_metadata, partition_paths);
+        self.complete(py, instant, statuses, schema, &options, true)
     }
 
     fn rollback(&mut self, instant: &str, py: Python) -> PyResult<bool> {
@@ -1097,6 +1101,20 @@ impl HudiTable {
 }
 
 #[cfg(not(tarpaulin_include))]
+fn commit_options(
+    extra_metadata: Option<HashMap<String, String>>,
+    partition_paths: Option<Vec<String>>,
+) -> CommitOptions {
+    extra_metadata
+        .unwrap_or_default()
+        .into_iter()
+        .fold(CommitOptions::new(), |options, (k, v)| {
+            options.with_extra_metadata(k, v)
+        })
+        .with_partition_paths(partition_paths.unwrap_or_default())
+}
+
+#[cfg(not(tarpaulin_include))]
 impl HudiTable {
     fn complete(
         &mut self,
@@ -1104,22 +1122,16 @@ impl HudiTable {
         instant: &str,
         statuses: Vec<HudiWriteStatus>,
         schema: &Bound<'_, PyAny>,
-        extra_metadata: Option<HashMap<String, String>>,
+        options: &CommitOptions,
         recommit: bool,
     ) -> PyResult<HudiWriteResult> {
         let schema = writable_schema(schema)?;
         let statuses = statuses.into_iter().map(|s| s.inner).collect();
-        let options = extra_metadata
-            .unwrap_or_default()
-            .into_iter()
-            .fold(CommitOptions::new(), |options, (k, v)| {
-                options.with_extra_metadata(k, v)
-            });
         let result = py.detach(|| {
             let completion = if recommit {
-                rt().block_on(self.inner.recommit(instant, statuses, &schema, &options))
+                rt().block_on(self.inner.recommit(instant, statuses, &schema, options))
             } else {
-                rt().block_on(self.inner.commit(instant, statuses, &schema, &options))
+                rt().block_on(self.inner.commit(instant, statuses, &schema, options))
             };
             completion.map_err(PythonError::from)
         })?;
