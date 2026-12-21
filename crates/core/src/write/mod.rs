@@ -347,7 +347,7 @@ pub(crate) async fn fence_timeline_instant_and(
 fn instant_conflict(error: StorageError) -> CoreError {
     match error {
         StorageError::AlreadyExists(path, _) => CoreError::WriteConflict(format!(
-            "'{path}' already exists, so another writer may have started the same instant"
+            "'{path}' already exists: another writer started the same instant or a failed write left it"
         )),
         error => error.into(),
     }
