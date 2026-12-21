@@ -3190,12 +3190,18 @@ mod tests {
             .await?
             .try_collect()
             .await?;
-        let rows = |batches: &[RecordBatch]| batches.iter().map(|b| b.num_rows()).sum::<usize>();
-        assert_eq!(rows(&eager), 4);
-        assert_eq!(rows(&streamed), 4);
         for batch in eager.iter().chain(&streamed) {
             assert_eq!(names(&batch.schema()), expected);
         }
+        // The same rows with the same values, in whatever order each read emits them.
+        let sorted = |batches: &[RecordBatch]| -> Result<RecordBatch> {
+            let batch = arrow::compute::concat_batches(&batches[0].schema(), batches)?;
+            let indices = crate::util::arrow::lexsort_to_indices(batch.columns(), false);
+            Ok(arrow::compute::take_record_batch(&batch, &indices)?)
+        };
+        let eager = sorted(&eager)?;
+        assert_eq!(eager.num_rows(), 4);
+        assert_eq!(sorted(&streamed)?, eager);
         Ok(())
     }
 
