@@ -624,6 +624,15 @@ pub(crate) fn stat_value_to_array(
     if is_bytes(natural.data_type()) != is_bytes(target) {
         return None;
     }
+    // Rows widen a float to a double through its decimal string (0.1f reads as
+    // 0.1, not 0.10000000149), so its bound must be widened the same way.
+    if matches!(
+        (natural.data_type(), target),
+        (DataType::Float32, DataType::Float64)
+    ) {
+        let field = Arc::new(arrow_schema::Field::new("", target.clone(), true));
+        return crate::schema::batch_evolution::evolve_array(&natural, &field).ok();
+    }
     // A safe cast yields a null for a value it cannot represent (bytes that are
     // not UTF-8 read as text), and a null bound must not prune.
     arrow::compute::cast(&natural, target)
@@ -1084,6 +1093,16 @@ mod tests {
         assert_eq!(text.data_type(), &DataType::Utf8);
         // Bytes that are not UTF-8 cast to a null string, which bounds nothing.
         assert!(stat_value_to_array(&V::Bytes(vec![0xFF]), &DataType::Utf8).is_none());
+
+        // A float widens to the double its rows read as.
+        for (value, expected) in [(0.1f32, 0.1f64), (0.7, 0.7), (-3.4e38, -3.4e38)] {
+            let bound = stat_value_to_array(&V::Float(value), &DataType::Float64).unwrap();
+            let bound = bound
+                .as_any()
+                .downcast_ref::<arrow_array::Float64Array>()
+                .unwrap();
+            assert_eq!(bound.value(0), expected, "{value}");
+        }
     }
 
     /// Footer range extraction across the type matrix: every supported type

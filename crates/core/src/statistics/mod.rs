@@ -371,13 +371,21 @@ fn parquet_stats_to_min_max_arrays(
             (min, max)
         }
         ParquetStatistics::ByteArray(s) => {
-            let min = s.min_opt().map(|b| bytes_to_array(b.data(), data_type));
-            let max = s.max_opt().map(|b| bytes_to_array(b.data(), data_type));
+            let min = s
+                .min_opt()
+                .and_then(|b| bytes_to_array(b.data(), data_type));
+            let max = s
+                .max_opt()
+                .and_then(|b| bytes_to_array(b.data(), data_type));
             (min, max)
         }
         ParquetStatistics::FixedLenByteArray(s) => {
-            let min = s.min_opt().map(|b| bytes_to_array(b.data(), data_type));
-            let max = s.max_opt().map(|b| bytes_to_array(b.data(), data_type));
+            let min = s
+                .min_opt()
+                .and_then(|b| bytes_to_array(b.data(), data_type));
+            let max = s
+                .max_opt()
+                .and_then(|b| bytes_to_array(b.data(), data_type));
             (min, max)
         }
     }
@@ -423,15 +431,15 @@ fn int64_to_array(value: i64, data_type: &DataType) -> ArrayRef {
     }
 }
 
-/// Convert Parquet byte array to Arrow array based on logical type.
-fn bytes_to_array(data: &[u8], data_type: &DataType) -> ArrayRef {
-    match data_type {
+/// Convert Parquet byte array to Arrow array based on logical type; `None` for
+/// bytes that are not UTF-8 under a text column, which bound nothing.
+fn bytes_to_array(data: &[u8], data_type: &DataType) -> Option<ArrayRef> {
+    Some(match data_type {
         DataType::Utf8 | DataType::LargeUtf8 => {
-            let s = String::from_utf8_lossy(data).into_owned();
-            Arc::new(StringArray::from(vec![s])) as ArrayRef
+            Arc::new(StringArray::from(vec![std::str::from_utf8(data).ok()?])) as ArrayRef
         }
         _ => Arc::new(BinaryArray::from_vec(vec![data])) as ArrayRef,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -648,6 +656,28 @@ pub(crate) mod tests {
         let stats = file_stats(vec![all_null]);
         assert!(stats.min_value.is_none());
         assert!(stats.max_value.is_none());
+    }
+
+    #[test]
+    fn test_byte_array_stats_that_are_not_utf8_do_not_bound_a_text_column() {
+        use parquet::data_type::ByteArray;
+        // A max of `61 FF` would read as "a\u{FFFD}", which sorts below "a\u{1F600}".
+        let stats = ParquetStatistics::byte_array(
+            Some(ByteArray::from(b"a".to_vec())),
+            Some(ByteArray::from(vec![0x61, 0xFF])),
+            None,
+            Some(0),
+            false,
+        );
+        let (min, max) = parquet_stats_to_min_max_arrays(&stats, &DataType::Utf8);
+        let min = min.unwrap();
+        assert_eq!(
+            min.as_any().downcast_ref::<StringArray>().unwrap().value(0),
+            "a"
+        );
+        assert!(max.is_none());
+        let (_, max) = parquet_stats_to_min_max_arrays(&stats, &DataType::Binary);
+        assert!(max.is_some());
     }
 
     #[test]
