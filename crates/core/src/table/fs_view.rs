@@ -367,7 +367,8 @@ impl FileSystemView {
     ///
     /// Returns the filtered list of file groups that pass the pruning check.
     /// Files are included (not pruned) if:
-    /// - The pruner has no filters
+    /// - The pruner has no non-float filters (float columns are left to the row
+    ///   filter because Parquet statistics omit NaN from their ranges)
     /// - The table's base file format does not support footer stats
     /// - The file does not match the configured base file extension
     /// - Column stats cannot be loaded (conservative behavior)
@@ -380,7 +381,8 @@ impl FileSystemView {
         as_of_timestamp: &str,
         configured_base_file_format: Option<&BaseFileFormatValue>,
     ) -> Vec<FileGroup> {
-        if file_pruner.is_empty() {
+        let footer_pruner = file_pruner.without_float_filters();
+        if footer_pruner.is_empty() {
             return file_groups;
         }
 
@@ -400,6 +402,7 @@ impl FileSystemView {
         let retained: Vec<FileGroup> = stream::iter(file_groups)
             .map(|mut fg| {
                 let parquet_reader = &parquet_reader;
+                let footer_pruner = &footer_pruner;
                 async move {
                     let Some(fsl) = fg.get_file_slice_mut_as_of(as_of_timestamp) else {
                         // No file slice as of timestamp, include the file group
@@ -445,7 +448,7 @@ impl FileSystemView {
                         }
                     };
 
-                    if file_pruner.should_include(&col_stats) {
+                    if footer_pruner.should_include(&col_stats) {
                         if let Some(base_file) = fsl.base_file.as_mut() {
                             base_file.file_metadata = Some(file_metadata);
                         }
@@ -1491,5 +1494,167 @@ mod tests {
             file_slices.iter().map(|fsl| &fsl.partition_path).collect();
         assert_eq!(returned_partitions.len(), 1);
         assert!(returned_partitions.contains(&"10".to_string()));
+    }
+
+    #[tokio::test]
+    async fn fs_view_apply_stats_pruning_skips_footer_reads_for_float_only_filters() {
+        use crate::storage::counting::CountingObjectStore;
+
+        let (mut hudi_table, table_schema, file_pruner, as_of) =
+            build_file_pruning_context(("doubleField", ">=", "0")).await;
+        assert!(!file_pruner.is_empty());
+
+        let fs_view = &mut hudi_table.file_system_view;
+        let (store, counts) = CountingObjectStore::new(fs_view.storage.object_store.clone());
+        fs_view.storage = Storage::new_with_object_store(
+            fs_view.storage.base_url.as_ref().clone(),
+            store,
+            fs_view.hudi_configs.clone(),
+        );
+
+        let file_group = FileGroup::new_with_base_file_name(
+            "a079bdb3-731c-4894-b855-abfcd6921007-0_0-203-274_20240418173551906.parquet",
+            "",
+        )
+        .unwrap();
+        let retained = fs_view
+            .apply_stats_pruning_from_footers(
+                vec![file_group],
+                &file_pruner,
+                &table_schema,
+                &as_of,
+                Some(&BaseFileFormatValue::Parquet),
+            )
+            .await;
+
+        assert_eq!(retained.len(), 1);
+        assert!(
+            retained[0]
+                .get_file_slice_as_of(&as_of)
+                .unwrap()
+                .base_file_column_stats
+                .is_none()
+        );
+        assert_eq!(
+            counts.requests_to(".parquet"),
+            (0, 0),
+            "float-only filters should not fetch Parquet footers"
+        );
+    }
+
+    /// Parquet footer statistics omit NaN from float min/max ranges, so footer
+    /// pruning must keep files with NaN rows for float predicates while still
+    /// pruning on non-float predicates in mixed filters.
+    #[tokio::test]
+    async fn fs_view_footer_pruning_keeps_files_holding_nan_in_float_columns() {
+        use crate::config::read_options::ReadOptions;
+        use crate::config::util::empty_options;
+        use arrow_array::{Array, Float32Array, Float64Array, RecordBatch, StringArray};
+        use arrow_schema::{DataType, Field};
+
+        let dir = tempdir().unwrap();
+        let base_path = dir.path().to_str().unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Utf8, false),
+            Field::new("f32_col", DataType::Float32, false),
+            Field::new("f64_col", DataType::Float64, false),
+        ]));
+
+        let mut writer = Table::create(base_path)
+            .with_table_name("nan_floats")
+            .with_record_key_fields(["id"])
+            .with_column_stats_enabled(false)
+            .with_option("hoodie.parquet.small.file.limit", "0")
+            .create()
+            .await
+            .unwrap();
+
+        let batch_pos_nan = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from(vec!["a1", "a2", "a3"])),
+                Arc::new(Float32Array::from(vec![1.0_f32, f32::NAN, 10.0])),
+                Arc::new(Float64Array::from(vec![1.0_f64, f64::NAN, 10.0])),
+            ],
+        )
+        .unwrap();
+        let batch_neg_nan = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(vec!["b1", "b2", "b3"])),
+                Arc::new(Float32Array::from(vec![1.0_f32, -f32::NAN, 10.0])),
+                Arc::new(Float64Array::from(vec![1.0_f64, -f64::NAN, 10.0])),
+            ],
+        )
+        .unwrap();
+        writer.append([batch_pos_nan]).await.unwrap();
+        writer.append([batch_neg_nan]).await.unwrap();
+
+        let table = Table::new(base_path).await.unwrap();
+        assert!(
+            !table
+                .get_metadata_table_partitions()
+                .contains(&"column_stats".to_string())
+        );
+        let all_slices = table.get_file_slices(&ReadOptions::new()).await.unwrap();
+        assert_eq!(all_slices.len(), 2, "expected two separate base files");
+
+        let collect_ids = |batches: Vec<RecordBatch>| -> Vec<String> {
+            let mut ids: Vec<String> = batches
+                .iter()
+                .flat_map(|batch| {
+                    let col = batch
+                        .column_by_name("id")
+                        .unwrap()
+                        .as_any()
+                        .downcast_ref::<StringArray>()
+                        .unwrap();
+                    (0..col.len())
+                        .map(|i| col.value(i).to_string())
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            ids.sort();
+            ids
+        };
+
+        let read_unpruned = |options: ReadOptions| {
+            let table = &table;
+            let all_slices = &all_slices;
+            async move {
+                let reader = table
+                    .create_file_group_reader_with_options(Some(&options), empty_options())
+                    .await
+                    .unwrap();
+                let mut batches = Vec::new();
+                for slice in all_slices {
+                    batches.push(reader.read_file_slice(slice, &options).await.unwrap());
+                }
+                collect_ids(batches)
+            }
+        };
+
+        for (filters, expected_ids, expected_slices) in [
+            (vec![("f64_col", ">", "50")], vec!["a2"], 2usize),
+            (vec![("f64_col", "<", "0")], vec!["b2"], 2usize),
+            (vec![("f32_col", ">", "50")], vec!["a2"], 2usize),
+            (
+                vec![("id", ">=", "b1"), ("f64_col", "<", "0")],
+                vec!["b2"],
+                1usize,
+            ),
+        ] {
+            let options = ReadOptions::new().with_filters(filters.clone()).unwrap();
+            let pruned_ids = collect_ids(table.read(&options).await.unwrap());
+            let unpruned_ids = read_unpruned(options.clone()).await;
+            assert_eq!(pruned_ids, expected_ids, "filters {filters:?}");
+            assert_eq!(pruned_ids, unpruned_ids, "filters {filters:?}");
+            let planned_slices = table.get_file_slices(&options).await.unwrap();
+            assert_eq!(
+                planned_slices.len(),
+                expected_slices,
+                "unexpected planned slice count for filters {filters:?}"
+            );
+        }
     }
 }

@@ -23,7 +23,7 @@ use crate::Result;
 use crate::expr::filter::{Filter, SchemableFilter};
 use crate::statistics::StatisticsContainer;
 
-use arrow_schema::Schema;
+use arrow_schema::{DataType, Schema};
 use std::collections::HashSet;
 
 /// A file-level pruner that filters files based on column statistics.
@@ -85,6 +85,26 @@ impl FilePruner {
         self.and_filters.iter().map(|f| f.field.name().as_str())
     }
 
+    /// Returns a copy without filters on floating-point columns (`Float16`,
+    /// `Float32`, `Float64`).
+    ///
+    /// Parquet statistics omit NaN from a float column's range, so footer-based
+    /// pruning leaves those columns to the row filter.
+    pub(crate) fn without_float_filters(&self) -> Self {
+        let and_filters = self
+            .and_filters
+            .iter()
+            .filter(|f| {
+                !matches!(
+                    f.field.data_type(),
+                    DataType::Float16 | DataType::Float32 | DataType::Float64
+                )
+            })
+            .cloned()
+            .collect();
+        FilePruner { and_filters }
+    }
+
     /// Returns `true` if the file should be included based on its statistics.
     ///
     /// A file is included if ANY of its rows MIGHT match all the filters.
@@ -125,7 +145,7 @@ mod tests {
     use super::*;
     use crate::statistics::ColumnStatistics;
     use arrow_array::{ArrayRef, Int64Array, StringArray};
-    use arrow_schema::{DataType, Field};
+    use arrow_schema::Field;
     use std::sync::Arc;
 
     fn create_test_schema() -> Schema {
@@ -726,5 +746,68 @@ mod tests {
             pruner.should_include(&stats),
             "file was pruned for `id = 5` although row group 1 has no stats"
         );
+    }
+
+    #[test]
+    fn test_without_float_filters_drops_only_float_columns() {
+        use arrow_array::{Float32Array, Float64Array};
+
+        let schema = Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("f16", DataType::Float16, true),
+            Field::new("f32", DataType::Float32, true),
+            Field::new("f64", DataType::Float64, true),
+        ]);
+
+        let float_only = FilePruner::new(
+            &[
+                Filter::try_from(("f16", ">", "50")).unwrap(),
+                Filter::try_from(("f32", ">", "50")).unwrap(),
+                Filter::try_from(("f64", ">", "50")).unwrap(),
+            ],
+            &schema,
+            &Schema::empty(),
+        )
+        .unwrap();
+        assert!(!float_only.is_empty());
+        assert!(float_only.without_float_filters().is_empty());
+
+        let mixed = FilePruner::new(
+            &[
+                Filter::try_from(("id", ">", "50")).unwrap(),
+                Filter::try_from(("f32", ">", "50")).unwrap(),
+                Filter::try_from(("f64", ">", "50")).unwrap(),
+            ],
+            &schema,
+            &Schema::empty(),
+        )
+        .unwrap();
+        let footer_pruner = mixed.without_float_filters();
+        assert!(!footer_pruner.is_empty());
+
+        let mut matching_id_low_floats = create_stats_with_int_range("id", 60, 80);
+        matching_id_low_floats.columns.insert(
+            "f32".to_string(),
+            ColumnStatistics {
+                column_name: "f32".to_string(),
+                data_type: DataType::Float32,
+                min_value: Some(Arc::new(Float32Array::from(vec![1.0_f32])) as ArrayRef),
+                max_value: Some(Arc::new(Float32Array::from(vec![10.0_f32])) as ArrayRef),
+            },
+        );
+        matching_id_low_floats.columns.insert(
+            "f64".to_string(),
+            ColumnStatistics {
+                column_name: "f64".to_string(),
+                data_type: DataType::Float64,
+                min_value: Some(Arc::new(Float64Array::from(vec![1.0_f64])) as ArrayRef),
+                max_value: Some(Arc::new(Float64Array::from(vec![10.0_f64])) as ArrayRef),
+            },
+        );
+        assert!(!mixed.should_include(&matching_id_low_floats));
+        assert!(footer_pruner.should_include(&matching_id_low_floats));
+
+        let low_id = create_stats_with_int_range("id", 1, 10);
+        assert!(!footer_pruner.should_include(&low_id));
     }
 }
