@@ -34,6 +34,17 @@ The Java writer keeps log blocks unshredded and shreds base files at compaction.
 Shredding targets apply to one write. Native compaction, deletes that rewrite base files,
 and later upserts without targets write the affected file groups unshredded.
 
+# Blob writes
+
+Any write accepts BLOB columns: a struct of a string `type` (`INLINE` or `OUT_OF_LINE`),
+binary `data`, and a `reference` of a string `external_path`, long `offset` and `length`, and
+boolean `managed`, marked with field metadata `hudi_type = BLOB` or, unmarked, recognized by
+that layout as Java Hudi's Flink writer does. The commit schema records Java Hudi's BLOB
+record, so Spark and Flink read the column as a BLOB. A marked column with another layout, or
+a `type` other than `INLINE` and `OUT_OF_LINE`, is refused. Writes store references as given:
+hudi-rs does not copy out-of-line bytes, check that referenced files exist, or clean managed
+blobs.
+
 # Staged file-group write handles
 
 Write handles stage files for engines that plan and commit Hudi writes. Each handle stages at most one file at an externally managed

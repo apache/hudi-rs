@@ -278,8 +278,51 @@ fn new_parquet_writer(
     Ok(ArrowWriter::try_new_with_options(
         Vec::new(),
         schema.clone(),
-        super::variant::writer_options(schema.as_ref(), properties)?,
+        super::variant::writer_options(
+            schema.as_ref(),
+            blob_writer_properties(schema.as_ref(), properties),
+        )?,
     )?)
+}
+
+/// Largest data page of a BLOB column's `data`. A point read decodes every value
+/// of the pages holding its rows, so small pages bound what reading one blob
+/// costs, while each page is compressed on its own, which costs more per byte
+/// the smaller the page; a larger blob takes one page of its own.
+const BLOB_DATA_PAGE_SIZE: usize = 64 * 1024;
+
+/// `properties` with the `data` leaf of every BLOB column in pages of at most
+/// [`BLOB_DATA_PAGE_SIZE`], without a dictionary or statistics.
+///
+/// Blob bytes rarely repeat, so a dictionary is built for the first page's worth
+/// and then abandoned, yet every read of the column still decodes it. Their
+/// min/max is never used for pruning.
+fn blob_writer_properties(schema: &Schema, properties: WriterProperties) -> WriterProperties {
+    use crate::schema::blob::{DATA_FIELD, for_each_blob_column};
+    use parquet::file::properties::EnabledStatistics;
+    use parquet::schema::types::ColumnPath;
+    let mut paths = Vec::new();
+    for field in schema.fields() {
+        // The visitor never fails, and with no values given neither does the walk.
+        let _ = for_each_blob_column(field, None, &mut Vec::new(), &mut |_, _, path| {
+            let mut leaf = path.to_vec();
+            leaf.push(DATA_FIELD.to_string());
+            paths.push(ColumnPath::new(leaf));
+            Ok(())
+        });
+    }
+    if paths.is_empty() {
+        return properties;
+    }
+    let page_size = properties.data_page_size_limit().min(BLOB_DATA_PAGE_SIZE);
+    let mut builder = properties.into_builder();
+    for path in paths {
+        builder = builder
+            .set_column_dictionary_enabled(path.clone(), false)
+            .set_column_statistics_enabled(path.clone(), EnabledStatistics::None)
+            .set_column_data_page_size_limit(path, page_size);
+    }
+    builder.build()
 }
 
 /// Default max base-file size (Java `hoodie.parquet.max.file.size` = 120 MiB).
@@ -1248,5 +1291,118 @@ mod tests {
                 max_entries: 500,
             })
         );
+    }
+
+    fn blob_field(name: &str) -> Field {
+        let reference = vec![
+            Field::new("external_path", DataType::Utf8, true),
+            Field::new("offset", DataType::Int64, true),
+            Field::new("length", DataType::Int64, true),
+            Field::new("managed", DataType::Boolean, true),
+        ];
+        Field::new(
+            name,
+            DataType::Struct(
+                vec![
+                    Field::new("type", DataType::Utf8, true),
+                    Field::new("data", DataType::Binary, true),
+                    Field::new("reference", DataType::Struct(reference.into()), true),
+                ]
+                .into(),
+            ),
+            true,
+        )
+        .with_metadata(HashMap::from([(
+            "hudi_type".to_string(),
+            "BLOB".to_string(),
+        )]))
+    }
+
+    /// The `data` leaf of every BLOB column, top level, in a struct, in each kind of
+    /// list or as a map value, is written in small pages without a dictionary or
+    /// statistics; a smaller configured page size wins, and other columns keep
+    /// their settings.
+    #[test]
+    fn test_blob_writer_properties_cover_every_blob_data_leaf() {
+        use parquet::file::properties::EnabledStatistics;
+        use parquet::schema::types::ColumnPath;
+        let entries = Field::new(
+            "entries",
+            DataType::Struct(
+                vec![
+                    Field::new("key", DataType::Utf8, false),
+                    blob_field("value"),
+                ]
+                .into(),
+            ),
+            false,
+        );
+        let schema = Schema::new(vec![
+            Field::new("id", DataType::Utf8, false),
+            blob_field("payload"),
+            Field::new(
+                "attachment",
+                DataType::Struct(vec![blob_field("thumb")].into()),
+                true,
+            ),
+            Field::new("frames", DataType::List(Arc::new(blob_field("item"))), true),
+            Field::new(
+                "pages",
+                DataType::LargeList(Arc::new(blob_field("element"))),
+                true,
+            ),
+            Field::new(
+                "pair",
+                DataType::FixedSizeList(Arc::new(blob_field("item")), 2),
+                true,
+            ),
+            Field::new("named", DataType::Map(Arc::new(entries), false), true),
+        ]);
+        let path = |p: &str| ColumnPath::new(p.split('.').map(str::to_string).collect());
+        let blob_leaves = [
+            path("payload.data"),
+            path("attachment.thumb.data"),
+            path("frames.list.item.data"),
+            path("pages.list.element.data"),
+            path("pair.list.item.data"),
+            path("named.entries.value.data"),
+        ];
+        for (page_size, expected_page) in [(1 << 20, 64 << 10), (4096, 4096)] {
+            let configured = WriterProperties::builder()
+                .set_data_page_size_limit(page_size)
+                .build();
+            let properties = blob_writer_properties(&schema, configured);
+            for leaf in &blob_leaves {
+                assert!(!properties.dictionary_enabled(leaf), "{leaf}");
+                assert_eq!(
+                    properties.statistics_enabled(leaf),
+                    EnabledStatistics::None,
+                    "{leaf}"
+                );
+                assert_eq!(
+                    properties.column_data_page_size_limit(leaf),
+                    expected_page,
+                    "{leaf}"
+                );
+            }
+            for other in [
+                path("id"),
+                path("payload.type"),
+                path("payload.reference.offset"),
+                path("named.entries.key"),
+            ] {
+                assert!(properties.dictionary_enabled(&other), "{other}");
+                assert_ne!(
+                    properties.statistics_enabled(&other),
+                    EnabledStatistics::None,
+                    "{other}"
+                );
+                assert_eq!(properties.column_data_page_size_limit(&other), page_size);
+            }
+        }
+        let plain = Schema::new(vec![Field::new("data", DataType::Binary, true)]);
+        let configured = WriterProperties::builder().build();
+        let properties = blob_writer_properties(&plain, configured);
+        assert!(properties.dictionary_enabled(&path("data")));
     }
 }

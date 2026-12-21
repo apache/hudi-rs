@@ -382,14 +382,7 @@ impl Storage {
         hudi_configs: Arc<HudiConfigs>,
     ) -> Result<Arc<Storage>> {
         let base_url = Self::base_url_of(&hudi_configs)?;
-        let same_store = if self.object_store_injected {
-            injected_store_root(&self.base_url) == injected_store_root(&base_url)
-        } else {
-            self.options == options
-                && store_root(&self.base_url)
-                    .is_some_and(|root| store_root(&base_url) == Some(root))
-        };
-        let (object_store, injected) = if same_store {
+        let (object_store, injected) = if self.serves(&base_url, &options) {
             (self.object_store.clone(), self.object_store_injected)
         } else {
             (Self::build_object_store(&base_url, &options)?, false)
@@ -448,6 +441,45 @@ impl Storage {
             read_volume: Arc::new(ReadVolume::default()),
             object_store_injected,
         })
+    }
+
+    /// Whether this `Storage`'s object store serves `url` under `options`: the same
+    /// store root and options, or the same root of an injected store.
+    fn serves(&self, url: &Url, options: &HashMap<String, String>) -> bool {
+        if self.object_store_injected {
+            injected_store_root(&self.base_url) == injected_store_root(url)
+        } else {
+            *self.options == *options
+                && store_root(&self.base_url).is_some_and(|root| store_root(url) == Some(root))
+        }
+    }
+
+    /// The object store and object path for `url`, which may lie outside the base
+    /// path. This `Storage`'s store serves it when [`Self::derive`] would reuse the
+    /// store for it; otherwise a store is built from this `Storage`'s options, once
+    /// per store root in `built`.
+    pub(crate) fn object_store_for(
+        &self,
+        url: &Url,
+        built: &mut HashMap<String, Arc<dyn ObjectStore>>,
+    ) -> Result<(Arc<dyn ObjectStore>, ObjPath)> {
+        if self.serves(url, &self.options) {
+            return Ok((
+                self.object_store.clone(),
+                ObjPath::from_url_path(url.path())?,
+            ));
+        }
+        let (_, path) = ObjectStoreScheme::parse(url)
+            .map_err(|e| Creation(format!("Failed to create storage for {url}: {e}")))?;
+        let store = match built.get(&injected_store_root(url)) {
+            Some(store) => store.clone(),
+            None => {
+                let store = Self::build_object_store(url, &self.options)?;
+                built.insert(injected_store_root(url), store.clone());
+                store
+            }
+        };
+        Ok((store, path))
     }
 
     /// Clone of this `Storage`'s read-volume counters, for a consumer that
@@ -1127,6 +1159,28 @@ mod tests {
             .collect();
         assert!(!via_derived.is_empty());
         assert_eq!(via_derived, via_root);
+    }
+
+    #[test]
+    fn object_store_for_reuses_the_store_only_under_the_same_root() {
+        let storage =
+            Storage::new_with_base_url(Url::parse("file:///tmp/hudi/t1").unwrap()).unwrap();
+        let mut built = HashMap::new();
+        let (store, path) = storage
+            .object_store_for(&Url::parse("file:///var/blobs/a.bin").unwrap(), &mut built)
+            .unwrap();
+        assert!(Arc::ptr_eq(&store, &storage.object_store));
+        assert_eq!(path.as_ref(), "var/blobs/a.bin");
+
+        let (store, path) = storage
+            .object_store_for(&Url::parse("memory:///blobs/a.bin").unwrap(), &mut built)
+            .unwrap();
+        assert!(!Arc::ptr_eq(&store, &storage.object_store));
+        assert_eq!(path.as_ref(), "blobs/a.bin");
+        let (again, _) = storage
+            .object_store_for(&Url::parse("memory:///blobs/b.bin").unwrap(), &mut built)
+            .unwrap();
+        assert!(Arc::ptr_eq(&store, &again), "one store per root");
     }
 
     #[test]

@@ -1553,6 +1553,87 @@ fn metadata_compactions(path: &Path) -> usize {
 #[path = "common/variant_write.rs"]
 mod variant_write;
 
+/// hudi-rs writes BLOB columns, in-line and out of line, and Spark reads them as
+/// BLOB and materializes their bytes with `read_blob()`. Out-of-line references are
+/// absolute here, which every Spark bundle with BLOB support resolves.
+#[tokio::test]
+#[ignore = "requires a Hudi 1.2+ Spark bundle"]
+async fn rs_writes_spark_reads_blob() {
+    use hudi_test::blob::{BlobValue as Blob, blob_batch, write_blob_files};
+    if !enabled() {
+        return;
+    }
+    let env = spark_env();
+    for (kind, name) in [
+        (TableTypeValue::CopyOnWrite, "cow"),
+        (TableTypeValue::MergeOnRead, "mor"),
+    ] {
+        let temp = tempdir().unwrap();
+        let uri = temp.path().to_str().unwrap();
+        let prefix = format!("{uri}/");
+        let mut table = Table::create(uri)
+            .with_table_name("blobs")
+            .with_table_type(kind)
+            .with_record_key_fields(["id"])
+            .with_ordering_fields(["ts"])
+            .create()
+            .await
+            .unwrap();
+        write_blob_files(temp.path());
+        table
+            .append([blob_batch(
+                &prefix,
+                &["k1", "k2", "k3", "k4"],
+                1,
+                &[
+                    Blob::Inline(b"a"),
+                    Blob::Range(0, 10),
+                    Blob::Whole,
+                    Blob::Null,
+                ],
+                &[
+                    Blob::Inline(b"t"),
+                    Blob::Null,
+                    Blob::Range(100, 3),
+                    Blob::Null,
+                ],
+            )])
+            .await
+            .unwrap();
+        // 64 rows of 4 KiB in-line blobs, enough for the blob bytes to span pages.
+        let ids: Vec<String> = (0..64).map(|i| format!("m{i:02}")).collect();
+        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let payload: Vec<Blob> = (0..64)
+            .map(|i| {
+                let bytes: Vec<u8> = (0..4096).map(|j| ((i * 7 + j * 13) % 251) as u8).collect();
+                Blob::Inline(Box::leak(bytes.into_boxed_slice()))
+            })
+            .collect();
+        table
+            .append([blob_batch(
+                &prefix,
+                &ids,
+                1,
+                &payload,
+                &vec![Blob::Null; 64],
+            )])
+            .await
+            .unwrap();
+        let mut table = Table::new(uri).await.unwrap();
+        table
+            .upsert([blob_batch(
+                &prefix,
+                &["k1", "k2", "k5"],
+                2,
+                &[Blob::Range(20, 5), Blob::Inline(b"b"), Blob::Inline(b"")],
+                &[Blob::Null, Blob::Inline(b"u"), Blob::Null],
+            )])
+            .await
+            .unwrap();
+        run_spark(&env, "spark_read_blob.py", &[uri, name]);
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires Spark 4.1+ and a matching Hudi bundle"]
 async fn rs_writes_spark_reads_variant() {

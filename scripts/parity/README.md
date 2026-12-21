@@ -63,3 +63,4 @@ Run: `make parity` (sets `HUDI_SPARK_PARITY=1`; without it the tests no-op so
 regular CI is unaffected).
 
 With Spark 4.1+ and a matching Hudi bundle, the suite also checks native unshredded and shredded Variant appends, SQL nulls and Java commit metadata.
+With a Hudi 1.2+ bundle it also checks BLOB writes: Spark reads hudi-rs's COW and MOR BLOB columns as BLOB and `read_blob()` returns their inline and out-of-line bytes.
