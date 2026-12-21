@@ -727,8 +727,9 @@ fn open(staged: Staged) -> *mut HudiFfiWriteHandle {
 ///
 /// `partition_path` is relative to the table root, empty for an unpartitioned
 /// table; `write_token` is the Java-compatible token of this task attempt;
-/// `task_partition_id` feeds `_hoodie_commit_seqno`. Nothing is stored until
-/// [`hudi_ffi_write_handle_create_marker`].
+/// `task_partition_id` feeds `_hoodie_commit_seqno`. Opening stores nothing;
+/// the marker is stored by [`hudi_ffi_write_handle_create_marker`] or, before
+/// the file, by [`hudi_ffi_write_handle_close`].
 ///
 /// Returns a handle owned by the caller and released with
 /// [`hudi_ffi_free_write_handle`], or null on failure.
@@ -876,8 +877,9 @@ pub unsafe extern "C" fn hudi_ffi_write_handle_path(
     })
 }
 
-/// Store the handle's marker, which must exist before its first write so a
-/// rollback finds the file.
+/// Store the handle's marker now, so a failure surfaces before any rows are
+/// encoded. Optional: [`hudi_ffi_write_handle_close`] stores it before the
+/// file unless this call already did.
 ///
 /// Returns [`crate::HUDI_FFI_OK`] or [`crate::HUDI_FFI_ERROR`].
 ///
