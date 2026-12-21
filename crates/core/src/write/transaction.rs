@@ -183,6 +183,25 @@ fn ensure_inflight(state: &CommitState, instant: &str) -> Result<()> {
     }
 }
 
+/// Refuse to commit `instant` when a pending rollback targets it: a rollback
+/// that failed partway may have deleted its files already, so the instant can
+/// never commit.
+async fn ensure_not_rolling_back(
+    table: &Table,
+    files: &[FileMetadata],
+    instant: &str,
+) -> Result<()> {
+    if super::rollback::pending_rollback_targets(table, timeline_listing(files))
+        .await?
+        .contains(instant)
+    {
+        return Err(CoreError::Write(format!(
+            "cannot commit {instant}: a pending rollback targets it; complete it with rollback"
+        )));
+    }
+    Ok(())
+}
+
 /// Inflight commit instants, oldest first.
 pub(crate) async fn pending_commits(table: &Table) -> Result<Vec<String>> {
     Ok(timeline_listing(&timeline_files(table).await?)
@@ -225,15 +244,7 @@ pub(crate) async fn commit(
             }
             state => ensure_inflight(&state, instant)?,
         }
-        // A rollback that failed partway may have deleted the files already.
-        if super::rollback::pending_rollback_targets(table, timeline_listing(&files))
-            .await?
-            .contains(instant)
-        {
-            return Err(CoreError::Write(format!(
-                "cannot commit {instant}: a pending rollback targets it; complete it with rollback"
-            )));
-        }
+        ensure_not_rolling_back(table, &files, instant).await?;
         let operation = started_operation(table, instant).await?;
         bytes = commit_metadata_bytes_with_extra(
             table,
@@ -352,12 +363,13 @@ async fn rollback_and_fence_metadata_commit(table: &Table, instant: &str) -> Res
 }
 
 /// Checks run under the table lock before a staged commit completes: the
-/// instant is still inflight, and every file group it writes is still at the
-/// base file it was merged from and not retired by a completed replacecommit,
-/// a narrower check than Java's OCC conflict resolution. A partition with no
-/// merge is checked through `committed_file_ids`. On a refusal of an
-/// instant that has not completed, what this commit wrote to the metadata
-/// table is rolled back.
+/// instant is still inflight, no pending rollback targets it (one may have
+/// been stored since the commit first checked), and every file group it
+/// writes is still at the base file it was merged from and not retired by a
+/// completed replacecommit, a narrower check than Java's OCC conflict
+/// resolution. A partition with no merge is checked through
+/// `committed_file_ids`. On a refusal of an instant that has not completed,
+/// what this commit wrote to the metadata table is rolled back.
 pub(crate) async fn ensure_committable(
     table: &Table,
     instant: &str,
@@ -367,7 +379,10 @@ pub(crate) async fn ensure_committable(
     let files = timeline_files(table).await?;
     let state = commit_state(&files, instant);
     let checked = match ensure_inflight(&state, instant) {
-        Ok(()) => ensure_no_conflict(table, &files, instant, stats).await,
+        Ok(()) => match ensure_not_rolling_back(table, &files, instant).await {
+            Ok(()) => ensure_no_conflict(table, &files, instant, stats).await,
+            error => error,
+        },
         error => error,
     };
     if checked.is_err()

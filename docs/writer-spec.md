@@ -177,8 +177,9 @@ through `Table`, following Java's write client:
    deltacommit anew. It then deletes marked files that no merged status
    names (`HoodieTable#reconcileAgainstMarkers`), writes partition metafiles,
    and updates the metadata table `files` partition. Under the lock again it
-   checks that the instant is still inflight, that no completed replacecommit
-   retired a file group it writes, and that each file group's
+   checks that the instant is still inflight, that no pending rollback
+   targets it, that no completed replacecommit retired a file group it
+   writes, and that each file group's
    latest completed base file is the status's `prevBaseFile`, or that a new
    file group has no completed base file. A partition where it merges is
    listed on every commit. The file IDs of a partition where it only creates
