@@ -48,6 +48,29 @@ def _stub_docstrings():
 
 STUB_DOCSTRINGS = _stub_docstrings()
 
+# Registered only by the ``testing`` build feature, for the test suite.
+TEST_ONLY_FUNCTIONS = {"get_test_table_path", "verify_v9_txns_table"}
+
+
+def _stub_names():
+    """Public names the stub declares: the module's under ``""``, each class's under its name."""
+    stub = Path(hudi.__file__).parent / "_internal.pyi"
+    names = {"": set()}
+    for node in ast.parse(stub.read_text()).body:
+        if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
+            names[""].add(node.name)
+        if isinstance(node, ast.ClassDef):
+            names[node.name] = {
+                item.name if isinstance(item, ast.FunctionDef) else item.target.id
+                for item in node.body
+                if isinstance(item, ast.FunctionDef)
+                or (
+                    isinstance(item, ast.AnnAssign)
+                    and isinstance(item.target, ast.Name)
+                )
+            }
+    return names
+
 
 def test_stub_documents_the_write_api():
     names = {name for name, _ in STUB_DOCSTRINGS}
@@ -63,3 +86,22 @@ def test_runtime_docstring_matches_stub(name, stub_doc):
     for part in name.split("."):
         obj = getattr(obj, part)
     assert inspect.cleandoc(obj.__doc__ or "") == stub_doc
+
+
+def test_runtime_api_is_in_the_stub():
+    stub = _stub_names()
+    missing = []
+    for name, obj in vars(_internal).items():
+        if name.startswith("_") or name in TEST_ONLY_FUNCTIONS:
+            continue
+        if not callable(obj):
+            continue
+        if name not in stub[""]:
+            missing.append(name)
+        elif inspect.isclass(obj):
+            missing.extend(
+                f"{name}.{attr}"
+                for attr in vars(obj)
+                if not attr.startswith("_") and attr not in stub[name]
+            )
+    assert missing == []
