@@ -69,9 +69,10 @@ class HudiTableNotFoundError(HudiCoreError):
 
 class HudiSchemaMismatchError(HudiCoreError):
     """
-    Data, a filter or a projection does not match the table's schema, such as an append
-    or upsert whose columns differ from the table's or a filter on a column the table
-    lacks.
+    A schema error, most often data, a filter or a projection that does not match the
+    table's schema, such as an append or upsert whose columns differ from the table's or
+    a filter on a column the table lacks. A table schema or stored data that cannot be
+    interpreted raises it too.
     """
 
 class HudiUnsupportedError(HudiCoreError):
@@ -82,9 +83,14 @@ class HudiUnsupportedError(HudiCoreError):
 
 class HudiWriteConflictError(HudiCoreError):
     """
-    Another writer holds the instant this write needs, so the write stopped before
-    committing. It changed no rows; a pending instant may remain for rollback. Retrying
-    writes on a new instant.
+    An instant file this write needs already exists, so the write stopped before
+    committing. It changed no rows; a pending instant may remain for rollback.
+
+    Another writer may have started the same instant, or a failed write left the file
+    behind, so make sure no other writer is running on the table before retrying. Table
+    creation writes the metadata table's first instants under fixed names, so a conflict
+    there comes from files a failed creation left behind, and every retry fails the same
+    way until they are removed.
     """
 
 class HudiInvalidConfigError(HudiCoreError):

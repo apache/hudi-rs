@@ -63,13 +63,65 @@ use std::error::Error;
 
 type RecordBatchBoxStream = BoxStream<'static, HudiResult<RecordBatch>>;
 
-create_exception!(hudi._internal, HudiCoreError, PyException);
-create_exception!(hudi._internal, HudiTableNotFoundError, HudiCoreError);
-create_exception!(hudi._internal, HudiSchemaMismatchError, HudiCoreError);
-create_exception!(hudi._internal, HudiUnsupportedError, HudiCoreError);
-create_exception!(hudi._internal, HudiWriteConflictError, HudiCoreError);
-create_exception!(hudi._internal, HudiInvalidConfigError, HudiCoreError);
-create_exception!(hudi._internal, HudiStorageError, HudiCoreError);
+create_exception!(
+    hudi._internal,
+    HudiCoreError,
+    PyException,
+    "Raised for errors from the Hudi core library.\n\
+     \n\
+     The failures callers most often handle raise a subclass, so ``except HudiCoreError``\n\
+     catches every one of them. Errors raised through DataFusion keep this base class."
+);
+create_exception!(
+    hudi._internal,
+    HudiTableNotFoundError,
+    HudiCoreError,
+    "No Hudi table exists at the base URI: it has neither ``.hoodie/hoodie.properties``\n\
+     nor its backup."
+);
+create_exception!(
+    hudi._internal,
+    HudiSchemaMismatchError,
+    HudiCoreError,
+    "A schema error, most often data, a filter or a projection that does not match the\n\
+     table's schema, such as an append or upsert whose columns differ from the table's or\n\
+     a filter on a column the table lacks. A table schema or stored data that cannot be\n\
+     interpreted raises it too."
+);
+create_exception!(
+    hudi._internal,
+    HudiUnsupportedError,
+    HudiCoreError,
+    "The table, config or operation is valid Hudi but not supported here, such as an\n\
+     upsert with ``update_columns`` on a merge-on-read table."
+);
+create_exception!(
+    hudi._internal,
+    HudiWriteConflictError,
+    HudiCoreError,
+    "An instant file this write needs already exists, so the write stopped before\n\
+     committing. It changed no rows; a pending instant may remain for rollback.\n\
+     \n\
+     Another writer may have started the same instant, or a failed write left the file\n\
+     behind, so make sure no other writer is running on the table before retrying. Table\n\
+     creation writes the metadata table's first instants under fixed names, so a conflict\n\
+     there comes from files a failed creation left behind, and every retry fails the same\n\
+     way until they are removed."
+);
+create_exception!(
+    hudi._internal,
+    HudiInvalidConfigError,
+    HudiCoreError,
+    "A config value cannot be parsed or is not one the config accepts, or a user option\n\
+     conflicts with the table's ``hoodie.properties``."
+);
+create_exception!(
+    hudi._internal,
+    HudiStorageError,
+    HudiCoreError,
+    "A storage operation failed, such as denied access or a network error. A data file\n\
+     that fails to open or decode during a read raises :class:`HudiCoreError` instead."
+);
 
 fn convert_to_py_err<I>(err: I) -> PyErr
 where
@@ -80,8 +132,9 @@ where
 
 /// Raises the [`HudiCoreError`] subclass for the kind of failure `err` is.
 ///
-/// [`StorageError`] also carries Arrow, Parquet and column errors from decoding a file;
-/// those are not storage failures and keep the base class.
+/// [`StorageError`] also carries Arrow, Parquet and column errors from decoding a file,
+/// and an object a conditional write found already present; those are not storage
+/// failures and keep the base class.
 fn core_error_to_py_err(err: CoreError) -> PyErr {
     let message = err.to_string();
     match err {
@@ -94,8 +147,7 @@ fn core_error_to_py_err(err: CoreError) -> PyErr {
             StorageError::ObjectStoreError(_)
             | StorageError::ObjectStorePathError(_)
             | StorageError::ReaderError(_)
-            | StorageError::Creation(_)
-            | StorageError::AlreadyExists(..),
+            | StorageError::Creation(_),
         ) => HudiStorageError::new_err(message),
         _ => HudiCoreError::new_err(message),
     }
@@ -949,6 +1001,18 @@ impl HudiTable {
         Ok(HudiTable { inner })
     }
 
+    /// Insert ``data`` as one commit without looking up existing keys.
+    ///
+    /// Parameters:
+    ///     data (WriteData): A pyarrow ``Table``, ``RecordBatch``, ``RecordBatchReader``,
+    ///         a list of ``RecordBatch``, or any object implementing ``__arrow_c_stream__``
+    ///         (for example a polars or pandas >= 2.2 DataFrame).
+    ///
+    /// Returns:
+    ///     HudiWriteResult: ``num_writes`` and ``num_inserts`` are the rows written.
+    ///
+    /// Raises:
+    ///     HudiSchemaMismatchError: If ``data`` does not match the table schema.
     fn append(&mut self, data: &Bound<'_, PyAny>, py: Python) -> PyResult<HudiWriteResult> {
         let batches = to_batches(data)?;
         let result = py.detach(|| {
@@ -958,6 +1022,19 @@ impl HudiTable {
         Ok(HudiWriteResult::from(result))
     }
 
+    /// Update rows whose record key exists and insert the rest.
+    ///
+    /// Parameters:
+    ///     data (WriteData): Rows to upsert; see :meth:`append` for accepted types.
+    ///     update_columns (Optional[List[str]]): When set, matched rows only take these
+    ///         columns from ``data`` and keep their other values. Copy-on-write tables only.
+    ///
+    /// Returns:
+    ///     HudiWriteResult: The commit and its update/insert counts.
+    ///
+    /// Raises:
+    ///     HudiSchemaMismatchError: If ``data`` does not match the table schema.
+    ///     HudiUnsupportedError: If ``update_columns`` is set on a merge-on-read table.
     #[pyo3(signature = (data, update_columns=None))]
     fn upsert(
         &mut self,

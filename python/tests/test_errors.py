@@ -17,6 +17,9 @@
 
 """Each common failure raises its own HudiCoreError subclass."""
 
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
 import pyarrow as pa
 import pytest
 
@@ -107,6 +110,54 @@ def test_existing_instant_file_raises_write_conflict(tmp_path):
     (timeline / "00000000000000000.deltacommit.requested").touch()
     with pytest.raises(HudiWriteConflictError, match="already exists"):
         HudiTable.create(str(tmp_path / "t"), record_key="id", ordering_fields="ts")
+
+
+class _ObjectCreatedByAnotherWriter(BaseHTTPRequestHandler):
+    """An S3 endpoint where no object exists until a conditional PUT finds one."""
+
+    def do_HEAD(self):
+        self._reply(404)
+
+    def do_GET(self):
+        self._reply(404)
+
+    def do_PUT(self):
+        self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        self._reply(412)
+
+    def _reply(self, status):
+        self.send_response(status)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def log_message(self, *args):
+        pass
+
+
+def test_create_that_loses_a_race_raises_what_an_existing_table_raises(tmp_path):
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _ObjectCreatedByAnotherWriter)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    options = {
+        "aws_region": "us-east-1",
+        "aws_access_key_id": "test",
+        "aws_secret_access_key": "test",
+        "aws_endpoint": f"http://127.0.0.1:{server.server_address[1]}",
+        "aws_allow_http": "true",
+    }
+    try:
+        with pytest.raises(HudiCoreError, match="already exists") as raced:
+            HudiTable.create(
+                "s3://example-bucket/t",
+                record_key="id",
+                ordering_fields="ts",
+                storage_options=options,
+            )
+    finally:
+        server.shutdown()
+    new_table(tmp_path)
+    with pytest.raises(HudiCoreError, match="already exists") as existing:
+        HudiTable.create(str(tmp_path / "cow"), record_key="id", ordering_fields="ts")
+    assert type(raced.value) is type(existing.value) is HudiCoreError
 
 
 def test_bad_config_raises_invalid_config(tmp_path):

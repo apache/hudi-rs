@@ -126,8 +126,9 @@ pub enum CoreError {
     #[error("Write error: {0}")]
     Write(String),
 
-    /// Another writer holds the instant this write needs, so the write stops
-    /// before committing; retrying starts it on a new instant.
+    /// An instant file this write needs already exists, as when another writer
+    /// started the same instant or a failed write left it behind, so the write
+    /// stops before committing.
     #[error("Write conflict: {0}")]
     WriteConflict(String),
 

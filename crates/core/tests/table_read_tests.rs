@@ -210,6 +210,37 @@ async fn open_with_only_table_properties_backup_is_not_table_not_found() {
     );
 }
 
+/// The data table exists when its metadata table lacks `hoodie.properties`, so
+/// opening the metadata table does not report a missing table.
+#[tokio::test]
+async fn open_missing_metadata_table_is_not_table_not_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("t");
+    let uri = base.to_str().unwrap();
+    let mut table = Table::create(uri)
+        .with_table_name("t")
+        .with_record_key_fields(["id"])
+        .create()
+        .await
+        .unwrap();
+    let ids = std::sync::Arc::new(StringArray::from(vec!["a"]));
+    table
+        .append([RecordBatch::try_from_iter([("id", ids as _)]).unwrap()])
+        .await
+        .unwrap();
+    std::fs::remove_file(base.join(".hoodie/metadata/.hoodie/hoodie.properties")).unwrap();
+    let err = Table::new(uri)
+        .await
+        .unwrap()
+        .new_metadata_table()
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, CoreError::MetadataTable(_)) && err.to_string().contains(".hoodie/metadata"),
+        "{err}"
+    );
+}
+
 /// Test helper module for v6 tables (pre-1.0 spec)
 mod v6_tables {
     use super::*;
