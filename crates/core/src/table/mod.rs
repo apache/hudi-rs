@@ -7236,4 +7236,57 @@ mod tests {
         );
         Ok(())
     }
+
+    /// Without the `lance` feature a snapshot read of a Lance table fails naming
+    /// the feature, rather than returning only the slices it could read.
+    #[cfg(not(feature = "lance"))]
+    #[tokio::test]
+    async fn lance_table_snapshot_reads_fail_without_the_lance_feature() -> Result<()> {
+        use futures::StreamExt;
+        use hudi_test::TableFormat;
+
+        let refused = |err: &CoreError| {
+            err.to_string().contains("Unsupported base file format: lance (hudi-core was built without its `lance` feature")
+        };
+        for (sample, format) in [
+            (SampleTable::V9LanceNonpartitioned, TableFormat::Cow),
+            (SampleTable::V9LanceNonhivestyle, TableFormat::MorAvro),
+        ] {
+            // Without the format config each slice's reader resolves from its
+            // extension, so a slice the table layer skipped would read as success.
+            for strip_format in [false, true] {
+                let path = sample.path_fresh(format);
+                if strip_format {
+                    let props = PathBuf::from(&path).join(".hoodie/hoodie.properties");
+                    let text = std::fs::read_to_string(&props).unwrap();
+                    assert!(text.contains("hoodie.table.base.file.format=LANCE"));
+                    let kept: Vec<&str> = text
+                        .lines()
+                        .filter(|line| !line.starts_with("hoodie.table.base.file.format="))
+                        .collect();
+                    std::fs::write(&props, kept.join("\n")).unwrap();
+                }
+                let table = Table::new(&path).await?;
+                let err = table
+                    .read(&ReadOptions::new())
+                    .await
+                    .expect_err("read must not skip an unreadable Lance slice");
+                assert!(refused(&err), "{path} strip={strip_format}: read: {err}");
+
+                let streamed = match table.read_stream(&ReadOptions::new()).await {
+                    Ok(stream) => stream.collect::<Vec<_>>().await,
+                    Err(err) => vec![Err(err)],
+                };
+                assert!(
+                    streamed
+                        .iter()
+                        .any(|item| item.as_ref().is_err_and(&refused)),
+                    "{path} strip={strip_format}: read_stream must fail on an unreadable \
+                     Lance slice, got {} items",
+                    streamed.len()
+                );
+            }
+        }
+        Ok(())
+    }
 }

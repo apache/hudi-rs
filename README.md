@@ -66,7 +66,7 @@ bindings. It creates, writes, and reads Hudi tables from Rust and Python in a si
 | Writes            | Create, append, upsert, update, delete (by predicate, key, or key columns), overwrite, dynamic partition overwrite |
 | Table services    | Merge-on-read compaction (experimental: on demand, inline, or in the background), rollback of failed writes, timeline archival |
 | Metadata table    | File listings, column and partition stats, record-level index, kept up to date on every write and compacted as it grows (on by default) |
-| Base file formats | Parquet (read and write), Lance (read), HFile (metadata table)                                                  |
+| Base file formats | Parquet (read and write), Lance (read, `lance` feature), HFile (metadata table)                                 |
 | Variant columns   | Read, shredded or not, and append and upsert on version 9 tables; see the [reader spec](docs/reader-spec.md#variant-columns) and [writer spec](docs/writer-spec.md#variant-writes) |
 | Storage           | Local file system, Amazon S3, Azure Blob Storage, Google Cloud Storage                                          |
 | APIs              | Rust and Python (read and write); C++ and a C ABI (`hudi-ffi`) for file-slice reads                              |
@@ -184,12 +184,14 @@ under [Documentation](#documentation).
 
 - Python 3.10 or later. Wheels are published to PyPI.
 - Rust 1.95.0 or later.
-- The `hudi` crate carries two features: `datafusion` (off by default, see
-  [Apache DataFusion](#apache-datafusion)) and `spill-rocksdb` (on by default), the merge map's
+- The `hudi` crate carries three features: `datafusion` (off by default, see
+  [Apache DataFusion](#apache-datafusion)), `spill-rocksdb` (on by default), the merge map's
   on-disk tier, which a merge-on-read merge spills to when a file group's log records exceed
-  `hoodie.memory.merge.max.size`. RocksDB is built from source with `bindgen`, so it needs
-  `libclang` and a C++ toolchain; `default-features = false` drops it, and a merge that would have
-  spilled then fails instead.
+  `hoodie.memory.merge.max.size`, and `lance` (on by default), the Lance base file reader.
+  RocksDB is built from source with `bindgen`, so it needs `libclang` and a C++ toolchain;
+  `default-features = false` drops it, and a merge that would have spilled then fails instead.
+  Lance needs `protoc`; without the feature, reading a Lance base file fails with an error naming
+  it. A direct `hudi-core` dependency has `lance` off by default and must enable it to read Lance.
 
 ## Documentation
 
@@ -757,8 +759,8 @@ neither reader has one, the read fails rather than returning wrong rows; set
 `hoodie.read.file.group.reader.version=1` to read it the way it was read before, unless its base
 files are HFile, which version 1 cannot read.
 
-Base files are read from Parquet, Lance (`hoodie.table.base.file.format=lance`), and HFile (metadata
-tables only).
+Base files are read from Parquet, Lance (`hoodie.table.base.file.format=lance`, with the `lance`
+feature), and HFile (metadata tables only).
 
 ### File Group API
 
