@@ -165,8 +165,8 @@ time.
 ## Read-optimized reads of a merge-on-read table
 
 A merge-on-read table can be read from its Parquet base files only, skipping the log files.
-That is faster, and returns only the rows in each file group's latest base file, without the
-changes still in log files:
+Such a read returns only the rows in each file group's latest base file, without the changes
+still in log files:
 
 ```python
 from hudi import HudiReadConfig

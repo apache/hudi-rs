@@ -79,17 +79,17 @@ Incremental reads support `filters` (partition filters prune partitions) and `pr
 ## Checkpoint a consumer
 
 A consumer stores the end of the window it processed and starts the next read there. Fix the
-end before reading, so the stored checkpoint is exactly the window that was read:
+end before opening the table, so the stored checkpoint is exactly the window that was read:
 
 ```python
 import time
 from datetime import datetime, timedelta
 
 def consume(base_uri, checkpoint, lag=timedelta(seconds=5)):
-    table = HudiTable(base_uri)  # a new handle sees the commits made since the last run
     # A commit's completion time is minted just before its completed instant is stored, so end
-    # the window a little in the past rather than at the current time.
+    # the window a little in the past, and fix it before the handle lists the timeline.
     end = (datetime.now() - lag).strftime("%Y%m%d%H%M%S%f")[:17]
+    table = HudiTable(base_uri)  # a new handle sees the commits made since the last run
     return changes(table, checkpoint, end), end
 
 time.sleep(1.5)
@@ -108,6 +108,14 @@ The end above is in local time, matching the `LOCAL` timeline time zone hudi-rs 
 tables; for a table whose `HudiTable.timezone` is `utc` (`hoodie.table.timeline.timezone`),
 take the time in UTC. The first checkpoint can be the `completion_time` of the write the
 consumer starts after, or `"0"` to start from the beginning of the active timeline.
+
+The lag must exceed the time a writer takes to store its completed instant after minting the
+completion time. A commit that becomes visible later than that, with a completion time at or
+before a stored end, is skipped by every later window. Where storage writes can stall for
+longer, start each window some time before the stored checkpoint and drop the rows already
+processed, by `_hoodie_record_key` and `_hoodie_commit_time`. On version 6 tables the window
+bounds requested times, so a commit still running when the end was fixed is skipped the same
+way; overlap the windows there too.
 
 The Python timeline exposes each instant's requested time only (`HudiInstant.timestamp`),
 not its completion time, so a consumer cannot take its checkpoint from the timeline; use an

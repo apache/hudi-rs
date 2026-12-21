@@ -33,7 +33,7 @@ trips = HudiTable.create(
     f"{base}/trips",
     record_key="uuid",        # one field, or a list for a composite key
     partition_by="city",      # optional; a list for several fields
-    ordering_fields="ts",     # optional; the highest value wins when a key is written twice
+    ordering_fields="ts",     # optional; the highest value wins when an upsert meets a key twice
     table_type="cow",         # "cow" (default) or "mor"
 )
 print(trips.table_name, trips.table_type)
@@ -100,10 +100,12 @@ values.
 
 ## Ordering fields and duplicate keys
 
-`ordering_fields` decides which version of a key survives when the same key is written more
-than once, in one batch or across commits. With ordering fields the table uses Hudi's event-time
-ordering: the row with the highest value wins, even if it arrived earlier. Without them the
-latest write wins (commit-time ordering). See [Keep the latest version](merge-by-key.md#keep-the-latest-version).
+`ordering_fields` decides which version of a key survives when an upsert meets the same key
+more than once, in one batch or across commits. With ordering fields the table uses Hudi's
+event-time ordering: the row with the highest value wins, even if it arrived earlier. Without
+them the latest write wins (commit-time ordering). See [Keep the latest version](merge-by-key.md#keep-the-latest-version).
+`append` does not look keys up, so appending a key that is already stored keeps both rows,
+with or without ordering fields.
 
 ## Table type: copy-on-write or merge-on-read
 
@@ -111,7 +113,11 @@ latest write wins (commit-time ordering). See [Keep the latest version](merge-by
 |---|---|---|
 | Update or delete | rewrites the affected Parquet files | appends the changes to log files beside them |
 | Read | reads Parquet files as they are | merges each file's log files on read |
-| Maintenance | none | [compaction](maintenance.md#compact-a-merge-on-read-table) folds log files back into Parquet |
+| Maintenance | cleaning old file versions | [compaction](maintenance.md#compact-a-merge-on-read-table) folds log files back into Parquet; cleaning old file versions |
+
+hudi-rs does not clean yet: on either table type, each rewrite leaves the previous file versions
+on storage until Hudi's cleaner runs on the table from Spark (see
+[Maintenance](maintenance.md#cleaning-old-file-versions-not-yet)).
 
 Choose merge-on-read when updates and deletes are frequent and each touches a small part of
 large files, so rewriting those files on every write costs more than merging logs on read.
