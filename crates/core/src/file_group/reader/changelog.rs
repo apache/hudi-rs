@@ -155,7 +155,9 @@ impl FileGroupReader {
             if let Some(path) = &slice.base_file {
                 self.refuse_bootstrap_skeleton(path)?;
             }
-            let data_schema = self.v2_slice_schema(slice.base_path(), options).await?;
+            let data_schema = self
+                .v2_slice_schema(slice.base_path(), &slice.log_files, options)
+                .await?;
             let op_name = MetaField::Operation.as_ref();
             let synthetic_operation = data_schema
                 .as_ref()
