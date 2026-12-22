@@ -370,25 +370,27 @@ impl HudiReadOptions {
 
 /// Filters from `(field, op, value)` tuples. A list value is matched exactly by `IN` /
 /// `NOT IN`, without the string form's splitting and trimming.
+#[cfg(not(tarpaulin_include))]
 fn to_filters(filters: Vec<(String, String, OneOrMany)>) -> PyResult<Vec<Filter>> {
+    to_core_filters(filters).map_err(|e| PythonError::from(e).into())
+}
+
+fn to_core_filters(filters: Vec<(String, String, OneOrMany)>) -> HudiResult<Vec<Filter>> {
     filters
         .into_iter()
-        .map(|(field, op, value)| {
-            let filter = match value {
-                OneOrMany::One(value) => {
-                    Filter::try_from((field.as_str(), op.as_str(), value.as_str()))
+        .map(|(field, op, value)| match value {
+            OneOrMany::One(value) => {
+                Filter::try_from((field.as_str(), op.as_str(), value.as_str()))
+            }
+            OneOrMany::Many(values) => ExprOperator::from_str(&op).and_then(|op| {
+                if !op.is_multi_value() {
+                    return Err(CoreError::Schema(format!(
+                        "Operator {op} takes a single string value for field '{field}', \
+                         not a list; only IN and NOT IN take a list"
+                    )));
                 }
-                OneOrMany::Many(values) => ExprOperator::from_str(&op).and_then(|op| {
-                    if !op.is_multi_value() {
-                        return Err(CoreError::Schema(format!(
-                            "Operator {op} takes a single string value for field '{field}', \
-                             not a list; only IN and NOT IN take a list"
-                        )));
-                    }
-                    Filter::new(field, op, values)
-                }),
-            };
-            filter.map_err(|e| PythonError::from(e).into())
+                Filter::new(field, op, values)
+            }),
         })
         .collect()
 }
@@ -2340,8 +2342,9 @@ pub fn rt() -> &'static Runtime {
 #[cfg(test)]
 mod tests {
     use super::{
-        HudiWriteResult, has_sub_microsecond, is_unnamed_pandas_index, last_path_segment,
-        normalize_batch, pascal_to_screaming_snake, writable_field, writable_type,
+        HudiWriteResult, OneOrMany, has_sub_microsecond, is_unnamed_pandas_index,
+        last_path_segment, normalize_batch, pascal_to_screaming_snake, to_core_filters,
+        writable_field, writable_type,
     };
     use arrow::array::{
         Array, ArrayRef, DictionaryArray, Int8Array, Int64Array, LargeListArray, LargeStringArray,
@@ -2351,6 +2354,8 @@ mod tests {
     use arrow::datatypes::{DataType, Field, Fields, Schema, TimeUnit};
     use arrow::record_batch::RecordBatch;
     use hudi::WriteResult;
+    use hudi::expr::ExprOperator;
+    use hudi::expr::filter::Filter;
     use std::collections::HashMap;
     use std::sync::Arc;
 
@@ -2631,6 +2636,61 @@ mod tests {
         assert_eq!(last_path_segment("file:///data/trips//"), "trips");
         assert_eq!(last_path_segment("s3://bucket/warehouse/trips"), "trips");
         assert_eq!(last_path_segment("trips"), "trips");
+    }
+
+    fn filter_parts(f: &Filter) -> (&str, ExprOperator, Vec<&str>) {
+        let values = f.values.iter().map(String::as_str).collect();
+        (f.field.as_str(), f.operator, values)
+    }
+
+    #[test]
+    fn to_core_filters_splits_a_string_and_keeps_list_values_exact() {
+        let filters = to_core_filters(vec![
+            ("city".into(), "=".into(), OneOrMany::One("sf".into())),
+            ("city".into(), "IN".into(), OneOrMany::One("sf, la".into())),
+            (
+                "city".into(),
+                "IN".into(),
+                OneOrMany::Many(vec!["sf, la".into(), " ny ".into()]),
+            ),
+            (
+                "city".into(),
+                "not in".into(),
+                OneOrMany::Many(vec!["sf".into()]),
+            ),
+        ])
+        .unwrap();
+        let parts: Vec<_> = filters.iter().map(filter_parts).collect();
+        assert_eq!(
+            parts,
+            [
+                ("city", ExprOperator::Eq, vec!["sf"]),
+                ("city", ExprOperator::In, vec!["sf", "la"]),
+                ("city", ExprOperator::In, vec!["sf, la", " ny "]),
+                ("city", ExprOperator::NotIn, vec!["sf"]),
+            ]
+        );
+    }
+
+    #[test]
+    fn to_core_filters_rejects_a_list_for_a_single_value_operator() {
+        let err = to_core_filters(vec![(
+            "city".into(),
+            ">=".into(),
+            OneOrMany::Many(vec!["sf".into()]),
+        )])
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Data type error: Operator >= takes a single string value for field 'city', not a \
+             list; only IN and NOT IN take a list"
+        );
+        let err = to_core_filters(vec![("city".into(), "IN".into(), OneOrMany::Many(vec![]))])
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("requires at least one value"),
+            "{err}"
+        );
     }
 
     #[test]
