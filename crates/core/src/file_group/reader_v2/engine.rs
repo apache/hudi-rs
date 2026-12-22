@@ -1595,7 +1595,7 @@ impl HoodieFileGroupReader {
         file_name
             .parse::<crate::file_group::base_file::BaseFile>()
             .ok()
-            .map(|bf| bf.commit_timestamp)
+            .map(|bf| bf.commit_time)
     }
 
     /// Whether a base file's rows fall within `instant_range`, decided by the

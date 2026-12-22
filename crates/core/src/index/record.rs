@@ -198,7 +198,7 @@ async fn lookup_as_of(
             base.rsplit('/')
                 .next()
                 .and_then(|name| name.parse::<BaseFile>().ok())
-                .is_none_or(|base| base.commit_timestamp.as_str() > as_of)
+                .is_none_or(|base| base.commit_time.as_str() > as_of)
         };
         if slices.is_empty()
             || slices
@@ -1211,7 +1211,7 @@ mod tests {
         assert!(handle.timeline.listed.pending.contains(&pending));
         let as_of = handle
             .timeline
-            .get_latest_commit_timestamp_as_option()
+            .get_latest_commit_time_as_option()
             .unwrap()
             .to_string();
         assert!(completes_later < as_of && clean_completes_later < as_of);
