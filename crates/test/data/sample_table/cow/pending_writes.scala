@@ -113,7 +113,7 @@ def writeTable(): Unit = {
     val requested = client.startCommit()
     client.close()
     println(s"PEND_OK $name inflight=$inflight replace=$replace requested=$requested")
-  } catch { case e: Throwable => println(s"PEND_FAIL $name $e"); var c = e.getCause; while (c != null) { println(s"  CAUSE $c"); c = c.getCause } }
+  } catch { case e: Throwable => println(s"PEND_FAIL $name $e"); var c = e.getCause; while (c != null) { println(s"  CAUSE $c"); c = c.getCause }; System.exit(1) }
 }
 
 writeTable()

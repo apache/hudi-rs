@@ -1745,6 +1745,48 @@ mod tests {
                 );
             }
 
+            // Layout 2 names a completed file `{requested}_{completion}.{action}`;
+            // a pending instant, and every instant on layout 1, has no completion time.
+            let java_completion: HashMap<String, String> = std::fs::read_to_string(
+                Path::new(&table.gold_timeline_dir(format)).join("files.jsonl"),
+            )
+            .unwrap()
+            .lines()
+            .filter_map(|line| {
+                let java: Value = serde_json::from_str(line).unwrap();
+                let (requested, rest) = java["file"].as_str()?.split_once('_')?;
+                let (completion, _) = rest.split_once('.')?;
+                Some((requested.to_string(), completion.to_string()))
+            })
+            .collect();
+            let listed = create_test_timeline(base_url.clone())
+                .await
+                .get_instants(&[], &[], false)
+                .await
+                .unwrap();
+            let completion: Vec<_> = listed
+                .iter()
+                .map(|i| (i.requested_time.clone(), i.completion_time.clone()))
+                .collect();
+            let expected: Vec<_> = listed
+                .iter()
+                .map(|i| {
+                    let time = java_completion.get(&i.requested_time).cloned();
+                    (i.requested_time.clone(), time)
+                })
+                .collect();
+            assert_eq!(completion, expected, "{table:?}");
+            let completed = listed
+                .iter()
+                .filter(|i| i.state == State::Completed)
+                .count();
+            let expected_with_time = if matches!(table, SampleTable::V6PendingWrites) {
+                0
+            } else {
+                completed
+            };
+            assert_eq!(java_completion.len(), expected_with_time, "{table:?}");
+
             let timeline = create_test_timeline(base_url).await;
             let pending = timeline
                 .get_instants(
@@ -1896,6 +1938,8 @@ mod tests {
                     "commit.requested.empty",
                     "replacecommit.inflight.text",
                 ],
+                // Java writes this plan with every field null, so it pins that
+                // the file decodes, not what a requested replace commit holds.
                 &["replacecommit.requested.avro"],
             ),
             (

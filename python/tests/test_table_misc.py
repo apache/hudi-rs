@@ -289,6 +289,16 @@ def test_timeline_get_instants_lists_pending_writes_in_latest_state(
     completed = timeline.get_instants(actions=[write_action], states=["completed"])
     assert [i.state for i in completed] == ["", "", ""]
     assert all(i.requested_time < pending[0].requested_time for i in completed)
+    # Table version 6 records no completion times; a pending instant has none.
+    assert [i.completion_time for i in pending] == [None, None, None]
+    has_completion_time = table_name.startswith("v9")
+    assert all(
+        (i.completion_time is not None) == has_completion_time for i in completed
+    )
+    assert all(
+        i.completion_time is None or i.completion_time > i.requested_time
+        for i in completed
+    )
 
     metadata_timeline = HudiTable(f"{table_path}/.hoodie/metadata").get_timeline()
     assert metadata_timeline.get_instants(states=["requested", "inflight"]) == []
