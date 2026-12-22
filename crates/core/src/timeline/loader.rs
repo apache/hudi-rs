@@ -283,7 +283,7 @@ impl TimelineLoader {
 
     /// Returns the directory for active timeline instants.
     ///
-    /// - Layout One (v6-v8): `.hoodie/`
+    /// - Layout One (before table version 8): `.hoodie/`
     /// - Layout Two (v8+): `.hoodie/{timeline_path}` (configurable via `hoodie.timeline.path`, default: `timeline`)
     fn get_active_timeline_dir(&self) -> String {
         match self.layout {
@@ -296,7 +296,7 @@ impl TimelineLoader {
 
     /// Returns the directory for archived timeline instants.
     ///
-    /// - Layout One (v6-v8): `hoodie.archivelog.folder` under `.hoodie/` (resolves to `.hoodie/archived` by default)
+    /// - Layout One (before table version 8): `hoodie.archivelog.folder` under `.hoodie/` (resolves to `.hoodie/archived` by default)
     /// - Layout Two (v8+): `.hoodie/{timeline_path}/{history_path}` (LSM history)
     fn get_archived_timeline_dir(&self) -> String {
         match self.layout {
@@ -525,7 +525,7 @@ impl TimelineLoader {
 
     /// Load instant metadata from storage and parse based on the layout version.
     ///
-    /// Layout Version 1 (v6-v8): JSON format
+    /// Layout Version 1 (before table version 8): JSON format
     /// Layout Version 2 (v8+): Avro format
     ///
     /// Returns the metadata as a JSON Map for uniform processing.
@@ -602,7 +602,7 @@ impl TimelineLoader {
 
     /// Load instant metadata and return as a JSON string.
     ///
-    /// Layout Version 1 (v6-v8): Return raw JSON bytes
+    /// Layout Version 1 (before table version 8): Return raw JSON bytes
     /// Layout Version 2 (v8+): Parse Avro and serialize to JSON
     pub(crate) async fn load_instant_metadata_as_json(&self, instant: &Instant) -> Result<String> {
         let bytes = self.read_instant_file(instant).await?;
