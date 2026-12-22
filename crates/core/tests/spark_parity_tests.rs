@@ -1469,7 +1469,7 @@ async fn parity_k_rs_compaction_spark_interop() {
         .unwrap();
     let plan = CompactionPlan {
         operations: Some(vec![CompactionOperation {
-            base_instant_time: Some(slice.creation_instant_time().to_string()),
+            base_instant_time: Some(slice.base_instant_time().to_string()),
             delta_file_paths: Some(slice.log_files.iter().map(|log| log.file_name()).collect()),
             data_file_path: slice.base_file.as_ref().map(|base| base.file_name()),
             file_id: Some(slice.file_id().to_string()),

@@ -659,16 +659,16 @@ async fn test_archived_deltacommit_log_sorts_and_merges_before_newer_log() {
             "expected archived and active log in one slice"
         );
         assert!(
-            logs[0].completion_timestamp.is_none(),
+            logs[0].completion_time.is_none(),
             "archived deltacommit log has no active completion time"
         );
         assert!(
-            logs[1].completion_timestamp.is_some(),
+            logs[1].completion_time.is_some(),
             "active deltacommit log has a completion time"
         );
         assert_eq!(
             logs.iter()
-                .map(|l| l.timestamp.as_str())
+                .map(|l| l.delta_commit_time.as_str())
                 .collect::<Vec<_>>(),
             vec![archived_instant.as_str(), active_instant.as_str()],
             "log files in a slice must be ordered by instant time"
