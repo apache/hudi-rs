@@ -37,7 +37,7 @@ use crate::metadata::rollback::{
 use crate::storage::Storage;
 use crate::storage::file_metadata::FileMetadata;
 use crate::table::Table;
-use crate::write::append::{generate_instant_time, is_layout_two, timeline_dir};
+use crate::write::append::{generate_instant_time, timeline_dir};
 use crate::write::markers::{delete_marker_dir, parse_marker_name, read_markers};
 
 const METADATA_BASE: &str = ".hoodie/metadata";
@@ -625,11 +625,10 @@ async fn rollback_instant(
         version: Some(1),
         instants_rollback: vec![target],
     };
-    let completion = if is_layout_two(table) {
-        generate_instant_time().await
-    } else {
-        rollback_ts.clone()
-    };
+    // Rollback runs only on timeline layout 2 (enforced by
+    // `ensure_writable_table_version`), so completed rollbacks always carry a
+    // distinct completion timestamp.
+    let completion = generate_instant_time().await;
     storage
         .put_file_if_absent(
             &format!("{timeline_dir}/{rollback_ts}_{completion}.rollback"),
