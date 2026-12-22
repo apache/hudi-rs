@@ -99,6 +99,12 @@ impl From<PythonError> for PyErr {
     }
 }
 
+/// Emits a `DeprecationWarning` attributed to the caller of the deprecated API.
+fn warn_deprecated(py: Python, message: &std::ffi::CStr) -> PyResult<()> {
+    let category = py.get_type::<pyo3::exceptions::PyDeprecationWarning>();
+    PyErr::warn(py, &category, message, 1)
+}
+
 /// Selects the read semantic on :class:`HudiReadOptions`.
 #[cfg(not(tarpaulin_include))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -595,7 +601,8 @@ impl HudiFileGroupReader {
 /// Attributes:
 ///     file_id (str): The id of the file group this file slice belongs to.
 ///     partition_path (str): The path of the partition containing this file slice.
-///     creation_instant_time (str): The creation instant time of this file slice.
+///     base_instant_time (str): The base instant time of this file slice, the instant that
+///         created it.
 ///     base_file_name (str): The name of the base file.
 ///     base_file_size (int): The on-disk size of the base file in bytes.
 ///     base_file_byte_size (int): The in-memory size of the base file in bytes.
@@ -611,7 +618,7 @@ pub struct HudiFileSlice {
     #[pyo3(get)]
     partition_path: String,
     #[pyo3(get)]
-    creation_instant_time: String,
+    base_instant_time: String,
     #[pyo3(get)]
     base_file_name: String,
     #[pyo3(get)]
@@ -630,6 +637,19 @@ pub struct HudiFileSlice {
 #[cfg(not(tarpaulin_include))]
 #[pymethods]
 impl HudiFileSlice {
+    /// Deprecated alias of :attr:`base_instant_time`.
+    ///
+    /// .. deprecated:: 0.8.0
+    ///     Use :attr:`base_instant_time` instead.
+    #[getter]
+    fn creation_instant_time(&self, py: Python) -> PyResult<String> {
+        warn_deprecated(
+            py,
+            c"HudiFileSlice.creation_instant_time is deprecated; use base_instant_time",
+        )?;
+        Ok(self.base_instant_time.clone())
+    }
+
     /// Returns the relative path of the base file for this file slice.
     ///
     /// Returns:
@@ -697,7 +717,7 @@ impl From<&FileSlice> for HudiFileSlice {
     fn from(f: &FileSlice) -> Self {
         let file_id = f.file_id().to_string();
         let partition_path = f.partition_path.to_string();
-        let creation_instant_time = f.creation_instant_time().to_string();
+        let base_instant_time = f.base_instant_time().to_string();
         // A slice with no base file reports an empty name and zero sizes rather
         // than changing the shape of what Python already receives.
         let base_file_name = f
@@ -723,7 +743,7 @@ impl From<&FileSlice> for HudiFileSlice {
         HudiFileSlice {
             file_id,
             partition_path,
-            creation_instant_time,
+            base_instant_time,
             base_file_name,
             base_file_size,
             base_file_byte_size,
@@ -750,10 +770,36 @@ impl HudiInstant {
     /// (``yyyyMMddHHmmssSSS`` or ``yyyyMMddHHmmss``).
     ///
     /// Returns:
-    ///     str: The requested timestamp of the instant.
+    ///     str: The requested time of the instant.
     #[getter]
-    pub fn timestamp(&self) -> String {
-        self.inner.timestamp.to_string()
+    pub fn requested_time(&self) -> String {
+        self.inner.requested_time.to_string()
+    }
+
+    /// When the action completed, in the Hudi timeline format.
+    ///
+    /// Returns:
+    ///     Optional[str]: The completion time, or ``None`` when the instant is not completed or
+    ///         the table's timeline records no completion times (table version 6).
+    #[getter]
+    pub fn completion_time(&self) -> Option<String> {
+        self.inner.completion_time.clone()
+    }
+
+    /// Deprecated alias of :attr:`requested_time`.
+    ///
+    /// .. deprecated:: 0.8.0
+    ///     Use :attr:`requested_time` instead.
+    ///
+    /// Returns:
+    ///     str: The requested time of the instant.
+    #[getter]
+    pub fn timestamp(&self, py: Python) -> PyResult<String> {
+        warn_deprecated(
+            py,
+            c"HudiInstant.timestamp is deprecated; use requested_time",
+        )?;
+        Ok(self.requested_time())
     }
 
     /// The timeline action of the instant.
@@ -775,14 +821,30 @@ impl HudiInstant {
         self.inner.state.as_ref().to_string()
     }
 
-    /// The instant time (:attr:`timestamp`) as milliseconds since the Unix epoch, reading it in
-    /// the table's timeline timezone (``hoodie.table.timeline.timezone``, UTC when unset).
+    /// The requested time (:attr:`requested_time`) as milliseconds since the Unix epoch, reading
+    /// it in the table's timeline timezone (``hoodie.table.timeline.timezone``, UTC when unset).
     ///
     /// Returns:
     ///     int: Milliseconds since the Unix epoch.
     #[getter]
-    pub fn epoch_mills(&self) -> i64 {
+    pub fn epoch_millis(&self) -> i64 {
         self.inner.epoch_millis
+    }
+
+    /// Deprecated alias of :attr:`epoch_millis`.
+    ///
+    /// .. deprecated:: 0.8.0
+    ///     Use :attr:`epoch_millis` instead.
+    ///
+    /// Returns:
+    ///     int: Milliseconds since the Unix epoch.
+    #[getter]
+    pub fn epoch_mills(&self, py: Python) -> PyResult<i64> {
+        warn_deprecated(
+            py,
+            c"HudiInstant.epoch_mills is deprecated; use epoch_millis",
+        )?;
+        Ok(self.epoch_millis())
     }
 }
 
@@ -2117,19 +2179,38 @@ impl HudiTimeline {
         })
     }
 
-    /// Returns the instant time of the latest completed commit, delta commit, or replace
+    /// Returns the requested time of the latest completed commit, delta commit, or replace
     /// commit. Raises ``HudiCoreError`` if the table has no completed commit.
     ///
+    /// The latest commit is the one with the greatest requested time. On table version 8 and
+    /// above, commits can complete out of requested order, so this can differ from the latest
+    /// completion time.
+    ///
     /// Returns:
-    ///     str: The instant time in the Hudi timeline format.
-    pub fn get_latest_commit_timestamp(&self, py: Python) -> PyResult<String> {
+    ///     str: The requested time in the Hudi timeline format.
+    pub fn get_latest_commit_time(&self, py: Python) -> PyResult<String> {
         py.detach(|| {
-            let commit_timestamp = self
+            let commit_time = self
                 .inner
-                .get_latest_commit_timestamp()
+                .get_latest_commit_time()
                 .map_err(PythonError::from)?;
-            Ok(commit_timestamp)
+            Ok(commit_time)
         })
+    }
+
+    /// Deprecated alias of :meth:`get_latest_commit_time`.
+    ///
+    /// .. deprecated:: 0.8.0
+    ///     Use :meth:`get_latest_commit_time` instead.
+    ///
+    /// Returns:
+    ///     str: The requested time in the Hudi timeline format.
+    pub fn get_latest_commit_timestamp(&self, py: Python) -> PyResult<String> {
+        warn_deprecated(
+            py,
+            c"HudiTimeline.get_latest_commit_timestamp is deprecated; use get_latest_commit_time",
+        )?;
+        self.get_latest_commit_time(py)
     }
 
     /// Returns the Avro schema recorded in the latest completed commit's metadata.
@@ -2568,7 +2649,7 @@ mod tests {
         super::HudiFileSlice {
             file_id: "fg-0".to_string(),
             partition_path: partition_path.to_string(),
-            creation_instant_time: "20240101000000000".to_string(),
+            base_instant_time: "20240101000000000".to_string(),
             base_file_name: "fg-0_0-1-1_20240101000000000.parquet".to_string(),
             base_file_size: 0,
             base_file_byte_size: 0,
