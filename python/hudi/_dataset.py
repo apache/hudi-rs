@@ -45,9 +45,10 @@ class HudiDataset:
     ``as_of_timestamp``, and :attr:`schema` follows that timeline.
 
     A scan reads only the ``columns`` it returns, or every column when its ``filter``
-    names one it does not return. The ``filter`` is applied to the rows Hudi returns;
-    Hudi's partition, file and record-index pruning comes from the ``filters`` of the
-    read options. An incremental query is read in full at the start of each scan.
+    names one it does not return or names a column by position. The ``filter`` is
+    applied to the rows Hudi returns; Hudi's partition, file and record-index pruning
+    comes from the ``filters`` of the read options. An incremental query is read in
+    full at the start of each scan.
 
     - Polars: ``polars.scan_pyarrow_dataset(dataset)`` passes its projection and
       predicate to the scan.
@@ -194,6 +195,12 @@ class HudiDataset:
         # A scan of no columns still needs one to carry the row count.
         names = list(dict.fromkeys(columns)) or schema.names[:1]
         if filter is not None:
+            # A column named by position (``pc.field(0)``) would mean a different one in
+            # the narrowed read. Arrow prints every positional reference, nested or not,
+            # as ``FieldPath(...)``, and its string form is the only view pyarrow gives
+            # of an expression's references; a false match only reads more columns.
+            if "FieldPath(" in str(filter):
+                return None
             narrowed = pa.schema([schema.field(name) for name in names])
             try:
                 ds.Scanner.from_batches(iter(()), schema=narrowed, filter=filter)

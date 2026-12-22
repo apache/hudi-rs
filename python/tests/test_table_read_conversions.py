@@ -313,6 +313,19 @@ def test_dataset_scan_reads_only_its_columns_and_applies_its_filter(trips_table)
         dataset.to_table(columns=["no_such_column"])
 
 
+def test_dataset_scan_with_a_positional_filter_reads_every_column(trips_table):
+    """``pc.field(0)`` is ``_hoodie_commit_time`` in the read schema but ``id`` in a read
+    narrowed to the scan's columns, so the scan must not narrow the read."""
+    table = trips_table.table
+    recording = RecordingTable(table)
+    dataset = HudiDataset(recording)
+    first_commit = pc.field(0) == trips_table.first.requested_time
+
+    result = dataset.to_table(columns=["id", "city"], filter=first_commit)
+    assert result.to_pylist() == [{"id": "t1", "city": "sf"}]
+    assert recording.reads[-1].projection is None
+
+
 def test_dataset_options_pass_through(trips_table):
     table = trips_table.table
     as_of = HudiReadOptions().with_as_of_timestamp(trips_table.first.requested_time)
