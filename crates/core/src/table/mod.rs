@@ -1381,6 +1381,118 @@ impl Table {
         }
     }
 
+    /// Stream file slices targeted by a read, in unspecified order.
+    ///
+    /// Storage-backed snapshot reads limit concurrent partition listings. Discovery
+    /// lists every object under each top-level data directory, so its cost follows
+    /// the file count. Dropping the stream drops outstanding partition futures.
+    /// Metadata-backed reads use the same materialized plan as [`Self::get_file_slices`]
+    /// to preserve index semantics. Incremental reads retain the touched file IDs.
+    ///
+    /// # Example
+    /// ```ignore
+    /// use futures::TryStreamExt;
+    /// use hudi::table::ReadOptions;
+    ///
+    /// let mut slices = table.get_file_slices_stream(&ReadOptions::new()).await?;
+    /// while let Some(slice) = slices.try_next().await? {
+    ///     schedule(slice);
+    /// }
+    /// ```
+    pub async fn get_file_slices_stream(
+        &self,
+        options: &ReadOptions,
+    ) -> Result<futures::stream::BoxStream<'static, Result<FileSlice>>> {
+        use futures::{StreamExt, TryStreamExt, stream};
+
+        if self.is_metadata_table_enabled() {
+            return Ok(
+                stream::iter(self.get_file_slices(options).await?.into_iter().map(Ok)).boxed(),
+            );
+        }
+        let prepared = self.prepare_reader_options(options)?;
+        let base_file_only = self.is_base_file_only(&prepared)?;
+        let Some(timestamp) = prepared.end_timestamp() else {
+            return Ok(stream::empty().boxed());
+        };
+        let incremental = prepared.query_type()? == QueryType::Incremental;
+        if incremental && prepared.start_timestamp().is_none() {
+            return Ok(stream::empty().boxed());
+        }
+        if !incremental && prepared.as_of_timestamp().is_some() {
+            self.timeline.validate_timestamp_as_of(timestamp).await?;
+        }
+        self.ensure_readable_schema_history().await?;
+        let estimator = self.get_or_init_estimator(timestamp).await;
+        let (timeline_view, touched) = if incremental {
+            let timeline = self
+                .timeline
+                .as_of_completion_time(Self::incremental_window_end(&prepared)?)?;
+            let groups = timeline
+                .get_file_groups_between(prepared.start_timestamp(), Some(timestamp), estimator)
+                .await?;
+            let mut touched: HashMap<String, HashSet<String>> = HashMap::new();
+            for group in groups {
+                touched
+                    .entry(group.partition_path)
+                    .or_default()
+                    .insert(group.file_id);
+            }
+            (timeline.create_view_as_of(timestamp).await?, Some(touched))
+        } else {
+            (self.timeline.create_view_as_of(timestamp).await?, None)
+        };
+        let filters = &prepared.filters;
+        let data_schema = self.get_schema().await?;
+        let partition_schema = match self.partition_path_schema()? {
+            Some(schema) => schema,
+            None => project_partition_schema(&data_schema, &self.partition_field_names()?)?,
+        };
+        let table_schema = prepend_meta_fields(Arc::new(data_schema))?;
+        validate_fields_against_schemas(filters, [&table_schema, &partition_schema])?;
+
+        let partition_pruner =
+            PartitionPruner::new(filters, &partition_schema, self.hudi_configs.as_ref())?;
+        // Base-file footer stats cannot exclude records introduced by MOR logs.
+        let file_pruner = if base_file_only {
+            FilePruner::new(filters, &table_schema, &partition_schema)?
+        } else {
+            FilePruner::empty()
+        };
+        let slices = self
+            .file_system_view
+            .get_file_slices_stream(
+                partition_pruner,
+                file_pruner,
+                table_schema,
+                Arc::new(timeline_view),
+                estimator.cloned(),
+            )
+            .await?;
+        let configs = self.hudi_configs.clone();
+        Ok(slices
+            .try_filter(move |slice| {
+                futures::future::ready(
+                    (!base_file_only || slice.base_file.is_some())
+                        && touched.as_ref().is_none_or(|groups| {
+                            groups
+                                .get(&slice.partition_path)
+                                .is_some_and(|ids| ids.contains(slice.file_id()))
+                        }),
+                )
+            })
+            .and_then(move |mut slice| {
+                if base_file_only {
+                    slice.log_files.clear();
+                }
+                futures::future::ready(
+                    refuse_bootstrap_skeletons(&configs, std::slice::from_ref(&slice))
+                        .map(|()| slice),
+                )
+            })
+            .boxed())
+    }
+
     /// The file slices a snapshot read at `timestamp` plans, after refusing an
     /// explicit `as_of_timestamp` the cleaner has cleaned (see
     /// [`Timeline::validate_timestamp_as_of`]). A read with no `as_of_timestamp`
@@ -3644,7 +3756,7 @@ mod tests {
 
     #[tokio::test]
     async fn empty_hudi_table_read_apis_return_empty() {
-        use futures::StreamExt;
+        use futures::{StreamExt, TryStreamExt};
 
         let base_url = SampleTable::V6Empty.url_to_cow();
         let hudi_table = Table::new(base_url.path()).await.unwrap();
@@ -3664,6 +3776,15 @@ mod tests {
 
         let mut snapshot_stream = hudi_table.read_stream(&ReadOptions::new()).await.unwrap();
         assert!(snapshot_stream.next().await.is_none());
+
+        let file_slices = hudi_table
+            .get_file_slices_stream(&ReadOptions::new())
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert!(file_slices.is_empty());
     }
 
     #[tokio::test]
@@ -3827,6 +3948,155 @@ mod tests {
             .unwrap();
         assert!(!snapshot_slices.is_empty());
         assert!(!incremental_slices.is_empty());
+    }
+
+    #[tokio::test]
+    async fn hudi_table_get_file_slices_stream_matches_eager_snapshot() -> Result<()> {
+        use futures::TryStreamExt;
+
+        let base_url = SampleTable::V6SimplekeygenNonhivestyle.url_to_cow();
+        let hudi_table = Table::new(base_url.path()).await?;
+        let options = ReadOptions::new().with_filters([("byteField", ">=", "20")])?;
+
+        let mut eager = hudi_table.get_file_slices(&options).await?;
+        let mut streamed = hudi_table
+            .get_file_slices_stream(&options)
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?;
+
+        let compare = |left: &FileSlice, right: &FileSlice| {
+            left.partition_path
+                .cmp(&right.partition_path)
+                .then_with(|| left.file_id().cmp(right.file_id()))
+                .then_with(|| {
+                    left.creation_instant_time()
+                        .cmp(right.creation_instant_time())
+                })
+        };
+        eager.sort_by(compare);
+        streamed.sort_by(compare);
+        assert_eq!(streamed, eager);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_file_slices_stream_uses_column_stats_without_per_file_reads() -> Result<()> {
+        use crate::storage::recording::{RequestKind, record_storage_requests};
+        use futures::TryStreamExt;
+
+        let path = SampleTable::V9TxnsSimpleMeta.path_to_cow_fresh();
+        let options = ReadOptions::new().with_filters([("txn_ts", ">=", "1700800000000")])?;
+        let mut eager = Table::new(&path).await?.get_file_slices(&options).await?;
+        let recording = record_storage_requests(std::time::Duration::ZERO, false);
+        let table = Table::new(&path).await?;
+        let mut streamed = table
+            .get_file_slices_stream(&options)
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?;
+        let requests = recording.log.requests();
+        drop(recording);
+        assert!(
+            requests.iter().any(|r| r.kind == RequestKind::Get
+                && r.path.contains("/.hoodie/metadata/column_stats/"))
+        );
+        let data_files: HashSet<_> = requests
+            .iter()
+            .filter(|r| {
+                r.kind == RequestKind::Get
+                    && !r.path.contains("/.hoodie/")
+                    && r.path.ends_with(".parquet")
+            })
+            .map(|r| r.path.as_str())
+            .collect();
+        assert!(data_files.len() <= 1, "{data_files:?}");
+        assert!(!eager.is_empty());
+        eager.sort_by(|a, b| a.file_id().cmp(b.file_id()));
+        streamed.sort_by(|a, b| a.file_id().cmp(b.file_id()));
+        assert_eq!(streamed, eager);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn hudi_table_get_file_slices_stream_matches_eager_metadata_snapshot() -> Result<()> {
+        use futures::TryStreamExt;
+
+        let base_url = SampleTable::V9TxnsSimpleMeta.url_to_cow();
+        let hudi_table = Table::new(base_url.path()).await?;
+        assert!(hudi_table.is_metadata_table_enabled());
+
+        let mut eager = hudi_table.get_file_slices(&ReadOptions::new()).await?;
+        let mut streamed = hudi_table
+            .get_file_slices_stream(&ReadOptions::new())
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?;
+        eager.sort_by(|left, right| {
+            left.partition_path
+                .cmp(&right.partition_path)
+                .then_with(|| left.file_id().cmp(right.file_id()))
+        });
+        streamed.sort_by(|left, right| {
+            left.partition_path
+                .cmp(&right.partition_path)
+                .then_with(|| left.file_id().cmp(right.file_id()))
+        });
+        assert_eq!(streamed, eager);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn hudi_table_get_file_slices_stream_matches_eager_metadata_fallback() -> Result<()> {
+        use futures::TryStreamExt;
+
+        let table_path = SampleTable::V9TxnsSimpleMeta.path_to_cow_fresh();
+        let root = std::path::Path::new(&table_path);
+        std::fs::rename(
+            root.join(".hoodie/metadata"),
+            root.join(".hoodie/metadata-unavailable"),
+        )
+        .unwrap();
+        let table = Table::new(&table_path).await?;
+        assert!(table.is_metadata_table_enabled());
+        assert!(table.get_or_init_metadata_table().await.is_err());
+        let options = ReadOptions::new();
+        let mut eager = table.get_file_slices(&options).await?;
+        let mut streamed = table
+            .get_file_slices_stream(&options)
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?;
+        assert!(!eager.is_empty());
+        let compare = |left: &FileSlice, right: &FileSlice| {
+            left.partition_path
+                .cmp(&right.partition_path)
+                .then_with(|| left.file_id().cmp(right.file_id()))
+        };
+        eager.sort_by(compare);
+        streamed.sort_by(compare);
+        assert_eq!(streamed, eager);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn hudi_table_get_file_slices_stream_matches_eager_incremental() -> Result<()> {
+        use futures::TryStreamExt;
+
+        let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
+        let hudi_table = Table::new(base_url.path()).await?;
+        let options = ReadOptions::new()
+            .with_query_type(QueryType::Incremental)
+            .with_start_timestamp(EARLIEST_START_TIMESTAMP);
+
+        let eager = hudi_table.get_file_slices(&options).await?;
+        let streamed = hudi_table
+            .get_file_slices_stream(&options)
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?;
+        assert_eq!(streamed, eager);
+        Ok(())
     }
 
     #[tokio::test]

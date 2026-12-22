@@ -64,14 +64,14 @@ Per-slice reads — reading a single `FileSlice` the caller already selected (ty
 
 `with_batch_size` scope: it sizes the batches of a slice that has **no log files**, which is read straight from the base file. A slice **with** log files is merged. The merge by record key sizes its own chunks (`MERGE_CHUNK_ROWS`, 1024) so that one chunk of merging is a bounded amount of synchronous work; `hoodie.read.stream.batch_size` has no effect there. A merge that settles on the vectorized position-based merge reads the base in `hoodie.read.stream.batch_size` rows, never fewer than 1024, and puts the log rows that replace base rows at the end of each base batch, so the batch size also decides where those rows land. An eager read passes the batch size to the merge the same way, so it returns the rows in the order a streaming read with the same options emits them.
 
-Timestamp resolution: all four public entry points — `read`, `read_stream`, `get_file_slices`, and `create_file_group_reader_with_options` — go through a single `prepare_reader_options` step that (1) strips timestamps irrelevant to the query type (snapshot discards `start/end_timestamp`; incremental discards `as_of_timestamp`) and (2) resolves the remaining timestamps into the `EndTimestamp` / `StartTimestamp` that `FileGroupReader` needs for log-scan bounds and commit-time filtering. Callers may set all three for convenience; only the applicable ones take effect.
+Timestamp resolution: all five public entry points — `read`, `read_stream`, `get_file_slices`, `get_file_slices_stream`, and `create_file_group_reader_with_options` — go through a single `prepare_reader_options` step that (1) strips timestamps irrelevant to the query type (snapshot discards `start/end_timestamp`; incremental discards `as_of_timestamp`) and (2) resolves the remaining timestamps into the `EndTimestamp` / `StartTimestamp` that `FileGroupReader` needs for log-scan bounds and commit-time filtering. Callers may set all three for convenience; only the applicable ones take effect.
 
 Which knobs each API consumes:
 
 | API                                                              | query type | as-of | start/end | filters | projection | batch size | hudi_options pass-through |
 |------------------------------------------------------------------|:----------:|:-----:|:---------:|:-------:|:----------:|:----------:|:-------------------------:|
 | `read` / `read_stream`                                           | yes        | when Snapshot | when Incremental | yes | yes | streaming | yes |
-| `get_file_slices`                                                | yes        | when Snapshot | when Incremental | yes | — | — | — |
+| `get_file_slices` / `get_file_slices_stream`                     | yes        | when Snapshot | when Incremental | yes | — | — | — |
 | `create_file_group_reader_with_options`                          | yes        | when Snapshot | when Incremental | — | — | — | yes |
 | `FileGroupReader::read_file_slice` / `_from_paths`               | —          | — | — | yes | yes | — | — |
 | `FileGroupReader::read_file_slice_stream` / `_from_paths_stream` | —          | — | — | yes | yes | yes | — |
@@ -82,7 +82,7 @@ Notes:
 - An incremental query errors with `Unsupported` on a table with `hoodie.populate.meta.fields=false`, as in Spark, since `_hoodie_commit_time` is the only record of which rows a commit changed.
 - The `hudi_options` bag is a per-read override layer — set arbitrary `hoodie.read.*` configs (e.g. `hoodie.read.use.read_optimized.mode = true`) for this single read. Each read config declares a scope. A `ReadOnly` one — `hoodie.read.query.type` and the as-of/start/end timestamps — selects *which* read to perform, so it flows exclusively through `ReadOptions` and is dropped when set on the table. A `TableOrRead` one describes *how* to read, so it may be set on the table and overridden here. The full list is in the [README](../README.md#read-configs).
 - Per-slice reads are exposed only by `FileGroupReader`. The `Table` type owns logical reads (snapshot, incremental); per-slice reads are physical and belong at the file-group layer. To read one slice with table-level configs, build a `FileGroupReader` via `Table::create_file_group_reader_with_options` and call its per-slice methods. The method resolves timestamps automatically (e.g. `AsOfTimestamp` → `EndTimestamp`), so callers can pass the same `ReadOptions` used for `get_file_slices`.
-- For parallel reads, call `get_file_slices(...)` and bucket the result with `hudi::util::collection::split_into_chunks` or your engine's preferred partitioning policy.
+- For parallel reads, call `get_file_slices(...)` and bucket the result with `hudi::util::collection::split_into_chunks`, or consume `get_file_slices_stream(...)` directly as unordered partition plans become available. Storage-backed snapshots list root directories once, exclude metadata directories, and recursively stream the remaining subtrees (paginated by cloud backends). Discovery retains the root-directory list and unique emitted partition paths for exact-once emission. In-flight partition listings remain bounded. Discovery visits every object in the data subtrees, so planning cost follows file count. Metadata-enabled plans and the incremental touched-file-group lookup are materialized eagerly.
 
 Timestamp formats are documented in [§6](#timestamps).
 
@@ -128,6 +128,7 @@ All public symbols are re-exported from the `hudi` crate.
 | `get_partition_schema()`                                                   | `Result<Schema>`                                     |
 | `get_timeline()`                                                           | `&Timeline`                                          |
 | `get_file_slices(&ReadOptions)`                                            | `Result<Vec<FileSlice>>` (dispatches on `query_type`) |
+| `get_file_slices_stream(&ReadOptions)`                                     | `Result<BoxStream<'static, Result<FileSlice>>>` (unordered; dispatches on `query_type`) |
 | `create_file_group_reader_with_options(read_options, extra_storage_overrides)` | `Result<FileGroupReader>`                            |
 | `read(&ReadOptions)`                                                       | `Result<Vec<RecordBatch>>` (dispatches on `query_type`) |
 | `read_stream(&ReadOptions)`                                                | `Result<BoxStream<'static, Result<RecordBatch>>>` (errors on `Incremental`) |
@@ -357,7 +358,7 @@ A timezone offset (`Z` or `±HH:MM`) is required for RFC 3339 inputs — naive `
 
 ### Empty results
 
-A table with no completed commits yields empty `Vec` / `List` for eager reads and `get_file_slices`, and an empty stream for `read_stream`.
+A table with no completed commits yields empty `Vec` / `List` for eager reads and `get_file_slices`, and an empty stream for `read_stream` and `get_file_slices_stream`.
 
 ### Errors
 
