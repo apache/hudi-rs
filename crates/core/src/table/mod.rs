@@ -75,7 +75,7 @@ use crate::table::partition::{PartitionPruner, is_table_partitioned, project_par
 use crate::timeline::util::format_timestamp;
 use crate::timeline::view::TimelineView;
 use crate::timeline::{EARLIEST_START_TIMESTAMP, Timeline};
-use crate::write::{CommitOptions, WriteOperationType, WriteStatus};
+use crate::write::{CommitOptions, StartCommitOptions, WriteOperationType, WriteStatus};
 use arrow::record_batch::RecordBatch;
 use arrow_schema::{DataType, Field, Schema};
 use std::borrow::Borrow;
@@ -2659,9 +2659,10 @@ impl Table {
     /// Supports COW tables at version 8 or 9 whose metadata table, if any,
     /// indexes only `files`. The instant's action follows Java
     /// `CommitUtils#getCommitActionType`: insert, upsert, bulk insert and
-    /// delete start a commit; insert overwrite, insert overwrite table and
-    /// delete partition start a replacecommit, whose requested file names the
-    /// operation. Earlier instants stay
+    /// delete start a commit; insert overwrite and insert overwrite table
+    /// start a replacecommit, whose requested file names the operation. A
+    /// delete partition, which names its partitions, starts with
+    /// [`Self::start_commit_with_options`]. Earlier instants stay
     /// pending, so a caller may start the next commit before completing the
     /// last. Any other writer's
     /// eager rollback, such as that of [`Self::append`] and the other write
@@ -2728,8 +2729,25 @@ impl Table {
     /// # }
     /// ```
     pub async fn start_commit(&mut self, operation: WriteOperationType) -> Result<String> {
+        self.start_commit_with_options(operation, &StartCommitOptions::default())
+            .await
+    }
+
+    /// [`Self::start_commit`] with `options`: the partition paths an insert
+    /// overwrite or a partition delete replaces, recorded in the
+    /// replacecommit's requested file so [`Self::commit`] and
+    /// [`Self::recommit`] replace the same ones. Fails, before anything is
+    /// stored, on partition paths for any other operation, a partition
+    /// delete with none, and a partition path with an empty, `.` or `..`
+    /// segment, an empty one on a partitioned table, or a non-empty one on an
+    /// unpartitioned table.
+    pub async fn start_commit_with_options(
+        &mut self,
+        operation: WriteOperationType,
+        options: &StartCommitOptions,
+    ) -> Result<String> {
         self.validate_for_write(async { Ok(()) }).await?;
-        crate::write::transaction::start_commit(self, operation).await
+        crate::write::transaction::start_commit(self, operation, options).await
     }
 
     /// Complete the inflight `instant` with the status of every flush it
@@ -2751,17 +2769,17 @@ impl Table {
     /// counts once.
     ///
     /// A replacecommit replaces, as Java does, the latest file groups of
-    /// [`CommitOptions::partition_paths`](crate::write::CommitOptions::partition_paths),
-    /// or without them of the partitions its statuses write (insert
+    /// the partition paths [`Self::start_commit_with_options`] recorded, or
+    /// without them of the partitions its statuses write (insert
     /// overwrite), of every partition the table lists (insert overwrite
     /// table), or of the partition paths (delete partition, which takes no
     /// statuses), listed when it commits. It fails if a status was merged
-    /// from a base file, if a partition path is malformed, and if a commit
-    /// that completed after the instant started wrote or replaced a file
-    /// group it replaces. A file group such a commit created in a replaced
-    /// partition counts when that commit completed before the listing, and
-    /// otherwise survives, as in Java. A replacecommit, or a commit that
-    /// merges into a base file, fails while any clustering is pending.
+    /// from a base file, and if a commit that completed after the instant
+    /// started wrote or replaced a file group it replaces. A file group such
+    /// a commit, other than a replacecommit, created is not replaced and
+    /// survives. A replacecommit, or a
+    /// commit that merges into a base file, fails while any clustering is
+    /// pending.
     ///
     /// Call it once every handle of the instant has closed. A failure before
     /// the commit is stored keeps the staged files; complete the instant with

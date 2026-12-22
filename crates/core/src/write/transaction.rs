@@ -57,17 +57,6 @@ pub struct CommitOptions {
     /// checkpoint. The commit's `schema` entry is always the schema passed to
     /// the commit, as Java's `CommitUtils#buildMetadata` sets it last.
     pub extra_metadata: HashMap<String, String>,
-    /// Relative partition paths whose latest file groups a replacecommit
-    /// replaces. For `INSERT_OVERWRITE`, the only partitions it replaces, in
-    /// place of those the statuses write, so an overwrite with no statuses
-    /// still replaces them and a status in another partition stays a plain
-    /// insert (Java's static overwrite, `hoodie.static.overwrite.partition.paths`,
-    /// `SparkInsertOverwriteCommitActionExecutor#getPartitionToReplacedFileIds`).
-    /// For `DELETE_PARTITION`, the partitions it deletes (the `partitions` of
-    /// `SparkRDDWriteClient#deletePartitions`). Refused for every other
-    /// operation. A path has no empty, `.` or `..` segment, and is `""` only
-    /// on an unpartitioned table.
-    pub partition_paths: Vec<String>,
 }
 
 impl CommitOptions {
@@ -81,6 +70,32 @@ impl CommitOptions {
         self.extra_metadata.insert(key.into(), value.into());
         self
     }
+}
+
+/// Options for
+/// [`Table::start_commit_with_options`](crate::table::Table::start_commit_with_options).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct StartCommitOptions {
+    /// Relative partition paths whose latest file groups the replacecommit
+    /// replaces, recorded in its requested file so every commit and recommit
+    /// of the instant replaces the same ones. For `INSERT_OVERWRITE`, the only
+    /// partitions it replaces, in place of those the statuses write, so an
+    /// overwrite with no statuses still replaces them and a status in another
+    /// partition stays a plain insert (Java's static overwrite,
+    /// `SparkInsertOverwriteCommitActionExecutor#getPartitionToReplacedFileIds`).
+    /// For `DELETE_PARTITION`, the partitions it deletes, which it requires
+    /// (the `partitions` of `SparkRDDWriteClient#deletePartitions`). Refused
+    /// for every other operation. A path has no empty, `.` or `..` segment,
+    /// and is `""` only on an unpartitioned table.
+    pub partition_paths: Vec<String>,
+}
+
+impl StartCommitOptions {
+    /// Options with no partition paths.
+    pub fn new() -> Self {
+        Self::default()
+    }
 
     /// Add partitions to [`Self::partition_paths`].
     pub fn with_partition_paths(
@@ -92,6 +107,10 @@ impl CommitOptions {
         self
     }
 }
+
+/// The `extraMetadata` entry of a replacecommit's requested file that holds
+/// [`StartCommitOptions::partition_paths`], as a JSON array.
+const PARTITION_PATHS_KEY: &str = "partitionPaths";
 
 /// Refused before any side effect: the commit derives no record keys or
 /// column ranges, so a table whose metadata table indexes them would go stale.
@@ -125,12 +144,26 @@ fn ensure_supported(table: &Table) -> Result<()> {
 /// Java `BaseHoodieWriteClient#startCommit` without its eager rollback: the
 /// caller may keep earlier instants open and complete them later. A
 /// replacecommit's requested file names the operation, as the overwrite
-/// verbs write it.
-pub(crate) async fn start_commit(table: &Table, operation: WriteOperationType) -> Result<String> {
+/// verbs write it, and the partition paths it replaces.
+pub(crate) async fn start_commit(
+    table: &Table,
+    operation: WriteOperationType,
+    options: &StartCommitOptions,
+) -> Result<String> {
     ensure_supported(table)?;
+    ensure_partition_paths(table, operation, &options.partition_paths)?;
     let action = operation.commit_action_type(table.is_mor());
     let requested_bytes = if action == Action::ReplaceCommit {
-        HoodieRequestedReplaceMetadata::for_operation(operation.as_ref()).to_avro_bytes()?
+        let mut requested = HoodieRequestedReplaceMetadata::for_operation(operation.as_ref());
+        if !options.partition_paths.is_empty() {
+            let paths = serde_json::to_string(&options.partition_paths)
+                .map_err(|e| CoreError::Write(format!("cannot record partition paths: {e}")))?;
+            requested
+                .extra_metadata
+                .get_or_insert_with(HashMap::new)
+                .insert(PARTITION_PATHS_KEY.to_string(), paths);
+        }
+        requested.to_avro_bytes()?
     } else {
         Vec::new()
     };
@@ -298,10 +331,23 @@ pub(crate) async fn commit(
         action = started_action.clone();
         ensure_not_rolling_back(table, &files, instant).await?;
         let operation = started_operation(table, instant, inflight).await?;
-        ensure_operation_input(table, instant, operation, &stats, options)?;
+        let partition_paths = if action == Action::ReplaceCommit {
+            started_partition_paths(table, instant).await?
+        } else {
+            Vec::new()
+        };
+        ensure_operation_input(instant, operation, &stats, &partition_paths)?;
         ensure_no_pending_clustering(&files, instant, action == Action::ReplaceCommit, &stats)?;
         partition_to_replace_file_ids = if action == Action::ReplaceCommit {
-            Some(partition_to_replace_file_ids_at_commit(table, operation, &stats, options).await?)
+            let replaced = partition_to_replace_file_ids_at_commit(
+                table,
+                &files,
+                instant,
+                operation,
+                &stats,
+                &partition_paths,
+            );
+            Some(replaced.await?)
         } else {
             None
         };
@@ -387,30 +433,51 @@ async fn started_operation(
     }
 }
 
-/// Refused before any side effect: input the operation does not take. An
-/// overwrite writes only new file groups, as Java's insert-overwrite
-/// partitioner assigns its records only to new ones, and a partition delete
-/// (Java `SparkDeletePartitionCommitActionExecutor`) writes no files and
-/// names its partitions. Only these two name partitions.
-fn ensure_operation_input(
+/// The partition paths [`start_commit`] recorded in the requested file of the
+/// replacecommit `instant`: none when it was given none, or when the file is
+/// empty or unreadable, as another writer may leave it.
+async fn started_partition_paths(table: &Table, instant: &str) -> Result<Vec<String>> {
+    let requested: Instant =
+        format!("{instant}.{}.requested", Action::ReplaceCommit.as_ref()).parse()?;
+    let path = requested.relative_path_with_base(&timeline_dir(table))?;
+    let bytes = table.file_system_view.storage.get_file_data(&path).await?;
+    let metadata = HoodieRequestedReplaceMetadata::from_avro_bytes(&bytes).ok();
+    match metadata
+        .as_ref()
+        .and_then(|metadata| metadata.extra_metadata.as_ref())
+        .and_then(|extra| extra.get(PARTITION_PATHS_KEY))
+    {
+        Some(paths) => serde_json::from_str(paths).map_err(|e| {
+            CoreError::Write(format!(
+                "cannot commit {instant}: its requested file records unreadable partition \
+                 paths: {e}"
+            ))
+        }),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// Refused before [`start_commit`] stores anything: partition paths for an
+/// operation that does not take them, a `DELETE_PARTITION` with none, or a
+/// malformed one. Only `INSERT_OVERWRITE` and `DELETE_PARTITION` name
+/// partitions.
+fn ensure_partition_paths(
     table: &Table,
-    instant: &str,
     operation: WriteOperationType,
-    stats: &[HoodieWriteStat],
-    options: &CommitOptions,
+    partition_paths: &[String],
 ) -> Result<()> {
     let name = operation.as_ref();
     let deletes_partitions = operation == WriteOperationType::DeletePartition;
     let names_partitions = deletes_partitions || operation == WriteOperationType::InsertOverwrite;
-    if deletes_partitions && options.partition_paths.is_empty() {
+    if deletes_partitions && partition_paths.is_empty() {
         return Err(CoreError::Write(format!(
-            "cannot commit {instant}: {name} names no partitions to delete"
+            "cannot start {name}: it names no partitions to delete"
         )));
     }
-    if !names_partitions && !options.partition_paths.is_empty() {
+    if !names_partitions && !partition_paths.is_empty() {
         return Err(CoreError::Write(format!(
-            "cannot commit {instant}: partition paths are for INSERT_OVERWRITE and \
-             DELETE_PARTITION, not {name}"
+            "cannot start {name}: partition paths are for INSERT_OVERWRITE and \
+             DELETE_PARTITION"
         )));
     }
     let partitioned = is_table_partitioned(&table.hudi_configs)?;
@@ -424,11 +491,32 @@ fn ensure_operation_input(
                     .any(|segment| matches!(segment, "" | "." | ".."))
         }
     };
-    if let Some(path) = options.partition_paths.iter().find(malformed) {
+    if let Some(path) = partition_paths.iter().find(malformed) {
         return Err(CoreError::Write(format!(
-            "cannot commit {instant}: '{path}' is not a partition path of this table; a \
-             path has no empty, '.' or '..' segment, and is empty only on an unpartitioned \
-             table"
+            "cannot start {name}: '{path}' is not a partition path of this table; a path has \
+             no empty, '.' or '..' segment, and is empty only on an unpartitioned table"
+        )));
+    }
+    Ok(())
+}
+
+/// Refused before any side effect: input the operation does not take. An
+/// overwrite writes only new file groups, as Java's insert-overwrite
+/// partitioner assigns its records only to new ones, and a partition delete
+/// (Java `SparkDeletePartitionCommitActionExecutor`) writes no files and
+/// names its partitions, which an instant another writer started may not
+/// record.
+fn ensure_operation_input(
+    instant: &str,
+    operation: WriteOperationType,
+    stats: &[HoodieWriteStat],
+    partition_paths: &[String],
+) -> Result<()> {
+    let name = operation.as_ref();
+    let deletes_partitions = operation == WriteOperationType::DeletePartition;
+    if deletes_partitions && partition_paths.is_empty() {
+        return Err(CoreError::Write(format!(
+            "cannot commit {instant}: {name} names no partitions to delete"
         )));
     }
     if deletes_partitions && let Some(stat) = stats.first() {
@@ -489,8 +577,8 @@ fn ensure_no_pending_clustering(
 }
 
 /// The replacecommit's `partitionToReplaceFileIds`: the latest file groups of
-/// the given partition paths, or without them of the partitions the statuses
-/// write (Java
+/// the partition paths [`start_commit`] recorded, or without them of the
+/// partitions the statuses write (Java
 /// `SparkInsertOverwriteCommitActionExecutor#getPartitionToReplacedFileIds`),
 /// of every partition the table lists
 /// (`SparkInsertOverwriteTableCommitActionExecutor`), or of the partitions to
@@ -498,14 +586,62 @@ fn ensure_no_pending_clustering(
 /// has an entry, empty when it has no file group, as in Java. Read under the
 /// table lock from the timeline as it is now, not as this handle loaded it,
 /// listing only the named partitions unless the whole table is replaced.
+///
+/// On a copy-on-write table, a file group that a commit (not a
+/// replacecommit) completed after `instant` was requested created is left
+/// out: the overwrite did not read it, and it survives, as when Java lists
+/// the partition before that commit completes. Counting it would make that
+/// commit conflict with every attempt to commit the instant. A replacecommit's
+/// new file groups, the output of another overwrite or of a clustering, stay
+/// in, so it conflicts; so do those of a merge-on-read deltacommit, whose
+/// log-file stats do not mark a new file group.
 async fn partition_to_replace_file_ids_at_commit(
     table: &mut Table,
+    timeline: &[FileMetadata],
+    instant: &str,
     operation: WriteOperationType,
     stats: &[HoodieWriteStat],
-    options: &CommitOptions,
+    partition_paths: &[String],
 ) -> Result<HashMap<String, Vec<String>>> {
     table.timeline.reload_completed_commits().await?;
     table.clear_read_caches();
+    let mut replaced =
+        list_partition_to_replace_file_ids(table, operation, stats, partition_paths).await?;
+    if table.is_mor() || replaced.values().all(Vec::is_empty) {
+        return Ok(replaced);
+    }
+    let mut created: HashSet<(String, String)> = HashSet::new();
+    for (other, metadata) in commits_completed_since(table, timeline, instant).await? {
+        if other.action != Action::Commit {
+            continue;
+        }
+        for (partition, stat) in HoodieCommitMetadata::from_json_map(&metadata)?.iter_write_stats()
+        {
+            if let Some(file_id) = &stat.file_id
+                && creates_file_group(stat)
+            {
+                created.insert((partition.clone(), file_id.clone()));
+            }
+        }
+    }
+    for (partition, ids) in &mut replaced {
+        ids.retain(|id| !created.contains(&(partition.clone(), id.clone())));
+    }
+    Ok(replaced)
+}
+
+/// Whether `stat` of a copy-on-write commit is the first write of its file
+/// group: Java records the previous commit of a new file group as `"null"`.
+fn creates_file_group(stat: &HoodieWriteStat) -> bool {
+    matches!(stat.prev_commit.as_deref(), None | Some("null"))
+}
+
+async fn list_partition_to_replace_file_ids(
+    table: &Table,
+    operation: WriteOperationType,
+    stats: &[HoodieWriteStat],
+    partition_paths: &[String],
+) -> Result<HashMap<String, Vec<String>>> {
     if operation == WriteOperationType::InsertOverwriteTable {
         let mut replaced: HashMap<String, Vec<String>> = table
             .all_partition_paths()
@@ -518,10 +654,10 @@ async fn partition_to_replace_file_ids_at_commit(
         }
         return Ok(replaced);
     }
-    let partitions: BTreeSet<String> = if options.partition_paths.is_empty() {
+    let partitions: BTreeSet<String> = if partition_paths.is_empty() {
         stats.iter().map(|s| partition_of(s).to_string()).collect()
     } else {
-        options.partition_paths.iter().cloned().collect()
+        partition_paths.iter().cloned().collect()
     };
     let Some(timestamp) = table.timeline.get_latest_commit_time_as_option() else {
         return Ok(partitions.into_iter().map(|p| (p, Vec::new())).collect());
@@ -695,25 +831,20 @@ async fn ensure_no_conflict(
     Ok(())
 }
 
-/// Java `SimpleConcurrentFileWritesConflictResolutionStrategy#hasConflict`
-/// for a replacecommit, against the commits, deltacommits and replacecommits
-/// that completed after `instant` was requested, leaving out compactions on
-/// a merge-on-read table as `#getCandidateInstants` does: one that wrote or
-/// replaced a file group this commit replaces conflicts
-/// (`ConcurrentOperation#getMutatedPartitionAndFileIds`).
-async fn ensure_no_replace_conflict(
+/// The commits, deltacommits and replacecommits in `timeline` that completed
+/// after `instant` was requested, leaving out compactions on a merge-on-read
+/// table, with their commit metadata: the candidates of Java
+/// `SimpleConcurrentFileWritesConflictResolutionStrategy#getCandidateInstants`.
+async fn commits_completed_since(
     table: &Table,
     timeline: &[FileMetadata],
     instant: &str,
-    partition_to_replace_file_ids: &HashMap<String, Vec<String>>,
-) -> Result<()> {
-    let replaced: HashSet<(&str, &str)> = partition_to_replace_file_ids
-        .iter()
-        .flat_map(|(partition, ids)| ids.iter().map(move |id| (partition.as_str(), id.as_str())))
-        .collect();
-    if replaced.is_empty() {
-        return Ok(());
-    }
+) -> Result<
+    Vec<(
+        Instant,
+        std::sync::Arc<serde_json::Map<String, serde_json::Value>>,
+    )>,
+> {
     let candidates: Vec<Instant> = timeline
         .iter()
         .filter_map(|file| file.name.parse::<Instant>().ok())
@@ -731,17 +862,36 @@ async fn ensure_no_replace_conflict(
         })
         .collect();
     let reads: Vec<_> = candidates
-        .iter()
+        .into_iter()
         .map(|other| async move {
-            let metadata = table.timeline.get_instant_metadata(other).await?;
+            let metadata = table.timeline.get_instant_metadata(&other).await?;
             Ok::<_, CoreError>((other, metadata))
         })
         .collect();
-    let read: Vec<_> = futures::stream::iter(reads)
+    futures::stream::iter(reads)
         .buffer_unordered(write_task_parallelism(table))
         .try_collect()
-        .await?;
-    for (other, metadata) in read {
+        .await
+}
+
+/// Java `SimpleConcurrentFileWritesConflictResolutionStrategy#hasConflict`
+/// for a replacecommit, against [`commits_completed_since`] `instant` was
+/// requested: one that wrote or replaced a file group this commit replaces
+/// conflicts (`ConcurrentOperation#getMutatedPartitionAndFileIds`).
+async fn ensure_no_replace_conflict(
+    table: &Table,
+    timeline: &[FileMetadata],
+    instant: &str,
+    partition_to_replace_file_ids: &HashMap<String, Vec<String>>,
+) -> Result<()> {
+    let replaced: HashSet<(&str, &str)> = partition_to_replace_file_ids
+        .iter()
+        .flat_map(|(partition, ids)| ids.iter().map(move |id| (partition.as_str(), id.as_str())))
+        .collect();
+    if replaced.is_empty() {
+        return Ok(());
+    }
+    for (other, metadata) in commits_completed_since(table, timeline, instant).await? {
         let mut mutated: Vec<(String, String, &str)> =
             HoodieCommitMetadata::from_json_map(&metadata)?
                 .iter_write_stats()

@@ -24,8 +24,9 @@
 //! transaction. Merge-on-read tables also compact (experimental) with `compact` and
 //! `await_compaction`. Files staged with [`CreateHandle`] and [`MergeHandle`] are committed
 //! with `start_commit`, which takes a [`WriteOperationType`] and starts a commit or, for an
-//! overwrite or partition delete, a replacecommit, `commit` and `recommit`, which take
-//! [`CommitOptions`], `rollback` and `pending_commits`. This module holds
+//! overwrite or partition delete, a replacecommit, `start_commit_with_options`, which also
+//! takes [`StartCommitOptions`], `commit` and `recommit`, which take [`CommitOptions`],
+//! `rollback` and `pending_commits`. This module holds
 //! [`WriteResult`], [`UpsertOptions`], [`CompactionResult`], the [`TableCreateBuilder`] behind
 //! [`Table::create`](crate::table::Table::create), and the lock provider types. Every write
 //! returns a [`WriteResult`].
@@ -69,7 +70,7 @@ pub(crate) use rewrite::{
     dynamic_partition_overwrite_batches, maybe_compact_inline, overwrite_batches, update_filter,
     upsert_batches,
 };
-pub use transaction::CommitOptions;
+pub use transaction::{CommitOptions, StartCommitOptions};
 
 use std::collections::HashMap;
 use std::str::FromStr;
