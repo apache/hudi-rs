@@ -1246,7 +1246,8 @@ impl Table {
     /// the table populates them, narrowed to `options.projection` in its order. A read
     /// that matches no rows returns no batches, so this is where its caller finds the
     /// columns. A table with no completed commit and no create schema has no columns
-    /// yet, and its read schema is empty.
+    /// yet, and its read schema is empty whatever the projection, as its read returns
+    /// no batches.
     ///
     /// This holds for file group reader version 2, the default. With
     /// `hoodie.read.file.group.reader.version=1` a read can return a base file's own
@@ -1255,14 +1256,14 @@ impl Table {
     /// # Errors
     ///
     /// Returns [`CoreError::Schema`] when `options.projection` names a column the
-    /// table does not have, as the read itself does.
+    /// table's schema does not have, as the read itself does.
     pub async fn get_read_schema(&self, options: &ReadOptions) -> Result<Schema> {
         let schema = match self.data_schema_for_read().await {
             Ok(schema) => schema,
             Err(CoreError::SchemaNotFound(_))
                 if self.timeline.get_latest_commit_time_as_option().is_none() =>
             {
-                Schema::empty()
+                return Ok(Schema::empty());
             }
             Err(e) => return Err(e),
         };
@@ -3640,6 +3641,10 @@ mod tests {
             .unwrap();
         assert!(created.read(&ReadOptions::new()).await.unwrap().is_empty());
         let schema = created.get_read_schema(&ReadOptions::new()).await.unwrap();
+        assert!(schema.fields().is_empty());
+        let projected = ReadOptions::new().with_projection(["id"]);
+        assert!(created.read(&projected).await.unwrap().is_empty());
+        let schema = created.get_read_schema(&projected).await.unwrap();
         assert!(schema.fields().is_empty());
     }
 

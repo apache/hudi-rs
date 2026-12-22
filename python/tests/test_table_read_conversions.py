@@ -26,7 +26,6 @@ import pyarrow.compute as pc
 import pytest
 
 from hudi import (
-    HudiCoreError,
     HudiDataset,
     HudiFileGroupReader,
     HudiQueryType,
@@ -138,8 +137,15 @@ def test_get_read_schema_of_a_table_without_commits(tmp_path):
     assert table.get_read_schema() == pa.schema([])
     assert table.to_pyarrow_table().num_rows == 0
     assert table.to_pyarrow_table().num_columns == 0
-    with pytest.raises(HudiCoreError, match="Projection column not found"):
-        table.get_read_schema(HudiReadOptions(projection=["id"]))
+
+    # The table has no columns to check a projection against, and reads nothing.
+    projected = HudiReadOptions(projection=["id"])
+    assert table.get_read_schema(projected) == pa.schema([])
+    assert table.read(projected) == []
+    stream = pa.RecordBatchReader.from_stream(table.read_stream(projected))
+    assert stream.read_all() == pa.table([])
+    assert table.to_pyarrow_table(projected) == pa.table([])
+    assert table.to_dataset(projected).to_table() == pa.table([])
 
 
 def test_to_pandas(trips_table):
