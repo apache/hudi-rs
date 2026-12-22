@@ -669,6 +669,7 @@ pub(super) async fn mor_upsert_batches(
         commit_bytes,
         updated,
         &written_paths,
+        None,
     )
     .await?;
     crate::write::maybe_compact_inline(table).await;
@@ -992,6 +993,7 @@ async fn mor_delete_copies(
         commit_bytes,
         updated,
         &written_paths,
+        None,
     )
     .await?;
     crate::write::maybe_compact_inline(table).await;
