@@ -1416,7 +1416,31 @@ impl FileGroupReader {
         Ok(())
     }
 
+    /// Every slice stream is fused, so a poll after its end returns `None`
+    /// whichever base file or merge stream produced it.
     async fn read_file_slice_from_paths_stream_inner<I, S>(
+        &self,
+        base_file_path: &str,
+        log_file_paths: I,
+        options: &ReadOptions,
+        known_base_file_size: Option<u64>,
+    ) -> Result<BoxStream<'static, Result<RecordBatch>>>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let stream = self
+            .read_file_slice_from_paths_stream_unfused(
+                base_file_path,
+                log_file_paths,
+                options,
+                known_base_file_size,
+            )
+            .await?;
+        Ok(stream.fuse().boxed())
+    }
+
+    async fn read_file_slice_from_paths_stream_unfused<I, S>(
         &self,
         base_file_path: &str,
         log_file_paths: I,
@@ -3427,7 +3451,8 @@ mod tests {
 
         // Real-fixture streaming read covers the full pipeline:
         //   read_file_slice_stream → read_file_slice_from_paths_stream_inner →
-        //   read_base_file_stream (no projection, no filters, no commit-time mask).
+        //   read_file_slice_from_paths_stream_unfused → read_base_file_stream (no
+        //   projection, no filters, no commit-time mask).
         // A batch_size of 1 forces lance/parquet to yield multiple batches and
         // verifies row totals match an eager read.
         let (base_uri, base_file_name) = v8np_base_uri_and_first_parquet();
@@ -3724,7 +3749,7 @@ mod tests {
 
         // Streaming read with log files falls back to the eager collect+merge
         // path and yields the merged result as a single-item stream — covers
-        // the `else` branch of `read_file_slice_from_paths_stream_inner`.
+        // the `else` branch of `read_file_slice_from_paths_stream_unfused`.
         let (base_uri, partition, base_file_name, log_file_name) = v8_trips_mor_first_slice();
         let reader = FileGroupReader::new_with_options(&base_uri, empty_options()).await?;
 
