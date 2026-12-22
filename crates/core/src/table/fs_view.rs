@@ -42,6 +42,8 @@ use crate::table::listing::FileLister;
 use crate::table::partition::PartitionPruner;
 use crate::timeline::view::TimelineView;
 use crate::write::metadata::ColumnStatsSource;
+use futures::TryStreamExt;
+use futures::stream::BoxStream;
 
 /// A view of the Hudi table's data files (files stored outside the `.hoodie/` directory) in the file system. It provides APIs to load and
 /// access the file groups and file slices.
@@ -525,6 +527,50 @@ impl FileSystemView {
         Self::file_slices_of(file_groups, timeline_view, base_file_only).await
     }
 
+    /// Stream storage-backed file slices as each partition becomes available.
+    pub(crate) async fn get_file_slices_stream(
+        &self,
+        partition_pruner: PartitionPruner,
+        file_pruner: FilePruner,
+        table_schema: Schema,
+        timeline_view: Arc<TimelineView>,
+        estimator: Option<FileStatsEstimator>,
+    ) -> Result<BoxStream<'static, Result<FileSlice>>> {
+        let format = self.configured_base_file_format()?;
+        let lister = FileLister::new(
+            self.hudi_configs.clone(),
+            self.storage.clone(),
+            partition_pruner,
+        );
+        let groups = lister
+            .list_file_groups_for_relevant_partitions_stream(timeline_view.clone(), estimator)
+            .await?;
+        let view = self.clone();
+        Ok(groups
+            .and_then(move |(partition, groups)| {
+                let view = view.clone();
+                let pruner = file_pruner.clone();
+                let schema = table_schema.clone();
+                let timeline = timeline_view.clone();
+                let format = format.clone();
+                async move {
+                    let retained = view
+                        .apply_stats_pruning_from_footers(
+                            groups,
+                            &pruner,
+                            &schema,
+                            timeline.as_of_timestamp(),
+                            format.as_ref(),
+                        )
+                        .await;
+                    let slices = Self::collect_file_slices(&[(partition, retained)], &timeline);
+                    Ok(stream::iter(slices.into_iter().map(Ok)))
+                }
+            })
+            .try_flatten()
+            .boxed())
+    }
+
     /// The file slices of the partition at `partition_path`, from `listed` or
     /// else listed from storage, without first discovering the table's
     /// partitions: one listing where discovery takes three. A metadata table's
@@ -684,7 +730,7 @@ mod tests {
         let partition_schema = hudi_table.get_partition_schema().await.unwrap();
         let filters = vec![Filter::try_from(filter).unwrap()];
         let file_pruner = FilePruner::new(&filters, &table_schema, &partition_schema).unwrap();
-        let as_of = hudi_table.timeline.get_latest_commit_timestamp().unwrap();
+        let as_of = hudi_table.timeline.get_latest_commit_time().unwrap();
         (hudi_table, table_schema, file_pruner, as_of)
     }
 
@@ -692,7 +738,7 @@ mod tests {
     async fn fs_view_get_latest_file_slices() {
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
         let hudi_table = Table::new(base_url.path()).await.unwrap();
-        let latest_timestamp = hudi_table.timeline.get_latest_commit_timestamp().unwrap();
+        let latest_timestamp = hudi_table.timeline.get_latest_commit_time().unwrap();
         let fs_view = &hudi_table.file_system_view;
 
         let timeline_view = hudi_table
@@ -739,7 +785,7 @@ mod tests {
     async fn fs_view_get_latest_file_slices_with_estimator_populates_estimated_metadata() {
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
         let hudi_table = Table::new(base_url.path()).await.unwrap();
-        let latest_timestamp = hudi_table.timeline.get_latest_commit_timestamp().unwrap();
+        let latest_timestamp = hudi_table.timeline.get_latest_commit_time().unwrap();
         let fs_view = &hudi_table.file_system_view;
 
         let timeline_view = hudi_table
@@ -788,7 +834,7 @@ mod tests {
     async fn fs_view_get_latest_file_slices_with_replace_commit() {
         let base_url = SampleTable::V6SimplekeygenNonhivestyleOverwritetable.url_to_cow();
         let hudi_table = Table::new(base_url.path()).await.unwrap();
-        let latest_timestamp = hudi_table.timeline.get_latest_commit_timestamp().unwrap();
+        let latest_timestamp = hudi_table.timeline.get_latest_commit_time().unwrap();
 
         let partition_counts = partition_counts_as_of(&hudi_table, &latest_timestamp).await;
         assert_eq!(
@@ -820,7 +866,7 @@ mod tests {
     async fn fs_view_get_file_slices_with_v9_replace_commit() {
         let base_url = SampleTable::V9TxnsSimpleOverwrite.url_to_cow();
         let hudi_table = Table::new(base_url.path()).await.unwrap();
-        let latest_timestamp = hudi_table.timeline.get_latest_commit_timestamp().unwrap();
+        let latest_timestamp = hudi_table.timeline.get_latest_commit_time().unwrap();
         let latest_counts = partition_counts_as_of(&hudi_table, &latest_timestamp).await;
         assert_eq!(
             latest_counts,
@@ -837,7 +883,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(commits.len(), 2);
-        let partition_counts = partition_counts_as_of(&hudi_table, &commits[1].timestamp).await;
+        let partition_counts =
+            partition_counts_as_of(&hudi_table, &commits[1].requested_time).await;
         assert_eq!(
             partition_counts,
             BTreeMap::from([
@@ -854,7 +901,7 @@ mod tests {
             .unwrap();
         assert_eq!(replacecommits.len(), 1);
         let replace_counts =
-            partition_counts_as_of(&hudi_table, &replacecommits[0].timestamp).await;
+            partition_counts_as_of(&hudi_table, &replacecommits[0].requested_time).await;
         assert_eq!(replace_counts, latest_counts);
     }
 
@@ -862,7 +909,7 @@ mod tests {
     async fn fs_view_load_file_groups_from_metadata_records() {
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
         let hudi_table = Table::new(base_url.path()).await.unwrap();
-        let latest_timestamp = hudi_table.timeline.get_latest_commit_timestamp().unwrap();
+        let latest_timestamp = hudi_table.timeline.get_latest_commit_time().unwrap();
         let timeline_view = hudi_table
             .timeline
             .create_view_as_of(&latest_timestamp)
@@ -908,7 +955,7 @@ mod tests {
         let filters = vec![Filter::try_from(("intField", ">=", "0")).unwrap()];
         let file_pruner = FilePruner::new(&filters, &table_schema, &partition_schema).unwrap();
         assert!(!file_pruner.is_empty());
-        let as_of = table.timeline.get_latest_commit_timestamp().unwrap();
+        let as_of = table.timeline.get_latest_commit_time().unwrap();
 
         let file_group =
             FileGroup::new_with_base_file_name("fileid_0-0-1_20240418173551906.parquet", "")
@@ -953,7 +1000,7 @@ mod tests {
 
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
         let mut hudi_table = Table::new(base_url.path()).await.unwrap();
-        let latest_timestamp = hudi_table.timeline.get_latest_commit_timestamp().unwrap();
+        let latest_timestamp = hudi_table.timeline.get_latest_commit_time().unwrap();
         let timeline_view = hudi_table
             .timeline
             .create_view_as_of(&latest_timestamp)
@@ -1006,7 +1053,7 @@ mod tests {
     async fn fs_view_get_latest_file_slices_with_partition_filters() {
         let base_url = SampleTable::V6ComplexkeygenHivestyle.url_to_cow();
         let hudi_table = Table::new(base_url.path()).await.unwrap();
-        let latest_timestamp = hudi_table.timeline.get_latest_commit_timestamp().unwrap();
+        let latest_timestamp = hudi_table.timeline.get_latest_commit_time().unwrap();
         let fs_view = &hudi_table.file_system_view;
 
         let timeline_view = hudi_table
@@ -1064,7 +1111,7 @@ mod tests {
     async fn fs_view_load_file_groups_from_metadata_records_respects_partition_pruner() {
         let base_url = SampleTable::V6SimplekeygenNonhivestyle.url_to_cow();
         let hudi_table = Table::new(base_url.path()).await.unwrap();
-        let latest_timestamp = hudi_table.timeline.get_latest_commit_timestamp().unwrap();
+        let latest_timestamp = hudi_table.timeline.get_latest_commit_time().unwrap();
         let timeline_view = hudi_table
             .timeline
             .create_view_as_of(&latest_timestamp)
@@ -1243,7 +1290,7 @@ mod tests {
     async fn fs_view_get_file_slices_with_metadata_table() {
         let table_path = QuickstartTripsTable::V8Trips8I3U1D.path_to_mor_avro();
         let hudi_table = Table::new(&table_path).await.unwrap();
-        let latest_timestamp = hudi_table.timeline.get_latest_commit_timestamp().unwrap();
+        let latest_timestamp = hudi_table.timeline.get_latest_commit_time().unwrap();
         let timeline_view = hudi_table
             .timeline
             .create_view_as_of(&latest_timestamp)
@@ -1373,7 +1420,7 @@ mod tests {
     async fn fs_view_get_file_slices_without_metadata_table_lists_storage() {
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
         let hudi_table = Table::new(base_url.path()).await.unwrap();
-        let latest_timestamp = hudi_table.timeline.get_latest_commit_timestamp().unwrap();
+        let latest_timestamp = hudi_table.timeline.get_latest_commit_time().unwrap();
         let timeline_view = hudi_table
             .timeline
             .create_view_as_of(&latest_timestamp)
@@ -1446,7 +1493,7 @@ mod tests {
         let fs_view = FileSystemView::new(hudi_configs, storage);
 
         let hudi_table = Table::new(base_url.path()).await.unwrap();
-        let latest_timestamp = hudi_table.timeline.get_latest_commit_timestamp().unwrap();
+        let latest_timestamp = hudi_table.timeline.get_latest_commit_time().unwrap();
         let timeline_view = hudi_table
             .timeline
             .create_view_as_of(&latest_timestamp)
@@ -1475,7 +1522,7 @@ mod tests {
     async fn fs_view_get_file_slices_excludes_partitions_outside_pruner() {
         let base_url = SampleTable::V6SimplekeygenNonhivestyle.url_to_cow();
         let hudi_table = Table::new(base_url.path()).await.unwrap();
-        let latest_timestamp = hudi_table.timeline.get_latest_commit_timestamp().unwrap();
+        let latest_timestamp = hudi_table.timeline.get_latest_commit_time().unwrap();
         let timeline_view = hudi_table
             .timeline
             .create_view_as_of(&latest_timestamp)

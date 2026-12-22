@@ -140,15 +140,14 @@ impl AsRef<str> for State {
 ///
 /// For table version 8+, completed instants have a different filename format:
 /// `{requestedTimestamp}_{completionTimestamp}.{action}` instead of `{timestamp}.{action}`.
-/// The `timestamp` field stores the requested timestamp, and `completion_timestamp` stores
-/// the completion timestamp for v8+ completed instants.
+/// The `requested_time` field stores the requested time, and `completion_time` stores
+/// the completion time for v8+ completed instants.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Instant {
-    /// The timestamp when the action was requested (used for ordering and identification).
-    /// TODO rename to requested_timestamp for clarity in v8+?
-    pub timestamp: String,
-    /// The timestamp when the action completed (only present for v8+ completed instants).
-    pub completion_timestamp: Option<String>,
+    /// The time when the action was requested (used for ordering and identification).
+    pub requested_time: String,
+    /// The time when the action completed (only present for v8+ completed instants).
+    pub completion_time: Option<String>,
     pub action: Action,
     pub state: State,
     pub epoch_millis: i64,
@@ -180,23 +179,23 @@ impl FromStr for Instant {
 impl Instant {
     /// Construct a completed instant for writers.
     ///
-    /// `timestamp` is the requested time (`yyyyMMddHHmmssSSS` or 17-digit epoch millis).
-    /// When `completion_timestamp` is set, the v8+ `{requested}_{completion}.{action}`
+    /// `requested_time` is in `yyyyMMddHHmmssSSS` form or 17-digit epoch millis.
+    /// When `completion_time` is set, the v8+ `{requested}_{completion}.{action}`
     /// file name form is used.
     pub fn new_completed(
-        timestamp: impl Into<String>,
+        requested_time: impl Into<String>,
         action: Action,
-        completion_timestamp: Option<String>,
+        completion_time: Option<String>,
     ) -> Result<Self> {
-        let timestamp = timestamp.into();
-        Self::validate_timestamp(&timestamp)?;
-        if let Some(ref completion) = completion_timestamp {
+        let requested_time = requested_time.into();
+        Self::validate_timestamp(&requested_time)?;
+        if let Some(ref completion) = completion_time {
             Self::validate_timestamp(completion)?;
         }
-        let dt = Self::parse_datetime(&timestamp, "UTC")?;
+        let dt = Self::parse_datetime(&requested_time, "UTC")?;
         Ok(Self {
-            timestamp,
-            completion_timestamp,
+            requested_time,
+            completion_time,
             action,
             state: State::Completed,
             epoch_millis: dt.timestamp_millis(),
@@ -225,8 +224,8 @@ impl Instant {
             }
 
             Ok(Self {
-                timestamp: requested_ts.to_string(),
-                completion_timestamp: Some(completed_ts.to_string()),
+                requested_time: requested_ts.to_string(),
+                completion_time: Some(completed_ts.to_string()),
                 state,
                 action,
                 epoch_millis: dt.timestamp_millis(),
@@ -237,8 +236,8 @@ impl Instant {
             let dt = Self::parse_datetime(timestamp_part, timezone)?;
 
             Ok(Self {
-                timestamp: timestamp_part.to_string(),
-                completion_timestamp: None,
+                requested_time: timestamp_part.to_string(),
+                completion_time: None,
                 state,
                 action,
                 epoch_millis: dt.timestamp_millis(),
@@ -366,24 +365,24 @@ impl Instant {
     pub fn file_name(&self) -> String {
         match (&self.action, &self.state) {
             (_, State::Completed) => {
-                // For v8+ completed instants with completion_timestamp, use the underscore format
-                if let Some(completion_ts) = &self.completion_timestamp {
+                // For v8+ completed instants with completion_time, use the underscore format
+                if let Some(completion_ts) = &self.completion_time {
                     format!(
                         "{}_{}.{}",
-                        self.timestamp,
+                        self.requested_time,
                         completion_ts,
                         self.action.as_ref()
                     )
                 } else {
-                    format!("{}.{}", self.timestamp, self.action.as_ref())
+                    format!("{}.{}", self.requested_time, self.action.as_ref())
                 }
             }
             (Action::Commit, State::Inflight) => {
-                format!("{}.{}", self.timestamp, self.state.as_ref())
+                format!("{}.{}", self.requested_time, self.state.as_ref())
             }
             _ => format!(
                 "{}.{}.{}",
-                self.timestamp,
+                self.requested_time,
                 self.action.as_ref(),
                 self.state.as_ref()
             ),
@@ -461,13 +460,13 @@ mod tests {
     fn test_instant_from_file_name() -> Result<()> {
         // Test completed commit
         let instant = Instant::from_str("20240103153000.commit")?;
-        assert_eq!(instant.timestamp, "20240103153000");
+        assert_eq!(instant.requested_time, "20240103153000");
         assert_eq!(instant.action, Action::Commit);
         assert_eq!(instant.state, State::Completed);
 
         // Test inflight replacecommit with milliseconds
         let instant = Instant::from_str("20240103153000123.replacecommit.inflight")?;
-        assert_eq!(instant.timestamp, "20240103153000123");
+        assert_eq!(instant.requested_time, "20240103153000123");
         assert_eq!(instant.action, Action::ReplaceCommit);
         assert_eq!(instant.state, State::Inflight);
 
@@ -612,12 +611,12 @@ mod tests {
     }
 
     #[test]
-    fn test_v8_instant_with_completion_timestamp() -> Result<()> {
+    fn test_v8_instant_with_completion_time() -> Result<()> {
         // v8+ format: {requestedTimestamp}_{completionTimestamp}.{action}
         let instant = Instant::from_str("20240101120000000_20240101120005000.commit")?;
-        assert_eq!(instant.timestamp, "20240101120000000");
+        assert_eq!(instant.requested_time, "20240101120000000");
         assert_eq!(
-            instant.completion_timestamp,
+            instant.completion_time,
             Some("20240101120005000".to_string())
         );
         assert_eq!(instant.action, Action::Commit);
@@ -640,7 +639,7 @@ mod tests {
     }
 
     #[test]
-    fn test_file_name_with_completion_timestamp() -> Result<()> {
+    fn test_file_name_with_completion_time() -> Result<()> {
         let instant = Instant::from_str("20240101120000000_20240101120005000.commit")?;
         let file_name = instant.file_name();
         assert_eq!(file_name, "20240101120000000_20240101120005000.commit");

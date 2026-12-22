@@ -48,7 +48,7 @@ use std::str::FromStr;
 /// A [FileGroup] contains multiple [FileSlice]s within a partition,
 /// and it can be uniquely identified by `file_id` across the table.
 ///
-/// The [FileSlice]s are keyed by `commit_timestamp` (request/base instant time).
+/// The [FileSlice]s are keyed by `commit_time` (request/base instant time).
 /// This is consistent for both v6 and v8+ tables.
 #[derive(Clone, Debug)]
 pub struct FileGroup {
@@ -103,7 +103,7 @@ impl FileGroup {
 
     /// Merge another file group into this one.
     ///
-    /// The file slices are merged by their keys (commit_timestamp / base instant time).
+    /// The file slices are merged by their keys (commit_time / base instant time).
     pub fn merge(&mut self, other: &FileGroup) -> Result<()> {
         if self != other {
             return Err(CoreError::FileGroup(format!(
@@ -131,7 +131,7 @@ impl FileGroup {
 
     /// Add a [BaseFile] to the corresponding [FileSlice] in the [FileGroup].
     ///
-    /// The file slice is keyed by `commit_timestamp` (request/base instant time).
+    /// The file slice is keyed by `commit_time` (request/base instant time).
     /// This is consistent for both v6 and v8+ tables.
     pub fn add_base_file(&mut self, base_file: BaseFile) -> Result<&Self> {
         // Validate file_id matches
@@ -142,7 +142,7 @@ impl FileGroup {
             )));
         }
 
-        let key = base_file.commit_timestamp.clone();
+        let key = base_file.commit_time.clone();
 
         if self.file_slices.contains_key(&key) {
             Err(CoreError::FileGroup(format!(
@@ -193,13 +193,13 @@ impl FileGroup {
 
     /// Add a [LogFile] to the corresponding [FileSlice] in the [FileGroup].
     ///
-    /// File slices are keyed by `commit_timestamp` (request/base instant time).
+    /// File slices are keyed by `commit_time` (request/base instant time).
     /// The log file association logic:
     ///
-    /// - **With completion_timestamp (v8+ tables)**: Find the file slice with the largest
-    ///   `commit_timestamp` (base instant time) that is <= log's `completion_timestamp`.
+    /// - **With completion_time (v8+ tables)**: Find the file slice with the largest
+    ///   `commit_time` (base instant time) that is <= log's `completion_time`.
     ///
-    /// - **Without completion_timestamp (v6 tables)**: Use exact matching or range lookup
+    /// - **Without completion_time (v6 tables)**: Use exact matching or range lookup
     ///   based on log timestamp.
     ///
     /// A log file with no base file to attach to starts (or extends) a log-only
@@ -213,12 +213,12 @@ impl FileGroup {
             )));
         }
 
-        // If log file has completion_timestamp, use completion-time-based association
-        // File slices are keyed by commit_timestamp (base instant time)
+        // If log file has completion_time, use completion-time-based association
+        // File slices are keyed by commit_time (base instant time)
         // Find the largest base instant time <= log's completion time
-        if let Some(log_completion_time) = &log_file.completion_timestamp {
+        if let Some(log_completion_time) = &log_file.completion_time {
             // Find file slice with largest base instant time
-            // (commit_timestamp) <= log's completion time
+            // (commit_time) <= log's completion time
             if let Some((_, file_slice)) = self
                 .file_slices
                 .range_mut(..=log_completion_time.clone())
@@ -230,7 +230,7 @@ impl FileGroup {
 
             // Nothing to attach to: the slice this log file belongs to has no
             // base file. Key it by the log file's own instant.
-            let key = log_file.timestamp.clone();
+            let key = log_file.delta_commit_time.clone();
             self.file_slices.entry(key.clone()).or_insert_with(|| {
                 FileSlice::new_log_only(
                     self.file_id.clone(),
@@ -244,9 +244,9 @@ impl FileGroup {
             return Ok(self);
         }
 
-        // No completion_timestamp: use base instant timestamp-based association (v6 tables)
+        // No completion_time: use base instant timestamp-based association (v6 tables)
         // Find the FileSlice with the largest base instant time <= log's timestamp
-        let log_timestamp = log_file.timestamp.as_str();
+        let log_timestamp = log_file.delta_commit_time.as_str();
         if let Some((_, file_slice)) = self
             .file_slices
             .range_mut(..=log_timestamp.to_string())
@@ -257,7 +257,7 @@ impl FileGroup {
         }
 
         // No base file precedes this log file, so the slice it belongs to has
-        // none: inserts that went straight to a log file. Its creation instant
+        // none: inserts that went straight to a log file. Its base instant time
         // is the log file's own.
         self.file_slices.insert(
             log_timestamp.to_string(),
@@ -298,7 +298,10 @@ impl FileGroup {
         // the one they form at the earliest instant, as Java's
         // `HoodieFileGroup.addLogFiles` does.
         if self.file_slices.is_empty()
-            && let Some(earliest) = log_files.iter().map(|log_file| &log_file.timestamp).min()
+            && let Some(earliest) = log_files
+                .iter()
+                .map(|log_file| &log_file.delta_commit_time)
+                .min()
         {
             self.file_slices.insert(
                 earliest.clone(),
@@ -327,10 +330,10 @@ impl FileGroup {
             .values()
             .flat_map(|file_slice| &file_slice.log_files)
             .filter(move |log_file| {
-                log_file.completion_timestamp.is_none()
-                    && log_file.timestamp.as_str() < archival_boundary
+                log_file.completion_time.is_none()
+                    && log_file.delta_commit_time.as_str() < archival_boundary
                     && self
-                        .base_instants_after(&log_file.timestamp)
+                        .base_instants_after(&log_file.delta_commit_time)
                         .next()
                         .is_some()
             })
@@ -385,7 +388,7 @@ impl FileGroup {
     /// Retrieves a reference to the closest [FileSlice] that was created on or before the given
     /// `timestamp`.
     ///
-    /// The timestamp should be a `commit_timestamp` (request/base instant time).
+    /// The timestamp should be a `commit_time` (request/base instant time).
     pub fn get_file_slice_as_of(&self, timestamp: &str) -> Option<&FileSlice> {
         self.file_slices
             .range(..=timestamp.to_string())
@@ -396,7 +399,7 @@ impl FileGroup {
     /// Retrieves a mutable reference to the closest [FileSlice] that was created on or before the
     /// given `timestamp`.
     ///
-    /// The timestamp should be a `commit_timestamp` (request/base instant time).
+    /// The timestamp should be a `commit_time` (request/base instant time).
     pub fn get_file_slice_mut_as_of(&mut self, timestamp: &str) -> Option<&mut FileSlice> {
         self.file_slices
             .range_mut(..=timestamp.to_string())
@@ -434,7 +437,7 @@ mod tests {
         let log_file = |requested: &str, completion: &str| {
             let mut lf =
                 LogFile::from_str(&format!(".{FILE_ID}_{requested}.log.1_0-16-23")).unwrap();
-            lf.completion_timestamp = Some(completion.to_string());
+            lf.completion_time = Some(completion.to_string());
             lf
         };
 
@@ -466,7 +469,7 @@ mod tests {
             "the slice must hold every log file"
         );
         assert_eq!(
-            slice.creation_instant_time(),
+            slice.base_instant_time(),
             instants[0].0,
             "the slice is created by the EARLIEST log file's instant"
         );
@@ -494,7 +497,7 @@ mod tests {
     fn archived_test_log_file(requested: &str, completion: Option<&str>) -> LogFile {
         let mut lf =
             LogFile::from_str(&format!(".{ARCHIVED_FILE_ID}_{requested}.log.1_0-16-23")).unwrap();
-        lf.completion_timestamp = completion.map(str::to_string);
+        lf.completion_time = completion.map(str::to_string);
         lf
     }
 
@@ -518,7 +521,7 @@ mod tests {
         let boundary = "20260101000000400";
         let to_place = |fg: &FileGroup, boundary: &str| {
             fg.archived_log_files_to_place(boundary)
-                .map(|lf| lf.timestamp.clone())
+                .map(|lf| lf.delta_commit_time.clone())
                 .collect::<Vec<_>>()
         };
 
@@ -555,7 +558,7 @@ mod tests {
             archived.file_slices[slice]
                 .log_files
                 .iter()
-                .map(|lf| lf.timestamp.clone())
+                .map(|lf| lf.delta_commit_time.clone())
                 .collect::<Vec<_>>()
         };
         assert_eq!(instants("20260101000000100"), ["20260101000000150"]);
@@ -631,7 +634,7 @@ mod tests {
                 .base_file
                 .as_ref()
                 .unwrap()
-                .commit_timestamp,
+                .commit_time,
             "20240402123035233"
         );
         assert!(fg.get_file_slice_as_of("-1").is_none());
@@ -692,14 +695,14 @@ mod tests {
 
     fn create_base_file_with_completion(
         file_id: &str,
-        commit_timestamp: &str,
-        completion_timestamp: Option<&str>,
+        commit_time: &str,
+        completion_time: Option<&str>,
     ) -> BaseFile {
         BaseFile {
             file_id: file_id.to_string(),
             write_token: "0-7-24".to_string(),
-            commit_timestamp: commit_timestamp.to_string(),
-            completion_timestamp: completion_timestamp.map(|s| s.to_string()),
+            commit_time: commit_time.to_string(),
+            completion_time: completion_time.map(|s| s.to_string()),
             extension: "parquet".to_string(),
             file_metadata: None,
         }
@@ -707,14 +710,14 @@ mod tests {
 
     fn create_log_file_with_completion(
         file_id: &str,
-        timestamp: &str,
-        completion_timestamp: Option<&str>,
+        delta_commit_time: &str,
+        completion_time: Option<&str>,
         version: u32,
     ) -> LogFile {
         LogFile {
             file_id: file_id.to_string(),
-            timestamp: timestamp.to_string(),
-            completion_timestamp: completion_timestamp.map(|s| s.to_string()),
+            delta_commit_time: delta_commit_time.to_string(),
+            completion_time: completion_time.map(|s| s.to_string()),
             extension: "log".to_string(),
             version,
             write_token: "0-51-115".to_string(),
@@ -736,16 +739,16 @@ mod tests {
         let result = fg.add_base_file(base_file);
         assert!(result.is_ok());
         assert_eq!(fg.file_slices.len(), 1);
-        // File slices are keyed by commit_timestamp (request time)
+        // File slices are keyed by commit_time (request time)
         assert!(fg.file_slices.contains_key("20250113230302428"));
         // Verify we can get the file slice using request timestamp
         let slice = fg.get_file_slice_as_of("20250113230302428").unwrap();
         assert_eq!(
-            slice.base_file.as_ref().unwrap().commit_timestamp,
+            slice.base_file.as_ref().unwrap().commit_time,
             "20250113230302428"
         );
         assert_eq!(
-            slice.base_file.as_ref().unwrap().completion_timestamp,
+            slice.base_file.as_ref().unwrap().completion_time,
             Some("20250113230310000".to_string())
         );
     }
@@ -847,7 +850,7 @@ mod tests {
         let slice = fg2.get_file_slice_as_of("20250113230000010").unwrap();
         assert!(slice.base_file.is_none());
         assert_eq!(slice.file_id(), "file-id-0");
-        assert_eq!(slice.creation_instant_time(), "20250113230000010");
+        assert_eq!(slice.base_instant_time(), "20250113230000010");
         assert_eq!(slice.log_files.len(), 1);
     }
 
@@ -909,7 +912,7 @@ mod tests {
         fg.add_log_file(log2).unwrap(); // Tests inclusive boundary (completion == base request)
         fg.add_log_file(log3).unwrap();
 
-        // File slices are keyed by commit_timestamp (request time)
+        // File slices are keyed by commit_time (request time)
         // Verify each log went to the correct slice (keyed by request timestamps t100, t200, t300)
         // Note: log2 tests the inclusive boundary case (log.completion == base.request)
         assert_eq!(
@@ -1033,7 +1036,7 @@ mod tests {
 
     #[test]
     fn test_file_group_v6_log_file_no_suitable_slice_error() {
-        // V6 table: log file without completion_timestamp
+        // V6 table: log file without completion_time
         let mut fg = FileGroup::new("file-id-0".to_string(), "partition1".to_string());
         let base = create_base_file_with_completion("file-id-0", "20240101130000000", None);
         fg.add_base_file(base).unwrap();
@@ -1050,7 +1053,7 @@ mod tests {
             "the log file precedes every base file"
         );
         assert_eq!(slice.file_id(), "file-id-0");
-        assert_eq!(slice.creation_instant_time(), "20240101120000000");
+        assert_eq!(slice.base_instant_time(), "20240101120000000");
         assert_eq!(slice.log_files.len(), 1);
     }
 }

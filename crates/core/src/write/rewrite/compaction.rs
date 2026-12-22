@@ -27,7 +27,9 @@
 //! with one writer there is nothing to interleave between them.
 
 use super::*;
+use crate::config::table::BaseFileFormatValue;
 use crate::file_group::base_file::BaseFile;
+use crate::file_group::base_file::reader::create_base_file_reader;
 use crate::file_group::file_slice::FileSlice;
 use crate::file_group::log_file::LogFile;
 use crate::metadata::compaction::{CompactionOperation, CompactionPlan, CompactionStrategy};
@@ -304,7 +306,7 @@ fn compaction_plan(slices: &[FileSlice]) -> CompactionPlan {
                 metrics.insert("TOTAL_LOG_FILES_SIZE".to_string(), size as f64);
             }
             CompactionOperation {
-                base_instant_time: Some(slice.creation_instant_time().to_string()),
+                base_instant_time: Some(slice.base_instant_time().to_string()),
                 delta_file_paths: Some(slice.log_files.iter().map(LogFile::file_name).collect()),
                 data_file_path: slice.base_file.as_ref().map(BaseFile::file_name),
                 file_id: Some(slice.file_id().to_string()),
@@ -358,6 +360,14 @@ async fn request_compaction(table: &mut Table) -> Result<Option<(String, Vec<Fil
     slices.sort_by(|a, b| {
         (a.partition_path.as_str(), a.file_id()).cmp(&(b.partition_path.as_str(), b.file_id()))
     });
+    // Refused before the instant is written, or a failed compaction leaves it pending.
+    for slice in &slices {
+        if let Some(path) = slice.base_file_relative_path()? {
+            let format =
+                BaseFileFormatValue::resolve_from_configs(&table.hudi_configs, Some(&path))?;
+            create_base_file_reader(&storage, &format)?;
+        }
+    }
     let instant = generate_instant_time().await;
     crate::write::fence_timeline_instant(
         storage.as_ref(),
@@ -422,7 +432,7 @@ async fn execute_compaction(
         let (marker, prev_commit) = match &base_path {
             Some(_) => (
                 Marker::merge(&slice.partition_path, &out_name),
-                slice.creation_instant_time().to_string(),
+                slice.base_instant_time().to_string(),
             ),
             None => (
                 Marker::create(&slice.partition_path, &out_name),
@@ -772,7 +782,7 @@ mod tests {
         assert_eq!(
             slices
                 .iter()
-                .filter(|s| s.creation_instant_time() == instant)
+                .filter(|s| s.base_instant_time() == instant)
                 .count(),
             2
         );
@@ -852,7 +862,7 @@ mod tests {
             .find(|s| s.partition_path == "city=sf")
             .unwrap();
         assert_eq!(
-            Some(sf.creation_instant_time()),
+            Some(sf.base_instant_time()),
             result.requested_time.as_deref()
         );
         assert_eq!(sf.log_files.len(), 1);
@@ -1029,7 +1039,7 @@ mod tests {
             path: Some(path),
             base_file: slice.base_file.as_ref().map(BaseFile::file_name),
             log_files: Some(vec![log_name]),
-            prev_commit: Some(slice.creation_instant_time().to_string()),
+            prev_commit: Some(slice.base_instant_time().to_string()),
             partition_path: Some(slice.partition_path.clone()),
             num_writes: Some(1),
             ..Default::default()
@@ -1148,7 +1158,7 @@ mod tests {
 
         let reader = Table::new(dir.path().to_str().unwrap()).await.unwrap();
         let slice = latest_slices(&reader).await.remove(0);
-        assert_eq!(slice.creation_instant_time(), instant);
+        assert_eq!(slice.base_instant_time(), instant);
         assert_eq!(slice.log_files.len(), 2);
         assert_eq!(
             data_only(&snapshot(&reader).await),
@@ -1224,6 +1234,35 @@ mod tests {
             data_only(&snapshot(&table).await),
             vec![("a".into(), "sf".into(), 2, 11)]
         );
+    }
+
+    /// Without the `lance` feature compaction of a Lance table is refused before
+    /// it schedules anything, so no pending compaction instant is left behind.
+    #[cfg(not(feature = "lance"))]
+    #[tokio::test]
+    async fn lance_compaction_is_refused_before_scheduling_without_the_lance_feature() {
+        use hudi_test::{SampleTable, TableFormat};
+
+        let path = SampleTable::V9LanceNonhivestyle.path_fresh(TableFormat::MorAvro);
+        let mut table = Table::new(&path).await.unwrap();
+        let err = table
+            .compact()
+            .await
+            .expect_err("compacting Lance base files needs the feature");
+        assert!(
+            err.to_string().contains("Unsupported base file format: lance (hudi-core was built without its `lance` feature"),
+            "{err}"
+        );
+
+        let hoodie = Path::new(&path).join(".hoodie");
+        let pending: Vec<String> = [hoodie.clone(), hoodie.join("timeline")]
+            .iter()
+            .filter_map(|dir| std::fs::read_dir(dir).ok())
+            .flatten()
+            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+            .filter(|name| name.contains(".compaction."))
+            .collect();
+        assert!(pending.is_empty(), "left behind: {pending:?}");
     }
 
     /// Two handles over different injected stores at one URI are different
@@ -1580,17 +1619,17 @@ mod tests {
             .iter()
             .find(|slice| slice.partition_path == "city=sf")
             .unwrap();
-        assert_eq!(sf.creation_instant_time(), compaction);
+        assert_eq!(sf.base_instant_time(), compaction);
         assert_eq!(
             sf.log_files
                 .iter()
-                .map(|log_file| log_file.timestamp.as_str())
+                .map(|log_file| log_file.delta_commit_time.as_str())
                 .collect::<Vec<_>>(),
             vec![delta_commit.as_str()],
             "D's log joins the slice its completion time falls in"
         );
 
-        let latest = table.timeline.get_latest_commit_timestamp().unwrap();
+        let latest = table.timeline.get_latest_commit_time().unwrap();
         assert_eq!(rows_as_of(&table, &latest).await, expected);
         // Before C, D's update is not visible; from C on, it is, though D
         // completed later: time travel bounds requested times.
@@ -1646,7 +1685,7 @@ mod tests {
             .into_iter()
             .find(|slice| slice.partition_path == "city=sf")
             .unwrap();
-        assert_eq!(sf.creation_instant_time(), instant);
+        assert_eq!(sf.base_instant_time(), instant);
         assert!(sf.log_files.is_empty(), "{:?}", sf.log_files);
     }
 
@@ -1708,7 +1747,7 @@ mod tests {
         assert_eq!(
             sf.log_files
                 .iter()
-                .map(|log_file| log_file.timestamp.clone())
+                .map(|log_file| log_file.delta_commit_time.clone())
                 .collect::<Vec<_>>(),
             vec![delta_commit.clone()]
         );
@@ -1836,7 +1875,7 @@ mod tests {
                 .into_iter()
                 .find(|slice| slice.partition_path == "city=sf")
                 .unwrap();
-            assert_eq!(sf.creation_instant_time(), second);
+            assert_eq!(sf.base_instant_time(), second);
             assert!(sf.log_files.is_empty(), "{:?}", sf.log_files);
             assert_eq!(counts.requests_to("history/_version_"), (0, 0));
             assert_eq!(
@@ -1881,7 +1920,7 @@ mod tests {
             .into_iter()
             .find(|slice| slice.partition_path == "city=sf")
             .unwrap();
-        assert_eq!(sf.creation_instant_time(), second);
+        assert_eq!(sf.base_instant_time(), second);
         assert!(sf.log_files.is_empty(), "{:?}", sf.log_files);
         assert_eq!(counts.requests_to("history/_version_"), (0, 1));
     }
@@ -1942,17 +1981,17 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        assert_eq!(at_c1.creation_instant_time(), c1);
+        assert_eq!(at_c1.base_instant_time(), c1);
         assert_eq!(
             at_c1
                 .log_files
                 .iter()
-                .map(|log_file| log_file.timestamp.clone())
+                .map(|log_file| log_file.delta_commit_time.clone())
                 .collect::<Vec<_>>(),
             vec![delta_commit.clone()]
         );
         let latest = sf_as_of(latest_slices(&table).await);
-        assert_eq!(latest.creation_instant_time(), c2);
+        assert_eq!(latest.base_instant_time(), c2);
         assert!(latest.log_files.is_empty());
         assert_eq!(
             sf_rows_as_of(&table, &plus_millis(&delta_commit, 3)).await,
@@ -2006,7 +2045,7 @@ mod tests {
         assert_eq!(
             sf.log_files
                 .iter()
-                .map(|log_file| log_file.timestamp.clone())
+                .map(|log_file| log_file.delta_commit_time.clone())
                 .collect::<Vec<_>>(),
             vec![delta_commit]
         );

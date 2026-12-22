@@ -293,12 +293,12 @@ pub(crate) fn slice_by_compaction_plans(
     plans: &HashMap<PlanKey, PlanEntry>,
     is_active_compaction: impl Fn(&str) -> bool,
 ) -> PlanVerdict {
-    let Some(mut at) = file_group.slice_starting_by(&log_file.timestamp) else {
+    let Some(mut at) = file_group.slice_starting_by(&log_file.delta_commit_time) else {
         return PlanVerdict::History;
     };
     let name = log_file.file_name();
     let mut slice = None;
-    for instant in file_group.base_instants_after(&log_file.timestamp) {
+    for instant in file_group.base_instants_after(&log_file.delta_commit_time) {
         if !is_active_compaction(instant) {
             return PlanVerdict::History;
         }
