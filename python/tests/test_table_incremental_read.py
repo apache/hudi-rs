@@ -24,10 +24,10 @@ TXN-001 row.
 # Why the bounds are the *next* commit's timestamp
 
 On timeline layout v2 — which every v9 table uses — a window bounds a commit's
-COMPLETION time (Hudi 1.x parity), while `commit.timestamp` is its REQUESTED
+COMPLETION time (Hudi 1.x parity), while `commit.requested_time` is its REQUESTED
 time. The two interleave: the insert is requested at …657661 and completes at
 …659468, the update is requested at …700696 and completes at …701669. So the
-window `(commits[1].timestamp, commits[2].timestamp]` = `(…700696, …702545]`
+window `(commits[1].requested_time, commits[2].requested_time]` = `(…700696, …702545]`
 admits exactly the update, whose completion sits between them — where
 `(commits[0], commits[1]]` admits the insert instead.
 """
@@ -46,7 +46,7 @@ def _window_around_the_update(table: HudiTable) -> tuple[str, str]:
     """Bounds admitting exactly the update commit. See the module docstring."""
     commits = _commits(table)
     assert len(commits) >= 3
-    return commits[1].timestamp, commits[2].timestamp
+    return commits[1].requested_time, commits[2].requested_time
 
 
 def test_table_incremental_read_returns_correct_data():
@@ -124,8 +124,8 @@ def test_compute_table_stats_returns_none_for_incremental():
     options = (
         HudiReadOptions()
         .with_query_type(HudiQueryType.Incremental)
-        .with_start_timestamp(commits[0].timestamp)
-        .with_end_timestamp(commits[1].timestamp)
+        .with_start_timestamp(commits[0].requested_time)
+        .with_end_timestamp(commits[1].requested_time)
     )
     assert table.compute_table_stats(options) is None
 
