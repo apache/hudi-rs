@@ -44,8 +44,10 @@ use arrow_array::{
 };
 use arrow_ord::cmp;
 use arrow_schema::{DataType, Schema, TimeUnit};
+use parquet::basic::{ConvertedType, LogicalType, Type as PhysicalType};
 use parquet::file::metadata::{ParquetMetaData, RowGroupMetaData};
 use parquet::file::statistics::Statistics as ParquetStatistics;
+use parquet::schema::types::ColumnDescriptor;
 
 /// Column statistics pruning granularity level.
 ///
@@ -304,7 +306,11 @@ fn row_group_column_stats<'a>(
 
         let (col_stats, all_null) = match col_chunk.statistics() {
             Some(stats) => (
-                ColumnStatistics::from_parquet_statistics(col_name, data_type, stats),
+                if stats_can_bound(col_chunk.column_descr(), data_type) {
+                    ColumnStatistics::from_parquet_statistics(col_name, data_type, stats)
+                } else {
+                    ColumnStatistics::new(col_name.to_string(), data_type.clone())
+                },
                 stats
                     .null_count_opt()
                     .is_some_and(|nulls| Some(nulls) == u64::try_from(col_chunk.num_values()).ok()),
@@ -316,6 +322,16 @@ fn row_group_column_stats<'a>(
         };
         Some((col_name.to_string(), col_stats, all_null))
     })
+}
+
+/// Whether a column chunk's min/max can bound the column read as `data_type`. Text orders
+/// byte-wise, and only a BYTE_ARRAY that is not a decimal holds the bytes its text reads as:
+/// a decimal's two's complement bytes, read as a string, do not order like its text.
+fn stats_can_bound(descr: &ColumnDescriptor, data_type: &DataType) -> bool {
+    !matches!(data_type, DataType::Utf8 | DataType::LargeUtf8)
+        || (descr.physical_type() == PhysicalType::BYTE_ARRAY
+            && descr.converted_type() != ConvertedType::DECIMAL
+            && !matches!(descr.logical_type_ref(), Some(LogicalType::Decimal { .. })))
 }
 
 /// Convert Parquet statistics to Arrow single-element arrays.
