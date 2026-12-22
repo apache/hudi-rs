@@ -254,3 +254,43 @@ def test_timeline_get_instants_rejects_unknown_names():
         timeline.get_instants(actions=["indexing"])
     with pytest.raises(HudiCoreError, match="Invalid state suffix: pending"):
         timeline.get_instants(states=["pending"])
+
+
+@pytest.mark.parametrize(
+    "table_name, table_type, write_action, metadata_instants",
+    [
+        ("v6_pending_writes", "cow", "commit", 5),
+        ("v9_pending_writes", "mor_avro", "deltacommit", 6),
+    ],
+)
+def test_timeline_get_instants_lists_pending_writes_in_latest_state(
+    table_name, table_type, write_action, metadata_instants
+):
+    table_path = get_test_table_path(table_name, table_type)
+    timeline = HudiTable(table_path).get_timeline()
+
+    pending = timeline.get_instants(
+        actions=["commit", "deltacommit", "replacecommit"],
+        states=["requested", "inflight"],
+    )
+    assert [(i.action, i.state) for i in pending] == [
+        (write_action, "inflight"),
+        ("replacecommit", "inflight"),
+        (write_action, "requested"),
+    ]
+    assert timeline.get_instant_metadata_in_json(pending[2]) == ""
+    inflight = json.loads(timeline.get_instant_metadata_in_json(pending[0]))
+    assert inflight["operationType"] == "UPSERT"
+    assert set(inflight["partitionToWriteStats"]) == {"p0", "p1"}
+    replace = json.loads(timeline.get_instant_metadata_in_json(pending[1]))
+    assert replace["operationType"] == "INSERT_OVERWRITE"
+    # Each of the three upserts that completed is listed once, not once per
+    # file its requested, inflight and completed states left.
+    completed = timeline.get_instants(actions=[write_action], states=["completed"])
+    assert [i.state for i in completed] == ["", "", ""]
+    assert all(i.requested_time < pending[0].requested_time for i in completed)
+
+    metadata_timeline = HudiTable(f"{table_path}/.hoodie/metadata").get_timeline()
+    assert metadata_timeline.get_instants(states=["requested", "inflight"]) == []
+    listed = metadata_timeline.get_instants(actions=["deltacommit"])
+    assert len(listed) == metadata_instants

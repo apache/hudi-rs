@@ -1621,8 +1621,18 @@ mod tests {
     /// The instants Java's active timeline lists for a table-services
     /// fixture, as `(instant time, action, state)`.
     fn java_active_instants(table: &SampleTable) -> Vec<(String, String, String)> {
-        let dir = table.gold_timeline_dir(hudi_test::TableFormat::MorAvro);
-        std::fs::read_to_string(Path::new(&dir).join("instants.tsv"))
+        java_instants(table, hudi_test::TableFormat::MorAvro, "instants.tsv")
+    }
+
+    /// The rows of `file` in the table's `gold_timeline/`: requested time,
+    /// action and state of each instant Java's active timeline lists.
+    fn java_instants(
+        table: &SampleTable,
+        format: hudi_test::TableFormat,
+        file: &str,
+    ) -> Vec<(String, String, String)> {
+        let dir = table.gold_timeline_dir(format);
+        std::fs::read_to_string(Path::new(&dir).join(file))
             .unwrap()
             .lines()
             .map(|line| {
@@ -1695,6 +1705,65 @@ mod tests {
             expected.sort();
             actual.sort();
             assert_eq!(actual, expected, "{table:?}");
+        }
+    }
+
+    /// Writes that never completed are listed as Java lists them: a write left
+    /// requested, a write left inflight (named `{time}.inflight` on layout 1),
+    /// and an insert_overwrite left inflight as a replace commit. The metadata
+    /// table, whose writes all completed, lists as Java lists it too. Their
+    /// files are read in `test_get_instant_metadata_in_json_reads_every_file_as_java_does`.
+    #[tokio::test]
+    async fn test_get_instants_lists_pending_writes_as_java_does() {
+        use hudi_test::TableFormat;
+        for (table, format, write) in [
+            (
+                SampleTable::V6PendingWrites,
+                TableFormat::Cow,
+                Action::Commit,
+            ),
+            (
+                SampleTable::V9PendingWrites,
+                TableFormat::MorAvro,
+                Action::DeltaCommit,
+            ),
+        ] {
+            let base_url = table.url(format);
+            let metadata_url =
+                Url::from_file_path(Path::new(&table.path(format)).join(".hoodie/metadata"))
+                    .unwrap();
+            for (url, gold) in [
+                (base_url.clone(), "instants.tsv"),
+                (metadata_url, "metadata_instants.tsv"),
+            ] {
+                let timeline = create_test_timeline(url).await;
+                let listed = timeline.get_instants(&[], &[], false).await.unwrap();
+                assert_eq!(
+                    as_rows(&listed),
+                    java_instants(&table, format, gold),
+                    "{table:?} {gold}"
+                );
+            }
+
+            let timeline = create_test_timeline(base_url).await;
+            let pending = timeline
+                .get_instants(
+                    &[Action::Commit, Action::DeltaCommit, Action::ReplaceCommit],
+                    &[State::Requested, State::Inflight],
+                    false,
+                )
+                .await
+                .unwrap();
+            let pending_kinds: Vec<_> = pending.iter().map(|i| (&i.action, &i.state)).collect();
+            assert_eq!(
+                pending_kinds,
+                [
+                    (&write, &State::Inflight),
+                    (&Action::ReplaceCommit, &State::Inflight),
+                    (&write, &State::Requested),
+                ],
+                "{table:?}"
+            );
         }
     }
 
@@ -1794,8 +1863,54 @@ mod tests {
     /// values are compared.
     #[tokio::test]
     async fn test_get_instant_metadata_in_json_reads_every_file_as_java_does() {
-        for table in [SampleTable::V6TableServices, SampleTable::V9TableServices] {
-            let format = hudi_test::TableFormat::MorAvro;
+        use hudi_test::TableFormat;
+        // Each fixture's files, as `{action}.{kind}` and `{action}.{state}.{kind}`,
+        // that must be among those compared.
+        let table_services: &[&str] = &[
+            "clean.avro",
+            "rollback.avro",
+            "restore.avro",
+            "compaction.avro",
+            "clean.empty",
+            "deltacommit.empty",
+        ];
+        let cases: [(SampleTable, TableFormat, &[&str], &[&str]); 4] = [
+            (
+                SampleTable::V6TableServices,
+                TableFormat::MorAvro,
+                table_services,
+                &["replacecommit.avro"],
+            ),
+            (
+                SampleTable::V9TableServices,
+                TableFormat::MorAvro,
+                table_services,
+                &["clustering.avro"],
+            ),
+            (
+                SampleTable::V6PendingWrites,
+                TableFormat::Cow,
+                &[
+                    "commit.completed.text",
+                    "commit.inflight.text",
+                    "commit.requested.empty",
+                    "replacecommit.inflight.text",
+                ],
+                &["replacecommit.requested.avro"],
+            ),
+            (
+                SampleTable::V9PendingWrites,
+                TableFormat::MorAvro,
+                &[
+                    "deltacommit.completed.avro",
+                    "deltacommit.inflight.avro",
+                    "deltacommit.requested.empty",
+                    "replacecommit.inflight.avro",
+                ],
+                &["replacecommit.requested.avro"],
+            ),
+        ];
+        for (table, format, required, plans) in cases {
             let timeline = create_test_timeline(table.url(format)).await;
             let gold = Path::new(&table.gold_timeline_dir(format)).join("files.jsonl");
             let mut compared = HashMap::<String, usize>::new();
@@ -1827,26 +1942,19 @@ mod tests {
                         );
                     }
                 }
-                let action = instant.action.as_ref().to_string();
+                let action = instant.action.as_ref();
+                let state = match instant.state {
+                    State::Completed => "completed",
+                    ref state => state.as_ref(),
+                };
                 *compared.entry(format!("{action}.{kind}")).or_default() += 1;
+                *compared
+                    .entry(format!("{action}.{state}.{kind}"))
+                    .or_default() += 1;
             }
-            // Every table service and plan was among the files compared.
-            for key in [
-                "clean.avro",
-                "rollback.avro",
-                "restore.avro",
-                "compaction.avro",
-                "clean.empty",
-                "deltacommit.empty",
-            ] {
-                assert!(compared.contains_key(key), "{table:?}: no {key} file");
+            for key in required.iter().chain(plans) {
+                assert!(compared.contains_key(*key), "{table:?}: no {key} file");
             }
-            let clustering_plan = if table.as_ref().starts_with("v6") {
-                "replacecommit.avro"
-            } else {
-                "clustering.avro"
-            };
-            assert!(compared.contains_key(clustering_plan), "{table:?}");
         }
     }
 }

@@ -89,11 +89,13 @@ const EXPECTED_WITHOUT_GOLD: &[&str] = &[
     "table_hfile_log_block [MorAvro]",
     // Partition-pruning fixture, like the timestamp ones below.
     "v6_customkeygen_hivestyle [Cow]",
+    // Timeline fixture: its gold is Java's view of the timeline, in gold_timeline/,
+    // asserted in the timeline tests. So are v6_table_services, v9_pending_writes and
+    // v9_table_services.
+    "v6_pending_writes [Cow]",
     "v6_schema_on_read_add_column [Cow]",
     "v6_schema_on_read_rename [Cow]",
     "v6_schema_on_read_rename [MorAvro]",
-    // Timeline fixture: its gold is Java's view of the timeline, in gold_timeline/,
-    // asserted in the timeline tests.
     "v6_table_services [MorAvro]",
     // Partition-pruning fixtures. They exist to pin the on-disk partition path shape a
     // hive-style timestamp or custom key generator produces, which is asserted directly in
@@ -107,7 +109,7 @@ const EXPECTED_WITHOUT_GOLD: &[&str] = &[
     "v9_lance_txns_simple [Cow]",
     "v9_metadata_only_bootstrap [Cow]",
     "v9_metadata_only_bootstrap [MorAvro]",
-    // Timeline fixture, like v6_table_services.
+    "v9_pending_writes [MorAvro]",
     "v9_table_services [MorAvro]",
     "v9_trips_lance [Cow]",
     "v9_trips_lance [MorAvro]",

@@ -611,6 +611,16 @@ pub enum SampleTable {
     /// holds what Hudi's Java timeline lists, and each timeline file as Java
     /// reads it. See [`Self::gold_timeline_dir`].
     V6TableServices,
+    /// Tables with the metadata table on whose active timeline ends with
+    /// writes that never completed: an upsert and an insert_overwrite left
+    /// inflight, and a write only requested. Written by `pending_writes.scala`
+    /// in `cow/`. Version 6 is copy-on-write on timeline layout 1, where an
+    /// inflight commit is named `{time}.inflight`; version 9 is merge-on-read
+    /// on layout 2. `gold_timeline/` holds what Hudi's Java timeline lists for
+    /// the table (`instants.tsv`) and its metadata table
+    /// (`metadata_instants.tsv`), and each timeline file as Java reads it. See
+    /// [`Self::gold_timeline_dir`].
+    V6PendingWrites,
     V6TimebasedkeygenHivestyleDay,
     V6TimebasedkeygenHivestyleHour,
     V6CustomkeygenHivestyle,
@@ -626,6 +636,8 @@ pub enum SampleTable {
     V9NonpartitionedRollback,
     /// The version-9 counterpart of [`Self::V6TableServices`].
     V9TableServices,
+    /// The version-9 merge-on-read counterpart of [`Self::V6PendingWrites`].
+    V9PendingWrites,
     V9TimebasedkeygenEpochmillis,
     V9TimebasedkeygenNonhivestyle,
     V9TimebasedkeygenUnixtimestamp,
@@ -687,6 +699,7 @@ impl SampleTable {
     pub fn available_formats(&self) -> &'static [TableFormat] {
         match self {
             Self::V6CleanKeepLatestCommits
+            | Self::V6PendingWrites
             | Self::V6SchemaOnReadAddColumn
             | Self::V6TimebasedkeygenNonhivestyle
             | Self::V6TimebasedkeygenHivestyleDay
@@ -711,6 +724,7 @@ impl SampleTable {
             Self::V9NestedOrderingField
             | Self::V6TableServices
             | Self::V9TableServices
+            | Self::V9PendingWrites
             | Self::V9NonpartitionedRollback
             | Self::V9LanceNonhivestyle => MOR_AVRO,
 
