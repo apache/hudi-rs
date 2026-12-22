@@ -81,8 +81,8 @@ A timestamp before the table's first commit reads an empty table.
 
 ## What the timestamp is compared with
 
-Each commit has a requested time (when it started, the `requested_time` of a write result and
-the `timestamp` of a timeline instant) and, on table version 8 and later, a completion time.
+Each commit has a requested time (when it started, the `requested_time` of a write result or
+of a timeline instant) and, on table version 8 and later, a completion time.
 Time travel compares the as-of timestamp with **requested** times: a commit is included when
 it was requested at or before the timestamp, even if it completed after it. This differs from
 [incremental reads](incremental-reads.md), which bound completion times on these tables.
@@ -95,8 +95,8 @@ timeline lists the completed commits with their requested times:
 ```python
 timeline = table.get_timeline()
 commits = timeline.get_completed_commits() + timeline.get_completed_replacecommits()
-print([c.action for c in sorted(commits, key=lambda c: c.timestamp)])
-print(timeline.get_latest_commit_timestamp() == third.requested_time)
+print([c.action for c in sorted(commits, key=lambda c: c.requested_time)])
+print(timeline.get_latest_commit_time() == third.requested_time)
 ```
 
 ```text
