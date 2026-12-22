@@ -137,20 +137,45 @@ where
 /// failures and keep the base class. So does `Creation`: it reports an HFile or Lance
 /// file that failed to open or decode, whatever the cause, and a base URI or storage
 /// option no object store can be built from.
+#[cfg(not(tarpaulin_include))]
 fn core_error_to_py_err(err: CoreError) -> PyErr {
     let message = err.to_string();
+    match py_error_class(&err) {
+        PyErrorClass::TableNotFound => HudiTableNotFoundError::new_err(message),
+        PyErrorClass::SchemaMismatch => HudiSchemaMismatchError::new_err(message),
+        PyErrorClass::Unsupported => HudiUnsupportedError::new_err(message),
+        PyErrorClass::WriteConflict => HudiWriteConflictError::new_err(message),
+        PyErrorClass::InvalidConfig => HudiInvalidConfigError::new_err(message),
+        PyErrorClass::Storage => HudiStorageError::new_err(message),
+        PyErrorClass::Core => HudiCoreError::new_err(message),
+    }
+}
+
+/// The Python exception class for a [`CoreError`], one variant per class.
+#[derive(Debug, PartialEq)]
+enum PyErrorClass {
+    TableNotFound,
+    SchemaMismatch,
+    Unsupported,
+    WriteConflict,
+    InvalidConfig,
+    Storage,
+    Core,
+}
+
+fn py_error_class(err: &CoreError) -> PyErrorClass {
     match err {
-        CoreError::TableNotFound(_) => HudiTableNotFoundError::new_err(message),
-        CoreError::Schema(_) => HudiSchemaMismatchError::new_err(message),
-        CoreError::Unsupported(_) => HudiUnsupportedError::new_err(message),
-        CoreError::WriteConflict(_) => HudiWriteConflictError::new_err(message),
-        CoreError::Config(_) => HudiInvalidConfigError::new_err(message),
+        CoreError::TableNotFound(_) => PyErrorClass::TableNotFound,
+        CoreError::Schema(_) => PyErrorClass::SchemaMismatch,
+        CoreError::Unsupported(_) => PyErrorClass::Unsupported,
+        CoreError::WriteConflict(_) => PyErrorClass::WriteConflict,
+        CoreError::Config(_) => PyErrorClass::InvalidConfig,
         CoreError::Storage(
             StorageError::ObjectStoreError(_)
             | StorageError::ObjectStorePathError(_)
             | StorageError::ReaderError(_),
-        ) => HudiStorageError::new_err(message),
-        _ => HudiCoreError::new_err(message),
+        ) => PyErrorClass::Storage,
+        _ => PyErrorClass::Core,
     }
 }
 
@@ -164,6 +189,7 @@ pub enum PythonError {
     DataFusionCore(#[from] DataFusionError),
 }
 
+#[cfg(not(tarpaulin_include))]
 impl From<PythonError> for PyErr {
     fn from(err: PythonError) -> PyErr {
         match err {
@@ -1937,8 +1963,9 @@ pub fn rt() -> &'static Runtime {
 #[cfg(test)]
 mod tests {
     use super::{
-        HudiWriteResult, has_sub_microsecond, is_unnamed_pandas_index, last_path_segment,
-        normalize_batch, pascal_to_screaming_snake, writable_field, writable_type,
+        HudiWriteResult, PyErrorClass, has_sub_microsecond, is_unnamed_pandas_index,
+        last_path_segment, normalize_batch, pascal_to_screaming_snake, py_error_class,
+        writable_field, writable_type,
     };
     use arrow::array::{
         Array, ArrayRef, DictionaryArray, Int8Array, Int64Array, LargeListArray, LargeStringArray,
@@ -1948,6 +1975,10 @@ mod tests {
     use arrow::datatypes::{DataType, Field, Fields, Schema, TimeUnit};
     use arrow::record_batch::RecordBatch;
     use hudi::WriteResult;
+    use hudi::config::error::ConfigError;
+    use hudi::error::CoreError;
+    use hudi::object_store;
+    use hudi::storage::error::StorageError;
     use std::collections::HashMap;
     use std::sync::Arc;
 
@@ -2228,6 +2259,44 @@ mod tests {
         assert_eq!(last_path_segment("file:///data/trips//"), "trips");
         assert_eq!(last_path_segment("s3://bucket/warehouse/trips"), "trips");
         assert_eq!(last_path_segment("trips"), "trips");
+    }
+
+    #[test]
+    fn py_error_class_maps_each_core_error_kind() {
+        let msg = || "m".to_string();
+        let storage = |e| CoreError::Storage(e);
+        let object_store_error = object_store::Error::Generic {
+            store: "s",
+            source: "boom".into(),
+        };
+        let path_error = object_store::path::Path::parse("a//b").unwrap_err();
+        let io_error = std::io::Error::other("boom");
+        for (err, class) in [
+            (CoreError::TableNotFound(msg()), PyErrorClass::TableNotFound),
+            (CoreError::Schema(msg()), PyErrorClass::SchemaMismatch),
+            (CoreError::Unsupported(msg()), PyErrorClass::Unsupported),
+            (CoreError::WriteConflict(msg()), PyErrorClass::WriteConflict),
+            (
+                CoreError::Config(ConfigError::ParseLine(msg())),
+                PyErrorClass::InvalidConfig,
+            ),
+            (storage(object_store_error.into()), PyErrorClass::Storage),
+            (storage(path_error.into()), PyErrorClass::Storage),
+            (storage(io_error.into()), PyErrorClass::Storage),
+            (storage(StorageError::Creation(msg())), PyErrorClass::Core),
+            (
+                storage(StorageError::AlreadyExists(msg(), "exists".into())),
+                PyErrorClass::Core,
+            ),
+            (
+                storage(StorageError::InvalidColumn(msg())),
+                PyErrorClass::Core,
+            ),
+            (CoreError::Write(msg()), PyErrorClass::Core),
+            (CoreError::TimelineNoCommit, PyErrorClass::Core),
+        ] {
+            assert_eq!(py_error_class(&err), class, "{err:?}");
+        }
     }
 
     #[test]

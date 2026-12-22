@@ -1147,6 +1147,20 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_instant_conflict_keeps_other_storage_errors() {
+        let err = instant_conflict(StorageError::AlreadyExists("p".to_string(), "e".into()));
+        assert!(
+            matches!(&err, CoreError::WriteConflict(m) if m.starts_with("'p' already exists")),
+            "{err:?}"
+        );
+        let err = instant_conflict(StorageError::InvalidPath("p".to_string()));
+        assert!(
+            matches!(&err, CoreError::Storage(StorageError::InvalidPath(p)) if p == "p"),
+            "{err:?}"
+        );
+    }
+
     /// Non-zero ordering values take the LongWrapper union branch; zero takes
     /// IntWrapper (Java DEFAULT_ORDERING_VALUE). Both must produce parseable
     /// delete blocks.
