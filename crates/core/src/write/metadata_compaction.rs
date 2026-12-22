@@ -156,14 +156,14 @@ pub(crate) fn metadata_compaction_not_due(table: &Table) -> bool {
         .completed_commits
         .iter()
         .filter(|instant| instant.action == Action::Commit)
-        .map(|instant| instant.timestamp.as_str())
+        .map(|instant| instant.requested_time.as_str())
         .max();
     let delta_commits = timeline
         .completed_commits
         .iter()
         .filter(|instant| {
             instant.action == Action::DeltaCommit
-                && latest_compaction.is_none_or(|latest| instant.timestamp.as_str() > latest)
+                && latest_compaction.is_none_or(|latest| instant.requested_time.as_str() > latest)
         })
         .count();
     delta_commits + 1 < max_delta_commits

@@ -573,7 +573,7 @@ impl MergeHandle {
                     evict_keys: Arc::new(HashSet::new()),
                     by_event_time: !ordering.is_empty(),
                 },
-                prev_commit: base.commit_timestamp.clone(),
+                prev_commit: base.commit_time.clone(),
             };
             plan.merge(ctx, old)
         })
@@ -598,7 +598,7 @@ impl MergeHandle {
         let mut stat = staged.put(encoded.into_bytes()).await?;
         if let Some(base) = staged.base {
             stat.prev_base_file = Some(base.file_name());
-            stat.prev_commit = Some(base.commit_timestamp);
+            stat.prev_commit = Some(base.commit_time);
         }
         stat.base_file = Some(staged.file_name);
         stat.num_writes = Some(output.num_rows as i64);

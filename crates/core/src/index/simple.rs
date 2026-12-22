@@ -78,7 +78,7 @@ impl SimpleIndex {
             // file's commit time, which is the slice's base instant.
             let location = RecordLocation {
                 file_id: slice.file_id().to_string(),
-                instant_time: slice.creation_instant_time().to_string(),
+                instant_time: slice.base_instant_time().to_string(),
                 partition_path: slice.partition_path.clone(),
             };
             let mut tag = |key: &str| {

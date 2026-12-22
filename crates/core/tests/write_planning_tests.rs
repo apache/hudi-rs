@@ -126,7 +126,7 @@ async fn test_tag_location_returns_java_record_locations() {
     assert!(matches!(index, TableIndex::Simple(_)));
     let snapshot = read_snapshot(&table).await;
     let expected = java_base_file_locations(&snapshot);
-    let latest = table.timeline.get_latest_commit_timestamp().unwrap();
+    let latest = table.timeline.get_latest_commit_time().unwrap();
     assert!(
         expected
             .iter()
@@ -151,7 +151,7 @@ async fn test_tag_location_returns_java_record_locations() {
     let index = for_table_checked(&table).await;
     assert!(matches!(index, TableIndex::Simple(_)));
     assert_eq!(
-        table.timeline.get_latest_commit_timestamp().unwrap(),
+        table.timeline.get_latest_commit_time().unwrap(),
         "20260408053037787"
     );
     let file_ids = [
@@ -287,7 +287,7 @@ async fn test_new_file_id_and_write_token_name_files_as_java() {
     assert_eq!(handle.path(), format!("{file_id}_2-3-8_{instant}.parquet"));
     let base = BaseFile::from_str(handle.path()).unwrap();
     assert_eq!(
-        (base.file_id, base.write_token, base.commit_timestamp),
+        (base.file_id, base.write_token, base.commit_time),
         (file_id, token, instant.to_string())
     );
 }

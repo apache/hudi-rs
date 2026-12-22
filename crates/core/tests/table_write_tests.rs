@@ -529,11 +529,11 @@ async fn test_write_result_completion_time_matches_timeline() {
         ] {
             let completed = instants
                 .iter()
-                .find(|i| Some(&i.timestamp) == instant.as_ref())
+                .find(|i| Some(&i.requested_time) == instant.as_ref())
                 .unwrap_or_else(|| panic!("{table_type:?}: {verb} instant not on the timeline"));
             assert!(completion_time.is_some(), "{table_type:?} {verb}");
             assert_eq!(
-                completion_time, &completed.completion_timestamp,
+                completion_time, &completed.completion_time,
                 "{table_type:?} {verb}"
             );
         }
@@ -4677,7 +4677,7 @@ async fn test_empty_record_key_rejected() {
         "{err}"
     );
     assert!(
-        table.timeline.get_latest_commit_timestamp().is_err(),
+        table.timeline.get_latest_commit_time().is_err(),
         "a rejected key must not leave a commit"
     );
 }
