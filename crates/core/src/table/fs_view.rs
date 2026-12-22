@@ -604,6 +604,57 @@ impl FileSystemView {
         .await
     }
 
+    /// Every file group the timeline view sees, with all of its file slices,
+    /// in the partition at `partition_path` or in every partition: from
+    /// `files_partition_records`, which hold only the partitions asked for, or
+    /// else listed from storage. The file groups the view excludes, such as
+    /// those a replace commit replaced, are kept.
+    pub(crate) async fn get_file_groups(
+        &self,
+        partition_path: Option<&str>,
+        timeline_view: &TimelineView,
+        files_partition_records: Option<&HashMap<String, FilesPartitionRecord>>,
+    ) -> Result<Vec<FileGroup>> {
+        let mut file_groups: Vec<FileGroup> = match files_partition_records {
+            Some(records) => file_groups_from_files_partition_records(
+                records,
+                self.configured_base_file_format()?.as_ref(),
+                timeline_view,
+                None,
+            )?
+            .into_iter()
+            .flat_map(|(_, file_groups)| file_groups)
+            .collect(),
+            None => {
+                let lister = FileLister::new(
+                    self.hudi_configs.clone(),
+                    self.storage.clone(),
+                    PartitionPruner::empty(),
+                );
+                match partition_path {
+                    Some(partition_path) => {
+                        lister
+                            .list_file_groups_for_partition(partition_path, timeline_view, None)
+                            .await?
+                    }
+                    None => lister
+                        .list_file_groups_for_relevant_partitions(timeline_view, None)
+                        .await?
+                        .into_iter()
+                        .flat_map(|(_, file_groups)| file_groups)
+                        .collect(),
+                }
+            }
+        };
+        timeline_view
+            .place_archived_log_files(file_groups.iter_mut())
+            .await?;
+        file_groups.sort_unstable_by(|a, b| {
+            (&a.partition_path, &a.file_id).cmp(&(&b.partition_path, &b.file_id))
+        });
+        Ok(file_groups)
+    }
+
     /// Each listed file group's file slice as of the timeline view, after
     /// placing the log files of archived delta commits, which a read of base
     /// files alone does not need.

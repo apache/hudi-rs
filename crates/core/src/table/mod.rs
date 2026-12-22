@@ -50,6 +50,7 @@ use crate::config::table::{BaseFileFormatValue, HudiTableConfig, TableTypeValue}
 use crate::error::CoreError;
 use crate::expr::filter::{Filter, validate_fields_against_schemas};
 use crate::expr::variant::VariantScan;
+use crate::file_group::FileGroup;
 use crate::file_group::base_file::BaseFile;
 use crate::file_group::file_slice::FileSlice;
 use crate::file_group::reader::FileGroupReader;
@@ -1491,6 +1492,119 @@ impl Table {
                 )
             })
             .boxed())
+    }
+
+    /// Every file group of the latest snapshot, sorted by partition path and
+    /// file id, with all the file slices it retains, oldest first: the whole
+    /// table, or the partition at `partition_path` (empty for a table with no
+    /// partitions).
+    ///
+    /// Each slice holds its base file and log files. Listing uses the
+    /// metadata table when it is enabled and readable as of the snapshot, and
+    /// storage otherwise, as [`Self::get_file_slices`] does. Only files of
+    /// committed instants are listed: a log file of an instant that never
+    /// completed is not in any slice.
+    ///
+    /// A file group a completed replace commit replaced is kept until the
+    /// cleaner deletes its files, as Java's `show fsview all` lists it, with
+    /// [`FileGroup::replaced_instant`] naming the replace commit; a read sees
+    /// none of its slices.
+    ///
+    /// A file group under a pending compaction gets a slice at the
+    /// compaction's instant with no base file, as in Java's file system view.
+    /// It holds the log files written after the compaction was scheduled: on
+    /// timeline layout 2 those that completed at or after the instant, on
+    /// layout 1 those named for it or a later instant.
+    /// [`FileGroup::pending_compaction_instant`] and
+    /// [`FileGroup::pending_clustering_instant`] name the pending plans that
+    /// include the file group.
+    ///
+    /// It fails when a pending plan cannot be read, or when one file group is
+    /// in two pending compaction plans or two pending clustering plans, which
+    /// Java's file system view refuses too.
+    ///
+    /// Besides the listing, when an instant is pending this lists the active
+    /// timeline once and reads the plan of each pending compaction and
+    /// clustering. It reads the metadata of each completed replace commit
+    /// twice, once for the timeline view and once for the flags.
+    pub async fn get_file_groups(&self, partition_path: Option<&str>) -> Result<Vec<FileGroup>> {
+        let Some(timestamp) = self.timeline.get_latest_commit_time_as_option() else {
+            return Ok(Vec::new());
+        };
+        let (timeline_view, files_partition_records, (compactions, clusterings), replaced) = futures::try_join!(
+            self.timeline.create_view_as_of(timestamp),
+            self.files_partition_records_for(partition_path),
+            self.timeline.pending_table_service_file_groups(),
+            self.timeline
+                .get_replaced_file_group_instants_as_of(timestamp),
+        )?;
+        let mut file_groups = self
+            .file_system_view
+            .get_file_groups(
+                partition_path,
+                &timeline_view,
+                files_partition_records.as_ref(),
+            )
+            .await?;
+        for file_group in &mut file_groups {
+            let key = (
+                file_group.partition_path.clone(),
+                file_group.file_id.clone(),
+            );
+            if let Some(instant) = compactions.get(&key) {
+                file_group.add_pending_compaction_slice(instant);
+                file_group.pending_compaction_instant = Some(instant.clone());
+            }
+            file_group.pending_clustering_instant = clusterings.get(&key).cloned();
+            file_group.replaced_instant = replaced.get(&key).cloned();
+        }
+        Ok(file_groups)
+    }
+
+    /// The file group `file_id` in the partition at `partition_path`, as
+    /// [`Self::get_file_groups`] returns it, or `None` when the latest
+    /// snapshot has no such file group.
+    pub async fn get_file_group(
+        &self,
+        partition_path: &str,
+        file_id: &str,
+    ) -> Result<Option<FileGroup>> {
+        Ok(self
+            .get_file_groups(Some(partition_path))
+            .await?
+            .into_iter()
+            .find(|file_group| file_group.file_id == file_id))
+    }
+
+    /// The `files` partition records of the partition at `partition_path`, or
+    /// of every partition, or `None` when the listing has to come from
+    /// storage: the metadata table is off, cannot be opened, or holds a change
+    /// the snapshot cannot see.
+    async fn files_partition_records_for(
+        &self,
+        partition_path: Option<&str>,
+    ) -> Result<Option<HashMap<String, FilesPartitionRecord>>> {
+        let Some(mdt) = self.open_metadata_table_for_plan().await else {
+            return Ok(None);
+        };
+        if let Some(reason) = self.metadata_table_past_snapshot(&mdt).await? {
+            log::warn!("{reason}; listing storage for the file groups");
+            return Ok(None);
+        }
+        let valid_instants = self.valid_instant_timestamps(&mdt).await?;
+        let key = match partition_path {
+            Some("") => Some(FilesPartitionRecord::NON_PARTITIONED_NAME),
+            Some(path) => Some(path),
+            None if !is_table_partitioned(&self.hudi_configs)? => {
+                Some(FilesPartitionRecord::NON_PARTITIONED_NAME)
+            }
+            None => None,
+        };
+        let keys: Vec<&str> = key.into_iter().collect();
+        Ok(Some(
+            mdt.fetch_files_partition_records_for_keys(&keys, &valid_instants)
+                .await?,
+        ))
     }
 
     /// The file slices a snapshot read at `timestamp` plans, after refusing an

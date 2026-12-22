@@ -55,6 +55,22 @@ pub struct FileGroup {
     pub file_id: String,
     pub partition_path: String,
     pub file_slices: BTreeMap<String, FileSlice>,
+    /// The instant of the scheduled, not yet completed compaction whose plan
+    /// names this file group.
+    ///
+    /// Set by [`Table::get_file_groups`](crate::table::Table::get_file_groups)
+    /// and [`Table::get_file_group`](crate::table::Table::get_file_group);
+    /// `None` on file groups from other calls, which do not read the plans.
+    pub pending_compaction_instant: Option<String>,
+    /// The instant of the scheduled, not yet completed clustering whose plan
+    /// names this file group, set by the same calls as
+    /// [`Self::pending_compaction_instant`].
+    pub pending_clustering_instant: Option<String>,
+    /// The instant of the completed replace commit, a clustering or an insert
+    /// overwrite, that replaced this file group, whose files stay on storage
+    /// until the cleaner deletes them. Set by the same calls as
+    /// [`Self::pending_compaction_instant`].
+    pub replaced_instant: Option<String>,
 }
 
 impl PartialEq for FileGroup {
@@ -89,6 +105,9 @@ impl FileGroup {
             file_id,
             partition_path,
             file_slices: BTreeMap::new(),
+            pending_compaction_instant: None,
+            pending_clustering_instant: None,
+            replaced_instant: None,
         }
     }
 
@@ -385,6 +404,45 @@ impl FileGroup {
         }
     }
 
+    /// Start a slice at `instant`, a compaction of this file group that is
+    /// scheduled and not completed, as Java's file system view does
+    /// (`AbstractTableFileSystemView.buildFileGroups`): the slice has no base
+    /// file until the compaction completes.
+    ///
+    /// The log files of the slice before it that a slice at `instant` would
+    /// have taken move into it: those completed at or after `instant`, or,
+    /// without a completion time, named at or after it. A log file with no
+    /// completion time that an earlier placement moved past its own instant
+    /// stays where it is.
+    pub(crate) fn add_pending_compaction_slice(&mut self, instant: &str) {
+        if self.file_slices.contains_key(instant) {
+            return;
+        }
+        let mut slice = FileSlice::new_log_only(
+            self.file_id.clone(),
+            instant.to_string(),
+            self.partition_path.clone(),
+        );
+        if let Some((_, previous)) = self
+            .file_slices
+            .range_mut::<str, _>((Bound::Unbounded, Bound::Excluded(instant)))
+            .next_back()
+        {
+            let (moved, kept) = std::mem::take(&mut previous.log_files)
+                .into_iter()
+                .partition(|log_file: &LogFile| {
+                    log_file
+                        .completion_time
+                        .as_deref()
+                        .unwrap_or(&log_file.delta_commit_time)
+                        >= instant
+                });
+            previous.log_files = kept;
+            slice.log_files = moved;
+        }
+        self.file_slices.insert(instant.to_string(), slice);
+    }
+
     /// Retrieves a reference to the closest [FileSlice] that was created on or before the given
     /// `timestamp`.
     ///
@@ -660,13 +718,81 @@ mod tests {
         );
     }
 
+    /// A pending compaction's slice takes, from the slice before it, the log
+    /// files a slice at its instant would have taken when they were placed:
+    /// by completion time, or by the instant in the name without one.
+    #[test]
+    fn test_add_pending_compaction_slice_takes_later_log_files() {
+        const FILE_ID: &str = "7483a08a-02f1-4510-bc1d-1317924f4189-0";
+        const BASE: &str = "20260101000000100";
+        const COMPACTION: &str = "20260101000000300";
+        let log_file = |requested: &str, completion: Option<&str>| {
+            let mut lf = LogFile::from_str(&format!(".{FILE_ID}_{requested}.log.1_0-1-1")).unwrap();
+            lf.completion_time = completion.map(str::to_string);
+            lf
+        };
+        let slice_of = |fg: &FileGroup, requested: &str| {
+            fg.file_slices
+                .iter()
+                .find(|(_, slice)| {
+                    slice
+                        .log_files
+                        .iter()
+                        .any(|lf| lf.delta_commit_time == requested)
+                })
+                .map(|(instant, _)| instant.clone())
+                .unwrap()
+        };
+        let new_group = || {
+            let mut fg = FileGroup::new(FILE_ID.to_string(), EMPTY_PARTITION_PATH.to_string());
+            fg.add_base_file_from_name(&format!("{FILE_ID}_0-1-1_{BASE}.parquet"))
+                .unwrap();
+            fg
+        };
+
+        // Timeline layout 2: placed by completion time.
+        let mut fg = new_group();
+        fg.add_log_files([
+            log_file("20260101000000200", Some("20260101000000250")),
+            log_file("20260101000000250", Some("20260101000000300")),
+            log_file("20260101000000280", Some("20260101000000350")),
+        ])
+        .unwrap();
+        fg.add_pending_compaction_slice(COMPACTION);
+        assert_eq!(slice_of(&fg, "20260101000000200"), BASE);
+        assert_eq!(
+            slice_of(&fg, "20260101000000250"),
+            COMPACTION,
+            "completed at the compaction's instant"
+        );
+        assert_eq!(slice_of(&fg, "20260101000000280"), COMPACTION);
+        assert!(fg.file_slices[COMPACTION].base_file.is_none());
+
+        // Timeline layout 1: no completion time, placed by the instant in the
+        // name, which is the slice's base instant or the compaction's.
+        let mut fg = new_group();
+        fg.add_log_files([log_file(BASE, None), log_file(COMPACTION, None)])
+            .unwrap();
+        fg.add_pending_compaction_slice(COMPACTION);
+        assert_eq!(slice_of(&fg, BASE), BASE);
+        assert_eq!(slice_of(&fg, COMPACTION), COMPACTION);
+
+        // A slice already at the instant is left as it is.
+        let before: Vec<String> = fg.file_slices.keys().cloned().collect();
+        fg.add_pending_compaction_slice(COMPACTION);
+        assert_eq!(fg.file_slices.keys().cloned().collect::<Vec<_>>(), before);
+        assert_eq!(fg.file_slices[COMPACTION].log_files.len(), 1);
+
+        // No earlier slice: an empty slice at the instant.
+        let mut fg = FileGroup::new(FILE_ID.to_string(), EMPTY_PARTITION_PATH.to_string());
+        fg.add_pending_compaction_slice(COMPACTION);
+        assert_eq!(fg.file_slices.keys().collect::<Vec<_>>(), [COMPACTION]);
+        assert!(fg.file_slices[COMPACTION].log_files.is_empty());
+    }
+
     #[test]
     fn test_file_group_display() {
-        let file_group = FileGroup {
-            file_id: "group123".to_string(),
-            partition_path: "part/2023-01-01".to_string(),
-            file_slices: BTreeMap::new(),
-        };
+        let file_group = FileGroup::new("group123".to_string(), "part/2023-01-01".to_string());
 
         let display_string = format!("{file_group}");
 
@@ -675,11 +801,8 @@ mod tests {
             "File Group: partition=part/2023-01-01, id=group123"
         );
 
-        let file_group_no_partition = FileGroup {
-            file_id: "group456".to_string(),
-            partition_path: EMPTY_PARTITION_PATH.to_string(),
-            file_slices: BTreeMap::new(),
-        };
+        let file_group_no_partition =
+            FileGroup::new("group456".to_string(), EMPTY_PARTITION_PATH.to_string());
 
         let display_string_no_partition = format!("{file_group_no_partition}");
 

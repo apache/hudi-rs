@@ -349,6 +349,35 @@ class HudiFileSlice:
         ...
 
 @dataclass(init=False)
+class HudiFileGroup:
+    """
+    A file group with every file slice it retains, as returned by
+    :meth:`HudiTable.get_file_groups` and :meth:`HudiTable.get_file_group`.
+
+    Attributes:
+        file_id (str): The id of the file group.
+        partition_path (str): The path of the partition containing the file group, empty for a
+            table with no partitions.
+        file_slices (List[HudiFileSlice]): The retained file slices, oldest first. A slice at a
+            pending compaction's instant has no base file (``base_file_name`` is ``""``) and holds
+            the log files written after the compaction was scheduled.
+        pending_compaction_instant (Optional[str]): The instant of the scheduled, not yet completed
+            compaction whose plan names this file group.
+        pending_clustering_instant (Optional[str]): The instant of the scheduled, not yet completed
+            clustering whose plan names this file group.
+        replaced_instant (Optional[str]): The instant of the completed replace commit, a
+            clustering or an insert overwrite, that replaced this file group. Its files stay on
+            storage until the cleaner deletes them, and a read sees none of its slices.
+    """
+
+    file_id: str
+    partition_path: str
+    file_slices: List[HudiFileSlice]
+    pending_compaction_instant: Optional[str]
+    pending_clustering_instant: Optional[str]
+    replaced_instant: Optional[str]
+
+@dataclass(init=False)
 class HudiInstant:
     """
     An action on a table's timeline at one point in time, as returned by :class:`HudiTimeline`.
@@ -580,6 +609,33 @@ class HudiTable:
           options.end_timestamp]``. ``options.filters`` drive partition pruning only.
         - When ``UseReadOptimizedMode`` is enabled (via options or table config),
           log files are stripped from all returned slices.
+        """
+        ...
+    def get_file_groups(
+        self, partition_path: Optional[str] = None
+    ) -> List[HudiFileGroup]:
+        """
+        Get every file group of the latest snapshot with all the file slices it retains, for
+        the whole table or for the partition at ``partition_path`` (``""`` for a table with no
+        partitions), sorted by partition path and file id.
+
+        Listing uses the metadata table when it is enabled, and storage otherwise, as
+        :meth:`get_file_slices` does. Only files of committed instants are listed. A file group a
+        completed replace commit replaced is kept until the cleaner deletes its files, with
+        ``replaced_instant`` set.
+
+        A file group under a pending compaction gets a slice at the compaction's instant with no
+        base file, as in Java's file system view; ``pending_compaction_instant`` and
+        ``pending_clustering_instant`` name the pending plans that include the file group.
+        """
+        ...
+    def get_file_group(
+        self, partition_path: str, file_id: str
+    ) -> Optional[HudiFileGroup]:
+        """
+        Get the file group ``file_id`` in the partition at ``partition_path``, as
+        :meth:`get_file_groups` returns it, or ``None`` when the latest snapshot has no such
+        file group.
         """
         ...
     def create_file_group_reader_with_options(

@@ -32,9 +32,11 @@ fn _internal(_py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
 
     use internal::{
-        HudiCompactionResult, HudiFileGroupReader, HudiFileSlice, HudiInstant, HudiQueryType,
-        HudiReadOptions, HudiRecordBatchStream, HudiTable, HudiTimeline, HudiWriteResult,
+        HudiCompactionResult, HudiFileGroup, HudiFileGroupReader, HudiFileSlice, HudiInstant,
+        HudiQueryType, HudiReadOptions, HudiRecordBatchStream, HudiTable, HudiTimeline,
+        HudiWriteResult,
     };
+    m.add_class::<HudiFileGroup>()?;
     m.add_class::<HudiFileGroupReader>()?;
     m.add_class::<HudiFileSlice>()?;
     m.add_class::<HudiInstant>()?;

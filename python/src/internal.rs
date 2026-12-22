@@ -634,6 +634,37 @@ impl From<&FileSlice> for HudiFileSlice {
     }
 }
 
+/// A file group with every file slice it retains, oldest first.
+#[cfg(not(tarpaulin_include))]
+#[derive(Clone, Debug)]
+#[pyclass(frozen, get_all, skip_from_py_object)]
+pub struct HudiFileGroup {
+    file_id: String,
+    partition_path: String,
+    file_slices: Vec<HudiFileSlice>,
+    pending_compaction_instant: Option<String>,
+    pending_clustering_instant: Option<String>,
+    replaced_instant: Option<String>,
+}
+
+#[cfg(not(tarpaulin_include))]
+impl From<FileGroup> for HudiFileGroup {
+    fn from(file_group: FileGroup) -> Self {
+        HudiFileGroup {
+            file_slices: file_group
+                .file_slices
+                .values()
+                .map(HudiFileSlice::from)
+                .collect(),
+            file_id: file_group.file_id,
+            partition_path: file_group.partition_path,
+            pending_compaction_instant: file_group.pending_compaction_instant,
+            pending_clustering_instant: file_group.pending_clustering_instant,
+            replaced_instant: file_group.replaced_instant,
+        }
+    }
+}
+
 #[cfg(not(tarpaulin_include))]
 #[derive(Clone, Debug)]
 #[pyclass(from_py_object)]
@@ -816,6 +847,34 @@ impl HudiTable {
                 .block_on(self.inner.get_file_slices(&read_options))
                 .map_err(PythonError::from)?;
             Ok(file_slices.iter().map(HudiFileSlice::from).collect())
+        })
+    }
+
+    #[pyo3(signature = (partition_path=None))]
+    fn get_file_groups(
+        &self,
+        partition_path: Option<String>,
+        py: Python,
+    ) -> PyResult<Vec<HudiFileGroup>> {
+        py.detach(|| {
+            let file_groups = rt()
+                .block_on(self.inner.get_file_groups(partition_path.as_deref()))
+                .map_err(PythonError::from)?;
+            Ok(file_groups.into_iter().map(HudiFileGroup::from).collect())
+        })
+    }
+
+    fn get_file_group(
+        &self,
+        partition_path: &str,
+        file_id: &str,
+        py: Python,
+    ) -> PyResult<Option<HudiFileGroup>> {
+        py.detach(|| {
+            let file_group = rt()
+                .block_on(self.inner.get_file_group(partition_path, file_id))
+                .map_err(PythonError::from)?;
+            Ok(file_group.map(HudiFileGroup::from))
         })
     }
 

@@ -21,6 +21,7 @@ import pytest
 
 from hudi import (
     HudiCoreError,
+    HudiFileGroup,
     HudiFileGroupReader,
     HudiQueryType,
     HudiReadOptions,
@@ -65,6 +66,41 @@ def test_file_slice_log_files_relative_paths(v8_trips_table):
     assert len(relative_paths) == len(slice_with_logs.log_file_names)
     for path in relative_paths:
         assert path.startswith(slice_with_logs.partition_path)
+
+
+def test_get_file_groups_lists_every_retained_slice():
+    """Older slices and replaced file groups are listed, with their flags."""
+    table = HudiTable(get_test_table_path("v9_txns_simple_meta", "mor_avro"))
+    file_groups = table.get_file_groups()
+    assert all(isinstance(fg, HudiFileGroup) for fg in file_groups)
+    assert sum(len(fg.file_slices) for fg in file_groups) == 14
+    replaced = sorted(
+        (fg.partition_path, fg.replaced_instant)
+        for fg in file_groups
+        if fg.replaced_instant
+    )
+    assert len(replaced) == 7
+    assert ("region=eu", "20260307162614221") in replaced
+    assert not any(
+        fg.pending_compaction_instant or fg.pending_clustering_instant
+        for fg in file_groups
+    )
+
+    file_id = "c3b646cc-8602-47c5-b010-3fe002241298-0"
+    fg = table.get_file_group("region=apac", file_id)
+    assert (fg.partition_path, fg.file_id) == ("region=apac", file_id)
+    assert [s.base_instant_time for s in fg.file_slices] == [
+        "20260307162557587",
+        "20260307162618152",
+    ]
+    assert fg.file_slices[0].log_file_names
+    assert table.get_file_group("region=eu", file_id) is None
+
+    apac = table.get_file_groups("region=apac")
+    assert {fg.partition_path for fg in apac} == {"region=apac"}
+    assert sorted(fg.file_id for fg in apac) == sorted(
+        fg.file_id for fg in file_groups if fg.partition_path == "region=apac"
+    )
 
 
 def test_file_group_reader_with_options_constructor(v8_trips_table):

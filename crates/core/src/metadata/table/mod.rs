@@ -342,6 +342,23 @@ impl Table {
             .await
     }
 
+    /// The `files` partition records stored under `keys`, matched as stored,
+    /// or every record when `keys` is empty.
+    ///
+    /// # Note
+    /// Must be called on a METADATA table instance.
+    pub(crate) async fn fetch_files_partition_records_for_keys(
+        &self,
+        keys: &[&str],
+        valid_instants: &HashSet<String>,
+    ) -> Result<HashMap<String, FilesPartitionRecord>> {
+        let Some((reader, file_slices)) = self.files_partition_reader(None).await? else {
+            return Ok(HashMap::new());
+        };
+        let reader = reader.with_valid_instants(valid_instants.clone());
+        self.read_files_partition(&reader, &file_slices, keys).await
+    }
+
     /// Read records from the `files` partition's `file_slices` with `reader`.
     ///
     /// If keys is empty, reads all records. Otherwise, reads only the specified keys.

@@ -1628,6 +1628,29 @@ mod tests {
             vec![delta_commit.as_str()],
             "D's log joins the slice its completion time falls in"
         );
+        let all_slices: Vec<(String, Vec<String>)> = table
+            .get_file_group("city=sf", sf.file_id())
+            .await
+            .unwrap()
+            .unwrap()
+            .file_slices
+            .into_values()
+            .map(|slice| {
+                let logs = slice.log_files.iter().map(|l| l.delta_commit_time.clone());
+                (slice.base_instant_time().to_string(), logs.collect())
+            })
+            .collect();
+        assert_eq!(
+            all_slices.last(),
+            Some(&(compaction.clone(), vec![delta_commit.clone()])),
+            "every retained slice places D's log the same way: {all_slices:?}"
+        );
+        assert!(
+            all_slices[..all_slices.len() - 1]
+                .iter()
+                .all(|(_, logs)| !logs.contains(&delta_commit)),
+            "{all_slices:?}"
+        );
 
         let latest = table.timeline.get_latest_commit_time().unwrap();
         assert_eq!(rows_as_of(&table, &latest).await, expected);

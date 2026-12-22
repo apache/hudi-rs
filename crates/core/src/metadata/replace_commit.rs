@@ -49,8 +49,9 @@ pub struct HoodieReplaceCommitMetadata {
 }
 
 /// Java `HoodieRequestedReplaceMetadata`: the "plan" persisted into a
-/// `.replacecommit.requested` instant. Our writers only produce
-/// insert-overwrite operations, so `clusteringPlan` is always null.
+/// `.replacecommit.requested` or `.clustering.requested` instant. hudi-rs
+/// writers only produce insert-overwrite operations, whose `clusteringPlan` is
+/// null; a clustering plan written by another writer carries it.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct HoodieRequestedReplaceMetadata {
@@ -89,6 +90,35 @@ impl HoodieRequestedReplaceMetadata {
         from_value::<Self>(&value).map_err(|e| {
             CoreError::CommitMetadata(format!("Failed to deserialize Avro value: {e}"))
         })
+    }
+}
+
+impl HoodieRequestedReplaceMetadata {
+    /// The file groups, as `(partition path, file id)`, that the clustering
+    /// plan's input groups name; none when there is no plan, as for an insert
+    /// overwrite.
+    pub(crate) fn clustering_file_groups(&self) -> Vec<(String, String)> {
+        let Some(input_groups) = self
+            .clustering_plan
+            .as_ref()
+            .and_then(|plan| plan.get("inputGroups"))
+            .and_then(Value::as_array)
+        else {
+            return Vec::new();
+        };
+        input_groups
+            .iter()
+            .filter_map(|group| group.get("slices").and_then(Value::as_array))
+            .flatten()
+            .filter_map(|slice| {
+                let file_id = slice.get("fileId")?.as_str()?;
+                let partition_path = slice
+                    .get("partitionPath")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                Some((partition_path.to_string(), file_id.to_string()))
+            })
+            .collect()
     }
 }
 
@@ -212,6 +242,34 @@ mod tests {
         let metadata: HoodieReplaceCommitMetadata = serde_json::from_value(json).unwrap();
         let count = metadata.iter_replace_file_ids().count();
         assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn test_clustering_file_groups_reads_every_input_slice() {
+        let plan: HoodieRequestedReplaceMetadata = serde_json::from_value(json!({
+            "operationType": "CLUSTER",
+            "clusteringPlan": {"inputGroups": [
+                {"slices": [
+                    {"partitionPath": "p1", "fileId": "a-0"},
+                    {"partitionPath": "p2", "fileId": "b-0"}
+                ]},
+                {"slices": [{"partitionPath": "", "fileId": "c-0"}, {"partitionPath": "p1"}]}
+            ]}
+        }))
+        .unwrap();
+        assert_eq!(
+            plan.clustering_file_groups(),
+            [
+                ("p1".to_string(), "a-0".to_string()),
+                ("p2".to_string(), "b-0".to_string()),
+                (String::new(), "c-0".to_string()),
+            ]
+        );
+        assert!(
+            HoodieRequestedReplaceMetadata::for_operation("INSERT_OVERWRITE")
+                .clustering_file_groups()
+                .is_empty()
+        );
     }
 
     #[test]
