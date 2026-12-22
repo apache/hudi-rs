@@ -71,9 +71,9 @@ mod ffi {
 
         type HudiFileSlice;
         /// Builds a file slice from file names within `partition_path`, with no
-        /// base file when `base_file_name` is empty. Reading a slice with no base
-        /// file is not yet supported here: this bridge's reader takes the data
-        /// schema from the base file.
+        /// base file when `base_file_name` is empty. This bridge's reader takes
+        /// the data schema from the base file, or from the newest log data block
+        /// of a slice with no base file.
         ///
         /// Throws `rust::Error` on failure, including a panic inside the library.
         fn new_file_slice_from_file_names(
@@ -318,7 +318,7 @@ pub fn new_file_slice_from_file_names(
 mod tests {
     use super::*;
     use arrow_array::ffi_stream::{ArrowArrayStreamReader, FFI_ArrowArrayStream};
-    use arrow_array::{Array, Int32Array, RecordBatchReader};
+    use arrow_array::{Array, Int32Array, RecordBatchReader, StringArray};
     use cxx::let_cxx_string;
     use hudi::file_group::FileGroup;
     use hudi_test::{QuickstartTripsTable, SampleTable};
@@ -503,6 +503,33 @@ mod tests {
                 && err.contains("needs a base file or a log file"),
             "unexpected error: {err}"
         );
+    }
+
+    /// A slice with no base file reads through the bridge, whose reader has no
+    /// table schema and takes it from the log blocks.
+    #[test]
+    fn test_read_file_slice_without_base_file() {
+        let table_path = QuickstartTripsTable::MorLayoutLogOnly.path_to_mor_avro();
+        let log_files: Vec<String> = file_names(Path::new(&table_path))
+            .into_iter()
+            .filter(|name| name.contains(".log.") && !name.ends_with(".crc"))
+            .collect();
+        let inner = FileSlice::from_file_names("", "", &log_files).unwrap();
+        let reader = open_reader(&table_path);
+
+        let batch = batch_in(reader.read_file_slice(&HudiFileSlice { inner }).unwrap());
+        let strings = |name| {
+            let column = batch.column_by_name(name).unwrap();
+            let column = column.as_any().downcast_ref::<StringArray>().unwrap();
+            column
+                .iter()
+                .map(|v| v.unwrap().to_string())
+                .collect::<Vec<_>>()
+        };
+        let mut rows: Vec<_> = strings("key").into_iter().zip(strings("level")).collect();
+        rows.sort();
+        let expected = [("k1", "UPD"), ("k2", "WARN")].map(|(k, l)| (k.to_string(), l.to_string()));
+        assert_eq!(rows, expected);
     }
 
     fn first_base_file(table_path: &str) -> String {

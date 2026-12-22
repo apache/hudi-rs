@@ -87,15 +87,22 @@ def log_only_table(tmp_path, partition):
     return str(dst)
 
 
+@pytest.mark.parametrize("standalone", [False, True], ids=["table", "standalone"])
 @pytest.mark.parametrize("partition", ["", "partition=sf"])
-def test_read_file_slice_without_base_file(tmp_path, partition):
-    table = HudiTable(log_only_table(tmp_path, partition))
+def test_read_file_slice_without_base_file(tmp_path, partition, standalone):
+    table_path = log_only_table(tmp_path, partition)
+    table = HudiTable(table_path)
     [file_slice] = table.get_file_slices()
     assert (file_slice.partition_path, file_slice.base_file_name) == (partition, "")
     assert file_slice.base_file_relative_path() == ""
     assert all(p.startswith(partition) for p in file_slice.log_files_relative_paths())
 
-    reader = table.create_file_group_reader_with_options()
+    # A standalone reader has no table schema and takes it from the log blocks.
+    reader = (
+        HudiFileGroupReader(table_path)
+        if standalone
+        else table.create_file_group_reader_with_options()
+    )
     reads = {
         "read_file_slice": [reader.read_file_slice(file_slice)],
         "read_file_slice_stream": list(reader.read_file_slice_stream(file_slice)),
