@@ -91,7 +91,7 @@ def test_get_incremental_file_slices():
     slices = table.get_file_slices(
         HudiReadOptions()
         .with_query_type(HudiQueryType.Incremental)
-        .with_start_timestamp(commits[0].timestamp)
+        .with_start_timestamp(commits[0].requested_time)
     )
     assert len(slices) >= 1
 
@@ -173,3 +173,33 @@ def test_read_options_hudi_options_plumbed_to_reader(v8_trips_table):
     # through without error.
     batches = table.read(options)
     assert isinstance(batches, list)
+
+
+def test_file_slice_creation_instant_time_is_deprecated_alias(v8_trips_table):
+    fs = HudiTable(v8_trips_table).get_file_slices()[0]
+    assert fs.base_instant_time
+    with pytest.deprecated_call():
+        assert fs.creation_instant_time == fs.base_instant_time
+
+
+def test_timeline_get_latest_commit_timestamp_is_deprecated_alias(v8_trips_table):
+    timeline = HudiTable(v8_trips_table).get_timeline()
+    latest = timeline.get_latest_commit_time()
+    assert latest
+    with pytest.deprecated_call():
+        assert timeline.get_latest_commit_timestamp() == latest
+
+
+def test_instant_time_getters_and_deprecated_aliases(v8_trips_table):
+    commits = HudiTable(v8_trips_table).get_timeline().get_completed_commits()
+    assert len(commits) > 0
+    instant = commits[-1]
+    assert instant.requested_time
+    # Table version 8 records a completion time on every completed instant.
+    assert instant.completion_time is not None
+    assert instant.completion_time >= instant.requested_time
+    assert instant.epoch_millis > 0
+    with pytest.deprecated_call():
+        assert instant.timestamp == instant.requested_time
+    with pytest.deprecated_call():
+        assert instant.epoch_mills == instant.epoch_millis

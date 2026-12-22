@@ -259,7 +259,7 @@ impl Timeline {
             .partition(|instant| instant.action == Action::Compaction);
         self.earliest_active_instant = all_active
             .iter()
-            .map(|instant| instant.timestamp.clone())
+            .map(|instant| instant.requested_time.clone())
             .min();
         let (completed, pending): (Vec<Instant>, Vec<Instant>) = all_active
             .into_iter()
@@ -271,18 +271,18 @@ impl Timeline {
         // rejects the whole timeline.
         let completed_times: HashSet<String> = completed
             .iter()
-            .map(|instant| instant.timestamp.clone())
+            .map(|instant| instant.requested_time.clone())
             .collect();
         self.pending_instants = pending
             .into_iter()
-            .map(|instant| instant.timestamp)
+            .map(|instant| instant.requested_time)
             .filter(|timestamp| !completed_times.contains(timestamp))
             .collect();
         // A completed compaction is listed as a `commit` and also keeps its
         // `compaction` requested and inflight files.
         self.pending_compactions = compactions
             .into_iter()
-            .map(|instant| instant.timestamp)
+            .map(|instant| instant.requested_time)
             .filter(|timestamp| !completed_times.contains(timestamp))
             .collect();
         self.completed_commits = completed;
@@ -301,7 +301,7 @@ impl Timeline {
             completed_instants: self
                 .completed_commits
                 .iter()
-                .map(|instant| instant.timestamp.clone())
+                .map(|instant| instant.requested_time.clone())
                 .collect(),
             inflight_instants: self.pending_instants.clone(),
             archived_boundary: self.earliest_active_instant.clone(),
@@ -544,34 +544,50 @@ impl Timeline {
         }
     }
 
-    pub(crate) fn get_latest_commit_timestamp_as_option(&self) -> Option<&str> {
+    pub(crate) fn get_latest_commit_time_as_option(&self) -> Option<&str> {
         self.completed_commits
             .iter()
             .next_back()
-            .map(|instant| instant.timestamp.as_str())
+            .map(|instant| instant.requested_time.as_str())
     }
 
-    /// The greatest completion timestamp across completed commits — "everything
+    /// The greatest completion time across completed commits — "everything
     /// committed so far", expressed the way an incremental window is bounded.
     ///
     /// Not the completion time of the latest-*requested* commit: completion order
     /// need not follow requested order, so the maximum has to be taken over the
-    /// completion timestamps themselves. Falls back to the latest requested time
+    /// completion times themselves. Falls back to the latest requested time
     /// on timeline layout v1, which records no completion times.
-    pub(crate) fn get_latest_completion_timestamp_as_option(&self) -> Option<&str> {
+    pub(crate) fn get_latest_completion_time_as_option(&self) -> Option<&str> {
         self.completed_commits
             .iter()
-            .filter_map(|instant| instant.completion_timestamp.as_deref())
+            .filter_map(|instant| instant.completion_time.as_deref())
             .max()
-            .or_else(|| self.get_latest_commit_timestamp_as_option())
+            .or_else(|| self.get_latest_commit_time_as_option())
     }
 
-    /// Get the latest commit timestamp from the [Timeline].
+    /// Get the requested time of the latest completed commit on the [Timeline].
     ///
-    /// Only completed commits are considered.
-    pub fn get_latest_commit_timestamp(&self) -> Result<String> {
-        self.get_latest_commit_timestamp_as_option()
+    /// Only completed commits are considered, and the latest is the one with the
+    /// greatest requested time. On table version 8 and above, commits can complete
+    /// out of requested order, so this can differ from the latest completion time.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::TimelineNoCommit`] if the timeline has no completed commit.
+    pub fn get_latest_commit_time(&self) -> Result<String> {
+        self.get_latest_commit_time_as_option()
             .map_or_else(|| Err(CoreError::TimelineNoCommit), |t| Ok(t.to_string()))
+    }
+
+    /// Get the requested time of the latest completed commit on the [Timeline].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::TimelineNoCommit`] if the timeline has no completed commit.
+    #[deprecated(since = "0.8.0", note = "use `get_latest_commit_time` instead")]
+    pub fn get_latest_commit_timestamp(&self) -> Result<String> {
+        self.get_latest_commit_time()
     }
 
     /// Get the greatest completion time across the completed commits of the [Timeline].
@@ -584,7 +600,7 @@ impl Timeline {
     ///
     /// Returns [`CoreError::TimelineNoCommit`] when the timeline has no completed commit.
     pub fn get_latest_completion_time(&self) -> Result<String> {
-        self.get_latest_completion_timestamp_as_option()
+        self.get_latest_completion_time_as_option()
             .map_or_else(|| Err(CoreError::TimelineNoCommit), |t| Ok(t.to_string()))
     }
 
@@ -628,7 +644,7 @@ impl Timeline {
                     .map_err(|e| {
                         CoreError::Timeline(format!(
                             "Failed to read clean instant {}: {e}",
-                            clean.timestamp
+                            clean.requested_time
                         ))
                     })
             })
@@ -639,16 +655,16 @@ impl Timeline {
                  '{retained}', the earliest commit retained by clean {}. Please ensure \
                  sufficient commits are retained with the cleaner for a time travel query \
                  to work.",
-                clean.timestamp
+                clean.requested_time
             ))),
             Some(_) => Ok(()),
             None => match self.completed_commits.first() {
-                Some(first) if timestamp < first.timestamp.as_str() => {
+                Some(first) if timestamp < first.requested_time.as_str() => {
                     Err(CoreError::InvalidValue(format!(
                         "Please ensure sufficient commits are retained (uncleaned and \
                          un-archived) for a time travel query to work: '{timestamp}' is \
                          earlier than the first active commit '{}'.",
-                        first.timestamp
+                        first.requested_time
                     )))
                 }
                 _ => Ok(()),
@@ -816,8 +832,8 @@ impl Timeline {
 
         // Build completion time view from selected commits only.
         let completion_time_view = TimelineView::new(
-            commits.last().unwrap().timestamp.clone(),
-            Some(commits.first().unwrap().timestamp.clone()),
+            commits.last().unwrap().requested_time.clone(),
+            Some(commits.first().unwrap().requested_time.clone()),
             &commits,
             HashSet::new(),
             &self.hudi_configs,
@@ -1020,7 +1036,7 @@ mod tests {
         assert!(commits.len() > 1);
         let previous = &commits[commits.len() - 2];
         let narrowed =
-            timeline.as_of_completion_time(previous.completion_timestamp.as_deref().unwrap())?;
+            timeline.as_of_completion_time(previous.completion_time.as_deref().unwrap())?;
         assert_eq!(narrowed.completed_commits.last(), Some(previous));
 
         let expected = timeline
@@ -1302,24 +1318,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_get_latest_commit_timestamp() {
+    async fn test_get_latest_commit_time() {
         let base_url = SampleTable::V8Nonpartitioned.url_to_cow();
         let timeline = create_test_timeline(base_url).await;
 
-        let timestamp = timeline.get_latest_commit_timestamp().unwrap();
+        let timestamp = timeline.get_latest_commit_time().unwrap();
         assert!(!timestamp.is_empty());
         // Should be in timeline timestamp format
         assert!(timestamp.len() >= 14);
     }
 
     #[tokio::test]
-    async fn test_get_latest_commit_timestamp_as_option() {
+    async fn test_get_latest_commit_time_as_option() {
         let base_url = SampleTable::V8Nonpartitioned.url_to_cow();
         let timeline = create_test_timeline(base_url).await;
 
-        let timestamp = timeline.get_latest_commit_timestamp_as_option();
+        let timestamp = timeline.get_latest_commit_time_as_option();
         assert!(timestamp.is_some());
         assert!(!timestamp.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    #[expect(deprecated)]
+    async fn test_get_latest_commit_timestamp_deprecated_alias_returns_latest_commit_time() {
+        let base_url = SampleTable::V8Nonpartitioned.url_to_cow();
+        let timeline = create_test_timeline(base_url).await;
+
+        assert_eq!(
+            timeline.get_latest_commit_timestamp().unwrap(),
+            timeline.get_latest_commit_time().unwrap()
+        );
     }
 
     /// On layout v2 a commit requested before the bound but completed after it
@@ -1357,7 +1385,7 @@ mod tests {
             let requested: Vec<&str> = as_of
                 .completed_commits
                 .iter()
-                .map(|instant| instant.timestamp.as_str())
+                .map(|instant| instant.requested_time.as_str())
                 .collect();
             assert_eq!(requested, kept);
         }
@@ -1445,8 +1473,8 @@ mod tests {
         let base_url = SampleTable::V6Nonpartitioned.url_to_mor_parquet();
         let mut timeline = create_test_timeline(base_url).await;
         let instant = |timestamp: &str, action: Action, state: State| Instant {
-            timestamp: timestamp.to_string(),
-            completion_timestamp: None,
+            requested_time: timestamp.to_string(),
+            completion_time: None,
             action,
             state,
             epoch_millis: 0,
@@ -1479,7 +1507,7 @@ mod tests {
         let completed: Vec<&str> = timeline
             .completed_commits
             .iter()
-            .map(|i| i.timestamp.as_str())
+            .map(|i| i.requested_time.as_str())
             .collect();
         assert_eq!(completed, vec!["20240102000000000", "20240103000000000"]);
     }

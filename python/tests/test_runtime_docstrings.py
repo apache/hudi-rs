@@ -26,23 +26,23 @@ from hudi import _internal
 
 
 def _stub_docstrings():
-    """(qualified name, docstring) for each public class, method and function documented in the stub.
+    """(qualified name, docstring) for each public class, method and function in the stub.
 
-    Dunder methods are left out: PyO3 exposes no docstring for ``__init__``.
+    An entry without a docstring is kept with an empty one, so it is still compared and
+    reported. Dunder methods are left out: PyO3 exposes no docstring for ``__init__``.
     """
     stub = Path(hudi.__file__).parent / "_internal.pyi"
     docs = []
     for node in ast.parse(stub.read_text()).body:
         if isinstance(node, ast.FunctionDef) and not node.name.startswith("_"):
-            if doc := ast.get_docstring(node):
-                docs.append((node.name, doc))
-        elif isinstance(node, ast.ClassDef):
-            if doc := ast.get_docstring(node):
-                docs.append((node.name, doc))
+            docs.append((node.name, ast.get_docstring(node) or ""))
+        elif isinstance(node, ast.ClassDef) and not node.name.startswith("_"):
+            docs.append((node.name, ast.get_docstring(node) or ""))
             for item in node.body:
                 if isinstance(item, ast.FunctionDef) and not item.name.startswith("_"):
-                    if doc := ast.get_docstring(item):
-                        docs.append((f"{node.name}.{item.name}", doc))
+                    docs.append(
+                        (f"{node.name}.{item.name}", ast.get_docstring(item) or "")
+                    )
     return docs
 
 
@@ -72,10 +72,10 @@ def _stub_names():
     return names
 
 
-def test_stub_documents_the_write_api():
+def test_every_public_stub_entry_has_a_docstring():
     names = {name for name, _ in STUB_DOCSTRINGS}
     assert {"HudiTable", "HudiTable.upsert", "HudiTable.create"} <= names
-    assert len(names) > 50
+    assert [name for name, doc in STUB_DOCSTRINGS if not doc] == []
 
 
 @pytest.mark.parametrize(
