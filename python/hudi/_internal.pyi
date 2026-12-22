@@ -76,7 +76,7 @@ class HudiReadOptions:
     """
     Options for all Hudi read APIs (snapshot, time-travel, incremental, eager and streaming).
 
-    Mirrors the Rust ``ReadOptions`` struct shape: only three stored attributes —
+    Mirrors the Rust ``ReadOptions`` struct shape, with only three stored attributes:
     ``filters``, ``projection``, ``hudi_options``. All other knobs (query type,
     timestamps, batch size) are set via the chainable ``with_*`` builders, which
     insert into ``hudi_options`` under the matching ``HudiReadConfig`` key.
