@@ -317,6 +317,27 @@ pub struct LogBlock {
     pub skipped: bool,
 }
 
+/// Refuse content that is not the length its block records.
+///
+/// A ranged read whose end runs past the file is CLAMPED rather than refused, so
+/// an overlong content length comes back as a short buffer. That length is read
+/// straight out of the file and nothing upstream validates it
+/// (`is_block_corrupted` checks the block's outer span, not this inner field), so
+/// decoding the short buffer would fail somewhere inside the block format rather
+/// than naming the real problem.
+fn check_content_read(location: &LogBlockContentLocation, bytes: &Bytes) -> Result<()> {
+    if bytes.len() as u64 != location.content_length {
+        return Err(CoreError::LogBlockError(format!(
+            "ranged read at offset {} returned {} bytes, expected {}: this block's content \
+             runs past the end of the file (truncated or corrupt block)",
+            location.content_position,
+            bytes.len(),
+            location.content_length,
+        )));
+    }
+    Ok(())
+}
+
 /// Where a headers-only block's content sits, and how to read it.
 #[derive(Debug, Clone)]
 pub struct DeferredContent {
@@ -337,23 +358,34 @@ impl LogBlock {
         if !self.content.is_empty() {
             return Ok(());
         }
+        let bytes = self.take_content_bytes().await?;
+        self.decode_fetched(decoder, bytes)
+    }
+
+    /// The undecoded content of a block read headers-only, from its
+    /// content-length field on: the bytes the walk kept, or else its own range,
+    /// read now. The kept bytes are handed over, not copied.
+    pub(crate) async fn take_content_bytes(&mut self) -> Result<Bytes> {
         // Already in hand: the walk was holding these bytes, so there is nothing
-        // to fetch and only the decode is left.
-        if let Some(bytes) = self.resident_content.take() {
-            return self.decode_fetched(decoder, bytes);
-        }
+        // to fetch.
+        let resident = self.resident_content.take();
         let Some(DeferredContent { location, fetcher }) = self.deferred_content.as_mut() else {
             return Err(CoreError::LogBlockError(
                 "Cannot load the content of a block that was not read headers-only".to_string(),
             ));
         };
+        if let Some(bytes) = resident {
+            check_content_read(location, &bytes)?;
+            return Ok(bytes);
+        }
 
         let prefix = fetcher.take_held_prefix();
         let bytes = fetcher
             .read_content_with_prefix(location.content_position, location.content_length, prefix)
             .await
             .map_err(CoreError::ReadLogFileError)?;
-        self.decode_fetched(decoder, bytes)
+        check_content_read(location, &bytes)?;
+        Ok(bytes)
     }
 
     /// Decode content that was already fetched for this block.
@@ -371,21 +403,7 @@ impl LogBlock {
                 "Cannot load the content of a block that was not read headers-only".to_string(),
             ));
         };
-        // A ranged read whose end runs past the file is CLAMPED rather than
-        // refused, so an overlong content length comes back as a short buffer.
-        // That length is read straight out of the file and nothing upstream
-        // validates it — `is_block_corrupted` checks the block's outer span, not
-        // this inner field — so decoding the short buffer would fail somewhere
-        // inside the block format rather than naming the real problem.
-        if bytes.len() as u64 != location.content_length {
-            return Err(CoreError::LogBlockError(format!(
-                "ranged read at offset {} returned {} bytes, expected {}: this block's content \
-                 runs past the end of the file (truncated or corrupt block)",
-                location.content_position,
-                bytes.len(),
-                location.content_length,
-            )));
-        }
+        check_content_read(location, &bytes)?;
         let mut reader = std::io::Cursor::new(bytes);
         self.content = decoder.decode_content(
             &mut reader,

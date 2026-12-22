@@ -756,7 +756,8 @@ impl HudiInstant {
     /// The timeline action of the instant.
     ///
     /// Returns:
-    ///     str: ``"commit"``, ``"deltacommit"`` or ``"replacecommit"``.
+    ///     str: ``"commit"``, ``"deltacommit"`` or ``"replacecommit"``; an archived instant can
+    ///         also be ``"rollback"``, ``"restore"``, ``"compaction"`` or ``"clean"``.
     #[getter]
     pub fn action(&self) -> String {
         self.inner.action.as_ref().to_string()
@@ -766,7 +767,8 @@ impl HudiInstant {
     ///
     /// Returns:
     ///     str: ``"requested"``, ``"inflight"``, or an empty string for a completed instant.
-    ///         Instants returned by :class:`HudiTimeline` are all completed.
+    ///         Instants returned by :class:`HudiTimeline` are all completed, except those from
+    ///         :meth:`HudiTimeline.get_archived_instants`.
     #[getter]
     pub fn state(&self) -> String {
         self.inner.state.as_ref().to_string()
@@ -2018,7 +2020,7 @@ fn to_hoodie_keys(keys: &Bound<'_, PyAny>) -> PyResult<Vec<HoodieKey>> {
 
 /// The timeline of a Hudi table, obtained from :meth:`HudiTable.get_timeline`.
 ///
-/// Only the active timeline is read; archived instants are not returned.
+/// Only the active timeline is read, except by :meth:`get_archived_instants`.
 #[cfg(not(tarpaulin_include))]
 #[pyclass]
 pub struct HudiTimeline {
@@ -2108,13 +2110,42 @@ impl HudiTimeline {
         })
     }
 
-    /// Returns the commit metadata stored in the instant's timeline file, as JSON.
+    /// Returns the instants on the archived timeline, in every state an archived entry records
+    /// (requested, inflight and completed), sorted by instant time and then state. Their
+    /// metadata is read with :meth:`get_instant_metadata_in_json`. An archived instant whose
+    /// action is not a commit, delta commit, replace commit, rollback, restore, compaction or
+    /// clean is skipped, as is one whose time cannot be read.
+    ///
+    /// Needs ``hoodie.internal.timeline.archived.enabled`` set to ``"true"`` in the table's
+    /// options. Only timeline layout 1 (tables before version 8) is read; raises
+    /// ``HudiCoreError`` otherwise, or when an archive file cannot be read.
     ///
     /// Parameters:
-    ///     instant (HudiInstant): A completed instant from this timeline.
+    ///     desc (bool): Sort by instant time in descending order instead of ascending.
     ///
     /// Returns:
-    ///     str: The commit metadata as a JSON string.
+    ///     List[HudiInstant]: The archived instants.
+    #[pyo3(signature = (desc=false))]
+    pub fn get_archived_instants(&self, desc: bool, py: Python) -> PyResult<Vec<HudiInstant>> {
+        py.detach(|| {
+            let instants = rt()
+                .block_on(self.inner.get_archived_instants(desc))
+                .map_err(PythonError::from)?;
+            Ok(instants.iter().map(HudiInstant::from).collect())
+        })
+    }
+
+    /// Returns the metadata stored in the instant's timeline file, as JSON.
+    ///
+    /// An instant from :meth:`get_archived_instants` that is no longer on the active timeline is
+    /// read from the archive instead, rendered as JSON with sorted keys, or ``{}`` when its
+    /// archived entry carries no metadata.
+    ///
+    /// Parameters:
+    ///     instant (HudiInstant): An instant from this timeline.
+    ///
+    /// Returns:
+    ///     str: The metadata as a JSON string.
     pub fn get_instant_metadata_in_json(
         &self,
         instant: &HudiInstant,

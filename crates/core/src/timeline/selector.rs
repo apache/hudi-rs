@@ -244,6 +244,11 @@ pub struct TimelineSelector {
 }
 
 impl TimelineSelector {
+    /// The timezone instant times are read in.
+    pub(crate) fn timezone(&self) -> &str {
+        &self.timezone
+    }
+
     fn get_timezone_from_configs(hudi_configs: &HudiConfigs) -> String {
         hudi_configs
             .get_or_default(HudiTableConfig::TimelineTimezone)

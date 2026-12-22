@@ -2285,10 +2285,9 @@ impl Table {
 
     /// Warn when an incremental window reaches below the active timeline.
     ///
-    /// Archived instants are not read (see
-    /// [`TimelineLoader::load_archived_instants`](crate::timeline::loader::TimelineLoader::load_archived_instants)),
-    /// so a window whose start predates the archival boundary can only ever
-    /// report the commits still in the active timeline. Java's
+    /// Incremental reads do not read archived instants, so a window whose start
+    /// predates the archival boundary can only ever report the commits still in
+    /// the active timeline. Java's
     /// `IncrementalQueryAnalyzer` falls back to the archived timeline for exactly
     /// this case. Until that is implemented, say so — a range query silently
     /// returning fewer commits than the range contains is the failure mode a
@@ -3174,8 +3173,7 @@ mod tests {
 
     /// The only thing telling a caller their incremental range came back short.
     ///
-    /// Archived commits are not enumerated unless
-    /// `hoodie.internal.timeline.archived.enabled` is set, so a window reaching
+    /// Incremental reads do not enumerate archived commits, so a window reaching
     /// below the active timeline reports fewer changes than it covers. That is
     /// silent except for this warning — and a warning nothing asserts is one
     /// that can stop firing without anyone noticing.
