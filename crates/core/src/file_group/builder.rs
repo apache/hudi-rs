@@ -305,7 +305,7 @@ pub(crate) fn file_groups_from_files_partition_records<V: CompletionTimeView>(
 
                 base_file.set_completion_time(completion_time_view);
                 // Skip the file if the commit that wrote it never completed.
-                if !completion_time_view.is_committed(&base_file.commit_timestamp) {
+                if !completion_time_view.is_committed(&base_file.commit_time) {
                     continue;
                 }
                 // Populate file metadata with on-disk size from MDT,
@@ -677,8 +677,8 @@ mod tests {
 
             // Create a completion time view with the mapping for this file's request timestamp
             let instants = vec![Instant {
-                timestamp: "20240418173200000".to_string(),
-                completion_timestamp: Some("20240418173210000".to_string()),
+                requested_time: "20240418173200000".to_string(),
+                completion_time: Some("20240418173210000".to_string()),
                 action: Action::Commit,
                 state: State::Completed,
                 epoch_millis: 0,
@@ -693,7 +693,7 @@ mod tests {
             let file_group = file_groups.iter().next().unwrap();
             let file_slice = file_group.file_slices.values().next().unwrap();
             assert_eq!(
-                file_slice.base_file.as_ref().unwrap().completion_timestamp,
+                file_slice.base_file.as_ref().unwrap().completion_time,
                 Some("20240418173210000".to_string())
             );
         }
@@ -1012,8 +1012,8 @@ mod tests {
         #[test]
         fn test_uncommitted_base_and_log_files_are_skipped() {
             let committed = Instant {
-                timestamp: "20240418173200000".to_string(),
-                completion_timestamp: Some("20240418173210000".to_string()),
+                requested_time: "20240418173200000".to_string(),
+                completion_time: Some("20240418173210000".to_string()),
                 action: Action::Commit,
                 state: State::Completed,
                 epoch_millis: 0,
@@ -1335,8 +1335,8 @@ mod tests {
             // This simulates an uncommitted file in timeline layout v2
             // The view has OTHER commits, so should_filter_uncommitted() returns true
             let instants = vec![Instant {
-                timestamp: "20240418173199999".to_string(), // Different timestamp
-                completion_timestamp: Some("20240418173209999".to_string()),
+                requested_time: "20240418173199999".to_string(), // Different timestamp
+                completion_time: Some("20240418173209999".to_string()),
                 action: Action::Commit,
                 state: State::Completed,
                 epoch_millis: 0,
@@ -1395,8 +1395,8 @@ mod tests {
 
             // Create a completion view that includes the file's timestamp
             let instants = vec![Instant {
-                timestamp: "20240418173200000".to_string(),
-                completion_timestamp: Some("20240418173210000".to_string()),
+                requested_time: "20240418173200000".to_string(),
+                completion_time: Some("20240418173210000".to_string()),
                 action: Action::Commit,
                 state: State::Completed,
                 epoch_millis: 0,
@@ -1419,7 +1419,7 @@ mod tests {
             // Verify completion timestamp was set
             let file_slice = file_groups[0].file_slices.values().next().unwrap();
             assert_eq!(
-                file_slice.base_file.as_ref().unwrap().completion_timestamp,
+                file_slice.base_file.as_ref().unwrap().completion_time,
                 Some("20240418173210000".to_string())
             );
         }
@@ -1443,8 +1443,8 @@ mod tests {
 
             // Completion view only includes the base file's timestamp, not the log's
             let instants = vec![Instant {
-                timestamp: "20240418173200000".to_string(),
-                completion_timestamp: Some("20240418173210000".to_string()),
+                requested_time: "20240418173200000".to_string(),
+                completion_time: Some("20240418173210000".to_string()),
                 action: Action::Commit,
                 state: State::Completed,
                 epoch_millis: 0,
@@ -1487,8 +1487,8 @@ mod tests {
 
             // Completion view includes the timestamp used by both base file and log file
             let instants = vec![Instant {
-                timestamp: "20240418173200000".to_string(),
-                completion_timestamp: Some("20240418173210000".to_string()),
+                requested_time: "20240418173200000".to_string(),
+                completion_time: Some("20240418173210000".to_string()),
                 action: Action::Commit,
                 state: State::Completed,
                 epoch_millis: 0,

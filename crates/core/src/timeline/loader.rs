@@ -571,7 +571,7 @@ impl TimelineLoader {
     fn keeps_file_of(&self, instant: &Instant) -> bool {
         matches!(self.layout, TimelineLayout::V2Active)
             && instant.state == State::Completed
-            && instant.completion_timestamp.is_some()
+            && instant.completion_time.is_some()
     }
 
     /// The contents of `instant`'s file, read from storage unless kept.
@@ -727,7 +727,7 @@ mod tests {
             .load_archived_instants(&selector, false)
             .await
             .unwrap();
-        let timestamps: Vec<&str> = found.iter().map(|i| i.timestamp.as_str()).collect();
+        let timestamps: Vec<&str> = found.iter().map(|i| i.requested_time.as_str()).collect();
         assert_eq!(
             timestamps,
             vec!["20240101000000000"],

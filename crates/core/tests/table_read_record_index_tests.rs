@@ -103,6 +103,37 @@ async fn slices_and_ids(table: &Table, options: &ReadOptions) -> (usize, Vec<Str
 }
 
 #[tokio::test]
+async fn test_stream_uses_v8_record_index_for_overlapping_keys() {
+    use futures::TryStreamExt;
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().to_str().unwrap();
+    let mut table = Table::create(path)
+        .with_table_name("t")
+        .with_table_version(8)
+        .with_record_key_fields(["id"])
+        .with_record_index_enabled(true)
+        .with_option("hoodie.parquet.small.file.limit", "0")
+        .create()
+        .await
+        .unwrap();
+    for group in 0..3 {
+        table.append([batch(group, 0)]).await.unwrap();
+    }
+    let table = Table::new(path).await.unwrap();
+    let options = filters(&[("id", "=", "k04")]);
+    let streamed = table
+        .get_file_slices_stream(&options)
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(streamed.len(), 1);
+    assert_eq!(streamed, table.get_file_slices(&options).await.unwrap());
+}
+
+#[tokio::test]
 async fn test_key_filter_reads_only_the_indexed_file_group() {
     let dir = tempdir().unwrap();
     let table = three_groups(dir.path(), TableTypeValue::CopyOnWrite, true).await;
@@ -151,7 +182,7 @@ async fn test_key_filter_does_not_use_the_index_for_an_earlier_snapshot() {
         .get_timeline()
         .completed_commits
         .iter()
-        .map(|i| i.timestamp.clone())
+        .map(|i| i.requested_time.clone())
         .collect();
     instants.sort();
     let options = filters(&[("id", "=", "k04")]).with_as_of_timestamp(&instants[1]);
@@ -282,7 +313,7 @@ async fn test_a_commit_pending_when_the_reader_opened_is_not_read_from_the_index
         .get_timeline()
         .completed_commits
         .iter()
-        .map(|i| i.timestamp.clone())
+        .map(|i| i.requested_time.clone())
         .max()
         .unwrap();
     writer.upsert([batch(0, 500)]).await.unwrap();
@@ -509,7 +540,7 @@ async fn test_a_read_after_a_write_sees_a_commit_that_was_pending_at_open() {
         .get_timeline()
         .completed_commits
         .iter()
-        .map(|i| i.timestamp.clone())
+        .map(|i| i.requested_time.clone())
         .max()
         .unwrap();
 

@@ -67,8 +67,8 @@ impl HistoryEntry {
     ) -> Self {
         let mut entry = Self {
             version,
-            requested_time: instant.timestamp.clone(),
-            completion_time: instant.completion_timestamp.clone(),
+            requested_time: instant.requested_time.clone(),
+            completion_time: instant.completion_time.clone(),
             action: instant.action.as_ref().to_string(),
             operation_type: metadata.operation_type.clone(),
             num_writes: 0,
