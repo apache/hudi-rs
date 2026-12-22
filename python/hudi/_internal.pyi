@@ -76,7 +76,7 @@ class HudiReadOptions:
     """
     Options for all Hudi read APIs (snapshot, time-travel, incremental, eager and streaming).
 
-    Mirrors the Rust ``ReadOptions`` struct shape: only three stored attributes —
+    Mirrors the Rust ``ReadOptions`` struct shape, with only three stored attributes:
     ``filters``, ``projection``, ``hudi_options``. All other knobs (query type,
     timestamps, batch size) are set via the chainable ``with_*`` builders, which
     insert into ``hudi_options`` under the matching ``HudiReadConfig`` key.
@@ -331,8 +331,9 @@ class HudiFileSlice:
     Attributes:
         file_id (str): The id of the file group this file slice belongs to.
         partition_path (str): The path of the partition containing this file slice.
-        creation_instant_time (str): The creation instant time of this file slice.
-        base_file_name (str): The name of the base file.
+        base_instant_time (str): The base instant time of this file slice, the instant that
+            created it.
+        base_file_name (str): The name of the base file, or an empty string when the slice has none.
         base_file_size (int): The on-disk size of the base file in bytes.
         base_file_byte_size (int): The in-memory size of the base file in bytes.
         log_file_names (List[str]): The names of the ordered log files.
@@ -342,7 +343,7 @@ class HudiFileSlice:
 
     file_id: str
     partition_path: str
-    creation_instant_time: str
+    base_instant_time: str
     base_file_name: str
     base_file_size: int
     base_file_byte_size: int
@@ -350,6 +351,15 @@ class HudiFileSlice:
     log_file_sizes: List[int]
     num_records: int
 
+    @property
+    def creation_instant_time(self) -> str:
+        """
+        Deprecated alias of :attr:`base_instant_time`.
+
+        .. deprecated:: 0.8.0
+            Use :attr:`base_instant_time` instead.
+        """
+        ...
     def total_size_bytes(self) -> int:
         """Total on-disk size (base + log files) in bytes.
 
@@ -379,7 +389,8 @@ class HudiFileSlice:
         Returns the relative path of the base file for this file slice.
 
         Returns:
-            str: The relative path of the base file.
+            str: The relative path of the base file, or an empty string when the
+                slice has no base file.
         """
         ...
     def log_files_relative_paths(self) -> List[str]:
@@ -398,13 +409,38 @@ class HudiInstant:
     """
 
     @property
-    def timestamp(self) -> str:
+    def requested_time(self) -> str:
         """
         The instant time, i.e. when the action was requested, in the Hudi timeline format
         (``yyyyMMddHHmmssSSS`` or ``yyyyMMddHHmmss``).
 
         Returns:
-            str: The requested timestamp of the instant.
+            str: The requested time of the instant.
+        """
+        ...
+    @property
+    def completion_time(self) -> Optional[str]:
+        """
+        When the action completed, in the Hudi timeline format.
+
+        On table version 8 and later, pass it to :meth:`HudiReadOptions.with_start_timestamp`
+        to read the commits that completed after this one.
+
+        Returns:
+            Optional[str]: The completion time, or ``None`` when the instant is not completed or
+                the table's timeline records no completion times (table version 6).
+        """
+        ...
+    @property
+    def timestamp(self) -> str:
+        """
+        Deprecated alias of :attr:`requested_time`.
+
+        .. deprecated:: 0.8.0
+            Use :attr:`requested_time` instead.
+
+        Returns:
+            str: The requested time of the instant.
         """
         ...
     @property
@@ -427,10 +463,22 @@ class HudiInstant:
         """
         ...
     @property
+    def epoch_millis(self) -> int:
+        """
+        The requested time (:attr:`requested_time`) as milliseconds since the Unix epoch, reading
+        it in the table's timeline timezone (``hoodie.table.timeline.timezone``, UTC when unset).
+
+        Returns:
+            int: Milliseconds since the Unix epoch.
+        """
+        ...
+    @property
     def epoch_mills(self) -> int:
         """
-        The instant time (:attr:`timestamp`) as milliseconds since the Unix epoch, reading it in
-        the table's timeline timezone (``hoodie.table.timeline.timezone``, UTC when unset).
+        Deprecated alias of :attr:`epoch_millis`.
+
+        .. deprecated:: 0.8.0
+            Use :attr:`epoch_millis` instead.
 
         Returns:
             int: Milliseconds since the Unix epoch.
@@ -445,6 +493,14 @@ class HudiTable:
     A ``HudiTable`` must not be shared across threads while a write is running:
     each write method takes exclusive access to the instance, so a concurrent
     call on it raises ``RuntimeError``. Use one instance per thread.
+
+    A child process started with ``fork`` can keep using a ``HudiTable`` the parent
+    opened on local storage. On cloud storage, open the table again in the child, and
+    register DataFusion table providers again there. Fork only while no hudi call or
+    record batch stream is in progress and no background compaction is running: a
+    background compaction started in the parent never completes in the child, so
+    :meth:`await_compaction` there does not return, and writes to that table there
+    do not start a background compaction either.
 
     Attributes:
         base_uri (str): The base URI of the Hudi table.
@@ -969,13 +1025,51 @@ class HudiTimeline:
             str: The commit metadata as a JSON string.
         """
         ...
-    def get_latest_commit_timestamp(self) -> str:
+    def get_latest_commit_time(self) -> str:
         """
-        Returns the instant time of the latest completed commit, delta commit, or replace
+        Returns the requested time of the latest completed commit, delta commit, or replace
         commit. Raises ``HudiCoreError`` if the table has no completed commit.
 
+        The latest commit is the one with the greatest requested time. On table version 8 and
+        above, commits can complete out of requested order, so this can differ from the latest
+        completion time.
+
         Returns:
-            str: The instant time in the Hudi timeline format.
+            str: The requested time in the Hudi timeline format.
+        """
+        ...
+    def get_latest_commit_timestamp(self) -> str:
+        """
+        Deprecated alias of :meth:`get_latest_commit_time`.
+
+        .. deprecated:: 0.8.0
+            Use :meth:`get_latest_commit_time` instead.
+
+        Returns:
+            str: The requested time in the Hudi timeline format.
+        """
+        ...
+    def get_latest_completion_time(self) -> str:
+        """
+        Returns the greatest completion time among the completed commits, delta commits and
+        replace commits. Raises ``HudiCoreError`` if the table has no completed commit.
+
+        Pass it to :meth:`HudiReadOptions.with_start_timestamp` as the checkpoint for the next
+        incremental read, which then reads the commits that complete after it. That covers every
+        commit not yet complete when this timeline was loaded as long as completion times
+        increase: a commit that completes at or before the checkpoint, from a writer whose clock
+        lags or in the same millisecond, is skipped.
+
+        On table version 6, whose timeline records no completion times, returns the latest
+        requested time, which is what incremental reads bound there. A commit requested earlier
+        that was still pending when the timeline was loaded, as with concurrent writers, is then
+        skipped.
+
+        Where either can happen, start the next read from an earlier checkpoint and drop the rows
+        already read, matched by ``_hoodie_commit_time`` and record key.
+
+        Returns:
+            str: The completion time in the Hudi timeline format.
         """
         ...
     def get_latest_avro_schema(self) -> str:

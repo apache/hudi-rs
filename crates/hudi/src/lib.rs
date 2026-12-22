@@ -58,6 +58,9 @@
 //!   it needs `libclang` and a C++ toolchain. With `default-features = false` the tier is gone, and
 //!   a merge past the budget fails with [`CoreError::Unsupported`](error::CoreError::Unsupported)
 //!   naming the config instead of spilling.
+//! - `lance` (on by default): the Lance base file reader. It needs `protoc` to build. Without it,
+//!   reading a Lance base file fails with an error naming the feature. A direct `hudi-core`
+//!   dependency has it off by default.
 //!
 //! # Create a table and write to it
 //!
