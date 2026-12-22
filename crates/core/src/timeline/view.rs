@@ -139,11 +139,9 @@ impl TimelineView {
         let mut request_to_completion = HashMap::new();
         let mut completed_requests = HashSet::new();
         for instant in completed_commits {
-            completed_requests.insert(instant.timestamp.clone());
-            if is_timeline_layout_v2
-                && let Some(completion_ts) = instant.completion_timestamp.as_ref()
-            {
-                request_to_completion.insert(instant.timestamp.clone(), completion_ts.clone());
+            completed_requests.insert(instant.requested_time.clone());
+            if is_timeline_layout_v2 && let Some(completion_ts) = instant.completion_time.as_ref() {
+                request_to_completion.insert(instant.requested_time.clone(), completion_ts.clone());
             }
         }
 
@@ -178,26 +176,26 @@ impl TimelineView {
 }
 
 impl CompletionTimeView for TimelineView {
-    fn get_completion_time(&self, request_timestamp: &str) -> Option<&str> {
+    fn get_completion_time(&self, requested_time: &str) -> Option<&str> {
         self.request_to_completion
-            .get(request_timestamp)
+            .get(requested_time)
             .map(|s| s.as_str())
     }
 
-    fn is_committed(&self, request_timestamp: &str) -> bool {
-        if self.completed_requests.contains(request_timestamp) {
+    fn is_committed(&self, requested_time: &str) -> bool {
+        if self.completed_requests.contains(requested_time) {
             return true;
         }
         // Below where the active timeline starts, so archived — and archival only
         // moves completed instants, and never past the oldest pending one.
         match &self.earliest_active_instant {
-            Some(boundary) => request_timestamp < boundary.as_str(),
+            Some(boundary) => requested_time < boundary.as_str(),
             None => false,
         }
     }
 
-    fn is_pending_compaction(&self, request_timestamp: &str) -> bool {
-        self.pending_compactions.contains(request_timestamp)
+    fn is_pending_compaction(&self, requested_time: &str) -> bool {
+        self.pending_compactions.contains(requested_time)
     }
 }
 
@@ -208,8 +206,8 @@ mod tests {
     use crate::timeline::instant::{Action, State};
     fn create_instant(request_ts: &str, completion_ts: Option<&str>) -> Instant {
         Instant {
-            timestamp: request_ts.to_string(),
-            completion_timestamp: completion_ts.map(|s| s.to_string()),
+            requested_time: request_ts.to_string(),
+            completion_time: completion_ts.map(|s| s.to_string()),
             action: Action::Commit,
             state: State::Completed,
             epoch_millis: 0,
