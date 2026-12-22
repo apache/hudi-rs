@@ -705,7 +705,22 @@ impl FileGroupReader {
                             || base.extension_type_name() == field.extension_type_name())
                 })
         });
-        if unchanged { None } else { Some(target) }
+        // An unprojected read returns every column the base file has, in the
+        // file's order, so it needs the pass too unless the file's columns are
+        // the table's in the table's order: a table with
+        // `hoodie.populate.meta.fields=false` can still have the meta fields in
+        // its base files.
+        let base_columns_differ = read_projection.is_none()
+            && !base_file_schema
+                .fields()
+                .iter()
+                .map(|f| f.name())
+                .eq(target.fields().iter().map(|f| f.name()));
+        if unchanged && !base_columns_differ {
+            None
+        } else {
+            Some(target)
+        }
     }
 
     /// The caller's filters, compiled for the parquet reader: all of them for
@@ -2510,6 +2525,52 @@ mod tests {
             err.to_string().contains("extra"),
             "the error must name the missing column, got: {err}"
         );
+        Ok(())
+    }
+
+    /// A base file whose columns are the table's in another order streams them
+    /// in the table's order, as the eager read returns them.
+    #[tokio::test]
+    async fn test_stream_returns_the_table_column_order_of_a_reordered_base_file() -> Result<()> {
+        use crate::table::Table;
+        use futures::TryStreamExt;
+
+        let base_uri = hudi_test::SampleTable::V6Nonpartitioned
+            .url_to_cow()
+            .to_string();
+        let table = Table::new(&base_uri).await?;
+        let slices = table.get_file_slices(&ReadOptions::new()).await?;
+        let base_file = slices[0].base_file_relative_path()?.unwrap();
+        let props = table_properties_of(&base_uri);
+        let no_logs: [&str; 0] = [];
+        // The file's own fields, so only their order differs from the schema.
+        let file_schema =
+            FileGroupReader::new_with_resolved_options(&base_uri, props.iter(), empty_options())?
+                .read_file_slice_from_paths(&base_file, no_logs, &ReadOptions::new())
+                .await?
+                .schema();
+        let mut reversed: Vec<_> = file_schema.fields().iter().cloned().collect();
+        reversed.reverse();
+        let reversed = Arc::new(Schema::new(reversed));
+
+        let reader =
+            FileGroupReader::new_with_resolved_options(&base_uri, props.iter(), empty_options())?
+                .with_data_schema(reversed.clone());
+        let streamed: Vec<RecordBatch> = reader
+            .read_file_slice_from_paths_stream(&base_file, no_logs, &ReadOptions::new())
+            .await?
+            .try_collect()
+            .await?;
+        let eager = reader
+            .read_file_slice_from_paths(&base_file, no_logs, &ReadOptions::new())
+            .await?;
+        assert!(eager.num_rows() > 0);
+        assert_eq!(eager.schema().fields(), reversed.fields());
+        for batch in &streamed {
+            assert_eq!(batch.schema().fields(), reversed.fields());
+        }
+        let streamed = arrow::compute::concat_batches(&reversed, &streamed)?;
+        assert_eq!(streamed, eager);
         Ok(())
     }
 

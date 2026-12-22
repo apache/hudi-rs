@@ -3455,6 +3455,43 @@ mod tests {
         Ok(())
     }
 
+    /// A table that does not populate meta fields can still have them in its
+    /// base files; `read_stream` returns the table's columns for it, as `read`
+    /// does, not the file's.
+    #[tokio::test]
+    async fn read_stream_returns_read_columns_when_base_files_carry_unpopulated_meta_fields()
+    -> Result<()> {
+        use futures::TryStreamExt;
+
+        let base_url = SampleTable::V6SimplekeygenHivestyleNoMetafields.url_to_mor_parquet();
+        let table = Table::new(base_url.path()).await?;
+        let names = |schema: &Schema| -> Vec<String> {
+            schema.fields().iter().map(|f| f.name().clone()).collect()
+        };
+        let expected = names(&table.get_schema().await?);
+        assert!(!expected.iter().any(|name| name.starts_with("_hoodie_")));
+
+        let eager = table.read(&ReadOptions::new()).await?;
+        let streamed: Vec<RecordBatch> = table
+            .read_stream(&ReadOptions::new())
+            .await?
+            .try_collect()
+            .await?;
+        for batch in eager.iter().chain(&streamed) {
+            assert_eq!(names(&batch.schema()), expected);
+        }
+        // The same rows with the same values, in whatever order each read emits them.
+        let sorted = |batches: &[RecordBatch]| -> Result<RecordBatch> {
+            let batch = arrow::compute::concat_batches(&batches[0].schema(), batches)?;
+            let indices = crate::util::arrow::lexsort_to_indices(batch.columns(), false);
+            Ok(arrow::compute::take_record_batch(&batch, &indices)?)
+        };
+        let eager = sorted(&eager)?;
+        assert_eq!(eager.num_rows(), 4);
+        assert_eq!(sorted(&streamed)?, eager);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_hudi_table_get_hudi_options() {
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
