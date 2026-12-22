@@ -59,6 +59,7 @@ fn rider_fare_rows(batches: &[RecordBatch]) -> Vec<(String, f64)> {
     rows
 }
 
+#[cfg(feature = "lance")]
 fn uuid_rider_fare_rows(batches: &[RecordBatch]) -> Vec<(String, String, f64)> {
     let mut rows = Vec::new();
     for batch in batches {
@@ -77,6 +78,7 @@ fn fares_for_rider(rows: &[(String, f64)], rider: &str) -> Vec<f64> {
     fares
 }
 
+#[cfg(feature = "lance")]
 fn uuid_fares_for_rider(rows: &[(String, String, f64)], rider: &str) -> Vec<f64> {
     let mut fares = rows
         .iter()
@@ -226,6 +228,38 @@ async fn test_v9_txns_cow_tables() {
     }
 }
 
+#[tokio::test]
+async fn test_cow_partition_not_in_preserves_literal_whitespace() {
+    let base_url = SampleTable::V9TxnsSimpleMeta.url_to_cow();
+    let ctx = SessionContext::new();
+    let hudi = HudiDataSource::new(base_url.as_str()).await.unwrap();
+    ctx.register_table("txns", Arc::new(hudi)).unwrap();
+
+    // Four literals keep the predicate as an InList during optimization.
+    let batches = ctx
+        .sql(
+            "SELECT txn_id FROM txns \
+             WHERE region NOT IN (' us ', 'no-such-region-1', 'no-such-region-2', 'no-such-region-3') \
+             ORDER BY txn_id",
+        )
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let ids: Vec<_> = batches
+        .iter()
+        .flat_map(|batch| get_str_column(batch, "txn_id"))
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            "TXN-001", "TXN-003", "TXN-007", "TXN-008", "TXN-011", "TXN-012", "TXN-013", "TXN-014",
+            "TXN-015", "TXN-016", "TXN-017", "TXN-018",
+        ]
+    );
+}
+
 // ============================================================================
 // MOR tests (read-optimized mode, after compaction + clustering)
 // ============================================================================
@@ -328,6 +362,7 @@ async fn test_mor_snapshot_query_matches_core_log_merged_read() {
     assert_eq!(fares_for_rider(&actual_rows, "rider-G"), vec![0.0]);
 }
 
+#[cfg(feature = "lance")]
 #[tokio::test]
 async fn test_lance_mor_snapshot_query_matches_core_log_merged_read() {
     let base_url = QuickstartTripsTable::V9TripsLance.url_to_mor_avro();

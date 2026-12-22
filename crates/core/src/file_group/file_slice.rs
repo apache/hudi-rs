@@ -58,9 +58,9 @@ pub struct FileSlice {
     /// Held here rather than read out of the base file, which a log-only slice
     /// does not have.
     file_id: String,
-    /// The instant that created this slice: its base file's commit, or — with
-    /// no base file — the earliest log file's own instant.
-    creation_instant_time: String,
+    /// The base instant time of this slice: its base file's commit time, or —
+    /// with no base file — the earliest log file's own instant.
+    base_instant_time: String,
     /// The log files that apply on top of the base file, in [`LogFile`] order.
     pub log_files: BTreeSet<LogFile>,
     /// The partition path relative to the table base, empty for an unpartitioned table.
@@ -87,19 +87,19 @@ impl PartialEq for FileSlice {
         self.base_file == other.base_file
             && self.partition_path == other.partition_path
             && self.file_id == other.file_id
-            && self.creation_instant_time == other.creation_instant_time
+            && self.base_instant_time == other.base_instant_time
     }
 }
 
 impl Eq for FileSlice {}
 
 impl FileSlice {
-    /// A slice with `base_file` and no log files, taking its file id and creation instant from
+    /// A slice with `base_file` and no log files, taking its file id and base instant time from
     /// the base file.
     pub fn new(base_file: BaseFile, partition_path: String) -> Self {
         Self {
             file_id: base_file.file_id.clone(),
-            creation_instant_time: base_file.commit_timestamp.clone(),
+            base_instant_time: base_file.commit_time.clone(),
             base_file: Some(base_file),
             log_files: BTreeSet::new(),
             partition_path,
@@ -110,13 +110,13 @@ impl FileSlice {
     /// A slice whose records live entirely in log files.
     pub fn new_log_only(
         file_id: String,
-        creation_instant_time: String,
+        base_instant_time: String,
         partition_path: String,
     ) -> Self {
         Self {
             base_file: None,
             file_id,
-            creation_instant_time,
+            base_instant_time,
             log_files: BTreeSet::new(),
             partition_path,
             base_file_column_stats: None,
@@ -124,8 +124,8 @@ impl FileSlice {
     }
 
     /// A slice from the names of its files within `partition_path`, with no base file when
-    /// `base_file_name` is empty. A slice with no base file takes its file id and creation
-    /// instant from its earliest log file.
+    /// `base_file_name` is empty. A slice with no base file takes its file id and base instant
+    /// time from its earliest log file.
     ///
     /// # Errors
     ///
@@ -147,7 +147,7 @@ impl FileSlice {
         let mut slice = if base_file_name.is_empty() {
             let earliest = log_files
                 .iter()
-                .min_by(|a, b| a.timestamp.cmp(&b.timestamp))
+                .min_by(|a, b| a.delta_commit_time.cmp(&b.delta_commit_time))
                 .ok_or_else(|| {
                     CoreError::FileGroup(format!(
                         "A file slice in partition '{partition_path}' needs a base file or a log file"
@@ -155,7 +155,7 @@ impl FileSlice {
                 })?;
             Self::new_log_only(
                 earliest.file_id.clone(),
-                earliest.timestamp.clone(),
+                earliest.delta_commit_time.clone(),
                 partition_path.to_string(),
             )
         } else {
@@ -187,7 +187,7 @@ impl FileSlice {
     /// # Errors
     ///
     /// Returns [`CoreError::FileGroup`] when `other` differs in base file, partition path, file
-    /// id, or creation instant.
+    /// id, or base instant time.
     pub fn merge(&mut self, other: &FileSlice) -> Result<()> {
         if self != other {
             return Err(CoreError::FileGroup(format!(
@@ -224,12 +224,20 @@ impl FileSlice {
         &self.file_id
     }
 
-    /// Returns the instant time that marks the [FileSlice] creation.
+    /// Returns the base instant time of the [FileSlice], the instant that created it.
     ///
     /// This is also an instant time stored in the [Timeline](crate::timeline::Timeline).
+    /// The name follows Java's `FileSlice#getBaseInstantTime`.
+    #[inline]
+    pub fn base_instant_time(&self) -> &str {
+        &self.base_instant_time
+    }
+
+    /// Returns the base instant time of the [FileSlice].
+    #[deprecated(since = "0.8.0", note = "use `base_instant_time` instead")]
     #[inline]
     pub fn creation_instant_time(&self) -> &str {
-        &self.creation_instant_time
+        self.base_instant_time()
     }
 
     /// Total on-disk size of the file slice (base file + all log files), in bytes.
@@ -278,6 +286,18 @@ mod tests {
     use super::*;
     use crate::storage::file_metadata::FileMetadata;
     use crate::table::partition::EMPTY_PARTITION_PATH;
+
+    #[test]
+    #[expect(deprecated)]
+    fn test_creation_instant_time_deprecated_alias_returns_base_instant_time() -> Result<()> {
+        let base = BaseFile::from_str(
+            "54e9a5e9-ee5d-4ed2-acee-720b5810d380-0_0-7-24_20250109233025121.parquet",
+        )?;
+        let slice = FileSlice::new(base, EMPTY_PARTITION_PATH.to_string());
+        assert_eq!(slice.base_instant_time(), "20250109233025121");
+        assert_eq!(slice.creation_instant_time(), slice.base_instant_time());
+        Ok(())
+    }
 
     #[test]
     fn test_file_slices_merge() -> Result<()> {
@@ -450,7 +470,7 @@ mod tests {
             assert!(slice.base_file.is_none());
             assert_eq!(slice.base_file_relative_path()?, None);
             assert_eq!(slice.file_id(), fg);
-            assert_eq!(slice.creation_instant_time(), "20260409030525348");
+            assert_eq!(slice.base_instant_time(), "20260409030525348");
             let paths = slice
                 .log_files
                 .iter()
@@ -480,7 +500,7 @@ mod tests {
             slice.base_file_relative_path()?,
             Some(format!("p=1/{base}"))
         );
-        assert_eq!(slice.creation_instant_time(), "20250109233025121");
+        assert_eq!(slice.base_instant_time(), "20250109233025121");
         assert_eq!(slice.log_files.len(), 2);
         Ok(())
     }
