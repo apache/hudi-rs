@@ -236,7 +236,7 @@ def test_commit_records_operation_and_extra_metadata(tmp_path):
 
     timeline = table.get_timeline()
     commit = timeline.get_completed_commits(desc=True)[0]
-    assert commit.timestamp == instant
+    assert commit.requested_time == instant
     metadata = json.loads(timeline.get_instant_metadata_in_json(commit))
     assert metadata["operationType"] == "BULK_INSERT"
     assert metadata["extraMetadata"]["checkpoint"] == "42"
@@ -437,7 +437,7 @@ def city_table(tmp_path):
 def replaced_file_groups(table, instant):
     timeline = table.get_timeline()
     commit = timeline.get_completed_replacecommits(desc=True)[0]
-    assert commit.timestamp == instant
+    assert commit.requested_time == instant
     metadata = json.loads(timeline.get_instant_metadata_in_json(commit))
     return metadata["operationType"], metadata["partitionToReplaceFileIds"]
 
