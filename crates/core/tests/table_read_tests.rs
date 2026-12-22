@@ -394,6 +394,26 @@ async fn v9_history_folder_without_lsm_files_leaves_versions_counted() -> Result
     Ok(())
 }
 
+/// The `id` column of every row, sorted.
+fn sorted_ids(batches: &[RecordBatch]) -> Vec<String> {
+    let mut ids: Vec<String> = batches
+        .iter()
+        .flat_map(|batch| {
+            let ids = batch
+                .column_by_name("id")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            ids.iter()
+                .map(|id| id.unwrap().to_string())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    ids.sort();
+    ids
+}
+
 /// Two commits that completed in the same millisecond take consecutive
 /// versions in requested order, and the earlier of those versions leaves the
 /// later commit out even though both completed at its completion time.
@@ -469,24 +489,6 @@ async fn versions_sharing_a_completion_time_read_apart() -> Result<()> {
             (Some(0), completed[2].0.clone()),
         ]
     );
-    let ids = |batches: Vec<RecordBatch>| {
-        let mut ids: Vec<String> = batches
-            .iter()
-            .flat_map(|batch| {
-                let ids = batch
-                    .column_by_name("id")
-                    .unwrap()
-                    .as_any()
-                    .downcast_ref::<StringArray>()
-                    .unwrap();
-                ids.iter()
-                    .map(|id| id.unwrap().to_string())
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        ids.sort();
-        ids
-    };
     for (version, expected) in [
         (0, vec!["c"]),
         (1, vec!["a", "c"]),
@@ -505,7 +507,106 @@ async fn versions_sharing_a_completion_time_read_apart() -> Result<()> {
         assert_eq!(streamed, file_ids(table.get_file_slices(&options).await?));
         assert_eq!(streamed.len(), expected.len(), "version {version}");
         let batches = table.read(&options).await?;
-        assert_eq!(ids(batches), expected, "version {version}");
+        assert_eq!(sorted_ids(&batches), expected, "version {version}");
+    }
+    Ok(())
+}
+
+/// On timeline layout 2 a replacecommit requested before a commit and
+/// completing after it takes the later version: the commit's version still
+/// reads the file groups the replacecommit replaces, and the replacecommit's
+/// version reads its own rows and the commit's, whose file group it did not
+/// replace.
+#[tokio::test]
+async fn a_replacecommit_completing_after_a_later_commit_takes_the_next_version() -> Result<()> {
+    use arrow_schema::{DataType, Field, Schema};
+    use hudi_core::config::table::TableTypeValue;
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_str().unwrap();
+    let mut table = Table::create(path)
+        .with_table_name("t")
+        .with_table_type(TableTypeValue::CopyOnWrite)
+        .with_record_key_fields(["id"])
+        .with_partition_fields(["city"])
+        .with_metadata_table_enabled(false)
+        .create()
+        .await?;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Utf8, false),
+        Field::new("city", DataType::Utf8, false),
+    ]));
+    let rows = |rows: &[(&str, &str)]| {
+        let (ids, cities): (Vec<&str>, Vec<&str>) = rows.iter().copied().unzip();
+        RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from(ids)),
+                Arc::new(StringArray::from(cities)),
+            ],
+        )
+        .unwrap()
+    };
+    table.append([rows(&[("a", "sf"), ("b", "nyc")])]).await?;
+    let replace = table.overwrite([rows(&[("x", "sf")])]).await?;
+    let later = table.append([rows(&[("c", "la")])]).await?;
+    let (replace_requested, replace_completed) = (
+        replace.requested_time.unwrap(),
+        replace.completion_time.unwrap(),
+    );
+    let (later_requested, later_completed) = (
+        later.requested_time.unwrap(),
+        later.completion_time.unwrap(),
+    );
+
+    // Complete the later commit at its requested time, and the replacecommit
+    // after it.
+    let timeline = dir.path().join(".hoodie/timeline");
+    std::fs::rename(
+        timeline.join(format!("{later_requested}_{later_completed}.commit")),
+        timeline.join(format!("{later_requested}_{later_requested}.commit")),
+    )
+    .unwrap();
+    std::fs::rename(
+        timeline.join(format!(
+            "{replace_requested}_{replace_completed}.replacecommit"
+        )),
+        timeline.join(format!(
+            "{replace_requested}_{later_completed}.replacecommit"
+        )),
+    )
+    .unwrap();
+
+    let table = Table::new(path).await?;
+    let history = table.get_history(None).await?;
+    let entries: Vec<(Option<usize>, &str, &str, u64)> = history
+        .iter()
+        .map(|entry| {
+            (
+                entry.version,
+                entry.requested_time.as_str(),
+                entry.action.as_str(),
+                entry.file_groups_replaced,
+            )
+        })
+        .collect();
+    assert_eq!(
+        entries[..2],
+        [
+            (Some(2), replace_requested.as_str(), "replacecommit", 2),
+            (Some(1), later_requested.as_str(), "commit", 0),
+        ]
+    );
+    for (version, expected) in [
+        (0, vec!["a", "b"]),
+        (1, vec!["a", "b", "c"]),
+        (2, vec!["c", "x"]),
+    ] {
+        let batches = table
+            .read(&ReadOptions::new().with_as_of_version(version))
+            .await?;
+        assert_eq!(sorted_ids(&batches), expected, "version {version}");
     }
     Ok(())
 }

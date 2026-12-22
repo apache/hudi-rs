@@ -148,6 +148,24 @@ def test_compaction_is_a_version(tmp_path):
     assert fares(table, HudiReadOptions().with_as_of_version(1)) == STATES[1]
 
 
+@pytest.mark.parametrize("table_type", ["cow", "mor"])
+def test_overwrite_is_a_version(tmp_path, table_type):
+    table, _ = written_table(tmp_path / "trips", table_type)
+    file_groups = {s.file_id for s in table.get_file_slices()}
+    overwrite = table.overwrite(trips(("t1", "sf", 3, 35.0), ("t5", "la", 3, 60.0)))
+    latest = table.get_history()[0]
+
+    assert latest["version"] == 3
+    assert latest["action"] == "replacecommit"
+    assert latest["requested_time"] == overwrite.requested_time
+    assert latest["file_groups_replaced"] == len(file_groups) > 0
+    assert fares(table, HudiReadOptions().with_as_of_version(2)) == STATES[2]
+    assert fares(table, HudiReadOptions().with_as_of_version(3)) == {
+        "t1": 35.0,
+        "t5": 60.0,
+    }
+
+
 def test_bad_versions_raise(tmp_path):
     table, _ = written_table(tmp_path / "trips", "cow")
     with pytest.raises(
