@@ -40,7 +40,7 @@ use bytes::Bytes;
 use parquet::arrow::arrow_reader::{
     ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder,
 };
-use parquet::file::metadata::ParquetMetaDataReader;
+use parquet::file::metadata::{ParquetMetaData, ParquetMetaDataReader};
 use std::collections::HashMap;
 use std::io::{Read, Seek};
 use std::sync::Arc;
@@ -90,6 +90,85 @@ fn mark_partial_update(
     Ok(batches)
 }
 
+/// A frame up to this size is given its memory at once. The length of a longer
+/// one is not trusted, so its buffer grows with the bytes that are there.
+const MAX_PREALLOCATED_FRAME: usize = 1024 * 1024;
+
+/// Replace the contents of `frame` with the next `len` bytes of `reader`.
+fn read_frame(reader: &mut impl Read, len: usize, frame: &mut Vec<u8>) -> Result<()> {
+    frame.clear();
+    if len <= MAX_PREALLOCATED_FRAME {
+        frame.resize(len, 0);
+        reader.read_exact(frame)?;
+        return Ok(());
+    }
+    let read = reader.by_ref().take(len as u64).read_to_end(frame)?;
+    if read != len {
+        return Err(CoreError::LogBlockError(format!(
+            "A log record declares {len} bytes but its block has only {read} left"
+        )));
+    }
+    Ok(())
+}
+
+/// Check that a block's content has been read to its end, as nothing follows the
+/// records it declares.
+fn check_content_ends(reader: &mut impl Read) -> Result<()> {
+    if reader.read(&mut [0u8; 1])? != 0 {
+        return Err(CoreError::LogBlockError(
+            "Log block has content after the records it declares".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Check that a block gave as many records as it says it holds.
+///
+/// Records can be missing without an error before this: the Avro decoder takes a
+/// record with an empty body without producing a row, and an HFile index can
+/// leave out a block.
+fn check_decoded_rows(decoded: usize, stored: usize) -> Result<()> {
+    if decoded != stored {
+        return Err(CoreError::LogBlockError(format!(
+            "Log block holds {stored} records but {decoded} could be decoded"
+        )));
+    }
+    Ok(())
+}
+
+/// The rows a parquet footer declares, once for the file and once per row group.
+/// The reader returns no rows at all when only the file's count is zero.
+fn parquet_row_count(metadata: &ParquetMetaData) -> Result<u64> {
+    let rows = metadata.file_metadata().num_rows();
+    let in_groups = metadata
+        .row_groups()
+        .iter()
+        .try_fold(0i64, |sum, group| sum.checked_add(group.num_rows()));
+    match u64::try_from(rows) {
+        Ok(count) if in_groups == Some(rows) => Ok(count),
+        _ => Err(CoreError::LogBlockError(format!(
+            "Parquet block declares {rows} rows but its row groups hold {in_groups:?}"
+        ))),
+    }
+}
+
+/// Run a call into the parquet crate, turning a panic into an error. It panics on
+/// some damaged pages, footers and Variant values that it does not check. Reading
+/// a batch also runs a pushed row filter, so a panic there is reported the same
+/// way.
+fn panic_as_error<T>(decode: impl FnOnce() -> Result<T>) -> Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(decode)).unwrap_or_else(|panic| {
+        let reason = panic
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| panic.downcast_ref::<&str>().copied())
+            .unwrap_or("unknown reason");
+        Err(CoreError::LogBlockError(format!(
+            "Parquet block could not be decoded: {reason}"
+        )))
+    })
+}
+
 /// Turn the wrapped ordering values into a plain column.
 ///
 /// Hudi writes `orderingVal` as a union of per-type wrapper records, so a decode
@@ -101,8 +180,9 @@ fn mark_partial_update(
 /// `ArrayWrapper` row (multiple ordering fields, HUDI-9569) keeps the union
 /// column as is: only the per-row union decode in
 /// `delete_batch_to_keys_with_ordering` can represent a composite ordering
-/// value. At most one scalar wrapper branch may appear otherwise: two would
-/// collapse different value types into one column, so that mix is rejected.
+/// value. At most one scalar ordering type may appear otherwise. Java's
+/// IntWrapper(0) sentinel can accompany any ordering type and is represented
+/// as a null cell when the other ordering values use a different wrapper.
 fn unwrap_ordering_values(ordering: &ArrayRef) -> Result<ArrayRef> {
     let union = ordering
         .as_any()
@@ -122,7 +202,9 @@ fn unwrap_ordering_values(ordering: &ArrayRef) -> Result<ArrayRef> {
                 && matches!(fields[0].data_type(), DataType::List(_) | DataType::LargeList(_)))
     };
 
+    const INT_WRAPPER: i8 = 2;
     let mut scalar: Option<i8> = None;
+    let mut has_natural_int = false;
     let mut composite_rows = 0usize;
     for i in 0..union.len() {
         let type_id = union.type_id(i);
@@ -132,6 +214,16 @@ fn unwrap_ordering_values(ordering: &ArrayRef) -> Result<ArrayRef> {
         }
         if is_composite(child) {
             composite_rows += 1;
+            continue;
+        }
+        if type_id == INT_WRAPPER
+            && let Some(wrapper) = child.as_any().downcast_ref::<StructArray>()
+            && let [value] = wrapper.columns()
+            && let Some(ints) = value.as_any().downcast_ref::<arrow_array::Int32Array>()
+            && ints.is_valid(union.value_offset(i))
+            && ints.value(union.value_offset(i)) == 0
+        {
+            has_natural_int = true;
             continue;
         }
         match scalar {
@@ -148,7 +240,7 @@ fn unwrap_ordering_values(ordering: &ArrayRef) -> Result<ArrayRef> {
         return Ok(ordering.clone());
     }
 
-    let Some(scalar) = scalar else {
+    let Some(scalar) = scalar.or(has_natural_int.then_some(INT_WRAPPER)) else {
         // Every row is a natural-order delete; the column type only has to be
         // one an ordering reader accepts, since every cell is null.
         return Ok(arrow_array::new_null_array(&DataType::Int64, union.len()));
@@ -377,6 +469,9 @@ impl Decoder {
                 .decode_avro_record_content(reader, header)
                 .and_then(|batches| mark_partial_update(batches, header))
                 .map(LogBlockContent::Records),
+            BlockType::CdcData => self
+                .decode_avro_record_content(reader, header)
+                .map(LogBlockContent::Records),
             BlockType::ParquetData => self
                 .decode_parquet_record_content(reader)
                 .and_then(|batches| mark_partial_update(batches, header))
@@ -601,6 +696,7 @@ impl Decoder {
             );
             offset += rows;
         }
+        check_decoded_rows(offset, records.len())?;
         mark_partial_update(batches, header).map(LogBlockContent::Records)
     }
 
@@ -643,9 +739,7 @@ impl Decoder {
             let mut len_buf = [0u8; 4];
             reader.read_exact(&mut len_buf)?;
             let len = u32::from_be_bytes(len_buf) as usize;
-            body.clear();
-            body.resize(len, 0);
-            reader.read_exact(&mut body)?;
+            read_frame(&mut reader, len, &mut body)?;
             if let Some(batch) = decoder.decode(&body)? {
                 batches.push_data_batch(batch);
             }
@@ -655,21 +749,33 @@ impl Decoder {
         {
             batches.push_data_batch(batch);
         }
+        check_decoded_rows(batches.num_data_rows(), record_count as usize)?;
+        check_content_ends(&mut reader)?;
         Ok(batches)
     }
 
     fn decode_parquet_record_content(&self, mut reader: impl Read) -> Result<RecordBatches> {
         let mut content_bytes = Vec::new();
         reader.read_to_end(&mut content_bytes)?;
-        let content_bytes = Bytes::from(content_bytes);
+        self.decode_parquet_bytes(Bytes::from(content_bytes))
+    }
 
+    fn decode_parquet_bytes(&self, content_bytes: Bytes) -> Result<RecordBatches> {
         // Same legacy `array<map>` encoding the base file path has to handle:
         // parse the footer, rewrite the 2-level list, then build the reader from
         // that metadata. The Arrow build is what rejects the original, so the
         // rewrite has to land between the two.
-        let raw = Arc::new(ParquetMetaDataReader::new().parse_and_finish(&content_bytes)?);
-        let normalized = normalize_parquet_metadata(raw);
-        let arrow_metadata = ArrowReaderMetadata::try_new(normalized, ArrowReaderOptions::new())?;
+        let raw =
+            panic_as_error(|| Ok(ParquetMetaDataReader::new().parse_and_finish(&content_bytes)?))?;
+        let raw = Arc::new(raw);
+        let row_count = parquet_row_count(&raw)?;
+        let normalized = panic_as_error(|| Ok(normalize_parquet_metadata(raw)))?;
+        let arrow_metadata = panic_as_error(|| {
+            Ok(ArrowReaderMetadata::try_new(
+                normalized,
+                ArrowReaderOptions::new(),
+            )?)
+        })?;
         let mut builder =
             ParquetRecordBatchReaderBuilder::new_with_metadata(content_bytes, arrow_metadata)
                 .with_batch_size(self.batch_size);
@@ -702,6 +808,7 @@ impl Decoder {
             }
             (None, _) => None,
         };
+        let filtered = row_filter.is_some();
         if let Some(row_filter) = row_filter {
             builder = builder.with_row_filter(row_filter);
         }
@@ -726,25 +833,28 @@ impl Decoder {
                 ))
             })
         });
-        let parquet_reader = builder.build()?;
+        let mut parquet_reader = panic_as_error(|| Ok(builder.build()?))?;
         let mut batches = RecordBatches::new();
-        for item in parquet_reader {
+        while let Some(item) = panic_as_error(|| Ok(parquet_reader.next()))? {
             let batch = item.map_err(CoreError::ArrowError)?;
             batches.push_data_batch(match &logical {
                 Some(target) => {
-                    crate::schema::batch_evolution::project_batch_to_schema(&batch, target)?
+                    // Unshredding a Variant column calls into the parquet crate.
+                    panic_as_error(|| {
+                        crate::schema::batch_evolution::project_batch_to_schema(&batch, target)
+                    })?
                 }
                 None => batch,
             });
         }
+        if !filtered {
+            check_decoded_rows(batches.num_data_rows(), row_count as usize)?;
+        }
         Ok(batches)
     }
 
-    fn decode_delete_record_content(
-        &self,
-        mut reader: impl Read,
-        header: &HashMap<BlockMetadataKey, String>,
-    ) -> Result<RecordBatches> {
+    /// The delete records of a delete block's content, one struct per deleted key.
+    fn decode_delete_list(mut reader: impl Read) -> Result<StructArray> {
         // A V2 delete block holds Kryo-serialized DeleteRecord objects rather than
         // the Avro HoodieDeleteRecordList of V3, which this reader cannot decode.
         Decoder::validate_log_block_version(&mut reader, &[LogBlockVersion::V3], "delete")?;
@@ -752,15 +862,18 @@ impl Decoder {
         let mut datum_len = [0u8; 4];
         reader.read_exact(&mut datum_len)?;
         let datum_len = u32::from_be_bytes(datum_len) as usize;
-        let mut datum = vec![0u8; datum_len];
-        reader.read_exact(&mut datum)?;
+        let mut datum = Vec::new();
+        read_frame(&mut reader, datum_len, &mut datum)?;
+        check_content_ends(&mut reader)?;
 
         // The whole list is a single Avro datum, so one record decodes the lot:
         // a one-row batch whose only column holds the delete records.
         let mut decoder =
             AvroBlockDecoder::try_new_with_reader(delete_record_list_schema_json(), None, 1)?;
         let Some(batch) = decoder.decode(&datum)?.or(decoder.flush()?) else {
-            return Ok(RecordBatches::new());
+            return Err(CoreError::LogBlockError(
+                "Delete block has an empty record list".to_string(),
+            ));
         };
 
         let records = batch
@@ -778,6 +891,15 @@ impl Decoder {
             .ok_or_else(|| {
                 CoreError::LogBlockError("Delete records are not structs".to_string())
             })?;
+        Ok(records.clone())
+    }
+
+    fn decode_delete_record_content(
+        &self,
+        reader: impl Read,
+        header: &HashMap<BlockMetadataKey, String>,
+    ) -> Result<RecordBatches> {
+        let records = Self::decode_delete_list(reader)?;
         if records.len() == 0 {
             return Ok(RecordBatches::new());
         }
@@ -832,8 +954,6 @@ impl Decoder {
         let mut hfile_reader =
             HFileReader::new(hfile_bytes).map_err(|e| CoreError::HFile(e.to_string()))?;
 
-        let mut records = Vec::new();
-
         // With a predicate, walk only the blocks its keys can be in. The whole
         // block index is in hand, so this costs an index lookup and saves parsing
         // and decompressing every other block.
@@ -860,19 +980,9 @@ impl Decoder {
             };
         }
 
-        let iter = hfile_reader
-            .iter()
-            .map_err(|e| CoreError::HFile(e.to_string()))?;
-
-        for kv_result in iter {
-            let kv = kv_result.map_err(|e| CoreError::HFile(e.to_string()))?;
-            records.push(HFileRecord::new(
-                kv.key().content().to_vec(),
-                kv.value().to_vec(),
-            ));
-        }
-
-        Ok(records)
+        hfile_reader
+            .collect_records()
+            .map_err(|e| CoreError::HFile(e.to_string()))
     }
 }
 
@@ -1922,6 +2032,42 @@ mod tests {
         assert_eq!(out.value(1), 3000);
     }
 
+    #[test]
+    fn test_unwrap_ordering_values_mixes_default_int_with_longs() {
+        use arrow_array::{Int32Array, Int64Array, UnionArray};
+        use arrow_buffer::ScalarBuffer;
+        use arrow_schema::UnionFields;
+
+        let wrap = |value: ArrayRef| {
+            Arc::new(StructArray::new(
+                vec![Field::new("value", value.data_type().clone(), false)].into(),
+                vec![value],
+                None,
+            )) as ArrayRef
+        };
+        let ints = wrap(Arc::new(Int32Array::from(vec![0])));
+        let longs = wrap(Arc::new(Int64Array::from(vec![7, 0])));
+        let fields = UnionFields::try_new(
+            [2, 3],
+            [
+                Field::new("IntWrapper", ints.data_type().clone(), false),
+                Field::new("LongWrapper", longs.data_type().clone(), false),
+            ],
+        )
+        .unwrap();
+        let union = UnionArray::try_new(
+            fields,
+            ScalarBuffer::from(vec![3i8, 2, 3]),
+            Some(ScalarBuffer::from(vec![0i32, 0, 1])),
+            vec![ints, longs],
+        )
+        .unwrap();
+
+        let values = unwrap_ordering_values(&(Arc::new(union) as ArrayRef)).unwrap();
+        let values = values.as_any().downcast_ref::<Int64Array>().unwrap();
+        assert_eq!(values.iter().collect::<Vec<_>>(), [Some(7), None, Some(0)]);
+    }
+
     /// A block writes one ordering type. Two in the same block cannot both
     /// become one column, so it is rejected rather than silently reduced to
     /// whichever branch came first.
@@ -2459,6 +2605,171 @@ mod tests {
         ])
         .unwrap_err();
         assert!(err.to_string().contains("mixes"), "got: {err}");
+    }
+
+    /// A record cannot be longer than what is left of its block, and the length
+    /// is checked without first setting that much memory aside.
+    #[test]
+    fn test_read_frame_rejects_a_length_past_the_content() -> Result<()> {
+        let mut frame = Vec::new();
+        for len in [4, MAX_PREALLOCATED_FRAME + 1, u32::MAX as usize] {
+            assert!(read_frame(&mut Cursor::new([1u8, 2, 3]), len, &mut frame).is_err());
+            assert!(frame.capacity() <= MAX_PREALLOCATED_FRAME);
+        }
+        let large = vec![7u8; MAX_PREALLOCATED_FRAME + 1];
+        read_frame(&mut Cursor::new(&large), large.len(), &mut frame)?;
+        assert_eq!(frame, large);
+        read_frame(&mut Cursor::new([1u8, 2, 3]), 2, &mut frame)?;
+        assert_eq!(frame, [1, 2]);
+        Ok(())
+    }
+
+    /// The Avro decoder skips an empty body, which must not lose the record.
+    #[test]
+    fn test_avro_block_with_an_empty_record_body_is_an_error() {
+        let schema = r#"{"type":"record","name":"r","fields":[{"name":"id","type":"long"}]}"#;
+        let header = HashMap::from([(BlockMetadataKey::Schema, schema.to_string())]);
+        let decoder = Decoder::new(Arc::new(HudiConfigs::empty()));
+        let decode = |content: &[u32], body: &[u8]| {
+            let mut bytes: Vec<u8> = content.iter().flat_map(|v| v.to_be_bytes()).collect();
+            bytes.extend_from_slice(body);
+            decoder.decode_avro_record_content(Cursor::new(bytes), &header)
+        };
+        assert_eq!(decode(&[3, 1, 1], &[2]).unwrap().num_data_rows(), 1);
+        let err = decode(&[3, 1, 0], &[]).unwrap_err();
+        assert!(err.to_string().contains("holds 1 records"), "got: {err}");
+        // Two records, of which the block declares one.
+        let err = decode(&[3, 1, 1], &[2, 0, 0, 0, 1, 4]).unwrap_err();
+        assert!(err.to_string().contains("after the records"), "got: {err}");
+    }
+
+    /// An HFile block that declares more entries than it has lost some.
+    #[test]
+    fn test_hfile_block_with_missing_records_is_an_error() {
+        let mut writer = crate::hfile::HFileBuilder::new(1024);
+        writer.append(b"key", b"value").unwrap();
+        let good = writer.finish(Default::default()).unwrap();
+        let decoder = Decoder::new(Arc::new(HudiConfigs::empty()));
+        let records = decoder
+            .decode_hfile_record_content(good.as_slice())
+            .unwrap();
+        assert_eq!(records.len(), 1);
+
+        // The trailer's entry count is protobuf field 7, a varint.
+        let mut bad = good.clone();
+        let trailer_at = bad.len() - crate::hfile::trailer::TRAILER_SIZE;
+        let field = bad[trailer_at..].windows(2).position(|w| w == [7 << 3, 1]);
+        bad[trailer_at + field.unwrap() + 1] = 2;
+        let err = decoder
+            .decode_hfile_record_content(bad.as_slice())
+            .unwrap_err();
+        assert!(err.to_string().contains("declares 2 entries"), "got: {err}");
+    }
+
+    /// An empty list still encodes its length, so a list of no bytes is damage
+    /// and not a block that deletes nothing.
+    #[test]
+    fn test_delete_block_without_a_list_is_an_error() -> Result<()> {
+        let empty_list = delete_block_bytes(vec![])?;
+        assert_eq!(
+            Decoder::decode_delete_list(Cursor::new(empty_list))?.len(),
+            0
+        );
+        let no_list = [3u32.to_be_bytes(), 0u32.to_be_bytes()].concat();
+        let err = Decoder::decode_delete_list(Cursor::new(no_list)).unwrap_err();
+        assert!(err.to_string().contains("empty record list"), "got: {err}");
+        let mut trailing = delete_block_bytes(vec![])?;
+        trailing.push(0);
+        let err = Decoder::decode_delete_list(Cursor::new(trailing)).unwrap_err();
+        assert!(err.to_string().contains("after the records"), "got: {err}");
+        Ok(())
+    }
+
+    /// The parquet reader returns nothing when the file's own row count is zero,
+    /// whatever its row groups hold.
+    #[test]
+    fn test_parquet_row_count_must_match_the_row_groups() -> Result<()> {
+        use parquet::file::metadata::FileMetaData;
+        let block = one_ts_row_parquet_block(DataType::Int64, 1);
+        let good = ParquetMetaDataReader::new().parse_and_finish(&block)?;
+        assert_eq!(parquet_row_count(&good)?, 1);
+        let file = good.file_metadata();
+        for rows in [0, 2, -1] {
+            let file = FileMetaData::new(
+                file.version(),
+                rows,
+                None,
+                None,
+                file.schema_descr_ptr(),
+                None,
+            );
+            let damaged = ParquetMetaData::new(file, good.row_groups().to_vec());
+            assert!(parquet_row_count(&damaged).is_err(), "{rows} rows");
+        }
+        Ok(())
+    }
+
+    /// A panic in a call into the parquet reader is an error, with its reason.
+    #[test]
+    fn test_a_panic_of_the_parquet_reader_is_an_error() {
+        let err = panic_as_error::<()>(|| panic!("bad page")).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Parquet block could not be decoded: bad page"),
+            "got: {err}"
+        );
+        let reason = String::from("bad footer");
+        let err = panic_as_error::<()>(|| panic!("{reason}")).unwrap_err();
+        assert!(err.to_string().contains("bad footer"), "got: {err}");
+        assert_eq!(panic_as_error(|| Ok(1)).unwrap(), 1);
+    }
+
+    /// Damage to any byte of a parquet block returns, as data or an error, and
+    /// never lets a panic out. Which damage reaches a panic is not checked.
+    #[test]
+    fn test_decoding_a_damaged_parquet_block_returns() {
+        let good = one_ts_row_parquet_block(DataType::Int64, 1);
+        let decoder = Decoder::new(Arc::new(HudiConfigs::empty()));
+        for at in 0..good.len() {
+            for value in [0, 4, 0xFF] {
+                let mut bytes = good.to_vec();
+                bytes[at] = value;
+                let _ = decoder.decode_parquet_record_content(bytes.as_slice());
+            }
+        }
+    }
+
+    /// Pages that hold fewer rows than the whole footer declares have lost some.
+    #[test]
+    fn test_parquet_block_with_missing_rows_is_an_error() -> Result<()> {
+        use parquet::file::metadata::{FileMetaData, ParquetMetaDataWriter};
+        let block = one_ts_row_parquet_block(DataType::Int64, 1);
+        let good = ParquetMetaDataReader::new().parse_and_finish(&block)?;
+        let file = good.file_metadata();
+        let file = FileMetaData::new(file.version(), 2, None, None, file.schema_descr_ptr(), None);
+        let group = good.row_group(0).clone().into_builder().set_num_rows(2);
+        let damaged = ParquetMetaData::new(file, vec![group.build()?]);
+        let mut bytes = block.to_vec();
+        ParquetMetaDataWriter::new(&mut bytes, &damaged).finish()?;
+
+        let decoder = Decoder::new(Arc::new(HudiConfigs::empty()));
+        let err = decoder
+            .decode_parquet_record_content(bytes.as_slice())
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("holds 2 records but 1"),
+            "got: {err}"
+        );
+
+        // A pushed filter drops rows on purpose, so the count is not checked, even
+        // for a filter that keeps every row: a filtered read of a block missing
+        // rows returns what it can read.
+        let filtered = Decoder::new(Arc::new(HudiConfigs::empty()))
+            .with_row_filter(Some(ts_at_least(i64::MIN)))
+            .with_repair_table_schema(Some(table_with_ts(DataType::Int64)))
+            .decode_parquet_record_content(bytes.as_slice())?;
+        assert_eq!(filtered.num_data_rows(), 1);
+        Ok(())
     }
 
     /// A parquet log block holding one row: `key` = "k" and `ts` of `file_type`

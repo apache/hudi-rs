@@ -159,7 +159,9 @@ impl DeleteContext {
     ///
     /// Both the key and marker must be present and non-empty (matching Java's
     /// `DELETE_MARKER should be configured with DELETE_KEY` invariant).
-    fn get_custom_delete_marker(props: &HashMap<String, String>) -> Option<(String, String)> {
+    pub(crate) fn get_custom_delete_marker(
+        props: &HashMap<String, String>,
+    ) -> Option<(String, String)> {
         // (1) Prefixed (as persisted) or bare Java delete key/marker.
         let lookup = |suffix: &str| {
             props

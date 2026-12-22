@@ -23,17 +23,23 @@
 
 use super::*;
 
-/// Writes support table versions 8 (1.0.x) and 9 (1.1.x/1.2) only. tv6 has
-/// divergent log naming, rollback markers, and archival; refuse rather than
-/// write a layout 0.x readers half-understand.
+/// Writes other than a table version 6 append support table versions 8 (1.0.x)
+/// and 9 (1.1.x/1.2) with timeline layout version 2 only. tv6 has divergent log
+/// naming, rollback markers, and archival; refuse rather than write a layout
+/// 0.x readers half-understand.
 pub(crate) fn ensure_writable_table_version(table: &Table) -> Result<()> {
-    let version: isize = table
-        .hudi_configs
-        .get_or_default(crate::config::table::HudiTableConfig::TableVersion)
-        .into();
+    use crate::config::table::HudiTableConfig::{TableVersion, TimelineLayoutVersion};
+
+    let version: isize = table.hudi_configs.get(TableVersion)?.into();
     if !(8..=9).contains(&version) {
         return Err(CoreError::Unsupported(format!(
             "writing to table version {version} is not supported; supported versions are 8 and 9"
+        )));
+    }
+    let layout_version: isize = table.hudi_configs.get(TimelineLayoutVersion)?.into();
+    if layout_version != 2 {
+        return Err(CoreError::Unsupported(format!(
+            "writing to table version {version} requires timeline layout version 2; found {layout_version}"
         )));
     }
     Ok(())
@@ -90,11 +96,7 @@ pub(super) async fn validate_write_input(
             )));
         }
     }
-    if table
-        .timeline
-        .get_latest_commit_timestamp_as_option()
-        .is_some()
-    {
+    if table.timeline.get_latest_commit_time_as_option().is_some() {
         let table_schema = std::sync::Arc::new(table.get_schema().await?);
         return crate::write::widen_to_table_nullability(batches, &table_schema)?
             .into_iter()
@@ -153,10 +155,13 @@ pub(super) fn ensure_mor_merge_supported(table: &Table) -> Result<()> {
 }
 
 pub(super) fn ensure_supported_merge_configs(table: &Table) -> Result<()> {
+    validate_merge_options(&table.hudi_configs.as_options())
+}
+
+pub(super) fn validate_merge_options(options: &HashMap<String, String>) -> Result<()> {
     // Payload classes are deprecated; writers only honor merge mode / strategy.
     // Reject CUSTOM merge and custom merger impls — support COMMIT_TIME, EVENT_TIME,
     // and append-only (derived strategy).
-    let options = table.hudi_configs.as_options();
     if let Some(mode) = options.get("hoodie.record.merge.mode") {
         let normalized = mode.to_ascii_uppercase();
         match normalized.as_str() {

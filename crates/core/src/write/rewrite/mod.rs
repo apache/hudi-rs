@@ -32,14 +32,12 @@ use crate::config::table::HudiTableConfig::{OrderingFields, RecordMergeStrategy}
 use crate::error::CoreError;
 use crate::expr::ExprOperator;
 use crate::expr::filter::{Filter, filters_to_row_mask, validate_fields_against_schemas};
-use crate::file_group::record_batches::RecordBatches;
 use crate::index::{HoodieIndex, HoodieKey, is_record_index_enabled};
 use crate::keygen::encodes_single_key_field_name;
 use crate::keygen::record_key::{
     configured_record_key_fields, record_keys_for_batch, render_key_field,
 };
 use crate::merge::RecordMergeStrategyValue;
-use crate::merge::record_merger::RecordMerger;
 use crate::metadata::commit::HoodieWriteStat;
 use crate::metadata::meta_field::MetaField;
 use crate::metadata::table::encode::RecordIndexEntry;
@@ -56,6 +54,7 @@ use crate::write::metadata::is_column_stats_enabled;
 
 mod compaction;
 mod cow;
+pub(crate) mod handles;
 #[cfg(test)]
 mod lifecycle_tests;
 mod mor;
@@ -509,7 +508,7 @@ pub async fn upsert_batches(
             partition,
             file_id: file_id.clone(),
             out_name,
-            prev_commit: slice.creation_instant_time().to_string(),
+            prev_commit: slice.base_instant_time().to_string(),
             slice,
             op: GroupOp::Upsert {
                 incoming: take_batch(&incoming, &rows)?,
@@ -533,7 +532,7 @@ pub async fn upsert_batches(
             partition,
             file_id: file_id.clone(),
             out_name,
-            prev_commit: slice.creation_instant_time().to_string(),
+            prev_commit: slice.base_instant_time().to_string(),
             slice,
             op: GroupOp::DeleteKeys {
                 exact: std::sync::Arc::new(HashMap::new()),
@@ -1012,7 +1011,7 @@ where
             partition: slice.partition_path.clone(),
             file_id,
             out_name,
-            prev_commit: slice.creation_instant_time().to_string(),
+            prev_commit: slice.base_instant_time().to_string(),
             op: op(&slice),
             slice,
         });

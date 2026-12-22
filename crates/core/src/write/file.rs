@@ -249,7 +249,7 @@ impl ParquetFileWriter {
         self.finish_parquet(true)
     }
 
-    fn finish_parquet(self, require_rows: bool) -> Result<EncodedFile> {
+    pub(super) fn finish_parquet(self, require_rows: bool) -> Result<EncodedFile> {
         let writer = self.writer.ok_or_else(invalidated_writer)?;
         if require_rows && writer.in_progress_rows() == 0 && writer.flushed_row_groups().is_empty()
         {
@@ -284,6 +284,15 @@ fn new_parquet_writer(
 
 /// Default max base-file size (Java `hoodie.parquet.max.file.size` = 120 MiB).
 pub(crate) const DEFAULT_MAX_FILE_SIZE_BYTES: i64 = 120 * 1024 * 1024;
+/// Resolve the base-file size limit for both staged and table writes.
+pub(super) fn max_parquet_file_size(configs: &HudiConfigs) -> i64 {
+    configs
+        .get_raw("hoodie.parquet.max.file.size")
+        .and_then(|value| value.parse::<i64>().ok())
+        .unwrap_or(DEFAULT_MAX_FILE_SIZE_BYTES)
+        .max(1)
+}
+
 /// Default record size estimate used for insert splits.
 pub(crate) const DEFAULT_RECORD_SIZE_ESTIMATE: i64 = 1024;
 

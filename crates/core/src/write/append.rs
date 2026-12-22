@@ -43,8 +43,8 @@ use crate::metadata::meta_field::MetaField;
 use crate::table::Table;
 use crate::timeline::instant::{Action, Instant};
 use crate::write::file::{
-    DEFAULT_MAX_FILE_SIZE_BYTES, DEFAULT_RECORD_SIZE_ESTIMATE, base_file_bloom_filter_config,
-    encode_parquet, parquet_writer_props,
+    DEFAULT_RECORD_SIZE_ESTIMATE, base_file_bloom_filter_config, encode_parquet,
+    max_parquet_file_size, parquet_writer_props,
 };
 use crate::write::keygen::{
     VALIDATION_INSTANT, hoodie_keys_for_batch, hoodie_keys_for_batch_with_offset,
@@ -778,13 +778,7 @@ pub(crate) async fn generate_instant_time() -> String {
 }
 
 pub(crate) fn max_records_per_file(table: &Table) -> usize {
-    let max_file_size = table
-        .hudi_configs
-        .as_options()
-        .get("hoodie.parquet.max.file.size")
-        .and_then(|v| v.parse::<i64>().ok())
-        .unwrap_or(DEFAULT_MAX_FILE_SIZE_BYTES)
-        .max(1);
+    let max_file_size = max_parquet_file_size(&table.hudi_configs);
     let record_size = table
         .hudi_configs
         .as_options()
@@ -1301,7 +1295,7 @@ fn prepare_batches_with_keys(
 
 /// `batch` with the `_hoodie_*` meta columns ahead of its own, given its
 /// record key and partition path columns.
-fn with_meta_columns(
+pub(super) fn with_meta_columns(
     batch: &RecordBatch,
     record_keys: ArrayRef,
     partition_paths: ArrayRef,

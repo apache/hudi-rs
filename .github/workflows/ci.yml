@@ -144,7 +144,7 @@ jobs:
       - name: Install system dependencies
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
       - name: Clippy without the spill backend
-        run: cargo clippy -p hudi-core --lib --no-default-features -- -D warnings
+        run: cargo clippy -p hudi-core --all-targets --no-default-features -- -D warnings
       - name: Unit tests without the spill backend
         run: cargo test -p hudi-core --lib --no-default-features --no-fail-fast
       # The umbrella crate is where a consumer actually opts out, and it reaches
@@ -196,6 +196,41 @@ jobs:
               exit 1
             elif ! printf '%s\n' "$out" | grep -q 'did not match any packages'; then
               echo "cargo tree failed for a reason other than rocksdb being absent: '$args'"
+              printf '%s\n' "$out"
+              exit 1
+            fi
+          done
+      # `lance` is off by default in hudi-core, so a plain dependency must not
+      # build the Lance stack, its opendal store or the object_store 0.14 shim.
+      # Two-sided like the rocksdb check: found with the feature, absent without.
+      - name: Assert a default hudi-core pulls no Lance stack
+        run: |
+          for pkg in lance-core opendal object_store@0.14; do
+            if ! out=$(cargo tree -p hudi-core --features lance -e normal,build -i "$pkg" 2>&1) \
+               || ! printf '%s\n' "$out" | grep -q "^${pkg%@*} "; then
+              echo "cargo tree did not find $pkg with --features lance"
+              echo "so the absence check below cannot tell an opt-out from a broken command"
+              printf '%s\n' "$out"
+              exit 1
+            fi
+            if out=$(cargo tree -p hudi-core -e normal,build -i "$pkg" 2>&1); then
+              echo "$pkg is reachable from a default hudi-core"
+              printf '%s\n' "$out"
+              exit 1
+            elif ! printf '%s\n' "$out" | grep -q 'did not match any packages'; then
+              echo "cargo tree failed for a reason other than $pkg being absent"
+              printf '%s\n' "$out"
+              exit 1
+            fi
+          done
+          # Crates that forward `lance` drop it when their defaults are off.
+          for args in "-p hudi --no-default-features" "-p hudi --no-default-features --features datafusion" "-p hudi-ffi --no-default-features"; do
+            if out=$(cargo tree $args -e normal,build -i lance-core 2>&1); then
+              echo "lance-core is reachable from '$args'"
+              printf '%s\n' "$out"
+              exit 1
+            elif ! printf '%s\n' "$out" | grep -q 'did not match any packages'; then
+              echo "cargo tree failed for a reason other than lance-core being absent: '$args'"
               printf '%s\n' "$out"
               exit 1
             fi
@@ -283,7 +318,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: install uv and set the python version
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.7.19"
           python-version: ${{ matrix.python-version }}
