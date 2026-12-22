@@ -369,6 +369,9 @@ class HudiInstant:
         """
         When the action completed, in the Hudi timeline format.
 
+        On table version 8 and later, pass it to :meth:`HudiReadOptions.with_start_timestamp`
+        to read the commits that completed after this one.
+
         Returns:
             Optional[str]: The completion time, or ``None`` when the instant is not completed or
                 the table's timeline records no completion times (table version 6).
@@ -982,6 +985,29 @@ class HudiTimeline:
 
         Returns:
             str: The requested time in the Hudi timeline format.
+        """
+        ...
+    def get_latest_completion_time(self) -> str:
+        """
+        Returns the greatest completion time among the completed commits, delta commits and
+        replace commits. Raises ``HudiCoreError`` if the table has no completed commit.
+
+        Pass it to :meth:`HudiReadOptions.with_start_timestamp` as the checkpoint for the next
+        incremental read, which then reads the commits that complete after it. That covers every
+        commit not yet complete when this timeline was loaded as long as completion times
+        increase: a commit that completes at or before the checkpoint, from a writer whose clock
+        lags or in the same millisecond, is skipped.
+
+        On table version 6, whose timeline records no completion times, returns the latest
+        requested time, which is what incremental reads bound there. A commit requested earlier
+        that was still pending when the timeline was loaded, as with concurrent writers, is then
+        skipped.
+
+        Where either can happen, start the next read from an earlier checkpoint and drop the rows
+        already read, matched by ``_hoodie_commit_time`` and record key.
+
+        Returns:
+            str: The completion time in the Hudi timeline format.
         """
         ...
     def get_latest_avro_schema(self) -> str:
