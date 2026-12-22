@@ -26,8 +26,9 @@ use crate::metadata::commit::HoodieCommitMetadata;
 use crate::metadata::replace_commit::HoodieReplaceCommitMetadata;
 use crate::storage::Storage;
 use crate::storage::file_metadata::FileMetadata;
-use crate::timeline::instant::{Instant, State};
+use crate::timeline::instant::{Action, Instant, State};
 use crate::timeline::selector::TimelineSelector;
+use apache_avro::types::Value as AvroValue;
 use bytes::Bytes;
 use log::debug;
 use serde_json::{Map, Value};
@@ -110,7 +111,7 @@ fn ends_a_whole_avro_block(bytes: &[u8]) -> bool {
         }
         None
     }
-    if !bytes.starts_with(b"Obj\x01") {
+    if !bytes.starts_with(AVRO_CONTAINER_MAGIC) {
         return false;
     }
     let mut pos = 4;
@@ -600,22 +601,44 @@ impl TimelineLoader {
         }
     }
 
-    /// Load instant metadata and return as a JSON string.
+    /// Load the contents of `instant`'s timeline file as a JSON string.
     ///
-    /// Layout Version 1 (before table version 8): Return raw JSON bytes
-    /// Layout Version 2 (v8+): Parse Avro and serialize to JSON
+    /// An inflight or completed commit, delta commit or replace commit is
+    /// decoded as commit metadata: layout 1 stores it as JSON and is returned
+    /// as is, layout 2 stores it as Avro. Every other instant file Java writes
+    /// as Avro (cleans, rollbacks, restores, and the plans of requested replace
+    /// commits and pending table services, on both layouts) carries its
+    /// writer's schema, so it is decoded through that schema rather than a
+    /// per-action struct, with every field it holds. A file with no contents,
+    /// which is what most requested and inflight instants are, gives an empty
+    /// string.
     pub(crate) async fn load_instant_metadata_as_json(&self, instant: &Instant) -> Result<String> {
         let bytes = self.read_instant_file(instant).await?;
-
+        if bytes.is_empty() {
+            return Ok(String::new());
+        }
+        // Requested commits hold no commit metadata: an empty file, or the
+        // requested-replace plan of a replace commit.
+        let is_commit_metadata = instant.state != State::Requested
+            && matches!(
+                instant.action,
+                Action::Commit | Action::DeltaCommit | Action::ReplaceCommit
+            );
         match self.layout {
             TimelineLayout::V1Active | TimelineLayout::V1Archived => {
-                // Layout 1: JSON format - return raw bytes as string
+                // JSON never starts with the Avro magic, so checking costs no
+                // commit file anything.
+                if bytes.starts_with(AVRO_CONTAINER_MAGIC) {
+                    return avro_container_to_json(instant, &bytes);
+                }
                 String::from_utf8(bytes.to_vec()).map_err(|e| {
                     CoreError::Timeline(format!("Failed to convert JSON bytes to string: {e}"))
                 })
             }
             TimelineLayout::V2Active | TimelineLayout::V2Archived => {
-                if instant.is_replacecommit() {
+                if !is_commit_metadata {
+                    avro_container_to_json(instant, &bytes)
+                } else if instant.is_replacecommit() {
                     let metadata = HoodieReplaceCommitMetadata::from_avro_bytes(&bytes)?;
                     serde_json::to_string(&metadata).map_err(|e| {
                         CoreError::Timeline(format!("Failed to serialize metadata to JSON: {e}"))
@@ -631,9 +654,127 @@ impl TimelineLoader {
     }
 }
 
+/// The first bytes of an Avro object container file.
+const AVRO_CONTAINER_MAGIC: &[u8] = b"Obj\x01";
+
+/// The first record of the Avro object container `bytes`, as JSON.
+///
+/// Java's `TimelineMetadataUtils.deserializeAvroMetadata` likewise reads one
+/// record and ignores any after it. Unions are written as their value, without
+/// the branch name, which is how Avro's own `GenericData.toString` renders them.
+/// A float that is not finite, which a plan's metrics can hold, is written as
+/// the string Java prints for it, since JSON has no such number.
+fn avro_container_to_json(instant: &Instant, bytes: &[u8]) -> Result<String> {
+    let file_name = instant.file_name();
+    let mut reader = apache_avro::Reader::new(bytes).map_err(|e| {
+        CoreError::Timeline(format!(
+            "Instant file {file_name} is not an Avro container: {e}"
+        ))
+    })?;
+    let value = reader
+        .next()
+        .ok_or_else(|| CoreError::Timeline(format!("Instant file {file_name} holds no record")))?
+        .map_err(|e| {
+            CoreError::Timeline(format!("Failed to read the record of {file_name}: {e}"))
+        })?;
+    let json = serde_json::Value::try_from(non_finite_floats_as_strings(value)).map_err(|e| {
+        CoreError::Timeline(format!(
+            "Failed to convert the record of {file_name} to JSON: {e}"
+        ))
+    })?;
+    serde_json::to_string(&json).map_err(|e| {
+        CoreError::Timeline(format!(
+            "Failed to serialize the record of {file_name}: {e}"
+        ))
+    })
+}
+
+/// `value` with each NaN or infinite float replaced by Java's name for it.
+fn non_finite_floats_as_strings(value: AvroValue) -> AvroValue {
+    fn java_name(value: f64) -> String {
+        match value {
+            v if v.is_nan() => "NaN".to_string(),
+            v if v > 0.0 => "Infinity".to_string(),
+            _ => "-Infinity".to_string(),
+        }
+    }
+    match value {
+        AvroValue::Float(v) if !v.is_finite() => AvroValue::String(java_name(f64::from(v))),
+        AvroValue::Double(v) if !v.is_finite() => AvroValue::String(java_name(v)),
+        AvroValue::Union(branch, inner) => {
+            AvroValue::Union(branch, Box::new(non_finite_floats_as_strings(*inner)))
+        }
+        AvroValue::Array(items) => AvroValue::Array(
+            items
+                .into_iter()
+                .map(non_finite_floats_as_strings)
+                .collect(),
+        ),
+        AvroValue::Map(entries) => AvroValue::Map(
+            entries
+                .into_iter()
+                .map(|(key, value)| (key, non_finite_floats_as_strings(value)))
+                .collect(),
+        ),
+        AvroValue::Record(fields) => AvroValue::Record(
+            fields
+                .into_iter()
+                .map(|(name, value)| (name, non_finite_floats_as_strings(value)))
+                .collect(),
+        ),
+        value => value,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A plan's metrics are doubles, and Java writes NaN and the infinities
+    /// there; JSON has no such number, so they are read as Java's names for
+    /// them rather than failing the whole instant.
+    #[test]
+    fn test_avro_container_to_json_writes_non_finite_floats_as_java_names() {
+        let schema = apache_avro::Schema::parse_str(
+            r#"{"type": "record", "name": "Plan", "fields": [
+                {"name": "metrics", "type": {"type": "map", "values": "double"}},
+                {"name": "ratio", "type": ["null", "float"]},
+                {"name": "size", "type": "double"}
+            ]}"#,
+        )
+        .unwrap();
+        let mut record = apache_avro::types::Record::new(&schema).unwrap();
+        record.put(
+            "metrics",
+            AvroValue::Map(HashMap::from([
+                ("nan".to_string(), AvroValue::Double(f64::NAN)),
+                ("up".to_string(), AvroValue::Double(f64::INFINITY)),
+                ("down".to_string(), AvroValue::Double(f64::NEG_INFINITY)),
+            ])),
+        );
+        record.put(
+            "ratio",
+            AvroValue::Union(1, Box::new(AvroValue::Float(f32::NAN))),
+        );
+        record.put("size", 1.5f64);
+        let mut writer = apache_avro::Writer::new(&schema, Vec::new());
+        writer.append(record).unwrap();
+        let bytes = writer.into_inner().unwrap();
+        let instant =
+            <Instant as std::str::FromStr>::from_str("20240101000000000.compaction.requested")
+                .unwrap();
+
+        let json: Value =
+            serde_json::from_str(&avro_container_to_json(&instant, &bytes).unwrap()).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "metrics": {"nan": "NaN", "up": "Infinity", "down": "-Infinity"},
+                "ratio": "NaN",
+                "size": 1.5
+            })
+        );
+    }
     use crate::config::HudiConfigs;
     use crate::config::table::HudiTableConfig;
     use std::collections::HashMap;
