@@ -288,7 +288,7 @@ mod v6_tables {
                 .timeline
                 .completed_commits
                 .iter()
-                .map(|i| i.timestamp.as_str())
+                .map(|i| i.requested_time.as_str())
                 .collect::<Vec<_>>();
             let latest_commit = commit_timestamps.last().unwrap();
             let records = hudi_table
@@ -454,7 +454,7 @@ mod v6_tables {
                     .timeline
                     .completed_commits
                     .iter()
-                    .map(|i| i.timestamp.as_str())
+                    .map(|i| i.requested_time.as_str())
                     .collect::<Vec<_>>();
                 let first_commit = commit_timestamps[0];
                 let records = hudi_table
@@ -503,7 +503,7 @@ mod v6_tables {
                 .timeline
                 .completed_commits
                 .iter()
-                .map(|i| i.timestamp.as_str())
+                .map(|i| i.requested_time.as_str())
                 .collect::<Vec<_>>();
             let first_commit = commit_timestamps[0];
             let records = hudi_table
@@ -551,7 +551,7 @@ mod v6_tables {
                 .timeline
                 .completed_commits
                 .iter()
-                .map(|i| i.timestamp.as_str())
+                .map(|i| i.requested_time.as_str())
                 .collect::<Vec<_>>();
             let first_commit = commit_timestamps[0];
             let records = hudi_table
@@ -745,7 +745,7 @@ mod v6_tables {
                     .timeline
                     .completed_commits
                     .iter()
-                    .map(|i| i.timestamp.as_str())
+                    .map(|i| i.requested_time.as_str())
                     .collect::<Vec<_>>();
                 assert_eq!(commit_timestamps.len(), 3);
                 let first_commit = commit_timestamps[0];
@@ -995,7 +995,7 @@ mod v8_tables {
                 .timeline
                 .completed_commits
                 .iter()
-                .map(|i| i.timestamp.as_str())
+                .map(|i| i.requested_time.as_str())
                 .collect::<Vec<_>>();
             let first_commit = commit_timestamps[0];
             let records = hudi_table
@@ -1570,7 +1570,7 @@ mod v9_tables {
             );
 
             let rows_before_overwrite =
-                read_txn_rows_as_of(&hudi_table, &commits[1].timestamp).await?;
+                read_txn_rows_as_of(&hudi_table, &commits[1].requested_time).await?;
             assert_eq!(
                 rows_before_overwrite,
                 vec![
@@ -1586,7 +1586,7 @@ mod v9_tables {
             );
 
             let rows_as_of_replace =
-                read_txn_rows_as_of(&hudi_table, &replace_commits[0].timestamp).await?;
+                read_txn_rows_as_of(&hudi_table, &replace_commits[0].requested_time).await?;
             assert_eq!(
                 rows_as_of_replace,
                 vec![
@@ -1614,7 +1614,7 @@ mod v9_tables {
             );
 
             let rows_as_of_first_commit =
-                read_txn_rows_as_of(&hudi_table, &deltacommits[0].timestamp).await?;
+                read_txn_rows_as_of(&hudi_table, &deltacommits[0].requested_time).await?;
             assert_eq!(
                 rows_as_of_first_commit,
                 vec![
@@ -1655,9 +1655,9 @@ mod v9_tables {
                 .completed_commits
                 .iter()
                 .map(|i| {
-                    i.completion_timestamp
+                    i.completion_time
                         .as_deref()
-                        .unwrap_or(i.timestamp.as_str())
+                        .unwrap_or(i.requested_time.as_str())
                 })
                 .collect::<Vec<_>>();
             assert_eq!(commit_timestamps.len(), 3);
@@ -1770,13 +1770,13 @@ mod v9_tables {
             // Completion times: an incremental window bounds those, not the
             // requested times a bound would otherwise be read from.
             let first_commit = deltacommits[0]
-                .completion_timestamp
+                .completion_time
                 .as_deref()
-                .unwrap_or(deltacommits[0].timestamp.as_str());
+                .unwrap_or(deltacommits[0].requested_time.as_str());
             let second_commit = deltacommits[1]
-                .completion_timestamp
+                .completion_time
                 .as_deref()
-                .unwrap_or(deltacommits[1].timestamp.as_str());
+                .unwrap_or(deltacommits[1].requested_time.as_str());
 
             let records = hudi_table
                 .read(
@@ -2081,8 +2081,8 @@ mod v9_tables {
             for &format in fixture.available_formats() {
                 let table = Table::new(&fixture.path(format)).await.unwrap();
                 let commits = &table.get_timeline().completed_commits;
-                assert_eq!(commits[0].timestamp, "00000000000001");
-                let bootstrapped = commits[0].completion_timestamp.clone().unwrap();
+                assert_eq!(commits[0].requested_time, "00000000000001");
+                let bootstrapped = commits[0].completion_time.clone().unwrap();
                 let us = || {
                     ReadOptions::new()
                         .with_filters([("region", "=", "us")])
@@ -2487,7 +2487,7 @@ mod streaming_queries {
             .get_completed_commits(false)
             .await?
             .first()
-            .map(|i| i.timestamp.to_string())
+            .map(|i| i.requested_time.to_string())
             .expect("table must have at least one commit");
         let options = ReadOptions::new().with_as_of_timestamp(&first_commit);
 
@@ -2820,7 +2820,7 @@ mod manual_reader_matches_table_read {
             .timeline
             .completed_commits
             .iter()
-            .map(|i| i.timestamp.as_str())
+            .map(|i| i.requested_time.as_str())
             .next()
             .expect("V6Trips8I1U should have at least one commit");
 
@@ -2862,8 +2862,8 @@ mod manual_reader_matches_table_read {
             .get_completed_deltacommits(false)
             .await?;
         assert!(deltacommits.len() >= 2);
-        let first_commit = &deltacommits[0].timestamp;
-        let second_commit = &deltacommits[1].timestamp;
+        let first_commit = &deltacommits[0].requested_time;
+        let second_commit = &deltacommits[1].requested_time;
 
         let options = ReadOptions::new()
             .with_query_type(QueryType::Incremental)
@@ -2905,7 +2905,7 @@ mod manual_reader_matches_table_read {
             .timeline
             .get_completed_deltacommits(false)
             .await?;
-        let first_commit = &deltacommits[0].timestamp;
+        let first_commit = &deltacommits[0].requested_time;
 
         let options = ReadOptions::new()
             .with_query_type(QueryType::Incremental)
@@ -2924,6 +2924,7 @@ mod manual_reader_matches_table_read {
     }
 }
 
+#[cfg(feature = "lance")]
 mod lance_tables {
     use super::*;
     use arrow_array::{Float64Array, Int32Array, Int64Array, StringArray};
@@ -4087,9 +4088,8 @@ mod hive_style_keygen_partition_pruning {
     }
 
     /// `output.dateformat` of `yyyy/MM/dd/HH` produces ONE hive prefix followed by nested
-    /// directories, i.e. `ts_str=2024/03/01/08`. The reader previously invented a column
-    /// name per format token and produced `year=2024/month=03/day=01/hour=08`, which no
-    /// writer emits.
+    /// directories, i.e. `ts_str=2024/03/01/08`: the declared field once, over the whole
+    /// formatted value, and no column name derived from the format tokens.
     #[tokio::test]
     async fn hour_granularity_keeps_one_hive_prefix_over_nested_directories() -> Result<()> {
         let base_url = SampleTable::V6TimebasedkeygenHivestyleHour.url_to_cow();
@@ -4213,7 +4213,9 @@ mod schema_on_read_evolution {
     async fn test_renamed_column_is_refused_when_planning_a_read() -> Result<()> {
         for base_url in SampleTable::V6SchemaOnReadRename.urls() {
             let hudi_table = Table::new(base_url.path()).await?;
-            let first_commit = hudi_table.timeline.completed_commits[0].timestamp.clone();
+            let first_commit = hudi_table.timeline.completed_commits[0]
+                .requested_time
+                .clone();
 
             assert_rename_refused(
                 hudi_table.get_file_slices(&ReadOptions::new()).await,
@@ -4344,7 +4346,7 @@ mod time_travel_over_cleaned_commits {
             .get_completed_commits(false)
             .await?
             .into_iter()
-            .map(|i| i.timestamp)
+            .map(|i| i.requested_time)
             .collect())
     }
 
