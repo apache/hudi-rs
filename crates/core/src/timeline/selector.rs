@@ -391,7 +391,7 @@ impl TimelineSelector {
 
         // Handle v8+ completed instant format: {requestedTimestamp}_{completionTimestamp}.{action}
         // Validate format based on timeline layout version and instant state
-        let (timestamp, completion_timestamp) = if let Some((requested_ts, completed_ts)) =
+        let (requested_time, completion_time) = if let Some((requested_ts, completed_ts)) =
             timestamp_part.split_once('_')
         {
             // Found underscore format - this should be a v8+ (layout 2) completed instant
@@ -423,7 +423,7 @@ impl TimelineSelector {
             (timestamp_part, None)
         };
 
-        let dt = Instant::parse_datetime(timestamp, &self.timezone)?;
+        let dt = Instant::parse_datetime(requested_time, &self.timezone)?;
         if let Some(start) = self.start_datetime
             && dt < start
         {
@@ -441,8 +441,8 @@ impl TimelineSelector {
         }
 
         Ok(Instant {
-            timestamp: timestamp.to_string(),
-            completion_timestamp,
+            requested_time: requested_time.to_string(),
+            completion_time,
             epoch_millis: dt.timestamp_millis(),
             action,
             state,
@@ -493,9 +493,9 @@ impl TimelineSelector {
                 // requested time keeps a malformed one in range-by-requested-time
                 // rather than dropping it silently.
                 let effective = instant
-                    .completion_timestamp
+                    .completion_time
                     .as_deref()
-                    .unwrap_or(instant.timestamp.as_str());
+                    .unwrap_or(instant.requested_time.as_str());
                 if let Some(start) = self.start_timestamp.as_deref()
                     && effective <= start
                 {
@@ -828,8 +828,8 @@ mod tests {
     async fn test_completion_time_range_admits_by_completion_not_request() {
         fn instant(requested: &str, completed: &str) -> Instant {
             Instant {
-                timestamp: requested.to_string(),
-                completion_timestamp: Some(completed.to_string()),
+                requested_time: requested.to_string(),
+                completion_time: Some(completed.to_string()),
                 action: Action::Commit,
                 state: State::Completed,
                 epoch_millis: Instant::parse_datetime(requested, "UTC")
@@ -865,11 +865,11 @@ mod tests {
             .select(&timeline)
             .unwrap()
             .into_iter()
-            .map(|i| i.timestamp)
+            .map(|i| i.requested_time)
             .collect();
         assert_eq!(
             selected,
-            vec![early.timestamp.clone()],
+            vec![early.requested_time.clone()],
             "the window admits the commit that COMPLETED inside it, and only that one"
         );
 
@@ -885,11 +885,11 @@ mod tests {
             .select(&timeline)
             .unwrap()
             .into_iter()
-            .map(|i| i.timestamp)
+            .map(|i| i.requested_time)
             .collect();
         assert_eq!(
             by_request,
-            vec![late.timestamp],
+            vec![late.requested_time],
             "requested-time bounds pick the other commit — which is the bug"
         );
     }
@@ -1019,7 +1019,10 @@ mod tests {
         let selector = create_test_active_completed_selector(None, None);
         let selected = selector.select(&timeline)?;
         assert_eq!(
-            selected.iter().map(|i| &i.timestamp).collect::<Vec<_>>(),
+            selected
+                .iter()
+                .map(|i| &i.requested_time)
+                .collect::<Vec<_>>(),
             &[
                 "20240103153000",
                 "20240103153010999",
@@ -1032,7 +1035,10 @@ mod tests {
         let selector = create_test_active_completed_selector(Some("20240103153000000"), None);
         let selected = selector.select(&timeline)?;
         assert_eq!(
-            selected.iter().map(|i| &i.timestamp).collect::<Vec<_>>(),
+            selected
+                .iter()
+                .map(|i| &i.requested_time)
+                .collect::<Vec<_>>(),
             &[
                 "20240103153010999",
                 "20240103153020999",
@@ -1044,7 +1050,10 @@ mod tests {
         let selector = create_test_active_completed_selector(None, Some("20240103153030999"));
         let selected = selector.select(&timeline)?;
         assert_eq!(
-            selected.iter().map(|i| &i.timestamp).collect::<Vec<_>>(),
+            selected
+                .iter()
+                .map(|i| &i.requested_time)
+                .collect::<Vec<_>>(),
             &[
                 "20240103153000",
                 "20240103153010999",
@@ -1060,7 +1069,10 @@ mod tests {
         );
         let selected = selector.select(&timeline)?;
         assert_eq!(
-            selected.iter().map(|i| &i.timestamp).collect::<Vec<_>>(),
+            selected
+                .iter()
+                .map(|i| &i.requested_time)
+                .collect::<Vec<_>>(),
             &["20240103153020999"]
         );
         Ok(())
