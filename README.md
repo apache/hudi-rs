@@ -66,7 +66,7 @@ bindings. It creates, writes, and reads Hudi tables from Rust and Python in a si
 | Writes            | Create, append, upsert, update, delete (by predicate, key, or key columns), overwrite, dynamic partition overwrite |
 | Table services    | Merge-on-read compaction (experimental: on demand, inline, or in the background), rollback of failed writes, timeline archival |
 | Metadata table    | File listings, column and partition stats, record-level index, kept up to date on every write and compacted as it grows (on by default) |
-| Base file formats | Parquet (read and write), Lance (read), HFile (metadata table)                                                  |
+| Base file formats | Parquet (read and write), Lance (read, `lance` feature), HFile (metadata table)                                 |
 | Variant columns   | Read, shredded or not, and append and upsert on version 9 tables; see the [reader spec](docs/reader-spec.md#variant-columns) and [writer spec](docs/writer-spec.md#variant-writes) |
 | Storage           | Local file system, Amazon S3, Azure Blob Storage, Google Cloud Storage                                          |
 | APIs              | Rust and Python (read and write); C++ and a C ABI (`hudi-ffi`) for file-slice reads                              |
@@ -184,12 +184,14 @@ under [Documentation](#documentation).
 
 - Python 3.10 or later. Wheels are published to PyPI.
 - Rust 1.95.0 or later.
-- The `hudi` crate carries two features: `datafusion` (off by default, see
-  [Apache DataFusion](#apache-datafusion)) and `spill-rocksdb` (on by default), the merge map's
+- The `hudi` crate carries three features: `datafusion` (off by default, see
+  [Apache DataFusion](#apache-datafusion)), `spill-rocksdb` (on by default), the merge map's
   on-disk tier, which a merge-on-read merge spills to when a file group's log records exceed
-  `hoodie.memory.merge.max.size`. RocksDB is built from source with `bindgen`, so it needs
-  `libclang` and a C++ toolchain; `default-features = false` drops it, and a merge that would have
-  spilled then fails instead.
+  `hoodie.memory.merge.max.size`, and `lance` (on by default), the Lance base file reader.
+  RocksDB is built from source with `bindgen`, so it needs `libclang` and a C++ toolchain;
+  `default-features = false` drops it, and a merge that would have spilled then fails instead.
+  Lance needs `protoc`; without the feature, reading a Lance base file fails with an error naming
+  it. A direct `hudi-core` dependency has `lance` off by default and must enable it to read Lance.
 
 ## Documentation
 
@@ -718,7 +720,7 @@ Create a Hudi table instance using its constructor or the `TableBuilder` API.
 
 All read APIs accept a `ReadOptions` (Rust) / `HudiReadOptions` (Python) value. It stores three fields — `filters`, `projection`, and `hudi_options` — and exposes chainable `with_*` builders for the rest. The available knobs:
 
-- `query_type` (`with_query_type`) — `Snapshot` (default) or `Incremental`. Drives dispatch in `read`, `read_stream`, and `get_file_slices`.
+- `query_type` (`with_query_type`) — `Snapshot` (default) or `Incremental`. Drives dispatch in `read`, `read_stream`, `get_file_slices`, and `get_file_slices_stream`.
 - `filters` — column filters as `(field, op, value)` tuples. The field can be any column (partition or data). Used for partition pruning, file-level stats pruning (copy-on-write and read-optimized reads), file-group selection through the record-level index for `=`/`IN` filters on the record key (latest snapshot, not read-optimized), predicate pushdown into the parquet reader, and row-level filtering.
 - `projection` — columns to return. Streaming pushes the projection down to the parquet reader; eager reads project after merging.
 - `batch_size` (`with_batch_size`) — rows per batch (streaming only; eager reads return one batch per file slice).
@@ -729,6 +731,7 @@ All read APIs accept a `ReadOptions` (Rust) / `HudiReadOptions` (Python) value. 
 | Stage           | API                                                              | Description                                                                                              |
 |-----------------|------------------------------------------------------------------|----------------------------------------------------------------------------------------------------------|
 | Query planning  | `get_file_slices(options)`                                       | Get the file slices the read targets, dispatched on `options.query_type`. To bucket for parallel reads, call `hudi::util::collection::split_into_chunks` on the result. |
+|                 | `get_file_slices_stream(options)` (Rust)                         | Stream targeted file slices as partition planning completes. Global order is unspecified. Storage-backed snapshots list root directories once, exclude metadata directories, and recursively stream the remaining subtrees with bounded in-flight partition listings. Discovery retains the root-directory list and unique emitted partition paths. Discovery visits every object in the data subtrees, so planning cost follows file count. Metadata-enabled plans and the incremental touched-file-group lookup are materialized eagerly. |
 |                 | `compute_table_stats(options)`                                   | Estimated `(num_rows, byte_size)` for scan planning, derived from the metadata table. Snapshot only. Returns `None` for incremental queries, and whenever the estimate cannot be computed (no metadata table, non-Parquet base files, footer sampling failure). |
 | Query execution | `create_file_group_reader_with_options(read_options, extra_storage_overrides)` | Create a file group reader with the table's configs. In Python both args are optional; in Rust `read_options` is an `Option` and `extra_storage_overrides` takes a (possibly empty) iterator. Timestamps are resolved automatically (e.g. `AsOfTimestamp` → `EndTimestamp`), so callers can pass the same options used for `get_file_slices`. |
 |                 | `read(options)` / `read_stream(options)`                         | Record-read APIs. Dispatch on `options.query_type`. `read_stream` errors on `Incremental` for now. Per-slice streaming lives on `FileGroupReader`. |
@@ -758,8 +761,8 @@ neither reader has one, the read fails rather than returning wrong rows; set
 `hoodie.read.file.group.reader.version=1` to read it the way it was read before, unless its base
 files are HFile, which version 1 cannot read.
 
-Base files are read from Parquet, Lance (`hoodie.table.base.file.format=lance`), and HFile (metadata
-tables only).
+Base files are read from Parquet, Lance (`hoodie.table.base.file.format=lance`, with the `lance`
+feature), and HFile (metadata tables only).
 
 ### File Group API
 

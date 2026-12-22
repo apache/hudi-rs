@@ -91,6 +91,13 @@ A test that needs the disk tier must be `#[cfg(feature = "spill-rocksdb")]`; the
 `--no-default-features` CI leg installs no libclang, so a change that reintroduces the native
 dependency fails to compile there rather than passing quietly.
 
+`lance` carries the Lance base file reader and its dependency stack (`protoc` included). It is
+**off by default in `hudi-core`** and on by default in `hudi-datafusion`, `hudi` and `hudi-ffi`,
+which forward it like `spill-rocksdb`; the Python wheel and the cxx bridge enable it explicitly.
+Without it, reading a Lance base file fails with an error naming the feature. A test that reads a
+Lance file must be `#[cfg(feature = "lance")]`, so run it with
+`cargo test -p hudi-core --features lance`.
+
 ### Dependencies
 
 Prefer stdlib or existing workspace dependencies before adding new crates. Keep `Cargo.lock`

@@ -1503,7 +1503,9 @@ mod tests {
     use datafusion::logical_expr::BinaryExpr;
     use datafusion::prelude::SessionContext;
     use hudi_test::QuickstartTripsTable;
-    use hudi_test::SampleTable::{V6Nonpartitioned, V6SimplekeygenNonhivestyle, V9LanceTxnsSimple};
+    #[cfg(feature = "lance")]
+    use hudi_test::SampleTable::V9LanceTxnsSimple;
+    use hudi_test::SampleTable::{V6Nonpartitioned, V6SimplekeygenNonhivestyle};
 
     use crate::HudiDataSource;
 
@@ -2982,6 +2984,7 @@ mod tests {
         assert_scan_filter(&filters, "id", ">", &["1"]);
     }
 
+    #[cfg(feature = "lance")]
     #[tokio::test]
     async fn test_scan_lance_keeps_partition_and_non_partition_filters_for_hudi_exec() {
         let hudi = HudiDataSource::new(V9LanceTxnsSimple.url_to_cow().as_str())
