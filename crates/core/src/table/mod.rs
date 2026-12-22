@@ -4186,10 +4186,7 @@ mod tests {
             left.partition_path
                 .cmp(&right.partition_path)
                 .then_with(|| left.file_id().cmp(right.file_id()))
-                .then_with(|| {
-                    left.creation_instant_time()
-                        .cmp(right.creation_instant_time())
-                })
+                .then_with(|| left.base_instant_time().cmp(right.base_instant_time()))
         };
         eager.sort_by(compare);
         streamed.sort_by(compare);
