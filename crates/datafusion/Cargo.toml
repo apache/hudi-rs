@@ -28,12 +28,14 @@ homepage.workspace = true
 repository.workspace = true
 
 [features]
-default = ["spill-rocksdb"]
+default = ["spill-rocksdb", "lance"]
 # Forwarded so a consumer reaching hudi-core through this crate can still drop
 # the merge map's on-disk tier. Taking hudi-core with its defaults here would
 # re-enable that tier through feature unification whatever the umbrella crate
 # asked for.
 spill-rocksdb = ["hudi-core/spill-rocksdb"]
+# Forwarded for the same reason: the Lance base file reader.
+lance = ["hudi-core/lance"]
 
 [dependencies]
 hudi-core = { version = "0.8.0-dev", path = "../core", default-features = false, features = [

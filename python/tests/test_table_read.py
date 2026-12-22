@@ -141,7 +141,7 @@ def test_table_apis_as_of_timestamp(v8_trips_table):
 
     timeline = table.get_timeline()
     all_commits = timeline.get_completed_commits()
-    first_commit = all_commits[0].timestamp
+    first_commit = all_commits[0].requested_time
 
     options_at_first = HudiReadOptions().with_as_of_timestamp(first_commit)
     all_slices = table.get_file_slices(options_at_first)
