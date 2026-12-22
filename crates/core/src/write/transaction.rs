@@ -226,11 +226,11 @@ fn staged_inflight_file<'a>(table: &Table, pending: &'a PendingInstant) -> Optio
 fn commit_state(table: &Table, files: &[FileMetadata], instant: &str) -> CommitState {
     for file in files {
         if let Ok(parsed) = file.name.parse::<Instant>()
-            && parsed.timestamp == instant
+            && parsed.requested_time == instant
             && is_staged_action(table, parsed.action.as_ref())
             && parsed.state == State::Completed
         {
-            return CommitState::Completed(parsed.completion_timestamp);
+            return CommitState::Completed(parsed.completion_time);
         }
     }
     timeline_listing(files)
@@ -630,7 +630,7 @@ async fn partition_to_replace_file_ids_at_commit(
     } else {
         options.partition_paths.iter().cloned().collect()
     };
-    let Some(timestamp) = table.timeline.get_latest_commit_timestamp_as_option() else {
+    let Some(timestamp) = table.timeline.get_latest_commit_time_as_option() else {
         return Ok(partitions.into_iter().map(|p| (p, Vec::new())).collect());
     };
     let view = table.timeline.create_view_as_of(timestamp).await?;
@@ -888,7 +888,7 @@ async fn ensure_no_replace_conflict(
                 )
                 && !(table.is_mor() && other.action == Action::Commit)
                 && other
-                    .completion_timestamp
+                    .completion_time
                     .as_deref()
                     .is_some_and(|completion| completion > instant)
         })
@@ -927,7 +927,7 @@ async fn ensure_no_replace_conflict(
                 "cannot commit {instant}: it conflicts with commit {}, which completed after it \
                  started and {how} file group '{file_id}' in partition '{partition}' that this \
                  commit replaces",
-                other.timestamp
+                other.requested_time
             )));
         }
     }
@@ -988,11 +988,11 @@ async fn committed_file_ids<'a>(
         .collect();
     let new: Vec<&Instant> = commits
         .iter()
-        .filter(|i| !cache.known.contains(&i.timestamp))
+        .filter(|i| !cache.known.contains(&i.requested_time))
         .collect();
     if cache.seen.iter().any(|earlier| !seen.contains(earlier))
         || completed.iter().any(|stamp| {
-            !cache.known.contains(stamp) && !commits.iter().any(|i| &i.timestamp == stamp)
+            !cache.known.contains(stamp) && !commits.iter().any(|i| &i.requested_time == stamp)
         })
     {
         cache.partitions.clear();
@@ -1003,7 +1003,7 @@ async fn committed_file_ids<'a>(
             .map(|other| async move {
                 let metadata = table.timeline.get_instant_metadata(other).await?;
                 let metadata = HoodieCommitMetadata::from_json_map(&metadata)?;
-                Ok::<_, CoreError>((other.timestamp.clone(), metadata))
+                Ok::<_, CoreError>((other.requested_time.clone(), metadata))
             })
             .collect();
         let read: Result<Vec<_>> = futures::stream::iter(reads)
@@ -1038,13 +1038,13 @@ async fn committed_file_ids<'a>(
             // A log-only file group has no base file, and its ID is as taken.
             let (file_id, instant) = if LogFile::is_log_file_name(&file.name) {
                 match file.name.parse::<LogFile>() {
-                    Ok(log) => (log.file_id, log.timestamp),
+                    Ok(log) => (log.file_id, log.delta_commit_time),
                     Err(_) => continue,
                 }
             } else if let Ok(base) = file.name.parse::<BaseFile>()
                 && !file.name.starts_with('.')
             {
-                (base.file_id, base.commit_timestamp)
+                (base.file_id, base.commit_time)
             } else {
                 continue;
             };
@@ -1134,10 +1134,10 @@ async fn latest_completed_base_files<'a>(
                 continue;
             };
             let group = (partition, file_id);
-            if committed.is_committed(&base.commit_timestamp)
+            if committed.is_committed(&base.commit_time)
                 && latest
                     .get(&group)
-                    .is_none_or(|current| current.commit_timestamp < base.commit_timestamp)
+                    .is_none_or(|current| current.commit_time < base.commit_time)
             {
                 latest.insert(group, base);
             }
@@ -1238,7 +1238,9 @@ struct MergedStatus<'a> {
 fn written_instant(path: &str) -> Option<String> {
     let name = path.rsplit_once('/').map_or(path, |(_, name)| name);
     if LogFile::is_log_file_name(name) {
-        name.parse::<LogFile>().ok().map(|log| log.timestamp)
+        name.parse::<LogFile>()
+            .ok()
+            .map(|log| log.delta_commit_time)
     } else {
         base_file_instant(path)
     }
@@ -1253,9 +1255,7 @@ fn is_log(stat: &HoodieWriteStat) -> bool {
 /// The instant a base file path or name carries.
 fn base_file_instant(path: &str) -> Option<String> {
     let name = path.rsplit_once('/').map_or(path, |(_, name)| name);
-    name.parse::<BaseFile>()
-        .ok()
-        .map(|base| base.commit_timestamp)
+    name.parse::<BaseFile>().ok().map(|base| base.commit_time)
 }
 
 /// [`merge_statuses`] for one more status of a group: it must be merged from

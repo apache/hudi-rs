@@ -4531,6 +4531,7 @@ mod file_group_reader_version_tests {
     /// end-to-end Lance test, which only compares the two versions' rows, would
     /// still pass. Asserting `None` here with the fixture's configuration loaded
     /// is what pins that this fixture reaches version 2 at all.
+    #[cfg(feature = "lance")]
     #[tokio::test]
     async fn test_version_two_admits_the_lance_fixtures_own_base_file() -> Result<()> {
         use std::fs::canonicalize;
@@ -4560,6 +4561,55 @@ mod file_group_reader_version_tests {
                 "base_file_only={base_file_only}: '{base_file}' must reach version 2, \
                  not fall back"
             );
+        }
+        Ok(())
+    }
+
+    /// Without the `lance` feature a Lance base file is refused by name, whether
+    /// the table config or only the file's extension names the format.
+    #[cfg(not(feature = "lance"))]
+    #[tokio::test]
+    async fn test_lance_base_file_without_lance_feature_returns_unsupported() -> Result<()> {
+        use std::fs::canonicalize;
+        use url::Url;
+
+        let refused = |err: &CoreError| {
+            err.to_string().contains("Unsupported base file format: lance (hudi-core was built without its `lance` feature")
+        };
+        let table_path = SampleTable::V9LanceNonpartitioned.path_to_cow_fresh();
+        let url = Url::from_file_path(canonicalize(&table_path).unwrap()).unwrap();
+        let base_file = first_base_file_with_extension(&table_path, "lance")
+            .expect("the Lance fixture must ship a .lance base file");
+
+        let Err(err) =
+            FileGroupReader::new_with_options(url.as_ref(), Vec::<(&str, &str)>::new()).await
+        else {
+            panic!("a reader for a LANCE table must not open without the feature");
+        };
+        assert!(refused(&err), "{err}");
+
+        // Stripping the format config leaves only the extension to name it.
+        let props_path = std::path::Path::new(&table_path).join(".hoodie/hoodie.properties");
+        let props = std::fs::read_to_string(&props_path).unwrap();
+        assert!(props.contains("hoodie.table.base.file.format=LANCE"));
+        let props_without_format = props
+            .lines()
+            .filter(|line| !line.starts_with("hoodie.table.base.file.format="))
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&props_path, props_without_format).unwrap();
+
+        for version in ["1", "2"] {
+            let reader = FileGroupReader::new_with_options(
+                url.as_ref(),
+                [(HudiReadConfig::FileGroupReaderVersion.as_ref(), version)],
+            )
+            .await?;
+            let err = reader
+                .read_file_slice_from_paths(&base_file, Vec::<&str>::new(), &ReadOptions::new())
+                .await
+                .expect_err("a Lance base file must not be read without the feature");
+            assert!(refused(&err), "reader version {version}: {err}");
         }
         Ok(())
     }
