@@ -889,11 +889,54 @@ mod tests {
 
     #[tokio::test]
     async fn test_timeline_v8_with_archived_enabled() {
+        let timeline =
+            create_test_timeline_with_archived_reads(SampleTable::V8Nonpartitioned.url_to_cow())
+                .await;
+
+        // When TimelineArchivedReadEnabled is true, archived loader should be created
+        assert!(timeline.active_loader.is_layout_two_active());
+        assert!(
+            timeline
+                .archived_loader
+                .as_ref()
+                .map(|l| l.is_layout_two_archived())
+                .unwrap_or(false)
+        );
+    }
+
+    /// An empty `hoodie.archivelog.folder` puts Java's archive logs in `.hoodie`
+    /// itself, next to the active timeline's instant files.
+    #[tokio::test]
+    async fn test_v6_archive_folder_at_meta_folder_returns_active_commits_once() {
+        let path = SampleTable::V6Nonpartitioned.path_to_cow_fresh();
+        let props_path = Path::new(&path).join(".hoodie/hoodie.properties");
+        let props = std::fs::read_to_string(&props_path).unwrap();
+        assert!(props.contains("hoodie.archivelog.folder=archived\n"));
+        std::fs::write(
+            &props_path,
+            props.replace(
+                "hoodie.archivelog.folder=archived\n",
+                "hoodie.archivelog.folder=\n",
+            ),
+        )
+        .unwrap();
+
+        let timeline =
+            create_test_timeline_with_archived_reads(Url::from_file_path(&path).unwrap()).await;
+        let selector = TimelineSelector::completed_commits_in_range(
+            timeline.hudi_configs.clone(),
+            Some("20240101000000000"),
+            Some("20250101000000000"),
+        )
+        .unwrap();
+        let instants = timeline.load_instants(&selector, false).await.unwrap();
+        let times: Vec<&str> = instants.iter().map(|i| i.requested_time.as_str()).collect();
+        assert_eq!(times, vec!["20240418173550988", "20240418173551906"]);
+    }
+
+    async fn create_test_timeline_with_archived_reads(base_url: Url) -> Timeline {
         use crate::config::internal::HudiInternalConfig::TimelineArchivedReadEnabled;
 
-        let base_url = SampleTable::V8Nonpartitioned.url_to_cow();
-
-        // Build initial configs with base path and archived read enabled
         let mut options_map = HashMap::new();
         options_map.insert(
             HudiTableConfig::BasePath.as_ref().to_string(),
@@ -920,20 +963,10 @@ mod tests {
         options_map.extend(table_properties);
         let hudi_configs = Arc::new(HudiConfigs::new(options_map));
 
-        let timeline = TimelineBuilder::new(hudi_configs, storage)
+        TimelineBuilder::new(hudi_configs, storage)
             .build()
             .await
-            .unwrap();
-
-        // When TimelineArchivedReadEnabled is true, archived loader should be created
-        assert!(timeline.active_loader.is_layout_two_active());
-        assert!(
-            timeline
-                .archived_loader
-                .as_ref()
-                .map(|l| l.is_layout_two_archived())
-                .unwrap_or(false)
-        );
+            .unwrap()
     }
 
     async fn create_test_timeline(base_url: Url) -> Timeline {
