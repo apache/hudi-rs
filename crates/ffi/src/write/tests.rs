@@ -358,7 +358,7 @@ fn extra_metadata(base: &str, instant: &str) -> serde_json::Value {
         let completed = timeline
             .completed_commits
             .iter()
-            .find(|i| i.timestamp == instant)
+            .find(|i| i.requested_time == instant)
             .unwrap();
         let json = timeline
             .get_instant_metadata_in_json(completed)
