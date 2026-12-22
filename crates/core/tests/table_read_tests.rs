@@ -363,6 +363,37 @@ async fn v6_archived_commits_leave_versions_uncounted() -> Result<()> {
     Ok(())
 }
 
+/// Java creates a version-9 table's `.hoodie/timeline/history` with the table,
+/// and an object store can list the folder's marker object as a file named
+/// `history`. Only LSM timeline files mean commits were archived, so versions
+/// stay counted and read.
+#[tokio::test]
+async fn v9_history_folder_without_lsm_files_leaves_versions_counted() -> Result<()> {
+    let path = SampleTable::V9TxnsSimpleOverwrite.path_to_cow_fresh();
+    let history_dir = std::path::Path::new(&path).join(".hoodie/timeline/history");
+    std::fs::create_dir_all(&history_dir).unwrap();
+    std::fs::write(history_dir.join("history"), b"").unwrap();
+
+    let table = Table::new(&path).await?;
+    let history = table.get_history(None).await?;
+    let versions: Vec<Option<usize>> = history.iter().map(|entry| entry.version).collect();
+    assert_eq!(versions, vec![Some(2), Some(1), Some(0)]);
+    for entry in &history {
+        let by_version = table
+            .read(&ReadOptions::new().with_as_of_version(entry.version.unwrap()))
+            .await?;
+        let by_time = table
+            .read(&ReadOptions::new().with_as_of_timestamp(&entry.requested_time))
+            .await?;
+        assert!(!by_version.is_empty());
+        assert_eq!(
+            sorted_keys_and_commit_times(&by_version),
+            sorted_keys_and_commit_times(&by_time)
+        );
+    }
+    Ok(())
+}
+
 /// Two commits that completed in the same millisecond take consecutive
 /// versions in requested order, and the earlier of those versions leaves the
 /// later commit out even though both completed at its completion time.
