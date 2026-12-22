@@ -71,7 +71,7 @@ def newest_data_write(base_uri):
         writes = timeline.get_completed_deltacommits()
     else:
         writes = timeline.get_completed_commits()
-    return max((instant.timestamp for instant in writes), default=None)  # None on a new table
+    return max((instant.requested_time for instant in writes), default=None)  # None on a new table
 
 rows = pa.table({"uuid": ["a"]})
 before = newest_data_write(table.base_url)
