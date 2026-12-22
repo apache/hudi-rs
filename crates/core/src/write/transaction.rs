@@ -153,11 +153,11 @@ fn is_inflight_commit(pending: &PendingInstant) -> bool {
 fn commit_state(files: &[FileMetadata], instant: &str) -> CommitState {
     for file in files {
         if let Ok(parsed) = file.name.parse::<Instant>()
-            && parsed.timestamp == instant
+            && parsed.requested_time == instant
             && parsed.action == Action::Commit
             && parsed.state == State::Completed
         {
-            return CommitState::Completed(parsed.completion_timestamp);
+            return CommitState::Completed(parsed.completion_time);
         }
     }
     if timeline_listing(files)
@@ -501,11 +501,11 @@ async fn committed_file_ids<'a>(
         .collect();
     let new: Vec<&Instant> = commits
         .iter()
-        .filter(|i| !cache.known.contains(&i.timestamp))
+        .filter(|i| !cache.known.contains(&i.requested_time))
         .collect();
     if cache.seen.iter().any(|earlier| !seen.contains(earlier))
         || completed.iter().any(|stamp| {
-            !cache.known.contains(stamp) && !commits.iter().any(|i| &i.timestamp == stamp)
+            !cache.known.contains(stamp) && !commits.iter().any(|i| &i.requested_time == stamp)
         })
     {
         cache.partitions.clear();
@@ -516,7 +516,7 @@ async fn committed_file_ids<'a>(
             .map(|other| async move {
                 let metadata = table.timeline.get_instant_metadata(other).await?;
                 let metadata = HoodieCommitMetadata::from_json_map(&metadata)?;
-                Ok::<_, CoreError>((other.timestamp.clone(), metadata))
+                Ok::<_, CoreError>((other.requested_time.clone(), metadata))
             })
             .collect();
         let read: Result<Vec<_>> = futures::stream::iter(reads)
@@ -550,9 +550,9 @@ async fn committed_file_ids<'a>(
         for file in storage.list_files(Some(partition)).await? {
             if let Ok(base) = file.name.parse::<BaseFile>()
                 && !file.name.starts_with('.')
-                && committed.is_committed(&base.commit_timestamp)
+                && committed.is_committed(&base.commit_time)
             {
-                keep_latest(&mut ids, base.file_id, &base.commit_timestamp);
+                keep_latest(&mut ids, base.file_id, &base.commit_time);
             }
         }
         cache.partitions.insert(partition.to_string(), ids);
@@ -637,10 +637,10 @@ async fn latest_completed_base_files<'a>(
                 continue;
             };
             let group = (partition, file_id);
-            if committed.is_committed(&base.commit_timestamp)
+            if committed.is_committed(&base.commit_time)
                 && latest
                     .get(&group)
-                    .is_none_or(|current| current.commit_timestamp < base.commit_timestamp)
+                    .is_none_or(|current| current.commit_time < base.commit_time)
             {
                 latest.insert(group, base);
             }
@@ -727,9 +727,7 @@ fn merge_statuses(instant: &str, statuses: &[WriteStatus]) -> Result<Vec<HoodieW
 /// The instant a base file path or name carries.
 fn base_file_instant(path: &str) -> Option<String> {
     let name = path.rsplit_once('/').map_or(path, |(_, name)| name);
-    name.parse::<BaseFile>()
-        .ok()
-        .map(|base| base.commit_timestamp)
+    name.parse::<BaseFile>().ok().map(|base| base.commit_time)
 }
 
 /// [`merge_statuses`] for one more status of a group: it must be merged from

@@ -50,7 +50,7 @@ mod proto;
 mod reader;
 mod record;
 pub(crate) mod record_key;
-mod trailer;
+pub(crate) mod trailer;
 mod writer;
 
 pub use block::BlockIndexEntry;
