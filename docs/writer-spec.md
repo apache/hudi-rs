@@ -221,7 +221,9 @@ through `Table`, following Java's write client:
    are listed, except for `INSERT_OVERWRITE_TABLE`. Every such partition
    keeps an entry when it has no file group, as in Java. On a copy-on-write
    table, a file group that a commit completed after the instant was
-   requested created (its write stat's `prevCommit` is `null`) is left out:
+   requested created (its write stat's `prevCommit` is `null`, or that
+   commit itself with no `prevBaseFile` when it merged into the group again)
+   is left out:
    the overwrite did not read it, and it survives, as when Java lists the
    partition before that commit completes. A replacecommit's new file
    groups, the output of another overwrite or a clustering, stay in and

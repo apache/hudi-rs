@@ -2288,7 +2288,8 @@ async fn test_commit_replace_operations_unpartitioned() {
 /// requested before or after it: a merge into a file group it replaces, or
 /// another overwrite of its partition, is refused, leaving it inflight with
 /// nothing on the metadata table; a file group a plain commit created in a
-/// replaced partition is not replaced and survives; and one in another
+/// replaced partition, in one flush or merged into again in the same
+/// instant, is not replaced and survives; and one in another
 /// partition does not conflict. Once committed, a time-travel read before
 /// the replacecommit returns the rows it replaced, an incremental read from
 /// it the rows it and that commit wrote, and one ending when that commit
@@ -2296,7 +2297,14 @@ async fn test_commit_replace_operations_unpartitioned() {
 #[tokio::test]
 async fn test_commit_replace_with_concurrent_commit() {
     for requested in ["before", "after"] {
-        for later_write in ["other partition", "merge", "new file group", "overwrite"] {
+        let writes = [
+            "other partition",
+            "merge",
+            "new file group",
+            "create then merge",
+            "overwrite",
+        ];
+        for later_write in writes {
             let ctx = format!("later commit requested {requested}, writes {later_write}");
             let dir = tempfile::tempdir().unwrap();
             let mut table = create_table(dir.path(), true).await;
@@ -2319,15 +2327,22 @@ async fn test_commit_replace_with_concurrent_commit() {
             }
             let (later, overwrite) = (started[0].clone(), started[1].clone());
             let staged = stage(&table, &overwrite, "sf", "group-9", &[("z", 26)]).await;
-            let status = match later_write {
-                "merge" => merge(&table, &later, "sf", &base, &[("a", 100)]).await,
+            let statuses = match later_write {
+                "merge" => vec![merge(&table, &later, "sf", &base, &[("a", 100)]).await],
                 "new file group" | "overwrite" => {
-                    stage(&table, &later, "sf", "group-1", &[("c", 3)]).await
+                    vec![stage(&table, &later, "sf", "group-1", &[("c", 3)]).await]
                 }
-                _ => stage(&table, &later, "nyc", "group-1", &[("c", 3)]).await,
+                // The merged status keeps this flush's previous commit, the
+                // later instant itself.
+                "create then merge" => {
+                    let created = stage(&table, &later, "sf", "group-1", &[("c", 0)]).await;
+                    let merged = merge(&table, &later, "sf", &path(&created), &[("c", 3)]).await;
+                    vec![created, merged]
+                }
+                _ => vec![stage(&table, &later, "nyc", "group-1", &[("c", 3)]).await],
             };
             table
-                .commit(&later, vec![status], &schema(), &CommitOptions::new())
+                .commit(&later, statuses, &schema(), &CommitOptions::new())
                 .await
                 .unwrap();
             let before = rows(dir.path()).await;

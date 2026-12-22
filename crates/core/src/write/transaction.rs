@@ -618,7 +618,7 @@ async fn partition_to_replace_file_ids_at_commit(
         for (partition, stat) in HoodieCommitMetadata::from_json_map(&metadata)?.iter_write_stats()
         {
             if let Some(file_id) = &stat.file_id
-                && creates_file_group(stat)
+                && creates_file_group(stat, &other.requested_time)
             {
                 created.insert((partition.clone(), file_id.clone()));
             }
@@ -630,10 +630,18 @@ async fn partition_to_replace_file_ids_at_commit(
     Ok(replaced)
 }
 
-/// Whether `stat` of a copy-on-write commit is the first write of its file
-/// group: Java records the previous commit of a new file group as `"null"`.
-fn creates_file_group(stat: &HoodieWriteStat) -> bool {
-    matches!(stat.prev_commit.as_deref(), None | Some("null"))
+/// Whether `stat` of the copy-on-write commit `instant` is the first write
+/// of its file group: Java records the previous commit of a new file group as
+/// `"null"`. A group the commit created and then merged into again records
+/// `instant` itself, with no previous base file, as [`merge_stat`] keeps the
+/// last flush's previous commit and the first flush's previous base file.
+fn creates_file_group(stat: &HoodieWriteStat, instant: &str) -> bool {
+    match stat.prev_commit.as_deref() {
+        None | Some("null") => true,
+        Some(previous) => {
+            previous == instant && stat.prev_base_file.as_deref().is_none_or(str::is_empty)
+        }
+    }
 }
 
 async fn list_partition_to_replace_file_ids(
