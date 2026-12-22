@@ -96,11 +96,7 @@ pub(super) async fn validate_write_input(
             )));
         }
     }
-    if table
-        .timeline
-        .get_latest_commit_timestamp_as_option()
-        .is_some()
-    {
+    if table.timeline.get_latest_commit_time_as_option().is_some() {
         let table_schema = std::sync::Arc::new(table.get_schema().await?);
         return crate::write::widen_to_table_nullability(batches, &table_schema)?
             .into_iter()

@@ -19,7 +19,7 @@
 //! HFile block parsing and handling.
 
 use crate::hfile::block_type::{HFileBlockType, MAGIC_LENGTH};
-use crate::hfile::compression::CompressionCodec;
+use crate::hfile::compression::{CompressionCodec, inflated_capacity};
 use crate::hfile::error::{HFileError, Result};
 use crate::hfile::key::{KEY_VALUE_HEADER_SIZE, Key, KeyValue, key_content};
 
@@ -66,6 +66,33 @@ pub struct BlockHeader {
     pub on_disk_data_size_with_header: usize,
 }
 
+/// `len` bytes of `data` from `offset`, or an error when `data` ends before them.
+pub(crate) fn bytes_at(data: &[u8], offset: usize, len: usize) -> Result<&[u8]> {
+    offset
+        .checked_add(len)
+        .and_then(|end| data.get(offset..end))
+        .ok_or_else(|| {
+            HFileError::InvalidFormat(format!(
+                "{len} bytes at offset {offset} run past the end of {} bytes",
+                data.len()
+            ))
+        })
+}
+
+/// The `N` bytes of `data` at `offset`, for reading a fixed-size number.
+pub(crate) fn array_at<const N: usize>(data: &[u8], offset: usize) -> Result<[u8; N]> {
+    let mut bytes = [0u8; N];
+    bytes.copy_from_slice(bytes_at(data, offset, N)?);
+    Ok(bytes)
+}
+
+/// The size stored as an `i32` at `offset`, which cannot be negative.
+fn size_at(data: &[u8], offset: usize) -> Result<usize> {
+    let size = i32::from_be_bytes(array_at(data, offset)?);
+    usize::try_from(size)
+        .map_err(|_| HFileError::InvalidFormat(format!("HFile block has a negative size: {size}")))
+}
+
 impl BlockHeader {
     /// Parse a block header from bytes.
     pub fn parse(bytes: &[u8]) -> Result<Self> {
@@ -79,11 +106,9 @@ impl BlockHeader {
 
         let block_type = HFileBlockType::from_magic(bytes)?;
 
-        let on_disk_size_without_header =
-            i32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+        let on_disk_size_without_header = size_at(bytes, 8)?;
 
-        let uncompressed_size_without_header =
-            i32::from_be_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]) as usize;
+        let uncompressed_size_without_header = size_at(bytes, 12)?;
 
         let prev_block_offset = i64::from_be_bytes([
             bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22], bytes[23],
@@ -94,8 +119,7 @@ impl BlockHeader {
         let bytes_per_checksum =
             i32::from_be_bytes([bytes[25], bytes[26], bytes[27], bytes[28]]) as usize;
 
-        let on_disk_data_size_with_header =
-            i32::from_be_bytes([bytes[29], bytes[30], bytes[31], bytes[32]]) as usize;
+        let on_disk_data_size_with_header = size_at(bytes, 29)?;
 
         Ok(Self {
             block_type,
@@ -110,7 +134,7 @@ impl BlockHeader {
 
     /// Returns the total on-disk size including header.
     pub fn on_disk_size_with_header(&self) -> usize {
-        BLOCK_HEADER_SIZE + self.on_disk_size_without_header
+        BLOCK_HEADER_SIZE.saturating_add(self.on_disk_size_without_header)
     }
 }
 
@@ -134,9 +158,22 @@ impl HFileBlock {
         // For uncompressed blocks, on_disk_size == uncompressed_size
         // For compressed blocks, we need to decompress
         let data = if codec == CompressionCodec::None {
-            bytes[data_start..data_start + header.uncompressed_size_without_header].to_vec()
+            let stored_size = data_end.checked_sub(data_start);
+            if stored_size != Some(header.uncompressed_size_without_header) {
+                return Err(HFileError::InvalidFormat(format!(
+                    "Uncompressed HFile block says it holds {} bytes but stores data up to \
+                     offset {data_end}",
+                    header.uncompressed_size_without_header
+                )));
+            }
+            bytes_at(bytes, data_start, header.uncompressed_size_without_header)?.to_vec()
         } else {
-            let compressed_data = &bytes[data_start..data_end];
+            let compressed_data = bytes.get(data_start..data_end).ok_or_else(|| {
+                HFileError::InvalidFormat(format!(
+                    "HFile block of {} bytes does not hold data up to offset {data_end}",
+                    bytes.len()
+                ))
+            })?;
             codec.decompress(compressed_data, header.uncompressed_size_without_header)?
         };
 
@@ -203,13 +240,32 @@ pub struct DataBlock {
 }
 
 impl DataBlock {
-    /// Create a data block from an HFileBlock.
-    pub fn from_block(block: HFileBlock) -> Self {
+    /// Create a data block from an HFileBlock. One without entries is an error, as
+    /// writers index only the blocks that hold entries.
+    pub fn from_block(block: HFileBlock) -> Result<Self> {
+        if block.data.is_empty() {
+            return Err(empty_data_block());
+        }
         let content_end = block.data.len();
-        Self {
+        Ok(Self {
             data: block.data,
             content_end,
+        })
+    }
+
+    /// The block itself, after checking that its entries fill it exactly.
+    ///
+    /// [`Self::read_key_value`] and [`Self::iter`] take the lengths an entry
+    /// declares as they are, so a block from a damaged file must be checked first.
+    pub fn checked(self) -> Result<Self> {
+        let mut entries = self.entries();
+        for entry in entries.by_ref() {
+            entry?;
         }
+        if entries.offset != self.content_end {
+            return Err(truncated_entry(entries.offset));
+        }
+        Ok(self)
     }
 
     /// Read a key-value at the given offset within the data block.
@@ -363,6 +419,10 @@ fn entry_bounds(data: &[u8], offset: usize) -> Result<Option<(usize, usize, usiz
     Ok((end.saturating_add(1) <= data.len()).then_some((key_start, value_start, end)))
 }
 
+fn empty_data_block() -> HFileError {
+    HFileError::InvalidFormat("HFile data block is empty".to_string())
+}
+
 fn truncated_entry(offset: usize) -> HFileError {
     HFileError::InvalidFormat(format!(
         "HFile data block entry at offset {offset} runs past the block"
@@ -406,7 +466,10 @@ impl<'a> InflatingEntries<'a> {
             })?;
         Ok(Self {
             decoder: flate2::read::GzDecoder::new(compressed),
-            data: Vec::with_capacity(header.uncompressed_size_without_header),
+            data: Vec::with_capacity(inflated_capacity(
+                header.uncompressed_size_without_header,
+                compressed.len(),
+            )),
             offset: 0,
             exhausted: false,
         })
@@ -454,7 +517,9 @@ impl EntryWalk for InflatingEntries<'_> {
                 break bounds;
             }
             if !self.inflate_step()? {
-                return if self.offset + KEY_VALUE_HEADER_SIZE > self.data.len() {
+                return if self.data.is_empty() {
+                    Err(empty_data_block())
+                } else if self.offset + KEY_VALUE_HEADER_SIZE > self.data.len() {
                     Ok(None)
                 } else {
                     Err(truncated_entry(self.offset))
@@ -730,18 +795,42 @@ mod tests {
         header_bytes.extend_from_slice(&(-1i64).to_be_bytes()); // prev_block_offset
         header_bytes.push(1); // checksum_type
         header_bytes.extend_from_slice(&16384i32.to_be_bytes()); // bytes_per_checksum
-        header_bytes.extend_from_slice(&133i32.to_be_bytes()); // on_disk_data_size
+        header_bytes.extend_from_slice(&83i32.to_be_bytes()); // on_disk_data_size
 
         // Add data after header
         header_bytes.extend_from_slice(&[0u8; 50]); // 50 bytes of data
 
         let block = HFileBlock::parse(&header_bytes, CompressionCodec::None).unwrap();
-        let data_block = DataBlock::from_block(block);
+        let data_block = DataBlock::from_block(block).unwrap();
 
         assert!(data_block.is_valid_offset(0));
         assert!(data_block.is_valid_offset(49));
         assert!(!data_block.is_valid_offset(50));
         assert!(!data_block.is_valid_offset(100));
+    }
+
+    /// An uncompressed block whose size disagrees with the data it stores is an
+    /// error, even when the shorter size ends on an entry boundary.
+    #[test]
+    fn test_uncompressed_block_size_must_match_its_stored_data() {
+        for (uncompressed_size, on_disk_data_size) in [(40i32, 83i32), (50, 73), (50, 20)] {
+            let mut bytes = vec![];
+            bytes.extend_from_slice(b"DATABLK*");
+            bytes.extend_from_slice(&100i32.to_be_bytes());
+            bytes.extend_from_slice(&uncompressed_size.to_be_bytes());
+            bytes.extend_from_slice(&(-1i64).to_be_bytes());
+            bytes.push(1);
+            bytes.extend_from_slice(&16384i32.to_be_bytes());
+            bytes.extend_from_slice(&on_disk_data_size.to_be_bytes());
+            bytes.extend_from_slice(&[0u8; 50]);
+
+            let err =
+                HFileBlock::parse(&bytes, CompressionCodec::None).expect_err("the sizes disagree");
+            assert!(
+                err.to_string().contains("says it holds"),
+                "{uncompressed_size}/{on_disk_data_size}: {err}"
+            );
+        }
     }
 
     /// A block as the writer lays one out, less the checksums the inflating
@@ -800,6 +889,14 @@ mod tests {
             assert_eq!(walk.inflated_len(), payload.len());
             assert_eq!(walk.next_entry().unwrap(), None);
         }
+    }
+
+    #[test]
+    fn test_inflating_entries_reject_an_empty_block() {
+        let bytes = gzip_data_block(&[]);
+        let mut walk = InflatingEntries::new(&bytes).unwrap();
+        let err = walk.next_entry().unwrap_err();
+        assert!(err.to_string().contains("is empty"), "{err}");
     }
 
     /// Only a whole data block can be walked.
