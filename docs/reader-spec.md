@@ -229,6 +229,7 @@ Available pairs: `with_hudi_option` / `with_hudi_options`, `with_storage_option`
 | `FileSlice::file_id()` / `base_instant_time()` / `has_log_file()`                                             | Slice identity / version / MOR-with-deltas flag.       |
 | `FileSlice::base_file_relative_path()` / `log_file_relative_path(&LogFile)`                                   | Paths relative to the table base URI.                  |
 | `FileSlice::total_size_bytes()`                                                                                | Sum of base + log file on-disk sizes. Missing metadata contributes 0. |
+| `FileSlice::from_file_names(partition_path, base_file_name, log_file_names)`                                  | Rebuild a slice from its file names; an empty base file name gives a log-only slice. |
 
 `FileSlice` uses the base file's `num_records` as the record count for the slice. Log file records are not counted separately because they merge into the base file record batch during reads — the base file count represents the materialized output. This applies to both snapshot and incremental stats. `total_size_bytes()` includes log file on-disk sizes since they contribute to I/O cost. A file slice without a base file (log-only group) is readable under file group reader version 2 (the default); having no base file, it contributes no base-file record count and only log sizes to `total_size_bytes()`.
 
@@ -325,7 +326,7 @@ A single-use iterator returned by streaming APIs. `for batch in stream:` or `nex
 | `HudiTimeline.get_latest_avro_schema()` / `get_latest_schema()`                                  | `str` / `pyarrow.Schema`                               |
 | `HudiInstant` properties: `requested_time`, `completion_time`, `action`, `state`, `epoch_millis` | read-only                                              |
 | `HudiFileSlice` attributes: `file_id`, `partition_path`, `base_instant_time`, `base_file_name`, `base_file_size`, `base_file_byte_size`, `log_file_names`, `log_file_sizes`, `num_records` | read-only |
-| `HudiFileSlice.base_file_relative_path()` / `log_files_relative_paths()`                         | `str` / `List[str]`                                    |
+| `HudiFileSlice.base_file_relative_path()` / `log_files_relative_paths()`                         | `str` (empty with no base file) / `List[str]`          |
 | `HudiFileSlice.total_size_bytes()` / `has_log_files()`                                           | `int` / `bool`                                         |
 
 ## 6. Caller expectations

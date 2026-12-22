@@ -590,6 +590,20 @@ impl Timeline {
         self.get_latest_commit_time()
     }
 
+    /// Get the greatest completion time across the completed commits of the [Timeline].
+    ///
+    /// Used as the exclusive start of an incremental read, it admits only commits that
+    /// complete later. On timeline layout v1, which records no completion times, returns
+    /// the latest requested time, which is what incremental reads bound there.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::TimelineNoCommit`] when the timeline has no completed commit.
+    pub fn get_latest_completion_time(&self) -> Result<String> {
+        self.get_latest_completion_time_as_option()
+            .map_or_else(|| Err(CoreError::TimelineNoCommit), |t| Ok(t.to_string()))
+    }
+
     /// Create a [TimelineView] as of the given timestamp.
     pub async fn create_view_as_of(&self, timestamp: &str) -> Result<TimelineView> {
         let excludes = self.get_replaced_file_groups_as_of(timestamp).await?;
@@ -1407,6 +1421,45 @@ mod tests {
                 .map(|instant| instant.requested_time.as_str())
                 .collect();
             assert_eq!(requested, kept);
+        }
+    }
+
+    /// The latest completion time is the maximum over completion times, not the completion
+    /// time of the latest-requested commit; layout v1 falls back to the requested time.
+    #[tokio::test]
+    async fn test_get_latest_completion_time_takes_max_completion() {
+        for (base_url, file_names, expected) in [
+            (
+                SampleTable::V8Nonpartitioned.url_to_cow(),
+                [
+                    "20240101000001000_20240101000002000.commit",
+                    "20240101000003000_20240101000009000.commit",
+                    "20240101000004000_20240101000005000.commit",
+                ],
+                "20240101000009000",
+            ),
+            (
+                SampleTable::V6Nonpartitioned.url_to_cow(),
+                [
+                    "20240101000001000.commit",
+                    "20240101000003000.commit",
+                    "20240101000006000.commit",
+                ],
+                "20240101000006000",
+            ),
+        ] {
+            let mut timeline = create_test_timeline(base_url).await;
+            timeline.completed_commits = file_names
+                .iter()
+                .map(|name| Instant::from_str(name).unwrap())
+                .collect();
+            assert_eq!(timeline.get_latest_completion_time().unwrap(), expected);
+
+            timeline.completed_commits.clear();
+            assert!(matches!(
+                timeline.get_latest_completion_time(),
+                Err(CoreError::TimelineNoCommit)
+            ));
         }
     }
 
