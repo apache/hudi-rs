@@ -134,7 +134,9 @@ where
 ///
 /// [`StorageError`] also carries Arrow, Parquet and column errors from decoding a file,
 /// and an object a conditional write found already present; those are not storage
-/// failures and keep the base class.
+/// failures and keep the base class. So does `Creation`: it reports an HFile or Lance
+/// file that failed to open or decode, whatever the cause, and a base URI or storage
+/// option no object store can be built from.
 fn core_error_to_py_err(err: CoreError) -> PyErr {
     let message = err.to_string();
     match err {
@@ -146,8 +148,7 @@ fn core_error_to_py_err(err: CoreError) -> PyErr {
         CoreError::Storage(
             StorageError::ObjectStoreError(_)
             | StorageError::ObjectStorePathError(_)
-            | StorageError::ReaderError(_)
-            | StorageError::Creation(_),
+            | StorageError::ReaderError(_),
         ) => HudiStorageError::new_err(message),
         _ => HudiCoreError::new_err(message),
     }

@@ -17,8 +17,10 @@
 
 """Each common failure raises its own HudiCoreError subclass."""
 
+import shutil
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import pyarrow as pa
 import pytest
@@ -26,6 +28,7 @@ import pytest
 import hudi
 from hudi import (
     HudiCoreError,
+    HudiFileGroupReader,
     HudiInvalidConfigError,
     HudiReadOptions,
     HudiSchemaMismatchError,
@@ -92,6 +95,25 @@ def test_filter_value_of_another_type_is_not_a_storage_error(tmp_path):
     with pytest.raises(HudiCoreError, match="Unable to cast") as raised:
         table.read(HudiReadOptions(filters=[("v", "=", "abc")]))
     assert not isinstance(raised.value, HudiStorageError)
+
+
+def test_damaged_or_missing_data_file_is_not_a_storage_error(tmp_path):
+    fixture = (
+        Path(__file__).resolve().parents[2] / "crates/test/data/hfile_base_file_table"
+    )
+    hfile_table = shutil.copytree(fixture, tmp_path / "hfile")
+    base_file = next(hfile_table.glob("*.hfile"))
+    with base_file.open("r+b") as f:
+        f.write(b"\xff" * 8)  # the first data block's magic
+    with pytest.raises(HudiCoreError, match="HFile data blocks") as damaged:
+        HudiFileGroupReader(str(hfile_table)).read_file_slice_from_paths(
+            base_file.name, []
+        )
+    new_table(tmp_path)
+    next((tmp_path / "cow").glob("*.parquet")).unlink()
+    with pytest.raises(HudiCoreError, match="NotFound") as missing:
+        HudiTable(str(tmp_path / "cow")).read()
+    assert type(damaged.value) is type(missing.value) is HudiCoreError
 
 
 def test_partial_upsert_on_merge_on_read_raises_unsupported(tmp_path):
