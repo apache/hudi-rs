@@ -37,6 +37,7 @@ use crate::storage::Storage;
 use crate::timeline::util::parse_timeline_format;
 use crate::write::file::max_parquet_file_size;
 use crate::write::keygen::relative_data_path;
+use crate::write::markers::MarkerIoType;
 use crate::write::rewrite::validate::{event_time_ordering_fields, validate_merge_options};
 
 /// Configures a write handle over a caller-assigned Hudi file group.
@@ -341,6 +342,11 @@ impl<H> WriteHandleBuilder<H> {
             base,
             first_file: logs.is_empty() && self.slice.base.is_none(),
             limit,
+            marker_io_type: match kind {
+                HandleKind::Merge => MarkerIoType::Merge,
+                HandleKind::Create | HandleKind::Append(_) => MarkerIoType::Create,
+            },
+            marked: Arc::default(),
         })
     }
 }
