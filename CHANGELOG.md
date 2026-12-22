@@ -21,6 +21,180 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.7.0] - 2026-12-14
+
+### 🚀 Features
+
+- *(cpp)* Forward read options through file slice reads (#767) by @codope
+- *(core)* Support gzip compression for metadata hfiles (#975) by @Felicuss
+- *(core)* Support variant reads via arrow-rs (#631) by @wirybeaver
+- *(core)* Open a table over a caller-supplied object store (#1005) by @yihua
+- *(core)* Build a FileGroupReader from resolved table config and a supplied schema (#846) by @yihua
+- *(core)* Complete variant reads with shredded reconstruction (#1086) by @wirybeaver
+- *(core)* Support variant columns in native table appends (#1110) by @wirybeaver
+- *(core)* Support typed variant predicates and row-group statistics (#1140) by @wirybeaver
+- *(core)* Read CustomKeyGenerator partition fields without their key-type annotations (#977) by @slachiewicz
+- *(core)* Support variant upserts on COW and MOR tables (#1156) by @wirybeaver
+- *(core)* Read base file column statistics from the metadata table (#1158) by @yihua
+- *(core)* Delete records named by the key columns of record batches (#1164) by @yihua
+
+### 🐛 Bug Fixes
+
+- *(benchmark)* Gate on recent other-process load and report only finished cases (#967) by @yihua
+- *(cpp)* Link the cxx runtime in the file group example (#962) by @slfan1989
+- *(cpp)* Reject reader options that are not key=value (#942) by @codope
+- *(core)* Prevent incorrect timestamp partition pruning for negative filters (#966) by @slfan1989
+- *(core)* Treat missing column-stat bounds as unknown when merging (#853) by @ump45nose
+- *(core)* Keep log-only file groups in metadata-table listing (#969) by @alitrack
+- *(core)* Keep forward slashes in relative object-store paths (#964) by @alitrack
+- *(core)* Replace deprecated ParquetObjectReader with AsyncFileReader (#854) by @ump45nose
+- *(core)* Correct hive-style partition pruning for timestamp key generators (#724) by @slachiewicz
+- *(core)* Report partition filters that could not be applied (#725) by @slachiewicz
+- *(core)* Error on user options that conflict with table properties (#1013) by @oglego
+- *(core)* Delete every stored copy of a key named without a partition (#1006) by @PDGGK
+- *(core)* Open the metadata table with the data table's storage options (#993) by @yihua
+- *(core)* Read hudi-defaults.conf from the local filesystem (#997) by @yihua
+- *(core)* Plan each read's file slices independently on a shared table handle (#981) by @yihua
+- *(core)* Subtract the sampled file's footer overhead when estimating row counts (#1002) by @yihua
+- *(core)* Build the delete context in the projected-decode test with from_props (#1059) by @yihua
+- *(core)* Read the metadata table as of a handle's data snapshot (#1012) by @yihua
+- *(core)* Resolve a nested ordering field when merging records (#982) by @yihua
+- *(core)* Refuse incremental queries on tables without meta fields (#986) by @yihua
+- *(core)* Refuse reads of tables whose schema-on-read history renames a column (#1053) by @yihua
+- *(core)* Fail time travel to an instant the cleaner has cleaned (#983) by @yihua
+- *(core)* Take incremental file slices as of the window's completion-time end (#984) by @yihua
+- *(core)* Read v6 log files written against a pending compaction (#985) by @yihua
+- *(core)* Ignore empty row groups when aggregating file column stats (#1057) by @yihua
+- *(core)* Box file slice planning to keep read futures under the recursion limit (#1069) by @yihua
+- *(core)* Refuse reads and writes of metadata-only bootstrap skeleton file slices (#987) by @yihua
+- *(core)* Stop panics on empty in-list filters (#1098) by @yihua
+- *(core)* Validate table name and type when config validation is skipped (#1099) by @yihua
+- *(core)* Keep every hfile data block that starts with the same key (#1103) by @yihua
+- *(core)* Refuse filters on variant columns with an unsupported error (#1101) by @yihua
+
+### 🚜 Refactor
+
+- *(core)* Re-arm the dead-code gate (#1023) by @dragonknightk
+- *(core)* [**breaking**] Remove unused CoreError::MergeRecordError (#1097) by @yihua
+
+### 📚 Documentation
+
+- Document the features new in 0.7.0 (#1191) by @yihua
+
+### ⚡ Performance
+
+- *(core)* Read parquet footers concurrently when pruning files by column stats (#996) by @yihua
+- *(core)* Decode only the merge's columns from Avro log blocks (#1039) by @yihua
+- *(core)* Decide log-record partiality once per block batch in the merge (#1040) by @yihua
+- *(core)* Share one object store across a table's storage instances (#989) by @yihua
+- *(core)* Share Avro block decoder setups across log files and decode a block in one batch (#1047) by @yihua
+- *(core)* Cut serial requests in the column_stats lookup during read planning (#1010) by @yihua
+- *(core)* Prefetch the next row group while the current one decodes (#1003) by @yihua
+- *(core)* Read a file slice's log files concurrently (#1038) by @yihua
+- *(core)* Split large base-file reads into concurrent ranged requests (#1004) by @yihua
+- *(core)* List the active timeline concurrently with the properties read (#1011) by @yihua
+- *(core)* Read only the projected base-file columns when merging log files (#1028) by @yihua
+- *(core)* Merge log blocks into the base by position in one vectorized pass (#1036) by @yihua
+- *(core)* Leave _hoodie_commit_time out of a merging read with no start bound (#1045) by @yihua
+- *(core)* Open each base file once and fetch its footer in one request (#1035) by @yihua
+- *(core)* Leave the record key unread from the base file in a position-based merge (#1037) by @yihua
+- *(core)* Overlap a merging read's footer fetch with its log scan and open log files without HEAD (#1046) by @yihua
+- *(core)* Read the base in the caller's batch size under the vectorized position-based merge (#1048) by @yihua
+- *(core)* Skip pages the page index rules out on a filtered read (#1060) by @iSparshP
+- *(datafusion)* Let session parquet options drive the cow scan (#763) by @yihua
+- *(datafusion)* Cache resolved file slices per scan filter set (#764) by @yihua
+- *(datafusion)* [**breaking**] Read string and binary columns as view types (#832) by @yihua
+- *(core)* Overlap independent reads in a cold read plan (#1064) by @yihua
+- *(core)* Read column stats while the files partition is read (#1070) by @yihua
+- *(core)* Read the row-estimate sample's footer at its recorded size (#1073) by @yihua
+- *(core)* List the metadata table partitions a plan reads while it opens (#1071) by @yihua
+- *(core)* Reuse a whole-table plan's metadata table read for later plans (#1072) by @yihua
+- *(core)* Build record index entries in the parallel write path (#1094) by @yihua
+- *(core)* Walk base hfile blocks for record index lookups (#1095) by @yihua
+- *(core)* Resolve the data schema once per file slice plan (#1105) by @slfan1989
+- *(datafusion)* Reuse cached file slices across scan plans (#1109) by @slfan1989
+- *(core)* Resolve log delete markers once per batch (#1107) by @slfan1989
+- *(core)* Reuse the plan's metadata snapshot for record index lookups (#1096) by @yihua
+- *(core)* Reuse known file sizes during parquet footer pruning (#1114) by @slfan1989
+- *(core)* Skip unused log batches during position-based gather. (#1116) by @slfan1989
+- *(core)* Decode record index shards on their own tasks (#1112) by @yihua
+- *(core)* Avoid per-key allocation when writing bloom filters. (#1123) by @slfan1989
+- *(core)* Read commit metadata concurrently during timeline archival (#1127) by @slfan1989
+- *(core)* Stream typed scalar projections from variant columns (#1155) by @wirybeaver
+- *(core)* Skip per-record Avro schema resolution on record index decode (#1025) by @dragonknightk
+- *(core)* Read the latest commit metadata once per table snapshot (#1126) by @yihua
+- *(core)* Write record key and sequence number columns without a dictionary (#1148) by @yihua
+- *(core)* Merge sorted keys against HFile log blocks, a thread per core (#1178) by @yihua
+- *(core)* Read record index entries straight from the Avro bytes (#1180) by @yihua
+- *(core)* Overlap a write's metadata table, record index and marker requests (#1131) by @yihua
+- *(core)* Reuse the timeline listings and commit files a write already holds (#1133) by @yihua
+- *(core)* Derive an append's keys once, on every core (#1172) by @yihua
+- *(core)* Cut metadata table HFiles into 1 MiB data blocks (#1176) by @yihua
+- *(core)* List each metadata partition and the metadata timeline once per write (#1135) by @yihua
+- *(core)* Overlap a write's lookup, planning, fencing and file puts (#1137) by @yihua
+- *(core)* Upload a large file in parts (#1139) by @yihua
+- *(core)* Fence a delete and the metadata delta commit while the write plans (#1184) by @yihua
+- *(core)* Store markers and update the metadata table while a write puts its files (#1186) by @yihua
+- *(core)* Take a write's metadata reads as it begins (#1188) by @yihua
+- *(core)* Rewrite a copy-on-write file group without copying its untouched rows (#1142) by @yihua
+- *(core)* Take a written file's column ranges from the writer's footer (#1144) by @yihua
+- *(core)* Encode the columns of a parquet file in parallel (#1146) by @yihua
+- *(datafusion)* Cache parquet footers across scans (#1162) by @yihua
+- *(datafusion)* Plan parquet scans with column statistics (#1160) by @yihua
+- *(benchmark)* Delete hudi records by their key columns (#1166) by @yihua
+- *(core)* Default parquet compression to zstd level 1 (#1170) by @yihua
+- *(core)* Encode a delete log block straight to Avro bytes (#1150) by @yihua
+- *(core)* Look up record index shards on every core by default (#1154) by @yihua
+- *(core)* Build an append's record index while its data files are stored (#1174) by @yihua
+- *(core)* Locate merge-on-read delete keys in one pass while listing slices (#1168) by @yihua
+- *(core)* Build record index shards with parallel compression (#1182) by @yihua
+- *(core)* Derive an upsert's record keys once and stop cloning them (#1152) by @yihua
+- *(core)* Read a log larger than the fetch window about once (#1192) by @yihua
+- *(core)* Fetch the first row group of a merged slice's base file alongside its log scan (#1196) by @yihua
+
+### 🛠️ Build
+
+- *(deps-dev)* Bump ruff from 0.17.1 to 0.17.3 in /python (#947) by @dependabot[bot]
+- *(deps)* Bump astral-sh/setup-uv from 10.3.0 to 10.3.3 (#946) by @dependabot[bot]
+- *(deps-dev)* Bump pytest from 9.1.1 to 9.2.0 in /python (#974) by @dependabot[bot]
+- *(deps-dev)* Bump mypy from 2.4.0 to 2.4.1 in /python (#973) by @dependabot[bot]
+- *(deps)* Upgrade lance to 14 (#979) by @yihua
+- *(deps-dev)* Bump ruff from 0.17.3 to 0.17.6 in /python (#1050) by @dependabot[bot]
+- *(deps)* Bump astral-sh/setup-uv from 10.3.3 to 10.4.0 (#1049) by @dependabot[bot]
+- *(deps)* Update roaring requirement from 0.11 to 0.12 (#1019) by @dependabot[bot]
+- *(deps)* Update roaring requirement in /demo/apps/datafusion (#1018) by @dependabot[bot]
+- *(deps)* Upgrade lance to 15, raise msrv to 1.95 and drop the arrow bridge (#1058) by @yihua
+
+### 🧪 Testing
+
+- *(core)* Cover timestamp keygen parse paths and partition pruner tolerance (#976) by @slachiewicz
+- *(core)* Pin the merge order of column stats lookups (#1078) by @yihua
+- *(core)* Pin the object store requests of a commit (#1129) by @yihua
+
+### ⚙️ Miscellaneous Tasks
+
+- Update changelog for 0.6.0 (#968) by @yihua
+- Keep every main commit's ci run instead of cancelling it (#980) by @yihua
+- Warm pull request builds from main caches and drop redundant compiles (#1054) by @yihua
+- Run doctests in ci and make test-rust (#1014) by @dragonknightk
+- Key rust caches on the resolved lockfile (#1117) by @yihua
+
+## New Contributors
+
+* @slachiewicz made their first contribution in #724
+
+* @dragonknightk made their first contribution in #1014
+
+* @iSparshP made their first contribution in #1060
+
+* @PDGGK made their first contribution in #1006
+
+* @Felicuss made their first contribution in #975
+
+* @ump45nose made their first contribution in #853
+
+<!-- generated by git-cliff -->
+
 ## [0.6.0] - 2026-11-03
 
 ### 🚀 Features

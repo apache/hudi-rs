@@ -134,7 +134,7 @@ impl HFileTrailer {
         let proto_bytes = &trailer_bytes[proto_start..proto_end];
 
         // Protobuf is length-delimited
-        let proto = Self::parse_length_delimited_proto(proto_bytes)?;
+        let proto = TrailerProto::decode_length_delimited(proto_bytes)?;
 
         let compression_codec = proto
             .compression_codec
@@ -159,31 +159,25 @@ impl HFileTrailer {
             compression_codec,
         })
     }
-
-    /// Parse a length-delimited protobuf message.
-    fn parse_length_delimited_proto(bytes: &[u8]) -> Result<TrailerProto> {
-        // Read varint length
-        let (length, consumed) = read_varint(bytes);
-        let proto_bytes = &bytes[consumed..consumed + length as usize];
-        TrailerProto::decode(proto_bytes).map_err(HFileError::from)
-    }
 }
 
-/// Read a varint from bytes. Returns (value, bytes_consumed).
-fn read_varint(bytes: &[u8]) -> (u64, usize) {
-    let mut result: u64 = 0;
-    let mut shift = 0;
-    let mut pos = 0;
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    while pos < bytes.len() {
-        let b = bytes[pos] as u64;
-        pos += 1;
-        result |= (b & 0x7F) << shift;
-        if b & 0x80 == 0 {
-            break;
+    /// A trailer whose magic and version are valid but whose message length is
+    /// not is an error, not a panic.
+    #[test]
+    fn test_read_rejects_an_invalid_message_length() {
+        let past_the_end: &[u8] = &[0xFF, 0xFF, 0x03];
+        let endless: &[u8] = &[0xFF; 64];
+        for length in [past_the_end, endless] {
+            let mut bytes = vec![0; TRAILER_SIZE];
+            bytes[..MAGIC_LENGTH].copy_from_slice(HFileBlockType::Trailer.magic());
+            bytes[MAGIC_LENGTH..MAGIC_LENGTH + length.len()].copy_from_slice(length);
+            bytes[TRAILER_SIZE - 1] = 3;
+            let err = HFileTrailer::read(&bytes).unwrap_err();
+            assert!(matches!(err, HFileError::ProtobufError(_)), "got: {err}");
         }
-        shift += 7;
     }
-
-    (result, pos)
 }
