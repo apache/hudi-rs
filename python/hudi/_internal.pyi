@@ -280,7 +280,7 @@ class HudiFileSlice:
         partition_path (str): The path of the partition containing this file slice.
         base_instant_time (str): The base instant time of this file slice, the instant that
             created it.
-        base_file_name (str): The name of the base file.
+        base_file_name (str): The name of the base file, or an empty string when the slice has none.
         base_file_size (int): The on-disk size of the base file in bytes.
         base_file_byte_size (int): The in-memory size of the base file in bytes.
         log_file_names (List[str]): The names of the ordered log files.
@@ -336,7 +336,8 @@ class HudiFileSlice:
         Returns the relative path of the base file for this file slice.
 
         Returns:
-            str: The relative path of the base file.
+            str: The relative path of the base file, or an empty string when the
+                slice has no base file.
         """
         ...
     def log_files_relative_paths(self) -> List[str]:

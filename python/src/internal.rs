@@ -43,7 +43,6 @@ use hudi::config::read::HudiReadConfig;
 use hudi::config::table::{HudiTableConfig, TableTypeValue};
 use hudi::error::CoreError;
 use hudi::error::Result as HudiResult;
-use hudi::file_group::FileGroup;
 use hudi::file_group::file_slice::FileSlice;
 use hudi::file_group::reader::FileGroupReader;
 use hudi::storage::util::join_path_segments;
@@ -444,27 +443,9 @@ impl HudiFileGroupReader {
         py: Python,
     ) -> PyResult<Py<PyAny>> {
         let read_options = options.unwrap_or_default().to_inner();
-        let mut file_group = FileGroup::new_with_base_file_name(
-            &file_slice.base_file_name,
-            &file_slice.partition_path,
-        )
-        .map_err(PythonError::from)?;
-        let log_file_names = &file_slice.log_file_names;
-        file_group
-            .add_log_files_from_names(log_file_names)
-            .map_err(PythonError::from)?;
-        let (_, file_slice) = file_group
-            .file_slices
-            .iter()
-            .next()
-            .ok_or_else(|| {
-                CoreError::FileGroup(format!(
-                    "Failed to get file slice from file group: {file_group:?}"
-                ))
-            })
-            .map_err(PythonError::from)?;
+        let file_slice = file_slice.to_file_slice().map_err(PythonError::from)?;
         py.detach(|| {
-            rt().block_on(self.inner.read_file_slice(file_slice, &read_options))
+            rt().block_on(self.inner.read_file_slice(&file_slice, &read_options))
                 .map_err(PythonError::from)
         })?
         .to_pyarrow(py)
@@ -507,24 +488,12 @@ impl HudiFileGroupReader {
         py: Python,
     ) -> PyResult<HudiRecordBatchStream> {
         let read_options = options.unwrap_or_default().to_inner();
-        let mut file_group = FileGroup::new_with_base_file_name(
-            &file_slice.base_file_name,
-            &file_slice.partition_path,
-        )
-        .map_err(PythonError::from)?;
-        file_group
-            .add_log_files_from_names(&file_slice.log_file_names)
-            .map_err(PythonError::from)?;
-        let inner_reader = self.inner.clone();
+        let file_slice = file_slice.to_file_slice().map_err(PythonError::from)?;
         let stream = py.detach(|| {
-            rt().block_on(async move {
-                let (_, fs) = file_group.file_slices.iter().next().ok_or_else(|| {
-                    CoreError::FileGroup(format!(
-                        "Failed to get file slice from file group: {file_group:?}"
-                    ))
-                })?;
-                inner_reader.read_file_slice_stream(fs, &read_options).await
-            })
+            rt().block_on(
+                self.inner
+                    .read_file_slice_stream(&file_slice, &read_options),
+            )
             .map_err(PythonError::from)
         })?;
         Ok(HudiRecordBatchStream::from_stream(stream))
@@ -566,7 +535,7 @@ impl HudiFileGroupReader {
 ///     partition_path (str): The path of the partition containing this file slice.
 ///     base_instant_time (str): The base instant time of this file slice, the instant that
 ///         created it.
-///     base_file_name (str): The name of the base file.
+///     base_file_name (str): The name of the base file, or an empty string when the slice has none.
 ///     base_file_size (int): The on-disk size of the base file in bytes.
 ///     base_file_byte_size (int): The in-memory size of the base file in bytes.
 ///     log_file_names (List[str]): The names of the ordered log files.
@@ -598,6 +567,17 @@ pub struct HudiFileSlice {
 }
 
 #[cfg(not(tarpaulin_include))]
+impl HudiFileSlice {
+    fn to_file_slice(&self) -> HudiResult<FileSlice> {
+        FileSlice::from_file_names(
+            &self.partition_path,
+            &self.base_file_name,
+            &self.log_file_names,
+        )
+    }
+}
+
+#[cfg(not(tarpaulin_include))]
 #[pymethods]
 impl HudiFileSlice {
     /// Deprecated alias of :attr:`base_instant_time`.
@@ -616,8 +596,12 @@ impl HudiFileSlice {
     /// Returns the relative path of the base file for this file slice.
     ///
     /// Returns:
-    ///     str: The relative path of the base file.
+    ///     str: The relative path of the base file, or an empty string when the
+    ///         slice has no base file.
     fn base_file_relative_path(&self) -> String {
+        if self.base_file_name.is_empty() {
+            return String::new();
+        }
         join_path_segments(&self.partition_path, &self.base_file_name)
     }
     /// Total on-disk size (base + log files) in bytes.
@@ -2667,5 +2651,21 @@ mod tests {
             slice.log_files_relative_paths(),
             vec![".fg-0_20240101000000000.log.1_0-1-1"]
         );
+    }
+
+    #[cfg(not(tarpaulin_include))]
+    #[test]
+    fn log_only_file_slice_has_no_base_file_path() {
+        for partition_path in ["", "a=1/b=2"] {
+            let mut slice = file_slice(partition_path);
+            slice.base_file_name = String::new();
+            assert_eq!(slice.base_file_relative_path(), "");
+
+            let inner = slice.to_file_slice().unwrap();
+            assert!(inner.base_file.is_none());
+            assert_eq!(inner.file_id(), "fg-0");
+            assert_eq!(inner.partition_path, partition_path);
+            assert_eq!(inner.log_files.len(), 1);
+        }
     }
 }
