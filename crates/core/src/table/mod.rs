@@ -1500,8 +1500,9 @@ impl Table {
     /// Storage-backed snapshot reads limit concurrent partition listings. Discovery
     /// lists every object under each top-level data directory, so its cost follows
     /// the file count. Dropping the stream drops outstanding partition futures.
-    /// Metadata-backed reads use the same materialized plan as [`Self::get_file_slices`]
-    /// to preserve index semantics. Incremental reads retain the touched file IDs.
+    /// Metadata-backed reads and reads as of a version use the same materialized plan
+    /// as [`Self::get_file_slices`], to preserve index semantics and the version's
+    /// commits. Incremental reads retain the touched file IDs.
     ///
     /// # Example
     /// ```ignore
@@ -1519,7 +1520,7 @@ impl Table {
     ) -> Result<futures::stream::BoxStream<'static, Result<FileSlice>>> {
         use futures::{StreamExt, TryStreamExt, stream};
 
-        if self.is_metadata_table_enabled() {
+        if self.is_metadata_table_enabled() || options.as_of_version.is_some() {
             return Ok(
                 stream::iter(self.get_file_slices(options).await?.into_iter().map(Ok)).boxed(),
             );

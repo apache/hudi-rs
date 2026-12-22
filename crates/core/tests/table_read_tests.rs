@@ -461,9 +461,19 @@ async fn versions_sharing_a_completion_time_read_apart() -> Result<()> {
         (1, vec!["a", "c"]),
         (2, vec!["a", "b", "c"]),
     ] {
-        let batches = table
-            .read(&ReadOptions::new().with_as_of_version(version))
-            .await?;
+        let options = ReadOptions::new().with_as_of_version(version);
+        let file_ids = |slices: Vec<hudi_core::file_group::file_slice::FileSlice>| {
+            let mut ids: Vec<String> = slices.iter().map(|s| s.file_id().to_string()).collect();
+            ids.sort();
+            ids
+        };
+        let streamed: Vec<_> =
+            futures::TryStreamExt::try_collect(table.get_file_slices_stream(&options).await?)
+                .await?;
+        let streamed = file_ids(streamed);
+        assert_eq!(streamed, file_ids(table.get_file_slices(&options).await?));
+        assert_eq!(streamed.len(), expected.len(), "version {version}");
+        let batches = table.read(&options).await?;
         assert_eq!(ids(batches), expected, "version {version}");
     }
     Ok(())
