@@ -54,7 +54,7 @@ async fn latest_slice_files(table: &Table) -> Result<SliceFiles> {
             file_id: slice.file_id().to_string(),
             partition_path: slice.partition_path.clone(),
             base_file_path: slice.base_file_relative_path()?,
-            base_instant: slice.creation_instant_time().to_string(),
+            base_instant: slice.base_instant_time().to_string(),
         };
         slices_by_file_id
             .entry(slice.partition_path.clone())
@@ -283,7 +283,7 @@ pub(super) async fn mor_upsert_batches(
                         .as_ref()
                         .map(|base_file| base_file.file_name())
                         .unwrap_or_default(),
-                    slice.creation_instant_time().to_string(),
+                    slice.base_instant_time().to_string(),
                 ),
             );
         }

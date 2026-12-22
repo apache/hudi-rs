@@ -102,7 +102,7 @@ pub(crate) async fn average_record_size(table: &Table, config: &SizingConfig) ->
         .rev()
         .filter(|instant| {
             matches!(instant.action, Action::Commit | Action::DeltaCommit)
-                && instant.completion_timestamp.is_some()
+                && instant.completion_time.is_some()
         })
         .take(RECORD_SIZE_ESTIMATION_MAX_COMMITS)
         .collect();
