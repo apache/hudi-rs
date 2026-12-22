@@ -182,8 +182,8 @@ fn between_to_filters(between: &Between) -> Vec<HudiFilter> {
 
 /// Converts an IN list expression into a HudiFilter with IN or NOT IN operator.
 ///
-/// Returns None if the expression cannot be pushed down (non-column expr,
-/// non-literal values, or empty list).
+/// Returns None for non-column expressions, non-literal values, empty lists,
+/// or list values that cannot survive conversion to a Hudi filter tuple.
 fn inlist_expr_to_filter(in_list: &InList) -> Option<HudiFilter> {
     let column = match in_list.expr.as_ref() {
         Expr::Column(col) => col,
@@ -209,6 +209,15 @@ fn inlist_expr_to_filter(in_list: &InList) -> Option<HudiFilter> {
 
     if values.len() != in_list.list.len() {
         debug!("IN list contains non-literal values, cannot be pushed down");
+        return None;
+    }
+
+    // The tuple parser trims list entries and drops empty ones. Leave the
+    // predicate to DataFusion when that would change a SQL literal.
+    if values
+        .iter()
+        .any(|value| value.is_empty() || value.trim() != value)
+    {
         return None;
     }
 
@@ -817,6 +826,23 @@ mod tests {
         let result = exprs_to_filters(&[in_int]);
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].1, "IN");
+    }
+
+    #[test]
+    fn test_convert_in_list_skips_values_changed_by_tuple_parsing() {
+        for negated in [false, true] {
+            for value in ["", " ", " us", "us "] {
+                let expr = Expr::InList(InList::new(
+                    Box::new(col("region")),
+                    vec![lit(value), lit("eu")],
+                    negated,
+                ));
+                assert!(
+                    exprs_to_filters(&[expr]).is_empty(),
+                    "unexpected pushdown for value {value:?} (negated={negated})"
+                );
+            }
+        }
     }
 
     #[test]
