@@ -119,9 +119,10 @@ bounds requested times, so a commit requested at or before the end and still run
 handle lists the timeline is skipped the same way; overlap the windows there by more than the
 longest commit takes.
 
-The Python timeline exposes each instant's requested time only (`HudiInstant.timestamp`),
-not its completion time, so a consumer cannot take its checkpoint from the timeline; use an
-end bound you choose, as above, or the `completion_time` of a write result.
+The timeline lists each commit's completion time (`HudiInstant.completion_time`), but a
+checkpoint taken from the latest of them can skip a commit that stores its completed instant
+later with an earlier completion time; use an end bound you choose, as above, or the
+`completion_time` of a write result.
 
 ## Limits
 
