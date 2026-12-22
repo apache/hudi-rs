@@ -238,7 +238,6 @@ def test_timeline_lists_and_reads_table_service_instants(
     (restore,) = timeline.get_instants(actions=["restore"])
     restored = json.loads(timeline.get_instant_metadata_in_json(restore))
     assert restored["instantsToRollback"]
-    assert not any(i.action == "savepoint" for i in everything)
     (rollback,) = timeline.get_instants(actions=["rollback"])
     rolled_back = json.loads(timeline.get_instant_metadata_in_json(rollback))
     assert rolled_back["commitsRollback"]

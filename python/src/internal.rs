@@ -2168,8 +2168,9 @@ impl HudiTimeline {
 
     /// Returns the contents of the instant's timeline file, as JSON.
     ///
-    /// A completed ``commit``, ``deltacommit`` or ``replacecommit`` gives its commit
-    /// metadata. Any other instant gives the record its file holds, with every field:
+    /// An inflight or completed ``commit``, ``deltacommit`` or ``replacecommit``
+    /// gives its commit metadata. Any other instant gives the record its file holds,
+    /// with every field:
     /// the clean, rollback or restore metadata of a completed instant, or
     /// the plan of a requested compaction, clustering, clean or rollback.
     ///

@@ -663,7 +663,8 @@ const AVRO_CONTAINER_MAGIC: &[u8] = b"Obj\x01";
 /// record and ignores any after it. Unions are written as their value, without
 /// the branch name, which is how Avro's own `GenericData.toString` renders them.
 /// A float that is not finite, which a plan's metrics can hold, is written as
-/// the string Java prints for it, since JSON has no such number.
+/// the string Java prints for it, since JSON has no such number. The result
+/// is the JSON value Java gives, not its text: keys are ordered by name.
 fn avro_container_to_json(instant: &Instant, bytes: &[u8]) -> Result<String> {
     let file_name = instant.file_name();
     let mut reader = apache_avro::Reader::new(bytes).map_err(|e| {
@@ -729,6 +730,9 @@ fn non_finite_floats_as_strings(value: AvroValue) -> AvroValue {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::HudiConfigs;
+    use crate::config::table::HudiTableConfig;
+    use std::collections::HashMap;
 
     /// A plan's metrics are doubles, and Java writes NaN and the infinities
     /// there; JSON has no such number, so they are read as Java's names for
@@ -739,7 +743,10 @@ mod tests {
             r#"{"type": "record", "name": "Plan", "fields": [
                 {"name": "metrics", "type": {"type": "map", "values": "double"}},
                 {"name": "ratio", "type": ["null", "float"]},
-                {"name": "size", "type": "double"}
+                {"name": "size", "type": "double"},
+                {"name": "samples", "type": {"type": "array", "items": "double"}},
+                {"name": "nested", "type": {"type": "record", "name": "Nested",
+                    "fields": [{"name": "score", "type": "double"}]}}
             ]}"#,
         )
         .unwrap();
@@ -757,6 +764,17 @@ mod tests {
             AvroValue::Union(1, Box::new(AvroValue::Float(f32::NAN))),
         );
         record.put("size", 1.5f64);
+        record.put(
+            "samples",
+            AvroValue::Array(vec![AvroValue::Double(f64::NAN), AvroValue::Double(2.0)]),
+        );
+        record.put(
+            "nested",
+            AvroValue::Record(vec![(
+                "score".to_string(),
+                AvroValue::Double(f64::INFINITY),
+            )]),
+        );
         let mut writer = apache_avro::Writer::new(&schema, Vec::new());
         writer.append(record).unwrap();
         let bytes = writer.into_inner().unwrap();
@@ -771,13 +789,12 @@ mod tests {
             serde_json::json!({
                 "metrics": {"nan": "NaN", "up": "Infinity", "down": "-Infinity"},
                 "ratio": "NaN",
-                "size": 1.5
+                "size": 1.5,
+                "samples": ["NaN", 2.0],
+                "nested": {"score": "Infinity"}
             })
         );
     }
-    use crate::config::HudiConfigs;
-    use crate::config::table::HudiTableConfig;
-    use std::collections::HashMap;
 
     /// Java writes only `.commits_.archive.*` logs to the layout-1 archive
     /// folder, so the archived loader takes no instant from an instant-named
