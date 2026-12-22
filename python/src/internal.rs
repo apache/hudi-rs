@@ -1879,8 +1879,9 @@ pub fn rt() -> &'static Runtime {
 #[cfg(test)]
 mod tests {
     use super::{
-        HudiWriteResult, has_sub_microsecond, is_unnamed_pandas_index, last_path_segment,
-        normalize_batch, pascal_to_screaming_snake, writable_field, writable_type,
+        HudiWriteResult, default_table_name, has_sub_microsecond, is_unnamed_pandas_index,
+        last_path_segment, normalize_batch, pascal_to_screaming_snake, writable_field,
+        writable_type,
     };
     use arrow::array::{
         Array, ArrayRef, DictionaryArray, Int8Array, Int64Array, LargeListArray, LargeStringArray,
@@ -2170,6 +2171,17 @@ mod tests {
         assert_eq!(last_path_segment("file:///data/trips//"), "trips");
         assert_eq!(last_path_segment("s3://bucket/warehouse/trips"), "trips");
         assert_eq!(last_path_segment("trips"), "trips");
+    }
+
+    #[test]
+    fn default_table_name_reads_the_resolved_directory_name() {
+        assert_eq!(default_table_name("lake/trips"), "trips");
+        // A relative path resolves to a percent-encoded file:// URL.
+        assert_eq!(default_table_name("lake/my trips/"), "my trips");
+        if cfg!(not(windows)) {
+            assert_eq!(default_table_name("file:///lake/my%20trips/"), "my trips");
+        }
+        assert_eq!(default_table_name("s3://bucket/my%20trips"), "my%20trips");
     }
 
     #[test]

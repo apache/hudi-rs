@@ -67,7 +67,6 @@ fn local_directory_url(path: &str) -> Option<Url> {
     let mut folded = PathBuf::new();
     for component in std::path::absolute(path).ok()?.components() {
         match component {
-            Component::CurDir => {}
             Component::ParentDir => {
                 folded.pop();
             }
