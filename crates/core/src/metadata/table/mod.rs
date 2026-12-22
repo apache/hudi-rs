@@ -472,7 +472,7 @@ impl Table {
             Vec<crate::file_group::file_slice::FileSlice>,
         )>,
     > {
-        let Some(timestamp) = self.timeline.get_latest_commit_timestamp_as_option() else {
+        let Some(timestamp) = self.timeline.get_latest_commit_time_as_option() else {
             return Ok(None);
         };
 
@@ -661,7 +661,7 @@ impl Table {
             .unwrap_or_else(|| SOLO_COMMIT_TIMESTAMP.to_string());
         let in_scope: Vec<&Instant> = data_rollbacks
             .iter()
-            .filter(|instant| instant.timestamp > earliest)
+            .filter(|instant| instant.requested_time > earliest)
             .collect();
         // Each of these is an awaited GET, and the bound above is the only thing
         // limiting how many there are -- a long-lived table with many rollbacks
@@ -677,7 +677,7 @@ impl Table {
 
         // 4. The metadata table's own rollback and restore instants.
         for instant in mdt_rollbacks {
-            valid.insert(instant.timestamp.clone());
+            valid.insert(instant.requested_time.clone());
         }
 
         Ok(valid)
@@ -720,12 +720,12 @@ impl Table {
             .iter()
             .filter(|instant| instant.action == Action::DeltaCommit)
             .chain(&timeline.listed.rollbacks_and_restores)
-            .filter(|instant| unseen(&instant.timestamp))
+            .filter(|instant| unseen(&instant.requested_time))
             .map(|instant| {
                 instant
-                    .completion_timestamp
+                    .completion_time
                     .as_deref()
-                    .unwrap_or(&instant.timestamp)
+                    .unwrap_or(&instant.requested_time)
             })
             .min();
         let past_snapshot =
@@ -733,15 +733,17 @@ impl Table {
                 .completed_commits
                 .iter()
                 .find(|instant| match instant.action {
-                    Action::Commit => bound.is_some_and(|bound| instant.timestamp.as_str() > bound),
-                    Action::ReplaceCommit => unseen(&instant.timestamp),
+                    Action::Commit => {
+                        bound.is_some_and(|bound| instant.requested_time.as_str() > bound)
+                    }
+                    Action::ReplaceCommit => unseen(&instant.requested_time),
                     _ => false,
                 });
         if let Some(instant) = past_snapshot {
             return Ok(Some(format!(
                 "The metadata table's {} {} wrote base files past this table's snapshot",
                 instant.action.as_ref(),
-                instant.timestamp
+                instant.requested_time
             )));
         }
 
@@ -776,7 +778,7 @@ impl Table {
         self.timeline
             .completed_commits
             .iter()
-            .map(|instant| instant.timestamp.clone())
+            .map(|instant| instant.requested_time.clone())
             .collect()
     }
 
@@ -808,8 +810,10 @@ impl Table {
         mdt.timeline
             .completed_commits
             .iter()
-            .filter(|i| i.action == Action::DeltaCommit && !data_pending.contains(&i.timestamp))
-            .map(|i| i.timestamp.clone())
+            .filter(|i| {
+                i.action == Action::DeltaCommit && !data_pending.contains(&i.requested_time)
+            })
+            .map(|i| i.requested_time.clone())
             .collect()
     }
 
@@ -818,8 +822,8 @@ impl Table {
         mdt.timeline
             .completed_commits
             .iter()
-            .filter(|i| i.timestamp.starts_with(SOLO_COMMIT_TIMESTAMP))
-            .map(|i| i.timestamp.clone())
+            .filter(|i| i.requested_time.starts_with(SOLO_COMMIT_TIMESTAMP))
+            .map(|i| i.requested_time.clone())
             .collect()
     }
 
@@ -879,11 +883,11 @@ impl Table {
                     // that will not parse, and one that parsed to nothing.
                     Ok(_) => log::warn!(
                         "rollback {} names no commits; reading its plan instead",
-                        instant.timestamp
+                        instant.requested_time
                     ),
                     Err(e) => log::warn!(
                         "rollback {} is unreadable ({e}); reading its plan instead",
-                        instant.timestamp
+                        instant.requested_time
                     ),
                 }
                 let plan = Instant {
@@ -913,7 +917,7 @@ impl Table {
         CoreError::MetadataTable(format!(
             "Error retrieving the commits rolled back by {} {}: {source}",
             instant.action.as_ref(),
-            instant.timestamp
+            instant.requested_time
         ))
     }
 }
@@ -1574,7 +1578,7 @@ mod tests {
             .timeline
             .completed_commits
             .iter()
-            .map(|i| i.timestamp.clone())
+            .map(|i| i.requested_time.clone())
             .collect();
         assert!(
             !expected.is_empty(),
@@ -1604,13 +1608,13 @@ mod tests {
         let data_pending = data_table.timeline.all_pending_instant_times().await?;
         let from_mdt = data_table.valid_from_mdt_delta_commits(mdt, &data_pending);
         for instant in &mdt.timeline.completed_commits {
-            let pending = data_pending.contains(&instant.timestamp);
+            let pending = data_pending.contains(&instant.requested_time);
             let is_delta = instant.action == Action::DeltaCommit;
             assert_eq!(
-                from_mdt.contains(&instant.timestamp),
+                from_mdt.contains(&instant.requested_time),
                 is_delta && !pending,
                 "source 2 disagreed on {} (delta={is_delta}, pending={pending})",
-                instant.timestamp
+                instant.requested_time
             );
         }
         Ok(())
@@ -1632,7 +1636,7 @@ mod tests {
             .completed_commits
             .iter()
             .find(|i| i.action == Action::DeltaCommit)
-            .map(|i| i.timestamp.clone())
+            .map(|i| i.requested_time.clone())
             .expect("the fixture must have a completed metadata delta commit");
 
         let none_pending = HashSet::new();
@@ -2070,7 +2074,7 @@ mod tests {
             let (partition, c5_base) = at_c5[0].clone();
 
             writer.upsert([rows("sf", &[("a", 2)])]).await.unwrap();
-            let c6 = writer.timeline.get_latest_commit_timestamp().unwrap();
+            let c6 = writer.timeline.get_latest_commit_time().unwrap();
             let fresh = planned(&Table::new(dir.path().to_str().unwrap()).await.unwrap()).await;
             assert_eq!(fresh.len(), 1);
             assert_ne!(fresh[0].1, c5_base, "c6 must rewrite the file group");
@@ -2131,14 +2135,15 @@ mod tests {
                     if let Ok(base) = BaseFile::from_str(&name) {
                         groups.entry(base.file_id).or_default().push((
                             name,
-                            base.commit_timestamp,
+                            base.commit_time,
                             true,
                         ));
                     } else if let Ok(log) = LogFile::from_str(&name) {
-                        groups
-                            .entry(log.file_id)
-                            .or_default()
-                            .push((name, log.timestamp, false));
+                        groups.entry(log.file_id).or_default().push((
+                            name,
+                            log.delta_commit_time,
+                            false,
+                        ));
                     }
                 }
                 for files in groups.values() {
@@ -2473,7 +2478,7 @@ mod tests {
             // it archived.
             let mut writer = Table::new(path).await.unwrap();
             writer.append([rows("la", &[("d", 4)])]).await.unwrap();
-            let latest = writer.timeline.get_latest_commit_timestamp().unwrap();
+            let latest = writer.timeline.get_latest_commit_time().unwrap();
             archive_metadata_instants_before(dir.path(), &latest);
 
             assert_eq!(planned(&handle).await, at_c5);
@@ -2536,7 +2541,7 @@ mod tests {
                 let mut writer = Table::new_with_options(path, [(MAX_DELTA_COMMITS, "1")])
                     .await
                     .unwrap();
-                let c5 = writer.timeline.get_latest_commit_timestamp().unwrap();
+                let c5 = writer.timeline.get_latest_commit_time().unwrap();
                 // Compacts the metadata table after the commit completes.
                 writer.upsert([rows("sf", &[("a", 2)])]).await.unwrap();
                 archive_metadata_instants_before(dir.path(), &c5);

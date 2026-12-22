@@ -69,7 +69,7 @@ impl FileLister {
     /// * `completion_time_view` - View to look up completion timestamps.
     ///
     /// Files whose commit timestamps are not found in the completion time view
-    /// (i.e., uncommitted files) will have `completion_timestamp = None`.
+    /// (i.e., uncommitted files) will have `completion_time = None`.
     pub(crate) async fn list_file_groups_for_partition<V: CompletionTimeView>(
         &self,
         partition_path: &str,
@@ -116,7 +116,7 @@ impl FileLister {
                 // Look up completion timestamp, and skip the file outright if the
                 // commit that wrote it never completed.
                 base_file.set_completion_time(completion_time_view);
-                if !completion_time_view.is_committed(&base_file.commit_timestamp) {
+                if !completion_time_view.is_committed(&base_file.commit_time) {
                     continue;
                 }
                 if let Some(metadata) = base_file.file_metadata.as_mut() {

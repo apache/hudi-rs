@@ -222,10 +222,10 @@ Available pairs: `with_hudi_option` / `with_hudi_options`, `with_storage_option`
 | `enum ExprOperator { Eq, Ne, Lt, Lte, Gt, Gte, In, NotIn }`                                                   | Comparison operators.                                  |
 | `col(name).eq / ne / lt / lte / gt / gte / in_list / not_in_list`                                             | DSL for building filters.                              |
 | `Timeline::get_completed_commits(desc)` and `..._deltacommits` / `_replacecommits` / `_clustering_commits`    | Successful instants. `desc` reverses order.            |
-| `Timeline::get_latest_commit_timestamp()`                                                                     | Latest commit timestamp.                               |
+| `Timeline::get_latest_commit_time()`                                                                          | Requested time of the latest completed commit.         |
 | `Timeline::get_instant_metadata_in_json(&Instant)`                                                            | Commit metadata for one instant.                       |
 | `Timeline::get_latest_avro_schema()` / `get_latest_schema()`                                                  | Latest schema (Avro string / Arrow `Schema`).          |
-| `FileSlice::file_id()` / `creation_instant_time()` / `has_log_file()`                                         | Slice identity / version / MOR-with-deltas flag.       |
+| `FileSlice::file_id()` / `base_instant_time()` / `has_log_file()`                                             | Slice identity / version / MOR-with-deltas flag.       |
 | `FileSlice::base_file_relative_path()` / `log_file_relative_path(&LogFile)`                                   | Paths relative to the table base URI.                  |
 | `FileSlice::total_size_bytes()`                                                                                | Sum of base + log file on-disk sizes. Missing metadata contributes 0. |
 
@@ -320,10 +320,10 @@ A single-use iterator returned by streaming APIs. `for batch in stream:` or `nex
 |--------------------------------------------------------------------------------------------------|--------------------------------------------------------|
 | `HudiTimeline.get_completed_commits(desc=False)` and `..._deltacommits` / `_replacecommits` / `_clustering_commits` | `List[HudiInstant]`. `desc` reverses order. |
 | `HudiTimeline.get_instant_metadata_in_json(instant)`                                             | `str`                                                  |
-| `HudiTimeline.get_latest_commit_timestamp()`                                                     | `str`                                                  |
+| `HudiTimeline.get_latest_commit_time()`                                                          | `str`                                                  |
 | `HudiTimeline.get_latest_avro_schema()` / `get_latest_schema()`                                  | `str` / `pyarrow.Schema`                               |
-| `HudiInstant` properties: `timestamp`, `action`, `state`, `epoch_mills`                          | read-only                                              |
-| `HudiFileSlice` attributes: `file_id`, `partition_path`, `creation_instant_time`, `base_file_name`, `base_file_size`, `base_file_byte_size`, `log_file_names`, `log_file_sizes`, `num_records` | read-only |
+| `HudiInstant` properties: `requested_time`, `completion_time`, `action`, `state`, `epoch_millis` | read-only                                              |
+| `HudiFileSlice` attributes: `file_id`, `partition_path`, `base_instant_time`, `base_file_name`, `base_file_size`, `base_file_byte_size`, `log_file_names`, `log_file_sizes`, `num_records` | read-only |
 | `HudiFileSlice.base_file_relative_path()` / `log_files_relative_paths()`                         | `str` / `List[str]`                                    |
 | `HudiFileSlice.total_size_bytes()` / `has_log_files()`                                           | `int` / `bool`                                         |
 
