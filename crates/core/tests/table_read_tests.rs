@@ -218,7 +218,7 @@ mod v6_tables {
                 .timeline
                 .completed_commits
                 .iter()
-                .map(|i| i.timestamp.as_str())
+                .map(|i| i.requested_time.as_str())
                 .collect::<Vec<_>>();
             let latest_commit = commit_timestamps.last().unwrap();
             let records = hudi_table
@@ -384,7 +384,7 @@ mod v6_tables {
                     .timeline
                     .completed_commits
                     .iter()
-                    .map(|i| i.timestamp.as_str())
+                    .map(|i| i.requested_time.as_str())
                     .collect::<Vec<_>>();
                 let first_commit = commit_timestamps[0];
                 let records = hudi_table
@@ -433,7 +433,7 @@ mod v6_tables {
                 .timeline
                 .completed_commits
                 .iter()
-                .map(|i| i.timestamp.as_str())
+                .map(|i| i.requested_time.as_str())
                 .collect::<Vec<_>>();
             let first_commit = commit_timestamps[0];
             let records = hudi_table
@@ -481,7 +481,7 @@ mod v6_tables {
                 .timeline
                 .completed_commits
                 .iter()
-                .map(|i| i.timestamp.as_str())
+                .map(|i| i.requested_time.as_str())
                 .collect::<Vec<_>>();
             let first_commit = commit_timestamps[0];
             let records = hudi_table
@@ -675,7 +675,7 @@ mod v6_tables {
                     .timeline
                     .completed_commits
                     .iter()
-                    .map(|i| i.timestamp.as_str())
+                    .map(|i| i.requested_time.as_str())
                     .collect::<Vec<_>>();
                 assert_eq!(commit_timestamps.len(), 3);
                 let first_commit = commit_timestamps[0];
@@ -925,7 +925,7 @@ mod v8_tables {
                 .timeline
                 .completed_commits
                 .iter()
-                .map(|i| i.timestamp.as_str())
+                .map(|i| i.requested_time.as_str())
                 .collect::<Vec<_>>();
             let first_commit = commit_timestamps[0];
             let records = hudi_table
@@ -1500,7 +1500,7 @@ mod v9_tables {
             );
 
             let rows_before_overwrite =
-                read_txn_rows_as_of(&hudi_table, &commits[1].timestamp).await?;
+                read_txn_rows_as_of(&hudi_table, &commits[1].requested_time).await?;
             assert_eq!(
                 rows_before_overwrite,
                 vec![
@@ -1516,7 +1516,7 @@ mod v9_tables {
             );
 
             let rows_as_of_replace =
-                read_txn_rows_as_of(&hudi_table, &replace_commits[0].timestamp).await?;
+                read_txn_rows_as_of(&hudi_table, &replace_commits[0].requested_time).await?;
             assert_eq!(
                 rows_as_of_replace,
                 vec![
@@ -1544,7 +1544,7 @@ mod v9_tables {
             );
 
             let rows_as_of_first_commit =
-                read_txn_rows_as_of(&hudi_table, &deltacommits[0].timestamp).await?;
+                read_txn_rows_as_of(&hudi_table, &deltacommits[0].requested_time).await?;
             assert_eq!(
                 rows_as_of_first_commit,
                 vec![
@@ -1585,9 +1585,9 @@ mod v9_tables {
                 .completed_commits
                 .iter()
                 .map(|i| {
-                    i.completion_timestamp
+                    i.completion_time
                         .as_deref()
-                        .unwrap_or(i.timestamp.as_str())
+                        .unwrap_or(i.requested_time.as_str())
                 })
                 .collect::<Vec<_>>();
             assert_eq!(commit_timestamps.len(), 3);
@@ -1700,13 +1700,13 @@ mod v9_tables {
             // Completion times: an incremental window bounds those, not the
             // requested times a bound would otherwise be read from.
             let first_commit = deltacommits[0]
-                .completion_timestamp
+                .completion_time
                 .as_deref()
-                .unwrap_or(deltacommits[0].timestamp.as_str());
+                .unwrap_or(deltacommits[0].requested_time.as_str());
             let second_commit = deltacommits[1]
-                .completion_timestamp
+                .completion_time
                 .as_deref()
-                .unwrap_or(deltacommits[1].timestamp.as_str());
+                .unwrap_or(deltacommits[1].requested_time.as_str());
 
             let records = hudi_table
                 .read(
@@ -2011,8 +2011,8 @@ mod v9_tables {
             for &format in fixture.available_formats() {
                 let table = Table::new(&fixture.path(format)).await.unwrap();
                 let commits = &table.get_timeline().completed_commits;
-                assert_eq!(commits[0].timestamp, "00000000000001");
-                let bootstrapped = commits[0].completion_timestamp.clone().unwrap();
+                assert_eq!(commits[0].requested_time, "00000000000001");
+                let bootstrapped = commits[0].completion_time.clone().unwrap();
                 let us = || {
                     ReadOptions::new()
                         .with_filters([("region", "=", "us")])
@@ -2417,7 +2417,7 @@ mod streaming_queries {
             .get_completed_commits(false)
             .await?
             .first()
-            .map(|i| i.timestamp.to_string())
+            .map(|i| i.requested_time.to_string())
             .expect("table must have at least one commit");
         let options = ReadOptions::new().with_as_of_timestamp(&first_commit);
 
@@ -2750,7 +2750,7 @@ mod manual_reader_matches_table_read {
             .timeline
             .completed_commits
             .iter()
-            .map(|i| i.timestamp.as_str())
+            .map(|i| i.requested_time.as_str())
             .next()
             .expect("V6Trips8I1U should have at least one commit");
 
@@ -2792,8 +2792,8 @@ mod manual_reader_matches_table_read {
             .get_completed_deltacommits(false)
             .await?;
         assert!(deltacommits.len() >= 2);
-        let first_commit = &deltacommits[0].timestamp;
-        let second_commit = &deltacommits[1].timestamp;
+        let first_commit = &deltacommits[0].requested_time;
+        let second_commit = &deltacommits[1].requested_time;
 
         let options = ReadOptions::new()
             .with_query_type(QueryType::Incremental)
@@ -2835,7 +2835,7 @@ mod manual_reader_matches_table_read {
             .timeline
             .get_completed_deltacommits(false)
             .await?;
-        let first_commit = &deltacommits[0].timestamp;
+        let first_commit = &deltacommits[0].requested_time;
 
         let options = ReadOptions::new()
             .with_query_type(QueryType::Incremental)
@@ -2854,6 +2854,7 @@ mod manual_reader_matches_table_read {
     }
 }
 
+#[cfg(feature = "lance")]
 mod lance_tables {
     use super::*;
     use arrow_array::{Float64Array, Int32Array, Int64Array, StringArray};
@@ -4142,7 +4143,9 @@ mod schema_on_read_evolution {
     async fn test_renamed_column_is_refused_when_planning_a_read() -> Result<()> {
         for base_url in SampleTable::V6SchemaOnReadRename.urls() {
             let hudi_table = Table::new(base_url.path()).await?;
-            let first_commit = hudi_table.timeline.completed_commits[0].timestamp.clone();
+            let first_commit = hudi_table.timeline.completed_commits[0]
+                .requested_time
+                .clone();
 
             assert_rename_refused(
                 hudi_table.get_file_slices(&ReadOptions::new()).await,
@@ -4273,7 +4276,7 @@ mod time_travel_over_cleaned_commits {
             .get_completed_commits(false)
             .await?
             .into_iter()
-            .map(|i| i.timestamp)
+            .map(|i| i.requested_time)
             .collect())
     }
 
@@ -4465,6 +4468,258 @@ mod custom_keygen_partition_paths {
             .flat_map(|batch| hudi_test::util::get_i32_column(batch, "id"))
             .collect();
         assert_eq!(ids, vec![1]);
+        Ok(())
+    }
+}
+
+/// An engine's Arrow stream reader can poll a slice's stream again after it
+/// ended, as one that pulls the first batch up front does for a slice whose
+/// merge yields no rows. The cases read each planned slice the way such an
+/// engine does, and the table through `read_stream`, and poll each stream
+/// twice past its end.
+mod streams_polled_past_their_end {
+    use super::*;
+    use arrow::datatypes::{DataType, Field, Schema};
+    use hudi_core::config::table::TableTypeValue;
+    use hudi_core::file_group::reader::FileGroupReader;
+    use hudi_core::index::HoodieKey;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    fn rows(keys: &[&str]) -> RecordBatch {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Utf8, false),
+            Field::new("ts", DataType::Utf8, false),
+        ]));
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(keys.to_vec())),
+                Arc::new(StringArray::from(vec!["1"; keys.len()])),
+            ],
+        )
+        .unwrap()
+    }
+
+    fn hoodie_keys(keys: &[&str]) -> Vec<HoodieKey> {
+        keys.iter()
+            .map(|key| HoodieKey {
+                record_key: key.to_string(),
+                partition_path: String::new(),
+            })
+            .collect()
+    }
+
+    async fn create(uri: &str, table_type: TableTypeValue) -> Result<Table> {
+        Table::create(uri)
+            .with_table_name("t")
+            .with_table_type(table_type)
+            .with_record_key_fields(["id"])
+            .with_ordering_fields(["ts"])
+            .create()
+            .await
+    }
+
+    /// Rows in `stream`, after asserting two more polls past its end return
+    /// nothing.
+    async fn drain_and_poll_past_end(
+        mut stream: BoxStream<'static, Result<RecordBatch>>,
+        what: &str,
+    ) -> Result<usize> {
+        let mut num_rows = 0;
+        while let Some(batch) = stream.next().await {
+            num_rows += batch?.num_rows();
+        }
+        for _ in 0..2 {
+            assert!(stream.next().await.is_none(), "{what}: polled past its end");
+        }
+        Ok(num_rows)
+    }
+
+    /// One planned file slice: whether it has a base file and log files, and
+    /// the rows its stream yields.
+    #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+    struct SliceRows {
+        has_base_file: bool,
+        has_log_files: bool,
+        num_rows: usize,
+    }
+
+    /// Each planned slice's rows, sorted, and the rows `read_stream` returns.
+    async fn read_every_path(uri: &str) -> Result<(Vec<SliceRows>, usize)> {
+        read_every_path_with(uri, []).await
+    }
+
+    async fn read_every_path_with<const N: usize>(
+        uri: &str,
+        hudi_options: [(&str, &str); N],
+    ) -> Result<(Vec<SliceRows>, usize)> {
+        let table = Table::new_with_options(uri, hudi_options).await?;
+        let plan = ReadOptions::new();
+        let reader = table
+            .create_file_group_reader_with_options(Some(&plan), std::iter::empty::<(&str, &str)>())
+            .await?;
+        let slice_options = ReadOptions::new()
+            .with_batch_size(2)?
+            .with_projection(["ts"]);
+        let mut slices = Vec::new();
+        for slice in table.get_file_slices(&plan).await? {
+            let stream = reader
+                .read_file_slice_stream(&slice, &slice_options)
+                .await?;
+            slices.push(SliceRows {
+                has_base_file: slice.base_file.is_some(),
+                has_log_files: slice.has_log_file(),
+                num_rows: drain_and_poll_past_end(stream, slice.file_id()).await?,
+            });
+        }
+        slices.sort();
+        let stream = table.read_stream(&plan).await?;
+        let table_rows = drain_and_poll_past_end(stream, "read_stream").await?;
+        Ok((slices, table_rows))
+    }
+
+    fn slice(has_base_file: bool, has_log_files: bool, num_rows: usize) -> SliceRows {
+        SliceRows {
+            has_base_file,
+            has_log_files,
+            num_rows,
+        }
+    }
+
+    /// The shape of the engine failure: a second file group's only record
+    /// deleted, which leaves its slice a base file and a delete log that merge
+    /// to nothing. Compaction then drops the slice's log.
+    #[tokio::test]
+    async fn mor_file_group_whose_records_are_all_deleted() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let mut table = create(uri, TableTypeValue::MergeOnRead).await?;
+        table.upsert([rows(&["a", "b"])]).await?;
+        table.upsert([rows(&["c"])]).await?;
+        table.delete_keys(hoodie_keys(&["c"])).await?;
+        assert_eq!(
+            read_every_path(uri).await?,
+            (vec![slice(true, false, 2), slice(true, true, 0)], 2)
+        );
+        // Unmerged, the deleted file group's base record comes back.
+        assert_eq!(
+            read_every_path_with(uri, [("hoodie.datasource.merge.type", "skip_merge")]).await?,
+            (vec![slice(true, false, 2), slice(true, true, 1)], 3)
+        );
+
+        table.compact().await?;
+        let (slices, table_rows) = read_every_path(uri).await?;
+        assert_eq!(table_rows, 2);
+        assert!(slices.iter().all(|s| !s.has_log_files), "{slices:?}");
+        Ok(())
+    }
+
+    /// A table with commits and no rows left: its one file group is a base
+    /// file whose every record a delete log removes.
+    #[tokio::test]
+    async fn mor_table_whose_records_are_all_deleted() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let mut table = create(uri, TableTypeValue::MergeOnRead).await?;
+        table.upsert([rows(&["a", "b"])]).await?;
+        table.delete_keys(hoodie_keys(&["a", "b"])).await?;
+        assert_eq!(read_every_path(uri).await?, (vec![slice(true, true, 0)], 0));
+        Ok(())
+    }
+
+    /// A file group with no base file: three log files that insert k1 to k3,
+    /// update k1 and delete k3.
+    #[tokio::test]
+    async fn mor_log_only_file_group() -> Result<()> {
+        let uri = QuickstartTripsTable::MorLayoutLogOnly.path_to_mor_avro();
+        assert_eq!(
+            read_every_path(&uri).await?,
+            (vec![slice(false, true, 2)], 2)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cow_file_group_whose_records_are_all_deleted() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let mut table = create(uri, TableTypeValue::CopyOnWrite).await?;
+        table.upsert([rows(&["a", "b"])]).await?;
+        table.upsert([rows(&["c"])]).await?;
+        table.delete_keys(hoodie_keys(&["c"])).await?;
+        let (slices, table_rows) = read_every_path(uri).await?;
+        assert_eq!(table_rows, 2);
+        assert!(slices.iter().all(|s| !s.has_log_files), "{slices:?}");
+        Ok(())
+    }
+
+    /// Lance base files, alone under copy-on-write and with logs under
+    /// merge-on-read.
+    #[cfg(feature = "lance")]
+    #[tokio::test]
+    async fn lance_base_files() -> Result<()> {
+        let fixture = QuickstartTripsTable::V9TripsLance;
+        for url in [fixture.url_to_cow(), fixture.url_to_mor_avro()] {
+            let table = Table::new(url.path()).await?;
+            let reader = table
+                .create_file_group_reader_with_options(None, std::iter::empty::<(&str, &str)>())
+                .await?;
+            let mut slice_rows = 0;
+            for slice in table.get_file_slices(&ReadOptions::new()).await? {
+                let stream = reader
+                    .read_file_slice_stream(&slice, &ReadOptions::new())
+                    .await?;
+                slice_rows += drain_and_poll_past_end(stream, slice.file_id()).await?;
+            }
+            let stream = table.read_stream(&ReadOptions::new()).await?;
+            let table_rows = drain_and_poll_past_end(stream, "read_stream").await?;
+            let expected: usize = table
+                .read(&ReadOptions::new())
+                .await?
+                .iter()
+                .map(|batch| batch.num_rows())
+                .sum();
+            assert!(expected > 0, "{url}");
+            assert_eq!((slice_rows, table_rows), (expected, expected), "{url}");
+        }
+        Ok(())
+    }
+
+    /// The base file of an HFile table alone: four records, no merge.
+    #[tokio::test]
+    async fn hfile_base_file() -> Result<()> {
+        let table_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../test/data/hfile_base_file_table")
+            .canonicalize()
+            .unwrap();
+        let reader = FileGroupReader::new_with_options(
+            table_dir.to_str().unwrap(),
+            std::iter::empty::<(&str, &str)>(),
+        )
+        .await?;
+        let stream = reader
+            .read_file_slice_from_paths_stream(
+                "f0000000-0000-0000-0000-000000000001-0_0-1-1_20250101000000000.hfile",
+                Vec::<&str>::new(),
+                &ReadOptions::new(),
+            )
+            .await?;
+        assert_eq!(drain_and_poll_past_end(stream, "hfile").await?, 4);
+        Ok(())
+    }
+
+    /// A table with no commit plans no slices, and its stream ends at once.
+    #[tokio::test]
+    async fn empty_table() -> Result<()> {
+        for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
+            let dir = tempfile::tempdir().unwrap();
+            let uri = dir.path().to_str().unwrap();
+            let table = create(uri, table_type).await?;
+            assert!(table.get_file_slices(&ReadOptions::new()).await?.is_empty());
+            let stream = table.read_stream(&ReadOptions::new()).await?;
+            assert_eq!(drain_and_poll_past_end(stream, "read_stream").await?, 0);
+        }
         Ok(())
     }
 }
