@@ -916,6 +916,43 @@ mod v6_tables {
             Ok(())
         }
 
+        /// The pending compaction takes a version below the delta commits
+        /// requested after it once it completes, so those carry no version and
+        /// a read as of one is refused.
+        #[tokio::test]
+        async fn test_delta_commits_after_a_pending_compaction_have_no_version() -> Result<()> {
+            let path = QuickstartTripsTable::MorPendingCompactionV6.path_to_mor_avro();
+            let table = Table::new(&path).await?;
+            let history: Vec<(Option<usize>, String)> = table
+                .get_history(None)
+                .await?
+                .into_iter()
+                .map(|entry| (entry.version, entry.requested_time))
+                .collect();
+            assert_eq!(
+                history.iter().map(|(v, _)| *v).collect::<Vec<_>>(),
+                vec![None, None, Some(1), Some(0)]
+            );
+            assert_eq!(history[1].1, UPDATE_B);
+            assert_eq!(history[2].1, UPDATE_A);
+            assert_eq!(
+                fares(&path, "2", ReadOptions::new().with_as_of_version(1)).await?,
+                rows(&[("a", 11.0), ("b", 20.0), ("c", 30.0), ("d", 40.0)])
+            );
+            let err = table
+                .read(&ReadOptions::new().with_as_of_version(2))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, CoreError::Unsupported(_))
+                    && err.to_string().contains(&format!(
+                        "instant {COMPACTION} is still pending and takes a version at or below it"
+                    )),
+                "{err}"
+            );
+            Ok(())
+        }
+
         /// An inflight compaction has written a partial base file at its
         /// instant. The partial file is excluded, and the logs named by the
         /// compaction instant still merge into the prior slice.
