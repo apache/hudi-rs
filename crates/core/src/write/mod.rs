@@ -460,7 +460,7 @@ impl WriteFence {
                 .timeline
                 .completed_commits
                 .iter()
-                .map(|instant| instant.timestamp.clone())
+                .map(|instant| instant.requested_time.clone())
                 .collect(),
             commit_is_compaction: table.is_mor(),
             fences_metadata_commit,

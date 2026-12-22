@@ -130,6 +130,19 @@ async fn test_mdt_listing_reads_log_only_mor_groups() {
         .map(RecordBatch::num_rows)
         .sum();
     assert_eq!(eager, 1, "read-optimized read sees base files only");
+    use futures::TryStreamExt;
+    let slices = table
+        .get_file_slices_stream(&read_optimized)
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(slices.len(), 1);
+    assert_eq!(
+        slices,
+        table.get_file_slices(&read_optimized).await.unwrap()
+    );
     let mut stream = table.read_stream(&read_optimized).await.unwrap();
     let mut streamed = 0;
     while let Some(batch) = stream.next().await {
