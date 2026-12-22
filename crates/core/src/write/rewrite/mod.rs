@@ -508,7 +508,7 @@ pub async fn upsert_batches(
             partition,
             file_id: file_id.clone(),
             out_name,
-            prev_commit: slice.creation_instant_time().to_string(),
+            prev_commit: slice.base_instant_time().to_string(),
             slice,
             op: GroupOp::Upsert {
                 incoming: take_batch(&incoming, &rows)?,
@@ -532,7 +532,7 @@ pub async fn upsert_batches(
             partition,
             file_id: file_id.clone(),
             out_name,
-            prev_commit: slice.creation_instant_time().to_string(),
+            prev_commit: slice.base_instant_time().to_string(),
             slice,
             op: GroupOp::DeleteKeys {
                 exact: std::sync::Arc::new(HashMap::new()),
@@ -1020,7 +1020,7 @@ where
             partition: slice.partition_path.clone(),
             file_id,
             out_name,
-            prev_commit: slice.creation_instant_time().to_string(),
+            prev_commit: slice.base_instant_time().to_string(),
             op: op(&slice),
             slice,
         });

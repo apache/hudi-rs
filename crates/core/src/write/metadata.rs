@@ -2040,7 +2040,7 @@ impl CommittedInstants {
             completed: mdt_timeline
                 .completed_commits
                 .iter()
-                .map(|instant| instant.timestamp.clone())
+                .map(|instant| instant.requested_time.clone())
                 .collect(),
             earliest_active: mdt_timeline.earliest_active_instant.clone(),
         }
@@ -2069,9 +2069,9 @@ impl CommittedInstants {
                 && crate::timeline::DEFAULT_LOADING_ACTIONS.contains(&instant.action)
                 && earliest_active
                     .as_ref()
-                    .is_none_or(|earliest| instant.timestamp < *earliest)
+                    .is_none_or(|earliest| instant.requested_time < *earliest)
             {
-                earliest_active = Some(instant.timestamp);
+                earliest_active = Some(instant.requested_time);
             }
             if !name.chars().next().is_some_and(|c| c.is_ascii_digit())
                 || name.ends_with(".requested")
@@ -2133,7 +2133,7 @@ async fn mdt_partition_latest_slices_fenced(
         let name = file.name;
         if name.ends_with(".hfile") && !name.starts_with('.') {
             let base = crate::file_group::base_file::BaseFile::from_str(&name)?;
-            if !committed.is_committed(&base.commit_timestamp) {
+            if !committed.is_committed(&base.commit_time) {
                 continue;
             }
             bases.push(base);
@@ -2145,7 +2145,7 @@ async fn mdt_partition_latest_slices_fenced(
             // MDT logs are named by their deltacommit instant; using it as the
             // completion time gives v8 completion-based slice attachment (and
             // correctly excludes pre-compaction logs from a newer base slice).
-            log.completion_timestamp = Some(log.timestamp.clone());
+            log.completion_time = Some(log.delta_commit_time.clone());
             logs.push(log);
         }
     }

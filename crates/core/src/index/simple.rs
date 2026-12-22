@@ -76,7 +76,7 @@ impl SimpleIndex {
             let batch = reader.read_file_slice(&slice, &ReadOptions::new()).await?;
             let location = RecordLocation {
                 file_id: slice.file_id().to_string(),
-                instant_time: table.timeline.get_latest_commit_timestamp()?,
+                instant_time: table.timeline.get_latest_commit_time()?,
                 partition_path: slice.partition_path.clone(),
             };
             let mut tag = |key: &str| {
