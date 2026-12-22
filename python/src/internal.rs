@@ -462,6 +462,7 @@ where
     run_on_runtime(future)?
 }
 
+#[cfg(not(tarpaulin_include))]
 fn export_stream<'py>(
     py: Python<'py>,
     reader: Box<dyn RecordBatchReader + Send>,
@@ -2077,8 +2078,9 @@ pub fn rt() -> &'static Runtime {
 #[cfg(test)]
 mod tests {
     use super::{
-        HudiWriteResult, conform_batch, has_sub_microsecond, is_unnamed_pandas_index,
-        last_path_segment, normalize_batch, pascal_to_screaming_snake, writable_field,
+        HudiRecordBatchStream, HudiWriteResult, RecordBatchBoxStream, StreamReader, conform_batch,
+        has_sub_microsecond, is_unnamed_pandas_index, last_path_segment, next_batch,
+        normalize_batch, pascal_to_screaming_snake, peek_schema, run_on_runtime, writable_field,
         writable_type,
     };
     use arrow::array::{
@@ -2087,10 +2089,13 @@ mod tests {
     };
     use arrow::buffer::OffsetBuffer;
     use arrow::datatypes::{DataType, Field, Fields, Schema, TimeUnit};
-    use arrow::record_batch::RecordBatch;
+    use arrow::error::ArrowError;
+    use arrow::record_batch::{RecordBatch, RecordBatchReader};
     use hudi::WriteResult;
+    use hudi::error::{CoreError, Result as HudiResult};
     use std::collections::HashMap;
     use std::sync::Arc;
+    use tokio::sync::Mutex;
 
     /// Columns are relabelled by position, so a batch whose columns are the read
     /// schema's in another order is refused even when their types agree.
@@ -2115,6 +2120,80 @@ mod tests {
         ]));
         let conformed = conform_batch(batch, &relabelled).unwrap();
         assert_eq!(conformed.schema_ref(), &relabelled);
+    }
+
+    fn int_batch(values: Vec<i64>) -> RecordBatch {
+        RecordBatch::try_from_iter([("n", Arc::new(Int64Array::from(values)) as ArrayRef)]).unwrap()
+    }
+
+    /// A stream that panics if polled again after it ends, as `unfold` does.
+    fn stream_of(items: Vec<HudiResult<RecordBatch>>) -> Arc<Mutex<RecordBatchBoxStream>> {
+        let stream = futures::stream::unfold(items.into_iter(), |mut items| async move {
+            items.next().map(|item| (item, items))
+        });
+        HudiRecordBatchStream::from_stream(Box::pin(stream), None).inner
+    }
+
+    fn unsupported() -> CoreError {
+        CoreError::Unsupported("boom".to_string())
+    }
+
+    #[test]
+    fn next_batch_yields_each_item_and_then_none_again() {
+        let stream = stream_of(vec![Ok(int_batch(vec![1])), Err(unsupported())]);
+        assert_eq!(next_batch(&stream).unwrap().unwrap(), int_batch(vec![1]));
+        assert!(matches!(
+            next_batch(&stream),
+            Some(Err(CoreError::Unsupported(_)))
+        ));
+        assert!(next_batch(&stream).is_none());
+        assert!(next_batch(&stream).is_none());
+    }
+
+    #[test]
+    fn peek_schema_puts_the_first_batch_back() {
+        let schema = peek_schema(&stream_of(vec![])).unwrap();
+        assert!(schema.fields().is_empty());
+
+        let err = peek_schema(&stream_of(vec![Err(unsupported())])).unwrap_err();
+        assert!(matches!(err, CoreError::Unsupported(_)), "{err}");
+
+        let (first, second) = (int_batch(vec![1]), int_batch(vec![2, 3]));
+        let stream = stream_of(vec![Ok(first.clone()), Ok(second.clone())]);
+        assert_eq!(peek_schema(&stream).unwrap(), first.schema());
+        assert_eq!(next_batch(&stream).unwrap().unwrap(), first);
+        assert_eq!(next_batch(&stream).unwrap().unwrap(), second);
+        assert!(next_batch(&stream).is_none());
+    }
+
+    #[test]
+    fn run_on_runtime_reports_a_failed_task() {
+        assert_eq!(run_on_runtime(async { 7 }).unwrap(), 7);
+        fn fail() -> i32 {
+            panic!("boom")
+        }
+        let err = run_on_runtime(async { fail() }).unwrap_err();
+        assert!(
+            matches!(&err, CoreError::ReadFileSliceError(m) if m.starts_with("the read task failed")),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn stream_reader_exports_batches_under_the_declared_schema() {
+        let batch = int_batch(vec![1]);
+        // Equal to the batch's schema but another allocation.
+        let schema = Arc::new(batch.schema().as_ref().clone());
+        let mut reader = StreamReader {
+            stream: stream_of(vec![Ok(batch.clone()), Err(unsupported())]),
+            schema: schema.clone(),
+        };
+        assert!(Arc::ptr_eq(&reader.schema(), &schema));
+        let exported = reader.next().unwrap().unwrap();
+        assert!(Arc::ptr_eq(&exported.schema(), &batch.schema()));
+        let err = reader.next().unwrap().unwrap_err();
+        assert!(matches!(err, ArrowError::ExternalError(_)), "{err}");
+        assert!(reader.next().is_none());
     }
 
     #[test]

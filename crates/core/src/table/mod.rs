@@ -3649,6 +3649,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn hudi_table_get_read_schema_reports_an_unreadable_commit() {
+        let path = SampleTable::V6Nonpartitioned.path_to_cow_fresh();
+        let latest = std::fs::read_dir(std::path::Path::new(&path).join(".hoodie"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|ext| ext == "commit"))
+            .max()
+            .unwrap();
+        std::fs::write(latest, "{}").unwrap();
+        let table = Table::new(&path).await.unwrap();
+        let err = table
+            .get_read_schema(&ReadOptions::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CoreError::CommitMetadata(_)), "{err}");
+    }
+
+    #[tokio::test]
     #[serial(env_vars)]
     async fn validate_invalid_table_props() {
         let configs = get_test_configs("table_props_invalid").await;
