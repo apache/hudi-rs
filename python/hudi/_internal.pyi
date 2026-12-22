@@ -78,7 +78,7 @@ class HudiReadOptions:
     """
     Options for all Hudi read APIs (snapshot, time-travel, incremental, eager and streaming).
 
-    Mirrors the Rust ``ReadOptions`` struct shape: only three stored attributes —
+    Mirrors the Rust ``ReadOptions`` struct shape, with only three stored attributes:
     ``filters``, ``projection``, ``hudi_options``. All other knobs (query type,
     timestamps, batch size) are set via the chainable ``with_*`` builders, which
     insert into ``hudi_options`` under the matching ``HudiReadConfig`` key.
@@ -297,7 +297,7 @@ class HudiFileSlice:
         partition_path (str): The path of the partition containing this file slice.
         base_instant_time (str): The base instant time of this file slice, the instant that
             created it.
-        base_file_name (str): The name of the base file.
+        base_file_name (str): The name of the base file, or an empty string when the slice has none.
         base_file_size (int): The on-disk size of the base file in bytes.
         base_file_byte_size (int): The in-memory size of the base file in bytes.
         log_file_names (List[str]): The names of the ordered log files.
@@ -353,7 +353,8 @@ class HudiFileSlice:
         Returns the relative path of the base file for this file slice.
 
         Returns:
-            str: The relative path of the base file.
+            str: The relative path of the base file, or an empty string when the
+                slice has no base file.
         """
         ...
     def log_files_relative_paths(self) -> List[str]:
@@ -385,6 +386,9 @@ class HudiInstant:
     def completion_time(self) -> Optional[str]:
         """
         When the action completed, in the Hudi timeline format.
+
+        On table version 8 and later, pass it to :meth:`HudiReadOptions.with_start_timestamp`
+        to read the commits that completed after this one.
 
         Returns:
             Optional[str]: The completion time, or ``None`` when the instant is not completed or
@@ -1053,6 +1057,29 @@ class HudiTimeline:
 
         Returns:
             str: The requested time in the Hudi timeline format.
+        """
+        ...
+    def get_latest_completion_time(self) -> str:
+        """
+        Returns the greatest completion time among the completed commits, delta commits and
+        replace commits. Raises ``HudiCoreError`` if the table has no completed commit.
+
+        Pass it to :meth:`HudiReadOptions.with_start_timestamp` as the checkpoint for the next
+        incremental read, which then reads the commits that complete after it. That covers every
+        commit not yet complete when this timeline was loaded as long as completion times
+        increase: a commit that completes at or before the checkpoint, from a writer whose clock
+        lags or in the same millisecond, is skipped.
+
+        On table version 6, whose timeline records no completion times, returns the latest
+        requested time, which is what incremental reads bound there. A commit requested earlier
+        that was still pending when the timeline was loaded, as with concurrent writers, is then
+        skipped.
+
+        Where either can happen, start the next read from an earlier checkpoint and drop the rows
+        already read, matched by ``_hoodie_commit_time`` and record key.
+
+        Returns:
+            str: The completion time in the Hudi timeline format.
         """
         ...
     def get_latest_avro_schema(self) -> str:
