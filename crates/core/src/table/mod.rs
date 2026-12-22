@@ -1260,10 +1260,7 @@ impl Table {
         let schema = match self.data_schema_for_read().await {
             Ok(schema) => schema,
             Err(CoreError::SchemaNotFound(_))
-                if self
-                    .timeline
-                    .get_latest_commit_timestamp_as_option()
-                    .is_none() =>
+                if self.timeline.get_latest_commit_time_as_option().is_none() =>
             {
                 Schema::empty()
             }
