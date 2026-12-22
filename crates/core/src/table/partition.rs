@@ -217,7 +217,8 @@ impl PartitionPruner {
     }
 
     /// Whether this table declares a key generator that needs filter rewriting but whose
-    /// configuration could not be loaded.
+    /// configuration could not be loaded, or whose `output.dateformat` this reader cannot
+    /// reproduce.
     ///
     /// The `hoodie.keygen.timebased.*` options are writer-side and are not guaranteed to be
     /// persisted into `hoodie.properties`, so a table can name `TimestampBasedKeyGenerator`
@@ -277,11 +278,24 @@ impl PartitionPruner {
     ) -> Result<(Vec<Filter>, bool)> {
         if is_timestamp_based_keygen(hudi_configs)? {
             match TimestampBasedKeyGenerator::from_configs(hudi_configs) {
-                Ok(transformer) => {
+                Ok(transformer) if transformer.can_render_partition_path() => {
                     return Ok((
                         Self::apply_transformer_to_filters(filters, &transformer)?,
                         false,
                     ));
+                }
+                Ok(transformer) => {
+                    // The output format cannot be reproduced, so no filter on the source
+                    // field can be rewritten: report it like a config that could not load.
+                    let source = transformer.source_field();
+                    if filters.iter().any(|f| f.field == source) {
+                        log::warn!(
+                            "Filters on `{source}` will not prune any partition: the table's \
+                             TimestampBasedKeyGenerator output.dateformat uses a pattern this \
+                             reader cannot reproduce."
+                        );
+                    }
+                    return Ok((filters.to_vec(), true));
                 }
                 Err(e) => {
                     // Only a filter on the source field loses pruning here, so a query that
@@ -1114,9 +1128,9 @@ mod tests {
     }
 
     // ---------------------------------------------------------------------------------
-    // Hive-style timestamp-keygen pruning. Every timestamp-keygen fixture in
-    // crates/test/data is non-hive-style, so this branch previously had no table-backed
-    // coverage at all.
+    // Hive-style timestamp-keygen pruning: one `field=` prefix over the whole formatted
+    // value, as the Java key generator writes it. The v6_timebasedkeygen_hivestyle_*
+    // fixtures cover the same shape from table data.
     // ---------------------------------------------------------------------------------
 
     fn hive_style_ts_configs(output_dateformat: &str) -> HudiConfigs {
@@ -1165,6 +1179,7 @@ mod tests {
             ("yyyy/MM/dd", "ts=2024/03/01"),
             ("yyyy-MM-dd-HH", "ts=2024-03-01-08"),
             ("yyyyMMdd", "ts=20240301"),
+            ("yyyy-MM-dd'T'HH", "ts=2024-03-01T08"),
         ] {
             let keygen =
                 TimestampBasedKeyGenerator::from_configs(&hive_style_ts_configs(output_dateformat))
@@ -1235,6 +1250,85 @@ mod tests {
         assert!(pruner.should_include("ts=2024-03-02"));
         assert!(!pruner.should_include("ts=2024-03-03"));
         assert!(!pruner.should_include("ts=2024-02-29"));
+    }
+
+    /// A quoted literal is written without its quotes, so the bounds must be too. Were the
+    /// upper bound `ts=2024-03-01'T'10`, `ts=2024-03-01T05` would sort above it and be
+    /// pruned along with its matching rows.
+    #[test]
+    fn quoted_literal_in_output_format_keeps_matching_partitions() {
+        let configs = hive_style_ts_configs("yyyy-MM-dd'T'HH");
+        let pruner = PartitionPruner::new(
+            &[ts_filter(ExprOperator::Lte, "2024-03-01T10:00:00Z")],
+            &partition_path_schema(),
+            &configs,
+        )
+        .unwrap();
+        for included in ["ts=2024-03-01T05", "ts=2024-03-01T10", "ts=2024-02-29T23"] {
+            assert!(pruner.should_include(included), "{included}");
+        }
+        assert!(!pruner.should_include("ts=2024-03-01T11"));
+
+        let pruner = PartitionPruner::new(
+            &[ts_filter(ExprOperator::Eq, "2024-03-01T05:30:00Z")],
+            &partition_path_schema(),
+            &configs,
+        )
+        .unwrap();
+        assert!(pruner.should_include("ts=2024-03-01T05"));
+        assert!(!pruner.should_include("ts=2024-03-01T06"));
+    }
+
+    /// A format that skips a field does not sort by time: under `yyyy/dd`, January 20
+    /// (`ts=2024/20`) sorts above the bound for February 10 (`ts=2024/10`). A range filter
+    /// must not prune there.
+    #[test]
+    fn output_format_with_a_skipped_field_does_not_prune_ranges() {
+        let pruner = PartitionPruner::new(
+            &[ts_filter(ExprOperator::Lte, "2024-02-10T00:00:00Z")],
+            &partition_path_schema(),
+            &hive_style_ts_configs("yyyy/dd"),
+        )
+        .unwrap();
+        assert!(pruner.should_include("ts=2024/20"));
+    }
+
+    /// A pattern letter the reader cannot reproduce must disable pruning on the source
+    /// field rather than compare against a path the writer never produced.
+    #[test]
+    fn unsupported_output_format_prunes_nothing() {
+        for output_dateformat in ["yyyy-MM-dd HH:mm:ss.SSS", "yy/MM/dd", "yyyy-MM-dd'T"] {
+            let pruner = PartitionPruner::new(
+                &[
+                    ts_filter(ExprOperator::Eq, "2024-03-01T05:00:00Z"),
+                    ts_filter(ExprOperator::Lte, "2024-03-01T10:00:00Z"),
+                ],
+                &partition_path_schema(),
+                &hive_style_ts_configs(output_dateformat),
+            )
+            .unwrap();
+            for path in ["ts=2024-03-01 05:00:00.000", "ts=24/03/01", "ts=2099-01-01"] {
+                assert!(
+                    pruner.should_include(path),
+                    "{path} must be kept for output.dateformat {output_dateformat}"
+                );
+            }
+            // Pruning is off for the whole table, so say so rather than pass it off as a
+            // successful scan.
+            assert!(
+                pruner.is_keygen_config_unavailable(),
+                "output.dateformat {output_dateformat}"
+            );
+            assert_eq!(
+                pruner
+                    .unapplied_filters()
+                    .iter()
+                    .map(|f| f.field.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["ts", "ts"],
+                "output.dateformat {output_dateformat}"
+            );
+        }
     }
 
     #[test]
