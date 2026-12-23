@@ -765,11 +765,6 @@ impl Table {
         );
         layout?;
         let beside = beside?;
-        // Instants must be minted in the table's declared timeline timezone
-        // (Spark writers default to LOCAL); set before any instant is minted.
-        crate::write::set_commit_timezone(&crate::write::metadata::timeline_timezone(
-            &self.hudi_configs,
-        ));
         // Boxed so the file slice listing's future does not deepen every write
         // future's layout past the compiler's query depth limit.
         Box::pin(self.refuse_write_to_bootstrap_skeletons()).await?;
@@ -1050,6 +1045,17 @@ impl Table {
     /// Uses the table index (RLI when enabled, otherwise SimpleIndex) to locate
     /// affected file groups. Unknown keys, and an empty input, succeed without creating a
     /// commit and report zero deletes.
+    ///
+    /// The index is the source of truth for where a key lives. When the record
+    /// index is enabled a single-writer table keeps it in step with the data: every
+    /// write updates it in the same commit as the data it names, so a key resolves
+    /// to the file group that holds it. SimpleIndex stores no index to keep in step;
+    /// it re-scans the latest file slices at lookup, so it is current by construction.
+    /// `num_deletes` is counted against the located file group — one tombstone per
+    /// key on merge-on-read, the rewritten rows on copy-on-write — so it equals the
+    /// rows a later scan removes while the location is accurate. It is a contract
+    /// with a trustworthy index, not a guarantee of the rows a later scan will
+    /// return.
     pub async fn delete_keys(
         &mut self,
         keys: impl IntoIterator<Item = crate::index::HoodieKey>,
