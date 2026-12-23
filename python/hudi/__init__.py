@@ -39,6 +39,7 @@ Resources:
 """
 
 from hudi._config import HudiPlanConfig, HudiReadConfig, HudiTableConfig
+from hudi._dataset import HudiDataset
 from hudi._internal import (
     HudiCompactionResult,
     HudiCoreError,
@@ -60,6 +61,7 @@ __all__ = [
     "HudiCompactionResult",
     "HudiCoreError",
     "HudiDataFusionDataSource",
+    "HudiDataset",
     "HudiFileGroupReader",
     "HudiFileSlice",
     "HudiInstant",
