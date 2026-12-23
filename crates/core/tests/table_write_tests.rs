@@ -4816,6 +4816,10 @@ async fn writes_to_a_lance_table_are_refused() {
         );
         refused("upsert", table.upsert([rows.clone()]).await.map(|_| ()));
         refused("delete_keys", table.delete_keys([key]).await.map(|_| ()));
+        refused(
+            "delete_keys of no keys",
+            table.delete_keys(Vec::<HoodieKey>::new()).await.map(|_| ()),
+        );
         if is_mor {
             refused("compact", table.compact().await.map(|_| ()));
         }
