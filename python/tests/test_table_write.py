@@ -19,6 +19,7 @@
 
 import datetime
 import math
+import multiprocessing
 from decimal import Decimal
 
 import pyarrow as pa
@@ -283,6 +284,45 @@ def test_append_then_read(tmp_path, table_type):
     assert snapshot(table) == {"t1": ("sf", 1, 30.0), "t2": ("nyc", 1, 45.0)}
     # A fresh handle sees the same committed data.
     assert snapshot(HudiTable(str(tmp_path / "trips"))) == snapshot(table)
+
+
+def _write_and_read_in_child(table, base_uri, results):
+    try:
+        table.append(trips(("t3", "la", 2, 12.0)))
+        results.put(snapshot(HudiTable(base_uri)))
+    except BaseException as e:
+        results.put(repr(e))
+
+
+@pytest.mark.skipif(
+    "fork" not in multiprocessing.get_all_start_methods(),
+    reason="the platform has no fork",
+)
+@pytest.mark.filterwarnings("ignore:.*use of fork\\(\\) may lead to deadlocks")
+def test_forked_child_writes_and_reads_after_parent_read(tmp_path):
+    base_uri = str(tmp_path / "trips")
+    table = HudiTable.create(base_uri, record_key="id", partition_by="city")
+    table.append(trips(("t1", "sf", 1, 30.0), ("t2", "nyc", 1, 45.0)))
+    assert len(snapshot(table)) == 2
+
+    ctx = multiprocessing.get_context("fork")
+    results = ctx.Queue()
+    child = ctx.Process(
+        target=_write_and_read_in_child, args=(table, base_uri, results)
+    )
+    child.start()
+    child.join(60)
+    if child.is_alive():
+        child.kill()
+        child.join()
+        pytest.fail("the forked child hung using a table the parent had read")
+    expected = {
+        "t1": ("sf", 1, 30.0),
+        "t2": ("nyc", 1, 45.0),
+        "t3": ("la", 2, 12.0),
+    }
+    assert (child.exitcode, results.get(timeout=5)) == (0, expected)
+    assert snapshot(HudiTable(base_uri)) == expected
 
 
 @pytest.mark.parametrize("table_type", ["cow", "mor"])
