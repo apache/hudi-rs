@@ -408,9 +408,10 @@ async fn refresh(
             );
             return;
         }
-        // Bounded by one interval, so a hung request costs one missed beat
-        // and the next tick tries again, rather than outlasting the expiry.
-        match tokio::time::timeout(settings.interval, storage.put_file(&path, Bytes::new())).await {
+        // Bounded by the refresh period, so a hung request costs one missed
+        // beat and the next tick tries again, rather than outlasting the expiry.
+        let bound = settings.refresh_period();
+        match tokio::time::timeout(bound, storage.put_file(&path, Bytes::new())).await {
             Ok(Ok(())) => *locked(&last_beat) = now,
             Ok(Err(error)) => log::warn!(
                 "Failed to update heartbeat for instant {instant}; will retry on next tick: \
@@ -419,7 +420,7 @@ async fn refresh(
             Err(_) => log::warn!(
                 "Updating heartbeat for instant {instant} took longer than {} ms; will retry \
                  on next tick",
-                settings.interval.as_millis()
+                bound.as_millis()
             ),
         }
     }
