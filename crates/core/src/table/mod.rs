@@ -390,9 +390,10 @@ impl Table {
         // files, the reads do not. A failed read is the pruning's to report.
         let column_stats = async {
             let format = self.file_system_view.configured_base_file_format()?;
+            let mdt_pruner = file_pruner.without_float_filters();
             if !self
                 .file_system_view
-                .prunes_with_mdt_column_stats(file_pruner.referenced_columns(), format.as_ref())
+                .prunes_with_mdt_column_stats(mdt_pruner.referenced_columns(), format.as_ref())
             {
                 return Ok::<_, CoreError>(None);
             }
@@ -472,9 +473,9 @@ impl Table {
                 storage.list_files(Some(&dir)).await.ok()
             }
         };
-        // The read's file pruner also drops filters the table schema cannot
-        // bind, which is not read yet, so this may list for a plan that then
-        // does not prune.
+        // The read's file pruner also drops float filters and filters the table
+        // schema cannot bind, and the schema is not read yet, so this may list
+        // for a plan that then does not prune.
         let may_prune = base_file_only
             && self
                 .file_system_view
