@@ -227,10 +227,16 @@ impl LogFileReader {
     }
 
     /// Read 8 bytes for the log block's length excluding the magic.
-    async fn read_block_length(&mut self) -> Result<u64> {
+    ///
+    /// Returns `None` when the file ends before them, as it does when a writer
+    /// fails right after the magic.
+    async fn read_block_length(&mut self) -> Result<Option<u64>> {
         let mut size_buf = [0u8; 8];
-        self.reader.read_exact(&mut size_buf).await?;
-        Ok(u64::from_be_bytes(size_buf))
+        match self.reader.read_exact(&mut size_buf).await {
+            Ok(_) => Ok(Some(u64::from_be_bytes(size_buf))),
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(None),
+            Err(e) => Err(CoreError::ReadLogFileError(e)),
+        }
     }
 
     /// Push a predicate into this file's parquet log blocks.
@@ -462,8 +468,7 @@ impl LogFileReader {
         let mut num_entries_buf = [0u8; 4];
         self.reader.read_exact(&mut num_entries_buf).await?;
         let num_entries = u32::from_be_bytes(num_entries_buf);
-        let mut metadata: HashMap<BlockMetadataKey, String> =
-            HashMap::with_capacity(num_entries as usize);
+        let mut metadata: HashMap<BlockMetadataKey, String> = HashMap::new();
         for _ in 0..num_entries {
             let mut key_buf = [0u8; 4];
             self.reader.read_exact(&mut key_buf).await?;
@@ -533,7 +538,9 @@ impl LogFileReader {
             return Ok(None);
         }
 
-        let block_length = self.read_block_length().await?;
+        let Some(block_length) = self.read_block_length().await? else {
+            return Ok(Some(self.create_corrupted_block(magic_pos).await?));
+        };
         if self.is_block_corrupted(magic_pos, block_length).await? {
             return Ok(Some(self.create_corrupted_block(magic_pos).await?));
         }
@@ -652,7 +659,9 @@ impl LogFileReader {
             return Ok(None);
         }
 
-        let block_length = self.read_block_length().await?;
+        let Some(block_length) = self.read_block_length().await? else {
+            return Ok(Some(self.create_corrupted_block(magic_pos).await?));
+        };
         // Validate before parsing the body: a corrupt or truncated block must
         // yield a corrupt marker and resume at the next block, rather than
         // failing the whole file on one bad span.
@@ -1077,7 +1086,7 @@ mod tests {
         let magic_pos = 0;
         let real_length = {
             reader.read_magic().await?;
-            reader.read_block_length().await?
+            reader.read_block_length().await?.unwrap()
         };
         assert!(
             !reader.is_block_corrupted(magic_pos, real_length).await?,
@@ -1089,6 +1098,39 @@ mod tests {
                 .await?,
             "a length disagreeing with the trailing pointer must be reported corrupt"
         );
+        Ok(())
+    }
+
+    /// A file that ends inside a block's length, as one whose writer failed
+    /// right after the magic does, keeps the blocks before it.
+    #[tokio::test]
+    async fn test_block_cut_off_before_its_length_is_corrupt() -> Result<()> {
+        let (dir, file_name) = get_valid_log_avro_data();
+        let good = std::fs::read(PathBuf::from(&dir).join(&file_name)).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let expected = vec![BlockType::AvroData, BlockType::Corrupted];
+
+        for bytes_after_magic in [0, 3, 7] {
+            let mut bytes = good.clone();
+            bytes.extend_from_slice(MAGIC);
+            bytes.resize(bytes.len() + bytes_after_magic, 0);
+            std::fs::write(tmp.path().join(&file_name), &bytes).unwrap();
+
+            let eager = create_log_file_reader(dir, &file_name)
+                .await?
+                .read_all_blocks(&InstantRange::up_to("99991231235959999", "utc"))
+                .await?;
+            let types: Vec<_> = eager.iter().map(|b| b.block_type.clone()).collect();
+            assert_eq!(types, expected, "{bytes_after_magic} bytes after the magic");
+
+            let headers_only = create_log_file_reader(dir, &file_name)
+                .await?
+                .read_all_blocks_metadata_only_unbounded()
+                .await?;
+            let types: Vec<_> = headers_only.iter().map(|b| b.block_type.clone()).collect();
+            assert_eq!(types, expected, "{bytes_after_magic} bytes after the magic");
+        }
         Ok(())
     }
 

@@ -529,11 +529,11 @@ async fn test_write_result_completion_time_matches_timeline() {
         ] {
             let completed = instants
                 .iter()
-                .find(|i| Some(&i.timestamp) == instant.as_ref())
+                .find(|i| Some(&i.requested_time) == instant.as_ref())
                 .unwrap_or_else(|| panic!("{table_type:?}: {verb} instant not on the timeline"));
             assert!(completion_time.is_some(), "{table_type:?} {verb}");
             assert_eq!(
-                completion_time, &completed.completion_timestamp,
+                completion_time, &completed.completion_time,
                 "{table_type:?} {verb}"
             );
         }
@@ -4672,7 +4672,7 @@ async fn test_empty_record_key_rejected() {
         "{err}"
     );
     assert!(
-        table.timeline.get_latest_commit_timestamp().is_err(),
+        table.timeline.get_latest_commit_time().is_err(),
         "a rejected key must not leave a commit"
     );
 }
@@ -5710,5 +5710,79 @@ async fn writes_to_a_metadata_only_bootstrap_skeleton_are_refused_before_fencing
             before,
             "a refused write on {format:?} must not leave an instant behind"
         );
+    }
+}
+
+/// Filters joining two comparisons. Each used to parse as one comparison whose value
+/// swallowed the rest, so `id != a AND value > 3` compared `id` with `a AND value > 3` and
+/// matched every row.
+const COMPOUND_FILTERS: [&str; 5] = [
+    "id != a AND value > 3",
+    "id != a && value > 3",
+    "id != a and value > 3",
+    "id NOT IN ('a') AND id IN ('b')",
+    "id = a OR id = b",
+];
+
+const FIVE_ROWS: [(&str, i64); 5] = [("a", 1), ("b", 2), ("c", 3), ("d", 4), ("e", 5)];
+
+async fn five_row_table(dir: &std::path::Path, table_type: &TableTypeValue) -> Table {
+    let mut table = Table::create(dir.to_str().unwrap())
+        .with_table_name("trips")
+        .with_table_type(table_type.clone())
+        .with_record_key_fields(["id"])
+        .create()
+        .await
+        .unwrap();
+    table.append([batch(FIVE_ROWS.to_vec())]).await.unwrap();
+    table
+}
+
+async fn assert_five_rows(table: &Table, context: &str) {
+    let batches = table.read(&ReadOptions::new()).await.unwrap();
+    let expected: Vec<(String, i64)> = FIVE_ROWS
+        .iter()
+        .map(|(id, v)| (id.to_string(), *v))
+        .collect();
+    assert_eq!(rows_by_id(&batches), expected, "{context}");
+}
+
+#[tokio::test]
+async fn test_delete_refuses_compound_filter_and_deletes_nothing() {
+    for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
+        let dir = tempdir().unwrap();
+        let mut table = five_row_table(dir.path(), &table_type).await;
+        for filter in COMPOUND_FILTERS {
+            let context = format!("{table_type:?} delete({filter})");
+            let err = table.delete(filter).await.unwrap_err();
+            assert!(
+                matches!(&err, CoreError::Write(m) if m.contains("AND/OR are not supported")),
+                "{context}: {err}"
+            );
+            assert_five_rows(&table, &context).await;
+        }
+
+        // A quoted value may hold the words and still names one value.
+        let deleted = table.delete("id = 'a AND b'").await.unwrap();
+        assert_eq!(deleted.num_deletes, 0, "{table_type:?}");
+        let deleted = table.delete("id != a").await.unwrap();
+        assert_eq!(deleted.num_deletes, 4, "{table_type:?}");
+    }
+}
+
+#[tokio::test]
+async fn test_update_refuses_compound_filter_and_updates_nothing() {
+    for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
+        let dir = tempdir().unwrap();
+        let mut table = five_row_table(dir.path(), &table_type).await;
+        for filter in COMPOUND_FILTERS {
+            let context = format!("{table_type:?} update({filter})");
+            let err = table.update(filter, set_value(0)).await.unwrap_err();
+            assert!(
+                matches!(&err, CoreError::Write(m) if m.contains("AND/OR are not supported")),
+                "{context}: {err}"
+            );
+            assert_five_rows(&table, &context).await;
+        }
     }
 }

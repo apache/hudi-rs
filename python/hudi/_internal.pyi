@@ -37,6 +37,8 @@ from typing import Any, ClassVar, Dict, List, Optional, Protocol, Tuple, Union
 
 import pyarrow  # type: ignore[import-untyped]
 
+from hudi._dataset import HudiDataset
+
 __version__: str
 
 class _ArrowStreamExportable(Protocol):
@@ -54,7 +56,56 @@ WriteData = Union[
 def _config_keys() -> Dict[str, List[Tuple[str, str]]]: ...
 
 class HudiCoreError(Exception):
-    """Raised for errors from the Hudi core library."""
+    """
+    Raised for errors from the Hudi core library.
+
+    The failures callers most often handle raise a subclass, so ``except HudiCoreError``
+    catches every one of them. Errors raised through DataFusion keep this base class.
+    """
+
+class HudiTableNotFoundError(HudiCoreError):
+    """
+    No Hudi table exists at the base URI: it has neither ``.hoodie/hoodie.properties``
+    nor its backup.
+    """
+
+class HudiSchemaMismatchError(HudiCoreError):
+    """
+    A schema error, most often data, a filter or a projection that does not match the
+    table's schema, such as an append or upsert whose columns differ from the table's or
+    a filter on a column the table lacks. A table schema or stored data that cannot be
+    interpreted raises it too.
+    """
+
+class HudiUnsupportedError(HudiCoreError):
+    """
+    The table, config or operation is valid Hudi but not supported here, such as an
+    upsert with ``update_columns`` on a merge-on-read table.
+    """
+
+class HudiWriteConflictError(HudiCoreError):
+    """
+    An instant file this write needs already exists, so the write stopped before
+    committing. It changed no rows; a pending instant may remain for rollback.
+
+    Another writer may have started the same instant, or a failed write left the file
+    behind, so make sure no other writer is running on the table before retrying. Table
+    creation writes the metadata table's first instants under fixed names, so a conflict
+    there comes from files a failed creation left behind, and every retry fails the same
+    way until they are removed.
+    """
+
+class HudiInvalidConfigError(HudiCoreError):
+    """
+    A config value cannot be parsed or is not one the config accepts, or a user option
+    conflicts with the table's ``hoodie.properties``.
+    """
+
+class HudiStorageError(HudiCoreError):
+    """
+    A storage operation failed, such as denied access or a network error. A data file
+    that fails to open or decode during a read raises :class:`HudiCoreError` instead.
+    """
 
 class HudiQueryType:
     """Selects the read semantic on :class:`HudiReadOptions`."""
@@ -76,7 +127,7 @@ class HudiReadOptions:
     """
     Options for all Hudi read APIs (snapshot, time-travel, incremental, eager and streaming).
 
-    Mirrors the Rust ``ReadOptions`` struct shape: only three stored attributes —
+    Mirrors the Rust ``ReadOptions`` struct shape, with only three stored attributes:
     ``filters``, ``projection``, ``hudi_options``. All other knobs (query type,
     timestamps, batch size) are set via the chainable ``with_*`` builders, which
     insert into ``hudi_options`` under the matching ``HudiReadConfig`` key.
@@ -196,6 +247,21 @@ class HudiRecordBatchStream:
 
     def __iter__(self) -> "HudiRecordBatchStream": ...
     def __next__(self) -> "pyarrow.RecordBatch": ...
+    def __arrow_c_stream__(self, requested_schema: Optional[object] = None) -> object:
+        """
+        Export the rest of the stream as an Arrow C stream (the Arrow PyCapsule interface),
+        so ``pyarrow.RecordBatchReader.from_stream``, ``duckdb.from_arrow`` and
+        ``polars.from_arrow`` consume it without copying.
+
+        A stream from :meth:`HudiTable.read_stream` declares
+        :meth:`HudiTable.get_read_schema` of its options, also when no row matches. A stream
+        from :class:`HudiFileGroupReader` reads its first batch here to learn the schema and
+        keeps that batch on the stream; it has no columns when it has no batch.
+        Exporting consumes the stream like iterating does. A ``requested_schema`` is applied
+        with pyarrow's casts; a pyarrow too old to cast to it exports the declared schema,
+        which the capsule protocol allows.
+        """
+        ...
 
 @dataclass(init=False)
 class HudiFileGroupReader:
@@ -234,9 +300,8 @@ class HudiFileGroupReader:
         """
         Read a file slice from a base file path and a list of log file paths.
 
-        An empty ``base_file_path`` merges the log files alone, which needs a reader
-        from :meth:`HudiTable.create_file_group_reader_with_options`. Pass
-        :meth:`HudiFileSlice.log_files_relative_paths` to leave out the log files
+        An empty ``base_file_path`` merges the log files alone. From table version 8,
+        pass :meth:`HudiFileSlice.log_files_relative_paths` to leave out the log files
         of a commit that never completed.
         """
         ...
@@ -283,8 +348,9 @@ class HudiFileSlice:
     Attributes:
         file_id (str): The id of the file group this file slice belongs to.
         partition_path (str): The path of the partition containing this file slice.
-        creation_instant_time (str): The creation instant time of this file slice.
-        base_file_name (str): The name of the base file.
+        base_instant_time (str): The base instant time of this file slice, the instant that
+            created it.
+        base_file_name (str): The name of the base file, or an empty string when the slice has none.
         base_file_size (int): The on-disk size of the base file in bytes.
         base_file_byte_size (int): The in-memory size of the base file in bytes.
         log_file_names (List[str]): The names of the ordered log files.
@@ -294,7 +360,7 @@ class HudiFileSlice:
 
     file_id: str
     partition_path: str
-    creation_instant_time: str
+    base_instant_time: str
     base_file_name: str
     base_file_size: int
     base_file_byte_size: int
@@ -302,6 +368,15 @@ class HudiFileSlice:
     log_file_sizes: List[int]
     num_records: int
 
+    @property
+    def creation_instant_time(self) -> str:
+        """
+        Deprecated alias of :attr:`base_instant_time`.
+
+        .. deprecated:: 0.8.0
+            Use :attr:`base_instant_time` instead.
+        """
+        ...
     def total_size_bytes(self) -> int:
         """Total on-disk size (base + log files) in bytes.
 
@@ -331,7 +406,8 @@ class HudiFileSlice:
         Returns the relative path of the base file for this file slice.
 
         Returns:
-            str: The relative path of the base file.
+            str: The relative path of the base file, or an empty string when the
+                slice has no base file.
         """
         ...
     def log_files_relative_paths(self) -> List[str]:
@@ -350,13 +426,38 @@ class HudiInstant:
     """
 
     @property
-    def timestamp(self) -> str:
+    def requested_time(self) -> str:
         """
         The instant time, i.e. when the action was requested, in the Hudi timeline format
         (``yyyyMMddHHmmssSSS`` or ``yyyyMMddHHmmss``).
 
         Returns:
-            str: The requested timestamp of the instant.
+            str: The requested time of the instant.
+        """
+        ...
+    @property
+    def completion_time(self) -> Optional[str]:
+        """
+        When the action completed, in the Hudi timeline format.
+
+        On table version 8 and later, pass it to :meth:`HudiReadOptions.with_start_timestamp`
+        to read the commits that completed after this one.
+
+        Returns:
+            Optional[str]: The completion time, or ``None`` when the instant is not completed or
+                the table's timeline records no completion times (table version 6).
+        """
+        ...
+    @property
+    def timestamp(self) -> str:
+        """
+        Deprecated alias of :attr:`requested_time`.
+
+        .. deprecated:: 0.8.0
+            Use :attr:`requested_time` instead.
+
+        Returns:
+            str: The requested time of the instant.
         """
         ...
     @property
@@ -379,10 +480,22 @@ class HudiInstant:
         """
         ...
     @property
+    def epoch_millis(self) -> int:
+        """
+        The requested time (:attr:`requested_time`) as milliseconds since the Unix epoch, reading
+        it in the table's timeline timezone (``hoodie.table.timeline.timezone``, UTC when unset).
+
+        Returns:
+            int: Milliseconds since the Unix epoch.
+        """
+        ...
+    @property
     def epoch_mills(self) -> int:
         """
-        The instant time (:attr:`timestamp`) as milliseconds since the Unix epoch, reading it in
-        the table's timeline timezone (``hoodie.table.timeline.timezone``, UTC when unset).
+        Deprecated alias of :attr:`epoch_millis`.
+
+        .. deprecated:: 0.8.0
+            Use :attr:`epoch_millis` instead.
 
         Returns:
             int: Milliseconds since the Unix epoch.
@@ -397,6 +510,14 @@ class HudiTable:
     A ``HudiTable`` must not be shared across threads while a write is running:
     each write method takes exclusive access to the instance, so a concurrent
     call on it raises ``RuntimeError``. Use one instance per thread.
+
+    A child process started with ``fork`` can keep using a ``HudiTable`` the parent
+    opened on local storage. On cloud storage, open the table again in the child, and
+    register DataFusion table providers again there. Fork only while no hudi call or
+    record batch stream is in progress and no background compaction is running: a
+    background compaction started in the parent never completes in the child, so
+    :meth:`await_compaction` there does not return, and writes to that table there
+    do not start a background compaction either.
 
     Attributes:
         base_uri (str): The base URI of the Hudi table.
@@ -414,6 +535,11 @@ class HudiTable:
         Parameters:
             base_uri (str): The base URI of the Hudi table.
             options (Optional[Dict[str, str]]): Additional configuration options (optional).
+
+        Raises:
+            HudiTableNotFoundError: If no table exists at ``base_uri``.
+            HudiInvalidConfigError: If an option conflicts with the table's
+                ``hoodie.properties`` or has an invalid value.
         """
         ...
     def hudi_options(self) -> Dict[str, str]:
@@ -565,6 +691,60 @@ class HudiTable:
     ) -> List["pyarrow.RecordBatch"]:
         """
         Read records, dispatching on ``options.query_type``.
+
+        A read that matches no rows returns an empty list; :meth:`to_pyarrow_table`
+        returns a table with the read's schema instead.
+        """
+        ...
+    def get_read_schema(
+        self, options: Optional[HudiReadOptions] = None
+    ) -> "pyarrow.Schema":
+        """
+        The schema of the batches a read with ``options`` returns, known before reading.
+
+        It is the table's current schema, with the ``_hoodie_*`` meta fields in front when
+        the table populates them, narrowed to ``options.projection`` in its order. A table
+        with no commit and no create schema has an empty read schema whatever the
+        projection. Otherwise, raises ``HudiCoreError`` when the projection names a
+        column the table does not have.
+
+        This holds for file group reader version 2, the default. With
+        ``hoodie.read.file.group.reader.version=1`` a read can return a base file's own
+        columns, which :meth:`to_pyarrow_table` and the stream export then refuse.
+        """
+        ...
+    def to_pyarrow_table(
+        self, options: Optional[HudiReadOptions] = None
+    ) -> "pyarrow.Table":
+        """
+        Read records into a ``pyarrow.Table``, dispatching on ``options.query_type``
+        like :meth:`read`.
+
+        The table's schema is :meth:`get_read_schema` of ``options`` whether or not any
+        row matches, so an empty result is an empty table with the read's columns.
+        The whole result is held in memory; :meth:`to_dataset` and
+        :meth:`read_stream` read it lazily.
+        """
+        ...
+    def to_pandas(self, options: Optional[HudiReadOptions] = None) -> Any:
+        """
+        Read records into a ``pandas.DataFrame``: :meth:`to_pyarrow_table` converted by
+        ``pyarrow.Table.to_pandas``. Requires pandas.
+        """
+        ...
+    def to_dataset(self, options: Optional[HudiReadOptions] = None) -> "HudiDataset":
+        """
+        A lazy, re-scannable :class:`HudiDataset` over reads with ``options``.
+
+        It is not a ``pyarrow.dataset.Dataset``; it provides that class's scanning
+        methods (``schema``, ``scanner``, ``to_batches``, ``to_table``, ``head``,
+        ``count_rows``) and an Arrow C stream. Each scan runs a Hudi read, so a
+        merge-on-read snapshot returns its merged rows, never base-file rows a log file
+        updated or deleted. Polars scans it with ``polars.scan_pyarrow_dataset``, pushing
+        its projection and predicate into the scan; DuckDB scans it as an Arrow stream,
+        or ``dataset.scanner(columns=..., filter=...)`` to read only some columns.
+        ``options.filters`` prune partitions and files as they do for :meth:`read`.
+        Needs pyarrow 15 or later.
         """
         ...
     def compute_table_stats(
@@ -653,6 +833,9 @@ class HudiTable:
 
         Returns:
             HudiWriteResult: ``num_writes`` and ``num_inserts`` are the rows written.
+
+        Raises:
+            HudiSchemaMismatchError: If ``data`` does not match the table schema.
         """
         ...
     def upsert(
@@ -670,6 +853,10 @@ class HudiTable:
 
         Returns:
             HudiWriteResult: The commit and its update/insert counts.
+
+        Raises:
+            HudiSchemaMismatchError: If ``data`` does not match the table schema.
+            HudiUnsupportedError: If ``update_columns`` is set on a merge-on-read table.
         """
         ...
     def update(
@@ -687,6 +874,7 @@ class HudiTable:
 
         Parameters:
             predicate (str): A single binary predicate such as ``"city = 'nyc'"``.
+                ``AND`` and ``OR`` are not supported; quote a value with spaces or symbols in it.
             updates (Union[Dict[str, Any], pyarrow.RecordBatch, pyarrow.Table]): Column values to
                 set, either as a dict or as a one-row batch carrying only those columns.
                 Dict values must fit their column's type exactly, except that a float32
@@ -712,6 +900,7 @@ class HudiTable:
 
         Parameters:
             predicate (str): A single binary predicate such as ``"id IN ('t1', 't2')"``.
+                ``AND`` and ``OR`` are not supported; quote a value with spaces or symbols in it.
                 Predicates on the record key use the index; others scan the table.
 
         Returns:
@@ -921,13 +1110,51 @@ class HudiTimeline:
             str: The commit metadata as a JSON string.
         """
         ...
-    def get_latest_commit_timestamp(self) -> str:
+    def get_latest_commit_time(self) -> str:
         """
-        Returns the instant time of the latest completed commit, delta commit, or replace
+        Returns the requested time of the latest completed commit, delta commit, or replace
         commit. Raises ``HudiCoreError`` if the table has no completed commit.
 
+        The latest commit is the one with the greatest requested time. On table version 8 and
+        above, commits can complete out of requested order, so this can differ from the latest
+        completion time.
+
         Returns:
-            str: The instant time in the Hudi timeline format.
+            str: The requested time in the Hudi timeline format.
+        """
+        ...
+    def get_latest_commit_timestamp(self) -> str:
+        """
+        Deprecated alias of :meth:`get_latest_commit_time`.
+
+        .. deprecated:: 0.8.0
+            Use :meth:`get_latest_commit_time` instead.
+
+        Returns:
+            str: The requested time in the Hudi timeline format.
+        """
+        ...
+    def get_latest_completion_time(self) -> str:
+        """
+        Returns the greatest completion time among the completed commits, delta commits and
+        replace commits. Raises ``HudiCoreError`` if the table has no completed commit.
+
+        Pass it to :meth:`HudiReadOptions.with_start_timestamp` as the checkpoint for the next
+        incremental read, which then reads the commits that complete after it. That covers every
+        commit not yet complete when this timeline was loaded as long as completion times
+        increase: a commit that completes at or before the checkpoint, from a writer whose clock
+        lags or in the same millisecond, is skipped.
+
+        On table version 6, whose timeline records no completion times, returns the latest
+        requested time, which is what incremental reads bound there. A commit requested earlier
+        that was still pending when the timeline was loaded, as with concurrent writers, is then
+        skipped.
+
+        Where either can happen, start the next read from an earlier checkpoint and drop the rows
+        already read, matched by ``_hoodie_commit_time`` and record key.
+
+        Returns:
+            str: The completion time in the Hudi timeline format.
         """
         ...
     def get_latest_avro_schema(self) -> str:
