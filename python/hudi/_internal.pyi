@@ -37,6 +37,8 @@ from typing import Any, ClassVar, Dict, List, Optional, Protocol, Tuple, Union
 
 import pyarrow  # type: ignore[import-untyped]
 
+from hudi._dataset import HudiDataset
+
 __version__: str
 
 class _ArrowStreamExportable(Protocol):
@@ -54,7 +56,56 @@ WriteData = Union[
 def _config_keys() -> Dict[str, List[Tuple[str, str]]]: ...
 
 class HudiCoreError(Exception):
-    """Raised for errors from the Hudi core library."""
+    """
+    Raised for errors from the Hudi core library.
+
+    The failures callers most often handle raise a subclass, so ``except HudiCoreError``
+    catches every one of them. Errors raised through DataFusion keep this base class.
+    """
+
+class HudiTableNotFoundError(HudiCoreError):
+    """
+    No Hudi table exists at the base URI: it has neither ``.hoodie/hoodie.properties``
+    nor its backup.
+    """
+
+class HudiSchemaMismatchError(HudiCoreError):
+    """
+    A schema error, most often data, a filter or a projection that does not match the
+    table's schema, such as an append or upsert whose columns differ from the table's or
+    a filter on a column the table lacks. A table schema or stored data that cannot be
+    interpreted raises it too.
+    """
+
+class HudiUnsupportedError(HudiCoreError):
+    """
+    The table, config or operation is valid Hudi but not supported here, such as an
+    upsert with ``update_columns`` on a merge-on-read table.
+    """
+
+class HudiWriteConflictError(HudiCoreError):
+    """
+    An instant file this write needs already exists, so the write stopped before
+    committing. It changed no rows; a pending instant may remain for rollback.
+
+    Another writer may have started the same instant, or a failed write left the file
+    behind, so make sure no other writer is running on the table before retrying. Table
+    creation writes the metadata table's first instants under fixed names, so a conflict
+    there comes from files a failed creation left behind, and every retry fails the same
+    way until they are removed.
+    """
+
+class HudiInvalidConfigError(HudiCoreError):
+    """
+    A config value cannot be parsed or is not one the config accepts, or a user option
+    conflicts with the table's ``hoodie.properties``.
+    """
+
+class HudiStorageError(HudiCoreError):
+    """
+    A storage operation failed, such as denied access or a network error. A data file
+    that fails to open or decode during a read raises :class:`HudiCoreError` instead.
+    """
 
 class HudiQueryType:
     """Selects the read semantic on :class:`HudiReadOptions`."""
@@ -230,6 +281,21 @@ class HudiRecordBatchStream:
 
     def __iter__(self) -> "HudiRecordBatchStream": ...
     def __next__(self) -> "pyarrow.RecordBatch": ...
+    def __arrow_c_stream__(self, requested_schema: Optional[object] = None) -> object:
+        """
+        Export the rest of the stream as an Arrow C stream (the Arrow PyCapsule interface),
+        so ``pyarrow.RecordBatchReader.from_stream``, ``duckdb.from_arrow`` and
+        ``polars.from_arrow`` consume it without copying.
+
+        A stream from :meth:`HudiTable.read_stream` declares
+        :meth:`HudiTable.get_read_schema` of its options, also when no row matches. A stream
+        from :class:`HudiFileGroupReader` reads its first batch here to learn the schema and
+        keeps that batch on the stream; it has no columns when it has no batch.
+        Exporting consumes the stream like iterating does. A ``requested_schema`` is applied
+        with pyarrow's casts; a pyarrow too old to cast to it exports the declared schema,
+        which the capsule protocol allows.
+        """
+        ...
 
 @dataclass(init=False)
 class HudiFileGroupReader:
@@ -499,6 +565,11 @@ class HudiTable:
         Parameters:
             base_uri (str): The base URI of the Hudi table.
             options (Optional[Dict[str, str]]): Additional configuration options (optional).
+
+        Raises:
+            HudiTableNotFoundError: If no table exists at ``base_uri``.
+            HudiInvalidConfigError: If an option conflicts with the table's
+                ``hoodie.properties`` or has an invalid value.
         """
         ...
     def hudi_options(self) -> Dict[str, str]:
@@ -680,6 +751,60 @@ class HudiTable:
     ) -> List["pyarrow.RecordBatch"]:
         """
         Read records, dispatching on ``options.query_type``.
+
+        A read that matches no rows returns an empty list; :meth:`to_pyarrow_table`
+        returns a table with the read's schema instead.
+        """
+        ...
+    def get_read_schema(
+        self, options: Optional[HudiReadOptions] = None
+    ) -> "pyarrow.Schema":
+        """
+        The schema of the batches a read with ``options`` returns, known before reading.
+
+        It is the table's current schema, with the ``_hoodie_*`` meta fields in front when
+        the table populates them, narrowed to ``options.projection`` in its order. A table
+        with no commit and no create schema has an empty read schema whatever the
+        projection. Otherwise, raises ``HudiCoreError`` when the projection names a
+        column the table does not have.
+
+        This holds for file group reader version 2, the default. With
+        ``hoodie.read.file.group.reader.version=1`` a read can return a base file's own
+        columns, which :meth:`to_pyarrow_table` and the stream export then refuse.
+        """
+        ...
+    def to_pyarrow_table(
+        self, options: Optional[HudiReadOptions] = None
+    ) -> "pyarrow.Table":
+        """
+        Read records into a ``pyarrow.Table``, dispatching on ``options.query_type``
+        like :meth:`read`.
+
+        The table's schema is :meth:`get_read_schema` of ``options`` whether or not any
+        row matches, so an empty result is an empty table with the read's columns.
+        The whole result is held in memory; :meth:`to_dataset` and
+        :meth:`read_stream` read it lazily.
+        """
+        ...
+    def to_pandas(self, options: Optional[HudiReadOptions] = None) -> Any:
+        """
+        Read records into a ``pandas.DataFrame``: :meth:`to_pyarrow_table` converted by
+        ``pyarrow.Table.to_pandas``. Requires pandas.
+        """
+        ...
+    def to_dataset(self, options: Optional[HudiReadOptions] = None) -> "HudiDataset":
+        """
+        A lazy, re-scannable :class:`HudiDataset` over reads with ``options``.
+
+        It is not a ``pyarrow.dataset.Dataset``; it provides that class's scanning
+        methods (``schema``, ``scanner``, ``to_batches``, ``to_table``, ``head``,
+        ``count_rows``) and an Arrow C stream. Each scan runs a Hudi read, so a
+        merge-on-read snapshot returns its merged rows, never base-file rows a log file
+        updated or deleted. Polars scans it with ``polars.scan_pyarrow_dataset``, pushing
+        its projection and predicate into the scan; DuckDB scans it as an Arrow stream,
+        or ``dataset.scanner(columns=..., filter=...)`` to read only some columns.
+        ``options.filters`` prune partitions and files as they do for :meth:`read`.
+        Needs pyarrow 15 or later.
         """
         ...
     def compute_table_stats(
@@ -768,6 +893,9 @@ class HudiTable:
 
         Returns:
             HudiWriteResult: ``num_writes`` and ``num_inserts`` are the rows written.
+
+        Raises:
+            HudiSchemaMismatchError: If ``data`` does not match the table schema.
         """
         ...
     def upsert(
@@ -785,6 +913,10 @@ class HudiTable:
 
         Returns:
             HudiWriteResult: The commit and its update/insert counts.
+
+        Raises:
+            HudiSchemaMismatchError: If ``data`` does not match the table schema.
+            HudiUnsupportedError: If ``update_columns`` is set on a merge-on-read table.
         """
         ...
     def update(
@@ -802,6 +934,7 @@ class HudiTable:
 
         Parameters:
             predicate (str): A single binary predicate such as ``"city = 'nyc'"``.
+                ``AND`` and ``OR`` are not supported; quote a value with spaces or symbols in it.
             updates (Union[Dict[str, Any], pyarrow.RecordBatch, pyarrow.Table]): Column values to
                 set, either as a dict or as a one-row batch carrying only those columns.
                 Dict values must fit their column's type exactly, except that a float32
@@ -827,6 +960,7 @@ class HudiTable:
 
         Parameters:
             predicate (str): A single binary predicate such as ``"id IN ('t1', 't2')"``.
+                ``AND`` and ``OR`` are not supported; quote a value with spaces or symbols in it.
                 Predicates on the record key use the index; others scan the table.
 
         Returns:

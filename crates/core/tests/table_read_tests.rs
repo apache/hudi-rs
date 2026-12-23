@@ -611,6 +611,76 @@ async fn a_replacecommit_completing_after_a_later_commit_takes_the_next_version(
     Ok(())
 }
 
+/// A path without `.hoodie/hoodie.properties` holds no table; that is told
+/// apart from other storage errors so callers can create the table instead.
+#[tokio::test]
+async fn open_without_table_properties_is_table_not_found() {
+    let dir = tempfile::tempdir().unwrap();
+    for path in [dir.path().join("missing"), dir.path().to_path_buf()] {
+        let err = Table::new(path.to_str().unwrap()).await.unwrap_err();
+        assert!(
+            matches!(err, CoreError::TableNotFound(_)) && err.to_string().contains("no Hudi table"),
+            "{err}"
+        );
+    }
+}
+
+/// A table whose `hoodie.properties` is missing while its backup is present is
+/// mid table-config update, so it is not reported as a missing table.
+#[tokio::test]
+async fn open_with_only_table_properties_backup_is_not_table_not_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("t");
+    Table::create(base.to_str().unwrap())
+        .with_table_name("t")
+        .with_record_key_fields(["id"])
+        .create()
+        .await
+        .unwrap();
+    let hoodie = base.join(".hoodie");
+    std::fs::rename(
+        hoodie.join("hoodie.properties"),
+        hoodie.join("hoodie.properties.backup"),
+    )
+    .unwrap();
+    let err = Table::new(base.to_str().unwrap()).await.unwrap_err();
+    assert!(
+        matches!(err, CoreError::Storage(_)) && err.to_string().contains("hoodie.properties"),
+        "{err}"
+    );
+}
+
+/// The data table exists when its metadata table lacks `hoodie.properties`, so
+/// opening the metadata table does not report a missing table.
+#[tokio::test]
+async fn open_missing_metadata_table_is_not_table_not_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("t");
+    let uri = base.to_str().unwrap();
+    let mut table = Table::create(uri)
+        .with_table_name("t")
+        .with_record_key_fields(["id"])
+        .create()
+        .await
+        .unwrap();
+    let ids = std::sync::Arc::new(StringArray::from(vec!["a"]));
+    table
+        .append([RecordBatch::try_from_iter([("id", ids as _)]).unwrap()])
+        .await
+        .unwrap();
+    std::fs::remove_file(base.join(".hoodie/metadata/.hoodie/hoodie.properties")).unwrap();
+    let err = Table::new(uri)
+        .await
+        .unwrap()
+        .new_metadata_table()
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, CoreError::MetadataTable(_)) && err.to_string().contains(".hoodie/metadata"),
+        "{err}"
+    );
+}
+
 /// Test helper module for v6 tables (pre-1.0 spec)
 mod v6_tables {
     use super::*;
@@ -4668,6 +4738,15 @@ mod schema_on_read_evolution {
                     .read_metadata_table_files_partition_arrow(&[])
                     .await,
                 "metadata table files partition",
+            );
+            // A reader the table hands out reads the same files by name. A fresh
+            // table, as no plan has checked the schema history on it yet.
+            assert_rename_refused(
+                Table::new(base_url.path())
+                    .await?
+                    .create_file_group_reader_with_options(None, std::iter::empty::<(&str, &str)>())
+                    .await,
+                "file group reader",
             );
         }
         Ok(())
