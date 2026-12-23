@@ -22,7 +22,7 @@
 /// with log-only inserts produces, which rs verbs never create themselves.
 async fn fabricate_log_only_slice(table: &mut Table, partition: &str, rows: RecordBatch) {
     let storage = table.file_system_view.storage.clone();
-    let instant = crate::write::append::generate_instant_time().await;
+    let instant = crate::write::append::generate_instant_time("local").await;
     crate::write::fence_timeline_instant(
         storage.as_ref(),
         &super::timeline_dir(table),
@@ -1295,7 +1295,7 @@ async fn test_rollback_removes_a_lone_metadata_requested_file() {
         .await
         .unwrap();
 
-    let failed = crate::write::append::generate_instant_time().await;
+    let failed = crate::write::append::generate_instant_time("local").await;
     let storage = table.file_system_view.storage.clone();
     for name in [
         format!(".hoodie/timeline/{failed}.commit.requested"),
@@ -2142,7 +2142,10 @@ async fn test_single_writer_heartbeat_age_decides_rollback() {
     for (options, age, rolled_back) in cases {
         let dir = tempfile::tempdir().unwrap();
         let table = seeded_table(dir.path(), TableTypeValue::CopyOnWrite).await;
-        let pending = crate::write::append::generate_instant_time().await;
+        let pending = crate::write::append::generate_instant_time(
+            &crate::write::metadata::timeline_timezone(&table.hudi_configs),
+        )
+        .await;
         let storage = table.file_system_view.storage.clone();
         for name in [
             format!(".hoodie/timeline/{pending}.commit.requested"),

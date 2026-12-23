@@ -218,7 +218,10 @@ pub(crate) async fn start_commit(
     let listed = super::rollback::list_timeline(storage.as_ref(), &timeline_dir(table)).await?;
     let failed = super::rollback::ensure_no_other_live_writer(table, listed).await?;
     let fence = super::WriteFence::for_staged_commit(table, failed)?;
-    let instant = generate_instant_time().await;
+    let instant = generate_instant_time(&crate::write::metadata::timeline_timezone(
+        &table.hudi_configs,
+    ))
+    .await;
     let mut started = AbandonOnDrop {
         heartbeats: &table.heartbeats,
         instant: Some(instant.clone()),

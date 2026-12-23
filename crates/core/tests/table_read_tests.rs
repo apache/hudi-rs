@@ -4338,6 +4338,61 @@ mod schema_on_read_evolution {
     }
 }
 
+mod schema_on_write_evolution {
+    use super::*;
+
+    async fn ids(table: &Table, filter: (&str, &str, &str)) -> Result<Vec<String>> {
+        let options = ReadOptions::new().with_filters([filter])?;
+        let mut ids: Vec<String> = table
+            .read(&options)
+            .await?
+            .iter()
+            .flat_map(|batch| {
+                let ids = batch.column_by_name("id").unwrap();
+                let ids = ids.as_any().downcast_ref::<StringArray>().unwrap();
+                ids.iter().flatten().map(str::to_string).collect::<Vec<_>>()
+            })
+            .collect();
+        ids.sort();
+        Ok(ids)
+    }
+
+    /// `v` was an int when the first file group and its column stats were
+    /// written (9, 50, 100) and is a string since (`"7"`); as text, "9" sorts
+    /// after "100", so those stats bound nothing. Pruning reads the metadata
+    /// table's column stats, or the base file footers with it disabled.
+    #[tokio::test]
+    async fn test_stats_written_before_int_to_string_do_not_prune() -> Result<()> {
+        let zip = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../test/data/schema_evolution/int_to_string_cow.zip");
+        let path = hudi_test::extract_test_table_fresh(&zip).join("int_to_string_cow");
+        for metadata_enabled in ["true", "false"] {
+            let table = Table::new_with_options(
+                path.to_str().unwrap(),
+                [("hoodie.metadata.enable", metadata_enabled)],
+            )
+            .await?;
+            for (filter, expected) in [
+                (("v", "=", "9"), vec!["k1"]),
+                (("v", "=", "50"), vec!["k2"]),
+                (("v", "=", "100"), vec!["k3"]),
+                (("v", "=", "7"), vec!["k4"]),
+                (("v", ">=", "5"), vec!["k1", "k2", "k4"]),
+                (("v", "<", "2"), vec!["k3"]),
+            ] {
+                let ids = ids(&table, filter).await?;
+                assert_eq!(ids, expected, "{filter:?}, metadata {metadata_enabled}");
+            }
+            // The second file group's stats were written as strings and still prune.
+            let slices = table
+                .get_file_slices(&ReadOptions::new().with_filters([("v", "=", "50")])?)
+                .await?;
+            assert_eq!(slices.len(), 1, "metadata {metadata_enabled}");
+        }
+        Ok(())
+    }
+}
+
 /// Time travel to an instant the cleaner has already cleaned.
 ///
 /// The expected outcomes are what Hudi 1.1.1's Spark reader returns for the

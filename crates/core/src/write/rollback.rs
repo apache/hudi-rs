@@ -657,7 +657,10 @@ async fn rollback_instant(
                 ),
                 version: Some(1),
             };
-            let rollback_ts = generate_instant_time().await;
+            let rollback_ts = generate_instant_time(&crate::write::metadata::timeline_timezone(
+                &table.hudi_configs,
+            ))
+            .await;
             storage
                 .put_file_if_absent(
                     &format!("{timeline_dir}/{rollback_ts}.rollback.requested"),
@@ -751,7 +754,10 @@ async fn rollback_instant(
     // Rollback runs only on timeline layout 2 (enforced by
     // `ensure_writable_table_version`), so completed rollbacks always carry a
     // distinct completion timestamp.
-    let completion = generate_instant_time().await;
+    let completion = generate_instant_time(&crate::write::metadata::timeline_timezone(
+        &table.hudi_configs,
+    ))
+    .await;
     storage
         .put_file_if_absent(
             &format!("{timeline_dir}/{rollback_ts}_{completion}.rollback"),
