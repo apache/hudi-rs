@@ -1511,5 +1511,28 @@ mod tests {
         for id in ["c", "d", "e", "f"] {
             assert_eq!(key_read(&handle, id).await, (1, 1), "{id}");
         }
+
+        // An upsert by a freshly opened table takes the completion times from
+        // the loaded timeline, and must find the key rather than insert it again.
+        let mut writer = Table::new(path).await.unwrap();
+        writer.upsert([key_batch(&["e"])]).await.unwrap();
+        let handle = Table::new(path).await.unwrap();
+        let options = crate::config::read_options::ReadOptions::new();
+        let batches = handle.read(&options).await.unwrap();
+        let ids: Vec<_> = batches
+            .iter()
+            .flat_map(|batch| {
+                let ids = batch.column_by_name("id").unwrap();
+                let ids = arrow_cast::cast(ids, &arrow_schema::DataType::Utf8).unwrap();
+                let ids = ids.as_any().downcast_ref::<arrow_array::StringArray>();
+                ids.unwrap()
+                    .iter()
+                    .flatten()
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(ids.iter().filter(|id| *id == "e").count(), 1, "{ids:?}");
+        assert_eq!(ids.len(), 12, "{ids:?}");
     }
 }
