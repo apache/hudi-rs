@@ -22,8 +22,10 @@
 //! `update`, `delete`, `delete_keys`, `overwrite`, and `dynamic_partition_overwrite`. A write that
 //! changes data is one commit, and updates the metadata table (when enabled) in the same
 //! transaction. Merge-on-read tables also compact (experimental) with `compact` and
-//! `await_compaction`. This module holds [`WriteResult`], [`UpsertOptions`],
-//! [`CompactionResult`], the [`TableCreateBuilder`] behind
+//! `await_compaction`. Files staged with [`CreateHandle`] and [`MergeHandle`] are committed
+//! with `start_commit`, which takes a [`WriteOperationType`], `commit` and `recommit`, which
+//! take [`CommitOptions`], `rollback` and `pending_commits`. This module holds
+//! [`WriteResult`], [`UpsertOptions`], [`CompactionResult`], the [`TableCreateBuilder`] behind
 //! [`Table::create`](crate::table::Table::create), and the lock provider types. Every write
 //! returns a [`WriteResult`].
 
@@ -36,6 +38,7 @@ pub mod lock;
 pub(crate) mod markers;
 pub(crate) mod metadata;
 mod metadata_compaction;
+mod operation;
 #[cfg(test)]
 mod request_tests;
 mod rewrite;
@@ -43,9 +46,9 @@ mod variant;
 pub use variant::AppendOptions;
 pub(crate) mod rollback;
 pub(crate) mod sizing;
+pub(crate) mod transaction;
 
 pub(crate) use append::append_batches;
-pub(crate) use append::set_commit_timezone;
 pub use create::TableCreateBuilder;
 pub use file::{EncodedFile, ParquetFileWriter, ParquetFileWriterBuilder};
 pub(crate) use keygen::{
@@ -53,6 +56,7 @@ pub(crate) use keygen::{
     ensure_supported_key_generator,
 };
 pub use lock::{InProcessLockProvider, LockLease, LockProvider};
+pub use operation::WriteOperationType;
 pub use rewrite::handles::{
     AppendHandle, CreateHandle, MergeHandle, WriteHandleBuilder, WriteStatus,
 };
@@ -63,6 +67,7 @@ pub(crate) use rewrite::{
     upsert_batches,
 };
 pub(crate) use rewrite::{ensure_parquet_base_file_format, ensure_writable_table_version};
+pub use transaction::CommitOptions;
 
 use std::collections::HashMap;
 use std::str::FromStr;
@@ -74,6 +79,7 @@ use crate::file_group::log_file::{BlockMetadataKey, BlockType};
 use crate::metadata::meta_field::MetaField;
 use crate::schema::delete::delete_record_list_avro_schema_json;
 use crate::storage::Storage;
+use crate::storage::error::StorageError;
 use crate::table::partition::PARTITION_METAFIELD_PREFIX;
 use crate::timeline::instant::{Action, Instant};
 use crate::util::concurrency::AbortOnDrop;
@@ -330,7 +336,8 @@ pub(crate) async fn fence_timeline_instant_and(
             &requested.relative_path_with_base(timeline_dir)?,
             requested_bytes,
         )
-        .await?;
+        .await
+        .map_err(instant_conflict)?;
     let inflight_path = inflight.relative_path_with_base(timeline_dir)?;
     // Both are awaited before a failure is reported, so neither put is
     // dropped in flight to land behind a later rollback.
@@ -338,8 +345,17 @@ pub(crate) async fn fence_timeline_instant_and(
         storage.put_file_if_absent(&inflight_path, inflight_bytes),
         beside
     );
-    inflight?;
+    inflight.map_err(instant_conflict)?;
     beside
+}
+
+fn instant_conflict(error: StorageError) -> CoreError {
+    match error {
+        StorageError::AlreadyExists(path, _) => CoreError::WriteConflict(format!(
+            "'{path}' already exists: another writer started the same instant or a failed write left it"
+        )),
+        error => error.into(),
+    }
 }
 
 /// Concurrent file-write tasks per write (optional
@@ -702,12 +718,33 @@ pub(crate) fn commit_metadata_bytes(
     partition_to_replace_file_ids: Option<HashMap<String, Vec<String>>>,
     schema: &arrow_schema::Schema,
 ) -> Result<Vec<u8>> {
+    commit_metadata_bytes_with_extra(
+        table,
+        operation,
+        partition_to_write_stats,
+        partition_to_replace_file_ids,
+        schema,
+        &HashMap::new(),
+    )
+}
+
+/// [`commit_metadata_bytes`] with caller entries in `extraMetadata`, under
+/// the `schema` entry as Java's `CommitUtils#buildMetadata` adds them.
+pub(crate) fn commit_metadata_bytes_with_extra(
+    table: &crate::table::Table,
+    operation: &str,
+    partition_to_write_stats: HashMap<String, Vec<crate::metadata::commit::HoodieWriteStat>>,
+    partition_to_replace_file_ids: Option<HashMap<String, Vec<String>>>,
+    schema: &arrow_schema::Schema,
+    extra_metadata: &HashMap<String, String>,
+) -> Result<Vec<u8>> {
     data_instant_metadata_bytes(
         table,
         operation,
         partition_to_write_stats,
         partition_to_replace_file_ids,
         schema,
+        extra_metadata,
         false,
     )
 }
@@ -726,6 +763,7 @@ pub(crate) fn compaction_commit_metadata_bytes(
         partition_to_write_stats,
         None,
         schema,
+        &HashMap::new(),
         true,
     )
 }
@@ -736,11 +774,14 @@ fn data_instant_metadata_bytes(
     partition_to_write_stats: HashMap<String, Vec<crate::metadata::commit::HoodieWriteStat>>,
     partition_to_replace_file_ids: Option<HashMap<String, Vec<String>>>,
     schema: &arrow_schema::Schema,
+    extra_metadata: &HashMap<String, String>,
     compacted: bool,
 ) -> Result<Vec<u8>> {
     let schema_json =
         append::arrow_schema_to_avro_json(&append::strip_meta_fields_from_schema(schema))?;
-    let extra_metadata = Some(HashMap::from([("schema".to_string(), schema_json)]));
+    let mut extra_metadata = extra_metadata.clone();
+    extra_metadata.insert("schema".to_string(), schema_json);
+    let extra_metadata = Some(extra_metadata);
     let layout_two = append::is_layout_two(table);
     match partition_to_replace_file_ids {
         Some(partition_to_replace_file_ids) => {
@@ -811,7 +852,16 @@ pub(crate) async fn complete_write(
             return Err(error);
         }
     };
-    complete_updated_write(table, instant, action, commit_bytes, updated, written_paths).await
+    complete_updated_write(
+        table,
+        instant,
+        action,
+        commit_bytes,
+        updated,
+        written_paths,
+        None,
+    )
+    .await
 }
 
 /// The metadata table partitions a write has updated, for its delta commit.
@@ -937,7 +987,8 @@ pub(crate) async fn update_metadata_table(
 /// The second half of [`complete_write`], after [`update_metadata_table`]:
 /// the index definitions, then under the lock the metadata delta commit, the
 /// completed data instant and post-commit bookkeeping, then a reload of this
-/// handle's timeline.
+/// handle's timeline. `staged_stats` are a staged commit's, checked under the
+/// lock before anything completes; its markers are direct.
 pub(crate) async fn complete_updated_write(
     table: &mut crate::table::Table,
     instant: &str,
@@ -945,6 +996,7 @@ pub(crate) async fn complete_updated_write(
     commit_bytes: Vec<u8>,
     updated: UpdatedMetadataTable,
     written_paths: &[String],
+    staged_stats: Option<&[crate::metadata::commit::HoodieWriteStat]>,
 ) -> Result<CompletedWrite> {
     let storage = table.file_system_view.storage.clone();
     let UpdatedMetadataTable {
@@ -964,11 +1016,16 @@ pub(crate) async fn complete_updated_write(
     }
     let lock = lock::lock_provider_for(table);
     let critical_section = lock.lock().await?;
+    if let Some(stats) = staged_stats {
+        transaction::ensure_committable(table, instant, stats).await?;
+    }
+    let timezone = metadata::timeline_timezone(&table.hudi_configs);
     let metadata_commit = async {
         if fences_metadata_commit || fenced_with_instant {
-            metadata::complete_metadata_commit(storage.as_ref(), instant, mdt_stats).await
+            metadata::complete_metadata_commit(storage.as_ref(), instant, mdt_stats, &timezone)
+                .await
         } else if table.is_metadata_table_enabled() {
-            metadata::write_metadata_commit(storage.as_ref(), instant, mdt_stats).await
+            metadata::write_metadata_commit(storage.as_ref(), instant, mdt_stats, &timezone).await
         } else {
             Ok(())
         }
@@ -980,7 +1037,7 @@ pub(crate) async fn complete_updated_write(
         return Err(error);
     }
     let completion = if append::is_layout_two(table) {
-        Some(append::generate_instant_time().await)
+        Some(append::generate_instant_time(&timezone).await)
     } else {
         None
     };
@@ -1032,10 +1089,14 @@ pub(crate) async fn complete_updated_write(
 
         let _ = table.timeline.reload_completed_commits().await;
     };
-    futures::join!(
-        markers::delete_written_markers(storage.as_ref(), instant),
-        bookkeeping
-    );
+    let delete_markers = async {
+        if staged_stats.is_some() {
+            markers::delete_marker_dir(storage.as_ref(), instant).await;
+        } else {
+            markers::delete_written_markers(storage.as_ref(), instant).await;
+        }
+    };
+    futures::join!(delete_markers, bookkeeping);
     table.clear_read_caches();
     Ok(CompletedWrite {
         completion_time: completion,
@@ -1061,7 +1122,14 @@ pub struct WriteResult {
     /// Number of input keys not previously present. An append looks up no
     /// keys and counts every row.
     pub num_inserts: usize,
-    /// Number of rows deleted.
+    /// Rows removed by this write. Delete operations count the rows they
+    /// remove: copy-on-write rewrites its file groups and counts the removed
+    /// rows, plus any incoming `_hoodie_is_deleted` marker that evicts a stored
+    /// row; merge-on-read writes one tombstone per record key the index locates
+    /// and counts those keys, so the count matches the rows a later scan removes
+    /// while the index is accurate. A filter or key list matching no row makes
+    /// no commit and reports zero. Upserts count their `_hoodie_is_deleted`
+    /// markers on copy-on-write; on merge-on-read they report zero until #1027.
     pub num_deletes: usize,
 }
 
@@ -1133,6 +1201,20 @@ mod tests {
         assert!(
             err.to_string().contains("already exists"),
             "expected instant conflict, got: {err}"
+        );
+    }
+
+    #[test]
+    fn test_instant_conflict_keeps_other_storage_errors() {
+        let err = instant_conflict(StorageError::AlreadyExists("p".to_string(), "e".into()));
+        assert!(
+            matches!(&err, CoreError::WriteConflict(m) if m.starts_with("'p' already exists")),
+            "{err:?}"
+        );
+        let err = instant_conflict(StorageError::InvalidPath("p".to_string()));
+        assert!(
+            matches!(&err, CoreError::Storage(StorageError::InvalidPath(p)) if p == "p"),
+            "{err:?}"
         );
     }
 
