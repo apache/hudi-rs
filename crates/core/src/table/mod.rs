@@ -1196,8 +1196,8 @@ impl Table {
     }
 
     /// The timezone of the timeline's instant times (`hoodie.table.timeline.timezone`): `utc` or
-    /// `local`, and `utc` when the config is unset. [`Table::create`] records `local` unless that
-    /// config is passed with [`TableCreateBuilder::with_option`].
+    /// `local`, and `local` when the config is unset, as in Java. [`Table::create`] records
+    /// `local` unless that config is passed with [`TableCreateBuilder::with_option`].
     pub fn timezone(&self) -> String {
         self.hudi_configs
             .get_or_default(HudiTableConfig::TimelineTimezone)
@@ -3945,7 +3945,7 @@ mod tests {
         assert!(panic::catch_unwind(|| configs.get_or_default(TableVersion)).is_err());
         assert!(panic::catch_unwind(|| configs.get_or_default(TimelineLayoutVersion)).is_err());
         let actual: String = configs.get_or_default(TimelineTimezone).into();
-        assert_eq!(actual, "utc");
+        assert_eq!(actual, "local");
     }
 
     #[tokio::test]

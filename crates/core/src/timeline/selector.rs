@@ -846,6 +846,7 @@ mod tests {
         let configs = Arc::new(HudiConfigs::new([
             (HudiTableConfig::BasePath.as_ref(), "file:///tmp/t"),
             (HudiTableConfig::TimelineLayoutVersion.as_ref(), "2"),
+            (HudiTableConfig::TimelineTimezone.as_ref(), "utc"),
         ]));
         let storage = Storage::new(Arc::new(HashMap::new()), configs.clone()).unwrap();
         let mut timeline = TimelineBuilder::new(configs.clone(), storage)
