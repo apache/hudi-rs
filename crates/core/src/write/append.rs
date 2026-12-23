@@ -963,7 +963,7 @@ fn ensure_batch_schema_matches(
     if schemas_equal_by_fields(table_schema, batch_data) {
         return Ok(());
     }
-    Err(CoreError::Write(format!(
+    Err(CoreError::Schema(format!(
         "append batch schema does not match table schema (table fields={:?}, batch fields={:?})",
         table_schema
             .fields()
