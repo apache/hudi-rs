@@ -26,6 +26,15 @@ use crate::statistics::StatisticsContainer;
 use arrow_schema::{DataType, Schema};
 use std::collections::HashSet;
 
+/// Whether column statistics omit NaN from a column's min/max range, so
+/// range-based pruning must leave filters on that type to the row filter.
+pub(crate) fn stats_omit_nan(data_type: &DataType) -> bool {
+    matches!(
+        data_type,
+        DataType::Float16 | DataType::Float32 | DataType::Float64
+    )
+}
+
 /// A file-level pruner that filters files based on column statistics.
 ///
 /// This pruner uses min/max statistics from Parquet files to determine if a file
@@ -86,20 +95,16 @@ impl FilePruner {
     }
 
     /// Returns a copy without filters on floating-point columns (`Float16`,
-    /// `Float32`, `Float64`).
+    /// `Float32`, `Float64`), for which [`stats_omit_nan`] is `true`.
     ///
-    /// Parquet statistics omit NaN from a float column's range, so footer-based
-    /// pruning leaves those columns to the row filter.
+    /// Parquet and metadata-table `column_stats` bounds can omit NaN from a
+    /// float column's range, so file-level pruning leaves those columns to the
+    /// row filter.
     pub(crate) fn without_float_filters(&self) -> Self {
         let and_filters = self
             .and_filters
             .iter()
-            .filter(|f| {
-                !matches!(
-                    f.field.data_type(),
-                    DataType::Float16 | DataType::Float32 | DataType::Float64
-                )
-            })
+            .filter(|f| !stats_omit_nan(f.field.data_type()))
             .cloned()
             .collect();
         FilePruner { and_filters }
@@ -752,6 +757,21 @@ mod tests {
     fn test_without_float_filters_drops_only_float_columns() {
         use arrow_array::{Float32Array, Float64Array};
 
+        for ty in [DataType::Float16, DataType::Float32, DataType::Float64] {
+            assert!(stats_omit_nan(&ty), "{ty:?} should omit NaN from stats");
+        }
+        for ty in [
+            DataType::Int64,
+            DataType::Utf8,
+            DataType::Decimal128(10, 2),
+            DataType::Date32,
+        ] {
+            assert!(
+                !stats_omit_nan(&ty),
+                "{ty:?} should not be treated as NaN-omitting"
+            );
+        }
+
         let schema = Schema::new(vec![
             Field::new("id", DataType::Int64, false),
             Field::new("f16", DataType::Float16, true),
@@ -782,8 +802,8 @@ mod tests {
             &Schema::empty(),
         )
         .unwrap();
-        let footer_pruner = mixed.without_float_filters();
-        assert!(!footer_pruner.is_empty());
+        let no_float_pruner = mixed.without_float_filters();
+        assert!(!no_float_pruner.is_empty());
 
         let mut matching_id_low_floats = create_stats_with_int_range("id", 60, 80);
         matching_id_low_floats.columns.insert(
@@ -805,9 +825,9 @@ mod tests {
             },
         );
         assert!(!mixed.should_include(&matching_id_low_floats));
-        assert!(footer_pruner.should_include(&matching_id_low_floats));
+        assert!(no_float_pruner.should_include(&matching_id_low_floats));
 
         let low_id = create_stats_with_int_range("id", 1, 10);
-        assert!(!footer_pruner.should_include(&low_id));
+        assert!(!no_float_pruner.should_include(&low_id));
     }
 }
