@@ -4763,6 +4763,89 @@ async fn test_staged_heartbeat_lifecycle() {
     assert_eq!(rows(dir.path()).await, expected(&[("a", 1)]));
 }
 
+/// `is_commit_live` reads another process's heartbeat by its age, a missing
+/// one as not live, and a heartbeat the handle keeps by its own record.
+#[tokio::test]
+async fn test_is_commit_live() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap().to_string();
+    create_table(dir.path(), false).await;
+    let mut writer = Table::new_with_options(&uri, [SLOW_HEARTBEAT])
+        .await
+        .unwrap();
+    let instant = writer
+        .start_commit(WriteOperationType::Upsert)
+        .await
+        .unwrap();
+    let other = other_process(dir.path()).await;
+    assert!(writer.is_commit_live(&instant).await.unwrap());
+    assert!(other.is_commit_live(&instant).await.unwrap());
+    assert!(
+        !other.is_commit_live("20000101000000000").await.unwrap(),
+        "an instant with no heartbeat"
+    );
+
+    // Stored late, as by a stalled refresher: older than either handle's
+    // expiry, so expired for the other process and live for the writer only
+    // by its own record.
+    let heartbeat = dir.path().join(".hoodie/.heartbeat").join(&instant);
+    let set_stored = |at: std::time::SystemTime| {
+        std::fs::File::options()
+            .write(true)
+            .open(&heartbeat)
+            .unwrap()
+            .set_modified(at)
+            .unwrap();
+    };
+    let hours_ago =
+        |hours: u64| std::time::SystemTime::now() - std::time::Duration::from_secs(hours * 3600);
+    // Each handle judges the age by its own settings: ten minutes by default,
+    // ten hours with the slow interval.
+    let slow_other = Table::new_with_options(&format!("file://{uri}"), [SLOW_HEARTBEAT])
+        .await
+        .unwrap();
+    set_stored(hours_ago(1));
+    assert!(!other.is_commit_live(&instant).await.unwrap());
+    assert!(slow_other.is_commit_live(&instant).await.unwrap());
+    set_stored(hours_ago(48));
+    assert!(!slow_other.is_commit_live(&instant).await.unwrap());
+    assert!(writer.is_commit_live(&instant).await.unwrap());
+
+    // Stored again, then gone, as after its writer's rollback elsewhere.
+    set_stored(std::time::SystemTime::now());
+    assert!(other.is_commit_live(&instant).await.unwrap());
+    std::fs::remove_file(&heartbeat).unwrap();
+    assert!(!other.is_commit_live(&instant).await.unwrap());
+
+    // Abandoned, as by a dropped write: not live for the writer while a fresh
+    // file is still stored, as its next write reads it.
+    std::fs::write(&heartbeat, b"").unwrap();
+    writer.heartbeats.abandon(&instant);
+    for _ in 0..100_000 {
+        if !heartbeat.exists() {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(!heartbeat.exists(), "the abandoned heartbeat is deleted");
+    std::fs::write(&heartbeat, b"").unwrap();
+    assert!(other.is_commit_live(&instant).await.unwrap());
+    assert!(!writer.is_commit_live(&instant).await.unwrap());
+    std::fs::remove_file(&heartbeat).unwrap();
+
+    // Only reads: the writer's instant is still pending.
+    assert_eq!(other.pending_commits().await.unwrap(), [instant.as_str()]);
+    for malformed in ["", "../hoodie.properties", "2026-01-01"] {
+        assert!(
+            matches!(
+                other.is_commit_live(malformed).await,
+                Err(CoreError::InvalidValue(_))
+            ),
+            "{malformed:?}"
+        );
+    }
+}
+
 /// While an instant is open, a write verb on another handle, or on the one
 /// that started it, fails with `WriteConflict` and leaves the staged files;
 /// the instant then commits.
@@ -4850,6 +4933,16 @@ async fn test_staged_expired_heartbeat_is_rolled_back_by_another_writer() {
         std::fs::metadata(&heartbeat).unwrap().modified().unwrap(),
         aged
     );
+    // Expired by this handle's own record, which a fresh file does not
+    // override; aged again for the other writer.
+    std::fs::File::options()
+        .write(true)
+        .open(&heartbeat)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now())
+        .unwrap();
+    assert!(!table.is_commit_live(&instant).await.unwrap());
+    age_heartbeat(dir.path(), &instant);
 
     let error = table
         .commit(

@@ -284,6 +284,13 @@ following Java's write client:
    `.clustering.*` instant.
 5. `pending_commits()` lists inflight commit or deltacommit, and
    replacecommit, instants, including those other writers left behind.
+   `is_commit_live(instant)` tells whether one's heartbeat is live: stored
+   and no older than the expiry, as Java's
+   `HoodieHeartbeatClient#isHeartbeatExpired` judges it, negated. A missing
+   heartbeat is not live, and a heartbeat the same handle keeps is judged by
+   that handle's record of its last refresh. Every writer of this crate keeps
+   a heartbeat; a Java writer keeps one only under the `LAZY` failed writes
+   cleaning policy.
 6. `recommit(instant, statuses, schema, options)` completes an inflight instant from
    the statuses the caller checkpointed (`WriteStatus` serializes), as
    Flink's coordinator recommits an instant on restore. It first restarts the
@@ -310,7 +317,10 @@ following Java's write client:
 A caller that acknowledges files before the commit keeps their statuses
 durable and calls `recommit` for each instant it checkpointed after a
 restart, and rolls back the instants it did not checkpoint once their
-writers have stopped. A failed commit
+writers have stopped, which `is_commit_live` tells for another process's
+instant when its writer keeps a heartbeat. The heartbeat is named by the instant alone, so a writer restarted
+after a crash finds its own instants live until their heartbeats expire. A
+failed commit
 leaves the staged files in place. Two open instants that merge into, or
 create, the same file group conflict: the second to commit fails and stays
 inflight, and the caller rolls it back and merges again from the first one's

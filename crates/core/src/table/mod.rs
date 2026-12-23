@@ -2869,8 +2869,9 @@ impl Table {
     /// that found the heartbeat expired before the restart may already be
     /// rolling the instant back: the recommit fails if that rollback shows on
     /// the timeline when the recommit reads it, and otherwise races it. The
-    /// table lock is in-process, so recommit an instant only once the writer
-    /// that started it has stopped.
+    /// table lock is in-process and the heartbeat is not read, so recommit an
+    /// instant only once the writer that started it has stopped; check
+    /// [`Self::is_commit_live`] before taking over another writer's instant.
     pub async fn recommit(
         &mut self,
         instant: &str,
@@ -2894,9 +2895,10 @@ impl Table {
     /// not rolled back: that fails. The heartbeat this handle keeps for the
     /// instant is stopped, and the heartbeat is deleted. As in Java, the
     /// heartbeat is not read: the table lock is in-process, so the writer
-    /// that started the instant must have stopped, as after a restart. An
-    /// instant that a write verb on this handle, or a clone of it, is still
-    /// writing fails with [`CoreError::WriteConflict`].
+    /// that started the instant must have stopped, as after a restart; check
+    /// [`Self::is_commit_live`] before taking over another writer's instant.
+    /// An instant that a write verb on this handle, or a clone of it, is
+    /// still writing fails with [`CoreError::WriteConflict`].
     pub async fn rollback(&mut self, instant: &str) -> Result<bool> {
         self.validate_for_write(async { Ok(()) }).await?;
         let _scope = self.begin_write_scope();
@@ -2933,11 +2935,35 @@ impl Table {
     }
 
     /// Inflight commit (deltacommit on a MOR table) and replacecommit
-    /// instants, the actions [`Self::start_commit`] creates, oldest first. These include instants other writers left behind, so a caller recommits only the instants it
-    /// checkpointed, and rolls back with [`Self::rollback`] only instants
-    /// whose writers have stopped.
+    /// instants, the actions [`Self::start_commit`] creates, oldest first.
+    /// These include instants other writers left behind, so a caller
+    /// recommits only the instants it checkpointed, and rolls back with
+    /// [`Self::rollback`] only instants whose writers have stopped, which
+    /// [`Self::is_commit_live`] tells for a writer that keeps a heartbeat.
     pub async fn pending_commits(&self) -> Result<Vec<String>> {
         crate::write::transaction::pending_commits(self).await
+    }
+
+    /// Whether the heartbeat of `instant` is live: stored, and last stored
+    /// within the expiry, `hoodie.client.heartbeat.interval_in_ms` times
+    /// `hoodie.client.heartbeat.tolerable.misses` as this handle reads them.
+    /// This is Java `HoodieHeartbeatClient#isHeartbeatExpired` negated: a
+    /// missing heartbeat is not live, and for an instant this handle keeps
+    /// open its own record of the last refresh decides. Every writer of this
+    /// crate keeps one; a Java writer keeps one only under the `LAZY` failed
+    /// writes cleaning policy, so under `EAGER` its running instant reads as
+    /// not live.
+    ///
+    /// Neither [`Self::recommit`] nor [`Self::rollback`] reads the heartbeat,
+    /// so check this before taking over an instant another process may still
+    /// be writing. The heartbeat names only the instant: a writer restarted
+    /// after a crash finds its own instant live until it expires, and
+    /// recommits the instants it checkpointed without asking. Fails with
+    /// [`CoreError::InvalidValue`] if `instant` has anything but ASCII
+    /// digits, or if the heartbeat settings are invalid, and with the
+    /// storage error if the heartbeat cannot be read.
+    pub async fn is_commit_live(&self, instant: &str) -> Result<bool> {
+        crate::write::transaction::is_commit_live(self, instant).await
     }
 
     /// Compute estimated table-level statistics for scan planning.

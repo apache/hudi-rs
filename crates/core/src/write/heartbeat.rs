@@ -241,7 +241,7 @@ impl HeartbeatClient {
         let Some(heartbeat) = state.running.get(instant) else {
             return Ok(());
         };
-        let since = Instant::now().saturating_duration_since(*locked(&heartbeat.last_beat));
+        let since = heartbeat.since_last_beat();
         if since > heartbeat.expiry {
             return Err(CoreError::WriteConflict(format!(
                 "Heartbeat for instant {instant} has expired, last heartbeat {} ms ago, \
@@ -251,6 +251,22 @@ impl HeartbeatClient {
             )));
         }
         Ok(())
+    }
+
+    /// Whether the heartbeat of `instant` is live by this handle's own
+    /// record, as Java's `isHeartbeatExpired` reads its in-memory map first:
+    /// for one it runs, whether its last refresh is within the expiry, and
+    /// `false` for one it abandoned, as its next write reads it while the
+    /// file is deleted. `None` for any other, which only its file tells.
+    pub(crate) fn is_live_here(&self, instant: &str) -> Option<bool> {
+        let state = locked(&self.state);
+        if state.abandoned.contains(instant) {
+            return Some(false);
+        }
+        state
+            .running
+            .get(instant)
+            .map(|heartbeat| heartbeat.since_last_beat() <= heartbeat.expiry)
     }
 
     /// Whether this handle runs the heartbeat of `instant` outside any write
@@ -347,6 +363,11 @@ impl HeartbeatClient {
 }
 
 impl Heartbeat {
+    /// How long ago this heartbeat was last stored, on Tokio's clock.
+    fn since_last_beat(&self) -> Duration {
+        Instant::now().saturating_duration_since(*locked(&self.last_beat))
+    }
+
     async fn stop_and_delete(self, instant: String) {
         let _ = self.stop.send(true);
         let _ = self.refresher.await;

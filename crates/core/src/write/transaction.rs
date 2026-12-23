@@ -25,7 +25,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use futures::{StreamExt, TryStreamExt};
 
 use super::append::{generate_instant_time, is_layout_two, timeline_dir};
-use super::heartbeat::HeartbeatSettings;
+use super::heartbeat::{HeartbeatSettings, heartbeat_age};
 use super::markers;
 use super::rollback::{PendingInstant, timeline_listing};
 use super::{
@@ -391,6 +391,26 @@ pub(crate) async fn pending_commits(table: &Table) -> Result<Vec<String>> {
         .filter(|pending| staged_inflight_file(table, pending).is_some())
         .map(|pending| pending.timestamp)
         .collect())
+}
+
+/// Java `HoodieHeartbeatClient#isHeartbeatExpired`, negated: this handle's
+/// own record of a heartbeat it keeps decides, and otherwise the age of the
+/// stored heartbeat, where a missing one is expired.
+pub(crate) async fn is_commit_live(table: &Table, instant: &str) -> Result<bool> {
+    // The instant names the heartbeat's file, so anything else would read
+    // some other file's age.
+    if instant.is_empty() || !instant.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(CoreError::InvalidValue(format!(
+            "'{instant}' is not an instant time: an instant time has only ASCII digits"
+        )));
+    }
+    if let Some(live) = table.heartbeats.is_live_here(instant) {
+        return Ok(live);
+    }
+    let expiry = HeartbeatSettings::from_configs(&table.hudi_configs)?.expiry();
+    Ok(heartbeat_age(&table.file_system_view.storage, instant)
+        .await?
+        .is_some_and(|age| age <= expiry))
 }
 
 /// Java `BaseHoodieWriteClient#commitStats` for an inflight instant, or, with
