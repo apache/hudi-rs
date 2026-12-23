@@ -22,27 +22,33 @@ on:
     branches:
       - main
       - release/**
-    paths-ignore:
-      - '**.md'
-      - '.github/ISSUE_TEMPLATE/**'
-      - '.github/PULL_REQUEST_TEMPLATE.md'
-      - '.asf.yaml'
-      - '.licenserc.yaml'
-      - '.commitlintrc.yaml'
-      - 'LICENSE'
-      - 'NOTICE'
+    # The Python guide's code blocks run in python-tests, so its Markdown is not skipped.
+    paths:
+      - '**'
+      - '!**.md'
+      - '!.github/ISSUE_TEMPLATE/**'
+      - '!.github/PULL_REQUEST_TEMPLATE.md'
+      - '!.asf.yaml'
+      - '!.licenserc.yaml'
+      - '!.commitlintrc.yaml'
+      - '!LICENSE'
+      - '!NOTICE'
+      - 'docs/python/**'
   pull_request:
     branches:
       - main
-    paths-ignore:
-      - '**.md'
-      - '.github/ISSUE_TEMPLATE/**'
-      - '.github/PULL_REQUEST_TEMPLATE.md'
-      - '.asf.yaml'
-      - '.licenserc.yaml'
-      - '.commitlintrc.yaml'
-      - 'LICENSE'
-      - 'NOTICE'
+    # The Python guide's code blocks run in python-tests, so its Markdown is not skipped.
+    paths:
+      - '**'
+      - '!**.md'
+      - '!.github/ISSUE_TEMPLATE/**'
+      - '!.github/PULL_REQUEST_TEMPLATE.md'
+      - '!.asf.yaml'
+      - '!.licenserc.yaml'
+      - '!.commitlintrc.yaml'
+      - '!LICENSE'
+      - '!NOTICE'
+      - 'docs/python/**'
 
 # A pull request keeps only its latest run. A push gets a group per commit, so every commit landed
 # on main or a release branch keeps its own result instead of showing as cancelled.
