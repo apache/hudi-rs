@@ -170,7 +170,10 @@ pub(crate) async fn start_commit(
     let storage = table.file_system_view.storage.clone();
     let lock = super::lock::lock_provider_for(table);
     let _locked = lock.lock().await?;
-    let instant = generate_instant_time().await;
+    let instant = generate_instant_time(&crate::write::metadata::timeline_timezone(
+        &table.hudi_configs,
+    ))
+    .await;
     let timeline = timeline_dir(table);
     let mut fencing: Instant = format!("{instant}.{}.requested", action.as_ref()).parse()?;
     let requested = fencing.relative_path_with_base(&timeline)?;
