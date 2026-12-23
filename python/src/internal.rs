@@ -707,6 +707,10 @@ impl HudiFileGroupReader {
     }
 
     /// Read a file slice from a base file path and a list of log file paths.
+    ///
+    /// An empty ``base_file_path`` merges the log files alone. From table version 8,
+    /// pass :meth:`HudiFileSlice.log_files_relative_paths` to leave out the log files
+    /// of a commit that never completed.
     #[pyo3(signature = (base_file_path, log_file_paths, options=None))]
     fn read_file_slice_from_paths(
         &self,
@@ -1686,7 +1690,8 @@ impl HudiTable {
     ///         partitioning. A bare key is looked up in every partition.
     ///
     /// Returns:
-    ///     HudiWriteResult: No commit is created when no key exists.
+    ///     HudiWriteResult: No commit is created when no key exists, including when
+    ///     ``keys`` is empty.
     fn delete_keys(&mut self, keys: &Bound<'_, PyAny>, py: Python) -> PyResult<HudiWriteResult> {
         let keys = to_hoodie_keys(keys)?;
         let result = py.detach(|| {
@@ -1709,7 +1714,8 @@ impl HudiTable {
     ///         :meth:`append` for accepted types.
     ///
     /// Returns:
-    ///     HudiWriteResult: No commit is created when no key exists.
+    ///     HudiWriteResult: No commit is created when no key exists, including when
+    ///     ``data`` holds no rows.
     fn delete_records(&mut self, data: &Bound<'_, PyAny>, py: Python) -> PyResult<HudiWriteResult> {
         let batches = to_batches(data)?;
         let result = py.detach(|| {
