@@ -215,6 +215,8 @@ impl FileSystemView {
     /// Returns `true` when MDT-based pruning ran (the caller skips footer
     /// pruning). Files with no MDT stats record for some filter column are
     /// kept (conservative), matching the footer path's missing-stats behavior.
+    /// Float filters are left to the row filter (see
+    /// [`FilePruner::without_float_filters`]), matching the footer path.
     async fn apply_stats_pruning_from_mdt_column_stats(
         &self,
         partitions: &mut [(String, Vec<FileGroup>)],
@@ -230,15 +232,16 @@ impl FileSystemView {
         let Some(metadata_table) = metadata_table else {
             return false;
         };
+        let mdt_pruner = file_pruner.without_float_filters();
         if !self.prunes_with_mdt_column_stats(
-            file_pruner.referenced_columns(),
+            mdt_pruner.referenced_columns(),
             configured_base_file_format,
         ) {
             return false;
         }
 
         let filter_columns: Vec<String> = {
-            let mut cols: Vec<String> = file_pruner
+            let mut cols: Vec<String> = mdt_pruner
                 .referenced_columns()
                 .map(str::to_string)
                 .collect();
@@ -359,7 +362,7 @@ impl FileSystemView {
                         },
                     );
                 }
-                file_pruner.should_include(&container)
+                mdt_pruner.should_include(&container)
             });
         }
         true
@@ -369,7 +372,8 @@ impl FileSystemView {
     ///
     /// Returns the filtered list of file groups that pass the pruning check.
     /// Files are included (not pruned) if:
-    /// - The pruner has no filters
+    /// - The pruner has no non-float filters (float columns are left to the row
+    ///   filter because Parquet statistics omit NaN from their ranges)
     /// - The table's base file format does not support footer stats
     /// - The file does not match the configured base file extension
     /// - Column stats cannot be loaded (conservative behavior)
@@ -382,7 +386,8 @@ impl FileSystemView {
         as_of_timestamp: &str,
         configured_base_file_format: Option<&BaseFileFormatValue>,
     ) -> Vec<FileGroup> {
-        if file_pruner.is_empty() {
+        let footer_pruner = file_pruner.without_float_filters();
+        if footer_pruner.is_empty() {
             return file_groups;
         }
 
@@ -402,6 +407,7 @@ impl FileSystemView {
         let retained: Vec<FileGroup> = stream::iter(file_groups)
             .map(|mut fg| {
                 let parquet_reader = &parquet_reader;
+                let footer_pruner = &footer_pruner;
                 async move {
                     let Some(fsl) = fg.get_file_slice_mut_as_of(as_of_timestamp) else {
                         // No file slice as of timestamp, include the file group
@@ -447,7 +453,7 @@ impl FileSystemView {
                         }
                     };
 
-                    if file_pruner.should_include(&col_stats) {
+                    if footer_pruner.should_include(&col_stats) {
                         if let Some(base_file) = fsl.base_file.as_mut() {
                             base_file.file_metadata = Some(file_metadata);
                         }
@@ -1589,5 +1595,220 @@ mod tests {
             file_slices.iter().map(|fsl| &fsl.partition_path).collect();
         assert_eq!(returned_partitions.len(), 1);
         assert!(returned_partitions.contains(&"10".to_string()));
+    }
+
+    /// Parquet footer and MDT `column_stats` bounds can omit NaN from float
+    /// min/max ranges, so both file-pruning paths must keep files with NaN rows
+    /// for float predicates while still pruning on non-float predicates in
+    /// mixed filters.
+    #[tokio::test]
+    async fn fs_view_stats_pruning_keeps_files_holding_nan_in_float_columns() {
+        use crate::config::read_options::ReadOptions;
+        use crate::config::util::empty_options;
+        use crate::storage::counting::CountingObjectStore;
+        use crate::storage::recording::{RequestKind, record_storage_requests};
+        use arrow_array::{Array, Float32Array, Float64Array, RecordBatch, StringArray};
+        use arrow_schema::{DataType, Field};
+
+        let collect_ids = |batches: Vec<RecordBatch>| -> Vec<String> {
+            let mut ids: Vec<String> = batches
+                .iter()
+                .flat_map(|batch| {
+                    let col = batch
+                        .column_by_name("id")
+                        .unwrap()
+                        .as_any()
+                        .downcast_ref::<StringArray>()
+                        .unwrap();
+                    (0..col.len())
+                        .map(|i| col.value(i).to_string())
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            ids.sort();
+            ids
+        };
+
+        for column_stats_enabled in [false, true] {
+            let dir = tempdir().unwrap();
+            let base_path = dir.path().to_str().unwrap();
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Utf8, false),
+                Field::new("f32_col", DataType::Float32, false),
+                Field::new("f64_col", DataType::Float64, false),
+            ]));
+
+            let mut writer = Table::create(base_path)
+                .with_table_name("nan_floats")
+                .with_record_key_fields(["id"])
+                .with_column_stats_enabled(column_stats_enabled)
+                .with_option("hoodie.parquet.small.file.limit", "0")
+                .create()
+                .await
+                .unwrap();
+
+            let batch_pos_nan = RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(StringArray::from(vec!["a1", "a2", "a3"])),
+                    Arc::new(Float32Array::from(vec![1.0_f32, f32::NAN, 10.0])),
+                    Arc::new(Float64Array::from(vec![1.0_f64, f64::NAN, 10.0])),
+                ],
+            )
+            .unwrap();
+            let batch_neg_nan = RecordBatch::try_new(
+                schema,
+                vec![
+                    Arc::new(StringArray::from(vec!["b1", "b2", "b3"])),
+                    Arc::new(Float32Array::from(vec![1.0_f32, -f32::NAN, 10.0])),
+                    Arc::new(Float64Array::from(vec![1.0_f64, -f64::NAN, 10.0])),
+                ],
+            )
+            .unwrap();
+            writer.append([batch_pos_nan]).await.unwrap();
+            writer.append([batch_neg_nan]).await.unwrap();
+
+            let mut table = Table::new(base_path).await.unwrap();
+            assert_eq!(
+                table
+                    .get_metadata_table_partitions()
+                    .contains(&"column_stats".to_string()),
+                column_stats_enabled
+            );
+            let all_slices = table.get_file_slices(&ReadOptions::new()).await.unwrap();
+            assert_eq!(all_slices.len(), 2, "expected two separate base files");
+
+            let read_unpruned = |options: ReadOptions| {
+                let table = &table;
+                let all_slices = &all_slices;
+                async move {
+                    let reader = table
+                        .create_file_group_reader_with_options(Some(&options), empty_options())
+                        .await
+                        .unwrap();
+                    let mut batches = Vec::new();
+                    for slice in all_slices {
+                        batches.push(reader.read_file_slice(slice, &options).await.unwrap());
+                    }
+                    collect_ids(batches)
+                }
+            };
+
+            for (filters, expected_ids, expected_slices) in [
+                (vec![("f64_col", ">", "50")], vec!["a2"], 2usize),
+                (vec![("f64_col", "<", "0")], vec!["b2"], 2usize),
+                (vec![("f32_col", ">", "50")], vec!["a2"], 2usize),
+                (vec![("f32_col", "<", "0")], vec!["b2"], 2usize),
+                (
+                    vec![("id", ">=", "b1"), ("f64_col", "<", "0")],
+                    vec!["b2"],
+                    1usize,
+                ),
+            ] {
+                let options = ReadOptions::new().with_filters(filters.clone()).unwrap();
+                let pruned_ids = collect_ids(table.read(&options).await.unwrap());
+                let unpruned_ids = read_unpruned(options.clone()).await;
+                assert_eq!(
+                    pruned_ids, expected_ids,
+                    "column_stats={column_stats_enabled}, filters {filters:?}"
+                );
+                assert_eq!(
+                    pruned_ids, unpruned_ids,
+                    "column_stats={column_stats_enabled}, filters {filters:?}"
+                );
+                let planned_slices = table.get_file_slices(&options).await.unwrap();
+                assert_eq!(
+                    planned_slices.len(),
+                    expected_slices,
+                    "column_stats={column_stats_enabled}, filters {filters:?}"
+                );
+            }
+
+            // Warm-table check: float-only filters skip Parquet footer reads on
+            // both paths and skip MDT column_stats lookups when enabled.
+            let storage = table.file_system_view.storage.clone();
+            let (store, counts) = CountingObjectStore::new(storage.object_store.clone());
+            table.file_system_view.storage = Storage::new_with_object_store(
+                storage.base_url.as_ref().clone(),
+                store,
+                storage.hudi_configs.clone(),
+            );
+
+            let float_only = ReadOptions::new()
+                .with_filters([("f64_col", "<", "0")])
+                .unwrap();
+            let float_only_slices = table.get_file_slices(&float_only).await.unwrap();
+            assert_eq!(
+                float_only_slices.len(),
+                2,
+                "column_stats={column_stats_enabled}"
+            );
+            assert!(
+                float_only_slices
+                    .iter()
+                    .all(|slice| slice.base_file_column_stats.is_none()),
+                "column_stats={column_stats_enabled}: float-only filters should not populate footer stats"
+            );
+            assert_eq!(
+                counts.requests_to(".parquet"),
+                (0, 0),
+                "column_stats={column_stats_enabled}: float-only filters should not fetch Parquet footers"
+            );
+
+            if column_stats_enabled {
+                assert_eq!(counts.gets(), 0);
+                assert_eq!(counts.heads(), 0);
+                assert!(
+                    !counts
+                        .listed_prefixes()
+                        .iter()
+                        .any(|p| p.contains("column_stats")),
+                    "float-only filters should not list column_stats: {:?}",
+                    counts.listed_prefixes()
+                );
+
+                let mixed = ReadOptions::new()
+                    .with_filters([("id", ">=", "b1"), ("f64_col", "<", "0")])
+                    .unwrap();
+                assert_eq!(table.get_file_slices(&mixed).await.unwrap().len(), 1);
+                assert!(
+                    counts
+                        .listed_prefixes()
+                        .iter()
+                        .any(|p| p.ends_with(".hoodie/metadata/column_stats")),
+                    "mixed filters should prune via MDT column_stats: {:?}",
+                    counts.listed_prefixes()
+                );
+                assert!(counts.gets() > 0);
+                assert_eq!(
+                    counts.requests_to(".parquet"),
+                    (0, 0),
+                    "mixed filters should not fall back to Parquet footers"
+                );
+
+                // Cold-table check: read_metadata_snapshot skips reading
+                // column_stats files for float-only filters.
+                let recording = record_storage_requests(std::time::Duration::ZERO, false);
+                let cold_table = Table::new(base_path).await.unwrap();
+                assert_eq!(
+                    cold_table.get_file_slices(&float_only).await.unwrap().len(),
+                    2
+                );
+                let column_stats_gets: Vec<_> = recording
+                    .log
+                    .requests()
+                    .into_iter()
+                    .filter(|r| {
+                        r.kind == RequestKind::Get
+                            && r.path.contains("/.hoodie/metadata/column_stats/")
+                    })
+                    .collect();
+                drop(recording);
+                assert!(
+                    column_stats_gets.is_empty(),
+                    "cold float-only plan should not read column_stats files: {column_stats_gets:#?}"
+                );
+            }
+        }
     }
 }

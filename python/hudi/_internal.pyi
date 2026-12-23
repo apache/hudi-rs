@@ -35,7 +35,17 @@ Resources:
 """
 
 from dataclasses import dataclass
-from typing import Any, ClassVar, Dict, List, Optional, Protocol, Tuple, Union
+from typing import (
+    Any,
+    ClassVar,
+    Dict,
+    List,
+    Optional,
+    Protocol,
+    Sequence,
+    Tuple,
+    Union,
+)
 
 import pyarrow  # type: ignore[import-untyped]
 
@@ -137,18 +147,19 @@ class HudiReadOptions:
     from the bag.
 
     Attributes:
-        filters (List[Tuple[str, str, str]]): Column filters as ``(field, op, value)`` tuples.
+        filters (List[Tuple[str, str, Union[str, List[str]]]]): Column filters as ``(field, op, value)``
+            tuples. ``IN`` and ``NOT IN`` values are returned as a list, also when set as a string.
         projection (Optional[List[str]]): Column names to read. If None, all columns are read.
         hudi_options (Dict[str, str]): Per-read Hudi configs (``hoodie.*``).
     """
 
-    filters: List[Tuple[str, str, str]]
+    filters: List[Tuple[str, str, Union[str, List[str]]]]
     projection: Optional[List[str]]
     hudi_options: Dict[str, str]
 
     def __init__(
         self,
-        filters: Optional[List[Tuple[str, str, str]]] = None,
+        filters: Optional[List[Tuple[str, str, Union[str, Sequence[str]]]]] = None,
         projection: Optional[List[str]] = None,
         hudi_options: Optional[Dict[str, str]] = None,
     ):
@@ -156,9 +167,10 @@ class HudiReadOptions:
         Initializes the HudiReadOptions.
 
         Parameters:
-            filters (Optional[List[Tuple[str, str, str]]]): Column filters as ``(field, op, value)``
-                tuples. Parsed and cardinality-validated immediately; an unrecognized operator
-                or empty ``IN`` / ``NOT IN`` value list raises ``HudiCoreError``.
+            filters (Optional[List[Tuple[str, str, Union[str, Sequence[str]]]]]): Column filters as
+                ``(field, op, value)`` tuples, with ``value`` as in :meth:`with_filters`. Parsed
+                and cardinality-validated immediately; an unrecognized operator or empty ``IN`` /
+                ``NOT IN`` value list raises ``HudiCoreError``.
             projection (Optional[List[str]]): Column names to read. If None, all columns are read.
             hudi_options (Optional[Dict[str, str]]): Per-read Hudi configs (``hoodie.*``).
         """
@@ -209,8 +221,21 @@ class HudiReadOptions:
     def with_batch_size(self, size: int) -> "HudiReadOptions":
         """Target rows per batch for streaming reads. Raises ``HudiCoreError`` if ``size == 0``."""
         ...
-    def with_filters(self, filters: List[Tuple[str, str, str]]) -> "HudiReadOptions":
-        """Set column filters as ``(field, op, value)`` tuples. Parses and cardinality-validates immediately; an unrecognized operator or empty ``IN`` / ``NOT IN`` value list raises ``HudiCoreError``."""
+    def with_filters(
+        self, filters: List[Tuple[str, str, Union[str, Sequence[str]]]]
+    ) -> "HudiReadOptions":
+        """
+        Set column filters as ``(field, op, value)`` tuples. Parses and cardinality-validates
+        immediately; an unrecognized operator or empty ``IN`` / ``NOT IN`` value list raises
+        ``HudiCoreError``.
+
+        For ``IN`` and ``NOT IN``, each item of a list or tuple ``value`` is matched exactly:
+        ``("id", "IN", [" a", "c,d"])`` matches the keys ``" a"`` and ``"c,d"``. The items must
+        be ``str``; any other item raises ``TypeError``. A string ``value`` is split on commas
+        and each item is trimmed of surrounding whitespace; ``\\,`` is a literal comma and ``\\\\``
+        a literal backslash. Other operators take a string ``value``; a list raises
+        ``HudiCoreError``.
+        """
         ...
     def with_projection(self, columns: List[str]) -> "HudiReadOptions":
         """Set the column names to read, replacing any previous projection."""
