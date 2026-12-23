@@ -142,7 +142,10 @@ async fn begin_instant(
     let fences_metadata_commit = crate::write::metadata::fences_metadata_commit_with_instant(table);
     let lock = crate::write::lock::lock_provider_for(table);
     let critical_section = lock.lock().await?;
-    let instant = generate_instant_time().await;
+    let instant = generate_instant_time(&crate::write::metadata::timeline_timezone(
+        &table.hudi_configs,
+    ))
+    .await;
     let fenced = instant.clone();
     let fencing = Box::pin(async move {
         let _critical_section = critical_section;

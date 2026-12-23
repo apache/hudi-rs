@@ -111,7 +111,10 @@ pub(crate) async fn start_commit(table: &Table, operation: WriteOperationType) -
     let storage = table.file_system_view.storage.clone();
     let lock = super::lock::lock_provider_for(table);
     let _locked = lock.lock().await?;
-    let instant = generate_instant_time().await;
+    let instant = generate_instant_time(&crate::write::metadata::timeline_timezone(
+        &table.hudi_configs,
+    ))
+    .await;
     let timeline = timeline_dir(table);
     let requested = format!("{timeline}/{instant}.{}.requested", Action::Commit.as_ref());
     let inflight = format!("{timeline}/{instant}.inflight");

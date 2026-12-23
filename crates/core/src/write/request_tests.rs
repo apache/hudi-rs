@@ -502,7 +502,7 @@ async fn test_write_after_failed_write_lists_the_timeline_again() {
     let ((), clean) = requests_of(TableTypeValue::MergeOnRead, upsert).await;
 
     let (failed, after_failure) = requests_of(TableTypeValue::MergeOnRead, async |table| {
-        let failed = crate::write::append::generate_instant_time().await;
+        let failed = crate::write::append::generate_instant_time("local").await;
         let storage = table.file_system_view.storage.clone();
         for state in ["requested", "inflight"] {
             storage

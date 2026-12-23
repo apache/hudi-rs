@@ -208,11 +208,11 @@ jobs:
             fi
           done
       # `lance` is off by default in hudi-core, so a plain dependency must not
-      # build the Lance stack, its opendal store or the object_store 0.14 shim.
+      # build the Lance stack or the object_store 0.14 shim.
       # Two-sided like the rocksdb check: found with the feature, absent without.
       - name: Assert a default hudi-core pulls no Lance stack
         run: |
-          for pkg in lance-core opendal object_store@0.14; do
+          for pkg in lance-core lance-io object_store@0.14; do
             if ! out=$(cargo tree -p hudi-core --features lance -e normal,build -i "$pkg" 2>&1) \
                || ! printf '%s\n' "$out" | grep -q "^${pkg%@*} "; then
               echo "cargo tree did not find $pkg with --features lance"
@@ -222,6 +222,19 @@ jobs:
             fi
             if out=$(cargo tree -p hudi-core -e normal,build -i "$pkg" 2>&1); then
               echo "$pkg is reachable from a default hudi-core"
+              printf '%s\n' "$out"
+              exit 1
+            elif ! printf '%s\n' "$out" | grep -q 'did not match any packages'; then
+              echo "cargo tree failed for a reason other than $pkg being absent"
+              printf '%s\n' "$out"
+              exit 1
+            fi
+          done
+          # Even with `lance` enabled, `lance-io`'s default cloud stores stay off:
+          # hudi-core wraps its own `object_store` rather than building Lance's.
+          for pkg in opendal aws-config reqsign-core; do
+            if out=$(cargo tree -p hudi-core --features lance -e normal,build -i "$pkg" 2>&1); then
+              echo "$pkg is reachable from hudi-core --features lance"
               printf '%s\n' "$out"
               exit 1
             elif ! printf '%s\n' "$out" | grep -q 'did not match any packages'; then

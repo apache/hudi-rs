@@ -565,8 +565,9 @@ fn merge_max(a: Option<ColumnStatValue>, b: Option<ColumnStatValue>) -> Option<C
 /// A decoded stat value as a single-element Arrow array of `target` type.
 ///
 /// Builds the value in its natural Arrow type, then casts to the schema's
-/// column type; `None` when the cast is not possible (callers treat that as
-/// "no stats" and include the file — the conservative direction).
+/// column type; `None` when the cast is not possible or cannot represent the
+/// value (callers treat that as "no stats" and include the file, the
+/// conservative direction).
 pub(crate) fn stat_value_to_array(
     value: &ColumnStatValue,
     target: &arrow_schema::DataType,
@@ -604,7 +605,39 @@ pub(crate) fn stat_value_to_array(
     if natural.data_type() == target {
         return Some(natural);
     }
-    arrow::compute::cast(&natural, target).ok()
+    // Text and bytes order byte-wise, every other type by value, so a cast
+    // between the two does not keep min <= max ("9" > "100"); stats written
+    // before such a type change bound nothing.
+    let is_bytes = |data_type: &arrow_schema::DataType| {
+        use arrow_schema::DataType as D;
+        matches!(
+            data_type,
+            D::Utf8
+                | D::LargeUtf8
+                | D::Utf8View
+                | D::Binary
+                | D::LargeBinary
+                | D::BinaryView
+                | D::FixedSizeBinary(_)
+        )
+    };
+    if is_bytes(natural.data_type()) != is_bytes(target) {
+        return None;
+    }
+    // Rows widen a float to a double through its decimal string (0.1f reads as
+    // 0.1, not 0.10000000149), so its bound must be widened the same way.
+    if matches!(
+        (natural.data_type(), target),
+        (DataType::Float32, DataType::Float64)
+    ) {
+        let field = Arc::new(arrow_schema::Field::new("", target.clone(), true));
+        return crate::schema::batch_evolution::evolve_array(&natural, &field).ok();
+    }
+    // A safe cast yields a null for a value it cannot represent (bytes that are
+    // not UTF-8 read as text), and a null bound must not prune.
+    arrow::compute::cast(&natural, target)
+        .ok()
+        .filter(|array| array.is_valid(0))
 }
 
 #[cfg(test)]
@@ -1037,6 +1070,39 @@ mod tests {
 
         // Impossible cast: bytes onto a boolean column -> None (conservative).
         assert!(stat_value_to_array(&V::Bytes(vec![1]), &DataType::Boolean).is_none());
+
+        // Casts between text and other types do not keep the bounds ordered.
+        for (value, target) in [
+            (V::Int(9), DataType::Utf8),
+            (V::Long(9), DataType::LargeUtf8),
+            (V::Double(9.5), DataType::Utf8View),
+            (V::Date(19000), DataType::Utf8),
+            (V::Int(9), DataType::Binary),
+            (V::String("9".into()), DataType::Int64),
+            (V::String("2024-01-01".into()), DataType::Date32),
+        ] {
+            assert!(
+                stat_value_to_array(&value, &target).is_none(),
+                "{value:?} as {target:?}"
+            );
+        }
+        // Text and bytes share their byte order.
+        let bytes = stat_value_to_array(&V::String("s".into()), &DataType::Binary).unwrap();
+        assert_eq!(bytes.data_type(), &DataType::Binary);
+        let text = stat_value_to_array(&V::Bytes(b"s".to_vec()), &DataType::Utf8).unwrap();
+        assert_eq!(text.data_type(), &DataType::Utf8);
+        // Bytes that are not UTF-8 cast to a null string, which bounds nothing.
+        assert!(stat_value_to_array(&V::Bytes(vec![0xFF]), &DataType::Utf8).is_none());
+
+        // A float widens to the double its rows read as.
+        for (value, expected) in [(0.1f32, 0.1f64), (0.7, 0.7), (-3.4e38, -3.4e38)] {
+            let bound = stat_value_to_array(&V::Float(value), &DataType::Float64).unwrap();
+            let bound = bound
+                .as_any()
+                .downcast_ref::<arrow_array::Float64Array>()
+                .unwrap();
+            assert_eq!(bound.value(0), expected, "{value}");
+        }
     }
 
     /// Footer range extraction across the type matrix: every supported type

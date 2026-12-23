@@ -791,14 +791,16 @@ class HudiTable:
         turns off the indexes that live in it.
 
         Parameters:
-            base_uri (str): Location of the new table.
+            base_uri (str): Location of the new table. A relative local path is resolved against
+                the current directory, folding ``..`` lexically without following symbolic links.
             record_key (Union[str, List[str]]): Record key field(s).
             partition_by (Optional[Union[str, List[str]]]): Partition field(s); unpartitioned if omitted.
             ordering_fields (Optional[Union[str, List[str]]]): Field(s) that pick the winning
                 record when a key is written more than once; commit order if omitted.
             table_type (str): ``"cow"``/``"COPY_ON_WRITE"`` or ``"mor"``/``"MERGE_ON_READ"``,
                 case-insensitive.
-            table_name (Optional[str]): Defaults to the last path segment of ``base_uri``.
+            table_name (Optional[str]): Defaults to the last path segment of the resolved
+                ``base_uri``.
             table_version (Optional[int]): Table version to write, 8 or 9.
             metadata_table_enabled (Optional[bool]): Metadata table.
             record_index_enabled (Optional[bool]): Record-level index in the metadata table.
@@ -872,6 +874,7 @@ class HudiTable:
 
         Parameters:
             predicate (str): A single binary predicate such as ``"city = 'nyc'"``.
+                ``AND`` and ``OR`` are not supported; quote a value with spaces or symbols in it.
             updates (Union[Dict[str, Any], pyarrow.RecordBatch, pyarrow.Table]): Column values to
                 set, either as a dict or as a one-row batch carrying only those columns.
                 Dict values must fit their column's type exactly, except that a float32
@@ -897,6 +900,7 @@ class HudiTable:
 
         Parameters:
             predicate (str): A single binary predicate such as ``"id IN ('t1', 't2')"``.
+                ``AND`` and ``OR`` are not supported; quote a value with spaces or symbols in it.
                 Predicates on the record key use the index; others scan the table.
 
         Returns:
