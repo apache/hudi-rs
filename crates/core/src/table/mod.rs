@@ -769,11 +769,6 @@ impl Table {
         );
         layout?;
         let beside = beside?;
-        // Instants must be minted in the table's declared timeline timezone
-        // (Spark writers default to LOCAL); set before any instant is minted.
-        crate::write::set_commit_timezone(&crate::write::metadata::timeline_timezone(
-            &self.hudi_configs,
-        ));
         // Boxed so the file slice listing's future does not deepen every write
         // future's layout past the compiler's query depth limit.
         Box::pin(self.refuse_write_to_bootstrap_skeletons()).await?;

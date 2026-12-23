@@ -49,7 +49,6 @@ pub(crate) mod sizing;
 pub(crate) mod transaction;
 
 pub(crate) use append::append_batches;
-pub(crate) use append::set_commit_timezone;
 pub use create::TableCreateBuilder;
 pub use file::{EncodedFile, ParquetFileWriter, ParquetFileWriterBuilder};
 pub(crate) use keygen::{
@@ -1020,11 +1019,13 @@ pub(crate) async fn complete_updated_write(
     if let Some(stats) = staged_stats {
         transaction::ensure_committable(table, instant, stats).await?;
     }
+    let timezone = metadata::timeline_timezone(&table.hudi_configs);
     let metadata_commit = async {
         if fences_metadata_commit || fenced_with_instant {
-            metadata::complete_metadata_commit(storage.as_ref(), instant, mdt_stats).await
+            metadata::complete_metadata_commit(storage.as_ref(), instant, mdt_stats, &timezone)
+                .await
         } else if table.is_metadata_table_enabled() {
-            metadata::write_metadata_commit(storage.as_ref(), instant, mdt_stats).await
+            metadata::write_metadata_commit(storage.as_ref(), instant, mdt_stats, &timezone).await
         } else {
             Ok(())
         }
@@ -1036,7 +1037,7 @@ pub(crate) async fn complete_updated_write(
         return Err(error);
     }
     let completion = if append::is_layout_two(table) {
-        Some(append::generate_instant_time().await)
+        Some(append::generate_instant_time(&timezone).await)
     } else {
         None
     };
