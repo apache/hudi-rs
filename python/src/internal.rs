@@ -1610,6 +1610,7 @@ impl HudiTable {
     ///
     /// Parameters:
     ///     predicate (str): A single binary predicate such as ``"city = 'nyc'"``.
+    ///         ``AND`` and ``OR`` are not supported; quote a value with spaces or symbols in it.
     ///     updates (Union[Dict[str, Any], pyarrow.RecordBatch, pyarrow.Table]): Column values to
     ///         set, either as a dict or as a one-row batch carrying only those columns.
     ///         Dict values must fit their column's type exactly, except that a float32
@@ -1661,6 +1662,7 @@ impl HudiTable {
     ///
     /// Parameters:
     ///     predicate (str): A single binary predicate such as ``"id IN ('t1', 't2')"``.
+    ///         ``AND`` and ``OR`` are not supported; quote a value with spaces or symbols in it.
     ///         Predicates on the record key use the index; others scan the table.
     ///
     /// Returns:
