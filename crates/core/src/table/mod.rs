@@ -1025,6 +1025,12 @@ impl Table {
     /// `_hoodie_record_key` are routed through [`Self::delete_keys`] (RLI when enabled).
     /// Other predicates scan the snapshot and rewrite (COW) or write delete logs (MOR).
     /// A filter that matches no rows succeeds without creating a commit and reports zero deletes.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`CoreError::Write`] on a filter with `AND` or `OR` outside a quoted value,
+    /// or whose value is not one literal: a quoted string, or a token without spaces or
+    /// symbols.
     pub async fn delete(&mut self, filter: &str) -> Result<WriteResult> {
         let filter = parse_write_filter(filter)?;
         ensure_record_key_list_parsable(&self.hudi_configs, &filter)?;
@@ -1114,6 +1120,10 @@ impl Table {
     /// `updates` must contain exactly one row. Every non-meta data column present in
     /// `updates` is written onto matching target rows; other columns are preserved.
     /// Predicates may target any column. Zero matches succeed without a commit.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`CoreError::Write`] on a filter that [`Self::delete`] refuses.
     pub async fn update(&mut self, filter: &str, updates: RecordBatch) -> Result<WriteResult> {
         let filter = parse_write_filter(filter)?;
         ensure_record_key_list_parsable(&self.hudi_configs, &filter)?;
@@ -3075,12 +3085,28 @@ impl Table {
     }
 }
 
+/// The grammar [`Table::delete`] and [`Table::update`] accept, named in their errors.
+const WRITE_FILTER_GRAMMAR: &str = "a single comparison `<field> <op> <value>`, where <op> is one \
+     of =, !=, <, <=, >, >=, IN, NOT IN; AND/OR are not supported, so quote a value with \
+     spaces or symbols in it and use IN for several values of one field";
+
 fn parse_write_filter(filter: &str) -> Result<Filter> {
+    let filter = filter.trim();
+    let invalid = || {
+        CoreError::Write(format!(
+            "write filter must be {WRITE_FILTER_GRAMMAR}, got '{filter}'"
+        ))
+    };
+    // The split below takes everything after the operator as the value, so an unquoted
+    // `AND`/`OR` would become part of a value: `id != a AND x > 1` would match every row.
+    if has_unquoted_connective(filter) {
+        return Err(invalid());
+    }
     // `NOT IN` must be tried before `IN`, which it contains as a substring.
     const OPERATORS: [&str; 8] = ["!=", ">=", "<=", "=", ">", "<", " NOT IN ", " IN "];
-    let filter = filter.trim();
     for operator in OPERATORS {
-        if let Some((field, value)) = filter.split_once(operator) {
+        let at = find_outside_quotes(filter, operator);
+        if let Some((field, value)) = at.map(|i| (&filter[..i], &filter[i + operator.len()..])) {
             let field = field.trim();
             let raw = value.trim();
             if field.is_empty() || raw.is_empty() {
@@ -3093,11 +3119,13 @@ fn parse_write_filter(filter: &str) -> Result<Filter> {
                     .strip_prefix('(')
                     .and_then(|v| v.strip_suffix(')'))
                     .unwrap_or(raw);
-                let values: Vec<String> = inner
-                    .split(',')
-                    .map(|v| v.trim().trim_matches('\'').trim_matches('"').to_string())
-                    .filter(|v| !v.is_empty())
-                    .collect();
+                let mut values = Vec::new();
+                for v in split_outside_quotes(inner, ',') {
+                    // A trailing comma leaves an empty item; a quoted '' is a value.
+                    if !v.trim().is_empty() {
+                        values.push(literal(v.trim()).ok_or_else(invalid)?.to_string());
+                    }
+                }
                 if values.is_empty() {
                     break;
                 }
@@ -3105,22 +3133,90 @@ fn parse_write_filter(filter: &str) -> Result<Filter> {
                 let operator = crate::expr::ExprOperator::from_str(operator)?;
                 return Filter::new(field.to_string(), operator, values);
             }
-            let value = raw.trim_matches('\'').trim_matches('"');
-            // Leftover quotes mean the input was more than one comparison
-            // (e.g. `id = 'a' OR id = 'b'`); erroring beats silently matching
-            // nothing.
-            if value.contains('\'') || value.contains('"') {
-                return Err(CoreError::Write(format!(
-                    "write filter must be a single comparison (AND/OR are not supported; \
-                     use `IN` for multiple keys), got '{filter}'"
-                )));
-            }
+            // Anything after one literal means the input was more than one comparison
+            // (`id = 'a' OR id = 'b'`, `id != a && x > 1`); erroring beats matching
+            // rows the caller did not name.
+            let value = literal(raw).ok_or_else(invalid)?;
             return Filter::try_from((field, operator, value));
         }
     }
-    Err(CoreError::Write(format!(
-        "write filter must be a single comparison such as `id = 'a'`, got '{filter}'"
-    )))
+    Err(invalid())
+}
+
+/// Whether `filter` has an `AND` or `OR` word (any case) outside a quoted value.
+fn has_unquoted_connective(filter: &str) -> bool {
+    let mut quote = None;
+    let mut word = String::new();
+    for c in filter.chars().chain(std::iter::once(' ')) {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None if c.is_alphanumeric() || c == '_' => {
+                word.push(c);
+                continue;
+            }
+            None => {
+                if word.eq_ignore_ascii_case("AND") || word.eq_ignore_ascii_case("OR") {
+                    return true;
+                }
+                if c == '\'' || c == '"' {
+                    quote = Some(c);
+                }
+            }
+        }
+        word.clear();
+    }
+    false
+}
+
+/// The byte offset of the first `pattern` in `filter` that is not inside a quoted value.
+fn find_outside_quotes(filter: &str, pattern: &str) -> Option<usize> {
+    let mut quote = None;
+    for (i, c) in filter.char_indices() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None if filter[i..].starts_with(pattern) => return Some(i),
+            None if c == '\'' || c == '"' => quote = Some(c),
+            None => {}
+        }
+    }
+    None
+}
+
+/// `list` split on each `sep` that is not inside a quoted value.
+fn split_outside_quotes(list: &str, sep: char) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut quote = None;
+    let mut start = 0;
+    for (i, c) in list.char_indices() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None if c == '\'' || c == '"' => quote = Some(c),
+            None if c == sep => {
+                parts.push(&list[start..i]);
+                start = i + c.len_utf8();
+            }
+            None => {}
+        }
+    }
+    parts.push(&list[start..]);
+    parts
+}
+
+/// The one literal `value` holds: a quoted string without its quotes, or an unquoted token.
+/// `None` when it holds more, such as a quote left inside it, or an unquoted value with
+/// whitespace or an operator, `;`, `&`, `|` or a parenthesis in it.
+fn literal(value: &str) -> Option<&str> {
+    match value.chars().next() {
+        Some(q @ ('\'' | '"')) => value
+            .strip_prefix(q)
+            .and_then(|v| v.strip_suffix(q))
+            .filter(|v| !v.contains(q)),
+        _ if value.contains(|c: char| c.is_whitespace() || "'\"=<>!&|;()".contains(c)) => None,
+        _ => Some(value),
+    }
 }
 
 /// Java `HoodieTableConfig.BOOTSTRAP_BASE_PATH`, set on a bootstrapped table.
@@ -3153,8 +3249,9 @@ fn refuse_bootstrap_skeletons(hudi_configs: &HudiConfigs, file_slices: &[FileSli
     )))
 }
 
-/// [`parse_write_filter`] splits an `IN` list on every `,`, and every
-/// composite record key contains one, so the list would name key fragments.
+/// Every composite record key contains a `,`, which [`parse_write_filter`] reads as a list
+/// separator in an unquoted `IN` list, so an `IN` list on the record key field is refused
+/// whenever the keys are composite, quoted or not.
 fn ensure_record_key_list_parsable(hudi_configs: &HudiConfigs, filter: &Filter) -> Result<()> {
     if filter.field == MetaField::RecordKey.as_ref()
         && matches!(
@@ -3283,6 +3380,83 @@ mod tests {
         fn test_parse_write_filter_or_clause_errors_instead_of_silent_no_match() {
             let err = parse_write_filter("id = 'a' OR id = 'b'").unwrap_err();
             assert!(err.to_string().contains("single comparison"), "{err}");
+        }
+
+        #[test]
+        fn test_parse_write_filter_refuses_unquoted_and_or() {
+            for filter in [
+                "id != a AND value > 3",
+                "id = a or id = b",
+                "id NOT IN ('a') AND id IN ('b')",
+                "id IN ('a') OR(id = 'b')",
+                "value > 3 AND id = 'a'",
+                "id != a\tAND value > 3",
+                "id != a AND(value > 3)",
+            ] {
+                let err = parse_write_filter(filter).unwrap_err();
+                assert!(
+                    err.to_string().contains("AND/OR are not supported"),
+                    "{filter}: {err}"
+                );
+            }
+        }
+
+        #[test]
+        fn test_parse_write_filter_keeps_and_or_inside_quotes_and_words() {
+            let filter = parse_write_filter("band = 'rock AND roll'").unwrap();
+            assert_eq!(filter.field, "band");
+            assert_eq!(filter.values, vec!["rock AND roll".to_string()]);
+            let filter = parse_write_filter("brand IN (\"or\", andes)").unwrap();
+            assert_eq!(filter.values, vec!["or".to_string(), "andes".to_string()]);
+            let filter = parse_write_filter("name = \"O'Brien\"").unwrap();
+            assert_eq!(filter.values, vec!["O'Brien".to_string()]);
+            // An operator inside a quoted value is part of the value.
+            let filter = parse_write_filter("note = 'x != y'").unwrap();
+            assert_eq!(filter.field, "note");
+            assert_eq!(filter.values, vec!["x != y".to_string()]);
+        }
+
+        #[test]
+        fn test_parse_write_filter_refuses_more_than_one_unquoted_token() {
+            for filter in [
+                "id != a && value > 3",
+                "id != a || id != b",
+                "id != a;",
+                "id !== a",
+                "city = new york",
+                "id IN (a, b c)",
+            ] {
+                let err = parse_write_filter(filter).unwrap_err();
+                assert!(
+                    err.to_string().contains("single comparison"),
+                    "{filter}: {err}"
+                );
+            }
+            let filter = parse_write_filter("ts >= 2024-01-01T00:00:00").unwrap();
+            assert_eq!(filter.values, vec!["2024-01-01T00:00:00".to_string()]);
+        }
+
+        #[test]
+        fn test_parse_write_filter_keeps_a_quoted_empty_in_value() {
+            let filter = parse_write_filter("id NOT IN ('a', '', )").unwrap();
+            assert_eq!(filter.values, vec!["a".to_string(), String::new()]);
+        }
+
+        #[test]
+        fn test_parse_write_filter_in_list_keeps_a_quoted_comma() {
+            let filter = parse_write_filter("id IN ('a, b', c)").unwrap();
+            assert_eq!(filter.values, vec!["a, b".to_string(), "c".to_string()]);
+        }
+
+        #[test]
+        fn test_parse_write_filter_refuses_a_quote_left_inside_a_value() {
+            for filter in ["id IN ('a', b')", "id NOT IN ('a)", "id = 'a", "id = 'a'b'"] {
+                let err = parse_write_filter(filter).unwrap_err();
+                assert!(
+                    err.to_string().contains("single comparison"),
+                    "{filter}: {err}"
+                );
+            }
         }
 
         #[test]
