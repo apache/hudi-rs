@@ -142,7 +142,10 @@ async fn begin_instant(
     let fences_metadata_commit = crate::write::metadata::fences_metadata_commit_with_instant(table);
     let lock = crate::write::lock::lock_provider_for(table);
     let critical_section = lock.lock().await?;
-    let instant = generate_instant_time().await;
+    let instant = generate_instant_time(&crate::write::metadata::timeline_timezone(
+        &table.hudi_configs,
+    ))
+    .await;
     let fenced = instant.clone();
     let fencing = Box::pin(async move {
         let _critical_section = critical_section;
@@ -508,7 +511,7 @@ pub async fn upsert_batches(
             partition,
             file_id: file_id.clone(),
             out_name,
-            prev_commit: slice.creation_instant_time().to_string(),
+            prev_commit: slice.base_instant_time().to_string(),
             slice,
             op: GroupOp::Upsert {
                 incoming: take_batch(&incoming, &rows)?,
@@ -532,7 +535,7 @@ pub async fn upsert_batches(
             partition,
             file_id: file_id.clone(),
             out_name,
-            prev_commit: slice.creation_instant_time().to_string(),
+            prev_commit: slice.base_instant_time().to_string(),
             slice,
             op: GroupOp::DeleteKeys {
                 exact: std::sync::Arc::new(HashMap::new()),
@@ -1011,7 +1014,7 @@ where
             partition: slice.partition_path.clone(),
             file_id,
             out_name,
-            prev_commit: slice.creation_instant_time().to_string(),
+            prev_commit: slice.base_instant_time().to_string(),
             op: op(&slice),
             slice,
         });

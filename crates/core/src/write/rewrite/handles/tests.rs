@@ -119,6 +119,23 @@ async fn read_base(store: &InMemory, relative: &str) -> Result<RecordBatch> {
     Ok(arrow::compute::concat_batches(&schema, &batches)?)
 }
 
+#[test]
+fn test_relative_base_path_resolves_to_a_file_url_with_a_store() -> Result<()> {
+    let store = Arc::new(InMemory::new());
+    let handle = group(CreateHandle::builder("lake/t"), &store)
+        .with_instant_time(FIRST)
+        .with_resolved_options(OPTIONS)
+        .build()?;
+    let base_path: String = handle
+        .staged
+        .configs
+        .get(crate::config::table::HudiTableConfig::BasePath)?
+        .into();
+    assert!(base_path.starts_with("file:///"), "{base_path}");
+    assert_eq!(base_path, crate::storage::util::absolute_base_uri("lake/t"));
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_create_stages_only_the_marked_file_and_never_overwrites() -> Result<()> {
     let store = Arc::new(InMemory::new());
@@ -457,6 +474,25 @@ async fn test_append_accepts_a_slice_newer_than_its_delta_instant() -> Result<()
             .build()
             .is_err()
     );
+    Ok(())
+}
+
+/// An append handle stores a CREATE marker for its log file before it writes,
+/// as Java's log writers do.
+#[tokio::test]
+async fn test_append_create_marker_marks_log_file_as_create() -> Result<()> {
+    let store = Arc::new(InMemory::new());
+    let handle = group(AppendHandle::builder(URI), &store)
+        .with_instant_time(FIRST)
+        .with_log_version(1)
+        .with_resolved_options(MOR)
+        .build()?;
+    handle.create_marker().await?;
+    let marker = Path::from(format!(
+        "table/.hoodie/.temp/{FIRST}/{}.marker.CREATE",
+        handle.path()
+    ));
+    assert!(store.head(&marker).await.is_ok(), "missing {marker}");
     Ok(())
 }
 

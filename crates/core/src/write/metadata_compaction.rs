@@ -156,14 +156,14 @@ pub(crate) fn metadata_compaction_not_due(table: &Table) -> bool {
         .completed_commits
         .iter()
         .filter(|instant| instant.action == Action::Commit)
-        .map(|instant| instant.timestamp.as_str())
+        .map(|instant| instant.requested_time.as_str())
         .max();
     let delta_commits = timeline
         .completed_commits
         .iter()
         .filter(|instant| {
             instant.action == Action::DeltaCommit
-                && latest_compaction.is_none_or(|latest| instant.timestamp.as_str() > latest)
+                && latest_compaction.is_none_or(|latest| instant.requested_time.as_str() > latest)
         })
         .count();
     delta_commits + 1 < max_delta_commits
@@ -235,7 +235,10 @@ pub(crate) async fn compact_metadata_table_if_needed(
     let valid = table.latest_valid_instant_timestamps(&mdt).await?;
     let range = InstantRange::exact_match(valid, "UTC");
     let version = crate::write::metadata::current_stats_index_version(table).await?;
-    let instant = crate::write::append::generate_instant_time().await;
+    let instant = crate::write::append::generate_instant_time(
+        &crate::write::metadata::timeline_timezone(&table.hudi_configs),
+    )
+    .await;
     let plan = compaction_plan(&slices);
     crate::write::fence_timeline_instant(
         storage.as_ref(),
@@ -248,7 +251,8 @@ pub(crate) async fn compact_metadata_table_if_needed(
     .await?;
     match write_compacted_slices(table, &slices, &range, version, &instant, codec).await {
         Ok(stats) => {
-            complete_metadata_compaction(storage.as_ref(), &instant, stats).await?;
+            let timezone = crate::write::metadata::timeline_timezone(&table.hudi_configs);
+            complete_metadata_compaction(storage.as_ref(), &instant, stats, &timezone).await?;
             Ok(Some(instant))
         }
         Err(error) => {
@@ -462,6 +466,7 @@ async fn complete_metadata_compaction(
     storage: &Storage,
     instant: &str,
     stats: Vec<HoodieWriteStat>,
+    timezone: &str,
 ) -> Result<()> {
     let metadata = HoodieCommitMetadata {
         version: Some(1),
@@ -474,7 +479,7 @@ async fn complete_metadata_compaction(
         )])),
         partition_to_replace_file_ids: None,
     };
-    let completion = crate::write::append::generate_instant_time().await;
+    let completion = crate::write::append::generate_instant_time(timezone).await;
     storage
         .put_file_if_absent(
             &format!("{MDT_TIMELINE}/{instant}_{completion}.commit"),
@@ -1410,7 +1415,7 @@ mod tests {
                 .unwrap();
         let storage = handle.file_system_view.storage.clone();
 
-        let pending = crate::write::append::generate_instant_time().await;
+        let pending = crate::write::append::generate_instant_time("local").await;
         crate::write::fence_timeline_instant(
             storage.as_ref(),
             &crate::write::append::timeline_dir(&handle),
@@ -1434,7 +1439,7 @@ mod tests {
                 .unwrap();
         }
 
-        let crashed = crate::write::append::generate_instant_time().await;
+        let crashed = crate::write::append::generate_instant_time("local").await;
         crate::write::fence_timeline_instant(
             storage.as_ref(),
             MDT_TIMELINE,

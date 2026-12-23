@@ -198,7 +198,7 @@ async fn lookup_as_of(
             base.rsplit('/')
                 .next()
                 .and_then(|name| name.parse::<BaseFile>().ok())
-                .is_none_or(|base| base.commit_timestamp.as_str() > as_of)
+                .is_none_or(|base| base.commit_time.as_str() > as_of)
         };
         if slices.is_empty()
             || slices
@@ -822,7 +822,7 @@ mod tests {
                 std::fs::remove_file(&p).unwrap();
             }
         }
-        let compaction_instant = crate::write::append::generate_instant_time().await;
+        let compaction_instant = crate::write::append::generate_instant_time("local").await;
         std::fs::write(
             rli.join(format!(
                 "record-index-0000-0_0-0-0_{compaction_instant}.hfile"
@@ -1159,15 +1159,15 @@ mod tests {
         };
         writer.append([batch(&["a", "b"])]).await.unwrap();
         // A crashed write, which the next write rolls back.
-        let crashed = crate::write::append::generate_instant_time().await;
+        let crashed = crate::write::append::generate_instant_time("local").await;
         put_timeline_file(format!("{crashed}.commit.requested")).await;
         put_timeline_file(format!("{crashed}.inflight")).await;
-        let completes_later = crate::write::append::generate_instant_time().await;
-        let clean_completes_later = crate::write::append::generate_instant_time().await;
+        let completes_later = crate::write::append::generate_instant_time("local").await;
+        let clean_completes_later = crate::write::append::generate_instant_time("local").await;
         writer.append([batch(&["c"])]).await.unwrap();
         // Actions in flight when the reader opens, all but one below the latest
         // commit.
-        let pending = crate::write::append::generate_instant_time().await;
+        let pending = crate::write::append::generate_instant_time("local").await;
         for instant in [&pending, &completes_later] {
             put_timeline_file(format!("{instant}.commit.requested")).await;
             put_timeline_file(format!("{instant}.inflight")).await;
@@ -1202,6 +1202,7 @@ mod tests {
                 storage.as_ref(),
                 instant,
                 HashMap::from([("files".to_string(), stats)]),
+                "local",
             )
             .await
             .unwrap();
@@ -1211,13 +1212,13 @@ mod tests {
         assert!(handle.timeline.listed.pending.contains(&pending));
         let as_of = handle
             .timeline
-            .get_latest_commit_timestamp_as_option()
+            .get_latest_commit_time_as_option()
             .unwrap()
             .to_string();
         assert!(completes_later < as_of && clean_completes_later < as_of);
         let mdt = handle.metadata_table_now().await.unwrap();
         let snapshot = handle.valid_instant_timestamps(&mdt).await.unwrap();
-        let completion = crate::write::append::generate_instant_time().await;
+        let completion = crate::write::append::generate_instant_time("local").await;
         put_timeline_file(format!("{completes_later}_{completion}.commit")).await;
         put_timeline_file(format!("{clean_completes_later}_{completion}.clean")).await;
         let from_storage = log_block_instants(&handle, Some(&as_of), None)

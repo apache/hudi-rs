@@ -24,10 +24,13 @@
 //! `hudi-core` and accept the same table options, and both run `INSERT INTO` and
 //! `INSERT OVERWRITE` (see [`HudiDataSource`]).
 //!
+//! The declared schema leads with the `_hoodie_*` meta fields only when the table populates them
+//! (`hoodie.populate.meta.fields`), which is when a `hudi-core` read returns them.
+//!
 //! Top-level string and binary columns are declared as `Utf8View` and `BinaryView`, following
 //! [`SCHEMA_FORCE_VIEW_TYPES`] (on by default, as in DataFusion). Setting it to `false` keeps the
 //! table's own string and binary types, which code that downcasts to `StringArray` or compares
-//! against `Table::get_schema_with_meta_fields()` needs. A table created through
+//! against the `hudi-core` table schema needs. A table created through
 //! [`HudiTableFactory`] takes it from the session or the `OPTIONS` clause; a provider built
 //! directly takes it only as an option to [`HudiDataSource::new_with_options`], since it cannot
 //! see the session it is registered with.
@@ -285,7 +288,8 @@ pub struct HudiDataSource {
 #[derive(Clone)]
 struct TableSnapshot {
     table: Arc<HudiTable>,
-    /// Cached table schema (with meta fields) for synchronous access in `TableProvider::schema()`.
+    /// Cached table schema for synchronous access in `TableProvider::schema()`, with meta fields
+    /// when the table populates them.
     /// It is the schema as of this snapshot; a later commit shows only in a
     /// later snapshot.
     schema: SchemaRef,
@@ -563,8 +567,18 @@ impl TableSnapshot {
             ));
         }
 
-        // Cache schema with meta fields at construction for synchronous access
-        let schema = match table.get_schema_with_meta_fields().await {
+        // Cache the schema at construction for synchronous access. Reads of a
+        // table that does not populate meta fields return no meta fields.
+        let populates_meta_fields: bool = table
+            .hudi_configs
+            .get_or_default(HudiTableConfig::PopulatesMetaFields)
+            .into();
+        let schema = if populates_meta_fields {
+            table.get_schema_with_meta_fields().await
+        } else {
+            table.get_schema().await
+        };
+        let schema = match schema {
             Ok(schema) => SchemaRef::from(schema),
             Err(e) if schema_required => {
                 return Err(external_error("Failed to read the Hudi table schema", e));
@@ -1644,7 +1658,9 @@ mod tests {
     use datafusion::logical_expr::BinaryExpr;
     use datafusion::prelude::SessionContext;
     use hudi_test::QuickstartTripsTable;
-    use hudi_test::SampleTable::{V6Nonpartitioned, V6SimplekeygenNonhivestyle, V9LanceTxnsSimple};
+    #[cfg(feature = "lance")]
+    use hudi_test::SampleTable::V9LanceTxnsSimple;
+    use hudi_test::SampleTable::{V6Nonpartitioned, V6SimplekeygenNonhivestyle};
 
     use crate::TableSnapshot;
 
@@ -2163,6 +2179,47 @@ mod tests {
             displayable(seeded.as_ref()).indent(true).to_string(),
             "a scan must plan from the cached slices"
         );
+    }
+
+    /// A table that does not populate meta fields declares no meta fields, so an
+    /// unprojected scan of its base-only slices yields the declared schema on
+    /// both scan paths, although its base files carry the meta fields.
+    #[tokio::test]
+    async fn test_unprojected_scan_of_a_table_without_meta_fields_yields_the_declared_schema() {
+        use datafusion::physical_plan::collect;
+        use hudi_test::SampleTable::V6SimplekeygenHivestyleNoMetafields;
+
+        let table = V6SimplekeygenHivestyleNoMetafields;
+        for (url, through_hudi_exec) in [
+            (table.url_to_mor_parquet(), true),
+            (table.url_to_cow(), false),
+        ] {
+            let hudi = HudiDataSource::new(url.as_str()).await.unwrap();
+            let slices = hudi.get_file_slices_cached(&[]).await.unwrap();
+            assert!(slices.iter().all(|s| !s.has_log_file()), "{url}");
+
+            let declared = hudi.schema();
+            let ctx = SessionContext::new();
+            let plan = hudi.scan(&ctx.state(), None, &[], None).await.unwrap();
+            assert_eq!(
+                plan.downcast_ref::<HudiScanExec>().is_some(),
+                through_hudi_exec,
+                "{url}"
+            );
+            let batches = collect(plan, ctx.task_ctx()).await.unwrap();
+            for batch in &batches {
+                assert_eq!(batch.schema().fields(), declared.fields(), "{url}");
+            }
+            let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+            assert_eq!(rows, 4, "{url}");
+            assert!(
+                !declared
+                    .fields()
+                    .iter()
+                    .any(|f| f.name().starts_with("_hoodie_")),
+                "{url}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -3170,6 +3227,7 @@ mod tests {
         assert_scan_filter(&filters, "id", ">", &["1"]);
     }
 
+    #[cfg(feature = "lance")]
     #[tokio::test]
     async fn test_scan_lance_keeps_partition_and_non_partition_filters_for_hudi_exec() {
         let hudi = TableSnapshot::new_with_options(

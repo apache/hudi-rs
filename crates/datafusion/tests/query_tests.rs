@@ -59,6 +59,7 @@ fn rider_fare_rows(batches: &[RecordBatch]) -> Vec<(String, f64)> {
     rows
 }
 
+#[cfg(feature = "lance")]
 fn uuid_rider_fare_rows(batches: &[RecordBatch]) -> Vec<(String, String, f64)> {
     let mut rows = Vec::new();
     for batch in batches {
@@ -77,6 +78,7 @@ fn fares_for_rider(rows: &[(String, f64)], rider: &str) -> Vec<f64> {
     fares
 }
 
+#[cfg(feature = "lance")]
 fn uuid_fares_for_rider(rows: &[(String, String, f64)], rider: &str) -> Vec<f64> {
     let mut fares = rows
         .iter()
@@ -360,6 +362,7 @@ async fn test_mor_snapshot_query_matches_core_log_merged_read() {
     assert_eq!(fares_for_rider(&actual_rows, "rider-G"), vec![0.0]);
 }
 
+#[cfg(feature = "lance")]
 #[tokio::test]
 async fn test_lance_mor_snapshot_query_matches_core_log_merged_read() {
     let base_url = QuickstartTripsTable::V9TripsLance.url_to_mor_avro();
