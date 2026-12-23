@@ -104,9 +104,12 @@ print(rows)
 ```
 
 The end above is in local time, matching the `LOCAL` timeline time zone hudi-rs gives new
-tables, so the consumer must run in the writer's time zone; for a table whose
-`HudiTable.timezone` is `utc` (`hoodie.table.timeline.timezone`), take the time in UTC. The first checkpoint can be the `completion_time` of the write the
-consumer starts after, or `"0"` to start from the beginning of the active timeline.
+tables, so the consumer must run in the writer's time zone. Take the time in UTC only when the
+table's `hoodie.table.timeline.timezone` property is `UTC`; read it with
+`table.hudi_options().get("hoodie.table.timeline.timezone")`. When the property is unset, as on
+tables Spark creates, the instants are in the writer's local time, though `HudiTable.timezone`
+reports `utc`. The first checkpoint can be the `completion_time` of the write the consumer
+starts after, or `"0"` to start from the beginning of the active timeline.
 
 The lag must exceed the time a writer takes to store its completed instant after minting the
 completion time, plus any amount by which the consumer's clock runs ahead of the writer's. A
