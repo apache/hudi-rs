@@ -991,7 +991,9 @@ class HudiTable:
             HudiCoreError: If the background compaction failed.
         """
         ...
-    def start_commit(self, operation: str) -> str:
+    def start_commit(
+        self, operation: str, *, partition_paths: Optional[List[str]] = None
+    ) -> str:
         """
         Start a write whose files are staged by write handles, possibly on other
         processes or machines, and return its instant time.
@@ -1017,6 +1019,15 @@ class HudiTable:
                 value, case-insensitive: ``"insert"``, ``"upsert"``, ``"bulk_insert"``,
                 ``"delete"``, ``"insert_overwrite"``, ``"insert_overwrite_table"`` or
                 ``"delete_partition"``.
+            partition_paths (Optional[List[str]]): Relative partition paths, such as
+                ``"city=sf"``, or ``""`` on an unpartitioned table, recorded in the
+                replacecommit's requested file so :meth:`commit` and :meth:`recommit`,
+                even from another :class:`HudiTable` after a restart, replace the same
+                partitions. For ``"insert_overwrite"``, the only partitions it replaces
+                (a static overwrite): a status in another partition is a plain insert,
+                and an overwrite with no statuses empties the partitions. For
+                ``"delete_partition"``, the partitions it deletes; required, and the
+                commit takes no statuses. Refused for every other operation.
 
         Returns:
             str: The instant time to pass to each handle and to :meth:`commit`.
@@ -1024,7 +1035,12 @@ class HudiTable:
         Raises:
             ValueError: If ``operation`` is not a write operation.
             HudiCoreError: If the table is not supported, such as a merge-on-read
-                table or the metadata table index above. No instant is created.
+                table or the metadata table index above; if ``partition_paths`` is
+                given for an operation other than ``"insert_overwrite"`` and
+                ``"delete_partition"``, or is missing for ``"delete_partition"``; or if
+                a partition path has an empty, ``.`` or ``..`` segment, is empty on a
+                partitioned table, or is not empty on an unpartitioned table. No
+                instant is created.
         """
         ...
     def commit(
@@ -1034,7 +1050,6 @@ class HudiTable:
         schema: "pyarrow.Schema",
         *,
         extra_metadata: Optional[Dict[str, str]] = None,
-        partition_paths: Optional[List[str]] = None,
     ) -> "HudiWriteResult":
         """
         Complete the inflight ``instant`` from the statuses of every handle that
@@ -1044,9 +1059,10 @@ class HudiTable:
         status names, such as those of a failed task attempt, are deleted first.
 
         A replacecommit replaces the latest file groups, listed when it commits,
-        of ``partition_paths``, or without them of the partitions its statuses
-        write (insert overwrite) or of every partition of the table (insert
-        overwrite table). Its statuses may only name new file groups.
+        of the ``partition_paths`` given to :meth:`start_commit`, or without them of
+        the partitions its statuses write (insert overwrite) or of every partition
+        of the table (insert overwrite table). Its statuses may only name new file
+        groups.
 
         Parameters:
             instant (str): The instant from :meth:`start_commit`.
@@ -1057,13 +1073,6 @@ class HudiTable:
             extra_metadata (Optional[Dict[str, str]]): Entries for the commit
                 metadata's ``extraMetadata``, such as an engine checkpoint. A
                 ``"schema"`` entry is replaced by ``schema``.
-            partition_paths (Optional[List[str]]): Relative partition paths, such as
-                ``"city=sf"``, or ``""`` on an unpartitioned table. For
-                ``"insert_overwrite"``, the only partitions it replaces (a static
-                overwrite): a status in another partition is a plain insert, and an
-                overwrite with no statuses empties the partitions. For
-                ``"delete_partition"``, the partitions it deletes; required, and the
-                commit takes no statuses. Refused for every other operation.
 
         Returns:
             HudiWriteResult: The completed commit and its counts.
@@ -1071,10 +1080,10 @@ class HudiTable:
         Raises:
             HudiCoreError: If the instant is not inflight, a status belongs to another
                 instant, a file group's statuses do not chain, or a merged file group
-                changed since its base file was read, or if ``partition_paths`` or the
-                statuses do not fit the operation. The instant stays inflight and its
-                staged files stay in place: retry with :meth:`recommit` or abandon it
-                with :meth:`rollback`.
+                changed since its base file was read, or if the statuses do not fit
+                the operation. The instant stays inflight and its staged files stay
+                in place: retry with :meth:`recommit` or abandon it with
+                :meth:`rollback`.
         """
         ...
     def recommit(
@@ -1084,11 +1093,11 @@ class HudiTable:
         schema: "pyarrow.Schema",
         *,
         extra_metadata: Optional[Dict[str, str]] = None,
-        partition_paths: Optional[List[str]] = None,
     ) -> "HudiWriteResult":
         """
         :meth:`commit` after a restart, from the statuses the caller kept for
-        ``instant``. An instant that already completed keeps its commit and only has
+        ``instant``. A replacecommit replaces the partitions :meth:`start_commit`
+        recorded. An instant that already completed keeps its commit and only has
         its markers deleted.
 
         The table lock is in-process, so recommit an instant only once the writer
@@ -1099,7 +1108,6 @@ class HudiTable:
             statuses (List[HudiWriteStatus]): Every flush's status, in flush order.
             schema (pyarrow.Schema): The data schema the handles were built with.
             extra_metadata (Optional[Dict[str, str]]): Entries for ``extraMetadata``.
-            partition_paths (Optional[List[str]]): As for :meth:`commit`.
 
         Returns:
             HudiWriteResult: The completed commit and its counts.

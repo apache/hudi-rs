@@ -56,7 +56,7 @@ use hudi::table::builder::TableBuilder;
 use hudi::table::{QueryType, ReadOptions, Table};
 use hudi::timeline::Timeline;
 use hudi::timeline::instant::Instant;
-use hudi::write::{CommitOptions, WriteOperationType};
+use hudi::write::{CommitOptions, StartCommitOptions, WriteOperationType};
 use hudi::{HoodieKey, UpsertOptions, WriteResult};
 use pyo3::exceptions::PyException;
 use pyo3::exceptions::{PyAttributeError, PyNotImplementedError, PyTypeError, PyValueError};
@@ -1798,44 +1798,160 @@ impl HudiTable {
         Ok(result.map(HudiCompactionResult::from))
     }
 
-    fn start_commit(&mut self, operation: &str, py: Python) -> PyResult<String> {
+    /// Start a write whose files are staged by write handles, possibly on other
+    /// processes or machines, and return its instant time.
+    ///
+    /// The instant is created as requested, then inflight, with ``operation``
+    /// recorded on it for :meth:`commit`. An insert overwrite, insert overwrite
+    /// table or partition delete starts a replacecommit; the other operations
+    /// start a commit. Other pending instants stay pending, so
+    /// the next instant can start before this one commits, but the eager rollback
+    /// of any other write, such as :meth:`append` and the other write methods,
+    /// deletes the staged files of every pending instant. Supports copy-on-write
+    /// tables at version 8 or 9 whose metadata table, if enabled, indexes only
+    /// ``files``: a table with ``record_index``, ``column_stats`` or
+    /// ``partition_stats`` is refused (create it with ``record_index_enabled=False``
+    /// and ``column_stats_enabled=False``, which also turns off ``partition_stats``).
+    ///
+    /// Start worker processes that build write handles with the ``spawn`` or
+    /// ``forkserver`` start method: a forked child inherits this process's async
+    /// runtime without its threads.
+    ///
+    /// Parameters:
+    ///     operation (str): The Java ``WriteOperationType`` name or its lower-case
+    ///         value, case-insensitive: ``"insert"``, ``"upsert"``, ``"bulk_insert"``,
+    ///         ``"delete"``, ``"insert_overwrite"``, ``"insert_overwrite_table"`` or
+    ///         ``"delete_partition"``.
+    ///     partition_paths (Optional[List[str]]): Relative partition paths, such as
+    ///         ``"city=sf"``, or ``""`` on an unpartitioned table, recorded in the
+    ///         replacecommit's requested file so :meth:`commit` and :meth:`recommit`,
+    ///         even from another :class:`HudiTable` after a restart, replace the same
+    ///         partitions. For ``"insert_overwrite"``, the only partitions it replaces
+    ///         (a static overwrite): a status in another partition is a plain insert,
+    ///         and an overwrite with no statuses empties the partitions. For
+    ///         ``"delete_partition"``, the partitions it deletes; required, and the
+    ///         commit takes no statuses. Refused for every other operation.
+    ///
+    /// Returns:
+    ///     str: The instant time to pass to each handle and to :meth:`commit`.
+    ///
+    /// Raises:
+    ///     ValueError: If ``operation`` is not a write operation.
+    ///     HudiCoreError: If the table is not supported, such as a merge-on-read
+    ///         table or the metadata table index above; if ``partition_paths`` is
+    ///         given for an operation other than ``"insert_overwrite"`` and
+    ///         ``"delete_partition"``, or is missing for ``"delete_partition"``; or if
+    ///         a partition path has an empty, ``.`` or ``..`` segment, is empty on a
+    ///         partitioned table, or is not empty on an unpartitioned table. No
+    ///         instant is created.
+    #[pyo3(signature = (operation, *, partition_paths=None))]
+    fn start_commit(
+        &mut self,
+        operation: &str,
+        partition_paths: Option<Vec<String>>,
+        py: Python,
+    ) -> PyResult<String> {
         let operation = WriteOperationType::from_str(operation)
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let options =
+            StartCommitOptions::new().with_partition_paths(partition_paths.unwrap_or_default());
         let instant = py.detach(|| {
-            rt().block_on(self.inner.start_commit(operation))
+            rt().block_on(self.inner.start_commit_with_options(operation, &options))
                 .map_err(PythonError::from)
         })?;
         Ok(instant)
     }
 
-    #[pyo3(signature = (instant, statuses, schema, *, extra_metadata=None, partition_paths=None))]
+    /// Complete the inflight ``instant`` from the statuses of every handle that
+    /// staged a file for it.
+    ///
+    /// Statuses of one file group are merged in flush order. Marked files that no
+    /// status names, such as those of a failed task attempt, are deleted first.
+    ///
+    /// A replacecommit replaces the latest file groups, listed when it commits,
+    /// of the ``partition_paths`` given to :meth:`start_commit`, or without them of
+    /// the partitions its statuses write (insert overwrite) or of every partition
+    /// of the table (insert overwrite table). Its statuses may only name new file
+    /// groups.
+    ///
+    /// Parameters:
+    ///     instant (str): The instant from :meth:`start_commit`.
+    ///     statuses (List[HudiWriteStatus]): Every flush's status, in flush order.
+    ///         A repeated status counts once.
+    ///     schema (pyarrow.Schema): The data schema the handles were built with,
+    ///         recorded as the commit schema.
+    ///     extra_metadata (Optional[Dict[str, str]]): Entries for the commit
+    ///         metadata's ``extraMetadata``, such as an engine checkpoint. A
+    ///         ``"schema"`` entry is replaced by ``schema``.
+    ///
+    /// Returns:
+    ///     HudiWriteResult: The completed commit and its counts.
+    ///
+    /// Raises:
+    ///     HudiCoreError: If the instant is not inflight, a status belongs to another
+    ///         instant, a file group's statuses do not chain, or a merged file group
+    ///         changed since its base file was read, or if the statuses do not fit
+    ///         the operation. The instant stays inflight and its staged files stay
+    ///         in place: retry with :meth:`recommit` or abandon it with
+    ///         :meth:`rollback`.
+    #[pyo3(signature = (instant, statuses, schema, *, extra_metadata=None))]
     fn commit(
         &mut self,
         instant: &str,
         statuses: Vec<HudiWriteStatus>,
         schema: &Bound<'_, PyAny>,
         extra_metadata: Option<HashMap<String, String>>,
-        partition_paths: Option<Vec<String>>,
         py: Python,
     ) -> PyResult<HudiWriteResult> {
-        let options = commit_options(extra_metadata, partition_paths);
+        let options = commit_options(extra_metadata);
         self.complete(py, instant, statuses, schema, &options, false)
     }
 
-    #[pyo3(signature = (instant, statuses, schema, *, extra_metadata=None, partition_paths=None))]
+    /// :meth:`commit` after a restart, from the statuses the caller kept for
+    /// ``instant``. A replacecommit replaces the partitions :meth:`start_commit`
+    /// recorded. An instant that already completed keeps its commit and only has
+    /// its markers deleted.
+    ///
+    /// The table lock is in-process, so recommit an instant only once the writer
+    /// that started it has stopped.
+    ///
+    /// Parameters:
+    ///     instant (str): An instant from :meth:`pending_commits`.
+    ///     statuses (List[HudiWriteStatus]): Every flush's status, in flush order.
+    ///     schema (pyarrow.Schema): The data schema the handles were built with.
+    ///     extra_metadata (Optional[Dict[str, str]]): Entries for ``extraMetadata``.
+    ///
+    /// Returns:
+    ///     HudiWriteResult: The completed commit and its counts.
+    ///
+    /// Raises:
+    ///     HudiCoreError: If a status's file does not exist, or as :meth:`commit`.
+    #[pyo3(signature = (instant, statuses, schema, *, extra_metadata=None))]
     fn recommit(
         &mut self,
         instant: &str,
         statuses: Vec<HudiWriteStatus>,
         schema: &Bound<'_, PyAny>,
         extra_metadata: Option<HashMap<String, String>>,
-        partition_paths: Option<Vec<String>>,
         py: Python,
     ) -> PyResult<HudiWriteResult> {
-        let options = commit_options(extra_metadata, partition_paths);
+        let options = commit_options(extra_metadata);
         self.complete(py, instant, statuses, schema, &options, true)
     }
 
+    /// Roll back the pending write ``instant``: delete the files its markers name
+    /// and what it wrote to the metadata table, remove the instant, and complete a
+    /// rollback instant. The writer that started the instant must have stopped.
+    ///
+    /// Parameters:
+    ///     instant (str): A pending instant.
+    ///
+    /// Returns:
+    ///     bool: ``False`` when no write is pending at ``instant``, so a repeated
+    ///     rollback is not an error.
+    ///
+    /// Raises:
+    ///     HudiCoreError: If ``instant`` has completed.
     fn rollback(&mut self, instant: &str, py: Python) -> PyResult<bool> {
         let rolled_back = py.detach(|| {
             rt().block_on(self.inner.rollback(instant))
@@ -1844,6 +1960,14 @@ impl HudiTable {
         Ok(rolled_back)
     }
 
+    /// Inflight instants of the actions :meth:`start_commit` creates, oldest first.
+    ///
+    /// These include instants other writers left behind, so recommit only the
+    /// instants whose statuses you kept, and roll back only instants whose writers
+    /// have stopped.
+    ///
+    /// Returns:
+    ///     List[str]: The pending instant times.
     fn pending_commits(&self, py: Python) -> PyResult<Vec<String>> {
         let instants = py.detach(|| {
             rt().block_on(self.inner.pending_commits())
@@ -1854,17 +1978,13 @@ impl HudiTable {
 }
 
 #[cfg(not(tarpaulin_include))]
-fn commit_options(
-    extra_metadata: Option<HashMap<String, String>>,
-    partition_paths: Option<Vec<String>>,
-) -> CommitOptions {
+fn commit_options(extra_metadata: Option<HashMap<String, String>>) -> CommitOptions {
     extra_metadata
         .unwrap_or_default()
         .into_iter()
         .fold(CommitOptions::new(), |options, (k, v)| {
             options.with_extra_metadata(k, v)
         })
-        .with_partition_paths(partition_paths.unwrap_or_default())
 }
 
 #[cfg(not(tarpaulin_include))]

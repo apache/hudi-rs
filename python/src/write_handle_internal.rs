@@ -32,8 +32,25 @@ use pyo3::{intern, pyclass, pymethods};
 
 use crate::internal::{HudiCoreError, PythonError, rt, to_batches, writable_schema};
 
-/// Python wrapper around [`hudi::write::WriteStatus`]. Pickles through its
-/// serde JSON form so workers can send it to the committing process.
+/// The statistics of one file a write handle staged, to pass to
+/// :meth:`HudiTable.commit`.
+///
+/// It pickles, so a worker can return it to the committing process, and
+/// round-trips through :meth:`to_json` for a checkpoint that
+/// :meth:`HudiTable.recommit` reads after a restart. The JSON form carries no
+/// format version: read it with the same ``hudi`` version that wrote it, on the
+/// driver and every worker. Unknown fields are ignored.
+///
+/// Attributes:
+///     file_id (Optional[str]): The file group ID.
+///     partition_path (Optional[str]): The table-relative partition path.
+///     path (Optional[str]): The staged file's path relative to the table root.
+///     prev_base_file (Optional[str]): The base file a merge rewrote.
+///     num_writes (Optional[int]): Rows in the staged file.
+///     num_inserts (Optional[int]): Rows that were new records.
+///     num_update_writes (Optional[int]): Rows that replaced existing records.
+///     num_deletes (Optional[int]): Records deleted.
+///     file_size_in_bytes (Optional[int]): Size of the staged file.
 #[cfg(not(tarpaulin_include))]
 #[derive(Clone)]
 #[pyclass(frozen, from_py_object, module = "hudi._internal")]
@@ -44,11 +61,17 @@ pub struct HudiWriteStatus {
 #[cfg(not(tarpaulin_include))]
 #[pymethods]
 impl HudiWriteStatus {
+    /// The status as JSON, with the Java ``HoodieWriteStat`` field names under
+    /// ``stat``.
     fn to_json(&self) -> PyResult<String> {
         serde_json::to_string(&self.inner)
             .map_err(|e| HudiCoreError::new_err(format!("failed to serialize write status: {e}")))
     }
 
+    /// Read a status written by :meth:`to_json`.
+    ///
+    /// Raises:
+    ///     ValueError: If ``json`` is not a write status.
     #[classmethod]
     fn from_json(_cls: &Bound<'_, PyType>, json: &str) -> PyResult<Self> {
         serde_json::from_str(json)
@@ -266,6 +289,19 @@ fn slice_paths(log_file_paths: &Option<Vec<String>>) -> Vec<&str> {
         .collect()
 }
 
+/// Stages one new Parquet base file of a file group for a write started with
+/// :meth:`HudiTable.start_commit`. It needs no :class:`HudiTable`, so a worker
+/// builds it from what the driver sends.
+///
+/// Call :meth:`write`, then :meth:`close` and send the status to the driver;
+/// :meth:`close` stores the handle's marker before the file unless
+/// :meth:`create_marker` already did. Delete-marked rows are counted and skipped.
+/// A handle is invalidated by a failed write; retry the task with a new write
+/// token. A handle serializes calls from several threads.
+///
+/// Use handles in the process that built them, or in worker processes started
+/// with the ``spawn`` or ``forkserver`` method, not ``fork``: a forked child
+/// inherits the parent's async runtime without its threads.
 #[cfg(not(tarpaulin_include))]
 #[pyclass(frozen, module = "hudi._internal")]
 pub struct HudiCreateHandle {
@@ -319,28 +355,58 @@ impl HudiCreateHandle {
         })
     }
 
+    /// The output path relative to the table root.
     fn path(&self) -> &str {
         &self.slot.path
     }
 
+    /// Create the CREATE marker for :meth:`path` now, to fail before encoding
+    /// rows. Optional: :meth:`close` stores it otherwise.
     fn create_marker(&self, py: Python<'_>) -> PyResult<()> {
         self.slot.create_marker(py)
     }
 
+    /// Whether the estimated file size is below ``hoodie.parquet.max.file.size``.
+    /// When ``False``, close this handle and open one for a new file group.
     fn can_write(&self, py: Python<'_>) -> PyResult<bool> {
         self.slot.with(py, |h| Ok(h.can_write()))
     }
 
+    /// Add rows routed to this file group.
+    ///
+    /// Parameters:
+    ///     data (WriteData): Rows with a string ``_hoodie_record_key`` column and
+    ///         the data schema's columns. A Boolean ``_hoodie_is_deleted`` column
+    ///         marks deletes; see :meth:`HudiTable.append` for accepted types.
+    ///
+    /// Raises:
+    ///     ValueError: If a timestamp has sub-microsecond precision or a column
+    ///         cannot be cast to its writable type.
+    ///     TypeError: If ``data`` is not a supported tabular type.
+    ///     HudiCoreError: If the rows do not match the data schema or the handle is
+    ///         closed.
     fn write(&self, py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<()> {
         self.slot.write(py, data)
     }
 
+    /// Finish and store the file without committing it.
+    ///
+    /// Raises:
+    ///     HudiCoreError: If no rows were written (delete-marked rows count), the
+    ///         handle is closed or was invalidated by a failed write, or the output
+    ///         already exists.
     fn close(&self, py: Python<'_>) -> PyResult<HudiWriteStatus> {
         let inner = self.slot.close(py)?;
         Ok(HudiWriteStatus { inner })
     }
 }
 
+/// Stages one rewrite of a copy-on-write base file with upserts and deletes for
+/// its file group, for a write started with :meth:`HudiTable.start_commit`.
+///
+/// The base may be the latest committed base file or a file an earlier flush of
+/// the same instant staged; pass each flush's status to :meth:`HudiTable.commit`
+/// in flush order.
 #[cfg(not(tarpaulin_include))]
 #[pyclass(frozen, module = "hudi._internal")]
 pub struct HudiMergeHandle {
@@ -399,24 +465,42 @@ impl HudiMergeHandle {
         })
     }
 
+    /// The output path relative to the table root.
     fn path(&self) -> &str {
         &self.slot.path
     }
 
+    /// Create the MERGE marker for :meth:`path` now, to fail before encoding
+    /// rows. Optional: :meth:`close` stores it otherwise.
     fn create_marker(&self, py: Python<'_>) -> PyResult<()> {
         self.slot.create_marker(py)
     }
 
+    /// Add upserts and deletes for this file group; see :meth:`HudiCreateHandle.write`.
+    /// The table's merge mode and ordering fields decide which version of a key wins.
+    ///
+    /// The rows are buffered without a copy until :meth:`close`, so do not mutate
+    /// the buffers behind ``data`` before then.
     fn write(&self, py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<()> {
         self.slot.write(py, data)
     }
 
+    /// Rewrite the base file and store the result without committing it.
+    ///
+    /// Returns:
+    ///     Optional[HudiWriteStatus]: ``None`` when nothing changed: no rows were
+    ///     written, or they only deleted keys the base file does not have. Deleting
+    ///     the last row is a rewrite and returns a status.
     fn close(&self, py: Python<'_>) -> PyResult<Option<HudiWriteStatus>> {
         let inner = self.slot.close(py)?;
         Ok(inner.map(|inner| HudiWriteStatus { inner }))
     }
 }
 
+/// Stages one log file of a merge-on-read file group, with at most one data block
+/// and one delete block.
+///
+/// :meth:`HudiTable.commit` does not yet complete merge-on-read instants.
 #[cfg(not(tarpaulin_include))]
 #[pyclass(frozen, module = "hudi._internal")]
 pub struct HudiAppendHandle {
@@ -478,22 +562,35 @@ impl HudiAppendHandle {
         })
     }
 
+    /// The log file path relative to the table root.
     fn path(&self) -> &str {
         &self.slot.path
     }
 
+    /// Create the CREATE marker for :meth:`path` now, to fail before encoding
+    /// rows. Optional: :meth:`close` stores it otherwise.
     fn create_marker(&self, py: Python<'_>) -> PyResult<()> {
         self.slot.create_marker(py)
     }
 
+    /// Whether the buffered rows are below ``hoodie.logfile.max.size``.
     fn can_write(&self, py: Python<'_>) -> PyResult<bool> {
         self.slot.with(py, |h| Ok(h.can_write()))
     }
 
+    /// Add upserts and deletes; see :meth:`HudiCreateHandle.write`.
+    ///
+    /// The rows are buffered without a copy until :meth:`close`, so do not mutate
+    /// the buffers behind ``data`` before then.
     fn write(&self, py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<()> {
         self.slot.write(py, data)
     }
 
+    /// Resolve each key's winning operation and store the log file without
+    /// committing it.
+    ///
+    /// Raises:
+    ///     HudiCoreError: If no rows were written or the handle is closed.
     fn close(&self, py: Python<'_>) -> PyResult<HudiWriteStatus> {
         let inner = self.slot.close(py)?;
         Ok(HudiWriteStatus { inner })

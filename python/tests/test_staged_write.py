@@ -456,9 +456,9 @@ def test_insert_overwrite_replaces_written_or_named_partitions(tmp_path):
     assert snapshot(table) == {"a": 10, "e": 5, "c": 3, "d": 4}
 
     # A static overwrite replaces only nyc; its sf file is a plain insert.
-    instant = table.start_commit("insert_overwrite")
+    instant = table.start_commit("insert_overwrite", partition_paths=["city=nyc"])
     status = stage_city(table, instant, "sf", "group-4", ("q", 8))
-    table.commit(instant, [status], CITY_SCHEMA, partition_paths=["city=nyc"])
+    table.commit(instant, [status], CITY_SCHEMA)
     assert replaced_file_groups(table, instant) == (
         "INSERT_OVERWRITE",
         {"city=nyc": ["group-1"]},
@@ -466,14 +466,32 @@ def test_insert_overwrite_replaces_written_or_named_partitions(tmp_path):
     assert snapshot(table) == {"a": 10, "e": 5, "q": 8, "d": 4}
 
 
+def test_recommit_from_a_new_table_replaces_the_partitions_given_at_start(tmp_path):
+    table = city_table(tmp_path)
+    instant = table.start_commit("insert_overwrite", partition_paths=["city=nyc"])
+    checkpoint = pickle.dumps([stage_city(table, instant, "sf", "group-3", ("q", 8))])
+    base_uri = table.base_url
+    del table
+
+    reopened = HudiTable(base_uri)
+    reopened.recommit(instant, pickle.loads(checkpoint), CITY_SCHEMA)
+    assert replaced_file_groups(reopened, instant) == (
+        "INSERT_OVERWRITE",
+        {"city=nyc": ["group-1"]},
+    )
+    assert snapshot(reopened) == {"a": 1, "b": 2, "q": 8, "d": 4}
+
+
 def test_delete_partition_commits_named_partitions_without_statuses(tmp_path):
     table = city_table(tmp_path)
-    instant = table.start_commit("delete_partition")
     with pytest.raises(HudiCoreError, match="names no partitions to delete"):
-        table.commit(instant, [], CITY_SCHEMA)
-    assert table.pending_commits() == [instant]
+        table.start_commit("delete_partition")
+    assert table.pending_commits() == []
 
-    table.recommit(instant, [], CITY_SCHEMA, partition_paths=["city=la", "city=sf"])
+    instant = table.start_commit(
+        "delete_partition", partition_paths=["city=la", "city=sf"]
+    )
+    table.commit(instant, [], CITY_SCHEMA)
     assert table.pending_commits() == []
     assert replaced_file_groups(table, instant) == (
         "DELETE_PARTITION",
@@ -482,16 +500,14 @@ def test_delete_partition_commits_named_partitions_without_statuses(tmp_path):
     assert snapshot(table) == {"c": 3}
 
 
-def test_partition_paths_refused_for_other_operations(tmp_path):
+def test_start_commit_refuses_partition_paths_that_do_not_fit(tmp_path):
     table = city_table(tmp_path)
-    instant = table.start_commit("upsert")
-    status = stage_city(table, instant, "sf", "group-3", ("f", 6))
     with pytest.raises(
         HudiCoreError,
-        match="partition paths are for INSERT_OVERWRITE and DELETE_PARTITION, not UPSERT",
+        match="cannot start UPSERT: partition paths are for INSERT_OVERWRITE and "
+        "DELETE_PARTITION",
     ):
-        table.commit(instant, [status], CITY_SCHEMA, partition_paths=["city=sf"])
-    assert table.pending_commits() == [instant]
-
-    table.commit(instant, [status], CITY_SCHEMA)
-    assert snapshot(table) == {"a": 1, "b": 2, "c": 3, "d": 4, "f": 6}
+        table.start_commit("upsert", partition_paths=["city=sf"])
+    with pytest.raises(HudiCoreError, match="'city=sf/..' is not a partition path"):
+        table.start_commit("insert_overwrite", partition_paths=["city=sf/.."])
+    assert table.pending_commits() == []
