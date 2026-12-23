@@ -1628,6 +1628,36 @@ mod tests {
             vec![delta_commit.as_str()],
             "D's log joins the slice its completion time falls in"
         );
+        let mut streamed: Vec<FileSlice> = futures::TryStreamExt::try_collect(
+            table
+                .get_file_slices_stream(&ReadOptions::new())
+                .await
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        streamed.sort_by(|a, b| a.file_id().cmp(b.file_id()));
+        let placement = |slices: &[FileSlice]| -> Vec<(String, String, Vec<String>)> {
+            slices
+                .iter()
+                .map(|slice| {
+                    (
+                        slice.file_id().to_string(),
+                        slice.base_instant_time().to_string(),
+                        slice
+                            .log_files
+                            .iter()
+                            .map(|log_file| log_file.file_name())
+                            .collect(),
+                    )
+                })
+                .collect()
+        };
+        assert_eq!(
+            placement(&streamed),
+            placement(&slices),
+            "the streamed slices place D's log as the listed ones do"
+        );
 
         let latest = table.timeline.get_latest_commit_time().unwrap();
         assert_eq!(rows_as_of(&table, &latest).await, expected);

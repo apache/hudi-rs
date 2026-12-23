@@ -1467,6 +1467,7 @@ impl Table {
                 table_schema,
                 Arc::new(timeline_view),
                 estimator.cloned(),
+                base_file_only,
             )
             .await?;
         let configs = self.hudi_configs.clone();

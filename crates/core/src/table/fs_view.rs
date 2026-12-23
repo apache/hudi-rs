@@ -527,7 +527,9 @@ impl FileSystemView {
         Self::file_slices_of(file_groups, timeline_view, base_file_only).await
     }
 
-    /// Stream storage-backed file slices as each partition becomes available.
+    /// Stream storage-backed file slices as each partition becomes available,
+    /// with each partition's archived log files placed as
+    /// [`Self::get_file_slices`] places them.
     pub(crate) async fn get_file_slices_stream(
         &self,
         partition_pruner: PartitionPruner,
@@ -535,6 +537,7 @@ impl FileSystemView {
         table_schema: Schema,
         timeline_view: Arc<TimelineView>,
         estimator: Option<FileStatsEstimator>,
+        base_file_only: bool,
     ) -> Result<BoxStream<'static, Result<FileSlice>>> {
         let format = self.configured_base_file_format()?;
         let lister = FileLister::new(
@@ -563,7 +566,12 @@ impl FileSystemView {
                             format.as_ref(),
                         )
                         .await;
-                    let slices = Self::collect_file_slices(&[(partition, retained)], &timeline);
+                    let slices = Self::file_slices_of(
+                        vec![(partition, retained)],
+                        &timeline,
+                        base_file_only,
+                    )
+                    .await?;
                     Ok(stream::iter(slices.into_iter().map(Ok)))
                 }
             })
