@@ -47,6 +47,7 @@ use crate::merge::record_merger::RecordMerger;
 use crate::metadata::meta_field::MetaField;
 use crate::schema::resolver::avro_json_to_arrow_schema;
 use crate::storage::Storage;
+use crate::storage::util::absolute_base_uri;
 
 use crate::file_group::base_file::BaseFile;
 use crate::table::builder::OptionResolver;
@@ -169,10 +170,11 @@ impl FileGroupReaderBuilder {
     ///
     /// Returns an error if the base URI or resolved options are invalid.
     pub fn build(self) -> Result<FileGroupReader> {
-        let configs = FileGroupReader::resolved_hudi_configs(&self.base_uri, self.hudi_options)?;
+        let base_uri = absolute_base_uri(&self.base_uri);
+        let configs = FileGroupReader::resolved_hudi_configs(&base_uri, self.hudi_options)?;
         let storage = if let Some(store) = self.object_store {
-            let base_url = Url::parse(&self.base_uri).map_err(|e| {
-                CoreError::InvalidValue(format!("invalid table base URI '{}': {e}", self.base_uri))
+            let base_url = Url::parse(&base_uri).map_err(|e| {
+                CoreError::InvalidValue(format!("invalid table base URI '{base_uri}': {e}"))
             })?;
             Storage::new_with_object_store(base_url, store, configs.clone())
         } else {
@@ -1150,6 +1152,16 @@ impl FileGroupReader {
     /// not split the result; it reaches the merge as it does for
     /// [`Self::read_file_slice_from_paths_stream`], so the rows come back in
     /// the order that read emits them.
+    ///
+    /// An empty `base_file_path` merges the log files alone. With file group
+    /// reader version 2 (the default), a reader without the table's schema
+    /// takes it from the newest log block. Not every read checks that the commit of
+    /// each log block completed. From table version 8, passing a file slice's
+    /// log files leaves out those of a commit that never completed. Below
+    /// version 8 the check is per block and needs the timeline, so it also
+    /// needs a reader from the table, and a read that file group reader version 2
+    /// serves, which a metadata table read or one of a table that drops its
+    /// partition fields is not.
     pub async fn read_file_slice_from_paths<I, S>(
         &self,
         base_file_path: &str,
@@ -2444,6 +2456,31 @@ mod tests {
     }
 
     #[test]
+    fn test_builder_resolves_a_relative_base_path_with_or_without_a_store() {
+        use object_store::memory::InMemory;
+
+        let props = table_properties_of(&get_base_uri_with_valid_props_minimum());
+        let expected = absolute_base_uri("lake/t");
+        assert!(expected.starts_with("file:///"), "{expected}");
+        for store in [
+            None,
+            Some(Arc::new(InMemory::new()) as Arc<dyn ObjectStore>),
+        ] {
+            let mut builder = FileGroupReader::builder("lake/t").with_resolved_options(&props);
+            if let Some(store) = store {
+                builder = builder.with_object_store(store);
+            }
+            let reader = builder.build().unwrap();
+            let base_path: String = reader
+                .hudi_configs
+                .get(HudiTableConfig::BasePath)
+                .unwrap()
+                .into();
+            assert_eq!(base_path, expected);
+        }
+    }
+
+    #[test]
     fn test_new_with_resolved_options_validates_the_given_properties() {
         let mut props = table_properties_of(&get_base_uri_with_valid_props_minimum());
         props.insert(
@@ -2887,7 +2924,9 @@ mod tests {
     #[test]
     fn test_file_group_builder_rejects_invalid_object_store_uri() {
         let props = table_properties_of(&get_base_uri_with_valid_props_minimum());
-        let error = FileGroupReader::builder("missing-scheme")
+        // A relative path is a local directory, so only a URL that fails to
+        // parse is rejected.
+        let error = FileGroupReader::builder("s3://bucket:bad/t")
             .with_resolved_options(props)
             .with_object_store(Arc::new(object_store::memory::InMemory::new()))
             .build()
