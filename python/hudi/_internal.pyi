@@ -20,6 +20,8 @@ Resources:
 
 - Quick start: https://hudi.apache.org/docs/python-rust-quick-start-guide, and the shorter
   README quick start at https://github.com/apache/hudi-rs#quick-start.
+- Python user guide, one page per task:
+  https://github.com/apache/hudi-rs/blob/main/docs/python/README.md.
 - Python API reference: the docstrings in this file.
 - Rust API reference: https://docs.rs/hudi (also https://docs.rs/hudi-core and
   https://docs.rs/hudi-datafusion).
@@ -33,7 +35,17 @@ Resources:
 """
 
 from dataclasses import dataclass
-from typing import Any, ClassVar, Dict, List, Optional, Protocol, Tuple, Union
+from typing import (
+    Any,
+    ClassVar,
+    Dict,
+    List,
+    Optional,
+    Protocol,
+    Sequence,
+    Tuple,
+    Union,
+)
 
 import pyarrow  # type: ignore[import-untyped]
 
@@ -127,26 +139,28 @@ class HudiReadOptions:
     """
     Options for all Hudi read APIs (snapshot, time-travel, incremental, eager and streaming).
 
-    Mirrors the Rust ``ReadOptions`` struct shape, with only three stored attributes:
-    ``filters``, ``projection``, ``hudi_options``. All other knobs (query type,
-    timestamps, batch size) are set via the chainable ``with_*`` builders, which
-    insert into ``hudi_options`` under the matching ``HudiReadConfig`` key.
-    Typed accessors (``query_type()``, ``as_of_timestamp()``, etc.) read back
-    from the bag.
+    Mirrors the Rust ``ReadOptions`` struct shape: three stored attributes,
+    ``filters``, ``projection`` and ``hudi_options``, plus the version set with
+    ``with_as_of_version`` and read back with ``as_of_version()``. All other knobs
+    (query type, timestamps, batch size) are set via the chainable ``with_*``
+    builders, which insert into ``hudi_options`` under the matching
+    ``HudiReadConfig`` key. Typed accessors (``query_type()``, ``as_of_timestamp()``,
+    etc.) read back from the bag.
 
     Attributes:
-        filters (List[Tuple[str, str, str]]): Column filters as ``(field, op, value)`` tuples.
+        filters (List[Tuple[str, str, Union[str, List[str]]]]): Column filters as ``(field, op, value)``
+            tuples. ``IN`` and ``NOT IN`` values are returned as a list, also when set as a string.
         projection (Optional[List[str]]): Column names to read. If None, all columns are read.
         hudi_options (Dict[str, str]): Per-read Hudi configs (``hoodie.*``).
     """
 
-    filters: List[Tuple[str, str, str]]
+    filters: List[Tuple[str, str, Union[str, List[str]]]]
     projection: Optional[List[str]]
     hudi_options: Dict[str, str]
 
     def __init__(
         self,
-        filters: Optional[List[Tuple[str, str, str]]] = None,
+        filters: Optional[List[Tuple[str, str, Union[str, Sequence[str]]]]] = None,
         projection: Optional[List[str]] = None,
         hudi_options: Optional[Dict[str, str]] = None,
     ):
@@ -154,9 +168,10 @@ class HudiReadOptions:
         Initializes the HudiReadOptions.
 
         Parameters:
-            filters (Optional[List[Tuple[str, str, str]]]): Column filters as ``(field, op, value)``
-                tuples. Parsed and cardinality-validated immediately; an unrecognized operator
-                or empty ``IN`` / ``NOT IN`` value list raises ``HudiCoreError``.
+            filters (Optional[List[Tuple[str, str, Union[str, Sequence[str]]]]]): Column filters as
+                ``(field, op, value)`` tuples, with ``value`` as in :meth:`with_filters`. Parsed
+                and cardinality-validated immediately; an unrecognized operator or empty ``IN`` /
+                ``NOT IN`` value list raises ``HudiCoreError``.
             projection (Optional[List[str]]): Column names to read. If None, all columns are read.
             hudi_options (Optional[Dict[str, str]]): Per-read Hudi configs (``hoodie.*``).
         """
@@ -183,6 +198,36 @@ class HudiReadOptions:
         miss file versions the cleaner removed.
         """
         ...
+    def with_as_of_version(self, version: int) -> "HudiReadOptions":
+        """
+        Set the version a snapshot (time-travel) read reads as of.
+
+        Version ``n`` is the table after its ``n``-th completed commit, counting from 0 at
+        the first. Every commit counts, compactions and clustering included, as
+        :meth:`HudiTable.get_history` numbers them; each entry there carries its ``version``.
+        From table version 8, commits are numbered in the order they completed and the read
+        sees exactly the commits up to version ``n``, so a version keeps its number and its
+        rows until the table is restored, its latest commit is rolled back, or it is
+        archived. On table version 6, which records no completion times, commits are
+        numbered in requested order and the read plans what :meth:`with_as_of_timestamp`
+        plans at the version's ``requested_time``, though it is refused in more cases; a
+        pending log compaction is not counted as pending there, and renumbers the versions
+        after it when it completes. The cleaner limits it as it limits a read as of a
+        timestamp; from table version 8 the read is also refused when the cleaner may have
+        removed the files from before a commit that was requested before the version's
+        commit and completed after it. After a clean that keeps the latest file versions,
+        which records no commit to retain, a version that leaves out a commit requested
+        before that clean is refused on any table version, where a read as of a timestamp
+        is checked only against the first active commit.
+
+        The read raises ``HudiCoreError`` when the version does not exist, when
+        ``as_of_timestamp`` is also set, when the table has archived commits (by default
+        once it has more than 30), since the commits before the active timeline then cannot
+        be counted, or, on table version 6, when the version's commit was requested after
+        an instant that is still pending; read as of a timestamp instead. Incremental
+        queries ignore it.
+        """
+        ...
     def with_start_timestamp(self, timestamp: str) -> "HudiReadOptions":
         """
         Set the exclusive start of an incremental read window. Stored under
@@ -207,8 +252,21 @@ class HudiReadOptions:
     def with_batch_size(self, size: int) -> "HudiReadOptions":
         """Target rows per batch for streaming reads. Raises ``HudiCoreError`` if ``size == 0``."""
         ...
-    def with_filters(self, filters: List[Tuple[str, str, str]]) -> "HudiReadOptions":
-        """Set column filters as ``(field, op, value)`` tuples. Parses and cardinality-validates immediately; an unrecognized operator or empty ``IN`` / ``NOT IN`` value list raises ``HudiCoreError``."""
+    def with_filters(
+        self, filters: List[Tuple[str, str, Union[str, Sequence[str]]]]
+    ) -> "HudiReadOptions":
+        """
+        Set column filters as ``(field, op, value)`` tuples. Parses and cardinality-validates
+        immediately; an unrecognized operator or empty ``IN`` / ``NOT IN`` value list raises
+        ``HudiCoreError``.
+
+        For ``IN`` and ``NOT IN``, each item of a list or tuple ``value`` is matched exactly:
+        ``("id", "IN", [" a", "c,d"])`` matches the keys ``" a"`` and ``"c,d"``. The items must
+        be ``str``; any other item raises ``TypeError``. A string ``value`` is split on commas
+        and each item is trimmed of surrounding whitespace; ``\\,`` is a literal comma and ``\\\\``
+        a literal backslash. Other operators take a string ``value``; a list raises
+        ``HudiCoreError``.
+        """
         ...
     def with_projection(self, columns: List[str]) -> "HudiReadOptions":
         """Set the column names to read, replacing any previous projection."""
@@ -226,6 +284,9 @@ class HudiReadOptions:
         ...
     def as_of_timestamp(self) -> Optional[str]:
         """The snapshot (time-travel) timestamp as stored, or ``None`` if unset."""
+        ...
+    def as_of_version(self) -> Optional[int]:
+        """The snapshot (time-travel) version, or ``None`` if unset."""
         ...
     def start_timestamp(self) -> Optional[str]:
         """The exclusive start of the incremental window as stored, or ``None`` if unset."""
@@ -636,6 +697,36 @@ class HudiTable:
 
         Returns:
             pyarrow.Schema: The schema used for partitioning the table.
+        """
+        ...
+    def get_history(self, limit: Optional[int] = None) -> List[Dict[str, Any]]:
+        """
+        The table's completed commits, newest version first, at most ``limit`` of them.
+
+        Every commit, deltacommit and replacecommit on the active timeline is listed,
+        compactions and clustering included, with totals over its commit metadata. Each
+        entry is a dict with these keys:
+
+        - ``version`` (Optional[int]): what :meth:`HudiReadOptions.with_as_of_version` takes
+          to read the table as of this commit; 0 is the first commit. ``None`` when the
+          table has archived commits, so versions cannot be counted, or, on table version
+          6, when the commit was requested after an instant that is still pending.
+        - ``requested_time`` (str): the commit's instant time; ``with_as_of_timestamp``
+          reads as of it.
+        - ``completion_time`` (Optional[str]): when it completed; ``None`` on tables whose
+          timeline records no completion times (before table version 8).
+        - ``action`` (str): ``commit``, ``deltacommit`` or ``replacecommit``.
+        - ``operation_type`` (Optional[str]): as Hudi records it, such as ``INSERT``,
+          ``UPSERT``, ``DELETE``, ``COMPACT`` or ``INSERT_OVERWRITE``.
+        - ``num_writes``, ``num_inserts``, ``num_updates``, ``num_deletes`` (int): rows
+          written, inserted, updated and deleted, from the write stats.
+        - ``files_added`` (int): files written for new file groups.
+        - ``files_updated`` (int): files written onto existing file groups.
+        - ``file_groups_replaced`` (int): file groups a replacecommit replaced.
+        - ``bytes_written`` (int): bytes written.
+
+        ``pyarrow.Table.from_pylist(table.get_history())`` turns it into a table.
+        Commits archived out of the active timeline are not listed.
         """
         ...
     def get_timeline(self) -> HudiTimeline:
