@@ -1123,7 +1123,14 @@ pub struct WriteResult {
     /// Number of input keys not previously present. An append looks up no
     /// keys and counts every row.
     pub num_inserts: usize,
-    /// Number of rows deleted.
+    /// Rows removed by this write. Delete operations count the rows they
+    /// remove: copy-on-write rewrites its file groups and counts the removed
+    /// rows, plus any incoming `_hoodie_is_deleted` marker that evicts a stored
+    /// row; merge-on-read writes one tombstone per record key the index locates
+    /// and counts those keys, so the count matches the rows a later scan removes
+    /// while the index is accurate. A filter or key list matching no row makes
+    /// no commit and reports zero. Upserts count their `_hoodie_is_deleted`
+    /// markers on copy-on-write; on merge-on-read they report zero until #1027.
     pub num_deletes: usize,
 }
 
