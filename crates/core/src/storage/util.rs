@@ -18,16 +18,27 @@
  */
 
 //! Utility functions for storage.
+use std::path::{Component, Path, PathBuf};
+
 use url::Url;
 
 use crate::storage::Result;
 use crate::storage::error::StorageError::{InvalidPath, UrlParseError};
 
 /// Parses a URI string into a URL.
+///
+/// A string that is not a URL is taken as a local directory path. A relative one is resolved
+/// against the current directory, and `.` and `..` are folded lexically without touching the
+/// file system, so `lake/t`, `./lake/t` and `../lake/t` work like an absolute path. Folding is
+/// lexical: `link/..` is the current directory even when `link` is a symbolic link. A string
+/// with a scheme that fails to parse, such as `s3://bucket:bad/t`, is an error, not a path.
 pub fn parse_uri(uri: &str) -> Result<Url> {
     let mut url = match Url::parse(uri) {
         Ok(url) => url,
-        Err(e) => Url::from_directory_path(uri).map_err(|_| UrlParseError(e))?,
+        Err(e @ url::ParseError::RelativeUrlWithoutBase) => {
+            local_directory_url(uri).ok_or(UrlParseError(e))?
+        }
+        Err(e) => return Err(UrlParseError(e)),
     };
 
     if url.path().ends_with('/') {
@@ -36,6 +47,33 @@ pub fn parse_uri(uri: &str) -> Result<Url> {
     }
 
     Ok(url)
+}
+
+/// Returns a table base URI that does not depend on the current directory: a relative local
+/// path becomes the `file://` URL [`parse_uri`] resolves it to, and anything else is returned
+/// as given.
+///
+/// A table resolves its base URI once, where it is created or opened, so changing the current
+/// directory later does not move it. A path that cannot be resolved is returned as given, and
+/// [`parse_uri`] reports the error when storage is built from it.
+pub fn absolute_base_uri(uri: &str) -> String {
+    if Url::parse(uri).is_ok() || Path::new(uri).is_absolute() {
+        return uri.to_string();
+    }
+    parse_uri(uri).map_or_else(|_| uri.to_string(), |url| url.to_string())
+}
+
+fn local_directory_url(path: &str) -> Option<Url> {
+    let mut folded = PathBuf::new();
+    for component in std::path::absolute(path).ok()?.components() {
+        match component {
+            Component::ParentDir => {
+                folded.pop();
+            }
+            other => folded.push(other.as_os_str()),
+        }
+    }
+    Url::from_directory_path(folded).ok()
 }
 
 /// Returns the scheme and authority of a URL in the form of `scheme://authority`.
@@ -111,6 +149,65 @@ mod tests {
         let url = parse_uri("/foo/").unwrap();
         assert_eq!(url.scheme(), "file");
         assert_eq!(url.path(), "/foo");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn parse_relative_path_against_current_dir() {
+        let cwd = std::env::current_dir().unwrap();
+        let parent = cwd.parent().unwrap().to_path_buf();
+        for (relative, expected) in [
+            ("lake/t", cwd.join("lake/t")),
+            ("lake/t/", cwd.join("lake/t")),
+            ("./lake/t", cwd.join("lake/t")),
+            ("lake/./x/../t", cwd.join("lake/t")),
+            ("../lake/t", parent.join("lake/t")),
+        ] {
+            let url = parse_uri(relative).unwrap();
+            assert_eq!(url.scheme(), "file", "{relative}");
+            assert_eq!(url.to_file_path().unwrap(), expected, "{relative}");
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn parse_absolute_path_with_parent_dir() {
+        let url = parse_uri("/lake/x/../t").unwrap();
+        assert_eq!(url.as_str(), "file:///lake/t");
+        assert_eq!(parse_uri("/../lake/t").unwrap().as_str(), "file:///lake/t");
+    }
+
+    #[test]
+    fn parse_malformed_url_is_an_error_not_a_local_path() {
+        for malformed in ["s3://bucket:bad/t", "http://[::1/t"] {
+            assert!(parse_uri(malformed).is_err(), "{malformed}");
+            assert_eq!(absolute_base_uri(malformed), malformed);
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn parse_parent_dir_through_symlink_lexically() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("a/b")).unwrap();
+        std::os::unix::fs::symlink(root.join("a/b"), root.join("link")).unwrap();
+        let url = parse_uri(root.join("link/../t").to_str().unwrap()).unwrap();
+        assert_eq!(url.to_file_path().unwrap(), root.join("t"));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn absolute_base_uri_resolves_only_relative_paths() {
+        let cwd = std::env::current_dir().unwrap();
+        let expected = Url::from_directory_path(cwd.join("lake/t")).unwrap();
+        assert_eq!(
+            absolute_base_uri("./lake/t"),
+            expected.as_str().trim_end_matches('/')
+        );
+        for unchanged in ["/lake/t", "file:///lake/t", "s3://bucket/lake/t", ""] {
+            assert_eq!(absolute_base_uri(unchanged), unchanged);
+        }
     }
 
     #[test]
