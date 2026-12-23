@@ -2627,6 +2627,32 @@ pub fn build_hudi_table(
     Ok(HudiTable { inner })
 }
 
+/// Reads `hoodie.table.version` from the table's `hoodie.properties` without opening the table.
+#[cfg(not(tarpaulin_include))]
+#[pyfunction]
+#[pyo3(signature = (base_uri, options=None))]
+pub fn read_table_version(
+    py: Python,
+    base_uri: String,
+    options: Option<HashMap<String, String>>,
+) -> PyResult<isize> {
+    py.detach(|| {
+        rt().block_on(hudi::table::read_table_version(
+            &base_uri,
+            options.unwrap_or_default(),
+        ))
+        .map_err(PythonError::from)
+    })
+    .map_err(PyErr::from)
+}
+
+/// Whether hudi-rs reads tables of the given `hoodie.table.version`.
+#[cfg(not(tarpaulin_include))]
+#[pyfunction]
+pub fn is_table_version_supported(version: isize) -> bool {
+    hudi::table::is_table_version_supported(version)
+}
+
 #[cfg(not(tarpaulin_include))]
 #[pyfunction]
 pub fn _config_keys() -> HashMap<String, Vec<(String, String)>> {

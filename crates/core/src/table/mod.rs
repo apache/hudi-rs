@@ -39,6 +39,8 @@ pub use crate::config::read_options::{QueryType, ReadOptions};
 pub use crate::index::{HoodieKey, SimpleIndex};
 pub use crate::write::TableCreateBuilder;
 pub use crate::write::{AppendOptions, CompactionResult, UpsertOptions, WriteResult};
+pub use builder::read_table_version;
+pub use validation::{SUPPORTED_TABLE_VERSIONS, is_table_version_supported};
 
 use crate::Result;
 use crate::config::ConfigParser;

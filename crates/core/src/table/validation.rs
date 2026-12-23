@@ -27,6 +27,29 @@ use crate::error::CoreError;
 use crate::merge::record_merger::RecordMerger;
 use strum::IntoEnumIterator;
 
+/// The table versions (`hoodie.table.version`) this crate reads: 6 (written by Hudi 0.14 and
+/// 0.15), 8 (Hudi 1.0) and 9 (Hudi 1.1).
+///
+/// Opening a table of any other version fails with [`CoreError::Unsupported`], unless config
+/// validation is skipped with `hoodie.internal.skip.config.validation`. To ask before
+/// opening, read the version with [`read_table_version`](crate::table::read_table_version) and
+/// check it with [`is_table_version_supported`].
+pub const SUPPORTED_TABLE_VERSIONS: [isize; 3] = [6, 8, 9];
+
+/// Whether this crate reads tables of the given `hoodie.table.version`; see
+/// [`SUPPORTED_TABLE_VERSIONS`].
+///
+/// ```
+/// use hudi_core::table::is_table_version_supported;
+///
+/// assert!(is_table_version_supported(9));
+/// assert!(!is_table_version_supported(7));
+/// assert!(!is_table_version_supported(10));
+/// ```
+pub fn is_table_version_supported(version: isize) -> bool {
+    SUPPORTED_TABLE_VERSIONS.contains(&version)
+}
+
 pub fn validate_configs(hudi_configs: &HudiConfigs) -> crate::error::Result<()> {
     if hudi_configs.get_or_default(SkipConfigValidation).into() {
         return Ok(());
@@ -42,9 +65,10 @@ pub fn validate_configs(hudi_configs: &HudiConfigs) -> crate::error::Result<()> 
 
     // additional validation
     let table_version: isize = hudi_configs.get(TableVersion)?.into();
-    if !matches!(table_version, 6 | 8 | 9) {
+    if !is_table_version_supported(table_version) {
+        let supported = SUPPORTED_TABLE_VERSIONS.map(|v| v.to_string()).join(", ");
         return Err(CoreError::Unsupported(format!(
-            "Only support table version 6, 8, and 9. Found: {table_version}"
+            "Only support table versions {supported}. Found: {table_version}"
         )));
     }
 
@@ -94,7 +118,7 @@ mod tests {
         assert!(result.is_err());
         if let Err(CoreError::Unsupported(msg)) = result {
             assert!(
-                msg.contains("Only support table version 6, 8, and 9"),
+                msg.contains("Only support table versions 6, 8, 9. Found: 5"),
                 "Unexpected message: {msg}"
             );
         } else {
