@@ -1,7 +1,7 @@
 {
   "$schema": "https://context7.com/schema/context7.json",
   "projectTitle": "Apache Hudi Rust and Python (hudi-rs)",
-  "description": "Native Rust implementation of Apache Hudi with Python and C++ bindings: create, write (append, upsert, update, delete, overwrite), and read Hudi tables as Arrow without a JVM.",
+  "description": "The native Rust implementation of Apache Hudi, with Python and C++ bindings. Reads and writes Apache Hudi tables from Python and Rust without a JVM: upserts, deletes, time travel and incremental reads, readable by Spark, and by DuckDB through Arrow.",
   "excludeFolders": [
     ".github",
     "benchmark",
