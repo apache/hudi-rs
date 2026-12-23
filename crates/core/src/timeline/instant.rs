@@ -36,7 +36,13 @@ pub(crate) const METADATA_BOOTSTRAP_INSTANT_TS: &str = "00000000000001";
 /// FULL_RECORD bootstrap's base files.
 pub(crate) const FULL_BOOTSTRAP_INSTANT_TS: &str = "00000000000002";
 
+/// The kind of operation an [Instant] records on the timeline.
+///
+/// Non-exhaustive because Hudi keeps adding timeline actions (savepoint and
+/// indexing are not parsed yet), so a match outside this crate needs a
+/// wildcard arm.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum Action {
     Commit,
     DeltaCommit,
