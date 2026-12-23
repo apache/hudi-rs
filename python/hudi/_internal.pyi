@@ -301,6 +301,10 @@ class HudiFileGroupReader:
     ) -> "pyarrow.RecordBatch":
         """
         Read a file slice from a base file path and a list of log file paths.
+
+        An empty ``base_file_path`` merges the log files alone. From table version 8,
+        pass :meth:`HudiFileSlice.log_files_relative_paths` to leave out the log files
+        of a commit that never completed.
         """
         ...
 
@@ -791,14 +795,16 @@ class HudiTable:
         turns off the indexes that live in it.
 
         Parameters:
-            base_uri (str): Location of the new table.
+            base_uri (str): Location of the new table. A relative local path is resolved against
+                the current directory, folding ``..`` lexically without following symbolic links.
             record_key (Union[str, List[str]]): Record key field(s).
             partition_by (Optional[Union[str, List[str]]]): Partition field(s); unpartitioned if omitted.
             ordering_fields (Optional[Union[str, List[str]]]): Field(s) that pick the winning
                 record when a key is written more than once; commit order if omitted.
             table_type (str): ``"cow"``/``"COPY_ON_WRITE"`` or ``"mor"``/``"MERGE_ON_READ"``,
                 case-insensitive.
-            table_name (Optional[str]): Defaults to the last path segment of ``base_uri``.
+            table_name (Optional[str]): Defaults to the last path segment of the resolved
+                ``base_uri``.
             table_version (Optional[int]): Table version to write, 8 or 9.
             metadata_table_enabled (Optional[bool]): Metadata table.
             record_index_enabled (Optional[bool]): Record-level index in the metadata table.
@@ -916,7 +922,8 @@ class HudiTable:
                 partitioning. A bare key is looked up in every partition.
 
         Returns:
-            HudiWriteResult: No commit is created when no key exists.
+            HudiWriteResult: No commit is created when no key exists, including when
+            ``keys`` is empty.
         """
         ...
     def delete_records(self, data: WriteData) -> "HudiWriteResult":
@@ -934,7 +941,8 @@ class HudiTable:
                 :meth:`append` for accepted types.
 
         Returns:
-            HudiWriteResult: No commit is created when no key exists.
+            HudiWriteResult: No commit is created when no key exists, including when
+            ``data`` holds no rows.
         """
         ...
     def overwrite(self, data: WriteData) -> "HudiWriteResult":
