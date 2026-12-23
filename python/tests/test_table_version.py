@@ -37,6 +37,7 @@ CASES = [
     ("v6_nonpartitioned", "cow", 6, "COPY_ON_WRITE", False),
     ("v6_nonpartitioned", "mor_parquet", 6, "MERGE_ON_READ", True),
     ("v8_nonpartitioned", "cow", 8, "COPY_ON_WRITE", False),
+    ("v8_txns_simple_meta", "cow", 8, "COPY_ON_WRITE", False),
     ("v8_trips_8i3u1d", "mor_avro", 8, "MERGE_ON_READ", True),
     ("v9_txns_simple_meta", "cow", 9, "COPY_ON_WRITE", False),
     ("v9_timebasedkeygen_nonhivestyle", "mor_avro", 9, "MERGE_ON_READ", True),

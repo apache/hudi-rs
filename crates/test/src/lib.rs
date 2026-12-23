@@ -610,6 +610,10 @@ pub enum SampleTable {
     V8Nonpartitioned,
     V8SimplekeygenHivestyleNoMetafields,
     V8SimplekeygenNonhivestyle,
+    /// v8 COW partitioned by `region`, with a metadata table (files, column
+    /// stats and partition stats). Written by Hudi 1.1 with
+    /// `hoodie.write.table.version` = 8.
+    V8TxnsSimpleMeta,
     V9MetadataOnlyBootstrap,
     V9CleanKeepLatestCommits,
     V9CleanKeepLatestFileVersions,
@@ -687,6 +691,7 @@ impl SampleTable {
             | Self::V8Nonpartitioned
             | Self::V8SimplekeygenHivestyleNoMetafields
             | Self::V8SimplekeygenNonhivestyle
+            | Self::V8TxnsSimpleMeta
             | Self::V9CleanKeepLatestCommits
             | Self::V9CleanKeepLatestFileVersions
             | Self::V9TimebasedkeygenEpochmillis

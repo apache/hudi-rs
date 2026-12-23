@@ -64,6 +64,13 @@ fn cases() -> Vec<Case> {
             reads_metadata_table: false,
         },
         Case {
+            path: SampleTable::V8TxnsSimpleMeta.path(TableFormat::Cow),
+            version: 8,
+            table_type: "COPY_ON_WRITE",
+            has_log_files: false,
+            reads_metadata_table: true,
+        },
+        Case {
             path: QuickstartTripsTable::V8Trips8I3U1D.path(TableFormat::MorAvro),
             version: 8,
             table_type: "MERGE_ON_READ",
@@ -158,13 +165,29 @@ async fn test_table_version_matrix_reads_each_area() -> Result<()> {
             "{ctx}: log files"
         );
 
-        // Metadata table: read on version 8 and later when the table has one,
-        // where it lists the same base files the slices hold.
+        // Metadata table: read on version 8 and later when the table has one.
+        // Its files partition must list exactly the committed base and log
+        // files a direct walk of the table directory finds, and every file the
+        // slices hold must be one of them.
         assert_eq!(
             table.is_metadata_table_enabled(),
             case.reads_metadata_table,
             "{ctx}: metadata table"
         );
+        let on_storage = committed_data_files_on_storage(Path::new(&case.path), timeline_dir)?;
+        for slice in &slices {
+            let names = slice
+                .base_file
+                .iter()
+                .map(|f| f.file_name())
+                .chain(slice.log_files.iter().map(|f| f.file_name()));
+            for name in names {
+                assert!(
+                    on_storage.contains(&name),
+                    "{ctx}: {name} is not on storage"
+                );
+            }
+        }
         if case.reads_metadata_table {
             let partition_schema = table.get_partition_schema().await?;
             let pruner = PartitionPruner::new(&[], &partition_schema, &table.hudi_configs)?;
@@ -175,15 +198,20 @@ async fn test_table_version_matrix_reads_each_area() -> Result<()> {
                 .flat_map(|r| r.active_file_names())
                 .map(str::to_string)
                 .collect();
-            for slice in &slices {
-                if let Some(base_file) = &slice.base_file {
-                    assert!(
-                        listed.contains(&base_file.file_name()),
-                        "{ctx}: {} is not in the metadata table",
-                        base_file.file_name()
-                    );
-                }
-            }
+            assert_eq!(
+                listed.iter().any(|f| is_log_file(f)),
+                case.has_log_files,
+                "{ctx}: log files in the metadata table"
+            );
+            let mut missing: Vec<_> = on_storage.difference(&listed).collect();
+            let mut extra: Vec<_> = listed.difference(&on_storage).collect();
+            missing.sort();
+            extra.sort();
+            assert!(
+                missing.is_empty() && extra.is_empty(),
+                "{ctx}: metadata table listing differs from storage; \
+                 on storage only: {missing:?}, in the metadata table only: {extra:?}"
+            );
         }
     }
     Ok(())
@@ -269,6 +297,79 @@ async fn test_read_table_version_without_table_fails_as_table_not_found() {
     std::fs::write(dir.path().join(".hoodie/hoodie.properties.backup"), "").unwrap();
     let err = read_table_version(base_uri, empty()).await.unwrap_err();
     assert!(matches!(err, CoreError::Storage(_)), "{err}");
+}
+
+/// Base and log files under `base` (outside `.hoodie`) whose instant is
+/// committed: completed on the active timeline, or older than every instant on
+/// it (archived). Read from the directory itself, not through hudi-rs, so it
+/// is independent of the file listing under test. A completed instant file is
+/// `<requested>.<action>` on layout 1 and `<requested>_<completed>.<action>`
+/// on layout 2; pending ones end in `.requested` or `.inflight`.
+fn committed_data_files_on_storage(
+    base: &Path,
+    timeline_dir: &str,
+) -> std::io::Result<HashSet<String>> {
+    let mut completed = HashSet::new();
+    let mut earliest: Option<String> = None;
+    for entry in std::fs::read_dir(base.join(timeline_dir))? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some((stem, suffix)) = name.split_once('.') else {
+            continue;
+        };
+        let requested = stem.split('_').next().unwrap_or(stem).to_string();
+        if requested.is_empty() || !requested.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        if earliest.as_ref().is_none_or(|e| &requested < e) {
+            earliest = Some(requested.clone());
+        }
+        if !suffix.ends_with("requested") && !suffix.ends_with("inflight") {
+            completed.insert(requested);
+        }
+    }
+    let mut files = HashSet::new();
+    collect_data_files(base, &mut files)?;
+    Ok(files
+        .into_iter()
+        .filter(|name| {
+            let instant = file_instant(name);
+            completed.contains(instant) || earliest.as_deref().is_some_and(|e| instant < e)
+        })
+        .collect())
+}
+
+fn collect_data_files(dir: &Path, files: &mut HashSet<String>) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if entry.file_type()?.is_dir() {
+            if name != ".hoodie" {
+                collect_data_files(&entry.path(), files)?;
+            }
+        } else if is_log_file(&name) || (name.ends_with(".parquet") && !name.starts_with('.')) {
+            files.insert(name);
+        }
+    }
+    Ok(())
+}
+
+fn is_log_file(name: &str) -> bool {
+    name.starts_with('.') && name.contains(".log.") && !name.ends_with(".crc")
+}
+
+/// The instant in a data file name: `<fileId>_<token>_<instant>.parquet` for a
+/// base file, `.<fileId>_<instant>.log.<version>_<token>` for a log file.
+fn file_instant(name: &str) -> &str {
+    let stem = if is_log_file(name) {
+        &name[1..name.find(".log.").unwrap()]
+    } else {
+        name.split('.').next().unwrap()
+    };
+    stem.rsplit('_').next().unwrap()
 }
 
 fn empty() -> [(&'static str, &'static str); 0] {
