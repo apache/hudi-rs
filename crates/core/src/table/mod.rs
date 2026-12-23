@@ -2871,7 +2871,13 @@ impl Table {
     /// the timeline when the recommit reads it, and otherwise races it. The
     /// table lock is in-process and the heartbeat is not read, so recommit an
     /// instant only once the writer that started it has stopped; check
-    /// [`Self::is_commit_live`] before taking over another writer's instant.
+    /// [`Self::has_live_heartbeat`] before taking over another writer's instant.
+    /// Staged commits support one writer process per table: the heartbeat
+    /// does not keep a process stalled past its expiry from completing an
+    /// instant another process has recovered meanwhile. A handle that found
+    /// the instant's heartbeat expired keeps refusing to commit it while it
+    /// keeps that heartbeat, as another writer may be rolling it back;
+    /// recommit it from another handle.
     pub async fn recommit(
         &mut self,
         instant: &str,
@@ -2896,9 +2902,10 @@ impl Table {
     /// instant is stopped, and the heartbeat is deleted. As in Java, the
     /// heartbeat is not read: the table lock is in-process, so the writer
     /// that started the instant must have stopped, as after a restart; check
-    /// [`Self::is_commit_live`] before taking over another writer's instant.
-    /// An instant that a write verb on this handle, or a clone of it, is
-    /// still writing fails with [`CoreError::WriteConflict`].
+    /// [`Self::has_live_heartbeat`] before taking over another writer's instant.
+    /// Staged commits support one writer process per table, as for
+    /// [`Self::recommit`]. An instant that a write verb on this handle, or a
+    /// clone of it, is still writing fails with [`CoreError::WriteConflict`].
     pub async fn rollback(&mut self, instant: &str) -> Result<bool> {
         self.validate_for_write(async { Ok(()) }).await?;
         let _scope = self.begin_write_scope();
@@ -2939,7 +2946,7 @@ impl Table {
     /// These include instants other writers left behind, so a caller
     /// recommits only the instants it checkpointed, and rolls back with
     /// [`Self::rollback`] only instants whose writers have stopped, which
-    /// [`Self::is_commit_live`] tells for a writer that keeps a heartbeat.
+    /// [`Self::has_live_heartbeat`] tells for a writer that keeps a heartbeat.
     pub async fn pending_commits(&self) -> Result<Vec<String>> {
         crate::write::transaction::pending_commits(self).await
     }
@@ -2956,14 +2963,31 @@ impl Table {
     ///
     /// Neither [`Self::recommit`] nor [`Self::rollback`] reads the heartbeat,
     /// so check this before taking over an instant another process may still
-    /// be writing. The heartbeat names only the instant: a writer restarted
+    /// be writing. A live heartbeat protects an instant from a cleanup
+    /// rollback and an expired one lets a restarted writer recover it; neither
+    /// makes concurrent writer processes safe, as staged commits support one
+    /// writer process per table. The heartbeat names only the instant: a writer restarted
     /// after a crash finds its own instant live until it expires, and
     /// recommits the instants it checkpointed without asking. Fails with
     /// [`CoreError::InvalidValue`] if `instant` has anything but ASCII
     /// digits, or if the heartbeat settings are invalid, and with the
     /// storage error if the heartbeat cannot be read.
-    pub async fn is_commit_live(&self, instant: &str) -> Result<bool> {
-        crate::write::transaction::is_commit_live(self, instant).await
+    pub async fn has_live_heartbeat(&self, instant: &str) -> Result<bool> {
+        crate::write::transaction::has_live_heartbeat(self, instant).await
+    }
+
+    /// When the heartbeat of `instant` was last stored, as the store's
+    /// last-modified time reports it (Java
+    /// `HoodieHeartbeatUtils#getLastHeartbeatTime`), or `None` when it has
+    /// none. It is always read from the store, never from this handle's own
+    /// record, so two reads compare on the store's clock: a later time means
+    /// the heartbeat's writer refreshed it in between, whatever this host's
+    /// clock says. Fails as [`Self::has_live_heartbeat`] does.
+    pub async fn last_heartbeat_time(
+        &self,
+        instant: &str,
+    ) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
+        crate::write::transaction::last_heartbeat_time(self, instant).await
     }
 
     /// Compute estimated table-level statistics for scan planning.

@@ -26,7 +26,7 @@
 //! are committed with `start_commit`, which takes a [`WriteOperationType`] and starts a commit,
 //! a deltacommit on a merge-on-read table, or, for an overwrite or partition delete, a
 //! replacecommit, `commit` and `recommit`, which take
-//! [`CommitOptions`], `rollback`, `pending_commits` and `is_commit_live`. This module holds
+//! [`CommitOptions`], `rollback`, `pending_commits` and `has_live_heartbeat`. This module holds
 //! [`WriteResult`], [`UpsertOptions`], [`CompactionResult`], the [`TableCreateBuilder`] behind
 //! [`Table::create`](crate::table::Table::create), and the lock provider types. Every write
 //! returns a [`WriteResult`].

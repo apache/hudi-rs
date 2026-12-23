@@ -396,14 +396,8 @@ pub(crate) async fn pending_commits(table: &Table) -> Result<Vec<String>> {
 /// Java `HoodieHeartbeatClient#isHeartbeatExpired`, negated: this handle's
 /// own record of a heartbeat it keeps decides, and otherwise the age of the
 /// stored heartbeat, where a missing one is expired.
-pub(crate) async fn is_commit_live(table: &Table, instant: &str) -> Result<bool> {
-    // The instant names the heartbeat's file, so anything else would read
-    // some other file's age.
-    if instant.is_empty() || !instant.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(CoreError::InvalidValue(format!(
-            "'{instant}' is not an instant time: an instant time has only ASCII digits"
-        )));
-    }
+pub(crate) async fn has_live_heartbeat(table: &Table, instant: &str) -> Result<bool> {
+    ensure_instant_time(instant)?;
     if let Some(live) = table.heartbeats.is_live_here(instant) {
         return Ok(live);
     }
@@ -411,6 +405,32 @@ pub(crate) async fn is_commit_live(table: &Table, instant: &str) -> Result<bool>
     Ok(heartbeat_age(&table.file_system_view.storage, instant)
         .await?
         .is_some_and(|age| age <= expiry))
+}
+
+/// When the heartbeat of `instant` was last stored, as the store reports it
+/// (Java `HoodieHeartbeatUtils#getLastHeartbeatTime`), or `None` when it has
+/// none. Always read from the store, so two reads compare on its clock.
+pub(crate) async fn last_heartbeat_time(
+    table: &Table,
+    instant: &str,
+) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
+    ensure_instant_time(instant)?;
+    Ok(table
+        .file_system_view
+        .storage
+        .last_modified(&super::heartbeat::heartbeat_path(instant))
+        .await?)
+}
+
+/// The instant names its heartbeat's file, so anything but an instant time
+/// would read some other file.
+fn ensure_instant_time(instant: &str) -> Result<()> {
+    if instant.is_empty() || !instant.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(CoreError::InvalidValue(format!(
+            "'{instant}' is not an instant time: an instant time has only ASCII digits"
+        )));
+    }
+    Ok(())
 }
 
 /// Java `BaseHoodieWriteClient#commitStats` for an inflight instant, or, with
@@ -902,15 +922,15 @@ pub(crate) async fn ensure_committable(
 
 /// Checked under the table lock right before a data write stores its
 /// completed instant, for a write verb as for a staged commit: the instant is
-/// still inflight and no pending rollback targets it. Another writer that
-/// judged its heartbeat expired may have rolled it back while it ran. On that
-/// refusal what it wrote to the metadata table is rolled back and
-/// `written_paths` are deleted, since a rollback planned from the markers
-/// before a file was stored does not delete it. A staged commit passes none
-/// and leaves its files to its caller's rollback. An instant another commit
-/// completed meanwhile is refused with its metadata table writes left as they
-/// are. Either refusal stops the instant's heartbeat, which guards nothing
-/// then. An action that is not a data write of the table, as a compaction
+/// still inflight, no pending rollback targets it, and its heartbeat has not
+/// expired. Another writer that judged its heartbeat expired may have rolled
+/// it back while it ran, or may do so now. On any of those refusals what it
+/// wrote to the metadata table is rolled back and `written_paths` are
+/// deleted, since a rollback planned from the markers before a file was
+/// stored does not delete it. A staged commit passes none and leaves its
+/// files to its caller's rollback. An instant another commit completed
+/// meanwhile is refused with its metadata table writes left as they are.
+/// Every refusal stops the instant's heartbeat, which guards nothing then. An action that is not a data write of the table, as a compaction
 /// completing as a `commit`, is not checked.
 pub(crate) async fn ensure_not_rolled_back(
     table: &Table,
@@ -931,13 +951,19 @@ pub(crate) async fn ensure_not_rolled_back(
         }
         CommitState::Other => "it is no longer inflight, so another writer rolled it back",
         CommitState::Inflight(..) => {
-            if !super::rollback::pending_rollback_targets(table, timeline_listing(&files))
+            if super::rollback::pending_rollback_targets(table, timeline_listing(&files))
                 .await?
                 .contains(instant)
             {
+                "a pending rollback of another writer targets it"
+            } else if table.heartbeats.ensure_not_expired(instant).is_err() {
+                // Checked again here, as close to the completed instant's put
+                // as the lock allows: the critical section may have outlasted
+                // it since the check before the lock.
+                "its heartbeat expired, so another writer may roll it back"
+            } else {
                 return Ok(());
             }
-            "a pending rollback of another writer targets it"
         }
     };
     table.heartbeats.stop(instant).await;

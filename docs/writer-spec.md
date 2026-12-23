@@ -284,7 +284,7 @@ following Java's write client:
    `.clustering.*` instant.
 5. `pending_commits()` lists inflight commit or deltacommit, and
    replacecommit, instants, including those other writers left behind.
-   `is_commit_live(instant)` tells whether one's heartbeat is live: stored
+   `has_live_heartbeat(instant)` tells whether one's heartbeat is live: stored
    and no older than the expiry, as Java's
    `HoodieHeartbeatClient#isHeartbeatExpired` judges it, negated. A missing
    heartbeat is not live, and a heartbeat the same handle keeps is judged by
@@ -317,7 +317,7 @@ following Java's write client:
 A caller that acknowledges files before the commit keeps their statuses
 durable and calls `recommit` for each instant it checkpointed after a
 restart, and rolls back the instants it did not checkpoint once their
-writers have stopped, which `is_commit_live` tells for another process's
+writers have stopped, which `has_live_heartbeat` tells for another process's
 instant when its writer keeps a heartbeat. The heartbeat is named by the instant alone, so a writer restarted
 after a crash finds its own instants live until their heartbeats expire. A
 failed commit
@@ -376,3 +376,23 @@ fails. A `Table` dropped with instants open stops refreshing their
 heartbeats and leaves their files, so other writers roll them back once the
 heartbeats expire. Metadata table compaction is skipped while any instant is
 pending, so a caller that always keeps an instant open defers it.
+
+Staged commits support one writer process per table. The heartbeat lets a
+restarted writer recover its own instant once the process that started it is
+gone, and keeps a cleanup rollback off an instant that is still being written;
+it does not make concurrent writer processes safe. The table lock is
+in-process, and a commit checks its heartbeat under the lock right before its
+completed instant is stored, but a process stalled past its heartbeat's expiry
+after that check can still complete an instant another process has recovered
+or rolled back meanwhile; only one process may recover a table's instants. A
+heartbeat refresh that does not finish within an interval counts as one missed
+beat rather than holding up the next. Completion fenced across processes is not
+yet implemented.
+
+A handle that finds an instant's heartbeat expired does not commit the
+instant, as Java's `WriterHeartbeatUtils.abortIfHeartbeatExpired` aborts: another
+writer may already be rolling it back. The instant is recovered with
+`recommit`, as after a restart; while the handle still keeps the expired
+heartbeat, which a refusal before the table lock leaves, only another handle
+can, so a store stall longer than the expiry stops that handle's commits of
+the instant.

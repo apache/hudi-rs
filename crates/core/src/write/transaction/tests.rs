@@ -4763,10 +4763,10 @@ async fn test_staged_heartbeat_lifecycle() {
     assert_eq!(rows(dir.path()).await, expected(&[("a", 1)]));
 }
 
-/// `is_commit_live` reads another process's heartbeat by its age, a missing
+/// `has_live_heartbeat` reads another process's heartbeat by its age, a missing
 /// one as not live, and a heartbeat the handle keeps by its own record.
 #[tokio::test]
-async fn test_is_commit_live() {
+async fn test_has_live_heartbeat() {
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap().to_string();
     create_table(dir.path(), false).await;
@@ -4778,10 +4778,10 @@ async fn test_is_commit_live() {
         .await
         .unwrap();
     let other = other_process(dir.path()).await;
-    assert!(writer.is_commit_live(&instant).await.unwrap());
-    assert!(other.is_commit_live(&instant).await.unwrap());
+    assert!(writer.has_live_heartbeat(&instant).await.unwrap());
+    assert!(other.has_live_heartbeat(&instant).await.unwrap());
     assert!(
-        !other.is_commit_live("20000101000000000").await.unwrap(),
+        !other.has_live_heartbeat("20000101000000000").await.unwrap(),
         "an instant with no heartbeat"
     );
 
@@ -4805,17 +4805,17 @@ async fn test_is_commit_live() {
         .await
         .unwrap();
     set_stored(hours_ago(1));
-    assert!(!other.is_commit_live(&instant).await.unwrap());
-    assert!(slow_other.is_commit_live(&instant).await.unwrap());
+    assert!(!other.has_live_heartbeat(&instant).await.unwrap());
+    assert!(slow_other.has_live_heartbeat(&instant).await.unwrap());
     set_stored(hours_ago(48));
-    assert!(!slow_other.is_commit_live(&instant).await.unwrap());
-    assert!(writer.is_commit_live(&instant).await.unwrap());
+    assert!(!slow_other.has_live_heartbeat(&instant).await.unwrap());
+    assert!(writer.has_live_heartbeat(&instant).await.unwrap());
 
     // Stored again, then gone, as after its writer's rollback elsewhere.
     set_stored(std::time::SystemTime::now());
-    assert!(other.is_commit_live(&instant).await.unwrap());
+    assert!(other.has_live_heartbeat(&instant).await.unwrap());
     std::fs::remove_file(&heartbeat).unwrap();
-    assert!(!other.is_commit_live(&instant).await.unwrap());
+    assert!(!other.has_live_heartbeat(&instant).await.unwrap());
 
     // Abandoned, as by a dropped write: not live for the writer while a fresh
     // file is still stored, as its next write reads it.
@@ -4829,8 +4829,8 @@ async fn test_is_commit_live() {
     }
     assert!(!heartbeat.exists(), "the abandoned heartbeat is deleted");
     std::fs::write(&heartbeat, b"").unwrap();
-    assert!(other.is_commit_live(&instant).await.unwrap());
-    assert!(!writer.is_commit_live(&instant).await.unwrap());
+    assert!(other.has_live_heartbeat(&instant).await.unwrap());
+    assert!(!writer.has_live_heartbeat(&instant).await.unwrap());
     std::fs::remove_file(&heartbeat).unwrap();
 
     // Only reads: the writer's instant is still pending.
@@ -4838,12 +4838,99 @@ async fn test_is_commit_live() {
     for malformed in ["", "../hoodie.properties", "2026-01-01"] {
         assert!(
             matches!(
-                other.is_commit_live(malformed).await,
+                other.has_live_heartbeat(malformed).await,
                 Err(CoreError::InvalidValue(_))
             ),
             "{malformed:?}"
         );
     }
+}
+
+/// `last_heartbeat_time` reports the stored heartbeat's last-modified time,
+/// read from the store by every handle, the writer's included, and `None`
+/// once the heartbeat is gone.
+#[tokio::test]
+async fn test_last_heartbeat_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap().to_string();
+    create_table(dir.path(), false).await;
+    let mut writer = Table::new_with_options(&uri, [SLOW_HEARTBEAT])
+        .await
+        .unwrap();
+    let instant = writer
+        .start_commit(WriteOperationType::Upsert)
+        .await
+        .unwrap();
+    let other = other_process(dir.path()).await;
+    let heartbeat = dir.path().join(".hoodie/.heartbeat").join(&instant);
+    let stored = |path: &Path| {
+        chrono::DateTime::<chrono::Utc>::from(std::fs::metadata(path).unwrap().modified().unwrap())
+    };
+    let first = other.last_heartbeat_time(&instant).await.unwrap().unwrap();
+    assert_eq!(first, stored(&heartbeat));
+
+    // Stored again later, as a refresh does: the time moves forward for every
+    // handle, though the writer's own record of its last refresh does not.
+    std::fs::File::options()
+        .write(true)
+        .open(&heartbeat)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60))
+        .unwrap();
+    let refreshed = other.last_heartbeat_time(&instant).await.unwrap().unwrap();
+    assert!(refreshed > first);
+    assert_eq!(refreshed, stored(&heartbeat));
+    assert_eq!(
+        writer.last_heartbeat_time(&instant).await.unwrap(),
+        Some(refreshed)
+    );
+
+    std::fs::remove_file(&heartbeat).unwrap();
+    assert_eq!(other.last_heartbeat_time(&instant).await.unwrap(), None);
+    assert!(matches!(
+        other.last_heartbeat_time("../hoodie.properties").await,
+        Err(CoreError::InvalidValue(_))
+    ));
+}
+
+/// One heartbeat refresh that hangs longer than the expiry is one missed
+/// beat: the next tick stores the heartbeat again, and the instant commits.
+/// Tokio's clock is paused.
+#[tokio::test(start_paused = true)]
+async fn test_heartbeat_outlives_one_hung_refresh() {
+    let settings = [
+        ("hoodie.client.heartbeat.interval_in_ms", "1000"),
+        ("hoodie.client.heartbeat.tolerable.misses", "6"),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    create_table(dir.path(), false).await;
+    let mut table = Table::new_with_options(dir.path().to_str().unwrap(), settings)
+        .await
+        .unwrap();
+    // The heartbeat's first refresh, after the put that starts it, hangs.
+    let heartbeat_puts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = heartbeat_puts.clone();
+    let store = BeforeRequestStore::before_put(
+        table.file_system_view.storage.object_store.clone(),
+        move |path: &object_store::path::Path| {
+            path.as_ref().contains(".hoodie/.heartbeat/")
+                && counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1
+        },
+        Box::pin(tokio::time::sleep(std::time::Duration::from_secs(8))),
+    );
+    set_store(&mut table, store.clone());
+    let instant = table
+        .start_commit(WriteOperationType::Upsert)
+        .await
+        .unwrap();
+    let status = stage(&table, &instant, "sf", "group-0", &[("a", 1)]).await;
+    tokio::time::sleep(std::time::Duration::from_secs(12)).await;
+    assert!(!store.is_armed());
+    table
+        .commit(&instant, vec![status], &schema(), &CommitOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(rows(dir.path()).await, expected(&[("a", 1)]));
 }
 
 /// While an instant is open, a write verb on another handle, or on the one
@@ -4900,6 +4987,59 @@ async fn test_staged_instant_survives_another_writer() {
     }
 }
 
+/// A commit whose heartbeat expires while it holds the table lock, here while
+/// it stores its metadata table deltacommit, is refused before its completed
+/// instant: what it wrote to the metadata table is rolled back, the heartbeat
+/// stops, and the instant stays inflight for its caller's rollback.
+#[tokio::test(start_paused = true)]
+async fn test_commit_heartbeat_expired_under_lock_refused() {
+    let short = [
+        ("hoodie.client.heartbeat.interval_in_ms", "1000"),
+        ("hoodie.client.heartbeat.tolerable.misses", "2"),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    create_table(dir.path(), true).await;
+    let mut table = Table::new_with_options(dir.path().to_str().unwrap(), short)
+        .await
+        .unwrap();
+    let instant = table
+        .start_commit(WriteOperationType::Upsert)
+        .await
+        .unwrap();
+    let status = stage(&table, &instant, "sf", "group-0", &[("a", 1)]).await;
+    let completed_metadata = {
+        let instant = instant.clone();
+        move |path: &object_store::path::Path| {
+            let path = path.as_ref();
+            path.contains(".hoodie/metadata/.hoodie/timeline/")
+                && path.ends_with(".deltacommit")
+                && path.contains(&format!("/{instant}_"))
+        }
+    };
+    let store = BeforeRequestStore::before_put(
+        table.file_system_view.storage.object_store.clone(),
+        completed_metadata,
+        Box::pin(async {
+            tokio::time::advance(std::time::Duration::from_secs(3)).await;
+        }),
+    );
+    set_store(&mut table, store.clone());
+
+    let error = table
+        .commit(&instant, vec![status], &schema(), &CommitOptions::default())
+        .await
+        .unwrap_err();
+    assert!(!store.is_armed());
+    assert!(
+        matches!(&error, CoreError::WriteConflict(message) if message.contains("heartbeat expired, so another writer")),
+        "{error}"
+    );
+    assert!(completed_files(dir.path(), &instant).is_empty());
+    assert_eq!(completed_metadata_commits(dir.path(), &instant), 0);
+    assert!(!table.heartbeats.runs_unscoped(&instant));
+    assert_eq!(table.pending_commits().await.unwrap(), [instant.as_str()]);
+}
+
 /// An instant whose own heartbeat expired fails to commit before any side
 /// effect; once another writer, which sees the heartbeat expired too, rolls
 /// it back, its commit still fails. Tokio's clock is paused, so time moves
@@ -4941,7 +5081,7 @@ async fn test_staged_expired_heartbeat_is_rolled_back_by_another_writer() {
         .unwrap()
         .set_modified(std::time::SystemTime::now())
         .unwrap();
-    assert!(!table.is_commit_live(&instant).await.unwrap());
+    assert!(!table.has_live_heartbeat(&instant).await.unwrap());
     age_heartbeat(dir.path(), &instant);
 
     let error = table
