@@ -284,8 +284,9 @@ impl FileGroup {
     /// remember: getting it wrong splits a log-only file group in two, and a
     /// read as of an instant then sees only the later half.
     ///
-    /// [`LogFile`]'s own ordering is the right one — it keys on completion time,
-    /// which is what placement looks up.
+    /// [`LogFile`]'s own ordering is the right one — it keys on the instant in
+    /// the file name, so the earliest log file opens a log-only slice before
+    /// later ones attach to it.
     pub fn add_log_files<I>(&mut self, log_files: I) -> Result<&Self>
     where
         I: IntoIterator<Item = LogFile>,

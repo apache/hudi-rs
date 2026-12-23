@@ -368,7 +368,10 @@ async fn request_compaction(table: &mut Table) -> Result<Option<(String, Vec<Fil
             create_base_file_reader(&storage, &format)?;
         }
     }
-    let instant = generate_instant_time().await;
+    let instant = generate_instant_time(&crate::write::metadata::timeline_timezone(
+        &table.hudi_configs,
+    ))
+    .await;
     crate::write::fence_timeline_instant(
         storage.as_ref(),
         &timeline_dir(table),
@@ -910,7 +913,7 @@ mod tests {
         table.upsert([batch(&[("a", "sf", 2, 11)])]).await.unwrap();
         let slice = latest_slices(&table).await.remove(0);
         let storage = table.file_system_view.storage.clone();
-        let crashed = generate_instant_time().await;
+        let crashed = generate_instant_time("local").await;
         crate::write::fence_timeline_instant(
             storage.as_ref(),
             &timeline_dir(&table),
@@ -959,7 +962,7 @@ mod tests {
         table.append([batch(&[("a", "sf", 1, 10)])]).await.unwrap();
         table.upsert([batch(&[("a", "sf", 2, 11)])]).await.unwrap();
         let storage = table.file_system_view.storage.clone();
-        let foreign = generate_instant_time().await;
+        let foreign = generate_instant_time("local").await;
         let mut plan = compaction_plan(&latest_slices(&table).await);
         plan.extra_metadata = Some(HashMap::new());
         crate::write::fence_timeline_instant(
@@ -1005,7 +1008,7 @@ mod tests {
         rows: RecordBatch,
     ) -> PendingDeltaCommit {
         let storage = table.file_system_view.storage.clone();
-        let instant = generate_instant_time().await;
+        let instant = generate_instant_time("local").await;
         crate::write::fence_timeline_instant(
             storage.as_ref(),
             &timeline_dir(table),
@@ -1065,7 +1068,7 @@ mod tests {
         let completed = crate::timeline::instant::Instant::new_completed(
             pending.instant,
             Action::DeltaCommit,
-            Some(generate_instant_time().await),
+            Some(generate_instant_time("local").await),
         )
         .unwrap();
         storage

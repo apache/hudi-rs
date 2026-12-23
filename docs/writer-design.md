@@ -369,9 +369,10 @@ After a data write completes, still inside its completion critical section,
 the writer compacts the metadata table once it holds
 `hoodie.metadata.compact.max.delta.commits` (default 20, twice Java's) delta
 commits since its latest compaction, and only while no data instant is pending:
-a pending instant's metadata log blocks would otherwise sort below the
-compaction instant and attach to the superseded slice, since this writer
-places metadata logs by the instant in their name. Java instead schedules the
+the compaction leaves out a pending instant's metadata log blocks, and when
+that instant's metadata delta commit has already completed, its logs also stay
+on the superseded slice, since a log belongs to the slice of the last
+compaction before its delta commit completed. Java instead schedules the
 compaction 1 ms below the earliest pending data instant whose metadata delta
 commit completed and leaves out logs that completed later; that rule is not
 yet implemented here. Every slice of the

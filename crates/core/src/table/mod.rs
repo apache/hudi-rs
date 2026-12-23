@@ -390,9 +390,10 @@ impl Table {
         // files, the reads do not. A failed read is the pruning's to report.
         let column_stats = async {
             let format = self.file_system_view.configured_base_file_format()?;
+            let mdt_pruner = file_pruner.without_float_filters();
             if !self
                 .file_system_view
-                .prunes_with_mdt_column_stats(file_pruner.referenced_columns(), format.as_ref())
+                .prunes_with_mdt_column_stats(mdt_pruner.referenced_columns(), format.as_ref())
             {
                 return Ok::<_, CoreError>(None);
             }
@@ -472,9 +473,9 @@ impl Table {
                 storage.list_files(Some(&dir)).await.ok()
             }
         };
-        // The read's file pruner also drops filters the table schema cannot
-        // bind, which is not read yet, so this may list for a plan that then
-        // does not prune.
+        // The read's file pruner also drops float filters and filters the table
+        // schema cannot bind, and the schema is not read yet, so this may list
+        // for a plan that then does not prune.
         let may_prune = base_file_only
             && self
                 .file_system_view
@@ -758,26 +759,27 @@ impl Table {
         &mut self,
         beside: impl Future<Output = Result<T>>,
     ) -> Result<T> {
-        crate::write::ensure_writable_table_version(self)?;
-        crate::write::ensure_complex_keygen_validated(&self.hudi_configs)?;
-        crate::index::record_index_lookup_concurrency(&self.hudi_configs)?;
-        crate::write::archival::validated_keep_range(&self.hudi_configs)?;
-        crate::write::metadata::metadata_hfile_codec_for(self)?;
+        self.validate_configs_for_write()?;
         let (layout, beside) = futures::join!(
             crate::write::metadata::ensure_supported_metadata_layout(self),
             beside
         );
         layout?;
         let beside = beside?;
-        // Instants must be minted in the table's declared timeline timezone
-        // (Spark writers default to LOCAL); set before any instant is minted.
-        crate::write::set_commit_timezone(&crate::write::metadata::timeline_timezone(
-            &self.hudi_configs,
-        ));
         // Boxed so the file slice listing's future does not deepen every write
         // future's layout past the compiler's query depth limit.
         Box::pin(self.refuse_write_to_bootstrap_skeletons()).await?;
         Ok(beside)
+    }
+
+    /// The checks of [`Self::validate_for_write`] that read only the table's configs.
+    pub(crate) fn validate_configs_for_write(&self) -> Result<()> {
+        crate::write::ensure_writable_table_version(self)?;
+        crate::write::ensure_complex_keygen_validated(&self.hudi_configs)?;
+        crate::index::record_index_lookup_concurrency(&self.hudi_configs)?;
+        crate::write::archival::validated_keep_range(&self.hudi_configs)?;
+        crate::write::metadata::metadata_hfile_codec_for(self)?;
+        Ok(())
     }
 
     /// Refuse a write to a table that still holds a METADATA_ONLY bootstrap skeleton.
@@ -1042,8 +1044,19 @@ impl Table {
     /// Delete records identified by record key.
     ///
     /// Uses the table index (RLI when enabled, otherwise SimpleIndex) to locate
-    /// affected file groups. The input must contain at least one key. Unknown keys
-    /// succeed without creating a commit and report zero deletes.
+    /// affected file groups. Unknown keys, and an empty input, succeed without creating a
+    /// commit and report zero deletes.
+    ///
+    /// The index is the source of truth for where a key lives. When the record
+    /// index is enabled a single-writer table keeps it in step with the data: every
+    /// write updates it in the same commit as the data it names, so a key resolves
+    /// to the file group that holds it. SimpleIndex stores no index to keep in step;
+    /// it re-scans the latest file slices at lookup, so it is current by construction.
+    /// `num_deletes` is counted against the located file group — one tombstone per
+    /// key on merge-on-read, the rewritten rows on copy-on-write — so it equals the
+    /// rows a later scan removes while the location is accurate. It is a contract
+    /// with a trustworthy index, not a guarantee of the rows a later scan will
+    /// return.
     pub async fn delete_keys(
         &mut self,
         keys: impl IntoIterator<Item = crate::index::HoodieKey>,
@@ -1064,11 +1077,11 @@ impl Table {
     ///
     /// # Errors
     ///
-    /// Fails when `batches` hold no rows, when a record key field is missing, when a row's record
-    /// key is null or empty (for a composite key, when every component is; a single null or empty
-    /// component is kept as an upsert keeps it), when only some partition fields are present, and
-    /// with [`CoreError::Unsupported`] on a table without configured record key fields. Unknown
-    /// keys succeed without creating a commit and report zero deletes.
+    /// Fails when a record key field is missing, when a row's record key is null or empty (for a
+    /// composite key, when every component is; a single null or empty component is kept as an
+    /// upsert keeps it), when only some partition fields are present, and with
+    /// [`CoreError::Unsupported`] on a table without configured record key fields. Unknown keys,
+    /// and `batches` that hold no rows, succeed without creating a commit and report zero deletes.
     pub async fn delete_records(
         &mut self,
         batches: impl IntoIterator<Item = RecordBatch>,
