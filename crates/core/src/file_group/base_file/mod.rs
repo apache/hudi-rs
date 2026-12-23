@@ -41,18 +41,21 @@ pub struct BaseFile {
     /// Monotonically increasing token for every attempt to write the [BaseFile].
     pub write_token: String,
 
-    /// The timestamp of the commit instant in the Timeline that created the [BaseFile].
+    /// The instant time of the commit in the Timeline that created the [BaseFile].
     ///
-    /// For v6 tables: This is the commit timestamp (v6 does not track completion time separately).
-    /// For v8+ tables: This is the request instant timestamp.
-    pub commit_timestamp: String,
+    /// For v6 tables: This is the commit's instant time (v6 does not track completion time separately).
+    /// For v8+ tables: This is the commit's requested time.
+    pub commit_time: String,
 
-    /// The completion timestamp of the commit that created this [BaseFile].
+    /// The completion time of the commit that created this [BaseFile].
     ///
-    /// For v6 tables: This is always `None` (v6 does not track completion timestamps).
-    /// For v8+ tables: This is set from the timeline when the commit is completed.
-    ///   If `None`, the commit is still pending and the file should not be included in queries.
-    pub completion_timestamp: Option<String>,
+    /// For v6 tables: This is always `None` (v6 does not track completion time).
+    /// For v8+ tables: Set from the active timeline when the commit has completed.
+    ///   `None` means the active timeline has no completion time for the commit: it is
+    ///   pending, or it has been archived. Files from archived commits are readable, so
+    ///   whether this file may be read is decided by [`CompletionTimeView::is_committed`],
+    ///   not by this field.
+    pub completion_time: Option<String>,
 
     /// File extension that matches to [crate::config::table::HudiTableConfig::BaseFileFormat].
     ///
@@ -69,7 +72,7 @@ impl BaseFile {
     /// File name format:
     ///
     /// ```text
-    /// [File Id]_[File Write Token]_[Commit timestamp].[File Extension]
+    /// [File Id]_[File Write Token]_[Commit Time].[File Extension]
     /// ```
     fn parse_file_name(file_name: &str) -> Result<(String, String, String, String)> {
         let err_msg = format!("Failed to parse file name '{file_name}' for base file.");
@@ -85,25 +88,20 @@ impl BaseFile {
             .get(1)
             .ok_or_else(|| CoreError::FileGroup(err_msg.clone()))?
             .to_string();
-        let commit_timestamp = parts
+        let commit_time = parts
             .get(2)
             .ok_or_else(|| CoreError::FileGroup(err_msg.clone()))?
             .to_string();
-        Ok((
-            file_id,
-            write_token,
-            commit_timestamp,
-            extension.to_string(),
-        ))
+        Ok((file_id, write_token, commit_time, extension.to_string()))
     }
 
     #[inline]
     pub fn file_name(&self) -> String {
         format!(
-            "{file_id}_{write_token}_{commit_timestamp}.{extension}",
+            "{file_id}_{write_token}_{commit_time}.{extension}",
             file_id = self.file_id,
             write_token = self.write_token,
-            commit_timestamp = self.commit_timestamp,
+            commit_time = self.commit_time,
             extension = self.extension,
         )
     }
@@ -114,19 +112,19 @@ impl BaseFile {
     /// `table::is_bootstrap_skeleton` also requires the table to be
     /// bootstrapped.
     pub fn is_metadata_bootstrap_skeleton(&self) -> bool {
-        self.commit_timestamp == METADATA_BOOTSTRAP_INSTANT_TS
+        self.commit_time == METADATA_BOOTSTRAP_INSTANT_TS
     }
 
-    /// Set the completion timestamp from a completion time view.
+    /// Set the completion time from a completion time view.
     ///
-    /// Looks up the completion timestamp using this file's `commit_timestamp`
-    /// (request time) and sets `completion_timestamp` if found.
+    /// Looks up the completion time using this file's `commit_time`
+    /// (requested time) and sets `completion_time` if found.
     ///
     /// For v6 tables, the view returns `None` and this is a no-op.
-    /// For v8+ tables, this sets the completion timestamp for completed commits.
+    /// For v8+ tables, this sets the completion time for completed commits.
     pub fn set_completion_time<V: CompletionTimeView>(&mut self, view: &V) {
-        self.completion_timestamp = view
-            .get_completion_time(&self.commit_timestamp)
+        self.completion_time = view
+            .get_completion_time(&self.commit_time)
             .map(|s| s.to_string());
     }
 }
@@ -149,12 +147,12 @@ impl FromStr for BaseFile {
     type Err = CoreError;
 
     fn from_str(file_name: &str) -> Result<Self, Self::Err> {
-        let (file_id, write_token, commit_timestamp, extension) = Self::parse_file_name(file_name)?;
+        let (file_id, write_token, commit_time, extension) = Self::parse_file_name(file_name)?;
         Ok(Self {
             file_id,
             write_token,
-            commit_timestamp,
-            completion_timestamp: None,
+            commit_time,
+            completion_time: None,
             extension,
             file_metadata: None,
         })
@@ -166,12 +164,12 @@ impl TryFrom<FileMetadata> for BaseFile {
 
     fn try_from(metadata: FileMetadata) -> Result<Self> {
         let file_name = metadata.name.as_str();
-        let (file_id, write_token, commit_timestamp, extension) = Self::parse_file_name(file_name)?;
+        let (file_id, write_token, commit_time, extension) = Self::parse_file_name(file_name)?;
         Ok(Self {
             file_id,
             write_token,
-            commit_timestamp,
-            completion_timestamp: None,
+            commit_time,
+            completion_time: None,
             extension,
             file_metadata: Some(metadata),
         })
@@ -187,7 +185,7 @@ mod tests {
         let file_name = "5a226868-2934-4f84-a16f-55124630c68d-0_0-7-24_20240402144910683.parquet";
         let base_file = BaseFile::from_str(file_name).unwrap();
         assert_eq!(base_file.file_id, "5a226868-2934-4f84-a16f-55124630c68d-0");
-        assert_eq!(base_file.commit_timestamp, "20240402144910683");
+        assert_eq!(base_file.commit_time, "20240402144910683");
         assert!(base_file.file_metadata.is_none());
     }
 
@@ -199,7 +197,7 @@ mod tests {
         );
         let base_file = BaseFile::try_from(metadata).unwrap();
         assert_eq!(base_file.file_id, "5a226868-2934-4f84-a16f-55124630c68d-0");
-        assert_eq!(base_file.commit_timestamp, "20240402144910683");
+        assert_eq!(base_file.commit_time, "20240402144910683");
         let file_metadata = base_file.file_metadata.unwrap();
         assert_eq!(file_metadata.size, 1024);
         assert_eq!(file_metadata.byte_size, 0);
