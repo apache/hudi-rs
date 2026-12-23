@@ -22,16 +22,18 @@ use arrow::array::{
 };
 use arrow::compute::{cast, concat_batches};
 use arrow::datatypes::TimestampNanosecondType;
-use arrow::datatypes::{DataType, FieldRef, Schema, TimeUnit};
-use arrow::ffi_stream::ArrowArrayStreamReader;
-use arrow::pyarrow::{FromPyArrow, ToPyArrow};
-use arrow::record_batch::{RecordBatch, RecordBatchOptions};
+use arrow::datatypes::{DataType, FieldRef, Schema, SchemaRef, TimeUnit};
+use arrow::error::ArrowError;
+use arrow::ffi_stream::{ArrowArrayStreamReader, FFI_ArrowArrayStream};
+use arrow::pyarrow::{FromPyArrow, IntoPyArrow, Table as ArrowTable, ToPyArrow};
+use arrow::record_batch::{RecordBatch, RecordBatchOptions, RecordBatchReader};
 use futures::StreamExt;
 use futures::stream::BoxStream;
 use std::collections::HashMap;
 use std::convert::From;
 use std::str::FromStr;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicPtr, Ordering};
 use tokio::runtime::Runtime;
 use tokio::sync::Mutex;
 
@@ -45,9 +47,9 @@ use hudi::error::CoreError;
 use hudi::error::Result as HudiResult;
 use hudi::expr::ExprOperator;
 use hudi::expr::filter::Filter;
-use hudi::file_group::FileGroup;
 use hudi::file_group::file_slice::FileSlice;
 use hudi::file_group::reader::FileGroupReader;
+use hudi::storage::error::StorageError;
 use hudi::storage::util::join_path_segments;
 use hudi::table::CompactionResult;
 use hudi::table::builder::TableBuilder;
@@ -56,9 +58,9 @@ use hudi::timeline::Timeline;
 use hudi::timeline::instant::Instant;
 use hudi::{HoodieKey, UpsertOptions, WriteResult};
 use pyo3::exceptions::PyException;
-use pyo3::exceptions::{PyTypeError, PyValueError};
+use pyo3::exceptions::{PyAttributeError, PyNotImplementedError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyDict, PyList, PyString, PyTuple};
+use pyo3::types::{PyBool, PyCapsule, PyDict, PyList, PyString, PyTuple};
 use pyo3::{PyErr, PyResult, Python, create_exception, intern, pyclass, pyfunction, pymethods};
 use std::error::Error;
 
@@ -68,15 +70,116 @@ create_exception!(
     hudi._internal,
     HudiCoreError,
     PyException,
-    "Raised for errors from the Hudi core library."
+    "Raised for errors from the Hudi core library.\n\
+     \n\
+     The failures callers most often handle raise a subclass, so ``except HudiCoreError``\n\
+     catches every one of them. Errors raised through DataFusion keep this base class."
+);
+create_exception!(
+    hudi._internal,
+    HudiTableNotFoundError,
+    HudiCoreError,
+    "No Hudi table exists at the base URI: it has neither ``.hoodie/hoodie.properties``\n\
+     nor its backup."
+);
+create_exception!(
+    hudi._internal,
+    HudiSchemaMismatchError,
+    HudiCoreError,
+    "A schema error, most often data, a filter or a projection that does not match the\n\
+     table's schema, such as an append or upsert whose columns differ from the table's or\n\
+     a filter on a column the table lacks. A table schema or stored data that cannot be\n\
+     interpreted raises it too."
+);
+create_exception!(
+    hudi._internal,
+    HudiUnsupportedError,
+    HudiCoreError,
+    "The table, config or operation is valid Hudi but not supported here, such as an\n\
+     upsert with ``update_columns`` on a merge-on-read table."
+);
+create_exception!(
+    hudi._internal,
+    HudiWriteConflictError,
+    HudiCoreError,
+    "An instant file this write needs already exists, so the write stopped before\n\
+     committing. It changed no rows; a pending instant may remain for rollback.\n\
+     \n\
+     Another writer may have started the same instant, or a failed write left the file\n\
+     behind, so make sure no other writer is running on the table before retrying. Table\n\
+     creation writes the metadata table's first instants under fixed names, so a conflict\n\
+     there comes from files a failed creation left behind, and every retry fails the same\n\
+     way until they are removed."
+);
+create_exception!(
+    hudi._internal,
+    HudiInvalidConfigError,
+    HudiCoreError,
+    "A config value cannot be parsed or is not one the config accepts, or a user option\n\
+     conflicts with the table's ``hoodie.properties``."
+);
+create_exception!(
+    hudi._internal,
+    HudiStorageError,
+    HudiCoreError,
+    "A storage operation failed, such as denied access or a network error. A data file\n\
+     that fails to open or decode during a read raises :class:`HudiCoreError` instead."
 );
 
 fn convert_to_py_err<I>(err: I) -> PyErr
 where
     I: Error,
 {
-    // TODO(xushiyan): match and map all sub types
     HudiCoreError::new_err(err.to_string())
+}
+
+/// Raises the [`HudiCoreError`] subclass for the kind of failure `err` is.
+///
+/// [`StorageError`] also carries Arrow, Parquet and column errors from decoding a file,
+/// and an object a conditional write found already present; those are not storage
+/// failures and keep the base class. So does `Creation`: it reports an HFile or Lance
+/// file that failed to open or decode, whatever the cause, and a base URI or storage
+/// option no object store can be built from.
+#[cfg(not(tarpaulin_include))]
+fn core_error_to_py_err(err: CoreError) -> PyErr {
+    let message = err.to_string();
+    match py_error_class(&err) {
+        PyErrorClass::TableNotFound => HudiTableNotFoundError::new_err(message),
+        PyErrorClass::SchemaMismatch => HudiSchemaMismatchError::new_err(message),
+        PyErrorClass::Unsupported => HudiUnsupportedError::new_err(message),
+        PyErrorClass::WriteConflict => HudiWriteConflictError::new_err(message),
+        PyErrorClass::InvalidConfig => HudiInvalidConfigError::new_err(message),
+        PyErrorClass::Storage => HudiStorageError::new_err(message),
+        PyErrorClass::Core => HudiCoreError::new_err(message),
+    }
+}
+
+/// The Python exception class for a [`CoreError`], one variant per class.
+#[derive(Debug, PartialEq)]
+enum PyErrorClass {
+    TableNotFound,
+    SchemaMismatch,
+    Unsupported,
+    WriteConflict,
+    InvalidConfig,
+    Storage,
+    Core,
+}
+
+fn py_error_class(err: &CoreError) -> PyErrorClass {
+    match err {
+        CoreError::TableNotFound(_) => PyErrorClass::TableNotFound,
+        CoreError::Schema(_) => PyErrorClass::SchemaMismatch,
+        CoreError::Unsupported(_) => PyErrorClass::Unsupported,
+        CoreError::WriteConflict(_) => PyErrorClass::WriteConflict,
+        CoreError::Config(_) => PyErrorClass::InvalidConfig,
+        CoreError::Storage(
+            StorageError::ObjectStoreError(_)
+            | StorageError::ObjectStorePathError(_)
+            | StorageError::ReaderError(_),
+        ) => PyErrorClass::Storage,
+        _ => PyErrorClass::Core,
+    }
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -89,10 +192,11 @@ pub enum PythonError {
     DataFusionCore(#[from] DataFusionError),
 }
 
+#[cfg(not(tarpaulin_include))]
 impl From<PythonError> for PyErr {
     fn from(err: PythonError) -> PyErr {
         match err {
-            PythonError::HudiCore(err) => convert_to_py_err(err),
+            PythonError::HudiCore(err) => core_error_to_py_err(err),
             #[cfg(feature = "datafusion")]
             PythonError::DataFusionCore(err) => convert_to_py_err(err),
         }
@@ -408,6 +512,8 @@ impl HudiReadOptions {
 #[pyclass]
 pub struct HudiRecordBatchStream {
     inner: Arc<Mutex<RecordBatchBoxStream>>,
+    /// The schema the read declares up front, when the stream comes from a table.
+    schema: Option<SchemaRef>,
 }
 
 #[cfg(not(tarpaulin_include))]
@@ -419,12 +525,7 @@ impl HudiRecordBatchStream {
 
     fn __next__(slf: PyRef<'_, Self>, py: Python) -> PyResult<Option<Py<PyAny>>> {
         let stream = slf.inner.clone();
-        let result = py.detach(|| {
-            rt().block_on(async move {
-                let mut stream = stream.lock().await;
-                stream.next().await
-            })
-        });
+        let result = py.detach(|| next_batch(&stream));
 
         match result {
             Some(Ok(batch)) => Ok(Some(batch.to_pyarrow(py)?.unbind())),
@@ -432,14 +533,166 @@ impl HudiRecordBatchStream {
             None => Ok(None),
         }
     }
+
+    /// Export the rest of the stream as an Arrow C stream (the Arrow PyCapsule interface),
+    /// so ``pyarrow.RecordBatchReader.from_stream``, ``duckdb.from_arrow`` and
+    /// ``polars.from_arrow`` consume it without copying.
+    ///
+    /// A stream from :meth:`HudiTable.read_stream` declares
+    /// :meth:`HudiTable.get_read_schema` of its options, also when no row matches. A stream
+    /// from :class:`HudiFileGroupReader` reads its first batch here to learn the schema and
+    /// keeps that batch on the stream; it has no columns when it has no batch.
+    /// Exporting consumes the stream like iterating does. A ``requested_schema`` is applied
+    /// with pyarrow's casts; a pyarrow too old to cast to it exports the declared schema,
+    /// which the capsule protocol allows.
+    #[pyo3(signature = (requested_schema=None))]
+    fn __arrow_c_stream__<'py>(
+        &self,
+        py: Python<'py>,
+        requested_schema: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let stream = self.inner.clone();
+        let schema = match &self.schema {
+            Some(schema) => schema.clone(),
+            None => py
+                .detach(|| peek_schema(&stream))
+                .map_err(|e| PyErr::from(PythonError::from(e)))?,
+        };
+        let reader: Box<dyn RecordBatchReader + Send> = Box::new(StreamReader { stream, schema });
+        let Some(requested) = requested_schema else {
+            return export_stream(py, reader);
+        };
+        // pyarrow's reader casts to the requested schema. The request is best effort in
+        // the capsule protocol, so a pyarrow too old to cast exports the declared schema.
+        let exported = reader.into_pyarrow(py)?;
+        match exported.call_method1(intern!(py, "__arrow_c_stream__"), (requested,)) {
+            Ok(capsule) if capsule.is_instance_of::<PyCapsule>() => Ok(capsule),
+            Err(e)
+                if !e.is_instance_of::<PyNotImplementedError>(py)
+                    && !e.is_instance_of::<PyAttributeError>(py) =>
+            {
+                Err(e)
+            }
+            _ => export_stream(
+                py,
+                Box::new(ArrowArrayStreamReader::from_pyarrow_bound(&exported)?),
+            ),
+        }
+    }
 }
 
 impl HudiRecordBatchStream {
-    fn from_stream(stream: RecordBatchBoxStream) -> Self {
+    fn from_stream(stream: RecordBatchBoxStream, schema: Option<SchemaRef>) -> Self {
         Self {
-            inner: Arc::new(Mutex::new(stream)),
+            // Fused: an Arrow stream consumer may ask for a batch after the end.
+            inner: Arc::new(Mutex::new(Box::pin(stream.fuse()))),
+            schema,
         }
     }
+}
+
+/// Pulls the next batch on the binding's runtime from whichever thread asks.
+///
+/// An Arrow stream consumer calls in from its own threads, which may belong to
+/// another Tokio runtime where blocking on this one would panic across the C
+/// boundary, so the pull runs as a task and this thread only waits for it.
+fn next_batch(stream: &Arc<Mutex<RecordBatchBoxStream>>) -> Option<HudiResult<RecordBatch>> {
+    let stream = stream.clone();
+    run_on_runtime(async move { stream.lock().await.next().await }).unwrap_or_else(|e| Some(Err(e)))
+}
+
+/// The schema of a file group reader's stream, which it has only once its first
+/// batch is read. The batch goes back on the stream, so an export dropped after
+/// reading only its schema loses no rows. A stream without batches has no columns.
+fn peek_schema(stream: &Arc<Mutex<RecordBatchBoxStream>>) -> HudiResult<SchemaRef> {
+    let stream = stream.clone();
+    try_on_runtime(async move {
+        let mut stream = stream.lock().await;
+        match stream.next().await {
+            None => Ok(Arc::new(Schema::empty())),
+            Some(Err(e)) => Err(e),
+            Some(Ok(batch)) => {
+                let schema = batch.schema();
+                let rest = std::mem::replace(&mut *stream, Box::pin(futures::stream::empty()));
+                *stream = Box::pin(futures::stream::iter([Ok(batch)]).chain(rest));
+                Ok(schema)
+            }
+        }
+    })
+}
+
+/// Runs `future` as a task on the binding's runtime and waits for it.
+///
+/// A read's future is deep enough to overflow a small stack if polled on the
+/// calling thread, and a caller may be a scan thread of another library: DuckDB
+/// starts a dataset's read on one with 512 KiB of stack on macOS. Such a thread may
+/// also belong to another Tokio runtime, where blocking on this one would panic.
+fn run_on_runtime<F>(future: F) -> HudiResult<F::Output>
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    futures::executor::block_on(rt().spawn(future))
+        .map_err(|e| CoreError::ReadFileSliceError(format!("the read task failed: {e}")))
+}
+
+/// [`run_on_runtime`] for a future that returns a Hudi result itself.
+fn try_on_runtime<F, T>(future: F) -> HudiResult<T>
+where
+    F: std::future::Future<Output = HudiResult<T>> + Send + 'static,
+    T: Send + 'static,
+{
+    run_on_runtime(future)?
+}
+
+#[cfg(not(tarpaulin_include))]
+fn export_stream<'py>(
+    py: Python<'py>,
+    reader: Box<dyn RecordBatchReader + Send>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let stream = FFI_ArrowArrayStream::new(reader);
+    Ok(PyCapsule::new_with_value(py, stream, c"arrow_array_stream")?.into_any())
+}
+
+/// The Arrow C stream a [`HudiRecordBatchStream`] exports.
+struct StreamReader {
+    stream: Arc<Mutex<RecordBatchBoxStream>>,
+    schema: SchemaRef,
+}
+
+impl Iterator for StreamReader {
+    type Item = Result<RecordBatch, ArrowError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let batch = next_batch(&self.stream)?.map_err(|e| ArrowError::ExternalError(Box::new(e)));
+        Some(batch.and_then(|batch| conform_batch(batch, &self.schema)))
+    }
+}
+
+impl RecordBatchReader for StreamReader {
+    fn schema(&self) -> SchemaRef {
+        self.schema.clone()
+    }
+}
+
+/// Relabels `batch` with `schema`, which a consumer of an Arrow stream or table
+/// trusts for every batch. Fails rather than exporting a column whose name or type
+/// differs.
+fn conform_batch(batch: RecordBatch, schema: &SchemaRef) -> Result<RecordBatch, ArrowError> {
+    if batch.schema_ref() == schema {
+        return Ok(batch);
+    }
+    let names = |fields: &arrow::datatypes::Fields| -> Vec<String> {
+        fields.iter().map(|field| field.name().clone()).collect()
+    };
+    let (returned, declared) = (names(batch.schema_ref().fields()), names(schema.fields()));
+    if returned != declared {
+        return Err(ArrowError::SchemaError(format!(
+            "the read returned columns {returned:?}, not the read schema's {declared:?}"
+        )));
+    }
+    let options = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
+    RecordBatch::try_new_with_options(schema.clone(), batch.columns().to_vec(), &options)
 }
 
 /// The reader that handles all read operations against a file group.
@@ -483,27 +736,9 @@ impl HudiFileGroupReader {
         py: Python,
     ) -> PyResult<Py<PyAny>> {
         let read_options = options.unwrap_or_default().to_inner();
-        let mut file_group = FileGroup::new_with_base_file_name(
-            &file_slice.base_file_name,
-            &file_slice.partition_path,
-        )
-        .map_err(PythonError::from)?;
-        let log_file_names = &file_slice.log_file_names;
-        file_group
-            .add_log_files_from_names(log_file_names)
-            .map_err(PythonError::from)?;
-        let (_, file_slice) = file_group
-            .file_slices
-            .iter()
-            .next()
-            .ok_or_else(|| {
-                CoreError::FileGroup(format!(
-                    "Failed to get file slice from file group: {file_group:?}"
-                ))
-            })
-            .map_err(PythonError::from)?;
+        let file_slice = file_slice.to_file_slice().map_err(PythonError::from)?;
         py.detach(|| {
-            rt().block_on(self.inner.read_file_slice(file_slice, &read_options))
+            rt().block_on(self.inner.read_file_slice(&file_slice, &read_options))
                 .map_err(PythonError::from)
         })?
         .to_pyarrow(py)
@@ -546,27 +781,15 @@ impl HudiFileGroupReader {
         py: Python,
     ) -> PyResult<HudiRecordBatchStream> {
         let read_options = options.unwrap_or_default().to_inner();
-        let mut file_group = FileGroup::new_with_base_file_name(
-            &file_slice.base_file_name,
-            &file_slice.partition_path,
-        )
-        .map_err(PythonError::from)?;
-        file_group
-            .add_log_files_from_names(&file_slice.log_file_names)
-            .map_err(PythonError::from)?;
-        let inner_reader = self.inner.clone();
+        let file_slice = file_slice.to_file_slice().map_err(PythonError::from)?;
         let stream = py.detach(|| {
-            rt().block_on(async move {
-                let (_, fs) = file_group.file_slices.iter().next().ok_or_else(|| {
-                    CoreError::FileGroup(format!(
-                        "Failed to get file slice from file group: {file_group:?}"
-                    ))
-                })?;
-                inner_reader.read_file_slice_stream(fs, &read_options).await
-            })
+            rt().block_on(
+                self.inner
+                    .read_file_slice_stream(&file_slice, &read_options),
+            )
             .map_err(PythonError::from)
         })?;
-        Ok(HudiRecordBatchStream::from_stream(stream))
+        Ok(HudiRecordBatchStream::from_stream(stream, None))
     }
 
     /// Reads a file slice from explicit paths as a stream of record batches.
@@ -587,7 +810,7 @@ impl HudiFileGroupReader {
             ))
             .map_err(PythonError::from)
         })?;
-        Ok(HudiRecordBatchStream::from_stream(stream))
+        Ok(HudiRecordBatchStream::from_stream(stream, None))
     }
 
     /// Whether this reader targets a metadata table (base path ends with ``.hoodie/metadata``).
@@ -605,7 +828,7 @@ impl HudiFileGroupReader {
 ///     partition_path (str): The path of the partition containing this file slice.
 ///     base_instant_time (str): The base instant time of this file slice, the instant that
 ///         created it.
-///     base_file_name (str): The name of the base file.
+///     base_file_name (str): The name of the base file, or an empty string when the slice has none.
 ///     base_file_size (int): The on-disk size of the base file in bytes.
 ///     base_file_byte_size (int): The in-memory size of the base file in bytes.
 ///     log_file_names (List[str]): The names of the ordered log files.
@@ -637,6 +860,17 @@ pub struct HudiFileSlice {
 }
 
 #[cfg(not(tarpaulin_include))]
+impl HudiFileSlice {
+    fn to_file_slice(&self) -> HudiResult<FileSlice> {
+        FileSlice::from_file_names(
+            &self.partition_path,
+            &self.base_file_name,
+            &self.log_file_names,
+        )
+    }
+}
+
+#[cfg(not(tarpaulin_include))]
 #[pymethods]
 impl HudiFileSlice {
     /// Deprecated alias of :attr:`base_instant_time`.
@@ -655,8 +889,12 @@ impl HudiFileSlice {
     /// Returns the relative path of the base file for this file slice.
     ///
     /// Returns:
-    ///     str: The relative path of the base file.
+    ///     str: The relative path of the base file, or an empty string when the
+    ///         slice has no base file.
     fn base_file_relative_path(&self) -> String {
+        if self.base_file_name.is_empty() {
+            return String::new();
+        }
         join_path_segments(&self.partition_path, &self.base_file_name)
     }
     /// Total on-disk size (base + log files) in bytes.
@@ -780,6 +1018,9 @@ impl HudiInstant {
 
     /// When the action completed, in the Hudi timeline format.
     ///
+    /// On table version 8 and later, pass it to :meth:`HudiReadOptions.with_start_timestamp`
+    /// to read the commits that completed after this one.
+    ///
     /// Returns:
     ///     Optional[str]: The completion time, or ``None`` when the instant is not completed or
     ///         the table's timeline records no completion times (table version 6).
@@ -863,6 +1104,14 @@ impl From<&Instant> for HudiInstant {
 /// A ``HudiTable`` must not be shared across threads while a write is running:
 /// each write method takes exclusive access to the instance, so a concurrent
 /// call on it raises ``RuntimeError``. Use one instance per thread.
+///
+/// A child process started with ``fork`` can keep using a ``HudiTable`` the parent
+/// opened on local storage. On cloud storage, open the table again in the child, and
+/// register DataFusion table providers again there. Fork only while no hudi call or
+/// record batch stream is in progress and no background compaction is running: a
+/// background compaction started in the parent never completes in the child, so
+/// :meth:`await_compaction` there does not return, and writes to that table there
+/// do not start a background compaction either.
 ///
 /// Attributes:
 ///     base_uri (str): The base URI of the Hudi table.
@@ -1081,6 +1330,9 @@ impl HudiTable {
     }
 
     /// Read records, dispatching on ``options.query_type``.
+    ///
+    /// A read that matches no rows returns an empty list; :meth:`to_pyarrow_table`
+    /// returns a table with the read's schema instead.
     #[pyo3(signature = (options=None))]
     fn read(&self, options: Option<HudiReadOptions>, py: Python) -> PyResult<Py<PyAny>> {
         let read_options = options.unwrap_or_default().to_inner();
@@ -1122,11 +1374,105 @@ impl HudiTable {
         py: Python,
     ) -> PyResult<HudiRecordBatchStream> {
         let read_options = options.unwrap_or_default().to_inner();
-        let stream = py.detach(|| {
-            rt().block_on(self.inner.read_stream(&read_options))
-                .map_err(PythonError::from)
+        let table = self.inner.clone();
+        let (stream, schema) = py.detach(|| {
+            try_on_runtime(async move {
+                let stream = table.read_stream(&read_options).await?;
+                let schema = table.get_read_schema(&read_options).await?;
+                Ok((stream, schema))
+            })
+            .map_err(PythonError::from)
         })?;
-        Ok(HudiRecordBatchStream::from_stream(stream))
+        Ok(HudiRecordBatchStream::from_stream(
+            stream,
+            Some(Arc::new(schema)),
+        ))
+    }
+
+    /// The schema of the batches a read with ``options`` returns, known before reading.
+    ///
+    /// It is the table's current schema, with the ``_hoodie_*`` meta fields in front when
+    /// the table populates them, narrowed to ``options.projection`` in its order. A table
+    /// with no commit and no create schema has an empty read schema whatever the
+    /// projection. Otherwise, raises ``HudiCoreError`` when the projection names a
+    /// column the table does not have.
+    ///
+    /// This holds for file group reader version 2, the default. With
+    /// ``hoodie.read.file.group.reader.version=1`` a read can return a base file's own
+    /// columns, which :meth:`to_pyarrow_table` and the stream export then refuse.
+    #[pyo3(signature = (options=None))]
+    fn get_read_schema(&self, options: Option<HudiReadOptions>, py: Python) -> PyResult<Py<PyAny>> {
+        let read_options = options.unwrap_or_default().to_inner();
+        let table = self.inner.clone();
+        py.detach(|| {
+            try_on_runtime(async move { table.get_read_schema(&read_options).await })
+                .map_err(PythonError::from)
+        })?
+        .to_pyarrow(py)
+        .map(|b| b.unbind())
+    }
+
+    /// Read records into a ``pyarrow.Table``, dispatching on ``options.query_type``
+    /// like :meth:`read`.
+    ///
+    /// The table's schema is :meth:`get_read_schema` of ``options`` whether or not any
+    /// row matches, so an empty result is an empty table with the read's columns.
+    /// The whole result is held in memory; :meth:`to_dataset` and
+    /// :meth:`read_stream` read it lazily.
+    #[pyo3(signature = (options=None))]
+    fn to_pyarrow_table(
+        &self,
+        options: Option<HudiReadOptions>,
+        py: Python,
+    ) -> PyResult<Py<PyAny>> {
+        let read_options = options.unwrap_or_default().to_inner();
+        let table = self.inner.clone();
+        let (batches, schema) = py.detach(|| {
+            try_on_runtime(async move {
+                let batches = table.read(&read_options).await?;
+                let schema = table.get_read_schema(&read_options).await?;
+                Ok((batches, Arc::new(schema)))
+            })
+            .map_err(PythonError::from)
+        })?;
+        let batches = batches
+            .into_iter()
+            .map(|batch| conform_batch(batch, &schema))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| PyErr::from(PythonError::from(CoreError::from(e))))?;
+        let table = ArrowTable::try_new(batches, schema)
+            .map_err(|e| PyErr::from(PythonError::from(CoreError::from(e))))?;
+        table.into_pyarrow(py).map(|t| t.unbind())
+    }
+
+    /// Read records into a ``pandas.DataFrame``: :meth:`to_pyarrow_table` converted by
+    /// ``pyarrow.Table.to_pandas``. Requires pandas.
+    #[pyo3(signature = (options=None))]
+    fn to_pandas(&self, options: Option<HudiReadOptions>, py: Python) -> PyResult<Py<PyAny>> {
+        self.to_pyarrow_table(options, py)?
+            .call_method0(py, intern!(py, "to_pandas"))
+    }
+
+    /// A lazy, re-scannable :class:`HudiDataset` over reads with ``options``.
+    ///
+    /// It is not a ``pyarrow.dataset.Dataset``; it provides that class's scanning
+    /// methods (``schema``, ``scanner``, ``to_batches``, ``to_table``, ``head``,
+    /// ``count_rows``) and an Arrow C stream. Each scan runs a Hudi read, so a
+    /// merge-on-read snapshot returns its merged rows, never base-file rows a log file
+    /// updated or deleted. Polars scans it with ``polars.scan_pyarrow_dataset``, pushing
+    /// its projection and predicate into the scan; DuckDB scans it as an Arrow stream,
+    /// or ``dataset.scanner(columns=..., filter=...)`` to read only some columns.
+    /// ``options.filters`` prune partitions and files as they do for :meth:`read`.
+    /// Needs pyarrow 15 or later.
+    #[pyo3(signature = (options=None))]
+    fn to_dataset(
+        slf: Bound<'_, Self>,
+        options: Option<HudiReadOptions>,
+    ) -> PyResult<Bound<'_, PyAny>> {
+        let py = slf.py();
+        py.import(intern!(py, "hudi._dataset"))?
+            .getattr(intern!(py, "HudiDataset"))?
+            .call1((slf, options))
     }
 
     /// Create a new Hudi table at ``base_uri`` and open it for reads and writes.
@@ -1255,6 +1601,9 @@ impl HudiTable {
     ///
     /// Returns:
     ///     HudiWriteResult: ``num_writes`` and ``num_inserts`` are the rows written.
+    ///
+    /// Raises:
+    ///     HudiSchemaMismatchError: If ``data`` does not match the table schema.
     fn append(&mut self, data: &Bound<'_, PyAny>, py: Python) -> PyResult<HudiWriteResult> {
         let batches = to_batches(data)?;
         let result = py.detach(|| {
@@ -1273,6 +1622,10 @@ impl HudiTable {
     ///
     /// Returns:
     ///     HudiWriteResult: The commit and its update/insert counts.
+    ///
+    /// Raises:
+    ///     HudiSchemaMismatchError: If ``data`` does not match the table schema.
+    ///     HudiUnsupportedError: If ``update_columns`` is set on a merge-on-read table.
     #[pyo3(signature = (data, update_columns=None))]
     fn upsert(
         &mut self,
@@ -1296,6 +1649,7 @@ impl HudiTable {
     ///
     /// Parameters:
     ///     predicate (str): A single binary predicate such as ``"city = 'nyc'"``.
+    ///         ``AND`` and ``OR`` are not supported; quote a value with spaces or symbols in it.
     ///     updates (Union[Dict[str, Any], pyarrow.RecordBatch, pyarrow.Table]): Column values to
     ///         set, either as a dict or as a one-row batch carrying only those columns.
     ///         Dict values must fit their column's type exactly, except that a float32
@@ -1347,6 +1701,7 @@ impl HudiTable {
     ///
     /// Parameters:
     ///     predicate (str): A single binary predicate such as ``"id IN ('t1', 't2')"``.
+    ///         ``AND`` and ``OR`` are not supported; quote a value with spaces or symbols in it.
     ///         Predicates on the record key use the index; others scan the table.
     ///
     /// Returns:
@@ -2215,6 +2570,35 @@ impl HudiTimeline {
         self.get_latest_commit_time(py)
     }
 
+    /// Returns the greatest completion time among the completed commits, delta commits and
+    /// replace commits. Raises ``HudiCoreError`` if the table has no completed commit.
+    ///
+    /// Pass it to :meth:`HudiReadOptions.with_start_timestamp` as the checkpoint for the next
+    /// incremental read, which then reads the commits that complete after it. That covers every
+    /// commit not yet complete when this timeline was loaded as long as completion times
+    /// increase: a commit that completes at or before the checkpoint, from a writer whose clock
+    /// lags or in the same millisecond, is skipped.
+    ///
+    /// On table version 6, whose timeline records no completion times, returns the latest
+    /// requested time, which is what incremental reads bound there. A commit requested earlier
+    /// that was still pending when the timeline was loaded, as with concurrent writers, is then
+    /// skipped.
+    ///
+    /// Where either can happen, start the next read from an earlier checkpoint and drop the rows
+    /// already read, matched by ``_hoodie_commit_time`` and record key.
+    ///
+    /// Returns:
+    ///     str: The completion time in the Hudi timeline format.
+    pub fn get_latest_completion_time(&self, py: Python) -> PyResult<String> {
+        py.detach(|| {
+            let completion_time = self
+                .inner
+                .get_latest_completion_time()
+                .map_err(PythonError::from)?;
+            Ok(completion_time)
+        })
+    }
+
     /// Returns the Avro schema recorded in the latest completed commit's metadata.
     ///
     /// Raises ``HudiCoreError`` if the table has no completed commit or the commit metadata
@@ -2335,16 +2719,52 @@ fn pascal_to_screaming_snake(input: &str) -> String {
 
 #[cfg(not(tarpaulin_include))]
 pub fn rt() -> &'static Runtime {
-    static TOKIO_RT: OnceLock<Runtime> = OnceLock::new();
-    TOKIO_RT.get_or_init(|| Runtime::new().expect("Failed to create a tokio runtime."))
+    static TOKIO_RT: AtomicPtr<ProcessRuntime> = AtomicPtr::new(std::ptr::null_mut());
+    runtime_for_process(&TOKIO_RT, std::process::id())
+}
+
+struct ProcessRuntime {
+    pid: u32,
+    runtime: Runtime,
+}
+
+/// The runtime in `slot` built by process `pid`. A runtime does not survive `fork`: the
+/// child has none of its worker threads (and on macOS none of its kqueue), so
+/// a forked child builds its own. The parent's runtime is leaked rather than
+/// dropped, since dropping it would join threads that do not exist in the child.
+/// A lock-free swap keeps a lock held by another parent thread at fork time from
+/// deadlocking the child.
+fn runtime_for_process(slot: &'static AtomicPtr<ProcessRuntime>, pid: u32) -> &'static Runtime {
+    loop {
+        let current = slot.load(Ordering::Acquire);
+        // SAFETY: a stored pointer comes from `Box::into_raw` and is never freed.
+        if let Some(existing) = unsafe { current.as_ref() }
+            && existing.pid == pid
+        {
+            return &existing.runtime;
+        }
+        let runtime = Runtime::new().expect("Failed to create a tokio runtime.");
+        let fresh = Box::into_raw(Box::new(ProcessRuntime { pid, runtime }));
+        match slot.compare_exchange(current, fresh, Ordering::AcqRel, Ordering::Acquire) {
+            // SAFETY: `fresh` is now stored, so it is never freed.
+            Ok(_) => return unsafe { &(*fresh).runtime },
+            Err(_) => {
+                // SAFETY: the swap failed, so `fresh` was never shared.
+                let lost = unsafe { Box::from_raw(fresh) };
+                lost.runtime.shutdown_background();
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        HudiWriteResult, OneOrMany, has_sub_microsecond, is_unnamed_pandas_index,
-        last_path_segment, normalize_batch, pascal_to_screaming_snake, to_core_filters,
-        writable_field, writable_type,
+        HudiRecordBatchStream, HudiWriteResult, OneOrMany, ProcessRuntime, PyErrorClass,
+        RecordBatchBoxStream, StreamReader, conform_batch, has_sub_microsecond,
+        is_unnamed_pandas_index, last_path_segment, next_batch, normalize_batch,
+        pascal_to_screaming_snake, peek_schema, py_error_class, run_on_runtime,
+        runtime_for_process, to_core_filters, writable_field, writable_type,
     };
     use arrow::array::{
         Array, ArrayRef, DictionaryArray, Int8Array, Int64Array, LargeListArray, LargeStringArray,
@@ -2352,12 +2772,151 @@ mod tests {
     };
     use arrow::buffer::OffsetBuffer;
     use arrow::datatypes::{DataType, Field, Fields, Schema, TimeUnit};
-    use arrow::record_batch::RecordBatch;
+    use arrow::error::ArrowError;
+    use arrow::record_batch::{RecordBatch, RecordBatchReader};
     use hudi::WriteResult;
+    use hudi::config::error::ConfigError;
+    use hudi::error::{CoreError, Result as HudiResult};
     use hudi::expr::ExprOperator;
     use hudi::expr::filter::Filter;
+    use hudi::object_store;
+    use hudi::storage::error::StorageError;
     use std::collections::HashMap;
     use std::sync::Arc;
+    use std::sync::atomic::AtomicPtr;
+    use tokio::sync::Mutex;
+
+    #[test]
+    fn runtime_for_process_is_rebuilt_when_the_process_changes() {
+        // A slot of its own, so the binding's runtime and other tests cannot interfere.
+        static SLOT: AtomicPtr<ProcessRuntime> = AtomicPtr::new(std::ptr::null_mut());
+        let parent = runtime_for_process(&SLOT, 1);
+        assert!(std::ptr::eq(parent, runtime_for_process(&SLOT, 1)));
+
+        let child = runtime_for_process(&SLOT, 2);
+        assert!(!std::ptr::eq(parent, child));
+        assert!(std::ptr::eq(child, runtime_for_process(&SLOT, 2)));
+        let spawned = child.block_on(async { tokio::spawn(async { 7 }).await });
+        assert_eq!(spawned.unwrap(), 7);
+    }
+
+    #[test]
+    fn runtime_for_process_is_shared_by_threads_racing_to_build_it() {
+        static SLOT: AtomicPtr<ProcessRuntime> = AtomicPtr::new(std::ptr::null_mut());
+        let start = std::sync::Barrier::new(8);
+        let runtimes: Vec<_> = std::thread::scope(|s| {
+            let racers: Vec<_> = (0..8)
+                .map(|_| {
+                    s.spawn(|| {
+                        start.wait();
+                        runtime_for_process(&SLOT, 1)
+                    })
+                })
+                .collect();
+            racers.into_iter().map(|r| r.join().unwrap()).collect()
+        });
+        assert!(runtimes.iter().all(|r| std::ptr::eq(*r, runtimes[0])));
+        assert!(std::ptr::eq(runtimes[0], runtime_for_process(&SLOT, 1)));
+    }
+
+    /// Columns are relabelled by position, so a batch whose columns are the read
+    /// schema's in another order is refused even when their types agree.
+    #[test]
+    fn conform_batch_refuses_columns_in_another_order() {
+        let field = |name: &str| Field::new(name, DataType::Utf8, true);
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![field("id"), field("city")])),
+            vec![
+                Arc::new(StringArray::from(vec!["t1"])) as ArrayRef,
+                Arc::new(StringArray::from(vec!["sf"])),
+            ],
+        )
+        .unwrap();
+        let swapped = Arc::new(Schema::new(vec![field("city"), field("id")]));
+        let err = conform_batch(batch.clone(), &swapped).unwrap_err();
+        assert!(err.to_string().contains("not the read schema's"), "{err}");
+
+        let relabelled = Arc::new(Schema::new(vec![
+            field("id").with_metadata(HashMap::from([("k".into(), "v".into())])),
+            field("city"),
+        ]));
+        let conformed = conform_batch(batch, &relabelled).unwrap();
+        assert_eq!(conformed.schema_ref(), &relabelled);
+    }
+
+    fn int_batch(values: Vec<i64>) -> RecordBatch {
+        RecordBatch::try_from_iter([("n", Arc::new(Int64Array::from(values)) as ArrayRef)]).unwrap()
+    }
+
+    /// A stream that panics if polled again after it ends, as `unfold` does.
+    fn stream_of(items: Vec<HudiResult<RecordBatch>>) -> Arc<Mutex<RecordBatchBoxStream>> {
+        let stream = futures::stream::unfold(items.into_iter(), |mut items| async move {
+            items.next().map(|item| (item, items))
+        });
+        HudiRecordBatchStream::from_stream(Box::pin(stream), None).inner
+    }
+
+    fn unsupported() -> CoreError {
+        CoreError::Unsupported("boom".to_string())
+    }
+
+    #[test]
+    fn next_batch_yields_each_item_and_then_none_again() {
+        let stream = stream_of(vec![Ok(int_batch(vec![1])), Err(unsupported())]);
+        assert_eq!(next_batch(&stream).unwrap().unwrap(), int_batch(vec![1]));
+        assert!(matches!(
+            next_batch(&stream),
+            Some(Err(CoreError::Unsupported(_)))
+        ));
+        assert!(next_batch(&stream).is_none());
+        assert!(next_batch(&stream).is_none());
+    }
+
+    #[test]
+    fn peek_schema_puts_the_first_batch_back() {
+        let schema = peek_schema(&stream_of(vec![])).unwrap();
+        assert!(schema.fields().is_empty());
+
+        let err = peek_schema(&stream_of(vec![Err(unsupported())])).unwrap_err();
+        assert!(matches!(err, CoreError::Unsupported(_)), "{err}");
+
+        let (first, second) = (int_batch(vec![1]), int_batch(vec![2, 3]));
+        let stream = stream_of(vec![Ok(first.clone()), Ok(second.clone())]);
+        assert_eq!(peek_schema(&stream).unwrap(), first.schema());
+        assert_eq!(next_batch(&stream).unwrap().unwrap(), first);
+        assert_eq!(next_batch(&stream).unwrap().unwrap(), second);
+        assert!(next_batch(&stream).is_none());
+    }
+
+    #[test]
+    fn run_on_runtime_reports_a_failed_task() {
+        assert_eq!(run_on_runtime(async { 7 }).unwrap(), 7);
+        fn fail() -> i32 {
+            panic!("boom")
+        }
+        let err = run_on_runtime(async { fail() }).unwrap_err();
+        assert!(
+            matches!(&err, CoreError::ReadFileSliceError(m) if m.starts_with("the read task failed")),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn stream_reader_exports_batches_under_the_declared_schema() {
+        let batch = int_batch(vec![1]);
+        // Equal to the batch's schema but another allocation.
+        let schema = Arc::new(batch.schema().as_ref().clone());
+        let mut reader = StreamReader {
+            stream: stream_of(vec![Ok(batch.clone()), Err(unsupported())]),
+            schema: schema.clone(),
+        };
+        assert!(Arc::ptr_eq(&reader.schema(), &schema));
+        let exported = reader.next().unwrap().unwrap();
+        assert!(Arc::ptr_eq(&exported.schema(), &batch.schema()));
+        let err = reader.next().unwrap().unwrap_err();
+        assert!(matches!(err, ArrowError::ExternalError(_)), "{err}");
+        assert!(reader.next().is_none());
+    }
 
     #[test]
     fn writable_field_rewrites_nested_types_and_keeps_names_and_metadata() {
@@ -2694,6 +3253,44 @@ mod tests {
     }
 
     #[test]
+    fn py_error_class_maps_each_core_error_kind() {
+        let msg = || "m".to_string();
+        let storage = |e| CoreError::Storage(e);
+        let object_store_error = object_store::Error::Generic {
+            store: "s",
+            source: "boom".into(),
+        };
+        let path_error = object_store::path::Path::parse("a//b").unwrap_err();
+        let io_error = std::io::Error::other("boom");
+        for (err, class) in [
+            (CoreError::TableNotFound(msg()), PyErrorClass::TableNotFound),
+            (CoreError::Schema(msg()), PyErrorClass::SchemaMismatch),
+            (CoreError::Unsupported(msg()), PyErrorClass::Unsupported),
+            (CoreError::WriteConflict(msg()), PyErrorClass::WriteConflict),
+            (
+                CoreError::Config(ConfigError::ParseLine(msg())),
+                PyErrorClass::InvalidConfig,
+            ),
+            (storage(object_store_error.into()), PyErrorClass::Storage),
+            (storage(path_error.into()), PyErrorClass::Storage),
+            (storage(io_error.into()), PyErrorClass::Storage),
+            (storage(StorageError::Creation(msg())), PyErrorClass::Core),
+            (
+                storage(StorageError::AlreadyExists(msg(), "exists".into())),
+                PyErrorClass::Core,
+            ),
+            (
+                storage(StorageError::InvalidColumn(msg())),
+                PyErrorClass::Core,
+            ),
+            (CoreError::Write(msg()), PyErrorClass::Core),
+            (CoreError::TimelineNoCommit, PyErrorClass::Core),
+        ] {
+            assert_eq!(py_error_class(&err), class, "{err:?}");
+        }
+    }
+
+    #[test]
     fn pascal_to_screaming_snake_basic() {
         assert_eq!(
             pascal_to_screaming_snake("BaseFileFormat"),
@@ -2742,5 +3339,21 @@ mod tests {
             slice.log_files_relative_paths(),
             vec![".fg-0_20240101000000000.log.1_0-1-1"]
         );
+    }
+
+    #[cfg(not(tarpaulin_include))]
+    #[test]
+    fn log_only_file_slice_has_no_base_file_path() {
+        for partition_path in ["", "a=1/b=2"] {
+            let mut slice = file_slice(partition_path);
+            slice.base_file_name = String::new();
+            assert_eq!(slice.base_file_relative_path(), "");
+
+            let inner = slice.to_file_slice().unwrap();
+            assert!(inner.base_file.is_none());
+            assert_eq!(inner.file_id(), "fg-0");
+            assert_eq!(inner.partition_path, partition_path);
+            assert_eq!(inner.log_files.len(), 1);
+        }
     }
 }
