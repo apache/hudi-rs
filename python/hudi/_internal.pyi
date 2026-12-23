@@ -299,6 +299,10 @@ class HudiFileGroupReader:
     ) -> "pyarrow.RecordBatch":
         """
         Read a file slice from a base file path and a list of log file paths.
+
+        An empty ``base_file_path`` merges the log files alone. From table version 8,
+        pass :meth:`HudiFileSlice.log_files_relative_paths` to leave out the log files
+        of a commit that never completed.
         """
         ...
 
@@ -916,7 +920,8 @@ class HudiTable:
                 partitioning. A bare key is looked up in every partition.
 
         Returns:
-            HudiWriteResult: No commit is created when no key exists.
+            HudiWriteResult: No commit is created when no key exists, including when
+            ``keys`` is empty.
         """
         ...
     def delete_records(self, data: WriteData) -> "HudiWriteResult":
@@ -934,7 +939,8 @@ class HudiTable:
                 :meth:`append` for accepted types.
 
         Returns:
-            HudiWriteResult: No commit is created when no key exists.
+            HudiWriteResult: No commit is created when no key exists, including when
+            ``data`` holds no rows.
         """
         ...
     def overwrite(self, data: WriteData) -> "HudiWriteResult":

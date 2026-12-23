@@ -791,13 +791,18 @@ pub async fn delete_records(table: &mut Table, batches: &[RecordBatch]) -> Resul
 }
 
 pub async fn delete_keys(table: &mut Table, delete_keys: &[HoodieKey]) -> Result<WriteResult> {
+    ensure_configured_record_key(table)?;
     if delete_keys.is_empty() {
-        return Err(CoreError::Write(
-            "delete requires at least one record key".to_string(),
-        ));
+        // Nothing to write, but a table a delete is refused on still refuses it.
+        table.validate_configs_for_write()?;
+        if table.is_mor() {
+            ensure_mor_merge_supported(table)?;
+        } else {
+            ensure_rewrite_supported(table)?;
+        }
+        return Ok(WriteResult::default());
     }
     table.reload_timeline_for_write().await?;
-    ensure_configured_record_key(table)?;
     if table.is_mor() {
         return mor_delete_keys(table, delete_keys).await;
     }
