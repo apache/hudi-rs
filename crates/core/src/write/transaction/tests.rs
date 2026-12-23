@@ -31,8 +31,10 @@ use crate::metadata::replace_commit::{
     HoodieReplaceCommitMetadata, HoodieRequestedReplaceMetadata,
 };
 use crate::storage::fault::{BeforeRequestStore, DeleteFails, FaultyPutStore, PutFault};
-use crate::table::{ReadOptions, Table};
-use crate::write::{CommitOptions, CreateHandle, MergeHandle, WriteOperationType, WriteStatus};
+use crate::table::{QueryType, ReadOptions, Table};
+use crate::write::{
+    CommitOptions, CreateHandle, MergeHandle, StartCommitOptions, WriteOperationType, WriteStatus,
+};
 
 fn schema() -> SchemaRef {
     Arc::new(Schema::new(vec![
@@ -160,6 +162,19 @@ fn file_name(path: &str) -> &str {
     path.rsplit_once('/').unwrap().1
 }
 
+/// The instant that wrote the base file at `path`.
+fn instant_of(path: &str) -> String {
+    let (_, instant) = file_name(path).rsplit_once('_').unwrap();
+    instant.split('.').next().unwrap().to_string()
+}
+
+/// The completion time of the completed `instant`.
+fn completion_time(dir: &Path, instant: &str) -> String {
+    let name = &completed_files(dir, instant)[0];
+    let (_, completion) = name.split_once('_').unwrap();
+    completion.split('.').next().unwrap().to_string()
+}
+
 fn commit_metadata(dir: &Path, instant: &str) -> HoodieCommitMetadata {
     let completed = dir
         .join(".hoodie/timeline")
@@ -169,9 +184,14 @@ fn commit_metadata(dir: &Path, instant: &str) -> HoodieCommitMetadata {
 
 /// `(id, value)` of every row a fresh handle reads, sorted.
 async fn rows(dir: &Path) -> Vec<(String, i64)> {
+    rows_with(dir, &ReadOptions::new()).await
+}
+
+/// `(id, value)` of every row a fresh handle reads with `options`, sorted.
+async fn rows_with(dir: &Path, options: &ReadOptions) -> Vec<(String, i64)> {
     let table = Table::new(dir.to_str().unwrap()).await.unwrap();
     let mut rows = Vec::new();
-    for batch in table.read(&ReadOptions::new()).await.unwrap() {
+    for batch in table.read(options).await.unwrap() {
         let ids = arrow_cast::cast(batch.column_by_name("id").unwrap(), &DataType::Utf8).unwrap();
         let ids = ids.as_any().downcast_ref::<StringArray>().unwrap();
         let values = batch.column_by_name("value").unwrap();
@@ -211,10 +231,13 @@ fn instant_files(timeline: &Path, instant: &str) -> Vec<String> {
     names
 }
 
+/// The completed commit or replacecommit file of `instant`.
 fn completed_files(dir: &Path, instant: &str) -> Vec<String> {
     instant_files(&dir.join(".hoodie/timeline"), instant)
         .into_iter()
-        .filter(|name| name.contains('_') && name.ends_with(".commit"))
+        .filter(|name| {
+            name.contains('_') && (name.ends_with(".commit") || name.ends_with(".replacecommit"))
+        })
         .collect()
 }
 
@@ -1382,7 +1405,7 @@ async fn test_recommit_completed_instant_only_clears_markers() {
 /// completed metadata table deltacommit and a readable table.
 #[tokio::test]
 async fn test_recommit_after_metadata_fence_completes_once() {
-    recommit_after_failed_put(|path| {
+    recommit_after_failed_put(|path, _| {
         path.contains(".hoodie/metadata/.hoodie/timeline/") && path.ends_with(".deltacommit")
     })
     .await;
@@ -1393,7 +1416,7 @@ async fn test_recommit_after_metadata_fence_completes_once() {
 /// deltacommit.
 #[tokio::test]
 async fn test_recommit_after_partial_metadata_fence_completes_once() {
-    recommit_after_failed_put(|path| {
+    recommit_after_failed_put(|path, _| {
         path.contains(".hoodie/metadata/.hoodie/timeline/")
             && path.ends_with(".deltacommit.inflight")
     })
@@ -1405,26 +1428,32 @@ async fn test_recommit_after_partial_metadata_fence_completes_once() {
 /// one completed metadata table deltacommit.
 #[tokio::test]
 async fn test_recommit_after_metadata_commit_completes_once() {
-    recommit_after_failed_put(|path| {
+    recommit_after_failed_put(|path, action| {
         !path.contains(".hoodie/metadata/")
             && path.contains(".hoodie/timeline/")
-            && path.ends_with(".commit")
+            && path.ends_with(&format!(".{action}"))
     })
     .await;
 }
 
-/// Fails the first put `fails` matches during a commit, then, from a reopened
-/// table, recommits the instant, abandons it with no statuses, or rolls it
-/// back.
-async fn recommit_after_failed_put(fails: fn(&str) -> bool) {
-    for mode in ["recommit", "abandon", "rollback"] {
+/// Fails the first put `fails` matches, given the path and the instant's
+/// action, during a commit of an upsert and of an insert overwrite, which
+/// replaces `city=sf`'s file group; then, from a reopened table, recommits
+/// the instant, abandons it with no statuses, or rolls it back.
+async fn recommit_after_failed_put(fails: fn(&str, &str) -> bool) {
+    let operations = [
+        WriteOperationType::Upsert,
+        WriteOperationType::InsertOverwrite,
+    ];
+    for (operation, mode) in operations
+        .into_iter()
+        .flat_map(|operation| ["recommit", "abandon", "rollback"].map(|mode| (operation, mode)))
+    {
         let dir = tempfile::tempdir().unwrap();
         let mut table = create_table(dir.path(), true).await;
         commit_base(&mut table).await;
-        let instant = table
-            .start_commit(WriteOperationType::Upsert)
-            .await
-            .unwrap();
+        let instant = table.start_commit(operation).await.unwrap();
+        let action = operation.commit_action_type(false);
         let statuses = vec![
             stage(&table, &instant, "sf", "group-1", &[("c", 3)]).await,
             stage(&table, &instant, "nyc", "group-2", &[("d", 4)]).await,
@@ -1432,7 +1461,7 @@ async fn recommit_after_failed_put(fails: fn(&str) -> bool) {
         let store = FaultyPutStore::new(
             table.file_system_view.storage.object_store.clone(),
             PutFault::NotLanded,
-            move |path| fails(path.as_ref()),
+            move |path| fails(path.as_ref(), action.as_ref()),
         );
         set_store(&mut table, store.clone());
         table
@@ -1444,9 +1473,9 @@ async fn recommit_after_failed_put(fails: fn(&str) -> bool) {
             )
             .await
             .unwrap_err();
-        assert!(!store.is_armed());
+        let ctx = format!("{operation:?}, mode: {mode}");
+        assert!(!store.is_armed(), "{ctx}");
         assert_eq!(table.pending_commits().await.unwrap(), [instant.as_str()]);
-        let ctx = format!("mode: {mode}");
         assert_eq!(
             rows(dir.path()).await,
             expected(&[("a", 1), ("b", 2)]),
@@ -1465,7 +1494,12 @@ async fn recommit_after_failed_put(fails: fn(&str) -> bool) {
                     )
                     .await
                     .unwrap();
-                (expected(&[("a", 1), ("b", 2), ("c", 3), ("d", 4)]), 1)
+                let written = if operation.is_replace() {
+                    expected(&[("c", 3), ("d", 4)])
+                } else {
+                    expected(&[("a", 1), ("b", 2), ("c", 3), ("d", 4)])
+                };
+                (written, 1)
             }
             "abandon" => {
                 table
@@ -2047,6 +2081,16 @@ fn replaced(metadata: &HoodieReplaceCommitMetadata) -> BTreeMap<String, Vec<Stri
     replaced
 }
 
+/// The partition paths a requested file records, none when it has no entry.
+fn recorded_partition_paths(requested: &HoodieRequestedReplaceMetadata) -> Vec<String> {
+    requested
+        .extra_metadata
+        .as_ref()
+        .and_then(|extra| extra.get("partitionPaths"))
+        .map(|paths| serde_json::from_str(paths).unwrap())
+        .unwrap_or_default()
+}
+
 fn replace_map(entries: &[(&str, &[&str])]) -> BTreeMap<String, Vec<String>> {
     entries
         .iter()
@@ -2059,17 +2103,21 @@ fn replace_map(entries: &[(&str, &[&str])]) -> BTreeMap<String, Vec<String>> {
         .collect()
 }
 
-/// Starts `operation`, stages `files` as (city, file id, rows), and commits
-/// with `options`, checking the replacecommit's requested and completed
-/// metadata name the operation; returns its `partitionToReplaceFileIds`.
+/// Starts `operation` with `options`, stages `files` as (city, file id,
+/// rows), and commits, checking the replacecommit's requested metadata names
+/// the operation and records the partition paths, and its completed metadata
+/// names the operation; returns its `partitionToReplaceFileIds`.
 async fn commit_replace(
     table: &mut Table,
     dir: &Path,
     operation: WriteOperationType,
     files: &[StagedFile<'_>],
-    options: &CommitOptions,
+    options: &StartCommitOptions,
 ) -> BTreeMap<String, Vec<String>> {
-    let instant = table.start_commit(operation).await.unwrap();
+    let instant = table
+        .start_commit_with_options(operation, options)
+        .await
+        .unwrap();
     assert_eq!(table.pending_commits().await.unwrap(), [instant.as_str()]);
     let requested = dir
         .join(".hoodie/timeline")
@@ -2081,12 +2129,16 @@ async fn commit_replace(
         requested.operation_type.as_deref(),
         Some(operation.as_ref())
     );
+    assert_eq!(
+        recorded_partition_paths(&requested),
+        options.partition_paths
+    );
     let mut statuses = Vec::new();
     for (city, file_id, rows) in files {
         statuses.push(stage(table, &instant, city, file_id, rows).await);
     }
     table
-        .commit(&instant, statuses, &schema(), options)
+        .commit(&instant, statuses, &schema(), &CommitOptions::new())
         .await
         .unwrap();
     assert!(table.pending_commits().await.unwrap().is_empty());
@@ -2125,14 +2177,14 @@ async fn test_commit_replace_operations_partitioned() {
             dir.path(),
             InsertOverwrite,
             files,
-            &CommitOptions::new(),
+            &StartCommitOptions::new(),
         )
         .await;
         assert_eq!(replaced, replace_map(&[("city=sf", &["group-0"])]), "{ctx}");
         let after_overwrite = expected(&[("a", 10), ("e", 5), ("c", 3), ("d", 4)]);
         assert_eq!(rows(dir.path()).await, after_overwrite, "{ctx}");
 
-        let options = CommitOptions::new().with_partition_paths(["city=la", "city=none"]);
+        let options = StartCommitOptions::new().with_partition_paths(["city=la", "city=none"]);
         let replaced = commit_replace(&mut table, dir.path(), DeletePartition, &[], &options).await;
         let expected_replaced = replace_map(&[("city=la", &["group-2"]), ("city=none", &[])]);
         assert_eq!(replaced, expected_replaced, "{ctx}");
@@ -2146,7 +2198,7 @@ async fn test_commit_replace_operations_partitioned() {
             ("new", "group-5", &[("m", 7)]),
             ("sf", "group-6", &[("q", 8)]),
         ];
-        let options = CommitOptions::new().with_partition_paths(["city=nyc"]);
+        let options = StartCommitOptions::new().with_partition_paths(["city=nyc"]);
         let replaced =
             commit_replace(&mut table, dir.path(), InsertOverwrite, files, &options).await;
         assert_eq!(
@@ -2158,7 +2210,7 @@ async fn test_commit_replace_operations_partitioned() {
         assert_eq!(rows(dir.path()).await, after_static, "{ctx}");
 
         // An overwrite with no statuses empties the partitions it names.
-        let options = CommitOptions::new().with_partition_paths(["city=sf"]);
+        let options = StartCommitOptions::new().with_partition_paths(["city=sf"]);
         let replaced = commit_replace(&mut table, dir.path(), InsertOverwrite, &[], &options).await;
         let expected_replaced = replace_map(&[("city=sf", &["group-3", "group-6"])]);
         assert_eq!(replaced, expected_replaced, "{ctx}");
@@ -2171,7 +2223,7 @@ async fn test_commit_replace_operations_partitioned() {
             dir.path(),
             InsertOverwriteTable,
             files,
-            &CommitOptions::new(),
+            &StartCommitOptions::new(),
         )
         .await;
         let expected_replaced = replace_map(&[
@@ -2207,7 +2259,7 @@ async fn test_commit_replace_operations_unpartitioned() {
             dir.path(),
             InsertOverwrite,
             files,
-            &CommitOptions::new(),
+            &StartCommitOptions::new(),
         )
         .await;
         assert_eq!(replaced, replace_map(&[("", &["group-0"])]), "{ctx}");
@@ -2219,87 +2271,135 @@ async fn test_commit_replace_operations_unpartitioned() {
             dir.path(),
             InsertOverwriteTable,
             files,
-            &CommitOptions::new(),
+            &StartCommitOptions::new(),
         )
         .await;
         assert_eq!(replaced, replace_map(&[("", &["group-1"])]), "{ctx}");
         assert_eq!(rows(dir.path()).await, expected(&[("c", 3)]), "{ctx}");
 
-        let options = CommitOptions::new().with_partition_paths([""]);
+        let options = StartCommitOptions::new().with_partition_paths([""]);
         let replaced = commit_replace(&mut table, dir.path(), DeletePartition, &[], &options).await;
         assert_eq!(replaced, replace_map(&[("", &["group-2"])]), "{ctx}");
         assert!(rows(dir.path()).await.is_empty(), "{ctx}");
     }
 }
 
-/// A replacecommit is refused, and stays inflight with nothing left on the
-/// metadata table, when a commit that completed after it started wrote a
-/// file group it replaces: one it merged, or one it created in a replaced
-/// partition, which the listing at commit includes (stricter than Java,
-/// whose replaced set predates that commit). A commit that completed
-/// meanwhile in another partition does not conflict.
+/// Against a commit that completed after the replacecommit started, whether
+/// requested before or after it: a merge into a file group it replaces, or
+/// another overwrite of its partition, is refused, leaving it inflight with
+/// nothing on the metadata table; a file group a plain commit created in a
+/// replaced partition, in one flush or merged into again in the same
+/// instant, is not replaced and survives; and one in another
+/// partition does not conflict. Once committed, a time-travel read before
+/// the replacecommit returns the rows it replaced, an incremental read from
+/// it the rows it and that commit wrote, and one ending when that commit
+/// completed only that commit's rows.
 #[tokio::test]
-async fn test_commit_replace_conflicts_with_later_write_to_replaced_group() {
-    for later_write in ["other partition", "merge", "new file group"] {
-        let ctx = format!("later write: {later_write}");
-        let dir = tempfile::tempdir().unwrap();
-        let mut table = create_table(dir.path(), true).await;
-        let base = commit_base(&mut table).await;
-        let overwrite = table
-            .start_commit(WriteOperationType::InsertOverwrite)
-            .await
-            .unwrap();
-        let staged = stage(&table, &overwrite, "sf", "group-9", &[("z", 26)]).await;
-        let later = table
-            .start_commit(WriteOperationType::Upsert)
-            .await
-            .unwrap();
-        let (status, group) = match later_write {
-            "merge" => (
-                merge(&table, &later, "sf", &base, &[("a", 100)]).await,
-                "group-0",
-            ),
-            "new file group" => (
-                stage(&table, &later, "sf", "group-1", &[("c", 3)]).await,
-                "group-1",
-            ),
-            _ => (
-                stage(&table, &later, "nyc", "group-1", &[("c", 3)]).await,
-                "",
-            ),
-        };
-        table
-            .commit(&later, vec![status], &schema(), &CommitOptions::new())
-            .await
-            .unwrap();
-        let before = rows(dir.path()).await;
+async fn test_commit_replace_with_concurrent_commit() {
+    for requested in ["before", "after"] {
+        let writes = [
+            "other partition",
+            "merge",
+            "new file group",
+            "create then merge",
+            "overwrite",
+        ];
+        for later_write in writes {
+            let ctx = format!("later commit requested {requested}, writes {later_write}");
+            let dir = tempfile::tempdir().unwrap();
+            let mut table = create_table(dir.path(), true).await;
+            let base = commit_base(&mut table).await;
+            let later_operation = if later_write == "overwrite" {
+                WriteOperationType::InsertOverwrite
+            } else {
+                WriteOperationType::Upsert
+            };
+            let mut operations = [later_operation, WriteOperationType::InsertOverwrite];
+            if requested == "after" {
+                operations.reverse();
+            }
+            let mut started = Vec::new();
+            for operation in operations {
+                started.push(table.start_commit(operation).await.unwrap());
+            }
+            if requested == "after" {
+                started.reverse();
+            }
+            let (later, overwrite) = (started[0].clone(), started[1].clone());
+            let staged = stage(&table, &overwrite, "sf", "group-9", &[("z", 26)]).await;
+            let statuses = match later_write {
+                "merge" => vec![merge(&table, &later, "sf", &base, &[("a", 100)]).await],
+                "new file group" | "overwrite" => {
+                    vec![stage(&table, &later, "sf", "group-1", &[("c", 3)]).await]
+                }
+                // The merged status keeps this flush's previous commit, the
+                // later instant itself.
+                "create then merge" => {
+                    let created = stage(&table, &later, "sf", "group-1", &[("c", 0)]).await;
+                    let merged = merge(&table, &later, "sf", &path(&created), &[("c", 3)]).await;
+                    vec![created, merged]
+                }
+                _ => vec![stage(&table, &later, "nyc", "group-1", &[("c", 3)]).await],
+            };
+            table
+                .commit(&later, statuses, &schema(), &CommitOptions::new())
+                .await
+                .unwrap();
+            let before = rows(dir.path()).await;
 
-        let committed = table
-            .commit(&overwrite, vec![staged], &schema(), &CommitOptions::new())
-            .await;
-        if group.is_empty() {
+            let committed = table
+                .commit(&overwrite, vec![staged], &schema(), &CommitOptions::new())
+                .await;
+            if let Some(group) = match later_write {
+                "merge" => Some("group-0"),
+                "overwrite" => Some("group-1"),
+                _ => None,
+            } {
+                let error = committed.unwrap_err().to_string();
+                assert!(
+                    error.contains(&format!("conflicts with commit {later}"))
+                        && error.contains(&format!(
+                            "wrote file group '{group}' in partition 'city=sf'"
+                        )),
+                    "{ctx}: {error}"
+                );
+                assert_eq!(table.pending_commits().await.unwrap(), [overwrite.as_str()]);
+                assert!(metadata_writes(dir.path(), &overwrite).is_empty(), "{ctx}");
+                assert_eq!(rows(dir.path()).await, before, "{ctx}");
+                assert!(table.rollback(&overwrite).await.unwrap());
+                assert!(table.pending_commits().await.unwrap().is_empty());
+                assert_eq!(rows(dir.path()).await, before, "{ctx}");
+                continue;
+            }
             committed.unwrap();
-            assert_eq!(
-                rows(dir.path()).await,
-                expected(&[("z", 26), ("c", 3)]),
-                "{ctx}"
-            );
-            continue;
+            let replaced = replaced(&replace_commit_metadata(dir.path(), &overwrite));
+            assert_eq!(replaced, replace_map(&[("city=sf", &["group-0"])]), "{ctx}");
+            let written = expected(&[("c", 3), ("z", 26)]);
+            assert_eq!(rows(dir.path()).await, written, "{ctx}");
+            // As of the instant requested last before the replacecommit,
+            // whose requested time bounds a time-travel read.
+            let (as_of, before_overwrite) = if requested == "before" {
+                (later.clone(), expected(&[("a", 1), ("b", 2), ("c", 3)]))
+            } else {
+                (instant_of(&base), expected(&[("a", 1), ("b", 2)]))
+            };
+            let as_of = ReadOptions::new().with_as_of_timestamp(&as_of);
+            let as_of = rows_with(dir.path(), &as_of).await;
+            assert_eq!(as_of, before_overwrite, "{ctx}: time travel");
+            let incremental = ReadOptions::new()
+                .with_query_type(QueryType::Incremental)
+                .with_start_timestamp(&overwrite);
+            let incremental = rows_with(dir.path(), &incremental).await;
+            assert_eq!(incremental, written, "{ctx}: incremental");
+            // A window ending between the replacecommit's requested and
+            // completion times holds only the other commit.
+            let window = ReadOptions::new()
+                .with_query_type(QueryType::Incremental)
+                .with_start_timestamp(completion_time(dir.path(), &instant_of(&base)))
+                .with_end_timestamp(completion_time(dir.path(), &later));
+            let window = rows_with(dir.path(), &window).await;
+            assert_eq!(window, expected(&[("c", 3)]), "{ctx}: bounded incremental");
         }
-        let error = committed.unwrap_err().to_string();
-        assert!(
-            error.contains(&format!("conflicts with commit {later}"))
-                && error.contains(&format!(
-                    "wrote file group '{group}' in partition 'city=sf'"
-                )),
-            "{ctx}: {error}"
-        );
-        assert_eq!(table.pending_commits().await.unwrap(), [overwrite.as_str()]);
-        assert!(metadata_writes(dir.path(), &overwrite).is_empty(), "{ctx}");
-        assert_eq!(rows(dir.path()).await, before, "{ctx}");
-        assert!(table.rollback(&overwrite).await.unwrap());
-        assert!(table.pending_commits().await.unwrap().is_empty());
-        assert_eq!(rows(dir.path()).await, before, "{ctx}");
     }
 }
 
@@ -2321,13 +2421,13 @@ async fn test_commit_replace_conflicts_with_replacecommit_between_locks() {
         let (delete_tx, delete_rx) = futures::channel::oneshot::channel();
         let task = async move {
             let mut other = Table::new(&uri).await.unwrap();
+            let options = StartCommitOptions::new().with_partition_paths(["city=sf"]);
             let delete = other
-                .start_commit(WriteOperationType::DeletePartition)
+                .start_commit_with_options(WriteOperationType::DeletePartition, &options)
                 .await
                 .unwrap();
-            let options = CommitOptions::new().with_partition_paths(["city=sf"]);
             other
-                .commit(&delete, Vec::new(), &schema(), &options)
+                .commit(&delete, Vec::new(), &schema(), &CommitOptions::new())
                 .await
                 .unwrap();
             delete_tx.send(delete).unwrap();
@@ -2514,7 +2614,7 @@ async fn test_commit_replace_lists_file_groups_at_commit() {
             dir.path(),
             WriteOperationType::InsertOverwrite,
             files,
-            &CommitOptions::new(),
+            &StartCommitOptions::new(),
         )
         .await;
         let expected_replaced = replace_map(&[("city=sf", &["group-0", "group-1"])]);
@@ -2579,88 +2679,131 @@ async fn test_recommit_and_rollback_replacecommit() {
     }
 }
 
-/// Input an operation does not take is refused before any side effect,
-/// leaving the instant inflight and its staged file in place.
+/// Partition paths an operation does not take, a partition delete with
+/// none, and a malformed path are refused before anything is stored.
+#[tokio::test]
+async fn test_start_commit_partition_paths_refused() {
+    use WriteOperationType::*;
+    let dir = tempfile::tempdir().unwrap();
+    let mut table = create_table(dir.path(), true).await;
+    commit_base(&mut table).await;
+    let timeline = || {
+        std::fs::read_dir(dir.path().join(".hoodie/timeline"))
+            .unwrap()
+            .count()
+    };
+    let before = timeline();
+    let paths = |path: &str| StartCommitOptions::new().with_partition_paths([path]);
+    let not_taken = "partition paths are for INSERT_OVERWRITE and DELETE_PARTITION";
+    let malformed = "is not a partition path";
+    let cases: Vec<(WriteOperationType, StartCommitOptions, &str)> = vec![
+        (Insert, paths("city=sf"), not_taken),
+        (Upsert, paths("city=sf"), not_taken),
+        (InsertOverwriteTable, paths("city=sf"), not_taken),
+        (
+            DeletePartition,
+            StartCommitOptions::new(),
+            "names no partitions",
+        ),
+        (DeletePartition, paths(""), malformed),
+        (DeletePartition, paths("/city=sf"), malformed),
+        (InsertOverwrite, paths("city=sf/"), malformed),
+        (InsertOverwrite, paths("a//b"), malformed),
+        (DeletePartition, paths("city=sf/.."), malformed),
+        (DeletePartition, paths("./city=sf"), malformed),
+    ];
+    for (operation, options, message) in cases {
+        let error = table
+            .start_commit_with_options(operation, &options)
+            .await
+            .unwrap_err()
+            .to_string();
+        let ctx = format!("{operation:?} {:?}: {error}", options.partition_paths);
+        assert!(error.contains(message), "{ctx}");
+        assert!(table.pending_commits().await.unwrap().is_empty(), "{ctx}");
+        assert_eq!(timeline(), before, "{ctx}");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut table = create_table_with(dir.path(), true, false).await;
+    let error = table
+        .start_commit_with_options(DeletePartition, &paths("city=sf"))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains(malformed), "unpartitioned: {error}");
+}
+
+/// Input an operation does not take is refused at commit before any side
+/// effect, leaving the instant inflight and its staged file in place: a
+/// status of a partition delete, one merged from a base file in an
+/// overwrite, and a partition delete whose requested file, as another writer
+/// may store it, records no partitions, is empty, or records malformed ones.
 #[tokio::test]
 async fn test_commit_replace_input_refused() {
     use WriteOperationType::*;
     let dir = tempfile::tempdir().unwrap();
     let mut table = create_table(dir.path(), true).await;
     let base = commit_base(&mut table).await;
-    let delete_sf = CommitOptions::new().with_partition_paths(["city=sf"]);
-    let paths = |path: &str| CommitOptions::new().with_partition_paths([path]);
-    let cases: Vec<(WriteOperationType, bool, CommitOptions, &str)> = vec![
-        (
-            Insert,
-            false,
-            delete_sf.clone(),
-            "DELETE_PARTITION, not INSERT",
-        ),
-        (
-            InsertOverwriteTable,
-            false,
-            delete_sf.clone(),
-            "not INSERT_OVERWRITE_TABLE",
-        ),
-        (DeletePartition, false, paths(""), "is not a partition path"),
+    let delete_sf = StartCommitOptions::new().with_partition_paths(["city=sf"]);
+    let cases = [
+        (DeletePartition, "status", "writes no files"),
+        (InsertOverwrite, "merge", "writes only new file groups"),
+        (DeletePartition, "unrecorded", "names no partitions"),
         (
             DeletePartition,
-            false,
-            paths("/city=sf"),
-            "is not a partition path",
-        ),
-        (
-            InsertOverwrite,
-            false,
-            paths("city=sf/"),
-            "is not a partition path",
-        ),
-        (
-            InsertOverwrite,
-            false,
-            paths("a//b"),
-            "is not a partition path",
-        ),
-        (
-            DeletePartition,
-            false,
-            paths("city=sf/.."),
-            "is not a partition path",
-        ),
-        (
-            DeletePartition,
-            false,
-            paths("./city=sf"),
-            "is not a partition path",
-        ),
-        (
-            DeletePartition,
-            false,
-            CommitOptions::new(),
+            "empty requested file",
             "names no partitions",
         ),
-        (DeletePartition, false, delete_sf, "writes no files"),
         (
-            InsertOverwrite,
-            true,
-            CommitOptions::new(),
-            "writes only new file groups",
+            DeletePartition,
+            "garbled",
+            "records unreadable partition paths",
         ),
     ];
-    for (operation, merged, options, message) in cases {
-        let instant = table.start_commit(operation).await.unwrap();
-        let status = if merged {
+    for (operation, input, message) in cases {
+        let options = if operation == DeletePartition {
+            delete_sf.clone()
+        } else {
+            StartCommitOptions::new()
+        };
+        let instant = table
+            .start_commit_with_options(operation, &options)
+            .await
+            .unwrap();
+        let requested = dir
+            .path()
+            .join(".hoodie/timeline")
+            .join(format!("{instant}.replacecommit.requested"));
+        let mut rewritten = HoodieRequestedReplaceMetadata::for_operation(operation.as_ref());
+        match input {
+            "unrecorded" => std::fs::write(&requested, rewritten.to_avro_bytes().unwrap()).unwrap(),
+            "empty requested file" => std::fs::write(&requested, b"").unwrap(),
+            "garbled" => {
+                rewritten
+                    .extra_metadata
+                    .get_or_insert_default()
+                    .insert("partitionPaths".into(), "city=sf".into());
+                std::fs::write(&requested, rewritten.to_avro_bytes().unwrap()).unwrap();
+            }
+            _ => {}
+        }
+        let status = if input == "merge" {
             merge(&table, &instant, "sf", &base, &[("a", 100)]).await
         } else {
             stage(&table, &instant, "nyc", "group-1", &[("c", 3)]).await
         };
         let staged = path(&status);
+        let statuses = if matches!(input, "status" | "merge") {
+            vec![status]
+        } else {
+            Vec::new()
+        };
         let error = table
-            .commit(&instant, vec![status], &schema(), &options)
+            .commit(&instant, statuses, &schema(), &CommitOptions::new())
             .await
             .unwrap_err()
             .to_string();
-        let ctx = format!("{operation:?}: {error}");
+        let ctx = format!("{operation:?} {input}: {error}");
         assert!(error.contains(message), "{ctx}");
         assert_eq!(table.pending_commits().await.unwrap(), [instant.as_str()]);
         assert!(dir.path().join(&staged).exists(), "{ctx}");
@@ -2668,6 +2811,39 @@ async fn test_commit_replace_input_refused() {
         assert!(table.rollback(&instant).await.unwrap());
     }
     assert_eq!(rows(dir.path()).await, expected(&[("a", 1), ("b", 2)]));
+}
+
+/// The partition paths a static overwrite starts with are the ones a
+/// recommit from a restarted handle replaces, with no options and statuses
+/// in another partition: `city=sf` is emptied and `city=la` keeps its rows.
+#[tokio::test]
+async fn test_recommit_static_overwrite_replaces_started_partitions() {
+    for metadata in [false, true] {
+        let ctx = format!("metadata table enabled: {metadata}");
+        let dir = tempfile::tempdir().unwrap();
+        let mut table = create_table(dir.path(), metadata).await;
+        commit_base(&mut table).await;
+        commit_file(&mut table, "la", "group-1", &[("c", 3)]).await;
+        let options = StartCommitOptions::new().with_partition_paths(["city=sf"]);
+        let instant = table
+            .start_commit_with_options(WriteOperationType::InsertOverwrite, &options)
+            .await
+            .unwrap();
+        let status = stage(&table, &instant, "la", "group-2", &[("d", 4)]).await;
+
+        let mut restarted = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+        restarted
+            .recommit(&instant, vec![status], &schema(), &CommitOptions::new())
+            .await
+            .unwrap();
+        let replaced = replaced(&replace_commit_metadata(dir.path(), &instant));
+        assert_eq!(replaced, replace_map(&[("city=sf", &["group-0"])]), "{ctx}");
+        assert_eq!(
+            rows(dir.path()).await,
+            expected(&[("c", 3), ("d", 4)]),
+            "{ctx}"
+        );
+    }
 }
 
 /// A rollback whose staged-file delete fails stays pending with the instant

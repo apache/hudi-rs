@@ -58,6 +58,30 @@ fn _internal(_py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
         "HudiCoreError",
         m.py().get_type::<internal::HudiCoreError>(),
     )?;
+    m.add(
+        "HudiTableNotFoundError",
+        m.py().get_type::<internal::HudiTableNotFoundError>(),
+    )?;
+    m.add(
+        "HudiSchemaMismatchError",
+        m.py().get_type::<internal::HudiSchemaMismatchError>(),
+    )?;
+    m.add(
+        "HudiUnsupportedError",
+        m.py().get_type::<internal::HudiUnsupportedError>(),
+    )?;
+    m.add(
+        "HudiWriteConflictError",
+        m.py().get_type::<internal::HudiWriteConflictError>(),
+    )?;
+    m.add(
+        "HudiInvalidConfigError",
+        m.py().get_type::<internal::HudiInvalidConfigError>(),
+    )?;
+    m.add(
+        "HudiStorageError",
+        m.py().get_type::<internal::HudiStorageError>(),
+    )?;
 
     m.add_function(wrap_pyfunction!(internal::_config_keys, m)?)?;
 
