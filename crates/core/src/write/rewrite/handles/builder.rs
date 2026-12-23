@@ -37,6 +37,7 @@ use crate::storage::Storage;
 use crate::timeline::util::parse_timeline_format;
 use crate::write::file::max_parquet_file_size;
 use crate::write::keygen::relative_data_path;
+use crate::write::markers::MarkerIoType;
 use crate::write::rewrite::validate::{event_time_ordering_fields, validate_merge_options};
 
 /// Configures a write handle over a caller-assigned Hudi file group.
@@ -273,10 +274,10 @@ impl<H> WriteHandleBuilder<H> {
                 let base = base
                     .as_ref()
                     .ok_or_else(|| write_error("MergeHandle requires a base file"))?;
-                if base.commit_timestamp > self.instant {
+                if base.commit_time > self.instant {
                     return Err(write_error(format!(
                         "base file from instant '{}' is newer than write instant '{}'",
-                        base.commit_timestamp, self.instant
+                        base.commit_time, self.instant
                     )));
                 }
                 let token = merge_token(base, &self.instant, &self.token)?;
@@ -341,6 +342,11 @@ impl<H> WriteHandleBuilder<H> {
             base,
             first_file: logs.is_empty() && self.slice.base.is_none(),
             limit,
+            marker_io_type: match kind {
+                HandleKind::Merge => MarkerIoType::Merge,
+                HandleKind::Create | HandleKind::Append(_) => MarkerIoType::Create,
+            },
+            marked: Arc::default(),
         })
     }
 }
@@ -455,7 +461,7 @@ impl InputSlice {
                         "invalid base file '{path}' for group '{file_id}'"
                     )));
                 }
-                parse_timeline_format(&base.commit_timestamp)?;
+                parse_timeline_format(&base.commit_time)?;
                 Ok(base)
             })
             .transpose()?;
@@ -470,7 +476,7 @@ impl InputSlice {
                         "invalid log file '{path}' for group '{file_id}'"
                     )));
                 }
-                parse_timeline_format(&log.timestamp)?;
+                parse_timeline_format(&log.delta_commit_time)?;
                 Ok(log)
             })
             .collect::<Result<_>>()?;
@@ -511,7 +517,7 @@ fn validate_path_segment(value: &str) -> Result<()> {
 }
 
 fn merge_token(base: &BaseFile, instant: &str, token: &str) -> Result<String> {
-    if base.commit_timestamp != instant {
+    if base.commit_time != instant {
         return Ok(token.to_owned());
     }
     let invalid = || {
