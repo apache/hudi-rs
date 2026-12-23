@@ -5810,3 +5810,77 @@ async fn writes_to_a_metadata_only_bootstrap_skeleton_are_refused_before_fencing
         );
     }
 }
+
+/// Filters joining two comparisons. Each used to parse as one comparison whose value
+/// swallowed the rest, so `id != a AND value > 3` compared `id` with `a AND value > 3` and
+/// matched every row.
+const COMPOUND_FILTERS: [&str; 5] = [
+    "id != a AND value > 3",
+    "id != a && value > 3",
+    "id != a and value > 3",
+    "id NOT IN ('a') AND id IN ('b')",
+    "id = a OR id = b",
+];
+
+const FIVE_ROWS: [(&str, i64); 5] = [("a", 1), ("b", 2), ("c", 3), ("d", 4), ("e", 5)];
+
+async fn five_row_table(dir: &std::path::Path, table_type: &TableTypeValue) -> Table {
+    let mut table = Table::create(dir.to_str().unwrap())
+        .with_table_name("trips")
+        .with_table_type(table_type.clone())
+        .with_record_key_fields(["id"])
+        .create()
+        .await
+        .unwrap();
+    table.append([batch(FIVE_ROWS.to_vec())]).await.unwrap();
+    table
+}
+
+async fn assert_five_rows(table: &Table, context: &str) {
+    let batches = table.read(&ReadOptions::new()).await.unwrap();
+    let expected: Vec<(String, i64)> = FIVE_ROWS
+        .iter()
+        .map(|(id, v)| (id.to_string(), *v))
+        .collect();
+    assert_eq!(rows_by_id(&batches), expected, "{context}");
+}
+
+#[tokio::test]
+async fn test_delete_refuses_compound_filter_and_deletes_nothing() {
+    for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
+        let dir = tempdir().unwrap();
+        let mut table = five_row_table(dir.path(), &table_type).await;
+        for filter in COMPOUND_FILTERS {
+            let context = format!("{table_type:?} delete({filter})");
+            let err = table.delete(filter).await.unwrap_err();
+            assert!(
+                matches!(&err, CoreError::Write(m) if m.contains("AND/OR are not supported")),
+                "{context}: {err}"
+            );
+            assert_five_rows(&table, &context).await;
+        }
+
+        // A quoted value may hold the words and still names one value.
+        let deleted = table.delete("id = 'a AND b'").await.unwrap();
+        assert_eq!(deleted.num_deletes, 0, "{table_type:?}");
+        let deleted = table.delete("id != a").await.unwrap();
+        assert_eq!(deleted.num_deletes, 4, "{table_type:?}");
+    }
+}
+
+#[tokio::test]
+async fn test_update_refuses_compound_filter_and_updates_nothing() {
+    for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
+        let dir = tempdir().unwrap();
+        let mut table = five_row_table(dir.path(), &table_type).await;
+        for filter in COMPOUND_FILTERS {
+            let context = format!("{table_type:?} update({filter})");
+            let err = table.update(filter, set_value(0)).await.unwrap_err();
+            assert!(
+                matches!(&err, CoreError::Write(m) if m.contains("AND/OR are not supported")),
+                "{context}: {err}"
+            );
+            assert_five_rows(&table, &context).await;
+        }
+    }
+}
