@@ -4473,9 +4473,9 @@ mod custom_keygen_partition_paths {
 }
 
 /// A Lance 2.0 base file stores no struct nulls: a null struct reads back as one
-/// whose children are all null, which a non-nullable child cannot hold. In this
-/// Java-written table the null `reference` of an inline BLOB row is such a struct
-/// over the non-nullable `external_path`; it must read as null.
+/// whose children are all null. In this Java-written table, whose BLOB fields are
+/// all nullable, the null `reference` of an inline BLOB row is such a struct; it
+/// must read as null.
 #[cfg(feature = "lance")]
 #[tokio::test]
 async fn test_lance_base_file_restores_null_structs() {
