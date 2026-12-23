@@ -2601,8 +2601,8 @@ mod tests {
     use super::{
         HudiRecordBatchStream, HudiWriteResult, ProcessRuntime, RecordBatchBoxStream, StreamReader,
         conform_batch, has_sub_microsecond, is_unnamed_pandas_index, last_path_segment, next_batch,
-        normalize_batch, pascal_to_screaming_snake, peek_schema, run_on_runtime, runtime_for_process,
-        writable_field, writable_type,
+        normalize_batch, pascal_to_screaming_snake, peek_schema, run_on_runtime,
+        runtime_for_process, writable_field, writable_type,
     };
     use arrow::array::{
         Array, ArrayRef, DictionaryArray, Int8Array, Int64Array, LargeListArray, LargeStringArray,
