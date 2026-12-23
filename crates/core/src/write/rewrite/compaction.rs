@@ -306,7 +306,7 @@ fn compaction_plan(slices: &[FileSlice]) -> CompactionPlan {
                 metrics.insert("TOTAL_LOG_FILES_SIZE".to_string(), size as f64);
             }
             CompactionOperation {
-                base_instant_time: Some(slice.creation_instant_time().to_string()),
+                base_instant_time: Some(slice.base_instant_time().to_string()),
                 delta_file_paths: Some(slice.log_files.iter().map(LogFile::file_name).collect()),
                 data_file_path: slice.base_file.as_ref().map(BaseFile::file_name),
                 file_id: Some(slice.file_id().to_string()),
@@ -368,7 +368,10 @@ async fn request_compaction(table: &mut Table) -> Result<Option<(String, Vec<Fil
             create_base_file_reader(&storage, &format)?;
         }
     }
-    let instant = generate_instant_time().await;
+    let instant = generate_instant_time(&crate::write::metadata::timeline_timezone(
+        &table.hudi_configs,
+    ))
+    .await;
     crate::write::fence_timeline_instant(
         storage.as_ref(),
         &timeline_dir(table),
@@ -432,7 +435,7 @@ async fn execute_compaction(
         let (marker, prev_commit) = match &base_path {
             Some(_) => (
                 Marker::merge(&slice.partition_path, &out_name),
-                slice.creation_instant_time().to_string(),
+                slice.base_instant_time().to_string(),
             ),
             None => (
                 Marker::create(&slice.partition_path, &out_name),
@@ -774,7 +777,7 @@ mod tests {
         assert_eq!(
             slices
                 .iter()
-                .filter(|s| s.creation_instant_time() == instant)
+                .filter(|s| s.base_instant_time() == instant)
                 .count(),
             2
         );
@@ -854,7 +857,7 @@ mod tests {
             .find(|s| s.partition_path == "city=sf")
             .unwrap();
         assert_eq!(
-            Some(sf.creation_instant_time()),
+            Some(sf.base_instant_time()),
             result.requested_time.as_deref()
         );
         assert_eq!(sf.log_files.len(), 1);
@@ -902,7 +905,7 @@ mod tests {
         table.upsert([batch(&[("a", "sf", 2, 11)])]).await.unwrap();
         let slice = latest_slices(&table).await.remove(0);
         let storage = table.file_system_view.storage.clone();
-        let crashed = generate_instant_time().await;
+        let crashed = generate_instant_time("local").await;
         crate::write::fence_timeline_instant(
             storage.as_ref(),
             &timeline_dir(&table),
@@ -951,7 +954,7 @@ mod tests {
         table.append([batch(&[("a", "sf", 1, 10)])]).await.unwrap();
         table.upsert([batch(&[("a", "sf", 2, 11)])]).await.unwrap();
         let storage = table.file_system_view.storage.clone();
-        let foreign = generate_instant_time().await;
+        let foreign = generate_instant_time("local").await;
         let mut plan = compaction_plan(&latest_slices(&table).await);
         plan.extra_metadata = Some(HashMap::new());
         crate::write::fence_timeline_instant(
@@ -997,7 +1000,7 @@ mod tests {
         rows: RecordBatch,
     ) -> PendingDeltaCommit {
         let storage = table.file_system_view.storage.clone();
-        let instant = generate_instant_time().await;
+        let instant = generate_instant_time("local").await;
         crate::write::fence_timeline_instant(
             storage.as_ref(),
             &timeline_dir(table),
@@ -1031,7 +1034,7 @@ mod tests {
             path: Some(path),
             base_file: slice.base_file.as_ref().map(BaseFile::file_name),
             log_files: Some(vec![log_name]),
-            prev_commit: Some(slice.creation_instant_time().to_string()),
+            prev_commit: Some(slice.base_instant_time().to_string()),
             partition_path: Some(slice.partition_path.clone()),
             num_writes: Some(1),
             ..Default::default()
@@ -1057,7 +1060,7 @@ mod tests {
         let completed = crate::timeline::instant::Instant::new_completed(
             pending.instant,
             Action::DeltaCommit,
-            Some(generate_instant_time().await),
+            Some(generate_instant_time("local").await),
         )
         .unwrap();
         storage
@@ -1150,7 +1153,7 @@ mod tests {
 
         let reader = Table::new(dir.path().to_str().unwrap()).await.unwrap();
         let slice = latest_slices(&reader).await.remove(0);
-        assert_eq!(slice.creation_instant_time(), instant);
+        assert_eq!(slice.base_instant_time(), instant);
         assert_eq!(slice.log_files.len(), 2);
         assert_eq!(
             data_only(&snapshot(&reader).await),
