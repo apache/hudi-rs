@@ -100,14 +100,14 @@ print(result.num_updates, result.num_inserts)  # 1 1
 table.delete("doc_id = 'doc3'")
 
 # Commits that completed after the first one.
-changed = table.read(
+changed = table.to_pyarrow_table(
     HudiReadOptions()
     .with_query_type(HudiQueryType.Incremental)
     .with_start_timestamp(first.completion_time)
 )
-print(sorted(pa.Table.from_batches(changed).column("doc_id").to_pylist()))  # ['doc2', 'doc4']
+print(sorted(changed.column("doc_id").to_pylist()))  # ['doc2', 'doc4']
 
-snapshot = pa.Table.from_batches(table.read())
+snapshot = table.to_pyarrow_table()
 print(sorted(snapshot.column("doc_id").to_pylist()))  # ['doc1', 'doc2', 'doc4']
 ```
 
@@ -227,17 +227,28 @@ Snapshot query reads the latest version of the data from the table. The table AP
 
 ```python
 from hudi import HudiReadOptions, HudiTableBuilder
-import pyarrow as pa
 
 hudi_table = HudiTableBuilder.from_base_uri("/tmp/trips_table").build()
-batches = hudi_table.read(
-    HudiReadOptions(filters=[("city", "=", "san_francisco")])
-)
+options = HudiReadOptions(filters=[("city", "=", "san_francisco")])
 
-# convert to PyArrow table
-arrow_table = pa.Table.from_batches(batches)
+# A pyarrow.Table, with the read's columns even when no row matches; or to_pandas().
+arrow_table = hudi_table.to_pyarrow_table(options)
 result = arrow_table.select(["rider", "city", "ts", "fare"])
 print(result)
+```
+
+`to_dataset(options)` returns a lazy `HudiDataset` that each query reads anew, merged on
+merge-on-read tables. It is not a `pyarrow.dataset.Dataset`, but it has that class's scanning
+methods and an Arrow C stream, which Polars `scan_pyarrow_dataset` and DuckDB scan (pyarrow 15
+or later):
+
+```python
+import duckdb
+import polars as pl
+
+trips = hudi_table.to_dataset(options)
+print(pl.scan_pyarrow_dataset(trips).filter(pl.col("fare") > 20).select("rider").collect())
+print(duckdb.sql("select rider, fare from trips where fare > 20").fetchall())
 ```
 
 #### Rust
@@ -719,7 +730,7 @@ Create a Hudi table instance using its constructor or the `TableBuilder` API.
 
 All read APIs accept a `ReadOptions` (Rust) / `HudiReadOptions` (Python) value. It stores three fields — `filters`, `projection`, and `hudi_options` — and exposes chainable `with_*` builders for the rest. The available knobs:
 
-- `query_type` (`with_query_type`) — `Snapshot` (default) or `Incremental`. Drives dispatch in `read`, `read_stream`, and `get_file_slices`.
+- `query_type` (`with_query_type`) — `Snapshot` (default) or `Incremental`. Drives dispatch in `read`, `read_stream`, `get_file_slices`, and `get_file_slices_stream`.
 - `filters` — column filters as `(field, op, value)` tuples. The field can be any column (partition or data). Used for partition pruning, file-level stats pruning (copy-on-write and read-optimized reads), file-group selection through the record-level index for `=`/`IN` filters on the record key (latest snapshot, not read-optimized), predicate pushdown into the parquet reader, and row-level filtering.
 - `projection` — columns to return. Streaming pushes the projection down to the parquet reader; eager reads project after merging.
 - `batch_size` (`with_batch_size`) — rows per batch (streaming only; eager reads return one batch per file slice).
@@ -730,6 +741,7 @@ All read APIs accept a `ReadOptions` (Rust) / `HudiReadOptions` (Python) value. 
 | Stage           | API                                                              | Description                                                                                              |
 |-----------------|------------------------------------------------------------------|----------------------------------------------------------------------------------------------------------|
 | Query planning  | `get_file_slices(options)`                                       | Get the file slices the read targets, dispatched on `options.query_type`. To bucket for parallel reads, call `hudi::util::collection::split_into_chunks` on the result. |
+|                 | `get_file_slices_stream(options)` (Rust)                         | Stream targeted file slices as partition planning completes. Global order is unspecified. Storage-backed snapshots list root directories once, exclude metadata directories, and recursively stream the remaining subtrees with bounded in-flight partition listings. Discovery retains the root-directory list and unique emitted partition paths. Discovery visits every object in the data subtrees, so planning cost follows file count. Metadata-enabled plans and the incremental touched-file-group lookup are materialized eagerly. |
 |                 | `compute_table_stats(options)`                                   | Estimated `(num_rows, byte_size)` for scan planning, derived from the metadata table. Snapshot only. Returns `None` for incremental queries, and whenever the estimate cannot be computed (no metadata table, non-Parquet base files, footer sampling failure). |
 | Query execution | `create_file_group_reader_with_options(read_options, extra_storage_overrides)` | Create a file group reader with the table's configs. In Python both args are optional; in Rust `read_options` is an `Option` and `extra_storage_overrides` takes a (possibly empty) iterator. Timestamps are resolved automatically (e.g. `AsOfTimestamp` → `EndTimestamp`), so callers can pass the same options used for `get_file_slices`. |
 |                 | `read(options)` / `read_stream(options)`                         | Record-read APIs. Dispatch on `options.query_type`. `read_stream` errors on `Incremental` for now. Per-slice streaming lives on `FileGroupReader`. |
