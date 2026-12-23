@@ -27,6 +27,7 @@ pub type Result<T, E = CoreError> = std::result::Result<T, E>;
 
 /// Errors returned by hudi-core APIs.
 #[derive(Error, Debug)]
+#[non_exhaustive]
 pub enum CoreError {
     /// An Arrow operation failed (schema mismatch, cast, or batch construction).
     #[error(transparent)]
@@ -113,6 +114,11 @@ pub enum CoreError {
     #[error("{0}")]
     TimestampParsingError(String),
 
+    /// No Hudi table exists at the base path: it has neither
+    /// `.hoodie/hoodie.properties` nor its backup.
+    #[error("Table not found: {0}")]
+    TableNotFound(String),
+
     /// The table, config, or operation is not supported.
     #[error("{0}")]
     Unsupported(String),
@@ -120,6 +126,12 @@ pub enum CoreError {
     /// A write was rejected or failed.
     #[error("Write error: {0}")]
     Write(String),
+
+    /// An instant file this write needs already exists, as when another writer
+    /// started the same instant or a failed write left it behind, so the write
+    /// stops before committing.
+    #[error("Write conflict: {0}")]
+    WriteConflict(String),
 
     /// Bytes expected to be UTF-8 were not.
     #[error(transparent)]

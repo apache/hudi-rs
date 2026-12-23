@@ -133,3 +133,39 @@ def test_compute_table_stats_returns_none_for_incremental():
 def test_compute_table_stats_snapshot_unchanged():
     table = HudiTable(get_test_table_path("v9_txns_simple_nometa", "cow"))
     assert table.compute_table_stats() == table.compute_table_stats(None)
+
+
+def _ids_committed_after(table: HudiTable, start: str) -> list:
+    batches = table.read(
+        HudiReadOptions()
+        .with_query_type(HudiQueryType.Incremental)
+        .with_start_timestamp(start)
+    )
+    return sorted(id_ for batch in batches for id_ in batch.column("id").to_pylist())
+
+
+def test_incremental_checkpoint_from_the_timeline(tmp_path):
+    table = HudiTable.create(str(tmp_path / "t"), record_key="id")
+    table.append(pa.table({"id": ["a", "b"], "v": [1, 2]}))
+    table.upsert(pa.table({"id": ["b", "c"], "v": [3, 4]}))
+
+    timeline = table.get_timeline()
+    previous, latest = timeline.get_completed_commits()[-2:]
+    assert previous.requested_time < previous.completion_time < latest.completion_time
+    assert timeline.get_latest_completion_time() == latest.completion_time
+
+    # A read started from the checkpoint sees nothing until the next commit.
+    assert _ids_committed_after(table, timeline.get_latest_completion_time()) == []
+    assert _ids_committed_after(table, previous.completion_time) == ["b", "c"]
+    # The requested time is not a checkpoint: it admits the commit itself.
+    assert _ids_committed_after(table, latest.requested_time) == ["b", "c"]
+
+
+def test_completion_time_on_table_version_6():
+    table = HudiTable(get_test_table_path("v6_simplekeygen_nonhivestyle", "cow"))
+    timeline = table.get_timeline()
+    commits = timeline.get_completed_commits()
+    assert commits
+    assert all(commit.completion_time is None for commit in commits)
+    # Incremental reads bound requested times on version 6.
+    assert timeline.get_latest_completion_time() == commits[-1].requested_time
