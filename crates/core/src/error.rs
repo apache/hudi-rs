@@ -127,9 +127,14 @@ pub enum CoreError {
     #[error("Write error: {0}")]
     Write(String),
 
-    /// An instant file this write needs already exists, as when another writer
-    /// started the same instant or a failed write left it behind, so the write
-    /// stops before committing.
+    /// Another writer's action conflicts with this write, which stops before
+    /// committing: it started the same instant, or a failed write left an
+    /// instant file this write needs; it completed or rolled back the instant
+    /// this write commits, or plans to roll it back; or it merged into or
+    /// retired a file group this write merges into, or created one this write
+    /// also creates. A commit of an instant that is not inflight, as one never
+    /// started or already committed, fails the same way. The caller reads the
+    /// table's current state before writing again.
     #[error("Write conflict: {0}")]
     WriteConflict(String),
 

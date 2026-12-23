@@ -25,6 +25,7 @@ use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use futures::FutureExt;
 
 use crate::config::table::TableTypeValue;
+use crate::error::CoreError;
 use crate::metadata::commit::HoodieCommitMetadata;
 use crate::storage::fault::{BeforeRequestStore, DeleteFails, FaultyPutStore, PutFault};
 use crate::table::{ReadOptions, Table};
@@ -584,7 +585,7 @@ async fn test_commit_overlapping_merge_conflicts_stays_inflight() {
                 .await
                 .unwrap_err();
             assert!(
-                error.to_string().contains(refusal.as_str()),
+                matches!(&error, CoreError::WriteConflict(message) if message.contains(refusal.as_str())),
                 "{ctx}: {error}"
             );
             assert_eq!(
@@ -644,10 +645,10 @@ async fn test_commit_insert_only_lists_partition_once() {
                 .any(|prefix| !prefix.contains(".hoodie") && prefix.ends_with("city=sf"))
         };
         let refused = |error: crate::error::CoreError, file_id: &str| {
-            let error = error.to_string();
             assert!(
-                error.contains(&format!("file group '{file_id}'"))
-                    && error.contains("that this commit creates"),
+                matches!(&error, CoreError::WriteConflict(message)
+                    if message.contains(&format!("file group '{file_id}'"))
+                        && message.contains("that this commit creates")),
                 "{ctx}: {error}"
             );
         };
@@ -809,10 +810,11 @@ async fn test_commit_reuse_of_file_id_archived_since_listing_refused() {
         let error = table
             .commit(&reuse, vec![status], &schema(), &CommitOptions::default())
             .await
-            .unwrap_err()
-            .to_string();
+            .unwrap_err();
         assert!(
-            error.contains("file group 'group-f'") && error.contains("that this commit creates"),
+            matches!(&error, CoreError::WriteConflict(message)
+                if message.contains("file group 'group-f'")
+                    && message.contains("that this commit creates")),
             "{ctx}: {error}"
         );
         assert_eq!(
@@ -917,10 +919,9 @@ async fn test_commit_unreadable_commit_metadata_lists_again() {
         let error = table
             .commit(&reuse, vec![status], &schema(), &CommitOptions::default())
             .await
-            .unwrap_err()
-            .to_string();
+            .unwrap_err();
         assert!(
-            error.contains("which also wrote file group 'group-x'"),
+            matches!(&error, CoreError::WriteConflict(message) if message.contains("which also wrote file group 'group-x'")),
             "{ctx}: {error}"
         );
     }
@@ -959,7 +960,7 @@ async fn test_commit_merge_into_replaced_file_group_conflicts() {
             .await
             .unwrap_err();
         assert!(
-            error.to_string().contains("conflicts with a later commit"),
+            matches!(&error, CoreError::WriteConflict(message) if message.contains("conflicts with a later commit")),
             "{ctx}: {error}"
         );
         assert_eq!(
@@ -1131,7 +1132,10 @@ async fn test_commit_instant_finished_concurrently_fails() {
         } else {
             "not an inflight commit"
         };
-        assert!(error.to_string().contains(expected_error), "{ctx}: {error}");
+        assert!(
+            matches!(&error, CoreError::WriteConflict(message) if message.contains(expected_error)),
+            "{ctx}: {error}"
+        );
         let completed = usize::from(finisher == "commit");
         assert_eq!(
             completed_files(dir.path(), &instant).len(),
@@ -1207,7 +1211,7 @@ async fn test_commit_rollback_started_after_first_check_refused() {
             .unwrap_err();
         assert!(!store.is_armed(), "{ctx}");
         assert!(
-            error.to_string().contains("pending rollback"),
+            matches!(&error, CoreError::WriteConflict(message) if message.contains("pending rollback")),
             "{ctx}: {error}"
         );
         assert!(!dir.path().join(&staged).exists(), "{ctx}");
@@ -1594,7 +1598,7 @@ async fn test_commit_unknown_instant_fails() {
         .await
         .unwrap_err();
     assert!(
-        error.to_string().contains("not an inflight commit"),
+        matches!(&error, CoreError::WriteConflict(message) if message.contains("not an inflight commit")),
         "{error}"
     );
 }
@@ -1621,7 +1625,10 @@ async fn test_commit_completed_instant_fails() {
         .commit(&instant, vec![status], &schema(), &CommitOptions::default())
         .await
         .unwrap_err();
-    assert!(error.to_string().contains("already completed"), "{error}");
+    assert!(
+        matches!(&error, CoreError::WriteConflict(message) if message.contains("already completed")),
+        "{error}"
+    );
     assert_eq!(completed_files(dir.path(), &instant).len(), 1);
 }
 
@@ -1954,7 +1961,10 @@ async fn test_rollback_completed_or_unknown_instant_refused() {
     let completed = commit_base(&mut table).await;
     let completed = super::base_file_instant(&completed).unwrap();
     let error = table.rollback(&completed).await.unwrap_err();
-    assert!(error.to_string().contains("already completed"), "{error}");
+    assert!(
+        matches!(&error, CoreError::Write(message) if message.contains("already completed")),
+        "{error}"
+    );
     assert!(!table.rollback("20991231000000000").await.unwrap());
     assert_eq!(rows(dir.path()).await, expected(&[("a", 1), ("b", 2)]));
 }
@@ -2012,7 +2022,10 @@ async fn test_rollback_pending_rollback_scoped_and_resumed() {
         )
         .await
         .unwrap_err();
-    assert!(error.to_string().contains("pending rollback"), "{error}");
+    assert!(
+        matches!(&error, CoreError::WriteConflict(message) if message.contains("pending rollback")),
+        "{error}"
+    );
 
     assert!(table.rollback(&other).await.unwrap());
     assert!(!dir.path().join(&other_path).exists());
@@ -2065,7 +2078,7 @@ async fn test_rollback_failed_data_file_delete_resumed() {
             .await
             .unwrap_err();
         assert!(
-            error.to_string().contains("pending rollback"),
+            matches!(&error, CoreError::WriteConflict(message) if message.contains("pending rollback")),
             "{ctx}: {error}"
         );
         assert!(completed_files(dir.path(), &instant).is_empty(), "{ctx}");

@@ -174,10 +174,10 @@ fn commit_state(files: &[FileMetadata], instant: &str) -> CommitState {
 fn ensure_inflight(state: &CommitState, instant: &str) -> Result<()> {
     match state {
         CommitState::Inflight => Ok(()),
-        CommitState::Completed(_) => Err(CoreError::Write(format!(
+        CommitState::Completed(_) => Err(CoreError::WriteConflict(format!(
             "cannot commit {instant}: it is already completed"
         ))),
-        CommitState::Other => Err(CoreError::Write(format!(
+        CommitState::Other => Err(CoreError::WriteConflict(format!(
             "cannot commit {instant}: it is not an inflight commit"
         ))),
     }
@@ -195,7 +195,7 @@ async fn ensure_not_rolling_back(
         .await?
         .contains(instant)
     {
-        return Err(CoreError::Write(format!(
+        return Err(CoreError::WriteConflict(format!(
             "cannot commit {instant}: a pending rollback targets it; complete it with rollback"
         )));
     }
@@ -422,14 +422,14 @@ async fn ensure_no_conflict(
         let partition = partition_of(stat);
         let file_id = stat.file_id.as_deref().unwrap_or_default();
         if replaced.contains(&FileGroup::new(file_id.to_string(), partition.to_string())) {
-            return Err(CoreError::Write(format!(
+            return Err(CoreError::WriteConflict(format!(
                 "cannot commit {instant}: it conflicts with a later commit: a replacecommit \
                  retired file group '{file_id}' in partition '{partition}'"
             )));
         }
         if !listed.contains(partition) {
             if let Some(other) = existing.get(&(partition, file_id)) {
-                return Err(CoreError::Write(format!(
+                return Err(CoreError::WriteConflict(format!(
                     "cannot commit {instant}: it conflicts with commit {other}, which also \
                      wrote file group '{file_id}' in partition '{partition}' that this commit \
                      creates"
@@ -439,7 +439,7 @@ async fn ensure_no_conflict(
         }
         let latest = latest.get(&(partition, file_id));
         if latest != stat.prev_base_file.as_ref() {
-            return Err(CoreError::Write(format!(
+            return Err(CoreError::WriteConflict(format!(
                 "cannot commit {instant}: it conflicts with a later commit to file group \
                  '{file_id}' in partition '{partition}', whose latest base file is {latest:?}, \
                  not {:?}",
@@ -708,7 +708,7 @@ fn merge_statuses(instant: &str, statuses: &[WriteStatus]) -> Result<Vec<HoodieW
         match base_file_instant(prev) {
             Some(base) if base.as_str() < instant => {}
             Some(base) if base.as_str() > instant => {
-                return Err(CoreError::Write(format!(
+                return Err(CoreError::WriteConflict(format!(
                     "cannot commit {instant}: it conflicts with a later commit: {path} was \
                      merged from {prev}, which {base} wrote"
                 )));
