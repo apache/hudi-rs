@@ -171,6 +171,76 @@ fn assert_batch_size_respected(
     assert_eq!(total_rows, expected_rows, "{context}: total rows");
 }
 
+/// A path without `.hoodie/hoodie.properties` holds no table; that is told
+/// apart from other storage errors so callers can create the table instead.
+#[tokio::test]
+async fn open_without_table_properties_is_table_not_found() {
+    let dir = tempfile::tempdir().unwrap();
+    for path in [dir.path().join("missing"), dir.path().to_path_buf()] {
+        let err = Table::new(path.to_str().unwrap()).await.unwrap_err();
+        assert!(
+            matches!(err, CoreError::TableNotFound(_)) && err.to_string().contains("no Hudi table"),
+            "{err}"
+        );
+    }
+}
+
+/// A table whose `hoodie.properties` is missing while its backup is present is
+/// mid table-config update, so it is not reported as a missing table.
+#[tokio::test]
+async fn open_with_only_table_properties_backup_is_not_table_not_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("t");
+    Table::create(base.to_str().unwrap())
+        .with_table_name("t")
+        .with_record_key_fields(["id"])
+        .create()
+        .await
+        .unwrap();
+    let hoodie = base.join(".hoodie");
+    std::fs::rename(
+        hoodie.join("hoodie.properties"),
+        hoodie.join("hoodie.properties.backup"),
+    )
+    .unwrap();
+    let err = Table::new(base.to_str().unwrap()).await.unwrap_err();
+    assert!(
+        matches!(err, CoreError::Storage(_)) && err.to_string().contains("hoodie.properties"),
+        "{err}"
+    );
+}
+
+/// The data table exists when its metadata table lacks `hoodie.properties`, so
+/// opening the metadata table does not report a missing table.
+#[tokio::test]
+async fn open_missing_metadata_table_is_not_table_not_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("t");
+    let uri = base.to_str().unwrap();
+    let mut table = Table::create(uri)
+        .with_table_name("t")
+        .with_record_key_fields(["id"])
+        .create()
+        .await
+        .unwrap();
+    let ids = std::sync::Arc::new(StringArray::from(vec!["a"]));
+    table
+        .append([RecordBatch::try_from_iter([("id", ids as _)]).unwrap()])
+        .await
+        .unwrap();
+    std::fs::remove_file(base.join(".hoodie/metadata/.hoodie/hoodie.properties")).unwrap();
+    let err = Table::new(uri)
+        .await
+        .unwrap()
+        .new_metadata_table()
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, CoreError::MetadataTable(_)) && err.to_string().contains(".hoodie/metadata"),
+        "{err}"
+    );
+}
+
 /// Test helper module for v6 tables (pre-1.0 spec)
 mod v6_tables {
     use super::*;
@@ -4192,6 +4262,15 @@ mod schema_on_read_evolution {
                     .await,
                 "metadata table files partition",
             );
+            // A reader the table hands out reads the same files by name. A fresh
+            // table, as no plan has checked the schema history on it yet.
+            assert_rename_refused(
+                Table::new(base_url.path())
+                    .await?
+                    .create_file_group_reader_with_options(None, std::iter::empty::<(&str, &str)>())
+                    .await,
+                "file group reader",
+            );
         }
         Ok(())
     }
@@ -4255,6 +4334,61 @@ mod schema_on_read_evolution {
                 (3, Some("c".to_string()), Some(0.5)),
             ]
         );
+        Ok(())
+    }
+}
+
+mod schema_on_write_evolution {
+    use super::*;
+
+    async fn ids(table: &Table, filter: (&str, &str, &str)) -> Result<Vec<String>> {
+        let options = ReadOptions::new().with_filters([filter])?;
+        let mut ids: Vec<String> = table
+            .read(&options)
+            .await?
+            .iter()
+            .flat_map(|batch| {
+                let ids = batch.column_by_name("id").unwrap();
+                let ids = ids.as_any().downcast_ref::<StringArray>().unwrap();
+                ids.iter().flatten().map(str::to_string).collect::<Vec<_>>()
+            })
+            .collect();
+        ids.sort();
+        Ok(ids)
+    }
+
+    /// `v` was an int when the first file group and its column stats were
+    /// written (9, 50, 100) and is a string since (`"7"`); as text, "9" sorts
+    /// after "100", so those stats bound nothing. Pruning reads the metadata
+    /// table's column stats, or the base file footers with it disabled.
+    #[tokio::test]
+    async fn test_stats_written_before_int_to_string_do_not_prune() -> Result<()> {
+        let zip = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../test/data/schema_evolution/int_to_string_cow.zip");
+        let path = hudi_test::extract_test_table_fresh(&zip).join("int_to_string_cow");
+        for metadata_enabled in ["true", "false"] {
+            let table = Table::new_with_options(
+                path.to_str().unwrap(),
+                [("hoodie.metadata.enable", metadata_enabled)],
+            )
+            .await?;
+            for (filter, expected) in [
+                (("v", "=", "9"), vec!["k1"]),
+                (("v", "=", "50"), vec!["k2"]),
+                (("v", "=", "100"), vec!["k3"]),
+                (("v", "=", "7"), vec!["k4"]),
+                (("v", ">=", "5"), vec!["k1", "k2", "k4"]),
+                (("v", "<", "2"), vec!["k3"]),
+            ] {
+                let ids = ids(&table, filter).await?;
+                assert_eq!(ids, expected, "{filter:?}, metadata {metadata_enabled}");
+            }
+            // The second file group's stats were written as strings and still prune.
+            let slices = table
+                .get_file_slices(&ReadOptions::new().with_filters([("v", "=", "50")])?)
+                .await?;
+            assert_eq!(slices.len(), 1, "metadata {metadata_enabled}");
+        }
         Ok(())
     }
 }
@@ -4468,6 +4602,258 @@ mod custom_keygen_partition_paths {
             .flat_map(|batch| hudi_test::util::get_i32_column(batch, "id"))
             .collect();
         assert_eq!(ids, vec![1]);
+        Ok(())
+    }
+}
+
+/// An engine's Arrow stream reader can poll a slice's stream again after it
+/// ended, as one that pulls the first batch up front does for a slice whose
+/// merge yields no rows. The cases read each planned slice the way such an
+/// engine does, and the table through `read_stream`, and poll each stream
+/// twice past its end.
+mod streams_polled_past_their_end {
+    use super::*;
+    use arrow::datatypes::{DataType, Field, Schema};
+    use hudi_core::config::table::TableTypeValue;
+    use hudi_core::file_group::reader::FileGroupReader;
+    use hudi_core::index::HoodieKey;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    fn rows(keys: &[&str]) -> RecordBatch {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Utf8, false),
+            Field::new("ts", DataType::Utf8, false),
+        ]));
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(keys.to_vec())),
+                Arc::new(StringArray::from(vec!["1"; keys.len()])),
+            ],
+        )
+        .unwrap()
+    }
+
+    fn hoodie_keys(keys: &[&str]) -> Vec<HoodieKey> {
+        keys.iter()
+            .map(|key| HoodieKey {
+                record_key: key.to_string(),
+                partition_path: String::new(),
+            })
+            .collect()
+    }
+
+    async fn create(uri: &str, table_type: TableTypeValue) -> Result<Table> {
+        Table::create(uri)
+            .with_table_name("t")
+            .with_table_type(table_type)
+            .with_record_key_fields(["id"])
+            .with_ordering_fields(["ts"])
+            .create()
+            .await
+    }
+
+    /// Rows in `stream`, after asserting two more polls past its end return
+    /// nothing.
+    async fn drain_and_poll_past_end(
+        mut stream: BoxStream<'static, Result<RecordBatch>>,
+        what: &str,
+    ) -> Result<usize> {
+        let mut num_rows = 0;
+        while let Some(batch) = stream.next().await {
+            num_rows += batch?.num_rows();
+        }
+        for _ in 0..2 {
+            assert!(stream.next().await.is_none(), "{what}: polled past its end");
+        }
+        Ok(num_rows)
+    }
+
+    /// One planned file slice: whether it has a base file and log files, and
+    /// the rows its stream yields.
+    #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+    struct SliceRows {
+        has_base_file: bool,
+        has_log_files: bool,
+        num_rows: usize,
+    }
+
+    /// Each planned slice's rows, sorted, and the rows `read_stream` returns.
+    async fn read_every_path(uri: &str) -> Result<(Vec<SliceRows>, usize)> {
+        read_every_path_with(uri, []).await
+    }
+
+    async fn read_every_path_with<const N: usize>(
+        uri: &str,
+        hudi_options: [(&str, &str); N],
+    ) -> Result<(Vec<SliceRows>, usize)> {
+        let table = Table::new_with_options(uri, hudi_options).await?;
+        let plan = ReadOptions::new();
+        let reader = table
+            .create_file_group_reader_with_options(Some(&plan), std::iter::empty::<(&str, &str)>())
+            .await?;
+        let slice_options = ReadOptions::new()
+            .with_batch_size(2)?
+            .with_projection(["ts"]);
+        let mut slices = Vec::new();
+        for slice in table.get_file_slices(&plan).await? {
+            let stream = reader
+                .read_file_slice_stream(&slice, &slice_options)
+                .await?;
+            slices.push(SliceRows {
+                has_base_file: slice.base_file.is_some(),
+                has_log_files: slice.has_log_file(),
+                num_rows: drain_and_poll_past_end(stream, slice.file_id()).await?,
+            });
+        }
+        slices.sort();
+        let stream = table.read_stream(&plan).await?;
+        let table_rows = drain_and_poll_past_end(stream, "read_stream").await?;
+        Ok((slices, table_rows))
+    }
+
+    fn slice(has_base_file: bool, has_log_files: bool, num_rows: usize) -> SliceRows {
+        SliceRows {
+            has_base_file,
+            has_log_files,
+            num_rows,
+        }
+    }
+
+    /// The shape of the engine failure: a second file group's only record
+    /// deleted, which leaves its slice a base file and a delete log that merge
+    /// to nothing. Compaction then drops the slice's log.
+    #[tokio::test]
+    async fn mor_file_group_whose_records_are_all_deleted() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let mut table = create(uri, TableTypeValue::MergeOnRead).await?;
+        table.upsert([rows(&["a", "b"])]).await?;
+        table.upsert([rows(&["c"])]).await?;
+        table.delete_keys(hoodie_keys(&["c"])).await?;
+        assert_eq!(
+            read_every_path(uri).await?,
+            (vec![slice(true, false, 2), slice(true, true, 0)], 2)
+        );
+        // Unmerged, the deleted file group's base record comes back.
+        assert_eq!(
+            read_every_path_with(uri, [("hoodie.datasource.merge.type", "skip_merge")]).await?,
+            (vec![slice(true, false, 2), slice(true, true, 1)], 3)
+        );
+
+        table.compact().await?;
+        let (slices, table_rows) = read_every_path(uri).await?;
+        assert_eq!(table_rows, 2);
+        assert!(slices.iter().all(|s| !s.has_log_files), "{slices:?}");
+        Ok(())
+    }
+
+    /// A table with commits and no rows left: its one file group is a base
+    /// file whose every record a delete log removes.
+    #[tokio::test]
+    async fn mor_table_whose_records_are_all_deleted() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let mut table = create(uri, TableTypeValue::MergeOnRead).await?;
+        table.upsert([rows(&["a", "b"])]).await?;
+        table.delete_keys(hoodie_keys(&["a", "b"])).await?;
+        assert_eq!(read_every_path(uri).await?, (vec![slice(true, true, 0)], 0));
+        Ok(())
+    }
+
+    /// A file group with no base file: three log files that insert k1 to k3,
+    /// update k1 and delete k3.
+    #[tokio::test]
+    async fn mor_log_only_file_group() -> Result<()> {
+        let uri = QuickstartTripsTable::MorLayoutLogOnly.path_to_mor_avro();
+        assert_eq!(
+            read_every_path(&uri).await?,
+            (vec![slice(false, true, 2)], 2)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cow_file_group_whose_records_are_all_deleted() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let mut table = create(uri, TableTypeValue::CopyOnWrite).await?;
+        table.upsert([rows(&["a", "b"])]).await?;
+        table.upsert([rows(&["c"])]).await?;
+        table.delete_keys(hoodie_keys(&["c"])).await?;
+        let (slices, table_rows) = read_every_path(uri).await?;
+        assert_eq!(table_rows, 2);
+        assert!(slices.iter().all(|s| !s.has_log_files), "{slices:?}");
+        Ok(())
+    }
+
+    /// Lance base files, alone under copy-on-write and with logs under
+    /// merge-on-read.
+    #[cfg(feature = "lance")]
+    #[tokio::test]
+    async fn lance_base_files() -> Result<()> {
+        let fixture = QuickstartTripsTable::V9TripsLance;
+        for url in [fixture.url_to_cow(), fixture.url_to_mor_avro()] {
+            let table = Table::new(url.path()).await?;
+            let reader = table
+                .create_file_group_reader_with_options(None, std::iter::empty::<(&str, &str)>())
+                .await?;
+            let mut slice_rows = 0;
+            for slice in table.get_file_slices(&ReadOptions::new()).await? {
+                let stream = reader
+                    .read_file_slice_stream(&slice, &ReadOptions::new())
+                    .await?;
+                slice_rows += drain_and_poll_past_end(stream, slice.file_id()).await?;
+            }
+            let stream = table.read_stream(&ReadOptions::new()).await?;
+            let table_rows = drain_and_poll_past_end(stream, "read_stream").await?;
+            let expected: usize = table
+                .read(&ReadOptions::new())
+                .await?
+                .iter()
+                .map(|batch| batch.num_rows())
+                .sum();
+            assert!(expected > 0, "{url}");
+            assert_eq!((slice_rows, table_rows), (expected, expected), "{url}");
+        }
+        Ok(())
+    }
+
+    /// The base file of an HFile table alone: four records, no merge.
+    #[tokio::test]
+    async fn hfile_base_file() -> Result<()> {
+        let table_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../test/data/hfile_base_file_table")
+            .canonicalize()
+            .unwrap();
+        let reader = FileGroupReader::new_with_options(
+            table_dir.to_str().unwrap(),
+            std::iter::empty::<(&str, &str)>(),
+        )
+        .await?;
+        let stream = reader
+            .read_file_slice_from_paths_stream(
+                "f0000000-0000-0000-0000-000000000001-0_0-1-1_20250101000000000.hfile",
+                Vec::<&str>::new(),
+                &ReadOptions::new(),
+            )
+            .await?;
+        assert_eq!(drain_and_poll_past_end(stream, "hfile").await?, 4);
+        Ok(())
+    }
+
+    /// A table with no commit plans no slices, and its stream ends at once.
+    #[tokio::test]
+    async fn empty_table() -> Result<()> {
+        for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
+            let dir = tempfile::tempdir().unwrap();
+            let uri = dir.path().to_str().unwrap();
+            let table = create(uri, table_type).await?;
+            assert!(table.get_file_slices(&ReadOptions::new()).await?.is_empty());
+            let stream = table.read_stream(&ReadOptions::new()).await?;
+            assert_eq!(drain_and_poll_past_end(stream, "read_stream").await?, 0);
+        }
         Ok(())
     }
 }

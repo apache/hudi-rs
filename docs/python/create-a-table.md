@@ -51,7 +51,10 @@ without a base`.
 
 Every table has a record key: upserts and deletes find rows by it. Key fields must be strings,
 booleans or integers. Several fields form a composite key, stored as `field:value` pairs the
-way Hudi's Java writers store it.
+way Hudi's Java writers store it. A single field is stored as its bare value, except on a
+table with two or more partition fields, where it is stored as `field:value` too (`uuid:a`);
+there, delete by key with `delete_records`, since `delete_keys(["a"])` matches nothing (see
+[Delete the rows named by Arrow data](update-and-delete.md#delete-the-rows-named-by-arrow-data)).
 
 ```python
 orders = HudiTable.create(

@@ -92,9 +92,11 @@ other predicate reads the table to find them.
 - Values may be quoted with `'` or `"`; quotes are stripped and the value is converted to the
   column's type.
 
-`AND`, `OR`, `BETWEEN`, `LIKE`, functions and expressions are not supported. A predicate that
-does not parse raises `HudiCoreError`; to combine conditions, run several calls or select the
-keys yourself and use `delete_keys`.
+`AND`, `OR`, `BETWEEN`, `LIKE`, functions and expressions are not supported: a predicate that
+holds more than one comparison raises `HudiCoreError`, as below. The column must be one word
+and the value one literal, either quoted or without spaces or symbols, so quote a string value
+that has them. To combine conditions, run several calls, or select the keys yourself and use
+`delete_records`.
 
 ```python
 from hudi import HudiCoreError
@@ -106,7 +108,7 @@ except HudiCoreError as e:
 ```
 
 ```text
-Write error: write filter must be a single comparison (AND/OR are not supported; use `IN` for multiple keys), got 'city = 'sf' AND fare > 10'
+Write error: write filter must be a single comparison `<field> <op> <value>`, where <op> is one of =, !=, <, <=, >, >=, IN, NOT IN; AND/OR are not supported, so quote a value with spaces or symbols in it and use IN for several values of one field, got 'city = 'sf' AND fare > 10'
 ```
 
 ## Delete by key
@@ -145,6 +147,10 @@ show(table)
 []
 ```
 
-For a composite record key, `delete_records` takes the key columns and renders the key the
-way `upsert` stored it, while `delete_keys` needs the stored string such as
-`region:us,order_id:1`.
+`delete_keys` needs the key as stored, and a key stored as `field:value` pairs does not match
+its bare value. A composite key is stored that way, such as `region:us,order_id:1`, and so is
+a single-field key on a table created with two or more partition fields: with
+`record_key="uuid", partition_by=["year", "month"]`, the key `a` is stored as `uuid:a`, and
+`delete_keys(["a"])` deletes nothing and returns 0 without an error. `delete_records` takes
+the key columns and renders the key the way `upsert` stored it, so it deletes by key on every
+table.
