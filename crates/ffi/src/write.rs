@@ -54,8 +54,8 @@ use hudi::object_store::{ObjectStore, parse_url_opts};
 use hudi::storage::util::parse_uri;
 use hudi::table::builder::resolve_storage_env_vars;
 use hudi::write::{
-    AppendHandle, CommitOptions, CreateHandle, MergeHandle, WriteHandleBuilder, WriteOperationType,
-    WriteStatus,
+    AppendHandle, CommitOptions, CreateHandle, MergeHandle, StartCommitOptions, WriteHandleBuilder,
+    WriteOperationType, WriteStatus,
 };
 
 use crate::{
@@ -78,6 +78,12 @@ pub struct HudiFfiOptions {
     pub keys: *const *const c_char,
     pub values: *const *const c_char,
     pub len: usize,
+}
+
+/// Options for [`hudi_ffi_table_start_commit`], built with
+/// [`hudi_ffi_start_commit_options_new`] and its setters.
+pub struct HudiFfiStartCommitOptions {
+    inner: StartCommitOptions,
 }
 
 /// Options for [`hudi_ffi_table_commit`] and [`hudi_ffi_table_recommit`],
@@ -255,9 +261,19 @@ fn closed() -> String {
     "handle is closed".to_string()
 }
 
-/// Start an instant for `operation`, a Java `WriteOperationType` name matched
-/// case-insensitively (`"INSERT"`, `"upsert"`, ...). `INSERT_OVERWRITE`,
-/// `INSERT_OVERWRITE_TABLE` and `DELETE_PARTITION` start a replacecommit.
+/// Start an instant for `operation` (Rust `Table::start_commit_with_options`),
+/// a Java `WriteOperationType` name matched case-insensitively (`"INSERT"`,
+/// `"upsert"`, ...). `INSERT_OVERWRITE`, `INSERT_OVERWRITE_TABLE` and
+/// `DELETE_PARTITION` start a replacecommit,
+/// whose requested file records the partition paths of `options`, so
+/// [`hudi_ffi_table_commit`] and [`hudi_ffi_table_recommit`], from any table
+/// handle after a restart, replace the same partitions. `options` may be null
+/// for no partition paths.
+///
+/// Fails, creating no instant, for partition paths with an operation other
+/// than `INSERT_OVERWRITE` and `DELETE_PARTITION`, a `DELETE_PARTITION` with
+/// none, and a malformed path (see
+/// [`hudi_ffi_start_commit_options_add_partition_path`]).
 ///
 /// Returns the instant time, owned by the caller and released with
 /// [`hudi_ffi_free_string`], or null on failure.
@@ -265,25 +281,84 @@ fn closed() -> String {
 /// # Safety
 /// `table` must come from [`crate::hudi_ffi_table_open`] and not yet be freed,
 /// with no other call on it running. `operation` must be a null-terminated C
-/// string.
+/// string, and `options`, when not null, must come from
+/// [`hudi_ffi_start_commit_options_new`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hudi_ffi_table_start_commit(
     table: *mut HudiFfiTable,
     operation: *const c_char,
+    options: *const HudiFfiStartCommitOptions,
 ) -> *mut c_char {
     guard("hudi_ffi_table_start_commit", || {
         let table = unsafe { as_table(table) }?;
         let operation: WriteOperationType = unsafe { as_str(operation, "operation") }?
             .parse()
             .map_err(|e| format!("{e}"))?;
+        let default = StartCommitOptions::new();
+        let options = unsafe { options.as_ref() }.map_or(&default, |options| &options.inner);
         let instant = runtime()?
-            .block_on(table.inner.start_commit(operation))
+            .block_on(table.inner.start_commit_with_options(operation, options))
             .map_err(|e| format!("failed to start a commit: {e}"))?;
         into_c_string(instant)
     })
 }
 
-/// New commit options with no extra metadata and no partition paths.
+/// New start-commit options with no partition paths.
+///
+/// Returns options owned by the caller and released with
+/// [`hudi_ffi_free_start_commit_options`], or null on failure.
+#[unsafe(no_mangle)]
+pub extern "C" fn hudi_ffi_start_commit_options_new() -> *mut HudiFfiStartCommitOptions {
+    guard("hudi_ffi_start_commit_options_new", || {
+        Ok(Box::into_raw(Box::new(HudiFfiStartCommitOptions {
+            inner: StartCommitOptions::new(),
+        })))
+    })
+}
+
+/// Add one relative partition path, such as `city=sf`, or `""` on an
+/// unpartitioned table, to the options' partition paths (Rust
+/// `StartCommitOptions::partition_paths`). For an `INSERT_OVERWRITE` instant
+/// they are the only partitions it replaces, so a status in another partition
+/// is a plain insert and an overwrite with no statuses empties them. For a
+/// `DELETE_PARTITION` instant, which commits no statuses, they are the
+/// partitions it deletes and are required. [`hudi_ffi_table_start_commit`]
+/// fails for any other operation with partition paths, and for a path with an
+/// empty, `.` or `..` segment, an empty one on a partitioned table, or a
+/// non-empty one on an unpartitioned table.
+///
+/// Returns [`crate::HUDI_FFI_OK`] or [`crate::HUDI_FFI_ERROR`].
+///
+/// # Safety
+/// `options` must come from [`hudi_ffi_start_commit_options_new`] and not yet
+/// be freed, with no other call on it running. `partition_path` must be a
+/// null-terminated C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hudi_ffi_start_commit_options_add_partition_path(
+    options: *mut HudiFfiStartCommitOptions,
+    partition_path: *const c_char,
+) -> c_int {
+    guard_status("hudi_ffi_start_commit_options_add_partition_path", || {
+        let options = unsafe { options.as_mut() }.ok_or("options is null")?;
+        let partition_path = unsafe { as_str(partition_path, "partition_path") }?;
+        options.inner = std::mem::take(&mut options.inner).with_partition_paths([partition_path]);
+        Ok(())
+    })
+}
+
+/// Release start-commit options. Null is accepted and ignored.
+///
+/// # Safety
+/// `options` must come from [`hudi_ffi_start_commit_options_new`] and be
+/// released once only.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hudi_ffi_free_start_commit_options(
+    options: *mut HudiFfiStartCommitOptions,
+) {
+    unsafe { release_box("hudi_ffi_free_start_commit_options", options) }
+}
+
+/// New commit options with no extra metadata.
 ///
 /// Returns options owned by the caller and released with
 /// [`hudi_ffi_free_commit_options`], or null on failure.
@@ -316,34 +391,6 @@ pub unsafe extern "C" fn hudi_ffi_commit_options_set_extra_metadata(
         let key = unsafe { as_str(key, "key") }?;
         let value = unsafe { as_str(value, "value") }?;
         options.inner = std::mem::take(&mut options.inner).with_extra_metadata(key, value);
-        Ok(())
-    })
-}
-
-/// Add one relative partition path, such as `city=sf`, or `""` on an
-/// unpartitioned table, to the options' partition paths (Rust
-/// `CommitOptions::partition_paths`). For an `INSERT_OVERWRITE` instant they
-/// are the only partitions it replaces, so a status in another partition is a
-/// plain insert and an overwrite with no statuses empties them. For a
-/// `DELETE_PARTITION` instant, which commits no statuses, they are the
-/// partitions it deletes and are required. A commit of any other operation
-/// with partition paths fails. A malformed path fails at commit.
-///
-/// Returns [`crate::HUDI_FFI_OK`] or [`crate::HUDI_FFI_ERROR`].
-///
-/// # Safety
-/// `options` must come from [`hudi_ffi_commit_options_new`] and not yet be
-/// freed, with no other call on it running. `partition_path` must be a
-/// null-terminated C string.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn hudi_ffi_commit_options_add_partition_path(
-    options: *mut HudiFfiCommitOptions,
-    partition_path: *const c_char,
-) -> c_int {
-    guard_status("hudi_ffi_commit_options_add_partition_path", || {
-        let options = unsafe { options.as_mut() }.ok_or("options is null")?;
-        let partition_path = unsafe { as_str(partition_path, "partition_path") }?;
-        options.inner = std::mem::take(&mut options.inner).with_partition_paths([partition_path]);
         Ok(())
     })
 }
@@ -410,7 +457,7 @@ unsafe fn commit(
 /// it staged, in flush order (Rust `Table::commit`).
 ///
 /// `schema` is the data schema the handles were opened with, recorded as the
-/// commit schema. `options` may be null for default options. When
+/// commit schema. `options` may be null for no extra metadata. When
 /// `result_json` is not null it is set to null, then on success to the write
 /// result as a JSON object with `requested_time`, `completion_time`,
 /// `num_writes`, `num_updates`, `num_inserts` and `num_deletes`, owned by the

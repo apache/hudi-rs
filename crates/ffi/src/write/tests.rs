@@ -97,7 +97,24 @@ fn take_string(value: *mut c_char) -> String {
 }
 
 fn start(table: *mut HudiFfiTable, operation: &str) -> String {
-    take_string(unsafe { hudi_ffi_table_start_commit(table, c(operation).as_ptr()) })
+    take_string(unsafe { hudi_ffi_table_start_commit(table, c(operation).as_ptr(), null()) })
+}
+
+/// Start `operation` with `partition_paths`; `None` when it fails.
+fn start_partitions(
+    table: *mut HudiFfiTable,
+    operation: &str,
+    partition_paths: &[&str],
+) -> Option<String> {
+    let options = hudi_ffi_start_commit_options_new();
+    for path in partition_paths {
+        let status =
+            unsafe { hudi_ffi_start_commit_options_add_partition_path(options, c(path).as_ptr()) };
+        assert_eq!(status, HUDI_FFI_OK);
+    }
+    let instant = unsafe { hudi_ffi_table_start_commit(table, c(operation).as_ptr(), options) };
+    unsafe { hudi_ffi_free_start_commit_options(options) };
+    (!instant.is_null()).then(|| take_string(instant))
 }
 
 fn pending(table: *mut HudiFfiTable) -> Vec<String> {
@@ -263,34 +280,6 @@ fn commit(
         };
         assert_eq!(status, HUDI_FFI_OK);
     }
-    commit_with(table, instant, statuses, options, recommit)
-}
-
-/// Commit, or recommit, with `partition_paths`.
-fn commit_partitions(
-    table: *mut HudiFfiTable,
-    instant: &str,
-    statuses: &[String],
-    partition_paths: &[&str],
-    recommit: bool,
-) -> (c_int, Option<serde_json::Value>) {
-    let options = hudi_ffi_commit_options_new();
-    for path in partition_paths {
-        let status =
-            unsafe { hudi_ffi_commit_options_add_partition_path(options, c(path).as_ptr()) };
-        assert_eq!(status, HUDI_FFI_OK);
-    }
-    commit_with(table, instant, statuses, options, recommit)
-}
-
-/// Commit, or recommit, with `options`, then free them.
-fn commit_with(
-    table: *mut HudiFfiTable,
-    instant: &str,
-    statuses: &[String],
-    options: *mut HudiFfiCommitOptions,
-    recommit: bool,
-) -> (c_int, Option<serde_json::Value>) {
     let statuses: Vec<CString> = statuses.iter().map(|s| c(s)).collect();
     let statuses: Vec<*const c_char> = statuses.iter().map(|s| s.as_ptr()).collect();
     let call = if recommit {
@@ -559,11 +548,12 @@ fn test_refused_commit_leaves_the_instant_inflight_for_recommit() {
     unsafe { hudi_ffi_free_table(table) };
 }
 
-/// An engine's static INSERT OVERWRITE replaces only the partition it names,
-/// a partition delete commits no statuses and needs the partitions it deletes,
-/// and other operations refuse partition paths; rows read back exactly.
+/// An engine's static INSERT OVERWRITE replaces only the partition it named
+/// at start, also when a new table handle recommits it after a restart; a
+/// partition delete names the partitions it deletes at start and commits no
+/// statuses. Rows read back exactly.
 #[test]
-fn test_partition_paths_overwrite_and_delete_named_partitions() {
+fn test_partition_paths_given_at_start_overwrite_and_delete_named_partitions() {
     let dir = tempfile::tempdir().unwrap();
     let base = create_table(dir.path(), TableTypeValue::CopyOnWrite);
     let table = open_table(&base);
@@ -578,38 +568,59 @@ fn test_partition_paths_overwrite_and_delete_named_partitions() {
     commit_ok(table, &instant, &statuses);
 
     // Its sf file is a plain insert; sf keeps its file group.
-    let instant = start(table, "INSERT_OVERWRITE");
+    let instant = start_partitions(table, "INSERT_OVERWRITE", &["city=nyc"]).unwrap();
     let context = new_context(table, &base, &instant);
     let (_, status) = stage(context, "sf", "group-3", &[("q", 8)]);
     unsafe { hudi_ffi_free_write_context(context) };
-    let (code, _) = commit_partitions(table, &instant, &[status], &["city=nyc"], false);
-    assert_eq!(code, HUDI_FFI_OK, "{}", last_error());
+    commit_ok(table, &instant, &[status]);
     let after_overwrite = expected(&[("a", 1), ("b", 2), ("d", 4), ("q", 8)]);
     assert_eq!(rows(&base), after_overwrite);
 
-    let instant = start(table, "delete_partition");
-    let (code, _) = commit_partitions(table, &instant, &[], &[], false);
-    assert_eq!(code, HUDI_FFI_ERROR);
-    assert!(last_error().contains("names no partitions to delete"));
-    assert_eq!(pending(table), std::slice::from_ref(&instant));
-    let (code, result) = commit_partitions(table, &instant, &[], &["city=la"], true);
-    assert_eq!(code, HUDI_FFI_OK, "{}", last_error());
-    assert_eq!(result.unwrap()["num_writes"], 0);
-    assert!(pending(table).is_empty());
-    assert_eq!(rows(&base), expected(&[("a", 1), ("b", 2), ("q", 8)]));
-
-    let instant = start(table, "upsert");
+    let instant = start_partitions(table, "insert_overwrite", &["city=la"]).unwrap();
     let context = new_context(table, &base, &instant);
-    let (_, status) = stage(context, "nyc", "group-4", &[("e", 5)]);
-    unsafe { hudi_ffi_free_write_context(context) };
-    let statuses = [status];
-    let (code, _) = commit_partitions(table, &instant, &statuses, &["city=nyc"], false);
-    assert_eq!(code, HUDI_FFI_ERROR);
-    let refusal = "partition paths are for INSERT_OVERWRITE and DELETE_PARTITION, not UPSERT";
-    assert!(last_error().contains(refusal), "{}", last_error());
-    commit_ok(table, &instant, &statuses);
-    let after_upsert = expected(&[("a", 1), ("b", 2), ("e", 5), ("q", 8)]);
-    assert_eq!(rows(&base), after_upsert);
+    let (_, status) = stage(context, "sf", "group-4", &[("r", 9)]);
+    unsafe {
+        hudi_ffi_free_write_context(context);
+        hudi_ffi_free_table(table);
+    }
+    let table = open_table(&base);
+    let (code, _) = commit(table, &instant, &[status], &[], true);
+    assert_eq!(code, HUDI_FFI_OK, "{}", last_error());
+    let after_recommit = expected(&[("a", 1), ("b", 2), ("q", 8), ("r", 9)]);
+    assert_eq!(rows(&base), after_recommit);
+
+    let instant = start_partitions(table, "delete_partition", &["city=sf"]).unwrap();
+    let result = commit_ok(table, &instant, &[]);
+    assert_eq!(result["num_writes"], 0);
+    assert!(pending(table).is_empty());
+    assert!(rows(&base).is_empty());
+    unsafe { hudi_ffi_free_table(table) };
+}
+
+/// Partition paths that do not fit the operation fail at start, with no
+/// instant created.
+#[test]
+fn test_start_refuses_partition_paths_that_do_not_fit() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = create_table(dir.path(), TableTypeValue::CopyOnWrite);
+    let table = open_table(&base);
+    for (operation, paths, refusal) in [
+        (
+            "upsert",
+            &["city=sf"][..],
+            "cannot start UPSERT: partition paths are for INSERT_OVERWRITE and DELETE_PARTITION",
+        ),
+        ("delete_partition", &[], "names no partitions to delete"),
+        (
+            "insert_overwrite",
+            &["city=sf/.."],
+            "'city=sf/..' is not a partition path",
+        ),
+    ] {
+        assert_eq!(start_partitions(table, operation, paths), None);
+        assert!(last_error().contains(refusal), "{}", last_error());
+    }
+    assert!(pending(table).is_empty());
     unsafe { hudi_ffi_free_table(table) };
 }
 
@@ -698,9 +709,9 @@ fn test_invalid_arguments_fail_with_a_message() {
     let table = open_table(&base);
 
     let merge = c("merge");
-    assert!(unsafe { hudi_ffi_table_start_commit(table, merge.as_ptr()) }.is_null());
+    assert!(unsafe { hudi_ffi_table_start_commit(table, merge.as_ptr(), null()) }.is_null());
     assert!(last_error().contains("unknown write operation type 'merge'"));
-    assert!(unsafe { hudi_ffi_table_start_commit(null_mut(), merge.as_ptr()) }.is_null());
+    assert!(unsafe { hudi_ffi_table_start_commit(null_mut(), merge.as_ptr(), null()) }.is_null());
     assert!(last_error().contains("table is null"));
     assert!(unsafe { hudi_ffi_table_hudi_options(null_mut()) }.is_null());
     assert!(last_error().contains("table is null"));
@@ -709,12 +720,13 @@ fn test_invalid_arguments_fail_with_a_message() {
     };
     assert_eq!(status, HUDI_FFI_ERROR);
     assert!(last_error().contains("options is null"));
-    let status = unsafe { hudi_ffi_commit_options_add_partition_path(null_mut(), merge.as_ptr()) };
+    let status =
+        unsafe { hudi_ffi_start_commit_options_add_partition_path(null_mut(), merge.as_ptr()) };
     assert_eq!(status, HUDI_FFI_ERROR);
     assert!(last_error().contains("options is null"));
-    let options = hudi_ffi_commit_options_new();
-    let status = unsafe { hudi_ffi_commit_options_add_partition_path(options, null()) };
-    unsafe { hudi_ffi_free_commit_options(options) };
+    let options = hudi_ffi_start_commit_options_new();
+    let status = unsafe { hudi_ffi_start_commit_options_add_partition_path(options, null()) };
+    unsafe { hudi_ffi_free_start_commit_options(options) };
     assert_eq!(status, HUDI_FFI_ERROR);
     assert!(last_error().contains("partition_path is null"));
 
@@ -961,6 +973,7 @@ fn test_freeing_null_keeps_the_last_error() {
         hudi_ffi_free_write_handle(null_mut());
         hudi_ffi_free_write_context(null_mut());
         hudi_ffi_free_commit_options(null_mut());
+        hudi_ffi_free_start_commit_options(null_mut());
         hudi_ffi_free_string(null_mut());
         hudi_ffi_free_string_list(null_mut());
         hudi_ffi_free_options(null_mut());
