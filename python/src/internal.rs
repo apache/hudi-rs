@@ -48,7 +48,7 @@ use hudi::error::Result as HudiResult;
 use hudi::file_group::file_slice::FileSlice;
 use hudi::file_group::reader::FileGroupReader;
 use hudi::storage::error::StorageError;
-use hudi::storage::util::join_path_segments;
+use hudi::storage::util::{absolute_base_uri, join_path_segments, parse_uri};
 use hudi::table::CompactionResult;
 use hudi::table::builder::TableBuilder;
 use hudi::table::{QueryType, ReadOptions, Table};
@@ -1444,14 +1444,16 @@ impl HudiTable {
     /// turns off the indexes that live in it.
     ///
     /// Parameters:
-    ///     base_uri (str): Location of the new table.
+    ///     base_uri (str): Location of the new table. A relative local path is resolved against
+    ///         the current directory, folding ``..`` lexically without following symbolic links.
     ///     record_key (Union[str, List[str]]): Record key field(s).
     ///     partition_by (Optional[Union[str, List[str]]]): Partition field(s); unpartitioned if omitted.
     ///     ordering_fields (Optional[Union[str, List[str]]]): Field(s) that pick the winning
     ///         record when a key is written more than once; commit order if omitted.
     ///     table_type (str): ``"cow"``/``"COPY_ON_WRITE"`` or ``"mor"``/``"MERGE_ON_READ"``,
     ///         case-insensitive.
-    ///     table_name (Optional[str]): Defaults to the last path segment of ``base_uri``.
+    ///     table_name (Optional[str]): Defaults to the last path segment of the resolved
+    ///         ``base_uri``.
     ///     table_version (Optional[int]): Table version to write, 8 or 9.
     ///     metadata_table_enabled (Optional[bool]): Metadata table.
     ///     record_index_enabled (Optional[bool]): Record-level index in the metadata table.
@@ -1512,7 +1514,7 @@ impl HudiTable {
                 "invalid table_type '{table_type}': expected 'cow' (COPY_ON_WRITE) or 'mor' (MERGE_ON_READ)"
             ))
         })?;
-        let table_name = table_name.unwrap_or_else(|| last_path_segment(base_uri));
+        let table_name = table_name.unwrap_or_else(|| default_table_name(base_uri));
         let mut builder = Table::create(base_uri)
             .with_table_name(table_name)
             .with_table_type(table_type)
@@ -1923,6 +1925,18 @@ impl OneOrMany {
             OneOrMany::Many(v) => v,
         }
     }
+}
+
+/// The name of the directory `base_uri` resolves to. A local path resolves to a
+/// percent-encoded `file://` URL, so its name is read back from the decoded path.
+fn default_table_name(base_uri: &str) -> String {
+    let resolved = absolute_base_uri(base_uri);
+    parse_uri(&resolved)
+        .ok()
+        .filter(|url| url.scheme() == "file")
+        .and_then(|url| url.to_file_path().ok())
+        .and_then(|path| path.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| last_path_segment(&resolved))
 }
 
 fn last_path_segment(base_uri: &str) -> String {
@@ -2714,9 +2728,10 @@ fn runtime_for_process(slot: &'static AtomicPtr<ProcessRuntime>, pid: u32) -> &'
 mod tests {
     use super::{
         HudiRecordBatchStream, HudiWriteResult, ProcessRuntime, PyErrorClass, RecordBatchBoxStream,
-        StreamReader, conform_batch, has_sub_microsecond, is_unnamed_pandas_index,
-        last_path_segment, next_batch, normalize_batch, pascal_to_screaming_snake, peek_schema,
-        py_error_class, run_on_runtime, runtime_for_process, writable_field, writable_type,
+        StreamReader, conform_batch, default_table_name, has_sub_microsecond,
+        is_unnamed_pandas_index, last_path_segment, next_batch, normalize_batch,
+        pascal_to_screaming_snake, peek_schema, py_error_class, run_on_runtime,
+        runtime_for_process, writable_field, writable_type,
     };
     use arrow::array::{
         Array, ArrayRef, DictionaryArray, Int8Array, Int64Array, LargeListArray, LargeStringArray,
@@ -3145,6 +3160,17 @@ mod tests {
         assert_eq!(last_path_segment("file:///data/trips//"), "trips");
         assert_eq!(last_path_segment("s3://bucket/warehouse/trips"), "trips");
         assert_eq!(last_path_segment("trips"), "trips");
+    }
+
+    #[test]
+    fn default_table_name_reads_the_resolved_directory_name() {
+        assert_eq!(default_table_name("lake/trips"), "trips");
+        // A relative path resolves to a percent-encoded file:// URL.
+        assert_eq!(default_table_name("lake/my trips/"), "my trips");
+        if cfg!(not(windows)) {
+            assert_eq!(default_table_name("file:///lake/my%20trips/"), "my trips");
+        }
+        assert_eq!(default_table_name("s3://bucket/my%20trips"), "my%20trips");
     }
 
     #[test]
