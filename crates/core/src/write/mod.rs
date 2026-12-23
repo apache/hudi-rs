@@ -25,8 +25,9 @@
 //! `await_compaction`. Files staged with [`CreateHandle`], [`MergeHandle`] and [`AppendHandle`]
 //! are committed with `start_commit`, which takes a [`WriteOperationType`] and starts a commit,
 //! a deltacommit on a merge-on-read table, or, for an overwrite or partition delete, a
-//! replacecommit, `commit` and `recommit`, which take
-//! [`CommitOptions`], `rollback` and `pending_commits`. This module holds
+//! replacecommit, `start_commit_with_options`, which also takes [`StartCommitOptions`],
+//! `commit` and `recommit`, which take [`CommitOptions`], `rollback` and `pending_commits`.
+//! This module holds
 //! [`WriteResult`], [`UpsertOptions`], [`CompactionResult`], the [`TableCreateBuilder`] behind
 //! [`Table::create`](crate::table::Table::create), and the lock provider types. Every write
 //! returns a [`WriteResult`].
@@ -70,7 +71,7 @@ pub(crate) use rewrite::{
     dynamic_partition_overwrite_batches, maybe_compact_inline, overwrite_batches, update_filter,
     upsert_batches,
 };
-pub use transaction::CommitOptions;
+pub use transaction::{CommitOptions, StartCommitOptions};
 
 use std::collections::HashMap;
 use std::str::FromStr;
@@ -82,6 +83,7 @@ use crate::file_group::log_file::{BlockMetadataKey, BlockType};
 use crate::metadata::meta_field::MetaField;
 use crate::schema::delete::delete_record_list_avro_schema_json;
 use crate::storage::Storage;
+use crate::storage::error::StorageError;
 use crate::table::partition::PARTITION_METAFIELD_PREFIX;
 use crate::timeline::instant::{Action, Instant};
 use crate::util::concurrency::AbortOnDrop;
@@ -338,7 +340,8 @@ pub(crate) async fn fence_timeline_instant_and(
             &requested.relative_path_with_base(timeline_dir)?,
             requested_bytes,
         )
-        .await?;
+        .await
+        .map_err(instant_conflict)?;
     let inflight_path = inflight.relative_path_with_base(timeline_dir)?;
     // Both are awaited before a failure is reported, so neither put is
     // dropped in flight to land behind a later rollback.
@@ -346,8 +349,17 @@ pub(crate) async fn fence_timeline_instant_and(
         storage.put_file_if_absent(&inflight_path, inflight_bytes),
         beside
     );
-    inflight?;
+    inflight.map_err(instant_conflict)?;
     beside
+}
+
+fn instant_conflict(error: StorageError) -> CoreError {
+    match error {
+        StorageError::AlreadyExists(path, _) => CoreError::WriteConflict(format!(
+            "'{path}' already exists: another writer started the same instant or a failed write left it"
+        )),
+        error => error.into(),
+    }
 }
 
 /// Concurrent file-write tasks per write (optional
@@ -1112,7 +1124,14 @@ pub struct WriteResult {
     /// Number of input keys not previously present. An append looks up no
     /// keys and counts every row.
     pub num_inserts: usize,
-    /// Number of rows deleted.
+    /// Rows removed by this write. Delete operations count the rows they
+    /// remove: copy-on-write rewrites its file groups and counts the removed
+    /// rows, plus any incoming `_hoodie_is_deleted` marker that evicts a stored
+    /// row; merge-on-read writes one tombstone per record key the index locates
+    /// and counts those keys, so the count matches the rows a later scan removes
+    /// while the index is accurate. A filter or key list matching no row makes
+    /// no commit and reports zero. Upserts count their `_hoodie_is_deleted`
+    /// markers on copy-on-write; on merge-on-read they report zero until #1027.
     pub num_deletes: usize,
 }
 
@@ -1184,6 +1203,20 @@ mod tests {
         assert!(
             err.to_string().contains("already exists"),
             "expected instant conflict, got: {err}"
+        );
+    }
+
+    #[test]
+    fn test_instant_conflict_keeps_other_storage_errors() {
+        let err = instant_conflict(StorageError::AlreadyExists("p".to_string(), "e".into()));
+        assert!(
+            matches!(&err, CoreError::WriteConflict(m) if m.starts_with("'p' already exists")),
+            "{err:?}"
+        );
+        let err = instant_conflict(StorageError::InvalidPath("p".to_string()));
+        assert!(
+            matches!(&err, CoreError::Storage(StorageError::InvalidPath(p)) if p == "p"),
+            "{err:?}"
         );
     }
 

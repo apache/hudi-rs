@@ -161,7 +161,15 @@ following Java's write client:
    `INSERT_OVERWRITE_TABLE` and `DELETE_PARTITION` start a replacecommit
    whose requested file is a `HoodieRequestedReplaceMetadata` naming the
    operation, as the overwrite verbs write it, and the other operations a
-   commit on a COW table and a deltacommit on a MOR table. It does
+   commit on a COW table and a deltacommit on a MOR table.
+   `start_commit_with_options` also takes the partition paths an
+   `INSERT_OVERWRITE` or a `DELETE_PARTITION` replaces, recorded as a JSON
+   array under the requested file's `extraMetadata` entry `partitionPaths`,
+   so every commit and recommit of the instant replaces the same ones. Before
+   anything is stored it refuses partition paths for any other operation, a
+   `DELETE_PARTITION` with none, and a partition path with an empty, `.` or
+   `..` segment, an empty one on a partitioned table, or a non-empty one on
+   an unpartitioned table. It does
    not roll back other pending instants, so the caller can start the next
    instant before it commits the current one. If the inflight file cannot be
    stored, the requested file is deleted.
@@ -215,31 +223,37 @@ following Java's write client:
    recorded operation is refused, and so is one a pending rollback targets.
 4. A replacecommit records `partitionToReplaceFileIds`, read under the
    first table lock before the metadata table is touched, from the timeline
-   as it is then: for `INSERT_OVERWRITE` the latest file groups of
-   `options.partition_paths` when given (Java's static overwrite,
+   as it is then: for `INSERT_OVERWRITE` the latest file groups of the
+   recorded partition paths when given (Java's static overwrite,
    `SparkInsertOverwriteCommitActionExecutor#getPartitionToReplacedFileIds`),
    so an overwrite with no statuses still replaces them and a status in
    another partition stays a plain insert, and otherwise of the partitions
    the statuses write; for `INSERT_OVERWRITE_TABLE` those of every
    partition the table lists, from the metadata table when it is enabled
    and from storage otherwise (`FSUtils#getAllPartitionPaths`); and for
-   `DELETE_PARTITION` those of `options.partition_paths`
+   `DELETE_PARTITION` those of the recorded partition paths
    (`SparkDeletePartitionCommitActionExecutor`). Only the named partitions
    are listed, except for `INSERT_OVERWRITE_TABLE`. Every such partition
-   keeps an entry when it has no file group, as in Java. Before any side
-   effect it refuses a status merged from a base file (an overwrite writes
-   only new file groups), any status of a `DELETE_PARTITION`, a
-   `DELETE_PARTITION` with no partition paths, partition paths for any
-   other operation, and a partition path with an empty, `.` or `..`
-   segment, an empty one on a partitioned table, or a non-empty one on an
-   unpartitioned table. Under the second lock it refuses the commit when a
-   commit, deltacommit or replacecommit that completed after the instant
-   was requested wrote or replaced a file group it replaces
+   keeps an entry when it has no file group, as in Java. On a copy-on-write
+   table, a file group that a commit completed after the instant was
+   requested created (its write stat's `prevCommit` is `null`, or that
+   commit itself with no `prevBaseFile` when it merged into the group again)
+   is left out:
+   the overwrite did not read it, and it survives, as when Java lists the
+   partition before that commit completes. A replacecommit's new file
+   groups, the output of another overwrite or a clustering, stay in and
+   conflict. Before any side effect it
+   refuses a status merged from a base file (an overwrite writes only new
+   file groups), any status of a `DELETE_PARTITION`, and a
+   `DELETE_PARTITION` whose requested file records no partition paths,
+   including an empty or unreadable one another writer stored.
+   Under the second lock it refuses the commit when a commit, deltacommit or
+   replacecommit that completed after the instant was requested wrote or
+   replaced a file group it replaces
    (`SimpleConcurrentFileWritesConflictResolutionStrategy`, with compactions
-   left out on a merge-on-read table). A file group such a commit created in
-   a replaced partition before the first lock is among the replaced ones, so
-   that commit conflicts, which is stricter than Java; one created between
-   the two locks is not, and survives the overwrite, as in Java. Replaced
+   left out on a merge-on-read table), whether that commit was requested
+   before or after it. A file group created between the two locks is not
+   among the replaced ones either, and survives. Replaced
    files stay listed in the metadata table's `files` partition until clean,
    as with the overwrite verbs.
 
