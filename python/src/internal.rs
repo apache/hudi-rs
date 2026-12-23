@@ -2552,7 +2552,8 @@ impl HudiTimeline {
     ///
     /// Returns:
     ///     str: The contents as a JSON string, or an empty string when the file is
-    ///     empty, as it is for most requested and inflight instants.
+    ///     empty: the requested file of a ``commit`` or ``deltacommit``, and the
+    ///     inflight file of a table service such as a compaction, clustering or clean.
     pub fn get_instant_metadata_in_json(
         &self,
         instant: &HudiInstant,

@@ -1146,7 +1146,8 @@ class HudiTimeline:
 
         Returns:
             str: The contents as a JSON string, or an empty string when the file is
-            empty, as it is for most requested and inflight instants.
+            empty: the requested file of a ``commit`` or ``deltacommit``, and the
+            inflight file of a table service such as a compaction, clustering or clean.
         """
         ...
     def get_latest_commit_time(self) -> str:
