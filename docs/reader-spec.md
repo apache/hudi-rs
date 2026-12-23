@@ -46,12 +46,13 @@ Per-slice reads — reading a single `FileSlice` the caller already selected (ty
 
 ## 2. `ReadOptions`
 
-`ReadOptions` (Rust) / `HudiReadOptions` (Python) is the single config object accepted by every reader API. The struct stores three fields — `filters`, `projection`, and `hudi_options`. Convenience builders (`with_query_type`, `with_as_of_timestamp`, `with_start_timestamp`, `with_end_timestamp`, `with_batch_size`) translate into `hudi_options` under the matching `HudiReadConfig` key, so `hudi_options` is the single source of truth for per-read Hudi configs. Typed accessors (`query_type()`, `as_of_timestamp()`, `start_timestamp()`, `end_timestamp()`, `batch_size()`) read back from the bag.
+`ReadOptions` (Rust) / `HudiReadOptions` (Python) is the single config object accepted by every reader API. The struct stores four fields: `filters`, `projection`, `as_of_version` and `hudi_options`. Convenience builders (`with_query_type`, `with_as_of_timestamp`, `with_start_timestamp`, `with_end_timestamp`, `with_batch_size`) translate into `hudi_options` under the matching `HudiReadConfig` key, so `hudi_options` is the single source of truth for per-read Hudi configs. Typed accessors (`query_type()`, `as_of_timestamp()`, `start_timestamp()`, `end_timestamp()`, `batch_size()`) read back from the bag.
 
 | Stored field   | Type                          | Default | Notes                                              |
 |----------------|-------------------------------|---------|----------------------------------------------------|
 | `filters`      | `Vec<(field, op, value)>`     | empty   | pruning + row-level mask                           |
 | `projection`   | `Option<Vec<String>>`         | None    | all columns when None                              |
+| `as_of_version` | `Option<usize>`              | None    | snapshot version, see `with_as_of_version`         |
 | `hudi_options` | `HashMap<String, String>`     | empty   | per-read `hoodie.*` overrides                      |
 
 | Convenience builder        | Stored under `hudi_options` key                | Default at use time                       |
@@ -64,7 +65,7 @@ Per-slice reads — reading a single `FileSlice` the caller already selected (ty
 
 `with_batch_size` scope: it sizes the batches of a slice that has **no log files**, which is read straight from the base file. A slice **with** log files is merged. The merge by record key sizes its own chunks (`MERGE_CHUNK_ROWS`, 1024) so that one chunk of merging is a bounded amount of synchronous work; `hoodie.read.stream.batch_size` has no effect there. A merge that settles on the vectorized position-based merge reads the base in `hoodie.read.stream.batch_size` rows, never fewer than 1024, and puts the log rows that replace base rows at the end of each base batch, so the batch size also decides where those rows land. An eager read passes the batch size to the merge the same way, so it returns the rows in the order a streaming read with the same options emits them.
 
-Timestamp resolution: all five public entry points — `read`, `read_stream`, `get_file_slices`, `get_file_slices_stream`, and `create_file_group_reader_with_options` — go through a single `prepare_reader_options` step that (1) strips timestamps irrelevant to the query type (snapshot discards `start/end_timestamp`; incremental discards `as_of_timestamp`) and (2) resolves the remaining timestamps into the `EndTimestamp` / `StartTimestamp` that `FileGroupReader` needs for log-scan bounds and commit-time filtering. Callers may set all three for convenience; only the applicable ones take effect.
+Timestamp resolution: all five public entry points (`read`, `read_stream`, `get_file_slices`, `get_file_slices_stream` and `create_file_group_reader_with_options`) go through a single `prepare_reader_options` step that (1) strips timestamps irrelevant to the query type (snapshot discards `start/end_timestamp`; incremental discards `as_of_timestamp` and `as_of_version`), (2) resolves `as_of_version` to an `as_of_timestamp` (the latest requested time among the versions up to it, which on layout 1 is the version's own requested time, plus the version itself, so slice planning treats exactly the commits up to it as completed), an error when both are set, the version does not exist or is not numbered, or the table has archived commits, and (3) resolves the remaining timestamps into the `EndTimestamp` / `StartTimestamp` that `FileGroupReader` needs for log-scan bounds and commit-time filtering. Callers may set all three for convenience; only the applicable ones take effect.
 
 Which knobs each API consumes:
 
@@ -82,7 +83,7 @@ Notes:
 - An incremental query errors with `Unsupported` on a table with `hoodie.populate.meta.fields=false`, as in Spark, since `_hoodie_commit_time` is the only record of which rows a commit changed.
 - The `hudi_options` bag is a per-read override layer — set arbitrary `hoodie.read.*` configs (e.g. `hoodie.read.use.read_optimized.mode = true`) for this single read. Each read config declares a scope. A `ReadOnly` one — `hoodie.read.query.type` and the as-of/start/end timestamps — selects *which* read to perform, so it flows exclusively through `ReadOptions` and is dropped when set on the table. A `TableOrRead` one describes *how* to read, so it may be set on the table and overridden here. The full list is in the [README](../README.md#read-configs).
 - Per-slice reads are exposed only by `FileGroupReader`. The `Table` type owns logical reads (snapshot, incremental); per-slice reads are physical and belong at the file-group layer. To read one slice with table-level configs, build a `FileGroupReader` via `Table::create_file_group_reader_with_options` and call its per-slice methods. The method resolves timestamps automatically (e.g. `AsOfTimestamp` → `EndTimestamp`), so callers can pass the same `ReadOptions` used for `get_file_slices`.
-- For parallel reads, call `get_file_slices(...)` and bucket the result with `hudi::util::collection::split_into_chunks`, or consume `get_file_slices_stream(...)` directly as unordered partition plans become available. Storage-backed snapshots list root directories once, exclude metadata directories, and recursively stream the remaining subtrees (paginated by cloud backends). Discovery retains the root-directory list and unique emitted partition paths for exact-once emission. In-flight partition listings remain bounded. Discovery visits every object in the data subtrees, so planning cost follows file count. Metadata-enabled plans and the incremental touched-file-group lookup are materialized eagerly.
+- For parallel reads, call `get_file_slices(...)` and bucket the result with `hudi::util::collection::split_into_chunks`, or consume `get_file_slices_stream(...)` directly as unordered partition plans become available. Storage-backed snapshots list root directories once, exclude metadata directories, and recursively stream the remaining subtrees (paginated by cloud backends). Discovery retains the root-directory list and unique emitted partition paths for exact-once emission. In-flight partition listings remain bounded. Discovery visits every object in the data subtrees, so planning cost follows file count. Metadata-enabled plans, plans as of a version and the incremental touched-file-group lookup are materialized eagerly.
 
 Timestamp formats are documented in [§6](#timestamps).
 
@@ -96,6 +97,8 @@ A filter is a `(field, operator, value)` tuple of strings.
 | `IN` `NOT IN`                       | ≥1          |
 
 For `IN` / `NOT IN`, the value string is split on unescaped commas and trimmed: `("city", "IN", "sf,la,nyc")`. `\,` is a literal comma and `\\` is a literal backslash, so values that contain commas survive: `("name", "IN", "Smith\\, John,Jane")` parses to `["Smith, John", "Jane"]`.
+
+To match `IN` / `NOT IN` values exactly, with no splitting or trimming, pass them as a list: in Python `("id", "IN", [" a", "c,d"])`, in Rust a `Filter` built with `Filter::new` or `col("id").in_list([...])`.
 
 `with_filters` parses and cardinality-validates upfront; an unrecognized operator or empty `IN` / `NOT IN` value list errors at the builder rather than at read time.
 
@@ -127,6 +130,7 @@ All public symbols are re-exported from the `hudi` crate.
 | `get_schema_in_avro_str()` / `get_schema_in_avro_str_with_meta_fields()`   | `Result<String>`                                     |
 | `get_partition_schema()`                                                   | `Result<Schema>`                                     |
 | `get_timeline()`                                                           | `&Timeline`                                          |
+| `get_history(Option<usize>)`                                               | `Result<Vec<HistoryEntry>>`, completed commits newest first with their versions |
 | `get_file_slices(&ReadOptions)`                                            | `Result<Vec<FileSlice>>` (dispatches on `query_type`) |
 | `get_file_slices_stream(&ReadOptions)`                                     | `Result<BoxStream<'static, Result<FileSlice>>>` (unordered; dispatches on `query_type`) |
 | `create_file_group_reader_with_options(read_options, extra_storage_overrides)` | `Result<FileGroupReader>`                            |
@@ -264,6 +268,7 @@ table = (
 | `get_schema()` / `get_schema_with_meta_fields()` / `get_partition_schema()`                        | `pyarrow.Schema`                         |
 | `get_schema_in_avro_str()` / `get_schema_in_avro_str_with_meta_fields()`                           | `str`                                    |
 | `get_timeline()`                                                                                   | `HudiTimeline`                           |
+| `get_history(limit=None)`                                                                          | `List[Dict[str, Any]]`, completed commits newest first with their versions |
 | `get_file_slices(options=None)`                                                                    | `List[HudiFileSlice]` (dispatches on `options.query_type`) |
 | `create_file_group_reader_with_options(read_options=None, extra_storage_overrides=None)` | `HudiFileGroupReader`                    |
 | `read(options=None)`                                                                               | `List[pyarrow.RecordBatch]` (dispatches on `query_type`) |

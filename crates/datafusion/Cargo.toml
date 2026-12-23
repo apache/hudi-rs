@@ -23,7 +23,7 @@ license.workspace = true
 rust-version.workspace = true
 keywords.workspace = true
 readme.workspace = true
-description.workspace = true
+description = "Apache DataFusion table provider that reads Apache Hudi tables, built on hudi-rs."
 homepage.workspace = true
 repository.workspace = true
 

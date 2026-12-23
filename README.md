@@ -23,7 +23,9 @@
   </a>
 </p>
 <p align="center">
-  The native Rust implementation for Apache Hudi, with C++ & Python API bindings.
+  The native Rust implementation of Apache Hudi, with Python and C++ bindings.
+  Reads and writes Apache Hudi tables from Python and Rust without a JVM: upserts, deletes,
+  time travel and incremental reads, readable by Spark, and by DuckDB through Arrow.
   <br>
   <br>
   <a href="https://github.com/apache/hudi-rs/actions/workflows/ci.yml">
@@ -197,6 +199,7 @@ under [Documentation](#documentation).
 
 - Quick start: the [Python and Rust quick start guide](https://hudi.apache.org/docs/python-rust-quick-start-guide)
   on the Hudi website, and the shorter [quick start above](https://github.com/apache/hudi-rs#quick-start).
+- Python user guide, one page per task (create, write, merge by key, update and delete): [`docs/python`](https://github.com/apache/hudi-rs/blob/main/docs/python/README.md).
 - Rust API reference: [docs.rs/hudi](https://docs.rs/hudi) (the `hudi` crate re-exports
   [`hudi-core`](https://docs.rs/hudi-core) and, with the `datafusion` feature,
   [`hudi-datafusion`](https://docs.rs/hudi-datafusion)).
@@ -305,7 +308,22 @@ batches = hudi_table.read(
     HudiReadOptions(filters=[("city", "=", "san_francisco")])
     .with_as_of_timestamp("20241231123456789")
 )
+
+# Each completed commit, newest first, with its version and row counts.
+for entry in hudi_table.get_history(limit=5):
+    print(entry["version"], entry["requested_time"], entry["operation_type"], entry["num_writes"])
+
+# The table after its first commit.
+first = hudi_table.read(HudiReadOptions().with_as_of_version(0))
 ```
+
+A version counts the table's completed commits from 0, compactions and clustering included.
+From table version 8 commits are numbered in the order they completed, so a version keeps its
+number and its rows until the table is restored, its latest commit is rolled back, or it is
+archived. Table version 6 records no completion times, so its commits are numbered in requested
+order, and commits requested after a still-pending one get no version until it completes. A
+table whose old commits were archived (by default once it has more than 30) cannot count them,
+and is read as of a timestamp instead.
 
 #### Rust
 
@@ -728,20 +746,21 @@ Hudi-rs provides APIs to support integration with query engines. The sections be
 
 Create a Hudi table instance using its constructor or the `TableBuilder` API.
 
-All read APIs accept a `ReadOptions` (Rust) / `HudiReadOptions` (Python) value. It stores three fields — `filters`, `projection`, and `hudi_options` — and exposes chainable `with_*` builders for the rest. The available knobs:
+All read APIs accept a `ReadOptions` (Rust) / `HudiReadOptions` (Python) value. It stores four fields (`filters`, `projection`, `as_of_version` and `hudi_options`) and exposes chainable `with_*` builders for the rest. The available knobs:
 
 - `query_type` (`with_query_type`) — `Snapshot` (default) or `Incremental`. Drives dispatch in `read`, `read_stream`, `get_file_slices`, and `get_file_slices_stream`.
 - `filters` — column filters as `(field, op, value)` tuples. The field can be any column (partition or data). Used for partition pruning, file-level stats pruning (copy-on-write and read-optimized reads), file-group selection through the record-level index for `=`/`IN` filters on the record key (latest snapshot, not read-optimized), predicate pushdown into the parquet reader, and row-level filtering.
 - `projection` — columns to return. Streaming pushes the projection down to the parquet reader; eager reads project after merging.
 - `batch_size` (`with_batch_size`) — rows per batch (streaming only; eager reads return one batch per file slice).
 - `as_of_timestamp` (`with_as_of_timestamp`) — snapshot/time-travel timestamp (defaults to latest commit).
+- `as_of_version` (`with_as_of_version`): the snapshot/time-travel version, the table after its `n`-th completed commit, numbered as `get_history` numbers them.
 - `start_timestamp` / `end_timestamp` (`with_start_timestamp` / `with_end_timestamp`) — incremental range, bounding completion times on table version 8 and later (defaults to the beginning of the timeline…everything committed so far).
 - `hudi_options` — Hudi configs for this read (e.g. `hoodie.read.use.read_optimized.mode`). A config that selects *which* read to perform — `hoodie.read.query.type` and the as-of/start/end timestamps — is per-read only and is dropped when set on the table. The rest describe *how* to read: set them on the table and override them here. See [Read configs](#read-configs).
 
 | Stage           | API                                                              | Description                                                                                              |
 |-----------------|------------------------------------------------------------------|----------------------------------------------------------------------------------------------------------|
 | Query planning  | `get_file_slices(options)`                                       | Get the file slices the read targets, dispatched on `options.query_type`. To bucket for parallel reads, call `hudi::util::collection::split_into_chunks` on the result. |
-|                 | `get_file_slices_stream(options)` (Rust)                         | Stream targeted file slices as partition planning completes. Global order is unspecified. Storage-backed snapshots list root directories once, exclude metadata directories, and recursively stream the remaining subtrees with bounded in-flight partition listings. Discovery retains the root-directory list and unique emitted partition paths. Discovery visits every object in the data subtrees, so planning cost follows file count. Metadata-enabled plans and the incremental touched-file-group lookup are materialized eagerly. |
+|                 | `get_file_slices_stream(options)` (Rust)                         | Stream targeted file slices as partition planning completes. Global order is unspecified. Storage-backed snapshots list root directories once, exclude metadata directories, and recursively stream the remaining subtrees with bounded in-flight partition listings. Discovery retains the root-directory list and unique emitted partition paths. Discovery visits every object in the data subtrees, so planning cost follows file count. Metadata-enabled plans, plans as of a version and the incremental touched-file-group lookup are materialized eagerly. |
 |                 | `compute_table_stats(options)`                                   | Estimated `(num_rows, byte_size)` for scan planning, derived from the metadata table. Snapshot only. Returns `None` for incremental queries, and whenever the estimate cannot be computed (no metadata table, non-Parquet base files, footer sampling failure). |
 | Query execution | `create_file_group_reader_with_options(read_options, extra_storage_overrides)` | Create a file group reader with the table's configs. In Python both args are optional; in Rust `read_options` is an `Option` and `extra_storage_overrides` takes a (possibly empty) iterator. Timestamps are resolved automatically (e.g. `AsOfTimestamp` → `EndTimestamp`), so callers can pass the same options used for `get_file_slices`. |
 |                 | `read(options)` / `read_stream(options)`                         | Record-read APIs. Dispatch on `options.query_type`. `read_stream` errors on `Incremental` for now. Per-slice streaming lives on `FileGroupReader`. |
@@ -921,7 +940,7 @@ async fn main() -> Result<()> {
 | `cpp`               | The C++ binding (`cxx`)                                                     |
 | `crates/test`       | Shared test fixtures                                                        |
 | `benchmark`         | Benchmark harnesses                                                         |
-| `docs`              | Reader spec and writer design                                               |
+| `docs`              | Reader spec, writer design and spec, Python user guide                      |
 
 ## Contributing
 
