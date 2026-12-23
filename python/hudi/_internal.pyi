@@ -20,6 +20,8 @@ Resources:
 
 - Quick start: https://hudi.apache.org/docs/python-rust-quick-start-guide, and the shorter
   README quick start at https://github.com/apache/hudi-rs#quick-start.
+- Python user guide, one page per task:
+  https://github.com/apache/hudi-rs/blob/main/docs/python/README.md.
 - Python API reference: the docstrings in this file.
 - Rust API reference: https://docs.rs/hudi (also https://docs.rs/hudi-core and
   https://docs.rs/hudi-datafusion).
