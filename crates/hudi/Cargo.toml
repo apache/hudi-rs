@@ -60,4 +60,7 @@ tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 [package.metadata.docs.rs]
-features = ["datafusion"]
+# Documented without `spill-rocksdb`, which gates no public item; building the
+# bundled RocksDB alongside Lance runs docs.rs out of memory.
+no-default-features = true
+features = ["datafusion", "lance"]
