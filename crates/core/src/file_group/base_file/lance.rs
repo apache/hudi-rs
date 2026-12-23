@@ -34,13 +34,17 @@ use lance_file::LanceEncodingsIo;
 use lance_file::reader::{CachedFileMetadata, FileReader, FileReaderOptions, ReaderProjection};
 use lance_file::versions::reader_projection_from_column_names;
 use lance_io::ReadBatchParams;
-use lance_io::object_store::{ObjectStore as LanceObjectStore, ObjectStoreRegistry};
+use lance_io::object_store::{
+    DEFAULT_CLOUD_IO_PARALLELISM, DEFAULT_DOWNLOAD_RETRY_COUNT, DEFAULT_LOCAL_IO_PARALLELISM,
+    ObjectStore as LanceObjectStore,
+};
 use lance_io::scheduler::{FileScheduler, ScanScheduler, SchedulerConfig};
 use lance_io::utils::CachedFileSize;
 use object_store::ObjectStoreExt;
 use object_store::path::Path as ObjPath;
 use object_store_lance::path::Path as LancePath;
 use tokio::sync::OnceCell;
+use url::Url;
 
 use super::lance_object_store::LanceObjectStoreAdapter;
 use super::reader::{BaseFileReadOptions, BaseFileReader, BaseFileStream};
@@ -79,40 +83,41 @@ impl LanceBaseFileReader {
         let scheduler = self
             .scheduler
             .get_or_try_init(|| async {
-                let storage_accessor = Arc::new(
-                    lance_io::object_store::StorageOptionsAccessor::with_static_options(
-                        (*self.storage.options).clone(),
-                    ),
-                );
-                // `ObjectStoreParams::object_store` is marked deprecated in lance-io
-                // in favor of implementing `ObjectStoreProvider`. We still set
-                // it here so Lance reuses the ObjectStore we already built (with
-                // hudi-rs's storage options applied) and skips re-resolving
-                // credentials. `storage_options_accessor` itself is current API.
-                #[allow(deprecated)]
-                let params = lance_io::object_store::ObjectStoreParams {
-                    object_store: Some((
+                let (lance_uri, io_parallelism) = if self.storage.base_url.scheme() == "file" {
+                    ("file:///", DEFAULT_LOCAL_IO_PARALLELISM)
+                } else {
+                    ("memory:///", DEFAULT_CLOUD_IO_PARALLELISM)
+                };
+                let lance_url = Url::parse(lance_uri).map_err(StorageError::UrlParseError)?;
+                // `LanceObjectStore::try_new` always looks up the URL's scheme
+                // in Lance's global default registry and validates Lance-only
+                // `storage_options`. Pass a built-in scheme (`file:///` for
+                // local, `memory:///` for remote) with `None` options so Lance
+                // neither logs warnings on unknown schemes nor runs cloud
+                // provider validation if another crate enables `lance-io` cloud
+                // features, while still choosing local (4 KiB) vs remote
+                // (64 KiB) block sizes.
+                let lance_store = Arc::new(
+                    LanceObjectStore::try_new(
                         Arc::new(LanceObjectStoreAdapter::new(
                             self.storage.object_store.clone(),
                         )),
-                        (*self.storage.base_url).clone(),
-                    )),
-                    storage_options_accessor: Some(storage_accessor),
-                    ..Default::default()
-                };
-
-                let (lance_store, _root_path) = LanceObjectStore::from_uri_and_params(
-                    Arc::new(ObjectStoreRegistry::default()),
-                    self.storage.base_url.as_str(),
-                    &params,
-                )
-                .await
-                .map_err(|e| {
-                    StorageError::Creation(format!(
-                        "Failed to create Lance object store for {}: {e}",
-                        self.storage.base_url
-                    ))
-                })?;
+                        lance_url,
+                        None,
+                        None,
+                        false,
+                        false,
+                        io_parallelism,
+                        DEFAULT_DOWNLOAD_RETRY_COUNT,
+                        None,
+                    )
+                    .map_err(|e| {
+                        StorageError::Creation(format!(
+                            "Failed to create Lance object store for {}: {e}",
+                            self.storage.base_url
+                        ))
+                    })?,
+                );
 
                 let scheduler_config = SchedulerConfig::max_bandwidth(&lance_store);
                 Ok::<_, StorageError>(ScanScheduler::new(lance_store, scheduler_config))
@@ -482,7 +487,6 @@ mod tests {
     use hudi_test::SampleTable;
     use std::io::Write;
     use tempfile::TempDir;
-    use url::Url;
 
     #[test]
     fn restores_null_structs_only_under_a_blob_column() {
@@ -566,37 +570,59 @@ mod tests {
             .to_string()
     }
 
+    /// Reading a Lance base file must flow through the caller-supplied object
+    /// store and match disk across built-in, cloud, HTTP(S), and custom URL
+    /// schemes without consulting Lance's cloud store registry.
     #[tokio::test]
-    async fn test_lance_reader_reads_data_through_a_non_local_store() {
-        // Lance reads a file:// URL straight from disk and uses the given store
-        // only for size lookups, so only a non-local store carries the data reads.
+    async fn test_lance_reader_reads_through_provided_store_across_schemes() {
         let file_name = lance_base_file_name();
         let table_path = SampleTable::V9LanceNonpartitioned.path_to_cow();
         let bytes = std::fs::read(std::path::Path::new(&table_path).join(&file_name)).unwrap();
+        let from_disk = LanceBaseFileReader::new(lance_test_storage())
+            .read_data(&file_name, BaseFileReadOptions::new())
+            .await
+            .unwrap();
+        assert!(from_disk.num_rows() > 0);
+
         let memory = object_store::memory::InMemory::new();
         memory
             .put(&ObjPath::from(format!("table/{file_name}")), bytes.into())
             .await
             .unwrap();
-        let (store, counts) = CountingObjectStore::new(Arc::new(memory));
-        let storage = Storage::new_with_object_store(
-            Url::parse("memory:///table/").unwrap(),
-            store,
-            Arc::new(HudiConfigs::empty()),
-        );
+        let memory: Arc<dyn object_store::ObjectStore> = Arc::new(memory);
 
-        let from_memory = LanceBaseFileReader::new(storage)
-            .read_data(&file_name, BaseFileReadOptions::new())
-            .await
-            .unwrap();
-        let from_disk = LanceBaseFileReader::new(lance_test_storage())
-            .read_data(&file_name, BaseFileReadOptions::new())
-            .await
-            .unwrap();
+        let base_urls = [
+            "memory:///table/",
+            "s3a://bucket/table/",
+            "s3://bucket/table/",
+            "gs://bucket/table/",
+            "az://container/table/",
+            "azure://container/table/",
+            "abfs://container/table/",
+            "abfss://container@account.dfs.core.windows.net/table/",
+            "adl://container/table/",
+            "http://example.com/table/",
+            "https://example.com/table/",
+            "testfs://host/table/",
+        ];
 
-        assert!(from_memory.num_rows() > 0);
-        assert_eq!(from_memory, from_disk);
-        assert!(counts.gets() > 0);
+        for base_url in base_urls {
+            let (store, counts) = CountingObjectStore::new(memory.clone());
+            let storage = Storage::new_with_object_store(
+                Url::parse(base_url).unwrap(),
+                store,
+                Arc::new(HudiConfigs::empty()),
+            );
+            let batch = LanceBaseFileReader::new(storage)
+                .read_data(&file_name, BaseFileReadOptions::new())
+                .await
+                .unwrap_or_else(|e| panic!("failed to read Lance file under {base_url}: {e}"));
+            assert_eq!(batch, from_disk, "batch mismatch for {base_url}");
+            assert!(
+                counts.gets() > 0,
+                "expected reads under {base_url} to flow through the provided object store"
+            );
+        }
     }
 
     #[tokio::test]
