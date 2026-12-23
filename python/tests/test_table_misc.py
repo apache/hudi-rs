@@ -289,7 +289,9 @@ def test_timeline_get_instants_lists_pending_writes_in_latest_state(
     completed = timeline.get_instants(actions=[write_action], states=["completed"])
     assert [i.state for i in completed] == ["", "", ""]
     assert all(i.requested_time < pending[0].requested_time for i in completed)
-    # Table version 6 records no completion times; a pending instant has none.
+    # No pending instant has a completion time, and on table version 6 no
+    # instant does: Java takes one there from the file's modification time,
+    # which is not mirrored yet.
     assert [i.completion_time for i in pending] == [None, None, None]
     has_completion_time = table_name.startswith("v9")
     assert all(

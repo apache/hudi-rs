@@ -1646,6 +1646,26 @@ mod tests {
             .collect()
     }
 
+    /// The completion time Java's `HoodieInstant.getCompletionTime()` gives each
+    /// instant a pending-writes fixture lists, as `(instant time, completion
+    /// time)`; the fourth column of `file`, empty when Java gives none.
+    fn java_completion_times(
+        table: &SampleTable,
+        format: hudi_test::TableFormat,
+        file: &str,
+    ) -> Vec<(String, Option<String>)> {
+        let dir = table.gold_timeline_dir(format);
+        std::fs::read_to_string(Path::new(&dir).join(file))
+            .unwrap()
+            .lines()
+            .map(|line| {
+                let fields: Vec<&str> = line.split('\t').collect();
+                let completion = Some(fields[3]).filter(|time| !time.is_empty());
+                (fields[0].to_string(), completion.map(str::to_string))
+            })
+            .collect()
+    }
+
     /// `value` without its null object fields and write-stat `runtimeStats`,
     /// at every depth.
     fn comparable_to_java(value: Value) -> Value {
@@ -1713,6 +1733,10 @@ mod tests {
     /// and an insert_overwrite left inflight as a replace commit. The metadata
     /// table, whose writes all completed, lists as Java lists it too. Their
     /// files are read in `test_get_instant_metadata_in_json_reads_every_file_as_java_does`.
+    ///
+    /// On layout 2 each instant's completion time is the one Java gives it.
+    /// Layout 1 is not a parity check: its file names carry no completion time
+    /// and hudi-rs gives none, while Java gives the file's modification time.
     #[tokio::test]
     async fn test_get_instants_lists_pending_writes_as_java_does() {
         use hudi_test::TableFormat;
@@ -1743,49 +1767,20 @@ mod tests {
                     java_instants(&table, format, gold),
                     "{table:?} {gold}"
                 );
+                let completion: Vec<_> = listed
+                    .iter()
+                    .map(|i| (i.requested_time.clone(), i.completion_time.clone()))
+                    .collect();
+                let java = java_completion_times(&table, format, gold);
+                if matches!(table, SampleTable::V6PendingWrites) {
+                    // Java gives every layout-1 instant, pending ones too, its
+                    // file's modification time; hudi-rs does not mirror it yet.
+                    assert!(java.iter().all(|(_, time)| time.is_some()), "{gold}");
+                    assert!(completion.iter().all(|(_, time)| time.is_none()), "{gold}");
+                } else {
+                    assert_eq!(completion, java, "{table:?} {gold}");
+                }
             }
-
-            // Layout 2 names a completed file `{requested}_{completion}.{action}`;
-            // a pending instant, and every instant on layout 1, has no completion time.
-            let java_completion: HashMap<String, String> = std::fs::read_to_string(
-                Path::new(&table.gold_timeline_dir(format)).join("files.jsonl"),
-            )
-            .unwrap()
-            .lines()
-            .filter_map(|line| {
-                let java: Value = serde_json::from_str(line).unwrap();
-                let (requested, rest) = java["file"].as_str()?.split_once('_')?;
-                let (completion, _) = rest.split_once('.')?;
-                Some((requested.to_string(), completion.to_string()))
-            })
-            .collect();
-            let listed = create_test_timeline(base_url.clone())
-                .await
-                .get_instants(&[], &[], false)
-                .await
-                .unwrap();
-            let completion: Vec<_> = listed
-                .iter()
-                .map(|i| (i.requested_time.clone(), i.completion_time.clone()))
-                .collect();
-            let expected: Vec<_> = listed
-                .iter()
-                .map(|i| {
-                    let time = java_completion.get(&i.requested_time).cloned();
-                    (i.requested_time.clone(), time)
-                })
-                .collect();
-            assert_eq!(completion, expected, "{table:?}");
-            let completed = listed
-                .iter()
-                .filter(|i| i.state == State::Completed)
-                .count();
-            let expected_with_time = if matches!(table, SampleTable::V6PendingWrites) {
-                0
-            } else {
-                completed
-            };
-            assert_eq!(java_completion.len(), expected_with_time, "{table:?}");
 
             let timeline = create_test_timeline(base_url).await;
             let pending = timeline
