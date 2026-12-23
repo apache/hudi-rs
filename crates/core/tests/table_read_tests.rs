@@ -4192,6 +4192,15 @@ mod schema_on_read_evolution {
                     .await,
                 "metadata table files partition",
             );
+            // A reader the table hands out reads the same files by name. A fresh
+            // table, as no plan has checked the schema history on it yet.
+            assert_rename_refused(
+                Table::new(base_url.path())
+                    .await?
+                    .create_file_group_reader_with_options(None, std::iter::empty::<(&str, &str)>())
+                    .await,
+                "file group reader",
+            );
         }
         Ok(())
     }
