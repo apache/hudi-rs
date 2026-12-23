@@ -27,7 +27,7 @@
 //   printf 'hoodie.write.table.version=6\nhoodie.write.auto.upgrade=false\n%s\n%s\n' \
 //     hoodie.metadata.enable=false hoodie.compact.inline.max.delta.commits=1 \
 //     > conf/hudi-defaults.conf
-//   HUDI_CONF_DIR=conf SVC_ROOT=<output dir> SVC_VER=6 spark-shell \
+//   HUDI_CONF_DIR=conf SVC_ROOT=<output dir>/v6 SVC_VER=6 spark-shell \
 //     --jars hudi-spark3.5-bundle_2.12-1.1.1.jar \
 //     --conf spark.serializer=org.apache.spark.serializer.KryoSerializer \
 //     --conf spark.sql.extensions=org.apache.spark.sql.hudi.HoodieSparkSessionExtension \
@@ -41,9 +41,12 @@
 //   a clustering (completed), deltacommits 12-13, a compaction (scheduled only),
 //   deltacommits 14-15, a clustering (scheduled only); cleans run after commits.
 //
-// gold_timeline/ is read back with Hudi's Java timeline: instants.tsv from
+// After the table is written, the script reads it back with Hudi's Java
+// timeline into SVC_ROOT/gold_timeline/: instants.tsv from
 // HoodieTableMetaClient.getActiveTimeline().getInstants(), and files.jsonl from
 // each timeline file, its first Avro record rendered by GenericData.toString.
+// The fixture zip holds the table and gold_timeline/, without the .crc files
+// and the empty .hoodie/.aux and .hoodie/.temp folders.
 
 import org.apache.spark.sql.SaveMode
 import spark.implicits._
@@ -53,6 +56,9 @@ import org.apache.hudi.config.HoodieWriteConfig
 import org.apache.hudi.common.table.HoodieTableMetaClient
 import org.apache.hudi.hadoop.fs.HadoopFSUtils
 import org.apache.spark.api.java.JavaSparkContext
+import org.apache.avro.file.{DataFileReader, SeekableByteArrayInput}
+import org.apache.avro.generic.{GenericDatumReader, GenericRecord}
+import scala.collection.JavaConverters._
 
 val root = sys.env("SVC_ROOT")
 val ver = sys.env("SVC_VER")
@@ -122,4 +128,51 @@ write(12, "upsert", base); write(13, "insert", Seq("i", "j"))
 step("pending compaction") { spark.sql(s"call run_compaction(op => 'schedule', path => '$path')").collect().toSeq }
 write(14, "insert", Seq("k", "l")); write(15, "insert", Seq("m", "n"))
 step("pending clustering") { spark.sql(s"call run_clustering(path => '$path', op => 'schedule')").collect().toSeq }
+
+// A JSON string literal escaped as Python's json.dumps escapes it, which is
+// how files.jsonl was first written.
+def jsonString(s: String): String = {
+  val out = new StringBuilder("\"")
+  s.foreach {
+    case '"' => out.append("\\\"")
+    case '\\' => out.append("\\\\")
+    case '\n' => out.append("\\n")
+    case '\r' => out.append("\\r")
+    case '\t' => out.append("\\t")
+    case '\b' => out.append("\\b")
+    case '\f' => out.append("\\f")
+    case c if c < ' ' || c > '~' => out.append(f"\\u${c.toInt}%04x")
+    case c => out.append(c)
+  }
+  out.append('"').toString
+}
+
+def writeGoldTimeline(table: String, gold: String): Unit = {
+  new java.io.File(gold).mkdirs()
+  val mc = HoodieTableMetaClient.builder()
+    .setConf(HadoopFSUtils.getStorageConfWithCopy(spark.sparkContext.hadoopConfiguration))
+    .setBasePath(table).build()
+  val instants = new java.io.PrintWriter(s"$gold/instants.tsv")
+  try mc.getActiveTimeline.getInstants.asScala.foreach { i =>
+    instants.println(s"${i.requestedTime}\t${i.getAction}\t${i.getState.toString.toLowerCase}")
+  } finally instants.close()
+  // Layout 2 keeps instants in .hoodie/timeline, layout 1 in .hoodie itself.
+  val timeline = Seq(s"$table/.hoodie/timeline", s"$table/.hoodie")
+    .map(new java.io.File(_)).find(_.isDirectory).get
+  val files = new java.io.PrintWriter(s"$gold/files.jsonl")
+  try timeline.listFiles.filter(f => f.isFile && f.getName.matches("^\\d.*"))
+    .sortBy(_.getName).foreach { f =>
+      val bytes = java.nio.file.Files.readAllBytes(f.toPath)
+      val (kind, body) =
+        if (bytes.isEmpty) ("empty", "")
+        else if (bytes.length >= 4 && bytes(0) == 'O' && bytes(1) == 'b' && bytes(2) == 'j' && bytes(3) == 1) {
+          val reader = new DataFileReader[GenericRecord](
+            new SeekableByteArrayInput(bytes), new GenericDatumReader[GenericRecord]())
+          try { ("avro", reader.next().toString) } finally reader.close()
+        } else ("text", new String(bytes, "UTF-8"))
+      files.println(s"""{"body": ${jsonString(body)}, "file": ${jsonString(f.getName)}, "kind": ${jsonString(kind)}}""")
+    } finally files.close()
+}
+
+step("gold timeline") { writeGoldTimeline(path, s"$root/gold_timeline") }
 System.exit(0)

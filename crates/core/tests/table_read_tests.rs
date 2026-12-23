@@ -171,6 +171,76 @@ fn assert_batch_size_respected(
     assert_eq!(total_rows, expected_rows, "{context}: total rows");
 }
 
+/// A path without `.hoodie/hoodie.properties` holds no table; that is told
+/// apart from other storage errors so callers can create the table instead.
+#[tokio::test]
+async fn open_without_table_properties_is_table_not_found() {
+    let dir = tempfile::tempdir().unwrap();
+    for path in [dir.path().join("missing"), dir.path().to_path_buf()] {
+        let err = Table::new(path.to_str().unwrap()).await.unwrap_err();
+        assert!(
+            matches!(err, CoreError::TableNotFound(_)) && err.to_string().contains("no Hudi table"),
+            "{err}"
+        );
+    }
+}
+
+/// A table whose `hoodie.properties` is missing while its backup is present is
+/// mid table-config update, so it is not reported as a missing table.
+#[tokio::test]
+async fn open_with_only_table_properties_backup_is_not_table_not_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("t");
+    Table::create(base.to_str().unwrap())
+        .with_table_name("t")
+        .with_record_key_fields(["id"])
+        .create()
+        .await
+        .unwrap();
+    let hoodie = base.join(".hoodie");
+    std::fs::rename(
+        hoodie.join("hoodie.properties"),
+        hoodie.join("hoodie.properties.backup"),
+    )
+    .unwrap();
+    let err = Table::new(base.to_str().unwrap()).await.unwrap_err();
+    assert!(
+        matches!(err, CoreError::Storage(_)) && err.to_string().contains("hoodie.properties"),
+        "{err}"
+    );
+}
+
+/// The data table exists when its metadata table lacks `hoodie.properties`, so
+/// opening the metadata table does not report a missing table.
+#[tokio::test]
+async fn open_missing_metadata_table_is_not_table_not_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("t");
+    let uri = base.to_str().unwrap();
+    let mut table = Table::create(uri)
+        .with_table_name("t")
+        .with_record_key_fields(["id"])
+        .create()
+        .await
+        .unwrap();
+    let ids = std::sync::Arc::new(StringArray::from(vec!["a"]));
+    table
+        .append([RecordBatch::try_from_iter([("id", ids as _)]).unwrap()])
+        .await
+        .unwrap();
+    std::fs::remove_file(base.join(".hoodie/metadata/.hoodie/hoodie.properties")).unwrap();
+    let err = Table::new(uri)
+        .await
+        .unwrap()
+        .new_metadata_table()
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, CoreError::MetadataTable(_)) && err.to_string().contains(".hoodie/metadata"),
+        "{err}"
+    );
+}
+
 /// Test helper module for v6 tables (pre-1.0 spec)
 mod v6_tables {
     use super::*;
@@ -4192,6 +4262,15 @@ mod schema_on_read_evolution {
                     .await,
                 "metadata table files partition",
             );
+            // A reader the table hands out reads the same files by name. A fresh
+            // table, as no plan has checked the schema history on it yet.
+            assert_rename_refused(
+                Table::new(base_url.path())
+                    .await?
+                    .create_file_group_reader_with_options(None, std::iter::empty::<(&str, &str)>())
+                    .await,
+                "file group reader",
+            );
         }
         Ok(())
     }
@@ -4255,6 +4334,61 @@ mod schema_on_read_evolution {
                 (3, Some("c".to_string()), Some(0.5)),
             ]
         );
+        Ok(())
+    }
+}
+
+mod schema_on_write_evolution {
+    use super::*;
+
+    async fn ids(table: &Table, filter: (&str, &str, &str)) -> Result<Vec<String>> {
+        let options = ReadOptions::new().with_filters([filter])?;
+        let mut ids: Vec<String> = table
+            .read(&options)
+            .await?
+            .iter()
+            .flat_map(|batch| {
+                let ids = batch.column_by_name("id").unwrap();
+                let ids = ids.as_any().downcast_ref::<StringArray>().unwrap();
+                ids.iter().flatten().map(str::to_string).collect::<Vec<_>>()
+            })
+            .collect();
+        ids.sort();
+        Ok(ids)
+    }
+
+    /// `v` was an int when the first file group and its column stats were
+    /// written (9, 50, 100) and is a string since (`"7"`); as text, "9" sorts
+    /// after "100", so those stats bound nothing. Pruning reads the metadata
+    /// table's column stats, or the base file footers with it disabled.
+    #[tokio::test]
+    async fn test_stats_written_before_int_to_string_do_not_prune() -> Result<()> {
+        let zip = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../test/data/schema_evolution/int_to_string_cow.zip");
+        let path = hudi_test::extract_test_table_fresh(&zip).join("int_to_string_cow");
+        for metadata_enabled in ["true", "false"] {
+            let table = Table::new_with_options(
+                path.to_str().unwrap(),
+                [("hoodie.metadata.enable", metadata_enabled)],
+            )
+            .await?;
+            for (filter, expected) in [
+                (("v", "=", "9"), vec!["k1"]),
+                (("v", "=", "50"), vec!["k2"]),
+                (("v", "=", "100"), vec!["k3"]),
+                (("v", "=", "7"), vec!["k4"]),
+                (("v", ">=", "5"), vec!["k1", "k2", "k4"]),
+                (("v", "<", "2"), vec!["k3"]),
+            ] {
+                let ids = ids(&table, filter).await?;
+                assert_eq!(ids, expected, "{filter:?}, metadata {metadata_enabled}");
+            }
+            // The second file group's stats were written as strings and still prune.
+            let slices = table
+                .get_file_slices(&ReadOptions::new().with_filters([("v", "=", "50")])?)
+                .await?;
+            assert_eq!(slices.len(), 1, "metadata {metadata_enabled}");
+        }
         Ok(())
     }
 }
