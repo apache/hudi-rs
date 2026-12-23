@@ -75,3 +75,7 @@ hudi-test = { path = "../test", features = ["datafusion"] }
 parquet = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
+
+[package.metadata.docs.rs]
+# Neither default feature gates a public item of this crate.
+no-default-features = true
