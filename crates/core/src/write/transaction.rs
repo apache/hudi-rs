@@ -209,16 +209,19 @@ async fn ensure_not_rolling_back(
 /// table's files cannot be read as `schema`: readers read every file as the
 /// latest committed schema, so each of its columns must still be in `schema`,
 /// with the same type, an Avro promotion, or a struct or list whose children
-/// are, and a new column must be nullable. This is stricter than Java's
-/// default `HoodieTable#validateSchema`, which refuses only a dropped column;
-/// with `hoodie.avro.schema.validate` it also checks types.
+/// are, and a new column must be nullable. When that commit was requested
+/// after `instant`, readers read this instant's files as its schema too, so
+/// every column of `schema` must also be one of its columns, and read as it.
+/// This is stricter than Java's default `HoodieTable#validateSchema`, which
+/// refuses only a dropped column; with `hoodie.avro.schema.validate` it also
+/// checks types.
 async fn evolved_schema(
     table: &Table,
     timeline: &[FileMetadata],
     instant: &str,
     schema: &arrow_schema::Schema,
 ) -> Result<arrow_schema::Schema> {
-    let Some(table_schema) = latest_committed_schema(table, timeline).await? else {
+    let Some((latest, table_schema)) = latest_committed_schema(table, timeline).await? else {
         return Ok(schema.clone());
     };
     let table_schema = super::append::strip_meta_fields_from_schema(&table_schema);
@@ -256,6 +259,26 @@ async fn evolved_schema(
                 "new column '{}' is not nullable",
                 field.name()
             )));
+        }
+    }
+    // Readers resolve the schema of the commit requested last, so when that
+    // commit was requested after `instant`, this instant's files are read as
+    // its schema, which `schema` then may not evolve.
+    if latest.requested_time.as_str() > instant {
+        for field in recorded.fields() {
+            let same = crate::schema::batch_evolution::index_of_ci(&table_schema, field.name())?
+                .is_some_and(|index| {
+                    evolves_to(field.data_type(), table_schema.field(index).data_type())
+                });
+            if !same {
+                return Err(CoreError::Schema(format!(
+                    "cannot commit {instant}: commit {} was requested after it, so readers \
+                     read its files as that commit's schema, which does not read column '{}' \
+                     as written",
+                    latest.requested_time,
+                    field.name()
+                )));
+            }
         }
     }
     let fields: Vec<arrow_schema::FieldRef> = schema
@@ -320,12 +343,13 @@ fn evolves_to(from: &arrow_schema::DataType, to: &arrow_schema::DataType) -> boo
     }
 }
 
-/// The schema of the latest completed commit in `timeline` that records one,
-/// as Java's `TableSchemaResolver` walks back to it, or `None` when none does.
+/// The latest completed commit in `timeline` that records a schema, with
+/// that schema, as Java's `TableSchemaResolver` walks back to it, or `None`
+/// when none does.
 async fn latest_committed_schema(
     table: &Table,
     timeline: &[FileMetadata],
-) -> Result<Option<arrow_schema::Schema>> {
+) -> Result<Option<(Instant, arrow_schema::Schema)>> {
     let mut completed: Vec<Instant> = timeline
         .iter()
         .filter_map(|file| file.name.parse::<Instant>().ok())
@@ -342,10 +366,10 @@ async fn latest_committed_schema(
         let metadata = table.timeline.get_instant_metadata(instant).await?;
         match crate::schema::resolver::resolve_avro_schema_from_commit_metadata(&metadata) {
             Ok(schema) => {
-                return crate::schema::resolver::avro_json_to_arrow_schema(
+                let schema = crate::schema::resolver::avro_json_to_arrow_schema(
                     &crate::schema::resolver::sanitize_avro_schema_str(&schema),
-                )
-                .map(Some);
+                )?;
+                return Ok(Some((instant.clone(), schema)));
             }
             Err(CoreError::SchemaNotFound(_)) => continue,
             Err(e) => return Err(e),
@@ -384,6 +408,7 @@ pub(crate) async fn commit(
         .collect();
     let parallelism = write_task_parallelism(table);
     let bytes;
+    let evolved;
     let metadata_commit_fenced = {
         let lock = super::lock::lock_provider_for(table);
         let locked = lock.lock().await?;
@@ -397,14 +422,14 @@ pub(crate) async fn commit(
             state => ensure_inflight(&state, instant)?,
         }
         ensure_not_rolling_back(table, &files, instant).await?;
-        let schema = &evolved_schema(table, &files, instant, schema).await?;
+        evolved = evolved_schema(table, &files, instant, schema).await?;
         let operation = started_operation(table, instant).await?;
         bytes = commit_metadata_bytes_with_extra(
             table,
             operation.as_ref(),
             stats_by_partition(stats.clone()),
             None,
-            schema,
+            &evolved,
             &options.extra_metadata,
         )?;
         if recommit {
@@ -453,7 +478,10 @@ pub(crate) async fn commit(
         bytes,
         updated,
         &[],
-        Some(&stats),
+        Some(StagedCommit {
+            stats: &stats,
+            schema: &evolved,
+        }),
     )
     .await?;
     Ok(WriteResult {
@@ -521,19 +549,24 @@ async fn rollback_and_fence_metadata_commit(table: &Table, instant: &str) -> Res
 /// writes is still at the base file it was merged from and not retired by a
 /// completed replacecommit, a narrower check than Java's OCC conflict
 /// resolution. A partition with no merge is checked through
-/// `committed_file_ids`. On a refusal of an instant that has not completed,
-/// what this commit wrote to the metadata table is rolled back.
+/// `committed_file_ids`. The schema is checked again against the table's
+/// latest, which a commit that completed meanwhile may have changed. On a
+/// refusal of an instant that has not completed, what this commit wrote to
+/// the metadata table is rolled back.
 pub(crate) async fn ensure_committable(
     table: &Table,
     instant: &str,
-    stats: &[HoodieWriteStat],
+    staged: StagedCommit<'_>,
 ) -> Result<()> {
     let storage = table.file_system_view.storage.as_ref();
     let files = timeline_files(table).await?;
     let state = commit_state(&files, instant);
     let checked = match ensure_inflight(&state, instant) {
         Ok(()) => match ensure_not_rolling_back(table, &files, instant).await {
-            Ok(()) => ensure_no_conflict(table, &files, instant, stats).await,
+            Ok(()) => match ensure_no_conflict(table, &files, instant, staged.stats).await {
+                Ok(()) => ensure_schema_unchanged(table, &files, instant, staged.schema).await,
+                error => error,
+            },
             error => error,
         },
         error => error,
@@ -545,6 +578,32 @@ pub(crate) async fn ensure_committable(
         super::rollback::rollback_orphan_mdt_writes(storage, instant).await?;
     }
     checked
+}
+
+/// What a staged commit completes, checked under the table lock first.
+#[derive(Clone, Copy)]
+pub(crate) struct StagedCommit<'a> {
+    pub(crate) stats: &'a [HoodieWriteStat],
+    /// The schema the commit records, from [`evolved_schema`].
+    pub(crate) schema: &'a arrow_schema::Schema,
+}
+
+/// Refused when `schema`, checked against the table's latest schema when the
+/// commit started, no longer holds against it: a commit that completed since
+/// then, such as one adding another column, changed it.
+async fn ensure_schema_unchanged(
+    table: &Table,
+    timeline: &[FileMetadata],
+    instant: &str,
+    schema: &arrow_schema::Schema,
+) -> Result<()> {
+    if evolved_schema(table, timeline, instant, schema).await? != *schema {
+        return Err(CoreError::Schema(format!(
+            "cannot commit {instant}: a commit that completed since it started changed the \
+             table's schema"
+        )));
+    }
+    Ok(())
 }
 
 async fn ensure_no_conflict(
