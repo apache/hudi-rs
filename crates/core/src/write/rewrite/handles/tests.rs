@@ -794,6 +794,202 @@ async fn test_handles_reject_sorted_maps_as_append_does() -> Result<()> {
     Ok(())
 }
 
+/// [`schema`] with `field` appended.
+fn schema_with(field: Field) -> SchemaRef {
+    let mut fields = schema().fields().to_vec();
+    fields.push(Arc::new(field));
+    Arc::new(Schema::new(fields))
+}
+
+fn variant_field(name: &str) -> Field {
+    let bytes = |name| Field::new(name, DataType::Binary, false);
+    Field::new(
+        name,
+        DataType::Struct(vec![bytes("metadata"), bytes("value")].into()),
+        false,
+    )
+    .with_extension_type(parquet::variant::VariantType)
+}
+
+fn string_map(key: DataType, sorted: bool) -> DataType {
+    let entries = Field::new(
+        "entries",
+        DataType::Struct(
+            vec![
+                Field::new("keys", key, false),
+                Field::new("values", DataType::Utf8, true),
+            ]
+            .into(),
+        ),
+        false,
+    );
+    DataType::Map(Arc::new(entries), sorted)
+}
+
+/// Each schema `build()` refuses, with the cause its error names; `None` is a type the
+/// commit schema has no Avro mapping for.
+#[test]
+fn test_build_refuses_schemas_a_table_cannot_store() {
+    use arrow_schema::TimeUnit;
+    let column = |data_type| Field::new("c", data_type, true);
+    let cases = [
+        (
+            "8",
+            variant_field("c"),
+            Some("Variant writes require table version 9"),
+        ),
+        ("9", column(DataType::Utf8View), None),
+        ("9", column(DataType::UInt8), None),
+        ("9", column(DataType::UInt16), None),
+        ("9", column(DataType::UInt32), None),
+        ("9", column(DataType::UInt64), None),
+        ("9", column(DataType::Time32(TimeUnit::Millisecond)), None),
+        ("9", column(DataType::Time64(TimeUnit::Microsecond)), None),
+        ("9", column(DataType::Date64), None),
+        (
+            "9",
+            column(DataType::Timestamp(TimeUnit::Second, None)),
+            Some("does not support Arrow timestamp unit Second"),
+        ),
+        (
+            "9",
+            column(DataType::Timestamp(
+                TimeUnit::Nanosecond,
+                Some("UTC".into()),
+            )),
+            Some("does not support Arrow timestamp unit Nanosecond"),
+        ),
+        (
+            "9",
+            Field::new_dictionary("c", DataType::Int32, DataType::Utf8, true),
+            None,
+        ),
+        (
+            "9",
+            column(string_map(DataType::Int32, false)),
+            Some("cannot map Arrow map key type Int32 to Avro"),
+        ),
+        (
+            "9",
+            column(string_map(DataType::Utf8, true)),
+            Some("no cast exists"),
+        ),
+    ];
+    let store = Arc::new(InMemory::new());
+    let mut wrong = Vec::new();
+    for (version, field, cause) in cases {
+        let data_type = field.data_type().clone();
+        let cause = cause.map_or_else(
+            || format!("cannot map Arrow type {data_type:?} to Avro"),
+            str::to_owned,
+        );
+        let error = create(&store, FIRST)
+            .with_resolved_options(
+                OPTIONS
+                    .into_iter()
+                    .chain([("hoodie.table.version", version)]),
+            )
+            .with_data_schema(schema_with(field))
+            .build()
+            .err();
+        if !error
+            .as_ref()
+            .is_some_and(|e| e.to_string().contains(&cause))
+        {
+            wrong.push(format!("{data_type}: expected '{cause}', got {error:?}"));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "build must refuse each schema: {wrong:#?}"
+    );
+}
+
+#[tokio::test]
+async fn test_handle_rejects_invalid_variant_and_stages_nothing() -> Result<()> {
+    use arrow_array::{BinaryArray, MapArray, StructArray};
+    let variant = |metadata: &'static [u8], value: &'static [u8]| -> ArrayRef {
+        let DataType::Struct(fields) = variant_field("v").data_type().clone() else {
+            unreachable!()
+        };
+        Arc::new(StructArray::new(
+            fields,
+            vec![
+                Arc::new(BinaryArray::from_vec(vec![metadata])),
+                Arc::new(BinaryArray::from_vec(vec![value])),
+            ],
+            None,
+        ))
+    };
+    let in_map = |values: ArrayRef| -> (Field, ArrayRef) {
+        let entries = StructArray::from(vec![
+            (
+                Arc::new(Field::new("keys", DataType::Utf8, false)),
+                Arc::new(StringArray::from(vec!["k"])) as ArrayRef,
+            ),
+            (Arc::new(variant_field("values")), values),
+        ]);
+        let entries_field = Arc::new(Field::new("entries", entries.data_type().clone(), false));
+        let map = MapArray::try_new(
+            entries_field,
+            arrow_buffer::OffsetBuffer::new(vec![0, 1].into()),
+            entries,
+            None,
+            false,
+        )
+        .unwrap();
+        (
+            Field::new("v", map.data_type().clone(), false),
+            Arc::new(map),
+        )
+    };
+    // A valid null Variant over an empty dictionary, and the bytes append's Variant tests reject.
+    let valid = variant(&[1, 0, 0], &[0]);
+    let invalid = variant(&[255, 255], &[0]);
+    let cases = [
+        (
+            (variant_field("v"), valid.clone()),
+            (variant_field("v"), invalid.clone()),
+        ),
+        (in_map(valid), in_map(invalid)),
+    ];
+    for ((field, good), (_, bad)) in cases {
+        let store = Arc::new(InMemory::new());
+        let data_type = field.data_type().clone();
+        let schema = schema_with(field);
+        let mut handle = create(&store, FIRST)
+            .with_data_schema(schema.clone())
+            .build()?;
+        let rows = |column: ArrayRef| {
+            let mut columns = batch(&["a"], &[Some(10)], &[Some(5)], &[false])
+                .project(&[0, 1, 2])?
+                .columns()
+                .to_vec();
+            columns.push(column);
+            let key = Field::new("_hoodie_record_key", DataType::Utf8, false);
+            let fields = [Arc::new(key)]
+                .into_iter()
+                .chain(schema.fields().iter().cloned());
+            RecordBatch::try_new(Arc::new(Schema::new(fields.collect::<Vec<_>>())), columns)
+        };
+        handle.write(&rows(good)?).await?;
+        let error = handle.write(&rows(bad)?).await.unwrap_err();
+        assert!(
+            error.to_string().contains("invalid Variant"),
+            "{data_type}: {error}"
+        );
+        assert!(handle.close().await.is_err(), "{data_type}");
+        let staged: Vec<_> = futures::TryStreamExt::try_collect(object_store::ObjectStore::list(
+            store.as_ref(),
+            None,
+        ))
+        .await
+        .map_err(crate::storage::error::StorageError::from)?;
+        assert!(staged.is_empty(), "{data_type}: {staged:?}");
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_append_handle_logs_map_columns_as_append_stores_them() -> Result<()> {
     let dir = tempfile::tempdir()?;

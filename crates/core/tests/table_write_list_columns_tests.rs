@@ -884,12 +884,7 @@ fn rendered_rows(batches: &[RecordBatch], columns: &[&str]) -> Vec<(String, Vec<
     let options = FormatOptions::default();
     let mut rows = Vec::new();
     for batch in batches {
-        let ids = batch
-            .column_by_name("id")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
+        let ids = ArrayFormatter::try_new(batch.column_by_name("id").unwrap(), &options).unwrap();
         let formatters: Vec<_> = columns
             .iter()
             .map(|name| ArrayFormatter::try_new(batch.column_by_name(name).unwrap(), &options))
@@ -952,4 +947,105 @@ async fn test_append_struct_valued_maps_at_every_depth() {
             "reader {reader_version}"
         );
     }
+}
+
+/// An upsert into a Spark-written table whose `mapField` is `map<string, struct<...>>`,
+/// carrying a map with Arrow's default field names, stores that map for its key and leaves
+/// every other key's map as Spark wrote it.
+#[tokio::test]
+async fn test_upsert_into_spark_written_map_column() {
+    use arrow::array::{Int32Array, MapArray, StructArray, UInt32Array};
+    use arrow::compute::{concat_batches, take};
+    use hudi_test::{SampleTable, TableFormat};
+    async fn read_map_field(table: &Table) -> Vec<(String, Vec<String>)> {
+        let mut by_version = Vec::new();
+        for reader_version in ["1", "2"] {
+            let options = ReadOptions::new().with_hudi_option(
+                HudiReadConfig::FileGroupReaderVersion.as_ref(),
+                reader_version,
+            );
+            let read = table.read(&options).await.unwrap();
+            by_version.push(rendered_rows(&read, &["mapField"]));
+        }
+        assert_eq!(by_version[0], by_version[1]);
+        by_version.remove(0)
+    }
+
+    let path = SampleTable::V8Nonpartitioned.path_fresh(TableFormat::Cow);
+    let mut table = Table::new(&path).await.unwrap();
+    let before = read_map_field(&table).await;
+    let map_of = |rows: &[(String, Vec<String>)], id: &str| {
+        rows.iter().find(|(key, _)| key == id).unwrap().1.clone()
+    };
+    let bob = "{key3: {map_field_value_struct_f1: 234.567, map_field_value_struct_f2: true}, \
+               key4: {map_field_value_struct_f1: 567.89, map_field_value_struct_f2: false}}";
+    assert_eq!(before.len(), 4);
+    assert_eq!(map_of(&before, "2"), [bob]);
+    assert_ne!(map_of(&before, "1"), [bob]);
+
+    let read = table.read(&ReadOptions::new()).await.unwrap();
+    let read = concat_batches(&read[0].schema(), &read).unwrap();
+    let ids = read
+        .column_by_name("id")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .unwrap();
+    let row = |id| ids.iter().position(|v| v == Some(id)).unwrap() as u32;
+    let (target, source) = (
+        UInt32Array::from(vec![row(1)]),
+        UInt32Array::from(vec![row(2)]),
+    );
+    let (mut fields, mut columns) = (Vec::new(), Vec::new());
+    for (field, column) in read.schema().fields().iter().zip(read.columns()) {
+        if field.name().starts_with("_hoodie_") {
+            continue;
+        }
+        let column = match field.name().as_str() {
+            "mapField" => {
+                let map = take(column, &source, None).unwrap();
+                let (_, offsets, entries, nulls, sorted) = map
+                    .as_any()
+                    .downcast_ref::<MapArray>()
+                    .unwrap()
+                    .clone()
+                    .into_parts();
+                let (kv, columns, entry_nulls) = entries.into_parts();
+                let renamed: Vec<_> = kv
+                    .iter()
+                    .zip(["keys", "values"])
+                    .map(|(f, name)| f.as_ref().clone().with_name(name))
+                    .collect();
+                let entries = StructArray::new(renamed.into(), columns, entry_nulls);
+                let field = Field::new("entries", entries.data_type().clone(), false);
+                Arc::new(MapArray::new(
+                    Arc::new(field),
+                    offsets,
+                    entries,
+                    nulls,
+                    sorted,
+                ))
+            }
+            "longField" => {
+                let long = column.as_any().downcast_ref::<Int64Array>().unwrap();
+                Arc::new(Int64Array::from(vec![long.value(row(1) as usize) + 1])) as ArrayRef
+            }
+            _ => take(column, &target, None).unwrap(),
+        };
+        fields.push(
+            field
+                .as_ref()
+                .clone()
+                .with_data_type(column.data_type().clone()),
+        );
+        columns.push(column);
+    }
+    let upsert = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap();
+    table.upsert([upsert]).await.unwrap();
+
+    let mut expected = before.clone();
+    expected[0].1 = vec![bob.to_string()];
+    assert_eq!(expected[0].0, "1");
+    let reloaded = Table::new(&path).await.unwrap();
+    assert_eq!(read_map_field(&reloaded).await, expected);
 }
