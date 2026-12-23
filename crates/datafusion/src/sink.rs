@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use arrow::compute::{CastOptions, cast_with_options};
-use arrow_array::RecordBatch;
+use arrow_array::{RecordBatch, UInt64Array};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use async_trait::async_trait;
 use datafusion::datasource::TableProvider;
@@ -33,8 +33,13 @@ use datafusion::datasource::sink::{DataSink, DataSinkExec};
 use datafusion::error::Result;
 use datafusion::execution::memory_pool::MemoryConsumer;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
-use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan};
-use datafusion_common::{SchemaExt, exec_err, not_impl_err};
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::{
+    DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties,
+    InputDistributionRequirements, PhysicalExpr, PlanProperties, execute_input_stream,
+};
+use datafusion_common::tree_node::TreeNodeRecursion;
+use datafusion_common::{SchemaExt, exec_err, internal_datafusion_err, internal_err, not_impl_err};
 use datafusion_expr::dml::InsertOp;
 use futures::{TryStreamExt, future};
 use hudi_core::metadata::meta_field::MetaField;
@@ -65,7 +70,112 @@ pub(crate) fn insert_into(
         overwrite,
         schema,
     };
-    Ok(Arc::new(DataSinkExec::new(input, Arc::new(sink), None)))
+    Ok(Arc::new(HudiSinkExec::new(input, Arc::new(sink))))
+}
+
+/// A [`DataSinkExec`] that writes every partition of its input.
+///
+/// `DataSinkExec` reads only its input's first partition, relying on the
+/// optimizer to merge the input as its required distribution asks. A consumer
+/// across the FFI boundary sees a foreign plan, which does not carry that
+/// requirement, so the input can reach the sink with several partitions.
+#[derive(Debug)]
+struct HudiSinkExec {
+    exec: DataSinkExec,
+    sink: Arc<HudiSink>,
+}
+
+impl HudiSinkExec {
+    fn new(input: Arc<dyn ExecutionPlan>, sink: Arc<HudiSink>) -> Self {
+        let exec = DataSinkExec::new(input, Arc::clone(&sink) as Arc<dyn DataSink>, None);
+        Self { exec, sink }
+    }
+}
+
+impl DisplayAs for HudiSinkExec {
+    fn fmt_as(&self, t: DisplayFormatType, f: &mut fmt::Formatter) -> fmt::Result {
+        self.exec.fmt_as(t, f)
+    }
+}
+
+impl ExecutionPlan for HudiSinkExec {
+    fn name(&self) -> &str {
+        self.exec.name()
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        self.exec.properties()
+    }
+
+    fn benefits_from_input_partitioning(&self) -> Vec<bool> {
+        self.exec.benefits_from_input_partitioning()
+    }
+
+    fn input_distribution_requirements(&self) -> InputDistributionRequirements {
+        self.exec.input_distribution_requirements()
+    }
+
+    fn maintains_input_order(&self) -> Vec<bool> {
+        self.exec.maintains_input_order()
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        self.exec.children()
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let [input] = <[_; 1]>::try_from(children)
+            .map_err(|_| internal_datafusion_err!("HudiSinkExec takes one input"))?;
+        Ok(Arc::new(Self::new(input, Arc::clone(&self.sink))))
+    }
+
+    fn apply_expressions(
+        &self,
+        f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+    ) -> Result<TreeNodeRecursion> {
+        self.exec.apply_expressions(f)
+    }
+
+    fn execute(
+        &self,
+        partition: usize,
+        context: Arc<TaskContext>,
+    ) -> Result<SendableRecordBatchStream> {
+        if partition != 0 {
+            return internal_err!("HudiSinkExec can only be called on partition 0");
+        }
+        let input = self.exec.input();
+        let schema = Arc::clone(&self.sink.schema);
+        // Polled on the caller's task rather than spawned: the input of a
+        // foreign consumer runs its own runtime's operators, which a task
+        // spawned on this crate's runtime does not enter.
+        let partitions = (0..input.output_partitioning().partition_count())
+            .map(|i| {
+                execute_input_stream(
+                    Arc::clone(input),
+                    Arc::clone(&schema),
+                    i,
+                    Arc::clone(&context),
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let data = Box::pin(RecordBatchStreamAdapter::new(
+            schema,
+            futures::stream::select_all(partitions),
+        ));
+        let sink = Arc::clone(&self.sink);
+        let count_schema = self.schema();
+        let batch_schema = Arc::clone(&count_schema);
+        let count = futures::stream::once(async move {
+            let rows = sink.write_all(data, &context).await?;
+            let column = Arc::new(UInt64Array::from(vec![rows]));
+            Ok(RecordBatch::try_new(batch_schema, vec![column])?)
+        });
+        Ok(Box::pin(RecordBatchStreamAdapter::new(count_schema, count)))
+    }
 }
 
 /// The schema the sink writes: the table's columns, without the meta columns

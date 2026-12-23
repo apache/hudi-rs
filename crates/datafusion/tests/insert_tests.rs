@@ -29,9 +29,12 @@ use arrow_schema::{DataType, Field, Schema};
 use datafusion::catalog::TableProvider;
 use datafusion::common::stats::Precision;
 use datafusion::dataframe::DataFrameWriteOptions;
+use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::logical_expr::TableType;
 use datafusion::logical_expr::dml::InsertOp;
+use datafusion::physical_plan::repartition::RepartitionExec;
+use datafusion::physical_plan::{Partitioning, collect, replace_children_if_necessary};
 use datafusion::prelude::{SessionConfig, SessionContext};
 use hudi_core::config::read::HudiReadConfig;
 use hudi_core::config::table::TableTypeValue;
@@ -399,6 +402,46 @@ async fn insert_of_no_rows_commits_nothing() {
     );
     assert_eq!(latest_commit(base_uri).await, before);
     assert_eq!(rows(&ctx).await, ["a|sf|1", "b|nyc|2"]);
+}
+
+/// The insert plan writes every partition of its input when no optimizer
+/// merges them first, as across the FFI boundary, including after a consumer
+/// replaces its input with a repartitioned one.
+#[tokio::test]
+async fn insert_writes_every_input_partition_without_the_optimizer() {
+    let dir = tempfile::tempdir().unwrap();
+    let base_uri = dir.path().to_str().unwrap();
+    create_table(base_uri, TableTypeValue::CopyOnWrite, false).await;
+    let ctx = session(base_uri).await;
+    let provider = HudiDataSource::new(base_uri).await.unwrap();
+    let partitions = |ids: [&str; 3]| {
+        let batches = ids.map(|id| vec![batch(&[(id, "sf", 3)])]);
+        MemorySourceConfig::try_new_exec(&batches, batch(&[]).schema(), None).unwrap()
+    };
+
+    let three = provider
+        .insert_into(&ctx.state(), partitions(["c", "d", "e"]), InsertOp::Append)
+        .await
+        .unwrap();
+    let rewritten = provider
+        .insert_into(&ctx.state(), partitions(["f", "g", "h"]), InsertOp::Append)
+        .await
+        .unwrap();
+    let input = Arc::clone(rewritten.children()[0]);
+    let repartitioned = RepartitionExec::try_new(input, Partitioning::RoundRobinBatch(4)).unwrap();
+    let rewritten =
+        replace_children_if_necessary(rewritten, vec![Arc::new(repartitioned)]).unwrap();
+
+    // The plan has one output partition; any other would write the input again.
+    assert!(three.execute(1, ctx.task_ctx()).is_err());
+    for plan in [three, rewritten] {
+        assert_eq!(
+            written_rows(&collect(plan, ctx.task_ctx()).await.unwrap()),
+            3
+        );
+    }
+    let read = query_rows(&session(base_uri).await, "SELECT id FROM t ORDER BY id").await;
+    assert_eq!(read, ["a", "b", "c", "d", "e", "f", "g", "h"]);
 }
 
 /// `INSERT INTO t SELECT * FROM t` carries the meta columns of the rows it
