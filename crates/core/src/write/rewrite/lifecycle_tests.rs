@@ -2479,34 +2479,43 @@ async fn test_single_writer_refuses_unsupported_settings() {
         .filter(|(key, _)| key.starts_with("hoodie.write."))
     {
         let fresh = tempfile::tempdir().unwrap();
-        create(fresh.path().to_path_buf(), key, value)
+        let mut created = create(fresh.path().to_path_buf(), key, value)
+            .await
+            .unwrap_or_else(|e| panic!("{key}={value}: {e}"));
+        created
+            .append([batch(&[("a", "sf", 1, 0)])])
             .await
             .unwrap_or_else(|e| panic!("{key}={value}: {e}"));
     }
 
-    // A table that already stores one stays refused, naming the key, as the
-    // stored value wins over the one a writer passes.
+    // A table that already stores one stays refused, naming the key: a write
+    // refuses it, and a handle passing another value fails to open, since the
+    // value conflicts with the stored one.
+    let key = "hoodie.write.concurrency.mode";
     let properties = dir.path().join(".hoodie/hoodie.properties");
     let mut text = std::fs::read_to_string(&properties).unwrap();
-    text.push_str("hoodie.write.concurrency.mode=OPTIMISTIC_CONCURRENCY_CONTROL\n");
+    text.push_str(&format!("{key}=OPTIMISTIC_CONCURRENCY_CONTROL\n"));
     std::fs::write(&properties, text).unwrap();
     let before = timeline();
-    for options in [
-        vec![],
-        vec![("hoodie.write.concurrency.mode", "single_writer")],
-    ] {
-        let opened = Table::new_with_options(dir.path().to_str().unwrap(), options).await;
-        let error = match opened {
-            Ok(mut table) => table
-                .append([batch(&[("d", "sf", 4, 0)])])
-                .await
-                .unwrap_err(),
-            Err(error) => error,
-        };
-        assert!(
-            error.to_string().contains("hoodie.write.concurrency.mode"),
-            "{error}"
-        );
-    }
+    let mut stored = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+    let error = stored
+        .append([batch(&[("d", "sf", 4, 0)])])
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, CoreError::Unsupported(message) if message.contains(key)),
+        "{error}"
+    );
+    let error = Table::new_with_options(dir.path().to_str().unwrap(), [(key, "single_writer")])
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            CoreError::Config(crate::config::error::ConfigError::ConflictingTableProperties(details))
+                if details.contains(key)
+        ),
+        "{error}"
+    );
     assert_eq!(timeline(), before);
 }
