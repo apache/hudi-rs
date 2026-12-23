@@ -619,3 +619,52 @@ async fn cdc_data_before_loads_after_image_and_rejects_missing_image() -> Result
     );
     Ok(())
 }
+
+/// Both reach the merge stream through a file slice with a log file.
+#[tokio::test]
+async fn merged_changelog_and_cdc_streams_end_with_none_when_polled_again() -> Result<()> {
+    async fn drain_then_poll_twice(
+        mut stream: BoxStream<'static, Result<ChangelogBatch>>,
+    ) -> Result<Vec<(u8, i64)>> {
+        let mut changes = Vec::new();
+        while let Some(batch) = stream.try_next().await? {
+            changes.push(batch);
+        }
+        assert!(stream.next().await.is_none());
+        assert!(stream.next().await.is_none());
+        Ok(value_rows(&changes))
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    base_file(&dir, OLD_BASE, FIRST, &["a", "b"], &[5, 6]);
+    std::fs::write(
+        dir.path().join(SECOND_LOG),
+        intermediate_block(SECOND, &[("a", "U", 10), ("c", "I", 30)]),
+    )
+    .unwrap();
+    let slice = FileSlicePaths {
+        base_file: Some(OLD_BASE.into()),
+        log_files: vec![SECOND_LOG.into()],
+    };
+    let reader = test_reader(&dir, "MERGE_ON_READ")?;
+
+    let mut merged = drain_then_poll_twice(
+        reader
+            .clone()
+            .with_incremental_instant_times([SECOND])?
+            .read_changelog_stream(&slice, &projected())
+            .await?,
+    )
+    .await?;
+    merged.sort();
+    assert_eq!(merged, [(0, 30), (2, 10)]);
+
+    let deleted = drain_then_poll_twice(
+        reader
+            .read_cdc_file_split_stream(SECOND, &CdcFileSplit::BaseFileDelete(slice), &projected())
+            .await?,
+    )
+    .await?;
+    assert_eq!(deleted, [(3, 5), (3, 6)]);
+    Ok(())
+}

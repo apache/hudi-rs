@@ -26,6 +26,7 @@ use crate::statistics::StatisticsContainer;
 use crate::storage::util::join_path_segments;
 use std::collections::BTreeSet;
 use std::fmt::Display;
+use std::str::FromStr;
 
 /// Table-relative paths in a caller-selected file slice.
 #[derive(Clone, Debug, Default)]
@@ -120,6 +121,59 @@ impl FileSlice {
             partition_path,
             base_file_column_stats: None,
         }
+    }
+
+    /// A slice from the names of its files within `partition_path`, with no base file when
+    /// `base_file_name` is empty. A slice with no base file takes its file id and base instant
+    /// time from its earliest log file.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a name does not parse, when a log file belongs to another file
+    /// group, or when there is neither a base file nor a log file.
+    pub fn from_file_names<I, S>(
+        partition_path: &str,
+        base_file_name: &str,
+        log_file_names: I,
+    ) -> Result<Self>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let log_files = log_file_names
+            .into_iter()
+            .map(|name| LogFile::from_str(name.as_ref()))
+            .collect::<Result<Vec<_>>>()?;
+        let mut slice = if base_file_name.is_empty() {
+            let earliest = log_files
+                .iter()
+                .min_by(|a, b| a.delta_commit_time.cmp(&b.delta_commit_time))
+                .ok_or_else(|| {
+                    CoreError::FileGroup(format!(
+                        "A file slice in partition '{partition_path}' needs a base file or a log file"
+                    ))
+                })?;
+            Self::new_log_only(
+                earliest.file_id.clone(),
+                earliest.delta_commit_time.clone(),
+                partition_path.to_string(),
+            )
+        } else {
+            Self::new(
+                BaseFile::from_str(base_file_name)?,
+                partition_path.to_string(),
+            )
+        };
+        for log_file in log_files {
+            if log_file.file_id != slice.file_id {
+                return Err(CoreError::FileGroup(format!(
+                    "Log file ID '{}' does not match file slice ID '{}'",
+                    log_file.file_id, slice.file_id
+                )));
+            }
+            slice.log_files.insert(log_file);
+        }
+        Ok(slice)
     }
 
     /// Whether the slice has any log files.
@@ -232,7 +286,6 @@ mod tests {
     use super::*;
     use crate::storage::file_metadata::FileMetadata;
     use crate::table::partition::EMPTY_PARTITION_PATH;
-    use std::str::FromStr;
 
     #[test]
     #[expect(deprecated)]
@@ -403,5 +456,72 @@ mod tests {
         let mut slice = FileSlice::new(bf, EMPTY_PARTITION_PATH.to_string());
         slice.log_files = logs;
         assert_eq!(slice.total_size_bytes(), 0);
+    }
+
+    #[test]
+    fn test_from_file_names_without_base_file_is_log_only() -> Result<()> {
+        let fg = "7787bafe-f674-4382-85f7-a94177194136-0";
+        let logs = [
+            format!(".{fg}_20260409030527298.log.1_0-116-202"),
+            format!(".{fg}_20260409030525348.log.1_0-102-176"),
+        ];
+        for partition in ["", "city=sf"] {
+            let slice = FileSlice::from_file_names(partition, "", &logs)?;
+            assert!(slice.base_file.is_none());
+            assert_eq!(slice.base_file_relative_path()?, None);
+            assert_eq!(slice.file_id(), fg);
+            assert_eq!(slice.base_instant_time(), "20260409030525348");
+            let paths = slice
+                .log_files
+                .iter()
+                .map(|l| slice.log_file_relative_path(l))
+                .collect::<Result<Vec<_>>>()?;
+            let expected: Vec<String> = [&logs[1], &logs[0]]
+                .iter()
+                .map(|name| join_path_segments(partition, name))
+                .collect();
+            assert_eq!(paths, expected);
+        }
+        Ok(())
+    }
+
+    /// A log file requested before the base file's commit still belongs to the slice it is
+    /// named in, as one written while that commit's compaction was pending does.
+    #[test]
+    fn test_from_file_names_keeps_every_log_with_the_base_file() -> Result<()> {
+        let fg = "54e9a5e9-ee5d-4ed2-acee-720b5810d380-0";
+        let base = format!("{fg}_0-7-24_20250109233025121.parquet");
+        let logs = [
+            format!(".{fg}_20250109233025000.log.1_0-51-115"),
+            format!(".{fg}_20250109233026000.log.1_0-51-115"),
+        ];
+        let slice = FileSlice::from_file_names("p=1", &base, &logs)?;
+        assert_eq!(
+            slice.base_file_relative_path()?,
+            Some(format!("p=1/{base}"))
+        );
+        assert_eq!(slice.base_instant_time(), "20250109233025121");
+        assert_eq!(slice.log_files.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn test_from_file_names_rejects_unusable_names() {
+        let fg = "54e9a5e9-ee5d-4ed2-acee-720b5810d380-0";
+        let base = format!("{fg}_0-7-24_20250109233025121.parquet");
+        let other_log = ".11111111-ee5d-4ed2-acee-720b5810d380-0_20250109233025121.log.1_0-51-115";
+        let cases: [(&str, Vec<&str>, &str); 4] = [
+            ("", vec![], "needs a base file or a log file"),
+            (&base, vec![other_log], "does not match file slice ID"),
+            ("not-a-base-file", vec![], "not-a-base-file"),
+            (&base, vec!["not-a-log-file"], "not-a-log-file"),
+        ];
+        for (base_file_name, logs, message) in cases {
+            let err = FileSlice::from_file_names("p=1", base_file_name, logs).unwrap_err();
+            assert!(
+                err.to_string().contains(message),
+                "expected '{message}' in: {err}"
+            );
+        }
     }
 }
