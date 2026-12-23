@@ -138,9 +138,14 @@ own timeline is not archived yet.
 
 ## Failed writes
 
-A write that crashes leaves an unfinished commit. The next write on the table rolls it back
-from its marker files, deleting the partial files, before it starts. Readers never see the
-partial data, since a commit is visible only once it completes.
+On table version 8 and later, a write that crashes leaves an unfinished commit. The next write
+on the table rolls it back from its marker files, deleting the partial files, before it starts.
+Readers never see the partial data, since a commit is visible only once it completes.
+
+An append to a version 6 table writes no markers and rolls nothing back. If it crashes after
+storing its data file, the file stays on storage without a commit, and it reads as committed
+once the active timeline starts after it, as when the crashed append was the table's first
+write.
 
 ## Cleaning old file versions (not yet)
 

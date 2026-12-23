@@ -31,7 +31,11 @@ Within one process, writes through any number of `HudiTable` handles of the same
 serialized for their short commit steps only; that does not make concurrent writes safe
 either, so keep to one write at a time per table there as well.
 
-Writing to different tables concurrently is safe.
+Writing to different tables concurrently is safe from separate processes, or from one process
+for tables that share a `hoodie.table.timeline.timezone`. Each write and each table creation
+sets the zone instant times are minted in for the whole process, so a write to a `LOCAL` table
+can make a concurrent write in the same process to a `UTC` table mint its instant times in
+local time.
 
 ## Readers alongside the writer
 

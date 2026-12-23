@@ -55,10 +55,10 @@ Subclasses of `HudiCoreError` per kind of failure are not yet available.
 
 A write that fails before its last step leaves no commit behind: readers keep seeing the table
 as before, and the next write rolls back the partial files (see
-[Maintenance](maintenance.md#failed-writes)). The last step stores the completed instant, and
-storage can report that write as failed after keeping it, so the commit may be visible after
-all. Retrying an `upsert`, an `update`, an overwrite or a delete leaves the same rows, but
-retrying an `append` stores its rows twice. Before each append, note the table's newest data
+[Maintenance](maintenance.md#failed-writes), which covers the version 6 exception). The last
+step stores the completed instant, and storage can report that write as failed after keeping
+it, so the commit may be visible after all. Retrying an `upsert`, an `update`, an overwrite or
+a delete leaves the same rows, but retrying an `append` stores its rows twice. Before each append, note the table's newest data
 write; after a failed one, retry only if a new handle shows no newer one. On a merge-on-read
 table, data writes complete as delta commits and compactions as commits, so count only the
 delta commits there:

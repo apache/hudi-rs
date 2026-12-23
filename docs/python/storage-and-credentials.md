@@ -52,7 +52,11 @@ True 1
 
 Opening or creating a table reads every environment variable that starts with `AWS_`,
 `AZURE_` or `GOOGLE_` as a storage option, lower-cased (`AWS_REGION` becomes `aws_region`).
-An option passed in code wins over the environment. So the usual cloud setup needs no code:
+An option passed in code wins over a variable only under the variable's lower-cased name, such
+as `aws_endpoint_url` for `AWS_ENDPOINT_URL`. `object_store` also accepts other spellings of a
+key (`aws_endpoint`, `AWS_ENDPOINT_URL`), and an option under another spelling leaves both
+values set, so which one applies can change from one process to the next. The usual cloud
+setup needs no code:
 
 ```shell
 export AWS_ACCESS_KEY_ID=...
@@ -117,7 +121,7 @@ and [`AzureConfigKey`](https://docs.rs/object_store/latest/object_store/azure/en
 
 | Store | Keys |
 |---|---|
-| S3 | `aws_access_key_id`, `aws_secret_access_key`, `aws_session_token`, `aws_region`, `aws_endpoint` (S3-compatible stores), `aws_allow_http` |
+| S3 | `aws_access_key_id`, `aws_secret_access_key`, `aws_session_token`, `aws_region`, `aws_endpoint_url` (S3-compatible stores), `aws_allow_http` |
 | GCS | `google_service_account` (path to a key file), `google_service_account_key` (the key JSON) |
 | Azure | `azure_storage_account_name`, `azure_storage_account_key`, `azure_storage_sas_key` |
 
