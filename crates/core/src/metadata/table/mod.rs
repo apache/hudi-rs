@@ -164,6 +164,13 @@ impl Table {
             .with_shared_storage(self.storage.clone())
             .build()
             .await
+            .map_err(|e| match e {
+                // The data table exists, so a missing metadata table is not a missing table.
+                CoreError::TableNotFound(msg) => {
+                    CoreError::MetadataTable(format!("metadata table is missing: {msg}"))
+                }
+                e => e,
+            })
     }
 
     /// Fetch records from the `files` partition of metadata table

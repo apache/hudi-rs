@@ -223,7 +223,11 @@ impl FileGroupReader {
                     images.insert(key, record)?;
                 }
             }
-            Some(previous.resolved_data_schema(before.base_path()).await?)
+            Some(
+                previous
+                    .resolved_data_schema(before.base_path(), &before.log_files)
+                    .await?,
+            )
         } else {
             delta.data_schema_override.clone()
         };

@@ -590,6 +590,20 @@ impl Timeline {
         self.get_latest_commit_time()
     }
 
+    /// Get the greatest completion time across the completed commits of the [Timeline].
+    ///
+    /// Used as the exclusive start of an incremental read, it admits only commits that
+    /// complete later. On timeline layout v1, which records no completion times, returns
+    /// the latest requested time, which is what incremental reads bound there.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::TimelineNoCommit`] when the timeline has no completed commit.
+    pub fn get_latest_completion_time(&self) -> Result<String> {
+        self.get_latest_completion_time_as_option()
+            .map_or_else(|| Err(CoreError::TimelineNoCommit), |t| Ok(t.to_string()))
+    }
+
     /// Create a [TimelineView] as of the given timestamp.
     pub async fn create_view_as_of(&self, timestamp: &str) -> Result<TimelineView> {
         let excludes = self.get_replaced_file_groups_as_of(timestamp).await?;
@@ -889,11 +903,54 @@ mod tests {
 
     #[tokio::test]
     async fn test_timeline_v8_with_archived_enabled() {
+        let timeline =
+            create_test_timeline_with_archived_reads(SampleTable::V8Nonpartitioned.url_to_cow())
+                .await;
+
+        // When TimelineArchivedReadEnabled is true, archived loader should be created
+        assert!(timeline.active_loader.is_layout_two_active());
+        assert!(
+            timeline
+                .archived_loader
+                .as_ref()
+                .map(|l| l.is_layout_two_archived())
+                .unwrap_or(false)
+        );
+    }
+
+    /// An empty `hoodie.archivelog.folder` puts Java's archive logs in `.hoodie`
+    /// itself, next to the active timeline's instant files.
+    #[tokio::test]
+    async fn test_v6_archive_folder_at_meta_folder_returns_active_commits_once() {
+        let path = SampleTable::V6Nonpartitioned.path_to_cow_fresh();
+        let props_path = Path::new(&path).join(".hoodie/hoodie.properties");
+        let props = std::fs::read_to_string(&props_path).unwrap();
+        assert!(props.contains("hoodie.archivelog.folder=archived\n"));
+        std::fs::write(
+            &props_path,
+            props.replace(
+                "hoodie.archivelog.folder=archived\n",
+                "hoodie.archivelog.folder=\n",
+            ),
+        )
+        .unwrap();
+
+        let timeline =
+            create_test_timeline_with_archived_reads(Url::from_file_path(&path).unwrap()).await;
+        let selector = TimelineSelector::completed_commits_in_range(
+            timeline.hudi_configs.clone(),
+            Some("20240101000000000"),
+            Some("20250101000000000"),
+        )
+        .unwrap();
+        let instants = timeline.load_instants(&selector, false).await.unwrap();
+        let times: Vec<&str> = instants.iter().map(|i| i.requested_time.as_str()).collect();
+        assert_eq!(times, vec!["20240418173550988", "20240418173551906"]);
+    }
+
+    async fn create_test_timeline_with_archived_reads(base_url: Url) -> Timeline {
         use crate::config::internal::HudiInternalConfig::TimelineArchivedReadEnabled;
 
-        let base_url = SampleTable::V8Nonpartitioned.url_to_cow();
-
-        // Build initial configs with base path and archived read enabled
         let mut options_map = HashMap::new();
         options_map.insert(
             HudiTableConfig::BasePath.as_ref().to_string(),
@@ -920,20 +977,10 @@ mod tests {
         options_map.extend(table_properties);
         let hudi_configs = Arc::new(HudiConfigs::new(options_map));
 
-        let timeline = TimelineBuilder::new(hudi_configs, storage)
+        TimelineBuilder::new(hudi_configs, storage)
             .build()
             .await
-            .unwrap();
-
-        // When TimelineArchivedReadEnabled is true, archived loader should be created
-        assert!(timeline.active_loader.is_layout_two_active());
-        assert!(
-            timeline
-                .archived_loader
-                .as_ref()
-                .map(|l| l.is_layout_two_archived())
-                .unwrap_or(false)
-        );
+            .unwrap()
     }
 
     async fn create_test_timeline(base_url: Url) -> Timeline {
@@ -1374,6 +1421,45 @@ mod tests {
                 .map(|instant| instant.requested_time.as_str())
                 .collect();
             assert_eq!(requested, kept);
+        }
+    }
+
+    /// The latest completion time is the maximum over completion times, not the completion
+    /// time of the latest-requested commit; layout v1 falls back to the requested time.
+    #[tokio::test]
+    async fn test_get_latest_completion_time_takes_max_completion() {
+        for (base_url, file_names, expected) in [
+            (
+                SampleTable::V8Nonpartitioned.url_to_cow(),
+                [
+                    "20240101000001000_20240101000002000.commit",
+                    "20240101000003000_20240101000009000.commit",
+                    "20240101000004000_20240101000005000.commit",
+                ],
+                "20240101000009000",
+            ),
+            (
+                SampleTable::V6Nonpartitioned.url_to_cow(),
+                [
+                    "20240101000001000.commit",
+                    "20240101000003000.commit",
+                    "20240101000006000.commit",
+                ],
+                "20240101000006000",
+            ),
+        ] {
+            let mut timeline = create_test_timeline(base_url).await;
+            timeline.completed_commits = file_names
+                .iter()
+                .map(|name| Instant::from_str(name).unwrap())
+                .collect();
+            assert_eq!(timeline.get_latest_completion_time().unwrap(), expected);
+
+            timeline.completed_commits.clear();
+            assert!(matches!(
+                timeline.get_latest_completion_time(),
+                Err(CoreError::TimelineNoCommit)
+            ));
         }
     }
 
