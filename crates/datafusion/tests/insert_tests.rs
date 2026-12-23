@@ -129,7 +129,7 @@ async fn latest_commit(base_uri: &str) -> String {
         .await
         .unwrap()
         .timeline
-        .get_latest_commit_timestamp()
+        .get_latest_commit_time()
         .unwrap()
 }
 

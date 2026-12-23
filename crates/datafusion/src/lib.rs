@@ -2195,7 +2195,7 @@ mod tests {
             (table.url_to_cow(), false),
         ] {
             let hudi = HudiDataSource::new(url.as_str()).await.unwrap();
-            let slices = hudi.get_file_slices_cached(&[]).await.unwrap();
+            let slices = hudi.snapshot().get_file_slices_cached(&[]).await.unwrap();
             assert!(slices.iter().all(|s| !s.has_log_file()), "{url}");
 
             let declared = hudi.schema();
