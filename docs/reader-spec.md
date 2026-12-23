@@ -97,6 +97,8 @@ A filter is a `(field, operator, value)` tuple of strings.
 
 For `IN` / `NOT IN`, the value string is split on unescaped commas and trimmed: `("city", "IN", "sf,la,nyc")`. `\,` is a literal comma and `\\` is a literal backslash, so values that contain commas survive: `("name", "IN", "Smith\\, John,Jane")` parses to `["Smith, John", "Jane"]`.
 
+To match `IN` / `NOT IN` values exactly, with no splitting or trimming, pass them as a list: in Python `("id", "IN", [" a", "c,d"])`, in Rust a `Filter` built with `Filter::new` or `col("id").in_list([...])`.
+
 `with_filters` parses and cardinality-validates upfront; an unrecognized operator or empty `IN` / `NOT IN` value list errors at the builder rather than at read time.
 
 The `field` may be any column. Filters drive these:
@@ -132,6 +134,7 @@ All public symbols are re-exported from the `hudi` crate.
 | `create_file_group_reader_with_options(read_options, extra_storage_overrides)` | `Result<FileGroupReader>`                            |
 | `read(&ReadOptions)`                                                       | `Result<Vec<RecordBatch>>` (dispatches on `query_type`) |
 | `read_stream(&ReadOptions)`                                                | `Result<BoxStream<'static, Result<RecordBatch>>>` (errors on `Incremental`) |
+| `get_read_schema(&ReadOptions)`                                            | `Result<Schema>`, the schema of the read's batches |
 | `compute_table_stats(Option<&ReadOptions>)`                                | `Option<(u64, u64)>` — `(rows, byte_size)`; see §7   |
 | `base_file_column_stats(&[FileSlice])`                                     | `Result<Option<Vec<HashMap<String, BaseFileColumnStats>>>>`: approximate, from the metadata table's `column_stats` partition |
 
@@ -229,6 +232,7 @@ Available pairs: `with_hudi_option` / `with_hudi_options`, `with_storage_option`
 | `FileSlice::file_id()` / `base_instant_time()` / `has_log_file()`                                             | Slice identity / version / MOR-with-deltas flag.       |
 | `FileSlice::base_file_relative_path()` / `log_file_relative_path(&LogFile)`                                   | Paths relative to the table base URI.                  |
 | `FileSlice::total_size_bytes()`                                                                                | Sum of base + log file on-disk sizes. Missing metadata contributes 0. |
+| `FileSlice::from_file_names(partition_path, base_file_name, log_file_names)`                                  | Rebuild a slice from its file names; an empty base file name gives a log-only slice. |
 
 `FileSlice` uses the base file's `num_records` as the record count for the slice. Log file records are not counted separately because they merge into the base file record batch during reads — the base file count represents the materialized output. This applies to both snapshot and incremental stats. `total_size_bytes()` includes log file on-disk sizes since they contribute to I/O cost. A file slice without a base file (log-only group) is readable under file group reader version 2 (the default); having no base file, it contributes no base-file record count and only log sizes to `total_size_bytes()`.
 
@@ -265,7 +269,10 @@ table = (
 | `get_file_slices(options=None)`                                                                    | `List[HudiFileSlice]` (dispatches on `options.query_type`) |
 | `create_file_group_reader_with_options(read_options=None, extra_storage_overrides=None)` | `HudiFileGroupReader`                    |
 | `read(options=None)`                                                                               | `List[pyarrow.RecordBatch]` (dispatches on `query_type`) |
-| `read_stream(options=None)`                                                                        | `HudiRecordBatchStream` (errors on `Incremental`) |
+| `read_stream(options=None)`                                                                        | `HudiRecordBatchStream` (errors on `Incremental`); exports `__arrow_c_stream__` with the read schema |
+| `get_read_schema(options=None)`                                                                    | `pyarrow.Schema` of the batches a read returns |
+| `to_pyarrow_table(options=None)` / `to_pandas(options=None)`                                      | `pyarrow.Table` / `pandas.DataFrame`, with the read schema when no row matches |
+| `to_dataset(options=None)`                                                                         | `HudiDataset`: lazy; each scan is a new read, merged on MOR |
 | `compute_table_stats(options=None)`                                                                | `Optional[Tuple[int, int]]`; see §7      |
 
 ### `HudiFileGroupReader`
@@ -325,7 +332,7 @@ A single-use iterator returned by streaming APIs. `for batch in stream:` or `nex
 | `HudiTimeline.get_latest_avro_schema()` / `get_latest_schema()`                                  | `str` / `pyarrow.Schema`                               |
 | `HudiInstant` properties: `requested_time`, `completion_time`, `action`, `state`, `epoch_millis` | read-only                                              |
 | `HudiFileSlice` attributes: `file_id`, `partition_path`, `base_instant_time`, `base_file_name`, `base_file_size`, `base_file_byte_size`, `log_file_names`, `log_file_sizes`, `num_records` | read-only |
-| `HudiFileSlice.base_file_relative_path()` / `log_files_relative_paths()`                         | `str` / `List[str]`                                    |
+| `HudiFileSlice.base_file_relative_path()` / `log_files_relative_paths()`                         | `str` (empty with no base file) / `List[str]`          |
 | `HudiFileSlice.total_size_bytes()` / `has_log_files()`                                           | `int` / `bool`                                         |
 
 ## 6. Caller expectations
@@ -359,6 +366,8 @@ A timezone offset (`Z` or `±HH:MM`) is required for RFC 3339 inputs — naive `
 ### Empty results
 
 A table with no completed commits yields empty `Vec` / `List` for eager reads and `get_file_slices`, and an empty stream for `read_stream` and `get_file_slices_stream`.
+
+`get_read_schema` gives the schema a read's batches carry before any is read: the table's current schema, with meta fields when the table populates them, narrowed to the projection in its order. It is empty for a table with no commit and no create schema, whatever the projection, as a read of that table returns no batches. Python's `to_pyarrow_table` and the stream export use it, so a read that matches no rows still has its columns. This holds for file group reader version 2, the default; with `hoodie.read.file.group.reader.version=1` a read can return a base file's own columns, which `to_pyarrow_table` and the stream export refuse.
 
 ### Errors
 

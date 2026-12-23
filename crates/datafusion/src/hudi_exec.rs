@@ -181,8 +181,8 @@ impl HudiScanExec {
 /// this projection. When a cast is needed, a batch whose width or cast column
 /// name differs from the declared schema is an error: casting across a
 /// misaligned position would hide the misalignment. Each field keeps the batch's
-/// nullability, because a meta field the table does not populate is declared
-/// non-nullable yet read back as nulls.
+/// nullability, so a column declared non-nullable but read back with nulls
+/// still rebuilds.
 fn cast_batch_to_schema(batch: RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
     let to_view = |from: &DataType, to: &DataType| view_type(from).as_ref() == Some(to);
     let needs_cast = batch
@@ -969,8 +969,8 @@ mod tests {
         );
     }
 
-    /// A meta field the table does not populate is declared non-nullable but
-    /// read back with nulls; only its type may change, not its nullability.
+    /// A column declared non-nullable but read back with nulls changes only its
+    /// type, not its nullability.
     #[test]
     fn cast_batch_to_schema_keeps_the_batch_nullability() {
         use arrow_array::StringArray;
