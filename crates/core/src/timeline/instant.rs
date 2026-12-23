@@ -160,10 +160,23 @@ impl PartialOrd for Instant {
 }
 
 impl Ord for Instant {
+    /// By instant time string, as Java compares instant times, not by `epoch_millis`: a local
+    /// time skipped by a clock change maps past the times just after the gap, so ordering by
+    /// the moment would put its commit after later ones.
     fn cmp(&self, other: &Self) -> Ordering {
-        self.epoch_millis
-            .cmp(&other.epoch_millis)
+        instant_time_sort_key(&self.requested_time)
+            .cmp(&instant_time_sort_key(&other.requested_time))
             .then_with(|| self.state.cmp(&other.state))
+    }
+}
+
+/// `instant_time` in a form whose string order is time order: a seconds-only
+/// `yyyyMMddHHmmss` time is read as its first millisecond, as it parses.
+pub(crate) fn instant_time_sort_key(instant_time: &str) -> std::borrow::Cow<'_, str> {
+    if instant_time.len() == 14 {
+        format!("{instant_time}000").into()
+    } else {
+        instant_time.into()
     }
 }
 

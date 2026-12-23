@@ -21,7 +21,7 @@ use crate::config::HudiConfigs;
 use crate::config::table::HudiTableConfig;
 use crate::error::CoreError;
 use crate::timeline::Timeline;
-use crate::timeline::instant::{Action, Instant, State};
+use crate::timeline::instant::{Action, Instant, State, instant_time_sort_key};
 use chrono::{DateTime, Utc};
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -424,16 +424,18 @@ impl TimelineSelector {
         };
 
         let dt = Instant::parse_datetime(requested_time, &self.timezone)?;
-        if let Some(start) = self.start_datetime
-            && dt < start
+        // Bounds compare instant time strings, the order the timeline is sorted in.
+        let key = instant_time_sort_key(requested_time);
+        if let Some(start) = self.start_timestamp.as_deref()
+            && key < instant_time_sort_key(start)
         {
             return Err(CoreError::Timeline(format!(
                 "Instant not created for due to timestamp before start datetime: {file_name}"
             )));
         }
 
-        if let Some(end) = self.end_datetime
-            && dt >= end
+        if let Some(end) = self.end_timestamp.as_deref()
+            && key >= instant_time_sort_key(end)
         {
             return Err(CoreError::Timeline(format!(
                 "Instant not created for due to timestamp after or at end datetime: {file_name}"
@@ -518,25 +520,30 @@ impl TimelineSelector {
     /// Correct for layout v1, which records no completion timestamps at all —
     /// Hudi's own `CompletionTimeQueryViewV1` is in the same position.
     fn select_by_requested_time(&self, timeline: &Timeline) -> Result<Vec<Instant>> {
-        let time_pruned_instants = if let Some(start) = self.start_datetime {
+        // Binary search by instant time string, the order `completed_commits` is sorted in.
+        fn at_or_before(bound: &str) -> impl Fn(&Instant) -> bool + '_ {
+            let bound = instant_time_sort_key(bound);
+            move |instant| instant_time_sort_key(&instant.requested_time) <= bound
+        }
+        let time_pruned_instants = if let Some(start) = self.start_timestamp.as_deref() {
             // Find first instant > start using binary search
             let start_pos = timeline
                 .completed_commits
-                .partition_point(|instant| instant.epoch_millis <= start.timestamp_millis());
+                .partition_point(at_or_before(start));
 
-            if let Some(end) = self.end_datetime {
+            if let Some(end) = self.end_timestamp.as_deref() {
                 // Find first instant > end using binary search
-                let end_pos = timeline.completed_commits[start_pos..]
-                    .partition_point(|instant| instant.epoch_millis <= end.timestamp_millis());
+                let end_pos =
+                    timeline.completed_commits[start_pos..].partition_point(at_or_before(end));
                 &timeline.completed_commits[start_pos..start_pos + end_pos]
             } else {
                 &timeline.completed_commits[start_pos..]
             }
-        } else if let Some(end) = self.end_datetime {
+        } else if let Some(end) = self.end_timestamp.as_deref() {
             // Find first instant > end using binary search
             let end_pos = timeline
                 .completed_commits
-                .partition_point(|instant| instant.epoch_millis <= end.timestamp_millis());
+                .partition_point(at_or_before(end));
             &timeline.completed_commits[..end_pos]
         } else {
             &timeline.completed_commits[..]
@@ -727,10 +734,10 @@ mod tests {
     ) -> TimelineSelector {
         TimelineSelector {
             timezone: "UTC".to_string(),
+            start_timestamp: start_datetime.map(|dt| dt.format("%Y%m%d%H%M%S%3f").to_string()),
+            end_timestamp: end_datetime.map(|dt| dt.format("%Y%m%d%H%M%S%3f").to_string()),
             start_datetime,
             end_datetime,
-            start_timestamp: None,
-            end_timestamp: None,
             range_on_completion_time: false,
             states: states.to_vec(),
             actions: actions.to_vec(),
@@ -919,8 +926,8 @@ mod tests {
         end: Option<&str>,
     ) -> TimelineSelector {
         TimelineSelector {
-            start_timestamp: None,
-            end_timestamp: None,
+            start_timestamp: start.map(str::to_string),
+            end_timestamp: end.map(str::to_string),
             range_on_completion_time: false,
             states: vec![State::Completed],
             actions: vec![Action::Commit, Action::ReplaceCommit],

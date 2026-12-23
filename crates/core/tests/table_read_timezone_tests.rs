@@ -166,4 +166,24 @@ async fn test_unset_timezone_reads_instants_as_local_time() {
         let expected: DateTime<chrono::Utc> = utc.parse().unwrap();
         assert_eq!(parsed, expected, "{instant}");
     }
+
+    // A skipped 02:50 maps past 03:05, the moment after the gap, but its commit still sorts
+    // first: instants order by their time strings, as in Java.
+    let commit = |name: &str| Instant::try_from_file_name_and_timezone(name, "local").unwrap();
+    let mut commits = [
+        commit("20260308030500000.commit"),
+        commit("20260308025000000.commit"),
+        commit("20260308015900000.commit"),
+    ];
+    assert!(commits[1].epoch_millis > commits[0].epoch_millis);
+    commits.sort();
+    let order: Vec<&str> = commits.iter().map(|c| c.requested_time.as_str()).collect();
+    assert_eq!(
+        order,
+        [
+            "20260308015900000",
+            "20260308025000000",
+            "20260308030500000"
+        ]
+    );
 }
