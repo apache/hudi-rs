@@ -27,6 +27,7 @@ pub type Result<T, E = CoreError> = std::result::Result<T, E>;
 
 /// Errors returned by hudi-core APIs.
 #[derive(Error, Debug)]
+#[non_exhaustive]
 pub enum CoreError {
     /// An Arrow operation failed (schema mismatch, cast, or batch construction).
     #[error(transparent)]
