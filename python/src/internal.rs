@@ -1839,9 +1839,9 @@ impl HudiTable {
     ///     ValueError: If ``operation`` is not a write operation.
     ///     HudiCoreError: If the table is not supported, such as a merge-on-read
     ///         table or the metadata table index above; if ``partition_paths`` is
-    ///         given for an operation other than ``"insert_overwrite"`` and
-    ///         ``"delete_partition"``, or is missing for ``"delete_partition"``; or if
-    ///         a partition path has an empty, ``.`` or ``..`` segment, is empty on a
+    ///         non-empty for an operation other than ``"insert_overwrite"`` and
+    ///         ``"delete_partition"``, or is missing or empty for ``"delete_partition"``;
+    ///         or if a partition path has an empty, ``.`` or ``..`` segment, is empty on a
     ///         partitioned table, or is not empty on an unpartitioned table. No
     ///         instant is created.
     #[pyo3(signature = (operation, *, partition_paths=None))]
