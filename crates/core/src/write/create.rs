@@ -437,7 +437,6 @@ impl TableCreateBuilder {
             .transpose()?
             .unwrap_or(TimelineTimezoneValue::Local)
             .java_name();
-        crate::write::set_commit_timezone(timeline_timezone);
         // A write option, not a table property: it is used for the bootstrap
         // HFiles and handed to the returned handle, never persisted.
         let metadata_hfile_compression = self
@@ -672,6 +671,7 @@ impl TableCreateBuilder {
                     self.column_stats_enabled,
                     partition_stats_enabled,
                     metadata_hfile_codec,
+                    timeline_timezone,
                 )
                 .await?;
             }
