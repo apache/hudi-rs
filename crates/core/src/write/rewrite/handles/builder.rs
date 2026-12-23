@@ -357,8 +357,10 @@ impl<H> WriteHandleBuilder<H> {
             first_file: logs.is_empty() && self.slice.base.is_none(),
             limit,
             marker_io_type: match kind {
-                HandleKind::Merge => MarkerIoType::Merge,
-                HandleKind::Create | HandleKind::Append(_) => MarkerIoType::Create,
+                HandleKind::Merge if self.slice.base.is_some() => MarkerIoType::Merge,
+                HandleKind::Create | HandleKind::Merge | HandleKind::Append(_) => {
+                    MarkerIoType::Create
+                }
             },
             marked: Arc::default(),
         })
@@ -377,12 +379,13 @@ impl WriteHandleBuilder<CreateHandle> {
 
 impl WriteHandleBuilder<MergeHandle> {
     /// Apply upserts and deletes to a COW file group with no committed base
-    /// file, instead of rewriting a supplied slice. Use it for the group's first
-    /// flush of the instant; a later flush passes this output as its base file.
+    /// file, instead of rewriting a supplied slice. Use it for the group's
+    /// flushes of the instant until one returns a status; a later flush passes
+    /// that output as its base file.
     /// The output is the group's first base file under the supplied write token,
-    /// so the caller creates a CREATE marker for `path()`, as Java's
-    /// `FlinkCreateHandle` does for a new bucket. Each key keeps its winning
-    /// operation, and winning deletes are counted but write nothing.
+    /// so its marker is CREATE, as Java's `FlinkCreateHandle` stores for a new
+    /// bucket. Each key keeps its winning operation, and winning deletes are
+    /// counted but write nothing.
     pub fn with_empty_file_group(mut self) -> Self {
         self.empty_group = true;
         self
@@ -415,7 +418,9 @@ impl WriteHandleBuilder<AppendHandle> {
     /// delete block, in input order, and readers merge them. Because the delete
     /// block follows the data block, a key's delete beats its upserts from the
     /// same flush under commit-time ordering, and under event-time ordering
-    /// when its ordering value ties a later upsert's or is null.
+    /// when its ordering value ties a later upsert's or is null. This holds for
+    /// file group reader version 2, the default; version 1 can resolve such
+    /// ties differently.
     pub fn with_precombine(mut self, enabled: bool) -> Self {
         self.precombine = enabled;
         self

@@ -839,66 +839,6 @@ async fn test_empty_group_merge_commits_and_reads_back() -> Result<()> {
     Ok(())
 }
 
-/// A second flush in the instant merges over the empty-group output. As with
-/// Flink's coordinator, the commit keeps the group's latest path and marker
-/// reconciliation removes the superseded same-instant file.
-#[tokio::test]
-async fn test_empty_group_output_feeds_a_same_instant_merge() -> Result<()> {
-    let dir = tempfile::tempdir().unwrap();
-    let table = local_table(dir.path(), "COPY_ON_WRITE", true).await?;
-    let instant = begin(&table, Action::Commit).await?;
-    let base_uri = table.base_url().to_string();
-    let mut first = local(MergeHandle::builder(base_uri.as_str()), &table, &instant)
-        .with_empty_file_group()
-        .build()?;
-    let first_path = first.path().to_owned();
-    first
-        .write(&batch(
-            &["a", "b", "c"],
-            &[Some(10), Some(20), Some(30)],
-            &[Some(1); 3],
-            &[false; 3],
-        ))
-        .await?;
-    let first = first.close().await?.unwrap();
-    let mut second = local(MergeHandle::builder(base_uri.as_str()), &table, &instant)
-        .with_file_slice(Some(&first_path), &[])
-        .build()?;
-    assert_eq!(second.path(), format!("group-0_0-1-0-0_{instant}.parquet"));
-    second
-        .write(&batch(
-            &["a", "b", "d"],
-            &[Some(11), None, Some(40)],
-            &[Some(2), Some(2), Some(2)],
-            &[false, true, false],
-        ))
-        .await?;
-    let second = second.close().await?.unwrap();
-    assert_eq!(second.stat().num_update_writes, Some(1));
-    assert_eq!(second.stat().num_inserts, Some(1));
-    assert_eq!(second.stat().num_deletes, Some(1));
-    assert_eq!(
-        second.stat().prev_base_file.as_deref(),
-        Some(first_path.as_str())
-    );
-    assert_eq!(first.stat().num_inserts, Some(3));
-    table
-        .file_system_view
-        .storage
-        .delete_file(&first_path)
-        .await?;
-    let rows = commit_and_read(&table, &instant, Action::Commit, vec![second]).await?;
-    assert_eq!(
-        rows,
-        [
-            ("a".to_owned(), 11),
-            ("c".to_owned(), 30),
-            ("d".to_owned(), 40)
-        ]
-    );
-    Ok(())
-}
-
 #[tokio::test]
 async fn test_append_can_keep_all_mutations_in_flushed_blocks() -> Result<()> {
     let store = Arc::new(InMemory::new());

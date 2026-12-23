@@ -559,10 +559,12 @@ impl MergeHandle {
         &self.staged.path
     }
 
-    /// Create the MERGE marker for [`Self::path`], as Flink's handles do with
-    /// `WriteMarkers#createIfNotExists`. Optional: [`Self::close`] creates it
-    /// before storing the file unless this future completed first; await it
-    /// before the first [`Self::write`] to fail before any rows are encoded.
+    /// Create the marker for [`Self::path`], as Flink's handles do with
+    /// `WriteMarkers#createIfNotExists`: MERGE for a rewrite, CREATE for the
+    /// first base file of an empty file group. Optional: [`Self::close`]
+    /// creates it before storing the file unless this future completed first;
+    /// await it before the first [`Self::write`] to fail before any rows are
+    /// encoded.
     pub fn create_marker(&self) -> impl Future<Output = Result<()>> + Send + 'static {
         self.staged.create_marker()
     }

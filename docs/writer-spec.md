@@ -136,14 +136,15 @@ Deleting the last row is a rewrite and produces a status.
 `with_empty_file_group()` applies the first flush of an instant to a COW group
 with no committed base file, as Flink does for the first write into a new
 bucket. The builder then rejects a base file and uses the supplied write token
-as-is. The output is the group's first base file, so the caller creates a
+as-is. The output is the group's first base file, so the handle stores a
 CREATE marker for `path()`, matching the IOType of Java's `FlinkCreateHandle`.
 Each key keeps its winning operation under the table's merge mode and
 ordering rules. Winning deletes write nothing and are counted in `numDeletes`,
 as with a create handle. A flush whose every key ends deleted returns `None`
 with no file. The status reports every written row as an insert with
 `prevCommit` `null` and no `prevBaseFile`. A later flush in the same instant
-passes this output as its base file.
+passes this output as its base file, or uses `with_empty_file_group()` again
+if every earlier flush returned `None`.
 
 For a new group, use a create handle when the flush holds plain inserts, at
 most one per key. Use `with_empty_file_group()` when it can hold several
@@ -174,7 +175,9 @@ different blocks, and readers apply the delete block last, as with Java's
 `HoodieAppendHandle`. Under commit-time ordering the key's delete wins over
 its upserts from that flush. Under event-time ordering it also wins when its
 ordering value equals a later upsert's, or when it has no ordering value,
-where precombine would have kept the later upsert.
+where precombine would have kept the later upsert. This describes file group
+reader version 2, the default; version 1 can resolve ties within a flush
+differently.
 
 ## Commit
 
@@ -193,7 +196,7 @@ through `Table`, following Java's write client:
 2. Each handle stores a direct marker for its `path()` before the file, in
    `close` unless `create_marker()` already did: CREATE for create and append
    handles (Java `WriteMarkers#createLogMarkerIfNotExists` for log files),
-   MERGE for merge handles.
+   MERGE for merge handles, except CREATE with `with_empty_file_group()`.
 3. `commit(instant, statuses, schema, options)` takes every flush's `WriteStatus` in
    flush order and merges a file group's statuses as above. Before any side
    effect it drops a repeated status and refuses a status of another
