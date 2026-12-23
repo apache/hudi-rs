@@ -88,7 +88,7 @@ except HudiCoreError as e:
 ```
 
 ```text
-Write error: append batch schema does not match table schema (table fields=[("uuid", Utf8), ("city", Utf8), ("fare", Float64)], batch fields=[("uuid", Utf8), ("city", Utf8), ("fare", Float64), ("tip", Float64)])
+Data type error: append batch schema does not match table schema (table fields=[("uuid", Utf8), ("city", Utf8), ("fare", Float64)], batch fields=[("uuid", Utf8), ("city", Utf8), ("fare", Float64), ("tip", Float64)])
 ```
 
 An empty input fails with `append requires at least one RecordBatch` rather than making an
