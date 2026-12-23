@@ -196,6 +196,35 @@
  {
   "action": "compaction",
   "archive": "mor",
+  "metadata": {
+   "extraMetadata": {
+    "engine": "SPARK",
+    "hudi.version": "1.3.0-SNAPSHOT"
+   },
+   "missingSchedulePartitions": [],
+   "operations": [
+    {
+     "baseInstantTime": "20261222130501939",
+     "bootstrapFilePath": null,
+     "dataFilePath": "0f170dd4-4a06-4b17-a4eb-3021592c5001-0_0-282-266_20261222130501939.parquet",
+     "deltaFilePaths": [
+      ".0f170dd4-4a06-4b17-a4eb-3021592c5001-0_20261222130501939.log.1_0-332-318"
+     ],
+     "fileId": "0f170dd4-4a06-4b17-a4eb-3021592c5001-0",
+     "metrics": {
+      "TOTAL_IO_MB": 0.0,
+      "TOTAL_IO_READ_MB": 0.0,
+      "TOTAL_IO_WRITE_MB": 0.0,
+      "TOTAL_LOG_FILES": 1.0,
+      "TOTAL_LOG_FILES_SIZE": 788.0
+     },
+     "partitionPath": "p0"
+    }
+   ],
+   "preserveHoodieMetadata": false,
+   "strategy": null,
+   "version": 2
+  },
   "metadata_avro_bytes": true,
   "requested_time": "20261222130503573",
   "state": "REQUESTED"

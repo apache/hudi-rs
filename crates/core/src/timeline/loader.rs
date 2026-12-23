@@ -551,8 +551,9 @@ impl TimelineLoader {
 
     /// The metadata of an instant on the layout-1 archived timeline, as JSON:
     /// the archived entry's metadata field that Java's
-    /// `ArchivedTimelineV1.getInstantDetails` reads, with object keys sorted. `{}` when the archived entry carries none, as
-    /// hudi-cli's `show archived commits` prints it.
+    /// `ArchivedTimelineV1.getInstantDetails` reads, with object keys sorted.
+    /// An empty string when the entry carries none: Java gives no content
+    /// there, and an empty instant file on the active timeline reads the same.
     ///
     /// # Errors
     ///
@@ -592,9 +593,9 @@ impl TimelineLoader {
                 instant.file_name()
             ))
         })?;
-        let metadata = entry
-            .into_metadata_json()?
-            .unwrap_or_else(|| Value::Object(Map::new()));
+        let Some(metadata) = entry.into_metadata_json()? else {
+            return Ok(String::new());
+        };
         serde_json::to_string(&metadata)
             .map_err(|e| CoreError::Timeline(format!("Failed to serialize metadata to JSON: {e}")))
     }

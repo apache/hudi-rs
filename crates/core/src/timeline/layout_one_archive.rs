@@ -329,7 +329,11 @@ mod tests {
 
     /// Java-written archive files of a table-version-6 MOR table (delta commits,
     /// a replace commit, a compaction completing as a commit) and COW table (two
-    /// cleans), with what Java's `ArchivedTimelineV1` reads from them.
+    /// cleans), with what Java's `ArchivedTimelineV1` reads from them. Java keeps
+    /// a compaction plan as Avro bytes (`metadata_avro_bytes`); its `metadata`
+    /// is what Java prints for those bytes decoded as a `HoodieCompactionPlan`
+    /// (`HoodieAvroUtils.bytesToAvro(bytes, HoodieCompactionPlan.getClassSchema())`,
+    /// printed by Hudi 1.1.1).
     fn fixture_dir() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/timeline/layout_one_archive")
     }
@@ -353,10 +357,8 @@ mod tests {
     struct JavaEntry {
         archive: String,
         key: (String, String, State),
-        /// `None` for an entry with no metadata, and for a compaction plan,
-        /// which Java holds as Avro bytes.
+        /// `None` for an entry with no metadata.
         metadata: Option<Json>,
-        metadata_is_avro_bytes: bool,
     }
 
     fn java_entries(archive: Option<&str>) -> Vec<JavaEntry> {
@@ -381,7 +383,6 @@ mod tests {
                         state,
                     ),
                     metadata: row.get("metadata").cloned().filter(|m| !m.is_null()),
-                    metadata_is_avro_bytes: row.get("metadata_avro_bytes").is_some(),
                 }
             })
             .filter(|entry| archive.is_none_or(|a| a == entry.archive))
@@ -460,24 +461,19 @@ mod tests {
         );
         for instant in &instants {
             let expected = java.iter().find(|e| e.key == key_of(instant)).unwrap();
-            let json: Json = serde_json::from_str(
-                &loader
-                    .load_archived_instant_metadata_as_json(instant)
-                    .await
-                    .unwrap(),
-            )
-            .unwrap();
-            if expected.metadata_is_avro_bytes {
-                let operations = json["operations"].as_array().unwrap();
-                assert!(
-                    !operations.is_empty() && operations.iter().all(|op| op["fileId"].is_string())
-                );
-            } else {
-                let expected_json = expected
-                    .metadata
-                    .clone()
-                    .unwrap_or_else(|| Json::Object(Default::default()));
-                assert_eq!(json, expected_json, "metadata of {:?}", expected.key);
+            let json = loader
+                .load_archived_instant_metadata_as_json(instant)
+                .await
+                .unwrap();
+            match &expected.metadata {
+                Some(metadata) => assert_eq!(
+                    serde_json::from_str::<Json>(&json).unwrap(),
+                    *metadata,
+                    "metadata of {:?}",
+                    expected.key
+                ),
+                // Java gives no content, as an empty active instant file reads.
+                None => assert_eq!(json, "", "metadata of {:?}", expected.key),
             }
         }
     }
@@ -909,6 +905,11 @@ mod tests {
         let json: Json =
             serde_json::from_str(&on.get_instant_metadata_in_json(instant).await.unwrap()).unwrap();
         assert_eq!(Some(json), archived_delta.metadata);
+        // An archived entry with no metadata reads as an empty string, as an
+        // empty active instant file does.
+        let bare = java.iter().find(|e| e.metadata.is_none()).unwrap();
+        let bare = listed.iter().find(|i| key_of(i) == bare.key).unwrap();
+        assert_eq!(on.get_instant_metadata_in_json(bare).await.unwrap(), "");
 
         // An instant still on the active timeline is read from there.
         std::fs::write(table.path().join(&active_on_both), br#"{"active":true}"#).unwrap();
