@@ -21,6 +21,7 @@
 //! `docs/writer-spec.md`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 use futures::{StreamExt, TryStreamExt};
 
@@ -202,6 +203,157 @@ async fn ensure_not_rolling_back(
     Ok(())
 }
 
+/// The schema to commit `instant` with: `schema`, with every column the
+/// table's latest schema declares nullable kept nullable, as `append` widens
+/// its batches, since older files may hold nulls there. Refused when the
+/// table's files cannot be read as `schema`: readers read every file as the
+/// latest committed schema, so each of its columns must still be in `schema`,
+/// with the same type, an Avro promotion, or a struct or list whose children
+/// are, and a new column must be nullable. This is stricter than Java's
+/// default `HoodieTable#validateSchema`, which refuses only a dropped column;
+/// with `hoodie.avro.schema.validate` it also checks types.
+async fn evolved_schema(
+    table: &Table,
+    timeline: &[FileMetadata],
+    instant: &str,
+    schema: &arrow_schema::Schema,
+) -> Result<arrow_schema::Schema> {
+    let Some(table_schema) = latest_committed_schema(table, timeline).await? else {
+        return Ok(schema.clone());
+    };
+    let table_schema = super::append::strip_meta_fields_from_schema(&table_schema);
+    // Compared as the commit records it, so representation details the Avro
+    // schema does not keep (child field names, string encodings) do not count.
+    let recorded = crate::schema::resolver::avro_json_to_arrow_schema(
+        &super::append::arrow_schema_to_avro_json(&super::append::strip_meta_fields_from_schema(
+            schema,
+        ))?,
+    )?;
+    let refuse = |reason: String| {
+        CoreError::Schema(format!(
+            "cannot commit {instant}: the table's files cannot be read as its schema: {reason}"
+        ))
+    };
+    for field in table_schema.fields() {
+        let Some(index) = crate::schema::batch_evolution::index_of_ci(&recorded, field.name())?
+        else {
+            return Err(refuse(format!("it drops column '{}'", field.name())));
+        };
+        let to = recorded.field(index).data_type();
+        if !evolves_to(field.data_type(), to) {
+            return Err(refuse(format!(
+                "column '{}' changes from {} to {to}",
+                field.name(),
+                field.data_type()
+            )));
+        }
+    }
+    for field in recorded.fields() {
+        if !field.is_nullable()
+            && crate::schema::batch_evolution::index_of_ci(&table_schema, field.name())?.is_none()
+        {
+            return Err(refuse(format!(
+                "new column '{}' is not nullable",
+                field.name()
+            )));
+        }
+    }
+    let fields: Vec<arrow_schema::FieldRef> = schema
+        .fields()
+        .iter()
+        .map(|field| {
+            match crate::schema::batch_evolution::index_of_ci(&table_schema, field.name()) {
+                Ok(Some(index)) => Arc::new(widened(field, table_schema.field(index))),
+                _ => field.clone(),
+            }
+        })
+        .collect();
+    Ok(arrow_schema::Schema::new_with_metadata(
+        fields,
+        schema.metadata().clone(),
+    ))
+}
+
+/// `field`, nullable wherever `table` is, through struct children and list
+/// items of the same name.
+fn widened(field: &arrow_schema::Field, table: &arrow_schema::Field) -> arrow_schema::Field {
+    use arrow_schema::DataType::*;
+    let data_type = match (field.data_type(), table.data_type()) {
+        (Struct(children), Struct(table_children)) => Struct(
+            children
+                .iter()
+                .map(
+                    |child| match table_children.iter().find(|t| t.name() == child.name()) {
+                        Some(table_child) => Arc::new(widened(child, table_child)),
+                        None => child.clone(),
+                    },
+                )
+                .collect(),
+        ),
+        (List(item), List(table_item)) => List(Arc::new(widened(item, table_item))),
+        (data_type, _) => data_type.clone(),
+    };
+    field
+        .clone()
+        .with_data_type(data_type)
+        .with_nullable(field.is_nullable() || table.is_nullable())
+}
+
+/// Whether a value of type `from` reads as `to`: the same type, an Avro
+/// promotion (the allowlist readers convert by), or a struct or list whose
+/// children do. A struct may add nullable children, matched by exact name as
+/// readers match them, and drop none.
+fn evolves_to(from: &arrow_schema::DataType, to: &arrow_schema::DataType) -> bool {
+    use arrow_schema::DataType::*;
+    match (from, to) {
+        (Struct(from), Struct(to)) => {
+            from.iter().all(|f| {
+                to.iter()
+                    .find(|t| t.name() == f.name())
+                    .is_some_and(|t| evolves_to(f.data_type(), t.data_type()))
+            }) && to
+                .iter()
+                .all(|t| t.is_nullable() || from.iter().any(|f| f.name() == t.name()))
+        }
+        (List(from), List(to)) => evolves_to(from.data_type(), to.data_type()),
+        _ => from == to || crate::schema::batch_evolution::is_promotion(from, to),
+    }
+}
+
+/// The schema of the latest completed commit in `timeline` that records one,
+/// as Java's `TableSchemaResolver` walks back to it, or `None` when none does.
+async fn latest_committed_schema(
+    table: &Table,
+    timeline: &[FileMetadata],
+) -> Result<Option<arrow_schema::Schema>> {
+    let mut completed: Vec<Instant> = timeline
+        .iter()
+        .filter_map(|file| file.name.parse::<Instant>().ok())
+        .filter(|instant| {
+            instant.state == State::Completed
+                && matches!(
+                    instant.action,
+                    Action::Commit | Action::DeltaCommit | Action::ReplaceCommit
+                )
+        })
+        .collect();
+    completed.sort();
+    for instant in completed.iter().rev() {
+        let metadata = table.timeline.get_instant_metadata(instant).await?;
+        match crate::schema::resolver::resolve_avro_schema_from_commit_metadata(&metadata) {
+            Ok(schema) => {
+                return crate::schema::resolver::avro_json_to_arrow_schema(
+                    &crate::schema::resolver::sanitize_avro_schema_str(&schema),
+                )
+                .map(Some);
+            }
+            Err(CoreError::SchemaNotFound(_)) => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(None)
+}
+
 /// Inflight commit instants, oldest first.
 pub(crate) async fn pending_commits(table: &Table) -> Result<Vec<String>> {
     Ok(timeline_listing(&timeline_files(table).await?)
@@ -245,6 +397,7 @@ pub(crate) async fn commit(
             state => ensure_inflight(&state, instant)?,
         }
         ensure_not_rolling_back(table, &files, instant).await?;
+        let schema = &evolved_schema(table, &files, instant, schema).await?;
         let operation = started_operation(table, instant).await?;
         bytes = commit_metadata_bytes_with_extra(
             table,
