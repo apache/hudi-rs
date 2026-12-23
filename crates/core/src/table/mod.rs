@@ -1028,9 +1028,9 @@ impl Table {
     ///
     /// # Errors
     ///
-    /// Fails with [`CoreError::Write`] on a filter with `AND` or `OR` outside a quoted value,
-    /// or whose value is not one literal: a quoted string, or a token without spaces or
-    /// symbols.
+    /// Fails with [`CoreError::Write`] on a filter that is not one comparison: its field must be
+    /// one token, and its value one literal, a quoted string or a token without spaces or
+    /// symbols. So `AND` and `OR` are refused outside a quoted value.
     pub async fn delete(&mut self, filter: &str) -> Result<WriteResult> {
         let filter = parse_write_filter(filter)?;
         ensure_record_key_list_parsable(&self.hudi_configs, &filter)?;
@@ -3097,11 +3097,6 @@ fn parse_write_filter(filter: &str) -> Result<Filter> {
             "write filter must be {WRITE_FILTER_GRAMMAR}, got '{filter}'"
         ))
     };
-    // The split below takes everything after the operator as the value, so an unquoted
-    // `AND`/`OR` would become part of a value: `id != a AND x > 1` would match every row.
-    if has_unquoted_connective(filter) {
-        return Err(invalid());
-    }
     // `NOT IN` must be tried before `IN`, which it contains as a substring.
     const OPERATORS: [&str; 8] = ["!=", ">=", "<=", "=", ">", "<", " NOT IN ", " IN "];
     for operator in OPERATORS {
@@ -3111,6 +3106,11 @@ fn parse_write_filter(filter: &str) -> Result<Filter> {
             let raw = value.trim();
             if field.is_empty() || raw.is_empty() {
                 break;
+            }
+            // A comparison before the operator leaves more than one token in the field:
+            // `x > 1 AND id = 'a'` splits at `=` into the field `x > 1 AND id`.
+            if field.contains(is_separator) {
+                return Err(invalid());
             }
             let operator = operator.trim();
             if matches!(operator, "IN" | "NOT IN") {
@@ -3141,32 +3141,6 @@ fn parse_write_filter(filter: &str) -> Result<Filter> {
         }
     }
     Err(invalid())
-}
-
-/// Whether `filter` has an `AND` or `OR` word (any case) outside a quoted value.
-fn has_unquoted_connective(filter: &str) -> bool {
-    let mut quote = None;
-    let mut word = String::new();
-    for c in filter.chars().chain(std::iter::once(' ')) {
-        match quote {
-            Some(q) if c == q => quote = None,
-            Some(_) => {}
-            None if c.is_alphanumeric() || c == '_' => {
-                word.push(c);
-                continue;
-            }
-            None => {
-                if word.eq_ignore_ascii_case("AND") || word.eq_ignore_ascii_case("OR") {
-                    return true;
-                }
-                if c == '\'' || c == '"' {
-                    quote = Some(c);
-                }
-            }
-        }
-        word.clear();
-    }
-    false
 }
 
 /// The byte offset of the first `pattern` in `filter` that is not inside a quoted value.
@@ -3205,6 +3179,13 @@ fn split_outside_quotes(list: &str, sep: char) -> Vec<&str> {
     parts
 }
 
+/// Whether `c` cannot be part of an unquoted field or value: whitespace, a quote, an operator
+/// character, `;`, `&`, `|` or a parenthesis. A token with one in it holds more than one term,
+/// such as `a AND x > 1` or `a && x > 1`.
+fn is_separator(c: char) -> bool {
+    c.is_whitespace() || "'\"=<>!&|;()".contains(c)
+}
+
 /// The one literal `value` holds: a quoted string without its quotes, or an unquoted token.
 /// `None` when it holds more, such as a quote left inside it, or an unquoted value with
 /// whitespace or an operator, `;`, `&`, `|` or a parenthesis in it.
@@ -3214,7 +3195,7 @@ fn literal(value: &str) -> Option<&str> {
             .strip_prefix(q)
             .and_then(|v| v.strip_suffix(q))
             .filter(|v| !v.contains(q)),
-        _ if value.contains(|c: char| c.is_whitespace() || "'\"=<>!&|;()".contains(c)) => None,
+        _ if value.contains(is_separator) => None,
         _ => Some(value),
     }
 }
@@ -3414,6 +3395,20 @@ mod tests {
             let filter = parse_write_filter("note = 'x != y'").unwrap();
             assert_eq!(filter.field, "note");
             assert_eq!(filter.values, vec!["x != y".to_string()]);
+        }
+
+        #[test]
+        fn test_parse_write_filter_keeps_and_or_as_whole_unquoted_values() {
+            for (filter, value) in [
+                ("state = OR", "OR"),
+                ("slug = terms-and-conditions", "terms-and-conditions"),
+                ("and = 1", "1"),
+            ] {
+                let parsed = parse_write_filter(filter).unwrap();
+                assert_eq!(parsed.values, vec![value.to_string()], "{filter}");
+            }
+            let parsed = parse_write_filter("state IN (CA, OR)").unwrap();
+            assert_eq!(parsed.values, vec!["CA".to_string(), "OR".to_string()]);
         }
 
         #[test]
