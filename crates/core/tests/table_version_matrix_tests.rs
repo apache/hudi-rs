@@ -137,10 +137,10 @@ async fn test_table_version_matrix_reads_each_area() -> Result<()> {
         };
         for instant in &instants {
             assert_eq!(
-                instant.completion_timestamp.is_some(),
+                instant.completion_time.is_some(),
                 case.version >= 8,
                 "{ctx}: completion time of {}",
-                instant.timestamp
+                instant.requested_time
             );
             let file = instant.relative_path_with_base(timeline_dir)?;
             assert!(
