@@ -587,104 +587,108 @@ fn value_for_key(batches: &[RecordBatch], key: &str) -> Option<i64> {
 
 /// An archived deltacommit has no completion time on the active timeline, so
 /// its log must still sort before logs of newer active deltacommits in the same
-/// file slice and merge in instant order.
+/// file slice and merge in instant order, both via the metadata table and via
+/// storage listing.
 #[tokio::test]
 async fn test_archived_deltacommit_log_sorts_and_merges_before_newer_log() {
-    let dir = tempdir().unwrap();
-    let mut table = Table::create(dir.path().to_str().unwrap())
-        .with_table_name("trips")
-        .with_table_type(TableTypeValue::MergeOnRead)
-        .with_record_key_fields(["id"])
-        .with_partition_fields(["city"])
-        .with_option("hoodie.keep.min.commits", "2")
-        .with_option("hoodie.keep.max.commits", "3")
-        .create()
-        .await
-        .unwrap();
-
-    table.append([batch(vec![("a", "sf", 0)])]).await.unwrap();
-    let archived_instant = table
-        .upsert([batch(vec![("a", "sf", 1)])])
-        .await
-        .unwrap()
-        .requested_time
-        .unwrap();
-
-    for i in 0..4 {
-        let id = format!("k{i}");
-        table
-            .append([batch(vec![(id.as_str(), "sf", i)])])
+    for metadata_table_enabled in [true, false] {
+        let dir = tempdir().unwrap();
+        let mut table = Table::create(dir.path().to_str().unwrap())
+            .with_table_name("trips")
+            .with_table_type(TableTypeValue::MergeOnRead)
+            .with_record_key_fields(["id"])
+            .with_partition_fields(["city"])
+            .with_metadata_table_enabled(metadata_table_enabled)
+            .with_option("hoodie.keep.min.commits", "2")
+            .with_option("hoodie.keep.max.commits", "3")
+            .create()
             .await
             .unwrap();
-    }
+        assert_eq!(table.is_metadata_table_enabled(), metadata_table_enabled);
+        assert_eq!(
+            dir.path().join(".hoodie/metadata").exists(),
+            metadata_table_enabled
+        );
 
-    let timeline = dir.path().join(".hoodie/timeline");
-    let archived_still_active = std::fs::read_dir(&timeline)
-        .unwrap()
-        .filter_map(|e| e.ok())
-        .map(|e| e.file_name().to_string_lossy().to_string())
-        .any(|n| n.starts_with(&format!("{archived_instant}_")));
-    assert!(
-        !archived_still_active,
-        "deltacommit {archived_instant} must have been archived"
-    );
-
-    let active_instant = table
-        .upsert([batch(vec![("a", "sf", 2)])])
-        .await
-        .unwrap()
-        .requested_time
-        .unwrap();
-
-    let reopened = Table::new(dir.path().to_str().unwrap()).await.unwrap();
-    let reopened_without_mdt = Table::new_with_options(
-        dir.path().to_str().unwrap(),
-        [("hoodie.metadata.enable", "false")],
-    )
-    .await
-    .unwrap();
-    for handle in [&table, &reopened, &reopened_without_mdt] {
-        let slices = handle
-            .get_file_slices(&hudi_core::table::ReadOptions::new())
+        table.append([batch(vec![("a", "sf", 0)])]).await.unwrap();
+        let archived_instant = table
+            .upsert([batch(vec![("a", "sf", 1)])])
             .await
+            .unwrap()
+            .requested_time
             .unwrap();
-        let slice = slices
-            .iter()
-            .find(|s| s.has_log_file())
-            .expect("expected a file slice with log files");
-        let logs: Vec<_> = slice.log_files.iter().collect();
-        assert_eq!(
-            logs.len(),
-            2,
-            "expected archived and active log in one slice"
-        );
+
+        for i in 0..4 {
+            let id = format!("k{i}");
+            table
+                .append([batch(vec![(id.as_str(), "sf", i)])])
+                .await
+                .unwrap();
+        }
+
+        let timeline = dir.path().join(".hoodie/timeline");
+        let archived_still_active = std::fs::read_dir(&timeline)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .any(|n| n.starts_with(&format!("{archived_instant}_")));
         assert!(
-            logs[0].completion_time.is_none(),
-            "archived deltacommit log has no active completion time"
-        );
-        assert!(
-            logs[1].completion_time.is_some(),
-            "active deltacommit log has a completion time"
-        );
-        assert_eq!(
-            logs.iter()
-                .map(|l| l.delta_commit_time.as_str())
-                .collect::<Vec<_>>(),
-            vec![archived_instant.as_str(), active_instant.as_str()],
-            "log files in a slice must be ordered by instant time"
+            !archived_still_active,
+            "deltacommit {archived_instant} must have been archived"
         );
 
-        for reader_version in ["2", "1"] {
-            let options = hudi_core::table::ReadOptions::new().with_hudi_option(
-                hudi_core::config::read::HudiReadConfig::FileGroupReaderVersion.as_ref(),
-                reader_version,
-            );
-            let rows = handle.read(&options).await.unwrap();
+        let active_instant = table
+            .upsert([batch(vec![("a", "sf", 2)])])
+            .await
+            .unwrap()
+            .requested_time
+            .unwrap();
+
+        let reopened = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+        assert_eq!(reopened.is_metadata_table_enabled(), metadata_table_enabled);
+        for handle in [&table, &reopened] {
+            let slices = handle
+                .get_file_slices(&hudi_core::table::ReadOptions::new())
+                .await
+                .unwrap();
+            let slice = slices
+                .iter()
+                .find(|s| s.has_log_file())
+                .expect("expected a file slice with log files");
+            let logs: Vec<_> = slice.log_files.iter().collect();
             assert_eq!(
-                value_for_key(&rows, "a"),
-                Some(2),
-                "reader v{reader_version} must merge newer log after archived log"
+                logs.len(),
+                2,
+                "expected archived and active log in one slice (metadata_table_enabled={metadata_table_enabled})"
             );
+            assert!(
+                logs[0].completion_time.is_none(),
+                "archived deltacommit log has no active completion time"
+            );
+            assert!(
+                logs[1].completion_time.is_some(),
+                "active deltacommit log has a completion time"
+            );
+            assert_eq!(
+                logs.iter()
+                    .map(|l| l.delta_commit_time.as_str())
+                    .collect::<Vec<_>>(),
+                vec![archived_instant.as_str(), active_instant.as_str()],
+                "log files in a slice must be ordered by instant time (metadata_table_enabled={metadata_table_enabled})"
+            );
+
+            for reader_version in ["2", "1"] {
+                let options = hudi_core::table::ReadOptions::new().with_hudi_option(
+                    hudi_core::config::read::HudiReadConfig::FileGroupReaderVersion.as_ref(),
+                    reader_version,
+                );
+                let rows = handle.read(&options).await.unwrap();
+                assert_eq!(
+                    value_for_key(&rows, "a"),
+                    Some(2),
+                    "reader v{reader_version} must merge newer log after archived log (metadata_table_enabled={metadata_table_enabled})"
+                );
+            }
         }
     }
 }
