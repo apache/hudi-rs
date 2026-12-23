@@ -100,11 +100,12 @@ create_exception!(
     hudi._internal,
     HudiWriteConflictError,
     HudiCoreError,
-    "An instant file this write needs already exists, so the write stopped before\n\
-     committing. It changed no rows; a pending instant may remain for rollback.\n\
+    "Another writer's action conflicts with this write, so it stopped before committing.\n\
+     It changed no rows; a pending instant may remain for rollback.\n\
      \n\
-     Another writer may have started the same instant, or a failed write left the file\n\
-     behind, so make sure no other writer is running on the table before retrying. Table\n\
+     Another writer may have started the same instant, or a failed write left an instant\n\
+     file behind; or another writer completed, rolled back or changed what this write\n\
+     depends on. Make sure no other writer is running on the table before retrying. Table\n\
      creation writes the metadata table's first instants under fixed names, so a conflict\n\
      there comes from files a failed creation left behind, and every retry fails the same\n\
      way until they are removed."
