@@ -92,13 +92,10 @@ other predicate reads the table to find them.
 - Values may be quoted with `'` or `"`; quotes are stripped and the value is converted to the
   column's type.
 
-`AND`, `OR`, `BETWEEN`, `LIKE`, functions and expressions are not supported, and not every
-such predicate is refused. The predicate is split at one operator and everything after it is
-the value, so an unquoted value takes in the rest of the string: `city != sf AND fare > 10`
-is read as `city != 'sf AND fare > 10'` and deletes every row. Quote string values. A quote
-left inside the value of `=`, `!=`, `<`, `<=`, `>` or `>=` raises `HudiCoreError`, as below;
-`IN` and `NOT IN` have no such check, so `city NOT IN ('sf') AND uuid IN ('a')` also deletes
-every row. To combine conditions, run several calls, or select the keys yourself and use
+`AND`, `OR`, `BETWEEN`, `LIKE`, functions and expressions are not supported: a predicate that
+holds more than one comparison raises `HudiCoreError`, as below. The column must be one word
+and the value one literal, either quoted or without spaces or symbols, so quote a string value
+that has them. To combine conditions, run several calls, or select the keys yourself and use
 `delete_records`.
 
 ```python
@@ -111,7 +108,7 @@ except HudiCoreError as e:
 ```
 
 ```text
-Write error: write filter must be a single comparison (AND/OR are not supported; use `IN` for multiple keys), got 'city = 'sf' AND fare > 10'
+Write error: write filter must be a single comparison `<field> <op> <value>`, where <op> is one of =, !=, <, <=, >, >=, IN, NOT IN; AND/OR are not supported, so quote a value with spaces or symbols in it and use IN for several values of one field, got 'city = 'sf' AND fare > 10'
 ```
 
 ## Delete by key
