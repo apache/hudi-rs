@@ -39,6 +39,7 @@ Resources:
 """
 
 from hudi._config import HudiPlanConfig, HudiReadConfig, HudiTableConfig
+from hudi._dataset import HudiDataset
 from hudi._internal import (
     HudiCompactionResult,
     HudiCoreError,
@@ -47,11 +48,17 @@ from hudi._internal import (
     HudiFileGroupReader,
     HudiFileSlice,
     HudiInstant,
+    HudiInvalidConfigError,
     HudiQueryType,
     HudiReadOptions,
     HudiRecordBatchStream,
+    HudiSchemaMismatchError,
+    HudiStorageError,
     HudiTable,
+    HudiTableNotFoundError,
     HudiTimeline,
+    HudiUnsupportedError,
+    HudiWriteConflictError,
     HudiWriteResult,
 )
 from hudi._internal import __version__ as __version__
@@ -61,18 +68,25 @@ __all__ = [
     "HudiCompactionResult",
     "HudiCoreError",
     "HudiDataFusionDataSource",
+    "HudiDataset",
     "HudiFileGroup",
     "HudiFileGroupReader",
     "HudiFileSlice",
     "HudiInstant",
+    "HudiInvalidConfigError",
     "HudiQueryType",
     "HudiPlanConfig",
     "HudiReadConfig",
     "HudiReadOptions",
     "HudiRecordBatchStream",
+    "HudiSchemaMismatchError",
+    "HudiStorageError",
     "HudiTable",
     "HudiTableBuilder",
     "HudiTableConfig",
+    "HudiTableNotFoundError",
     "HudiTimeline",
+    "HudiUnsupportedError",
+    "HudiWriteConflictError",
     "HudiWriteResult",
 ]

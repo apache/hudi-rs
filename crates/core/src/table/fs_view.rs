@@ -476,12 +476,18 @@ impl FileSystemView {
         let timestamp = timeline_view.as_of_timestamp();
         let excluding_file_groups = timeline_view.excluding_file_groups();
 
-        partition_to_file_groups
+        let mut file_slices: Vec<FileSlice> = partition_to_file_groups
             .iter()
             .flat_map(|(_, file_groups)| file_groups)
             .filter(|fg| !excluding_file_groups.contains(*fg))
             .filter_map(|fg| fg.get_file_slice_as_of(timestamp).cloned())
-            .collect()
+            .collect();
+        // A partition's file groups come out of the listing in hash order, so
+        // sort to give every read of the same table the same slice order.
+        file_slices.sort_unstable_by(|a, b| {
+            (a.partition_path.as_str(), a.file_id()).cmp(&(b.partition_path.as_str(), b.file_id()))
+        });
+        file_slices
     }
 
     /// Get file slices using a [`TimelineView`].
@@ -527,7 +533,9 @@ impl FileSystemView {
         Self::file_slices_of(file_groups, timeline_view, base_file_only).await
     }
 
-    /// Stream storage-backed file slices as each partition becomes available.
+    /// Stream storage-backed file slices as each partition becomes available,
+    /// with each partition's archived log files placed as
+    /// [`Self::get_file_slices`] places them.
     pub(crate) async fn get_file_slices_stream(
         &self,
         partition_pruner: PartitionPruner,
@@ -535,6 +543,7 @@ impl FileSystemView {
         table_schema: Schema,
         timeline_view: Arc<TimelineView>,
         estimator: Option<FileStatsEstimator>,
+        base_file_only: bool,
     ) -> Result<BoxStream<'static, Result<FileSlice>>> {
         let format = self.configured_base_file_format()?;
         let lister = FileLister::new(
@@ -563,7 +572,12 @@ impl FileSystemView {
                             format.as_ref(),
                         )
                         .await;
-                    let slices = Self::collect_file_slices(&[(partition, retained)], &timeline);
+                    let slices = Self::file_slices_of(
+                        vec![(partition, retained)],
+                        &timeline,
+                        base_file_only,
+                    )
+                    .await?;
                     Ok(stream::iter(slices.into_iter().map(Ok)))
                 }
             })
@@ -1335,6 +1349,51 @@ mod tests {
             .await;
 
         assert_eq!(retained.len(), 1);
+    }
+
+    #[test]
+    fn fs_view_collect_file_slices_orders_by_partition_then_file_id() {
+        let file_group = |file_id: &str, partition: &str| {
+            FileGroup::new_with_base_file_name(
+                &format!("{file_id}_0-1-1_20240101000000000.parquet"),
+                partition,
+            )
+            .unwrap()
+        };
+        // Listed out of order, as a hash-ordered listing hands them over.
+        let listed = vec![
+            (
+                "p2".to_string(),
+                vec![file_group("fg-b-0", "p2"), file_group("fg-a-0", "p2")],
+            ),
+            (
+                "p1".to_string(),
+                vec![file_group("fg-c-0", "p1"), file_group("fg-a-0", "p1")],
+            ),
+        ];
+        let timeline_view = TimelineView::new(
+            "99999999999999999".to_string(),
+            None,
+            &[],
+            std::collections::HashSet::new(),
+            &Arc::new(HudiConfigs::empty()),
+        );
+
+        let slices = FileSystemView::collect_file_slices(&listed, &timeline_view);
+
+        let order: Vec<(&str, &str)> = slices
+            .iter()
+            .map(|s| (s.partition_path.as_str(), s.file_id()))
+            .collect();
+        assert_eq!(
+            order,
+            vec![
+                ("p1", "fg-a-0"),
+                ("p1", "fg-c-0"),
+                ("p2", "fg-a-0"),
+                ("p2", "fg-b-0")
+            ]
+        );
     }
 
     #[tokio::test]

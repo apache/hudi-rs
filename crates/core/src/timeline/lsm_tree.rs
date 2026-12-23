@@ -340,20 +340,52 @@ async fn completion_times_in(
     let mut batches = builder.with_projection(times).build().map_err(read_error)?;
     let mut completion_times = Vec::new();
     while let Some(batch) = batches.try_next().await.map_err(read_error)? {
-        let string_column = |name: &str| {
-            batch
-                .column_by_name(name)
-                .and_then(|c| c.as_any().downcast_ref::<StringArray>())
+        // A layout this reader does not know fails the read, rather than
+        // reading as if the history held none of its instants.
+        let string_column = |name: &str| -> Result<Option<StringArray>> {
+            let Some(column) = batch.column_by_name(name) else {
+                return Ok(None);
+            };
+            match column.data_type() {
+                DataType::Utf8
+                | DataType::LargeUtf8
+                | DataType::Utf8View
+                | DataType::Binary
+                | DataType::LargeBinary
+                | DataType::BinaryView => {
+                    // Not the safe cast, which reads invalid UTF-8 as null.
+                    let strict = arrow_cast::CastOptions {
+                        safe: false,
+                        ..Default::default()
+                    };
+                    let strings = arrow_cast::cast_with_options(column, &DataType::Utf8, &strict)
+                        .map_err(|e| {
+                        CoreError::Timeline(format!(
+                            "read LSM file {}: column '{name}': {e}",
+                            entry.file_name
+                        ))
+                    })?;
+                    Ok(strings.as_any().downcast_ref::<StringArray>().cloned())
+                }
+                other => Err(CoreError::Timeline(format!(
+                    "read LSM file {}: column '{name}' is {other}, not a string",
+                    entry.file_name
+                ))),
+            }
         };
-        let Some(requested_times) = string_column("instantTime") else {
-            continue;
+        let Some(requested_times) = string_column("instantTime")? else {
+            return Err(CoreError::Timeline(format!(
+                "read LSM file {}: it has no 'instantTime' column",
+                entry.file_name
+            )));
         };
-        let completions = string_column("completionTime");
+        let completions = string_column("completionTime")?;
         for (row, requested) in requested_times.iter().enumerate() {
             let Some(requested) = requested else {
                 continue;
             };
             let completion = completions
+                .as_ref()
                 .filter(|c| c.is_valid(row))
                 .map_or(requested, |c| c.value(row));
             completion_times.push((requested.to_string(), completion.to_string()));
@@ -433,6 +465,108 @@ mod tests {
 
     fn instants(instants: &[&str]) -> BTreeSet<String> {
         instants.iter().map(|i| i.to_string()).collect()
+    }
+
+    /// History files Java wrote (`crates/test/data/lsm_history_spark`, by
+    /// Spark 3.5.5 with Hudi 1.1.1) read to the completion times Java's
+    /// archived timeline reads back, delta commits, compactions and cleans
+    /// alike.
+    #[tokio::test]
+    async fn test_read_history_written_by_java() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../test/data/lsm_history_spark")
+            .canonicalize()
+            .unwrap();
+        let archived = std::fs::read_to_string(fixture.join("archived.txt")).unwrap();
+        let archived: Vec<Vec<&str>> = archived
+            .lines()
+            .map(|line| line.split(' ').collect())
+            .collect();
+        let expected: HashMap<String, String> = archived
+            .iter()
+            .map(|fields| (fields[0].to_string(), fields[1].to_string()))
+            .collect();
+        let delta_commits: BTreeSet<String> = archived
+            .iter()
+            .filter(|fields| fields[2] == "deltacommit")
+            .map(|fields| fields[0].to_string())
+            .collect();
+        assert!(delta_commits.len() > 1);
+
+        let storage = storage_over(&fixture, Arc::new(LocalFileSystem::new()));
+        let (version, manifest) = read_manifest(&storage, HISTORY).await.unwrap();
+        assert_eq!(version, 6);
+        assert_eq!(manifest.files.len(), 6);
+        let all = archived_completion_times(&storage, HISTORY, &manifest, "0", "9")
+            .await
+            .unwrap();
+        assert_eq!(all, expected);
+        let read = read_archived_completion_times(&storage, HISTORY, &delta_commits)
+            .await
+            .unwrap();
+        let expected_delta_commits: HashMap<String, String> = expected
+            .into_iter()
+            .filter(|(instant, _)| delta_commits.contains(instant))
+            .collect();
+        assert_eq!(read, expected_delta_commits);
+    }
+
+    /// A history file whose instant time column is missing or not a string
+    /// fails the read, rather than reading as no archived instants.
+    #[tokio::test]
+    async fn test_read_history_file_of_unknown_layout_fails() {
+        let instant_times = |field: Field, column: ArrayRef| {
+            let schema = Arc::new(Schema::new(vec![
+                field,
+                Field::new("completionTime", DataType::Utf8, true),
+            ]));
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    column,
+                    Arc::new(StringArray::from(vec![Some("20260101000000150")])),
+                ],
+            )
+            .unwrap();
+            let mut parquet = Vec::new();
+            let mut writer =
+                parquet::arrow::ArrowWriter::try_new(&mut parquet, schema, None).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+            parquet
+        };
+        let cases = [
+            (
+                instant_times(
+                    Field::new("instantTime", DataType::Int64, false),
+                    Arc::new(arrow_array::Int64Array::from(vec![20260101000000100])),
+                ),
+                "column 'instantTime' is Int64, not a string",
+            ),
+            (
+                instant_times(
+                    Field::new("requestedTime", DataType::Utf8, false),
+                    Arc::new(StringArray::from(vec!["20260101000000100"])),
+                ),
+                "it has no 'instantTime' column",
+            ),
+        ];
+        for (file, reason) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            publish(dir.path(), 1, &[(A, file)], &[A]);
+            let storage = storage_over(dir.path(), Arc::new(LocalFileSystem::new()));
+            let error = read_archived_completion_times(
+                &storage,
+                HISTORY,
+                &instants(&["20260101000000100"]),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(&error, CoreError::Timeline(message) if message.contains(reason)),
+                "{error}"
+            );
+        }
     }
 
     /// Completion times come from the files whose range holds an instant

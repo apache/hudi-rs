@@ -1629,15 +1629,15 @@ pub(crate) async fn list_mdt_partition(
     }
 }
 
-/// MDT instants a base HFile may be admitted on: completed on the active MDT
+/// Instants a base file may be admitted on: completed on the active
 /// timeline, or below its earliest instant, which archival only moves past
 /// completed ones.
-struct CommittedMdtInstants {
+pub(crate) struct CommittedInstants {
     completed: std::collections::HashSet<String>,
     earliest_active: Option<String>,
 }
 
-impl CommittedMdtInstants {
+impl CommittedInstants {
     /// From the metadata table's loaded timeline, which holds both halves.
     fn from_timeline(mdt_timeline: &crate::timeline::Timeline) -> Self {
         Self {
@@ -1652,43 +1652,46 @@ impl CommittedMdtInstants {
 
     /// By listing the MDT timeline, for a caller without a metadata table handle.
     async fn list(storage: &Storage) -> Result<Self> {
-        use std::str::FromStr;
         let mdt_timeline_dir = format!("{METADATA_BASE}/.hoodie/timeline");
-        let mut completed: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut earliest_active: Option<String> = None;
         match storage.list_files(Some(&mdt_timeline_dir)).await {
-            Ok(files) => {
-                for file in files {
-                    let name = file.name;
-                    if let Ok(instant) = Instant::from_str(&name)
-                        && crate::timeline::DEFAULT_LOADING_ACTIONS.contains(&instant.action)
-                        && earliest_active
-                            .as_ref()
-                            .is_none_or(|earliest| instant.requested_time < *earliest)
-                    {
-                        earliest_active = Some(instant.requested_time);
-                    }
-                    if !name.chars().next().is_some_and(|c| c.is_ascii_digit())
-                        || name.ends_with(".requested")
-                        || name.ends_with(".inflight")
-                    {
-                        continue;
-                    }
-                    completed.insert(name.chars().take_while(char::is_ascii_digit).collect());
-                }
-            }
+            Ok(files) => Ok(Self::from_files(&files)),
             Err(crate::storage::error::StorageError::ObjectStoreError(
                 object_store::Error::NotFound { .. },
-            )) => {}
-            Err(error) => return Err(error.into()),
+            )) => Ok(Self::from_files(&[])),
+            Err(error) => Err(error.into()),
         }
-        Ok(Self {
-            completed,
-            earliest_active,
-        })
     }
 
-    fn is_committed(&self, timestamp: &str) -> bool {
+    /// From one listing of a timeline directory.
+    pub(crate) fn from_files(files: &[crate::storage::file_metadata::FileMetadata]) -> Self {
+        use std::str::FromStr;
+        let mut completed: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut earliest_active: Option<String> = None;
+        for file in files {
+            let name = &file.name;
+            if let Ok(instant) = Instant::from_str(name)
+                && crate::timeline::DEFAULT_LOADING_ACTIONS.contains(&instant.action)
+                && earliest_active
+                    .as_ref()
+                    .is_none_or(|earliest| instant.requested_time < *earliest)
+            {
+                earliest_active = Some(instant.requested_time);
+            }
+            if !name.chars().next().is_some_and(|c| c.is_ascii_digit())
+                || name.ends_with(".requested")
+                || name.ends_with(".inflight")
+            {
+                continue;
+            }
+            completed.insert(name.chars().take_while(char::is_ascii_digit).collect());
+        }
+        Self {
+            completed,
+            earliest_active,
+        }
+    }
+
+    pub(crate) fn is_committed(&self, timestamp: &str) -> bool {
         self.completed.contains(timestamp)
             || self
                 .earliest_active
@@ -1722,8 +1725,8 @@ async fn mdt_partition_latest_slices_fenced(
     // callers: on the read path with the plan's snapshot valid-instant set, on
     // the write path via valid_metadata_instants.
     let committed = match mdt_timeline {
-        Some(mdt_timeline) => CommittedMdtInstants::from_timeline(mdt_timeline),
-        None => CommittedMdtInstants::list(storage).await?,
+        Some(mdt_timeline) => CommittedInstants::from_timeline(mdt_timeline),
+        None => CommittedInstants::list(storage).await?,
     };
 
     // Two passes: log-to-slice association requires the base files to be in
@@ -2185,6 +2188,24 @@ pub(crate) async fn fence_metadata_commit(storage: &Storage, instant: &str) -> R
         crate::write::inflight_commit_metadata_bytes("UPSERT", true)?,
     )
     .await
+}
+
+/// Whether the MDT timeline holds a file of `instant`'s deltacommit, in any
+/// state.
+pub(crate) async fn has_metadata_commit(storage: &Storage, instant: &str) -> Result<bool> {
+    match storage
+        .list_files(Some(&format!("{METADATA_BASE}/.hoodie/timeline")))
+        .await
+    {
+        Ok(files) => Ok(files.iter().any(|file| {
+            file.name.starts_with(&format!("{instant}_"))
+                || file.name.starts_with(&format!("{instant}."))
+        })),
+        Err(crate::storage::error::StorageError::ObjectStoreError(
+            object_store::Error::NotFound { .. },
+        )) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// Delete the fencing files [`fence_metadata_commit`] stored for an instant

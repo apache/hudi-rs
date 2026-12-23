@@ -121,7 +121,9 @@ pub enum HudiTableConfig {
     /// - [`TimelineTimezoneValue`] - Possible values for this configuration.
     TimelineTimezone,
 
-    /// Folder for archived timeline files for layout v1 (default: .hoodie/archived)
+    /// Folder for archived timeline files for layout v1, relative to .hoodie/ as Java writes it
+    /// (`archived`). A value that already starts with `.hoodie/` is taken as is, so the default
+    /// `.hoodie/archived` and `archived` name the same folder.
     ArchiveLogFolder,
 
     /// Path for timeline directory for layout v2 (v8+), relative to .hoodie/ (default: timeline)
