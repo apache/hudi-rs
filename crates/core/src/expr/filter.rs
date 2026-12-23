@@ -239,6 +239,18 @@ pub fn filters_to_row_mask(
     Ok(mask.unwrap_or_else(|| BooleanArray::from(vec![true; num_rows])))
 }
 
+/// [`filters_to_row_mask`] that refuses a filter on a column `batch` does not have.
+///
+/// A write that deletes or updates the rows a filter matches uses this, so a column
+/// missing from the rows is an error rather than a filter that matches every row.
+pub(crate) fn filters_to_row_mask_strict(
+    filters: &[Filter],
+    batch: &arrow_array::RecordBatch,
+) -> Result<BooleanArray> {
+    validate_fields_against_schemas(filters, [batch.schema().as_ref()])?;
+    filters_to_row_mask(filters, batch)
+}
+
 /// Error if any [`Filter`] targets a column not present in any of the provided schemas.
 ///
 /// This is the strict counterpart to [`filters_to_row_mask`], which silently skips
@@ -781,6 +793,13 @@ mod tests {
             Filter::try_from(("string_col", "=", "a"))?,
         ];
         let mask = filters_to_row_mask(&filters, &batch)?;
+        assert_eq!(mask, BooleanArray::from(vec![true, false]));
+        let err = filters_to_row_mask_strict(&filters, &batch).unwrap_err();
+        assert!(
+            matches!(&err, CoreError::Schema(message) if message.contains("not_in_batch")),
+            "{err:?}"
+        );
+        let mask = filters_to_row_mask_strict(&filters[1..], &batch)?;
         assert_eq!(mask, BooleanArray::from(vec![true, false]));
         Ok(())
     }

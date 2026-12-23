@@ -712,7 +712,7 @@ impl MergePlan {
                 (vec![filter_record_batch(&old, &keep)?], matched)
             }
             GroupOp::DeleteWhere { filter } => {
-                let mask = filters_to_row_mask(std::slice::from_ref(&filter), &old)?;
+                let mask = filters_to_row_mask_strict(std::slice::from_ref(&filter), &old)?;
                 let mut selected = Vec::with_capacity(old.num_rows());
                 let mut matched = 0usize;
                 let old_keys = string_column(&old, key_field)?;
@@ -736,7 +736,7 @@ impl MergePlan {
                 (vec![take_batch(&old, &selected)?], matched)
             }
             GroupOp::UpdateWhere { filter, set } => {
-                let mask = filters_to_row_mask(std::slice::from_ref(&filter), &old)?;
+                let mask = filters_to_row_mask_strict(std::slice::from_ref(&filter), &old)?;
                 let (updated, matched) = apply_set_updates(&old, &mask, &set)?;
                 if matched == 0 {
                     return Ok((MergeOutput::unchanged(), None));
