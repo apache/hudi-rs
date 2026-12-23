@@ -2457,7 +2457,7 @@ impl HudiTimeline {
     }
 
     /// Returns the completed ``replacecommit`` instants whose commit metadata has
-    /// ``operationType`` ``cluster``.
+    /// ``operationType`` ``CLUSTER``.
     ///
     /// Reads the commit metadata of every completed replace commit, and raises
     /// ``HudiCoreError`` if one of them has no operation type.

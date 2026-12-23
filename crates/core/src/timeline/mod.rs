@@ -1308,7 +1308,10 @@ mod tests {
             .get_completed_clustering_commits(false)
             .await
             .unwrap();
-        let timestamps: Vec<_> = clustering.iter().map(|i| i.timestamp.as_str()).collect();
+        let timestamps: Vec<_> = clustering
+            .iter()
+            .map(|i| i.requested_time.as_str())
+            .collect();
         assert_eq!(timestamps, ["20260307135840454"]);
 
         // An insert-overwrite replacecommit is not a clustering.
