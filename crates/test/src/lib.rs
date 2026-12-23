@@ -618,7 +618,8 @@ pub enum SampleTable {
     /// inflight commit is named `{time}.inflight`; version 9 is merge-on-read
     /// on layout 2. `gold_timeline/` holds what Hudi's Java timeline lists for
     /// the table (`instants.tsv`) and its metadata table
-    /// (`metadata_instants.tsv`), and each timeline file as Java reads it. See
+    /// (`metadata_instants.tsv`), with the completion time Java gives each
+    /// instant as a fourth column, and each timeline file as Java reads it. See
     /// [`Self::gold_timeline_dir`].
     V6PendingWrites,
     V6TimebasedkeygenHivestyleDay,

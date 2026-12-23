@@ -28,7 +28,7 @@
 //
 //   printf 'hoodie.write.table.version=6\nhoodie.write.auto.upgrade=false\n' \
 //     > conf/hudi-defaults.conf
-//   HUDI_CONF_DIR=conf PEND_ROOT=<output dir> PEND_VER=6 PEND_TYPE=COPY_ON_WRITE spark-shell \
+//   HUDI_CONF_DIR=conf PEND_ROOT=<output dir>/v6 PEND_VER=6 PEND_TYPE=COPY_ON_WRITE spark-shell \
 //     --jars hudi-spark3.5-bundle_2.12-1.1.1.jar \
 //     --conf spark.serializer=org.apache.spark.serializer.KryoSerializer \
 //     --conf spark.sql.extensions=org.apache.spark.sql.hudi.HoodieSparkSessionExtension \
@@ -42,10 +42,17 @@
 // requested. Failed writes are cleaned lazily, under an in-process lock, so
 // starting each write does not roll back the one before it.
 //
-// gold_timeline/ is read back with Hudi's Java timeline: instants.tsv and
+// After the table is written, the script reads it back with Hudi's Java
+// timeline into PEND_ROOT/gold_timeline/: instants.tsv and
 // metadata_instants.tsv from HoodieTableMetaClient.getActiveTimeline() of the
 // table and of its metadata table, and files.jsonl from each timeline file of
-// the table, its first Avro record rendered by GenericData.toString.
+// the table, its first Avro record rendered by GenericData.toString. Each
+// instants line is the instant time, action, state and HoodieInstant
+// getCompletionTime(), which is empty for a pending instant. On layout 1 Java
+// takes the completion time from the file's modification time, so a rerun
+// gives other values there. The fixture zip holds the table and
+// gold_timeline/, without the .crc files and the empty .hoodie/.aux and
+// .hoodie/.temp folders.
 
 import org.apache.spark.sql.SaveMode
 import spark.implicits._
@@ -58,6 +65,11 @@ import org.apache.spark.api.java.JavaSparkContext
 import org.apache.hudi.common.model.{HoodieAvroRecord, HoodieKey, OverwriteWithLatestAvroPayload}
 import org.apache.avro.Schema
 import org.apache.avro.generic.GenericData
+import org.apache.avro.file.{DataFileReader, SeekableByteArrayInput}
+import org.apache.avro.generic.{GenericDatumReader, GenericRecord}
+import org.apache.hudi.common.table.HoodieTableMetaClient
+import org.apache.hudi.hadoop.fs.HadoopFSUtils
+import scala.collection.JavaConverters._
 
 val root = sys.env("PEND_ROOT")
 val ver = sys.env("PEND_VER")
@@ -116,5 +128,57 @@ def writeTable(): Unit = {
   } catch { case e: Throwable => println(s"PEND_FAIL $name $e"); var c = e.getCause; while (c != null) { println(s"  CAUSE $c"); c = c.getCause }; System.exit(1) }
 }
 
+// A JSON string literal escaped as Python's json.dumps escapes it, which is
+// how files.jsonl was first written.
+def jsonString(s: String): String = {
+  val out = new StringBuilder("\"")
+  s.foreach {
+    case '"' => out.append("\\\"")
+    case '\\' => out.append("\\\\")
+    case '\n' => out.append("\\n")
+    case '\r' => out.append("\\r")
+    case '\t' => out.append("\\t")
+    case '\b' => out.append("\\b")
+    case '\f' => out.append("\\f")
+    case c if c < ' ' || c > '~' => out.append(f"\\u${c.toInt}%04x")
+    case c => out.append(c)
+  }
+  out.append('"').toString
+}
+
+def writeInstants(basePath: String, out: String): Unit = {
+  val mc = HoodieTableMetaClient.builder()
+    .setConf(HadoopFSUtils.getStorageConfWithCopy(spark.sparkContext.hadoopConfiguration))
+    .setBasePath(basePath).build()
+  val lines = new java.io.PrintWriter(out)
+  try mc.getActiveTimeline.getInstants.asScala.foreach { i =>
+    val completion = Option(i.getCompletionTime).getOrElse("")
+    lines.println(s"${i.requestedTime}\t${i.getAction}\t${i.getState.toString.toLowerCase}\t$completion")
+  } finally lines.close()
+}
+
+def writeGoldTimeline(table: String, gold: String): Unit = {
+  new java.io.File(gold).mkdirs()
+  writeInstants(table, s"$gold/instants.tsv")
+  writeInstants(s"$table/.hoodie/metadata", s"$gold/metadata_instants.tsv")
+  // Layout 2 keeps instants in .hoodie/timeline, layout 1 in .hoodie itself.
+  val timeline = Seq(s"$table/.hoodie/timeline", s"$table/.hoodie")
+    .map(new java.io.File(_)).find(_.isDirectory).get
+  val files = new java.io.PrintWriter(s"$gold/files.jsonl")
+  try timeline.listFiles.filter(f => f.isFile && f.getName.matches("^\\d.*"))
+    .sortBy(_.getName).foreach { f =>
+      val bytes = java.nio.file.Files.readAllBytes(f.toPath)
+      val (kind, body) =
+        if (bytes.isEmpty) ("empty", "")
+        else if (bytes.length >= 4 && bytes(0) == 'O' && bytes(1) == 'b' && bytes(2) == 'j' && bytes(3) == 1) {
+          val reader = new DataFileReader[GenericRecord](
+            new SeekableByteArrayInput(bytes), new GenericDatumReader[GenericRecord]())
+          try { ("avro", reader.next().toString) } finally reader.close()
+        } else ("text", new String(bytes, "UTF-8"))
+      files.println(s"""{"body": ${jsonString(body)}, "file": ${jsonString(f.getName)}, "kind": ${jsonString(kind)}}""")
+    } finally files.close()
+}
+
 writeTable()
+writeGoldTimeline(s"$root/v${ver}_pending_writes", s"$root/gold_timeline")
 System.exit(0)
