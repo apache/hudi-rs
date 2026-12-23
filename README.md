@@ -100,14 +100,14 @@ print(result.num_updates, result.num_inserts)  # 1 1
 table.delete("doc_id = 'doc3'")
 
 # Commits that completed after the first one.
-changed = table.read(
+changed = table.to_pyarrow_table(
     HudiReadOptions()
     .with_query_type(HudiQueryType.Incremental)
     .with_start_timestamp(first.completion_time)
 )
-print(sorted(pa.Table.from_batches(changed).column("doc_id").to_pylist()))  # ['doc2', 'doc4']
+print(sorted(changed.column("doc_id").to_pylist()))  # ['doc2', 'doc4']
 
-snapshot = pa.Table.from_batches(table.read())
+snapshot = table.to_pyarrow_table()
 print(sorted(snapshot.column("doc_id").to_pylist()))  # ['doc1', 'doc2', 'doc4']
 ```
 
@@ -227,17 +227,28 @@ Snapshot query reads the latest version of the data from the table. The table AP
 
 ```python
 from hudi import HudiReadOptions, HudiTableBuilder
-import pyarrow as pa
 
 hudi_table = HudiTableBuilder.from_base_uri("/tmp/trips_table").build()
-batches = hudi_table.read(
-    HudiReadOptions(filters=[("city", "=", "san_francisco")])
-)
+options = HudiReadOptions(filters=[("city", "=", "san_francisco")])
 
-# convert to PyArrow table
-arrow_table = pa.Table.from_batches(batches)
+# A pyarrow.Table, with the read's columns even when no row matches; or to_pandas().
+arrow_table = hudi_table.to_pyarrow_table(options)
 result = arrow_table.select(["rider", "city", "ts", "fare"])
 print(result)
+```
+
+`to_dataset(options)` returns a lazy `HudiDataset` that each query reads anew, merged on
+merge-on-read tables. It is not a `pyarrow.dataset.Dataset`, but it has that class's scanning
+methods and an Arrow C stream, which Polars `scan_pyarrow_dataset` and DuckDB scan (pyarrow 15
+or later):
+
+```python
+import duckdb
+import polars as pl
+
+trips = hudi_table.to_dataset(options)
+print(pl.scan_pyarrow_dataset(trips).filter(pl.col("fare") > 20).select("rider").collect())
+print(duckdb.sql("select rider, fare from trips where fare > 20").fetchall())
 ```
 
 #### Rust

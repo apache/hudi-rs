@@ -132,6 +132,7 @@ All public symbols are re-exported from the `hudi` crate.
 | `create_file_group_reader_with_options(read_options, extra_storage_overrides)` | `Result<FileGroupReader>`                            |
 | `read(&ReadOptions)`                                                       | `Result<Vec<RecordBatch>>` (dispatches on `query_type`) |
 | `read_stream(&ReadOptions)`                                                | `Result<BoxStream<'static, Result<RecordBatch>>>` (errors on `Incremental`) |
+| `get_read_schema(&ReadOptions)`                                            | `Result<Schema>`, the schema of the read's batches |
 | `compute_table_stats(Option<&ReadOptions>)`                                | `Option<(u64, u64)>` — `(rows, byte_size)`; see §7   |
 | `base_file_column_stats(&[FileSlice])`                                     | `Result<Option<Vec<HashMap<String, BaseFileColumnStats>>>>`: approximate, from the metadata table's `column_stats` partition |
 
@@ -267,7 +268,10 @@ table = (
 | `get_file_slices(options=None)`                                                                    | `List[HudiFileSlice]` (dispatches on `options.query_type`) |
 | `create_file_group_reader_with_options(read_options=None, extra_storage_overrides=None)` | `HudiFileGroupReader`                    |
 | `read(options=None)`                                                                               | `List[pyarrow.RecordBatch]` (dispatches on `query_type`) |
-| `read_stream(options=None)`                                                                        | `HudiRecordBatchStream` (errors on `Incremental`) |
+| `read_stream(options=None)`                                                                        | `HudiRecordBatchStream` (errors on `Incremental`); exports `__arrow_c_stream__` with the read schema |
+| `get_read_schema(options=None)`                                                                    | `pyarrow.Schema` of the batches a read returns |
+| `to_pyarrow_table(options=None)` / `to_pandas(options=None)`                                      | `pyarrow.Table` / `pandas.DataFrame`, with the read schema when no row matches |
+| `to_dataset(options=None)`                                                                         | `HudiDataset`: lazy; each scan is a new read, merged on MOR |
 | `compute_table_stats(options=None)`                                                                | `Optional[Tuple[int, int]]`; see §7      |
 
 ### `HudiFileGroupReader`
@@ -361,6 +365,8 @@ A timezone offset (`Z` or `±HH:MM`) is required for RFC 3339 inputs — naive `
 ### Empty results
 
 A table with no completed commits yields empty `Vec` / `List` for eager reads and `get_file_slices`, and an empty stream for `read_stream` and `get_file_slices_stream`.
+
+`get_read_schema` gives the schema a read's batches carry before any is read: the table's current schema, with meta fields when the table populates them, narrowed to the projection in its order. It is empty for a table with no commit and no create schema, whatever the projection, as a read of that table returns no batches. Python's `to_pyarrow_table` and the stream export use it, so a read that matches no rows still has its columns. This holds for file group reader version 2, the default; with `hoodie.read.file.group.reader.version=1` a read can return a base file's own columns, which `to_pyarrow_table` and the stream export refuse.
 
 ### Errors
 
