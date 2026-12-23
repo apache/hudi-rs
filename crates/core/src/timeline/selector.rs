@@ -188,8 +188,14 @@ impl InstantRange {
         if let Some(allowed) = &self.explicit_instants {
             return Ok(allowed.contains(timestamp));
         }
-        let t = Instant::parse_datetime(timestamp, timezone)?;
-        if let Some(start) = self.start_timestamp()? {
+        // Parsed only to refuse malformed input: instants compare by their time strings,
+        // the order the timeline sorts them in, since a local time a clock change skips
+        // maps past the moments just after the gap.
+        Instant::parse_datetime(timestamp, timezone)?;
+        let t = instant_time_sort_key(timestamp);
+        if self.start_timestamp()?.is_some()
+            && let Some(start) = self.start_timestamp.as_deref().map(instant_time_sort_key)
+        {
             if self.start_inclusive {
                 if t < start {
                     return Ok(false);
@@ -199,7 +205,9 @@ impl InstantRange {
             }
         }
 
-        if let Some(end) = self.end_timestamp()? {
+        if self.end_timestamp()?.is_some()
+            && let Some(end) = self.end_timestamp.as_deref().map(instant_time_sort_key)
+        {
             if self.end_inclusive {
                 if t > end {
                     return Ok(false);

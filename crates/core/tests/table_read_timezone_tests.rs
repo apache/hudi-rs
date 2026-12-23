@@ -28,6 +28,7 @@ use arrow::record_batch::RecordBatch;
 use chrono::{DateTime, Local, NaiveDateTime, SecondsFormat, TimeZone};
 use hudi_core::config::table::TableTypeValue;
 use hudi_core::table::{QueryType, ReadOptions, Table};
+use hudi_core::timeline::InstantRange;
 use hudi_core::timeline::instant::Instant;
 use tempfile::tempdir;
 
@@ -186,4 +187,10 @@ async fn test_unset_timezone_reads_instants_as_local_time() {
             "20260308030500000"
         ]
     );
+
+    // The range that decides which log blocks a read takes keeps a block from the skipped
+    // hour inside a read that ends at 03:05, as its commit is.
+    let range = InstantRange::up_to("20260308030500000", "local");
+    assert!(range.is_in_range("20260308025000000", "local").unwrap());
+    assert!(!range.is_in_range("20260308031000000", "local").unwrap());
 }
