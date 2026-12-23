@@ -33,7 +33,17 @@ Resources:
 """
 
 from dataclasses import dataclass
-from typing import Any, ClassVar, Dict, List, Optional, Protocol, Tuple, Union
+from typing import (
+    Any,
+    ClassVar,
+    Dict,
+    List,
+    Optional,
+    Protocol,
+    Sequence,
+    Tuple,
+    Union,
+)
 
 import pyarrow  # type: ignore[import-untyped]
 
@@ -136,18 +146,19 @@ class HudiReadOptions:
     etc.) read back from the bag.
 
     Attributes:
-        filters (List[Tuple[str, str, str]]): Column filters as ``(field, op, value)`` tuples.
+        filters (List[Tuple[str, str, Union[str, List[str]]]]): Column filters as ``(field, op, value)``
+            tuples. ``IN`` and ``NOT IN`` values are returned as a list, also when set as a string.
         projection (Optional[List[str]]): Column names to read. If None, all columns are read.
         hudi_options (Dict[str, str]): Per-read Hudi configs (``hoodie.*``).
     """
 
-    filters: List[Tuple[str, str, str]]
+    filters: List[Tuple[str, str, Union[str, List[str]]]]
     projection: Optional[List[str]]
     hudi_options: Dict[str, str]
 
     def __init__(
         self,
-        filters: Optional[List[Tuple[str, str, str]]] = None,
+        filters: Optional[List[Tuple[str, str, Union[str, Sequence[str]]]]] = None,
         projection: Optional[List[str]] = None,
         hudi_options: Optional[Dict[str, str]] = None,
     ):
@@ -155,9 +166,10 @@ class HudiReadOptions:
         Initializes the HudiReadOptions.
 
         Parameters:
-            filters (Optional[List[Tuple[str, str, str]]]): Column filters as ``(field, op, value)``
-                tuples. Parsed and cardinality-validated immediately; an unrecognized operator
-                or empty ``IN`` / ``NOT IN`` value list raises ``HudiCoreError``.
+            filters (Optional[List[Tuple[str, str, Union[str, Sequence[str]]]]]): Column filters as
+                ``(field, op, value)`` tuples, with ``value`` as in :meth:`with_filters`. Parsed
+                and cardinality-validated immediately; an unrecognized operator or empty ``IN`` /
+                ``NOT IN`` value list raises ``HudiCoreError``.
             projection (Optional[List[str]]): Column names to read. If None, all columns are read.
             hudi_options (Optional[Dict[str, str]]): Per-read Hudi configs (``hoodie.*``).
         """
@@ -238,8 +250,21 @@ class HudiReadOptions:
     def with_batch_size(self, size: int) -> "HudiReadOptions":
         """Target rows per batch for streaming reads. Raises ``HudiCoreError`` if ``size == 0``."""
         ...
-    def with_filters(self, filters: List[Tuple[str, str, str]]) -> "HudiReadOptions":
-        """Set column filters as ``(field, op, value)`` tuples. Parses and cardinality-validates immediately; an unrecognized operator or empty ``IN`` / ``NOT IN`` value list raises ``HudiCoreError``."""
+    def with_filters(
+        self, filters: List[Tuple[str, str, Union[str, Sequence[str]]]]
+    ) -> "HudiReadOptions":
+        """
+        Set column filters as ``(field, op, value)`` tuples. Parses and cardinality-validates
+        immediately; an unrecognized operator or empty ``IN`` / ``NOT IN`` value list raises
+        ``HudiCoreError``.
+
+        For ``IN`` and ``NOT IN``, each item of a list or tuple ``value`` is matched exactly:
+        ``("id", "IN", [" a", "c,d"])`` matches the keys ``" a"`` and ``"c,d"``. The items must
+        be ``str``; any other item raises ``TypeError``. A string ``value`` is split on commas
+        and each item is trimmed of surrounding whitespace; ``\\,`` is a literal comma and ``\\\\``
+        a literal backslash. Other operators take a string ``value``; a list raises
+        ``HudiCoreError``.
+        """
         ...
     def with_projection(self, columns: List[str]) -> "HudiReadOptions":
         """Set the column names to read, replacing any previous projection."""
@@ -333,6 +358,10 @@ class HudiFileGroupReader:
     ) -> "pyarrow.RecordBatch":
         """
         Read a file slice from a base file path and a list of log file paths.
+
+        An empty ``base_file_path`` merges the log files alone. From table version 8,
+        pass :meth:`HudiFileSlice.log_files_relative_paths` to leave out the log files
+        of a commit that never completed.
         """
         ...
 
@@ -853,14 +882,16 @@ class HudiTable:
         turns off the indexes that live in it.
 
         Parameters:
-            base_uri (str): Location of the new table.
+            base_uri (str): Location of the new table. A relative local path is resolved against
+                the current directory, folding ``..`` lexically without following symbolic links.
             record_key (Union[str, List[str]]): Record key field(s).
             partition_by (Optional[Union[str, List[str]]]): Partition field(s); unpartitioned if omitted.
             ordering_fields (Optional[Union[str, List[str]]]): Field(s) that pick the winning
                 record when a key is written more than once; commit order if omitted.
             table_type (str): ``"cow"``/``"COPY_ON_WRITE"`` or ``"mor"``/``"MERGE_ON_READ"``,
                 case-insensitive.
-            table_name (Optional[str]): Defaults to the last path segment of ``base_uri``.
+            table_name (Optional[str]): Defaults to the last path segment of the resolved
+                ``base_uri``.
             table_version (Optional[int]): Table version to write, 8 or 9.
             metadata_table_enabled (Optional[bool]): Metadata table.
             record_index_enabled (Optional[bool]): Record-level index in the metadata table.
@@ -978,7 +1009,8 @@ class HudiTable:
                 partitioning. A bare key is looked up in every partition.
 
         Returns:
-            HudiWriteResult: No commit is created when no key exists.
+            HudiWriteResult: No commit is created when no key exists, including when
+            ``keys`` is empty.
         """
         ...
     def delete_records(self, data: WriteData) -> "HudiWriteResult":
@@ -996,7 +1028,8 @@ class HudiTable:
                 :meth:`append` for accepted types.
 
         Returns:
-            HudiWriteResult: No commit is created when no key exists.
+            HudiWriteResult: No commit is created when no key exists, including when
+            ``data`` holds no rows.
         """
         ...
     def overwrite(self, data: WriteData) -> "HudiWriteResult":

@@ -45,10 +45,12 @@ use hudi::config::read::HudiReadConfig;
 use hudi::config::table::{HudiTableConfig, TableTypeValue};
 use hudi::error::CoreError;
 use hudi::error::Result as HudiResult;
+use hudi::expr::ExprOperator;
+use hudi::expr::filter::Filter;
 use hudi::file_group::file_slice::FileSlice;
 use hudi::file_group::reader::FileGroupReader;
 use hudi::storage::error::StorageError;
-use hudi::storage::util::join_path_segments;
+use hudi::storage::util::{absolute_base_uri, join_path_segments, parse_uri};
 use hudi::table::CompactionResult;
 use hudi::table::builder::TableBuilder;
 use hudi::table::{QueryType, ReadOptions, Table};
@@ -258,7 +260,8 @@ impl HudiQueryType {
 /// etc.) read back from the bag.
 ///
 /// Attributes:
-///     filters (List[Tuple[str, str, str]]): Column filters as ``(field, op, value)`` tuples.
+///     filters (List[Tuple[str, str, Union[str, List[str]]]]): Column filters as ``(field, op, value)``
+///         tuples. ``IN`` and ``NOT IN`` values are returned as a list, also when set as a string.
 ///     projection (Optional[List[str]]): Column names to read. If None, all columns are read.
 ///     hudi_options (Dict[str, str]): Per-read Hudi configs (``hoodie.*``).
 #[cfg(not(tarpaulin_include))]
@@ -287,14 +290,12 @@ impl HudiReadOptions {
     #[new]
     #[pyo3(signature = (filters=None, projection=None, hudi_options=None))]
     fn new(
-        filters: Option<Vec<(String, String, String)>>,
+        filters: Option<Vec<(String, String, OneOrMany)>>,
         projection: Option<Vec<String>>,
         hudi_options: Option<HashMap<String, String>>,
     ) -> PyResult<Self> {
-        let mut inner = ReadOptions::new()
-            .with_filters(filters.unwrap_or_default())
-            .map_err(PythonError::from)?
-            .with_hudi_options(hudi_options.unwrap_or_default());
+        let mut inner = ReadOptions::new().with_hudi_options(hudi_options.unwrap_or_default());
+        inner.filters = to_filters(filters.unwrap_or_default())?;
         if let Some(projection) = projection {
             inner = inner.with_projection(projection);
         }
@@ -315,12 +316,18 @@ impl HudiReadOptions {
     }
 
     #[getter]
-    fn filters(&self) -> Vec<(String, String, String)> {
+    fn filters(&self) -> Vec<(String, String, OneOrMany)> {
         self.inner
             .filters
             .iter()
-            .cloned()
-            .map(|f| f.into())
+            .map(|f| {
+                let value = if f.operator.is_multi_value() {
+                    OneOrMany::Many(f.values.clone())
+                } else {
+                    OneOrMany::One(f.values.first().cloned().unwrap_or_default())
+                };
+                (f.field.clone(), f.operator.to_string(), value)
+            })
             .collect()
     }
 
@@ -430,15 +437,20 @@ impl HudiReadOptions {
         })
     }
 
-    /// Set column filters as ``(field, op, value)`` tuples. Parses and cardinality-validates immediately; an unrecognized operator or empty ``IN`` / ``NOT IN`` value list raises ``HudiCoreError``.
-    fn with_filters(&self, filters: Vec<(String, String, String)>) -> PyResult<Self> {
-        Ok(Self {
-            inner: self
-                .inner
-                .clone()
-                .with_filters(filters)
-                .map_err(PythonError::from)?,
-        })
+    /// Set column filters as ``(field, op, value)`` tuples. Parses and cardinality-validates
+    /// immediately; an unrecognized operator or empty ``IN`` / ``NOT IN`` value list raises
+    /// ``HudiCoreError``.
+    ///
+    /// For ``IN`` and ``NOT IN``, each item of a list or tuple ``value`` is matched exactly:
+    /// ``("id", "IN", [" a", "c,d"])`` matches the keys ``" a"`` and ``"c,d"``. The items must
+    /// be ``str``; any other item raises ``TypeError``. A string ``value`` is split on commas
+    /// and each item is trimmed of surrounding whitespace; ``\,`` is a literal comma and ``\\``
+    /// a literal backslash. Other operators take a string ``value``; a list raises
+    /// ``HudiCoreError``.
+    fn with_filters(&self, filters: Vec<(String, String, OneOrMany)>) -> PyResult<Self> {
+        let mut inner = self.inner.clone();
+        inner.filters = to_filters(filters)?;
+        Ok(Self { inner })
     }
 
     /// Set the column names to read, replacing any previous projection.
@@ -500,6 +512,33 @@ impl HudiReadOptions {
             .map_err(PythonError::from)
             .map_err(PyErr::from)
     }
+}
+
+/// Filters from `(field, op, value)` tuples. A list value is matched exactly by `IN` /
+/// `NOT IN`, without the string form's splitting and trimming.
+#[cfg(not(tarpaulin_include))]
+fn to_filters(filters: Vec<(String, String, OneOrMany)>) -> PyResult<Vec<Filter>> {
+    to_core_filters(filters).map_err(|e| PythonError::from(e).into())
+}
+
+fn to_core_filters(filters: Vec<(String, String, OneOrMany)>) -> HudiResult<Vec<Filter>> {
+    filters
+        .into_iter()
+        .map(|(field, op, value)| match value {
+            OneOrMany::One(value) => {
+                Filter::try_from((field.as_str(), op.as_str(), value.as_str()))
+            }
+            OneOrMany::Many(values) => ExprOperator::from_str(&op).and_then(|op| {
+                if !op.is_multi_value() {
+                    return Err(CoreError::Schema(format!(
+                        "Operator {op} takes a single string value for field '{field}', \
+                         not a list; only IN and NOT IN take a list"
+                    )));
+                }
+                Filter::new(field, op, values)
+            }),
+        })
+        .collect()
 }
 
 impl HudiReadOptions {
@@ -749,6 +788,10 @@ impl HudiFileGroupReader {
     }
 
     /// Read a file slice from a base file path and a list of log file paths.
+    ///
+    /// An empty ``base_file_path`` merges the log files alone. From table version 8,
+    /// pass :meth:`HudiFileSlice.log_files_relative_paths` to leave out the log files
+    /// of a commit that never completed.
     #[pyo3(signature = (base_file_path, log_file_paths, options=None))]
     fn read_file_slice_from_paths(
         &self,
@@ -1545,14 +1588,16 @@ impl HudiTable {
     /// turns off the indexes that live in it.
     ///
     /// Parameters:
-    ///     base_uri (str): Location of the new table.
+    ///     base_uri (str): Location of the new table. A relative local path is resolved against
+    ///         the current directory, folding ``..`` lexically without following symbolic links.
     ///     record_key (Union[str, List[str]]): Record key field(s).
     ///     partition_by (Optional[Union[str, List[str]]]): Partition field(s); unpartitioned if omitted.
     ///     ordering_fields (Optional[Union[str, List[str]]]): Field(s) that pick the winning
     ///         record when a key is written more than once; commit order if omitted.
     ///     table_type (str): ``"cow"``/``"COPY_ON_WRITE"`` or ``"mor"``/``"MERGE_ON_READ"``,
     ///         case-insensitive.
-    ///     table_name (Optional[str]): Defaults to the last path segment of ``base_uri``.
+    ///     table_name (Optional[str]): Defaults to the last path segment of the resolved
+    ///         ``base_uri``.
     ///     table_version (Optional[int]): Table version to write, 8 or 9.
     ///     metadata_table_enabled (Optional[bool]): Metadata table.
     ///     record_index_enabled (Optional[bool]): Record-level index in the metadata table.
@@ -1613,7 +1658,7 @@ impl HudiTable {
                 "invalid table_type '{table_type}': expected 'cow' (COPY_ON_WRITE) or 'mor' (MERGE_ON_READ)"
             ))
         })?;
-        let table_name = table_name.unwrap_or_else(|| last_path_segment(base_uri));
+        let table_name = table_name.unwrap_or_else(|| default_table_name(base_uri));
         let mut builder = Table::create(base_uri)
             .with_table_name(table_name)
             .with_table_type(table_type)
@@ -1785,7 +1830,8 @@ impl HudiTable {
     ///         partitioning. A bare key is looked up in every partition.
     ///
     /// Returns:
-    ///     HudiWriteResult: No commit is created when no key exists.
+    ///     HudiWriteResult: No commit is created when no key exists, including when
+    ///     ``keys`` is empty.
     fn delete_keys(&mut self, keys: &Bound<'_, PyAny>, py: Python) -> PyResult<HudiWriteResult> {
         let keys = to_hoodie_keys(keys)?;
         let result = py.detach(|| {
@@ -1808,7 +1854,8 @@ impl HudiTable {
     ///         :meth:`append` for accepted types.
     ///
     /// Returns:
-    ///     HudiWriteResult: No commit is created when no key exists.
+    ///     HudiWriteResult: No commit is created when no key exists, including when
+    ///     ``data`` holds no rows.
     fn delete_records(&mut self, data: &Bound<'_, PyAny>, py: Python) -> PyResult<HudiWriteResult> {
         let batches = to_batches(data)?;
         let result = py.detach(|| {
@@ -2006,12 +2053,22 @@ impl From<WriteResult> for HudiWriteResult {
     }
 }
 
-/// A Python argument that is either one string or a list of strings.
+/// A Python value that is either one string or a list of strings.
 #[cfg(not(tarpaulin_include))]
-#[derive(FromPyObject)]
+#[derive(FromPyObject, IntoPyObject)]
 enum OneOrMany {
     One(String),
     Many(Vec<String>),
+}
+
+#[cfg(not(tarpaulin_include))]
+impl std::fmt::Debug for OneOrMany {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            OneOrMany::One(value) => value.fmt(f),
+            OneOrMany::Many(values) => values.fmt(f),
+        }
+    }
 }
 
 #[cfg(not(tarpaulin_include))]
@@ -2022,6 +2079,18 @@ impl OneOrMany {
             OneOrMany::Many(v) => v,
         }
     }
+}
+
+/// The name of the directory `base_uri` resolves to. A local path resolves to a
+/// percent-encoded `file://` URL, so its name is read back from the decoded path.
+fn default_table_name(base_uri: &str) -> String {
+    let resolved = absolute_base_uri(base_uri);
+    parse_uri(&resolved)
+        .ok()
+        .filter(|url| url.scheme() == "file")
+        .and_then(|url| url.to_file_path().ok())
+        .and_then(|path| path.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| last_path_segment(&resolved))
 }
 
 fn last_path_segment(base_uri: &str) -> String {
@@ -2812,10 +2881,11 @@ fn runtime_for_process(slot: &'static AtomicPtr<ProcessRuntime>, pid: u32) -> &'
 #[cfg(test)]
 mod tests {
     use super::{
-        HudiRecordBatchStream, HudiWriteResult, ProcessRuntime, PyErrorClass, RecordBatchBoxStream,
-        StreamReader, conform_batch, has_sub_microsecond, is_unnamed_pandas_index,
-        last_path_segment, next_batch, normalize_batch, pascal_to_screaming_snake, peek_schema,
-        py_error_class, run_on_runtime, runtime_for_process, writable_field, writable_type,
+        HudiRecordBatchStream, HudiWriteResult, OneOrMany, ProcessRuntime, PyErrorClass,
+        RecordBatchBoxStream, StreamReader, conform_batch, default_table_name, has_sub_microsecond,
+        is_unnamed_pandas_index, last_path_segment, next_batch, normalize_batch,
+        pascal_to_screaming_snake, peek_schema, py_error_class, run_on_runtime,
+        runtime_for_process, to_core_filters, writable_field, writable_type,
     };
     use arrow::array::{
         Array, ArrayRef, DictionaryArray, Int8Array, Int64Array, LargeListArray, LargeStringArray,
@@ -2828,6 +2898,8 @@ mod tests {
     use hudi::WriteResult;
     use hudi::config::error::ConfigError;
     use hudi::error::{CoreError, Result as HudiResult};
+    use hudi::expr::ExprOperator;
+    use hudi::expr::filter::Filter;
     use hudi::object_store;
     use hudi::storage::error::StorageError;
     use std::collections::HashMap;
@@ -3244,6 +3316,72 @@ mod tests {
         assert_eq!(last_path_segment("file:///data/trips//"), "trips");
         assert_eq!(last_path_segment("s3://bucket/warehouse/trips"), "trips");
         assert_eq!(last_path_segment("trips"), "trips");
+    }
+
+    fn filter_parts(f: &Filter) -> (&str, ExprOperator, Vec<&str>) {
+        let values = f.values.iter().map(String::as_str).collect();
+        (f.field.as_str(), f.operator, values)
+    }
+
+    #[test]
+    fn to_core_filters_splits_a_string_and_keeps_list_values_exact() {
+        let filters = to_core_filters(vec![
+            ("city".into(), "=".into(), OneOrMany::One("sf".into())),
+            ("city".into(), "IN".into(), OneOrMany::One("sf, la".into())),
+            (
+                "city".into(),
+                "IN".into(),
+                OneOrMany::Many(vec!["sf, la".into(), " ny ".into()]),
+            ),
+            (
+                "city".into(),
+                "not in".into(),
+                OneOrMany::Many(vec!["sf".into()]),
+            ),
+        ])
+        .unwrap();
+        let parts: Vec<_> = filters.iter().map(filter_parts).collect();
+        assert_eq!(
+            parts,
+            [
+                ("city", ExprOperator::Eq, vec!["sf"]),
+                ("city", ExprOperator::In, vec!["sf", "la"]),
+                ("city", ExprOperator::In, vec!["sf, la", " ny "]),
+                ("city", ExprOperator::NotIn, vec!["sf"]),
+            ]
+        );
+    }
+
+    #[test]
+    fn to_core_filters_rejects_a_list_for_a_single_value_operator() {
+        let err = to_core_filters(vec![(
+            "city".into(),
+            ">=".into(),
+            OneOrMany::Many(vec!["sf".into()]),
+        )])
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Data type error: Operator >= takes a single string value for field 'city', not a \
+             list; only IN and NOT IN take a list"
+        );
+        let err = to_core_filters(vec![("city".into(), "IN".into(), OneOrMany::Many(vec![]))])
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("requires at least one value"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn default_table_name_reads_the_resolved_directory_name() {
+        assert_eq!(default_table_name("lake/trips"), "trips");
+        // A relative path resolves to a percent-encoded file:// URL.
+        assert_eq!(default_table_name("lake/my trips/"), "my trips");
+        if cfg!(not(windows)) {
+            assert_eq!(default_table_name("file:///lake/my%20trips/"), "my trips");
+        }
+        assert_eq!(default_table_name("s3://bucket/my%20trips"), "my%20trips");
     }
 
     #[test]

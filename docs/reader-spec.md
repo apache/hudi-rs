@@ -98,6 +98,8 @@ A filter is a `(field, operator, value)` tuple of strings.
 
 For `IN` / `NOT IN`, the value string is split on unescaped commas and trimmed: `("city", "IN", "sf,la,nyc")`. `\,` is a literal comma and `\\` is a literal backslash, so values that contain commas survive: `("name", "IN", "Smith\\, John,Jane")` parses to `["Smith, John", "Jane"]`.
 
+To match `IN` / `NOT IN` values exactly, with no splitting or trimming, pass them as a list: in Python `("id", "IN", [" a", "c,d"])`, in Rust a `Filter` built with `Filter::new` or `col("id").in_list([...])`.
+
 `with_filters` parses and cardinality-validates upfront; an unrecognized operator or empty `IN` / `NOT IN` value list errors at the builder rather than at read time.
 
 The `field` may be any column. Filters drive these:
