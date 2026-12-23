@@ -36,6 +36,7 @@ use crate::config::{ConfigParser, HUDI_CONF_DIR, HudiConfigs};
 use crate::error::CoreError;
 use crate::storage::Storage;
 use crate::storage::error::StorageError;
+use crate::storage::util::absolute_base_uri;
 use crate::table::Table;
 use crate::table::fs_view::FileSystemView;
 use crate::table::validation::validate_configs;
@@ -127,7 +128,9 @@ impl_with_options!(
 );
 
 impl TableBuilder {
-    /// Create Hudi table builder from base table uri
+    /// Create Hudi table builder from base table uri.
+    ///
+    /// A relative local path is resolved against the current directory here, once.
     pub fn from_base_uri(base_uri: &str) -> Self {
         let option_resolver = OptionResolver::new(base_uri);
         TableBuilder {
@@ -353,7 +356,7 @@ impl OptionResolver {
     /// Create a new [OptionResolver] with the given base URI.
     pub fn new(base_uri: &str) -> Self {
         Self {
-            base_uri: base_uri.to_string(),
+            base_uri: absolute_base_uri(base_uri),
             hudi_options: HashMap::new(),
             storage_options: HashMap::new(),
             options: HashMap::new(),
@@ -372,7 +375,7 @@ impl OptionResolver {
             .map(|(k, v)| (k.as_ref().to_string(), v.into()))
             .collect();
         Self {
-            base_uri: base_uri.to_string(),
+            base_uri: absolute_base_uri(base_uri),
             hudi_options: HashMap::new(),
             storage_options: HashMap::new(),
             options,
