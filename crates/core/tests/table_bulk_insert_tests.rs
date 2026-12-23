@@ -361,7 +361,7 @@ async fn append_only_rejects_zero_rows_and_table_schema_mismatch() -> Result<()>
         )?;
         let error = table.append([ids_only]).await.unwrap_err();
         assert!(
-            matches!(error, CoreError::Write(message) if message.contains("does not match table schema"))
+            matches!(error, CoreError::Schema(message) if message.contains("does not match table schema"))
         );
     }
 
@@ -709,7 +709,7 @@ async fn append_only_accepts_types_the_avro_commit_schema_widens() -> Result<()>
         )?;
         let error = table.append([retyped]).await.unwrap_err();
         assert!(
-            matches!(error, CoreError::Write(message) if message.contains("does not match table schema"))
+            matches!(error, CoreError::Schema(message) if message.contains("does not match table schema"))
         );
     }
 

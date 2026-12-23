@@ -18,52 +18,92 @@
  */
 
 use arrow::compute::concat_batches;
-use hudi::table::ReadOptions;
 use hudi::error::Result;
 use hudi::table::builder::TableBuilder as HudiTableBuilder;
+use hudi::table::ReadOptions;
+
+const V6_COLUMNS: &[&str] = &[
+    "_hoodie_commit_time",
+    "_hoodie_commit_seqno",
+    "_hoodie_record_key",
+    "_hoodie_partition_path",
+    "_hoodie_file_name",
+    "id",
+    "name",
+    "isActive",
+    "intField",
+    "longField",
+    "floatField",
+    "doubleField",
+    "decimalField",
+    "dateField",
+    "timestampField",
+    "binaryField",
+    "arrayField",
+    "mapField",
+    "structField",
+    "byteField",
+    "shortField",
+];
+
+const V9_LANCE_COLUMNS: &[&str] = &[
+    "_hoodie_commit_time",
+    "_hoodie_commit_seqno",
+    "_hoodie_record_key",
+    "_hoodie_partition_path",
+    "_hoodie_file_name",
+    "id",
+    "name",
+    "category",
+    "score",
+    "tags",
+    "updated_at",
+];
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    for url in [
-        "s3://hudi-demo/cow/v6_complexkeygen_hivestyle",
-        "s3://hudi-demo/mor/parquet/v6_complexkeygen_hivestyle",
+    for (url, expected_columns, expected_rows) in [
+        (
+            "s3://hudi-demo/cow/v6_complexkeygen_hivestyle",
+            V6_COLUMNS,
+            4,
+        ),
+        (
+            "s3://hudi-demo/mor/parquet/v6_complexkeygen_hivestyle",
+            V6_COLUMNS,
+            4,
+        ),
+        (
+            "s3://hudi-demo/cow/v9_lance_nonpartitioned",
+            V9_LANCE_COLUMNS,
+            9,
+        ),
+        (
+            "s3a://hudi-demo/cow/v9_lance_nonpartitioned",
+            V9_LANCE_COLUMNS,
+            9,
+        ),
     ] {
         let hudi_table = HudiTableBuilder::from_base_uri(url).build().await?;
         let batches = hudi_table.read(&ReadOptions::new()).await?;
 
+        assert!(!batches.is_empty(), "expected non-empty batches for {url}");
         let batch = concat_batches(&batches[0].schema(), &batches)?;
         assert_eq!(
             batch
                 .schema()
                 .fields()
                 .iter()
-                .map(|f| f.name())
+                .map(|f| f.name().as_str())
                 .collect::<Vec<_>>(),
-            vec![
-                "_hoodie_commit_time",
-                "_hoodie_commit_seqno",
-                "_hoodie_record_key",
-                "_hoodie_partition_path",
-                "_hoodie_file_name",
-                "id",
-                "name",
-                "isActive",
-                "intField",
-                "longField",
-                "floatField",
-                "doubleField",
-                "decimalField",
-                "dateField",
-                "timestampField",
-                "binaryField",
-                "arrayField",
-                "mapField",
-                "structField",
-                "byteField",
-                "shortField",
-            ]
+            expected_columns,
+            "unexpected schema for {url}"
         );
-        assert_eq!(batch.num_rows(), 4);
+        assert_eq!(
+            batch.num_rows(),
+            expected_rows,
+            "unexpected row count for {url}"
+        );
     }
 
     println!("Table API (Rust): read snapshot successfully!");

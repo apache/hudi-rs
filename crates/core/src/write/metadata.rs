@@ -219,6 +219,7 @@ fn bootstrap_instant(offset: usize) -> String {
 /// Each MDT partition is initialized in its own deltacommit with a unique
 /// instant (`00000000000000000`, `...001`, ...) in Java's enum order:
 /// files, column_stats, record_index, partition_stats.
+#[allow(clippy::too_many_arguments)]
 pub async fn bootstrap_metadata_table(
     data_table_storage: &Storage,
     table_name: &str,
@@ -227,6 +228,7 @@ pub async fn bootstrap_metadata_table(
     column_stats_enabled: bool,
     partition_stats_enabled: bool,
     codec: CompressionCodec,
+    timezone: &str,
 ) -> Result<()> {
     let mdt_name = format!("{table_name}_metadata");
     let checksum = crate::write::create::table_checksum("", &mdt_name);
@@ -306,6 +308,7 @@ pub async fn bootstrap_metadata_table(
                 ..Default::default()
             }],
         )]),
+        timezone,
     )
     .await?;
 
@@ -321,6 +324,7 @@ pub async fn bootstrap_metadata_table(
             &column_stats_file_id,
             hoodie_metadata_schema_json()?,
             codec,
+            timezone,
         )
         .await?;
         next_offset += 1;
@@ -334,6 +338,7 @@ pub async fn bootstrap_metadata_table(
             &record_index_file_id,
             record_index_metadata_avro_schema_json()?,
             codec,
+            timezone,
         )
         .await?;
         next_offset += 1;
@@ -347,12 +352,14 @@ pub async fn bootstrap_metadata_table(
             &partition_stats_file_id,
             hoodie_metadata_schema_json()?,
             codec,
+            timezone,
         )
         .await?;
     }
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn bootstrap_empty_hfile_partition(
     storage: &Storage,
     instant: &str,
@@ -361,6 +368,7 @@ async fn bootstrap_empty_hfile_partition(
     file_id_fn: &(dyn Fn(usize) -> String + Sync),
     schema_json: &str,
     codec: CompressionCodec,
+    timezone: &str,
 ) -> Result<()> {
     crate::write::ensure_partition_metadata(
         storage,
@@ -396,6 +404,7 @@ async fn bootstrap_empty_hfile_partition(
         storage,
         instant,
         HashMap::from([(partition_name.to_string(), stats)]),
+        timezone,
     )
     .await
 }
@@ -2159,12 +2168,13 @@ pub(crate) async fn write_metadata_commit(
     storage: &Storage,
     instant: &str,
     partition_to_write_stats: HashMap<String, Vec<HoodieWriteStat>>,
+    timezone: &str,
 ) -> Result<()> {
     if partition_to_write_stats.values().all(|s| s.is_empty()) {
         return Ok(());
     }
     fence_metadata_commit(storage, instant).await?;
-    complete_metadata_commit(storage, instant, partition_to_write_stats).await
+    complete_metadata_commit(storage, instant, partition_to_write_stats, timezone).await
 }
 
 /// Whether a write fences its metadata delta commit with its data instant,
@@ -2222,10 +2232,12 @@ pub(crate) async fn abort_metadata_commit(storage: &Storage, instant: &str) -> R
 
 /// The second half of [`write_metadata_commit`]: the completed MDT
 /// deltacommit of an instant [`fence_metadata_commit`] fenced.
+/// `timezone` is the data table's timeline timezone, which its metadata table's instants share.
 pub(crate) async fn complete_metadata_commit(
     storage: &Storage,
     instant: &str,
     partition_to_write_stats: HashMap<String, Vec<HoodieWriteStat>>,
+    timezone: &str,
 ) -> Result<()> {
     let timeline = format!("{METADATA_BASE}/.hoodie/timeline");
     let metadata = HoodieCommitMetadata {
@@ -2238,7 +2250,7 @@ pub(crate) async fn complete_metadata_commit(
     };
     // Completion time is minted at completion, after the requested time (Java
     // generates it through the same monotonic skew-adjusting time generator).
-    let completion = crate::write::append::generate_instant_time().await;
+    let completion = crate::write::append::generate_instant_time(timezone).await;
     let completed_path = format!("{timeline}/{instant}_{completion}.deltacommit");
     storage
         .put_file_if_absent(&completed_path, metadata.to_avro_bytes()?)
@@ -3064,7 +3076,7 @@ mod tests {
         // Compact the record index the way a Spark MDT compaction does: every
         // shard gets a committed base holding its entries, so the delete below
         // is the only live log in the partition.
-        let compaction_instant = crate::write::append::generate_instant_time().await;
+        let compaction_instant = crate::write::append::generate_instant_time("local").await;
         let mdt = dir.path().join(METADATA_BASE);
         let schema_json = record_index_metadata_avro_schema_json()
             .unwrap()
