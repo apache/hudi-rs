@@ -2446,4 +2446,76 @@ async fn test_single_writer_refuses_unsupported_settings() {
             .await
             .unwrap_or_else(|e| panic!("{key}={value}: {e}"));
     }
+
+    // `Table::create` stores every option as a table property, so it refuses
+    // the lock and concurrency settings before storing anything, and creates
+    // a table with the ones a write accepts.
+    let create = |dir: std::path::PathBuf, key: &'static str, value: &'static str| async move {
+        Table::create(dir.to_str().unwrap())
+            .with_table_name("t")
+            .with_record_key_fields(["id"])
+            .with_partition_fields(["city"])
+            .with_ordering_fields(["ts"])
+            .with_option(key, value)
+            .create()
+            .await
+    };
+    for (key, value) in refused
+        .into_iter()
+        .filter(|(key, _)| key.starts_with("hoodie.write."))
+    {
+        let fresh = tempfile::tempdir().unwrap();
+        let error = create(fresh.path().to_path_buf(), key, value)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, CoreError::Unsupported(message) if message.contains(key)),
+            "{key}={value}: {error}"
+        );
+        assert!(!fresh.path().join(".hoodie").exists(), "{key}={value}");
+    }
+    for (key, value) in accepted
+        .into_iter()
+        .filter(|(key, _)| key.starts_with("hoodie.write."))
+    {
+        let fresh = tempfile::tempdir().unwrap();
+        let mut created = create(fresh.path().to_path_buf(), key, value)
+            .await
+            .unwrap_or_else(|e| panic!("{key}={value}: {e}"));
+        created
+            .append([batch(&[("a", "sf", 1, 0)])])
+            .await
+            .unwrap_or_else(|e| panic!("{key}={value}: {e}"));
+    }
+
+    // A table that already stores one stays refused, naming the key: a write
+    // refuses it, and a handle passing another value fails to open, since the
+    // value conflicts with the stored one.
+    let key = "hoodie.write.concurrency.mode";
+    let properties = dir.path().join(".hoodie/hoodie.properties");
+    let mut text = std::fs::read_to_string(&properties).unwrap();
+    text.push_str(&format!("{key}=OPTIMISTIC_CONCURRENCY_CONTROL\n"));
+    std::fs::write(&properties, text).unwrap();
+    let before = timeline();
+    let mut stored = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+    let error = stored
+        .append([batch(&[("d", "sf", 4, 0)])])
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, CoreError::Unsupported(message) if message.contains(key)),
+        "{error}"
+    );
+    let error = Table::new_with_options(dir.path().to_str().unwrap(), [(key, "single_writer")])
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            CoreError::Config(crate::config::error::ConfigError::ConflictingTableProperties(details))
+                if details.contains(key)
+        ),
+        "{error}"
+    );
+    assert_eq!(timeline(), before);
 }

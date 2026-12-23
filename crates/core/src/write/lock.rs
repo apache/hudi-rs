@@ -147,7 +147,14 @@ pub(crate) fn lock_provider_for(table: &Table) -> Arc<dyn LockProvider> {
 /// resolving the conflict. The mode is matched without regard to case, as
 /// Java's `getWriteConcurrencyMode` does.
 pub(crate) fn ensure_supported_concurrency(configs: &HudiConfigs) -> Result<()> {
-    let options = configs.as_options();
+    ensure_supported_concurrency_options(&configs.as_options())
+}
+
+/// [`ensure_supported_concurrency`] for options not yet resolved into configs,
+/// such as those `Table::create` stores.
+pub(crate) fn ensure_supported_concurrency_options(
+    options: &std::collections::HashMap<String, String>,
+) -> Result<()> {
     if let Some(mode) = options.get(CONCURRENCY_MODE_KEY)
         && !mode.eq_ignore_ascii_case("SINGLE_WRITER")
     {
