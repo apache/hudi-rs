@@ -486,15 +486,22 @@ impl ObjectStore for LateLandingPutStore {
     }
 }
 
-/// Wraps a store and, before the first put or LIST the predicate matches
-/// goes out, runs a task to completion: another handle acting while a write
-/// is under way.
+/// Wraps a store and, before the first put, LIST or HEAD the predicate
+/// matches goes out, runs a task to completion: another handle acting while a
+/// write is under way.
 pub(crate) struct BeforeRequestStore {
     inner: Arc<dyn ObjectStore>,
-    /// Whether the predicate sees LIST prefixes rather than put locations.
-    on_list: bool,
+    /// The request whose location, or LIST prefix, the predicate sees.
+    request: Request,
     matches: Box<dyn Fn(&Path) -> bool + Send + Sync>,
     task: std::sync::Mutex<Option<futures::future::BoxFuture<'static, ()>>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Request {
+    Put,
+    List,
+    Head,
 }
 
 impl BeforeRequestStore {
@@ -504,7 +511,7 @@ impl BeforeRequestStore {
         matches: impl Fn(&Path) -> bool + Send + Sync + 'static,
         task: futures::future::BoxFuture<'static, ()>,
     ) -> Arc<Self> {
-        Self::build(inner, false, matches, task)
+        Self::build(inner, Request::Put, matches, task)
     }
 
     /// Runs `task` before the first LIST whose prefix `matches`.
@@ -513,18 +520,27 @@ impl BeforeRequestStore {
         matches: impl Fn(&Path) -> bool + Send + Sync + 'static,
         task: futures::future::BoxFuture<'static, ()>,
     ) -> Arc<Self> {
-        Self::build(inner, true, matches, task)
+        Self::build(inner, Request::List, matches, task)
+    }
+
+    /// Runs `task` before the first HEAD whose location `matches`.
+    pub(crate) fn before_head(
+        inner: Arc<dyn ObjectStore>,
+        matches: impl Fn(&Path) -> bool + Send + Sync + 'static,
+        task: futures::future::BoxFuture<'static, ()>,
+    ) -> Arc<Self> {
+        Self::build(inner, Request::Head, matches, task)
     }
 
     fn build(
         inner: Arc<dyn ObjectStore>,
-        on_list: bool,
+        request: Request,
         matches: impl Fn(&Path) -> bool + Send + Sync + 'static,
         task: futures::future::BoxFuture<'static, ()>,
     ) -> Arc<Self> {
         Arc::new(Self {
             inner,
-            on_list,
+            request,
             matches: Box::new(matches),
             task: std::sync::Mutex::new(Some(task)),
         })
@@ -535,8 +551,8 @@ impl BeforeRequestStore {
         self.task.lock().unwrap().is_some()
     }
 
-    async fn run_task_before(&self, list: bool, path: &Path) {
-        let task = if list == self.on_list && (self.matches)(path) {
+    async fn run_task_before(&self, request: Request, path: &Path) {
+        let task = if request == self.request && (self.matches)(path) {
             self.task.lock().unwrap().take()
         } else {
             None
@@ -567,7 +583,7 @@ impl ObjectStore for BeforeRequestStore {
         payload: PutPayload,
         opts: PutOptions,
     ) -> Result<PutResult> {
-        self.run_task_before(false, location).await;
+        self.run_task_before(Request::Put, location).await;
         self.inner.put_opts(location, payload, opts).await
     }
 
@@ -580,6 +596,9 @@ impl ObjectStore for BeforeRequestStore {
     }
 
     async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
+        if options.head {
+            self.run_task_before(Request::Head, location).await;
+        }
         self.inner.get_opts(location, options).await
     }
 
@@ -596,7 +615,7 @@ impl ObjectStore for BeforeRequestStore {
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
         if let Some(prefix) = prefix {
-            self.run_task_before(true, prefix).await;
+            self.run_task_before(Request::List, prefix).await;
         }
         self.inner.list_with_delimiter(prefix).await
     }
