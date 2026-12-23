@@ -394,13 +394,23 @@ async fn store_fencing_files(
     );
     // A metadata table fencing file another writer stored says it holds the
     // instant time, whatever became of the inflight put.
-    if let Err(error @ CoreError::Storage(crate::storage::error::StorageError::AlreadyExists(..))) =
-        beside
-    {
-        return Err(failed(true)(error));
+    match beside {
+        Err(error) if is_fencing_file_taken(&error) => Err(failed(true)(error)),
+        beside => {
+            inflight.map_err(|e| failed(true)(e.into()))?;
+            beside.map_err(failed(true))
+        }
     }
-    inflight.map_err(|e| failed(true)(e.into()))?;
-    beside.map_err(failed(true))
+}
+
+/// Whether `error` says another writer stored a fencing file first: the
+/// storage error, or the write conflict [`fence_timeline_instant`] reports it
+/// as, which is the only write conflict it returns.
+fn is_fencing_file_taken(error: &CoreError) -> bool {
+    matches!(
+        error,
+        CoreError::Storage(StorageError::AlreadyExists(..)) | CoreError::WriteConflict(_)
+    )
 }
 
 /// Delete the requested and inflight files [`fence_timeline_instant`] stored.
@@ -503,10 +513,7 @@ impl WriteFence {
         )
         .await
         {
-            if !matches!(
-                failure.error,
-                CoreError::Storage(crate::storage::error::StorageError::AlreadyExists(..))
-            ) {
+            if !is_fencing_file_taken(&failure.error) {
                 return Err(failure.error);
             }
             // Another writer minted the same instant time and stored a fencing
