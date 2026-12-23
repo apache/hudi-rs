@@ -257,10 +257,18 @@ async fn test_read_table_version_missing_or_malformed_fails() -> Result<()> {
 }
 
 #[tokio::test]
-async fn test_read_table_version_without_table_fails() {
+async fn test_read_table_version_without_table_fails_as_table_not_found() {
     let dir = tempfile::tempdir().unwrap();
-    let result = read_table_version(dir.path().to_str().unwrap(), empty()).await;
-    assert!(result.is_err());
+    let base_uri = dir.path().to_str().unwrap();
+    let err = read_table_version(base_uri, empty()).await.unwrap_err();
+    assert!(matches!(err, CoreError::TableNotFound(_)), "{err}");
+
+    // A backup without the file is a table-config update in progress, which
+    // `Table::new` does not report as a missing table either.
+    std::fs::create_dir_all(dir.path().join(".hoodie")).unwrap();
+    std::fs::write(dir.path().join(".hoodie/hoodie.properties.backup"), "").unwrap();
+    let err = read_table_version(base_uri, empty()).await.unwrap_err();
+    assert!(matches!(err, CoreError::Storage(_)), "{err}");
 }
 
 fn empty() -> [(&'static str, &'static str); 0] {

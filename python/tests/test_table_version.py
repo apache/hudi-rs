@@ -17,6 +17,7 @@
 
 """Which table versions the bindings read, and how a caller asks before opening."""
 
+import os
 import shutil
 
 import pytest
@@ -25,6 +26,7 @@ from hudi import (
     READABLE_TABLE_VERSIONS,
     HudiCoreError,
     HudiTable,
+    HudiTableNotFoundError,
     is_table_version_readable,
     read_table_version,
 )
@@ -88,6 +90,18 @@ def test_unsupported_version_is_read_but_not_opened(tmp_path):
         HudiTable(str(path))
 
 
-def test_read_table_version_without_table_raises(tmp_path):
-    with pytest.raises(HudiCoreError):
+def test_read_table_version_without_table_raises_table_not_found(tmp_path):
+    with pytest.raises(HudiTableNotFoundError, match="no Hudi table"):
         read_table_version(str(tmp_path))
+
+
+def test_read_table_version_of_relative_path(monkeypatch):
+    path = get_test_table_path("v9_txns_simple_meta", "cow")
+    parent, name = os.path.split(path)
+    monkeypatch.chdir(parent)
+    assert read_table_version(name) == 9
+
+
+def test_read_table_version_of_metadata_table():
+    path = get_test_table_path("v9_txns_simple_meta", "cow")
+    assert read_table_version(os.path.join(path, ".hoodie", "metadata")) == 9

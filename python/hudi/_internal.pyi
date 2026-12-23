@@ -533,7 +533,8 @@ class HudiTable:
             options (Optional[Dict[str, str]]): Additional configuration options (optional).
 
         Raises:
-                HudiInvalidConfigError: If an option conflicts with the table's
+            HudiTableNotFoundError: If no table exists at ``base_uri``.
+            HudiInvalidConfigError: If an option conflicts with the table's
                 ``hoodie.properties`` or has an invalid value.
         """
         ...
@@ -1203,6 +1204,7 @@ def read_table_version(base_uri: str, options: Optional[Dict[str, str]] = None) 
         int: The table version.
 
     Raises:
+        HudiTableNotFoundError: If no table exists at ``base_uri``.
         HudiCoreError: If ``hoodie.properties`` cannot be read or holds no valid table version.
     """
     ...

@@ -373,7 +373,8 @@ const LIST_SINGLE_PAGE_FILES: usize = 500;
 ///
 /// # Errors
 ///
-/// Fails when `hoodie.properties` cannot be read or parsed, or holds no valid
+/// Fails with [`CoreError::TableNotFound`] when there is no `hoodie.properties` (as
+/// [`Table::new`] does), and otherwise when it cannot be read or parsed, or holds no valid
 /// `hoodie.table.version`.
 pub async fn read_table_version<I, K, V>(base_uri: &str, options: I) -> Result<isize>
 where
@@ -383,10 +384,32 @@ where
 {
     let mut resolver = OptionResolver::new_with_options(base_uri, options);
     let storage = resolver.resolve_storage(None)?;
-    let bytes = storage.get_file_data(".hoodie/hoodie.properties").await?;
+    let (bytes, _) = read_table_properties_file(&storage).await?;
     let table_properties = parse_properties(&bytes)?;
     let version = HudiConfigs::new(table_properties).get(HudiTableConfig::TableVersion)?;
     Ok(version.into())
+}
+
+/// The bytes and last-modified time of `.hoodie/hoodie.properties`, failing with
+/// [`CoreError::TableNotFound`] when the file is missing.
+async fn read_table_properties_file(storage: &Storage) -> Result<(bytes::Bytes, DateTime<Utc>)> {
+    match storage
+        .get_file_data_and_last_modified(".hoodie/hoodie.properties")
+        .await
+    {
+        Ok(found) => Ok(found),
+        // A backup without the file is a table-config update in progress,
+        // not a missing table.
+        Err(e @ StorageError::ObjectStoreError(object_store::Error::NotFound { .. }))
+            if !storage.exists(".hoodie/hoodie.properties.backup").await? =>
+        {
+            Err(CoreError::TableNotFound(format!(
+                "no Hudi table at '{}': {e}",
+                storage.base_url
+            )))
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 impl OptionResolver {
@@ -565,23 +588,7 @@ impl OptionResolver {
         storage: Arc<Storage>,
         conflict_check: ConflictCheck,
     ) -> Result<DateTime<Utc>> {
-        let (bytes, last_modified) = match storage
-            .get_file_data_and_last_modified(".hoodie/hoodie.properties")
-            .await
-        {
-            Ok(found) => found,
-            // A backup without the file is a table-config update in progress,
-            // not a missing table.
-            Err(e @ StorageError::ObjectStoreError(object_store::Error::NotFound { .. }))
-                if !storage.exists(".hoodie/hoodie.properties.backup").await? =>
-            {
-                return Err(CoreError::TableNotFound(format!(
-                    "no Hudi table at '{}': {e}",
-                    storage.base_url
-                )));
-            }
-            Err(e) => return Err(e.into()),
-        };
+        let (bytes, last_modified) = read_table_properties_file(&storage).await?;
         let table_properties = parse_properties(&bytes)?;
         Self::merge_table_properties(options, table_properties, conflict_check)?;
         Ok(last_modified)

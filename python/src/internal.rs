@@ -2653,6 +2653,7 @@ pub fn build_hudi_table(
 ///     int: The table version.
 ///
 /// Raises:
+///     HudiTableNotFoundError: If no table exists at ``base_uri``.
 ///     HudiCoreError: If ``hoodie.properties`` cannot be read or holds no valid table version.
 #[cfg(not(tarpaulin_include))]
 #[pyfunction]
