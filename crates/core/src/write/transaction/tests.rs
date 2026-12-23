@@ -4779,7 +4779,16 @@ async fn test_replace_operations_with_indexes_refused() {
         let dir = tempfile::tempdir().unwrap();
         let mut table = indexed_table(dir.path(), TableTypeValue::CopyOnWrite, index).await;
         for operation in [InsertOverwrite, InsertOverwriteTable, DeletePartition] {
-            let error = table.start_commit(operation).await.unwrap_err().to_string();
+            // A partition delete names its partitions, or it is refused first.
+            let options = match operation {
+                DeletePartition => StartCommitOptions::new().with_partition_paths(["city=sf"]),
+                _ => StartCommitOptions::new(),
+            };
+            let error = table
+                .start_commit_with_options(operation, &options)
+                .await
+                .unwrap_err()
+                .to_string();
             assert!(error.contains("replacecommits"), "{operation:?}: {error}");
             assert!(error.contains(&format!("'{index}'")), "{error}");
         }
@@ -6120,5 +6129,129 @@ async fn test_handle_marker_put_once_before_file() {
             assert!(marker < position(file), "{ctx}: {puts:?}");
         }
         assert_eq!(puts.len(), 4, "{ctx}: {puts:?}");
+    }
+}
+
+/// A write that finds another writer's instant pending with no heartbeat lists
+/// the timeline again before rolling it back: here the other writer completes
+/// the instant and deletes its heartbeat between the write's first listing
+/// and its heartbeat read, and nothing is rolled back.
+#[tokio::test]
+async fn test_write_keeps_a_commit_completed_before_its_heartbeat_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut other = create_table(dir.path(), false).await;
+    commit_base(&mut other).await;
+    let instant = other
+        .start_commit(WriteOperationType::Upsert)
+        .await
+        .unwrap();
+    let status = stage(&other, &instant, "nyc", "group-1", &[("c", 3)]).await;
+    let heartbeat = dir.path().join(".hoodie/.heartbeat").join(&instant);
+    std::fs::create_dir_all(heartbeat.parent().unwrap()).unwrap();
+    std::fs::File::create(&heartbeat).unwrap();
+    let completing = instant.clone();
+    let task = async move {
+        other
+            .commit(
+                &completing,
+                vec![status],
+                &schema(),
+                &CommitOptions::default(),
+            )
+            .await
+            .unwrap();
+        let _ = std::fs::remove_file(&heartbeat);
+    };
+    // Opened as another process opens it, sharing neither the lock nor the
+    // heartbeats of the handle that started the instant.
+    let mut table = Table::new(&format!("file://{}", dir.path().display()))
+        .await
+        .unwrap();
+    let heartbeat_path = format!(".hoodie/.heartbeat/{instant}");
+    let store = BeforeRequestStore::before_head(
+        table.file_system_view.storage.object_store.clone(),
+        move |path| path.as_ref().ends_with(&heartbeat_path),
+        task.boxed(),
+    );
+    set_store(&mut table, store.clone());
+    table.append([batch("la", &[("d", 4)])]).await.unwrap();
+    assert!(!store.is_armed());
+    assert_eq!(rollback_plans(dir.path()), 0);
+    assert!(!completed_files(dir.path(), &instant).is_empty());
+    assert_eq!(
+        rows(dir.path()).await,
+        expected(&[("a", 1), ("b", 2), ("c", 3), ("d", 4)])
+    );
+}
+
+/// A write verb whose instant another writer's rollback targets once its data
+/// file is stored, with that rollback failing before it deletes the
+/// instant's `.inflight`, is refused with `WriteConflict` and deletes the data
+/// file the rollback, planned from the markers before it was stored, would
+/// leave; the next write resumes the rollback.
+#[tokio::test]
+async fn test_verb_refused_when_another_writers_rollback_targets_it() {
+    for metadata in [false, true] {
+        let ctx = format!("metadata table enabled: {metadata}");
+        let dir = tempfile::tempdir().unwrap();
+        let uri = format!("file://{}", dir.path().display());
+        let mut table = create_table(dir.path(), metadata).await;
+        commit_base(&mut table).await;
+        let task = async move {
+            let mut other = Table::new(&uri).await.unwrap();
+            let pending = other.pending_commits().await.unwrap();
+            assert_eq!(pending.len(), 1);
+            let store = DeleteFails(
+                other.file_system_view.storage.object_store.clone(),
+                |path| {
+                    !path.contains(".hoodie/metadata/")
+                        && path.contains(".hoodie/timeline/")
+                        && path.ends_with(".inflight")
+                },
+            );
+            set_store(&mut other, Arc::new(store));
+            other.rollback(&pending[0]).await.unwrap_err();
+        };
+        let store = BeforeRequestStore::before_put(
+            table.file_system_view.storage.object_store.clone(),
+            |path| {
+                let path = path.as_ref();
+                !path.contains(".hoodie") && path.ends_with(".parquet")
+            },
+            task.boxed(),
+        );
+        set_store(&mut table, store.clone());
+        let error = table.append([batch("la", &[("d", 4)])]).await.unwrap_err();
+        assert!(!store.is_armed(), "{ctx}");
+        assert!(
+            matches!(&error, crate::error::CoreError::WriteConflict(message) if message.contains("pending rollback")),
+            "{ctx}: {error}"
+        );
+        let instant = table.pending_commits().await.unwrap().remove(0);
+        let la = dir.path().join("city=la");
+        let left: Vec<_> = std::fs::read_dir(&la)
+            .into_iter()
+            .flatten()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(&instant) && name.ends_with(".parquet"))
+            .collect();
+        assert!(left.is_empty(), "{ctx}: {left:?}");
+        assert!(completed_files(dir.path(), &instant).is_empty(), "{ctx}");
+        if metadata {
+            assert_eq!(completed_metadata_commits(dir.path(), &instant), 0, "{ctx}");
+        }
+
+        let mut next = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+        next.append([batch("la", &[("e", 5)])]).await.unwrap();
+        assert_eq!(rollback_plans(dir.path()), 1, "{ctx}");
+        assert!(
+            !next.pending_commits().await.unwrap().contains(&instant),
+            "{ctx}"
+        );
+        assert_eq!(
+            rows(dir.path()).await,
+            expected(&[("a", 1), ("b", 2), ("e", 5)]),
+            "{ctx}"
+        );
     }
 }
