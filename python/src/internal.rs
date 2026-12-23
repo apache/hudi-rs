@@ -32,7 +32,8 @@ use futures::stream::BoxStream;
 use std::collections::HashMap;
 use std::convert::From;
 use std::str::FromStr;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicPtr, Ordering};
 use tokio::runtime::Runtime;
 use tokio::sync::Mutex;
 
@@ -961,6 +962,14 @@ impl From<&Instant> for HudiInstant {
 /// A ``HudiTable`` must not be shared across threads while a write is running:
 /// each write method takes exclusive access to the instance, so a concurrent
 /// call on it raises ``RuntimeError``. Use one instance per thread.
+///
+/// A child process started with ``fork`` can keep using a ``HudiTable`` the parent
+/// opened on local storage. On cloud storage, open the table again in the child, and
+/// register DataFusion table providers again there. Fork only while no hudi call or
+/// record batch stream is in progress and no background compaction is running: a
+/// background compaction started in the parent never completes in the child, so
+/// :meth:`await_compaction` there does not return, and writes to that table there
+/// do not start a background compaction either.
 ///
 /// Attributes:
 ///     base_uri (str): The base URI of the Hudi table.
@@ -2549,17 +2558,51 @@ fn pascal_to_screaming_snake(input: &str) -> String {
 
 #[cfg(not(tarpaulin_include))]
 pub fn rt() -> &'static Runtime {
-    static TOKIO_RT: OnceLock<Runtime> = OnceLock::new();
-    TOKIO_RT.get_or_init(|| Runtime::new().expect("Failed to create a tokio runtime."))
+    static TOKIO_RT: AtomicPtr<ProcessRuntime> = AtomicPtr::new(std::ptr::null_mut());
+    runtime_for_process(&TOKIO_RT, std::process::id())
+}
+
+struct ProcessRuntime {
+    pid: u32,
+    runtime: Runtime,
+}
+
+/// The runtime in `slot` built by process `pid`. A runtime does not survive `fork`: the
+/// child has none of its worker threads (and on macOS none of its kqueue), so
+/// a forked child builds its own. The parent's runtime is leaked rather than
+/// dropped, since dropping it would join threads that do not exist in the child.
+/// A lock-free swap keeps a lock held by another parent thread at fork time from
+/// deadlocking the child.
+fn runtime_for_process(slot: &'static AtomicPtr<ProcessRuntime>, pid: u32) -> &'static Runtime {
+    loop {
+        let current = slot.load(Ordering::Acquire);
+        // SAFETY: a stored pointer comes from `Box::into_raw` and is never freed.
+        if let Some(existing) = unsafe { current.as_ref() }
+            && existing.pid == pid
+        {
+            return &existing.runtime;
+        }
+        let runtime = Runtime::new().expect("Failed to create a tokio runtime.");
+        let fresh = Box::into_raw(Box::new(ProcessRuntime { pid, runtime }));
+        match slot.compare_exchange(current, fresh, Ordering::AcqRel, Ordering::Acquire) {
+            // SAFETY: `fresh` is now stored, so it is never freed.
+            Ok(_) => return unsafe { &(*fresh).runtime },
+            Err(_) => {
+                // SAFETY: the swap failed, so `fresh` was never shared.
+                let lost = unsafe { Box::from_raw(fresh) };
+                lost.runtime.shutdown_background();
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        HudiRecordBatchStream, HudiWriteResult, RecordBatchBoxStream, StreamReader, conform_batch,
-        has_sub_microsecond, is_unnamed_pandas_index, last_path_segment, next_batch,
-        normalize_batch, pascal_to_screaming_snake, peek_schema, run_on_runtime, writable_field,
-        writable_type,
+        HudiRecordBatchStream, HudiWriteResult, ProcessRuntime, RecordBatchBoxStream, StreamReader,
+        conform_batch, has_sub_microsecond, is_unnamed_pandas_index, last_path_segment, next_batch,
+        normalize_batch, pascal_to_screaming_snake, peek_schema, run_on_runtime, runtime_for_process,
+        writable_field, writable_type,
     };
     use arrow::array::{
         Array, ArrayRef, DictionaryArray, Int8Array, Int64Array, LargeListArray, LargeStringArray,
@@ -2573,7 +2616,41 @@ mod tests {
     use hudi::error::{CoreError, Result as HudiResult};
     use std::collections::HashMap;
     use std::sync::Arc;
+    use std::sync::atomic::AtomicPtr;
     use tokio::sync::Mutex;
+
+    #[test]
+    fn runtime_for_process_is_rebuilt_when_the_process_changes() {
+        // A slot of its own, so the binding's runtime and other tests cannot interfere.
+        static SLOT: AtomicPtr<ProcessRuntime> = AtomicPtr::new(std::ptr::null_mut());
+        let parent = runtime_for_process(&SLOT, 1);
+        assert!(std::ptr::eq(parent, runtime_for_process(&SLOT, 1)));
+
+        let child = runtime_for_process(&SLOT, 2);
+        assert!(!std::ptr::eq(parent, child));
+        assert!(std::ptr::eq(child, runtime_for_process(&SLOT, 2)));
+        let spawned = child.block_on(async { tokio::spawn(async { 7 }).await });
+        assert_eq!(spawned.unwrap(), 7);
+    }
+
+    #[test]
+    fn runtime_for_process_is_shared_by_threads_racing_to_build_it() {
+        static SLOT: AtomicPtr<ProcessRuntime> = AtomicPtr::new(std::ptr::null_mut());
+        let start = std::sync::Barrier::new(8);
+        let runtimes: Vec<_> = std::thread::scope(|s| {
+            let racers: Vec<_> = (0..8)
+                .map(|_| {
+                    s.spawn(|| {
+                        start.wait();
+                        runtime_for_process(&SLOT, 1)
+                    })
+                })
+                .collect();
+            racers.into_iter().map(|r| r.join().unwrap()).collect()
+        });
+        assert!(runtimes.iter().all(|r| std::ptr::eq(*r, runtimes[0])));
+        assert!(std::ptr::eq(runtimes[0], runtime_for_process(&SLOT, 1)));
+    }
 
     /// Columns are relabelled by position, so a batch whose columns are the read
     /// schema's in another order is refused even when their types agree.

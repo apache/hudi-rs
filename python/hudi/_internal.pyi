@@ -458,6 +458,14 @@ class HudiTable:
     each write method takes exclusive access to the instance, so a concurrent
     call on it raises ``RuntimeError``. Use one instance per thread.
 
+    A child process started with ``fork`` can keep using a ``HudiTable`` the parent
+    opened on local storage. On cloud storage, open the table again in the child, and
+    register DataFusion table providers again there. Fork only while no hudi call or
+    record batch stream is in progress and no background compaction is running: a
+    background compaction started in the parent never completes in the child, so
+    :meth:`await_compaction` there does not return, and writes to that table there
+    do not start a background compaction either.
+
     Attributes:
         base_uri (str): The base URI of the Hudi table.
         options (Optional[Dict[str, str]]): Additional options for table operations.
