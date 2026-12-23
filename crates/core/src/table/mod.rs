@@ -75,6 +75,8 @@ use crate::table::partition::{PartitionPruner, is_table_partitioned, project_par
 use crate::timeline::util::format_timestamp;
 use crate::timeline::view::TimelineView;
 use crate::timeline::{EARLIEST_START_TIMESTAMP, Timeline};
+use crate::util::arrow::project_batch_by_names;
+use crate::write::{CommitOptions, WriteOperationType, WriteStatus};
 use arrow::record_batch::RecordBatch;
 use arrow_schema::{DataType, Field, Schema};
 use std::borrow::Borrow;
@@ -126,6 +128,9 @@ pub struct Table {
     pub(crate) completed_writes_before_listing: Option<u64>,
     /// The [`WriteScope`] of the write verb running on this handle, if any.
     write_scope: std::sync::Weak<()>,
+    /// What staged commits on this handle have learned of committed file IDs.
+    pub(crate) committed_file_ids:
+        Arc<std::sync::Mutex<Option<crate::write::transaction::CommittedFileIds>>>,
 }
 
 /// One listing of a metadata table partition, taken at most once: its files,
@@ -199,6 +204,7 @@ impl Clone for Table {
             cached_metadata_partition_files: self.cached_metadata_partition_files.clone(),
             completed_writes_before_listing: self.completed_writes_before_listing,
             write_scope: self.write_scope.clone(),
+            committed_file_ids: self.committed_file_ids.clone(),
         }
     }
 }
@@ -1238,6 +1244,39 @@ impl Table {
         self.get_schema_inner(true).await
     }
 
+    /// The schema of the batches [`Self::read`] and [`Self::read_stream`] return for
+    /// `options`, known before any row is read.
+    ///
+    /// It is the table's current schema, with the `_hoodie_*` meta fields in front when
+    /// the table populates them, narrowed to `options.projection` in its order. A read
+    /// that matches no rows returns no batches, so this is where its caller finds the
+    /// columns. A table with no completed commit and no create schema has no columns
+    /// yet, and its read schema is empty whatever the projection, as its read returns
+    /// no batches.
+    ///
+    /// This holds for file group reader version 2, the default. With
+    /// `hoodie.read.file.group.reader.version=1` a read can return a base file's own
+    /// columns instead.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::Schema`] when `options.projection` names a column the
+    /// table's schema does not have, as the read itself does.
+    pub async fn get_read_schema(&self, options: &ReadOptions) -> Result<Schema> {
+        let schema = match self.data_schema_for_read().await {
+            Ok(schema) => schema,
+            Err(CoreError::SchemaNotFound(_))
+                if self.timeline.get_latest_commit_time_as_option().is_none() =>
+            {
+                return Ok(Schema::empty());
+            }
+            Err(e) => return Err(e),
+        };
+        let empty = RecordBatch::new_empty(Arc::new(schema));
+        let projected = project_batch_by_names(empty, options.projection.as_deref())?;
+        Ok(Arc::unwrap_or_clone(projected.schema()))
+    }
+
     /// The schema a file slice's records actually carry.
     ///
     /// Meta fields are only in the data when the table populates them; handing
@@ -1322,7 +1361,8 @@ impl Table {
     ///   and latest respectively. `options.filters` drive partition pruning only;
     ///   data-column filters do not prune files at planning time.
     ///
-    /// Returns an empty vector when the table has no commits.
+    /// Slices are returned in (partition path, file id) order. Returns an empty
+    /// vector when the table has no commits.
     ///
     /// To bucket the result for parallel reads, use
     /// [`crate::util::collection::split_into_chunks`] or your engine's preferred
@@ -1919,6 +1959,9 @@ impl Table {
     /// caller with no timeline at all (the cxx bridge, which is handed paths) is
     /// left with that fallback; one handed the schema with its paths uses
     /// [`FileGroupReader::with_data_schema`].
+    ///
+    /// Like a read, this refuses a table whose schema-on-read history renames
+    /// a column or reuses a dropped column's name.
     pub async fn create_file_group_reader_with_options<S, K, V>(
         &self,
         read_options: Option<&ReadOptions>,
@@ -1929,6 +1972,7 @@ impl Table {
         K: AsRef<str>,
         V: Into<String>,
     {
+        self.ensure_readable_schema_history().await?;
         let hudi_opts: HashMap<String, String> = match read_options {
             Some(opts) => self.prepare_reader_options(opts)?.hudi_options,
             None => HashMap::new(),
@@ -2645,6 +2689,173 @@ impl Table {
         self.end_write(result)
     }
 
+    /// Start a commit of `operation` for files staged with
+    /// [`CreateHandle`](crate::write::CreateHandle) and
+    /// [`MergeHandle`](crate::write::MergeHandle), and return its instant
+    /// time (Java `BaseHoodieWriteClient#startCommit`). The operation is
+    /// recorded on the inflight instant, where [`Self::commit`] reads it.
+    ///
+    /// Supports COW tables at version 8 or 9 whose metadata table, if any,
+    /// indexes only `files`, and operations that complete as a commit
+    /// action: insert, upsert, bulk insert and delete. Earlier instants stay
+    /// pending, so a caller may start the next commit before completing the
+    /// last. Any other writer's
+    /// eager rollback, such as that of [`Self::append`] and the other write
+    /// verbs, or of a Java writer with the EAGER failed-writes cleaning
+    /// policy, deletes the staged files of every open instant. Metadata table
+    /// compaction is skipped while any instant is pending.
+    ///
+    /// # Example
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use arrow_array::{Array, ArrayRef, Int64Array, RecordBatch, StringArray};
+    /// # use arrow_schema::{DataType, Field, Schema};
+    /// use hudi_core::table::{ReadOptions, Table};
+    /// use hudi_core::write::{CommitOptions, CreateHandle, WriteOperationType};
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # let dir = tempfile::tempdir()?;
+    /// # let base = dir.path().to_str().unwrap();
+    /// let schema = Arc::new(Schema::new(vec![
+    ///     Field::new("id", DataType::Utf8, false),
+    ///     Field::new("value", DataType::Int64, false),
+    /// ]));
+    /// let mut table = Table::create(base)
+    ///     .with_table_name("events")
+    ///     .with_record_key_fields(["id"])
+    ///     .with_record_index_enabled(false)
+    ///     .with_column_stats_enabled(false)
+    ///     .create()
+    ///     .await?;
+    ///
+    /// let instant = table.start_commit(WriteOperationType::Insert).await?;
+    /// let mut handle = CreateHandle::builder(table.base_url().as_str())
+    ///     .with_resolved_options(table.hudi_options())
+    ///     .with_data_schema(schema.clone())
+    ///     .with_instant_time(&instant)
+    ///     .with_partition_path("")
+    ///     .with_file_id("group-0")
+    ///     .with_write_token("0-1-0")
+    ///     .with_task_partition_id(0)
+    ///     .build()?;
+    /// handle.create_marker().await?;
+    /// let keys = Arc::new(StringArray::from(vec!["a", "b"])) as ArrayRef;
+    /// let batch = RecordBatch::try_from_iter([
+    ///     ("_hoodie_record_key", keys.clone()),
+    ///     ("id", keys),
+    ///     ("value", Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef),
+    /// ])?;
+    /// handle.write(&batch).await?;
+    /// // A caller that acks before the commit checkpoints this status.
+    /// let status = handle.close().await?;
+    /// table
+    ///     .commit(&instant, vec![status], &schema, &CommitOptions::default())
+    ///     .await?;
+    ///
+    /// let mut values = Vec::new();
+    /// for batch in table.read(&ReadOptions::new()).await? {
+    ///     let column = batch.column_by_name("value").unwrap();
+    ///     let column = column.as_any().downcast_ref::<Int64Array>().unwrap();
+    ///     values.extend(column.values().iter().copied());
+    /// }
+    /// values.sort();
+    /// assert_eq!(values, [1, 2]);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn start_commit(&mut self, operation: WriteOperationType) -> Result<String> {
+        self.validate_for_write(async { Ok(()) }).await?;
+        crate::write::transaction::start_commit(self, operation).await
+    }
+
+    /// Complete the inflight `instant` with the status of every flush it
+    /// staged, in flush order, recording `schema`, the data schema the
+    /// handles were built with, as the commit schema, and `options`'
+    /// extra metadata (Java `BaseHoodieWriteClient#commit`).
+    ///
+    /// Statuses of one file group are merged as Flink's coordinator merges
+    /// them, and marked files the merged statuses do not name are deleted
+    /// first (Java `HoodieTable#reconcileAgainstMarkers`), then the instant's
+    /// markers after. The operation is the one passed to
+    /// [`Self::start_commit`]. Fails, leaving the instant inflight, unless it
+    /// is inflight, its inflight file records an operation, and no pending
+    /// rollback targets it; and fails if a status belongs to another instant,
+    /// if a file group's statuses do not chain in flush order, if two different statuses name
+    /// one file, if a file group was merged from a base file other than its
+    /// latest completed one or was retired by a replacecommit, or if a new
+    /// file group's ID already has a committed base file. A repeated status
+    /// counts once.
+    ///
+    /// Call it once every handle of the instant has closed. A failure before
+    /// the commit is stored keeps the staged files; complete the instant with
+    /// [`Self::recommit`]. To abandon an instant, use [`Self::rollback`].
+    pub async fn commit(
+        &mut self,
+        instant: &str,
+        statuses: Vec<WriteStatus>,
+        schema: &Schema,
+        options: &CommitOptions,
+    ) -> Result<WriteResult> {
+        self.validate_for_write(async { Ok(()) }).await?;
+        let _scope = self.begin_write_scope();
+        let result =
+            crate::write::transaction::commit(self, instant, statuses, schema, options, false)
+                .await;
+        self.end_write(result)
+    }
+
+    /// [`Self::commit`] after a restart, from the statuses the caller
+    /// checkpointed for `instant`. An instant that already completed keeps
+    /// its commit and has its markers deleted. Fails if a status's file does
+    /// not exist.
+    ///
+    /// The table lock is in-process, so recommit an instant only once the
+    /// writer that started it has stopped.
+    pub async fn recommit(
+        &mut self,
+        instant: &str,
+        statuses: Vec<WriteStatus>,
+        schema: &Schema,
+        options: &CommitOptions,
+    ) -> Result<WriteResult> {
+        self.validate_for_write(async { Ok(()) }).await?;
+        let _scope = self.begin_write_scope();
+        let result =
+            crate::write::transaction::commit(self, instant, statuses, schema, options, true).await;
+        self.end_write(result)
+    }
+
+    /// Roll back the pending write `instant` (Java
+    /// `BaseHoodieWriteClient#rollback`): delete the files its markers name
+    /// and what it wrote to the metadata table, remove the instant, and
+    /// complete a rollback instant. Returns `false`, as Java does, when no
+    /// commit, deltacommit or replacecommit is pending at `instant`, so a
+    /// repeated rollback is not an error. Unlike Java, a completed instant is
+    /// not rolled back: that fails. The table lock is in-process, so the
+    /// writer that started the instant must have stopped.
+    pub async fn rollback(&mut self, instant: &str) -> Result<bool> {
+        self.validate_for_write(async { Ok(()) }).await?;
+        let _scope = self.begin_write_scope();
+        let result = crate::write::transaction::rollback(self, instant).await;
+        // Even a failed rollback may have deleted metadata table files.
+        self.clear_read_caches_for_write();
+        // Best effort: the rollback is done, and a reload failure must not
+        // read as one the caller should retry.
+        if let Err(error) = self.timeline.reload_completed_commits_from(None).await {
+            log::warn!("failed to reload the timeline after rolling back {instant}: {error}");
+        }
+        self.reopen_metadata_table_if_behind();
+        self.end_write(result)
+    }
+
+    /// Inflight instants of the actions [`Self::start_commit`] creates, oldest
+    /// first. These include instants other writers left behind, so a caller recommits only the instants it
+    /// checkpointed, and rolls back with [`Self::rollback`] only instants
+    /// whose writers have stopped.
+    pub async fn pending_commits(&self) -> Result<Vec<String>> {
+        crate::write::transaction::pending_commits(self).await
+    }
+
     /// Compute estimated table-level statistics for scan planning.
     ///
     /// Returns `(estimated_num_rows, estimated_total_byte_size)` derived from
@@ -3282,6 +3493,43 @@ mod tests {
         Ok(())
     }
 
+    /// A table that does not populate meta fields can still have them in its
+    /// base files; `read_stream` returns the table's columns for it, as `read`
+    /// does, not the file's.
+    #[tokio::test]
+    async fn read_stream_returns_read_columns_when_base_files_carry_unpopulated_meta_fields()
+    -> Result<()> {
+        use futures::TryStreamExt;
+
+        let base_url = SampleTable::V6SimplekeygenHivestyleNoMetafields.url_to_mor_parquet();
+        let table = Table::new(base_url.path()).await?;
+        let names = |schema: &Schema| -> Vec<String> {
+            schema.fields().iter().map(|f| f.name().clone()).collect()
+        };
+        let expected = names(&table.get_schema().await?);
+        assert!(!expected.iter().any(|name| name.starts_with("_hoodie_")));
+
+        let eager = table.read(&ReadOptions::new()).await?;
+        let streamed: Vec<RecordBatch> = table
+            .read_stream(&ReadOptions::new())
+            .await?
+            .try_collect()
+            .await?;
+        for batch in eager.iter().chain(&streamed) {
+            assert_eq!(names(&batch.schema()), expected);
+        }
+        // The same rows with the same values, in whatever order each read emits them.
+        let sorted = |batches: &[RecordBatch]| -> Result<RecordBatch> {
+            let batch = arrow::compute::concat_batches(&batches[0].schema(), batches)?;
+            let indices = crate::util::arrow::lexsort_to_indices(batch.columns(), false);
+            Ok(arrow::compute::take_record_batch(&batch, &indices)?)
+        };
+        let eager = sorted(&eager)?;
+        assert_eq!(eager.num_rows(), 4);
+        assert_eq!(sorted(&streamed)?, eager);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_hudi_table_get_hudi_options() {
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
@@ -3465,6 +3713,134 @@ mod tests {
         let hudi_table = Table::new(base_url.path()).await.unwrap();
         let schema = hudi_table.get_partition_schema().await.unwrap();
         assert_arrow_field_names_eq!(schema, ["byteField", "shortField"]);
+    }
+
+    /// Asserts that every batch `read` and `read_stream` return for `options`
+    /// has the fields `get_read_schema` declares, and returns the declared schema.
+    async fn assert_read_schema_matches_read(table: &Table, options: &ReadOptions) -> Schema {
+        use futures::TryStreamExt;
+        let declared = table.get_read_schema(options).await.unwrap();
+        let eager = table.read(options).await.unwrap();
+        let streamed: Vec<RecordBatch> = table
+            .read_stream(options)
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        for batches in [&eager, &streamed] {
+            assert!(!batches.is_empty(), "the read returned no batch to compare");
+            for batch in batches {
+                assert_eq!(batch.schema().fields(), declared.fields());
+            }
+        }
+        declared
+    }
+
+    #[tokio::test]
+    async fn hudi_table_get_read_schema_matches_read_batches() {
+        use hudi_test::QuickstartTripsTable;
+        let tables = [
+            SampleTable::V6Nonpartitioned.path_to_cow(),
+            SampleTable::V9TxnsNonpartMeta.path_to_mor_avro(),
+            SampleTable::V8SimplekeygenHivestyleNoMetafields.path_to_cow(),
+            SampleTable::V6SimplekeygenHivestyleNoMetafields.path_to_mor_parquet(),
+            SampleTable::V9TxnsSimpleMeta.path_to_mor_avro(),
+            QuickstartTripsTable::V8Trips8I3U1D.path_to_mor_avro(),
+            QuickstartTripsTable::MorLayoutAllDataTypes.path_to_mor_avro(),
+            QuickstartTripsTable::MorLayoutNullContainers.path_to_mor_avro(),
+            QuickstartTripsTable::MorEvoAddCol.path_to_mor_avro(),
+            QuickstartTripsTable::MorEvoPromotion.path_to_mor_avro(),
+        ];
+        for path in tables {
+            let table = Table::new(&path).await.unwrap();
+            let full = assert_read_schema_matches_read(&table, &ReadOptions::new()).await;
+            let populates_meta_fields: bool = table
+                .hudi_configs
+                .get_or_default(HudiTableConfig::PopulatesMetaFields)
+                .into();
+            let expected = if populates_meta_fields {
+                table.get_schema_with_meta_fields().await.unwrap()
+            } else {
+                table.get_schema().await.unwrap()
+            };
+            assert_eq!(full.fields(), expected.fields(), "{path}");
+
+            // A projection keeps its own order, not the table's.
+            let names = full.fields().iter().map(|f| f.name().clone());
+            let reversed: Vec<String> = names.rev().take(2).collect();
+            let options = ReadOptions::new().with_projection(reversed.clone());
+            let projected = assert_read_schema_matches_read(&table, &options).await;
+            let projected: Vec<&str> = projected
+                .fields()
+                .iter()
+                .map(|f| f.name().as_str())
+                .collect();
+            assert_eq!(projected, reversed, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn hudi_table_get_read_schema_without_matching_rows_or_commits() {
+        use futures::StreamExt;
+        let table = Table::new(&SampleTable::V6Nonpartitioned.path_to_cow())
+            .await
+            .unwrap();
+        let options = ReadOptions::new()
+            .with_filters([("id", "=", "-1")])
+            .unwrap()
+            .with_projection(["name", "id"]);
+        assert!(
+            table
+                .read_stream(&options)
+                .await
+                .unwrap()
+                .next()
+                .await
+                .is_none()
+        );
+        let schema = table.get_read_schema(&options).await.unwrap();
+        assert_arrow_field_names_eq!(schema, ["name", "id"]);
+
+        let err = table
+            .get_read_schema(&ReadOptions::new().with_projection(["no_such_column"]))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CoreError::Schema(_)), "{err}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let base_uri = dir.path().join("t").to_str().unwrap().to_string();
+        let created = Table::create(base_uri)
+            .with_table_name("t")
+            .with_record_key_fields(["id"])
+            .create()
+            .await
+            .unwrap();
+        assert!(created.read(&ReadOptions::new()).await.unwrap().is_empty());
+        let schema = created.get_read_schema(&ReadOptions::new()).await.unwrap();
+        assert!(schema.fields().is_empty());
+        let projected = ReadOptions::new().with_projection(["id"]);
+        assert!(created.read(&projected).await.unwrap().is_empty());
+        let schema = created.get_read_schema(&projected).await.unwrap();
+        assert!(schema.fields().is_empty());
+    }
+
+    #[tokio::test]
+    async fn hudi_table_get_read_schema_reports_an_unreadable_commit() {
+        let path = SampleTable::V6Nonpartitioned.path_to_cow_fresh();
+        let latest = std::fs::read_dir(std::path::Path::new(&path).join(".hoodie"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|ext| ext == "commit"))
+            .max()
+            .unwrap();
+        std::fs::write(latest, "{}").unwrap();
+        let table = Table::new(&path).await.unwrap();
+        let err = table
+            .get_read_schema(&ReadOptions::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CoreError::CommitMetadata(_)), "{err}");
     }
 
     #[tokio::test]
