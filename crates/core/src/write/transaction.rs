@@ -617,8 +617,9 @@ fn ensure_no_pending_clustering(
 /// the partition before that commit completes. Counting it would make that
 /// commit conflict with every attempt to commit the instant. A replacecommit's
 /// new file groups, the output of another overwrite or of a clustering, stay
-/// in, so it conflicts; so do those of a merge-on-read deltacommit, whose
-/// log-file stats do not mark a new file group.
+/// in, so it conflicts. On a merge-on-read table every such group stays in
+/// and conflicts: a log's stat records its own commit as the previous one, so
+/// stats do not tell which commit created a group.
 async fn partition_to_replace_file_ids_at_commit(
     table: &mut Table,
     timeline: &[FileMetadata],

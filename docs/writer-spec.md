@@ -235,7 +235,8 @@ following Java's write client:
    (`SparkDeletePartitionCommitActionExecutor`). Only the named partitions
    are listed, except for `INSERT_OVERWRITE_TABLE`. Every such partition
    keeps an entry when it has no file group, as in Java. On a copy-on-write
-   table, a file group that a commit completed after the instant was
+   table (on a merge-on-read table every such group stays in and
+   conflicts), a file group that a commit completed after the instant was
    requested created (its write stat's `prevCommit` is `null`, or that
    commit itself with no `prevBaseFile` when it merged into the group again)
    is left out:
@@ -243,8 +244,8 @@ following Java's write client:
    partition before that commit completes. A replacecommit's new file
    groups, the output of another overwrite or a clustering, stay in and
    conflict. Before any side effect it
-   refuses a status merged from a base file (an overwrite writes only new
-   file groups), any status of a `DELETE_PARTITION`, and a
+   refuses a status merged from a base file or a log (an overwrite writes
+   only new file groups), any status of a `DELETE_PARTITION`, and a
    `DELETE_PARTITION` whose requested file records no partition paths,
    including an empty or unreadable one another writer stored.
    Under the second lock it refuses the commit when a commit, deltacommit or

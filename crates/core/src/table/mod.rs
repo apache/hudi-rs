@@ -2827,7 +2827,7 @@ impl Table {
     /// if a file group's statuses do not chain in flush order, if two different statuses name
     /// one file, if a file group was merged from a base file other than its
     /// latest completed one or was retired by a replacecommit, or if a new
-    /// file group's ID already has a committed base file. A repeated status
+    /// file group's ID already has a committed base or log file. A repeated status
     /// counts once.
     ///
     /// On a MOR table the statuses are those of create and append handles; a
@@ -2842,11 +2842,13 @@ impl Table {
     /// overwrite), of every partition the table lists (insert overwrite
     /// table), or of the partition paths (delete partition, which takes no
     /// statuses), listed when it commits. It fails if a status was merged
-    /// from a base file, and if a commit that completed after the instant
-    /// started wrote or replaced a file group it replaces. A file group such
-    /// a commit, other than a replacecommit, created is not replaced and
-    /// survives. A replacecommit, or a commit that merges into a base file
-    /// or appends a log, fails while any clustering is pending.
+    /// from a base file or is a log, and if a commit that completed after the
+    /// instant started wrote or replaced a file group it replaces. On a COW
+    /// table, a file group such a commit, other than a replacecommit, created
+    /// is not replaced and survives; on a MOR table it conflicts, so roll the
+    /// instant back and start again. A replacecommit, or a commit that merges
+    /// into a base file or appends a log, fails while any clustering is
+    /// pending.
     ///
     /// Call it once every handle of the instant has closed. A failure before
     /// the commit is stored keeps the staged files; complete the instant with
