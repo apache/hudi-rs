@@ -92,9 +92,14 @@ other predicate reads the table to find them.
 - Values may be quoted with `'` or `"`; quotes are stripped and the value is converted to the
   column's type.
 
-`AND`, `OR`, `BETWEEN`, `LIKE`, functions and expressions are not supported. A predicate that
-does not parse raises `HudiCoreError`; to combine conditions, run several calls or select the
-keys yourself and use `delete_keys`.
+`AND`, `OR`, `BETWEEN`, `LIKE`, functions and expressions are not supported, and not every
+such predicate is refused. The predicate is split at one operator and everything after it is
+the value, so an unquoted value takes in the rest of the string: `city != sf AND fare > 10`
+is read as `city != 'sf AND fare > 10'` and deletes every row. Quote string values. A quote
+left inside the value of `=`, `!=`, `<`, `<=`, `>` or `>=` raises `HudiCoreError`, as below;
+`IN` and `NOT IN` have no such check, so `city NOT IN ('sf') AND uuid IN ('a')` also deletes
+every row. To combine conditions, run several calls, or select the keys yourself and use
+`delete_records`.
 
 ```python
 from hudi import HudiCoreError
@@ -145,6 +150,10 @@ show(table)
 []
 ```
 
-For a composite record key, `delete_records` takes the key columns and renders the key the
-way `upsert` stored it, while `delete_keys` needs the stored string such as
-`region:us,order_id:1`.
+`delete_keys` needs the key as stored, and a key stored as `field:value` pairs does not match
+its bare value. A composite key is stored that way, such as `region:us,order_id:1`, and so is
+a single-field key on a table created with two or more partition fields: with
+`record_key="uuid", partition_by=["year", "month"]`, the key `a` is stored as `uuid:a`, and
+`delete_keys(["a"])` deletes nothing and returns 0 without an error. `delete_records` takes
+the key columns and renders the key the way `upsert` stored it, so it deletes by key on every
+table.

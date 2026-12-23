@@ -129,6 +129,7 @@ show(table)
 ## File sizes
 
 Writes split their input into Parquet files of up to `hoodie.parquet.max.file.size`
-(120 MB by default). Upserts add new rows to existing file groups under
-`hoodie.parquet.small.file.limit` (100 MB) before starting new ones, on both table types;
-`append` always starts new files. Set either config in `hudi_options` when creating the table.
+(120 MB by default). On a copy-on-write table, upserts add new rows to existing file groups
+under `hoodie.parquet.small.file.limit` (100 MB) before starting new ones; on a merge-on-read
+table they always put new rows in new file groups. `append` always starts new files. Set
+either config in `hudi_options` when creating the table.
