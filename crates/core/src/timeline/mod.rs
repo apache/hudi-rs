@@ -19,6 +19,7 @@
 pub mod builder;
 pub mod completion_time;
 pub mod instant;
+pub(crate) mod layout_one_archive;
 pub mod loader;
 pub mod lsm_tree;
 pub(crate) mod selector;
@@ -31,6 +32,7 @@ pub use selector::InstantRange;
 
 use crate::Result;
 use crate::config::HudiConfigs;
+use crate::config::internal::HudiInternalConfig;
 use crate::error::CoreError;
 use crate::file_group::FileGroup;
 use crate::file_group::builder::replaced_file_groups_from_replace_commit;
@@ -43,7 +45,7 @@ use crate::statistics::estimator::FileStatsEstimator;
 use crate::storage::Storage;
 use crate::timeline::builder::TimelineBuilder;
 use crate::timeline::instant::{Action, State};
-use crate::timeline::loader::{PrelistedTimeline, TimelineLoader};
+use crate::timeline::loader::{PrelistedTimeline, TimelineLoader, sort_and_dedup};
 use crate::timeline::selector::TimelineSelector;
 use crate::timeline::view::TimelineView;
 use arrow_schema::{Schema, SchemaRef};
@@ -391,8 +393,10 @@ impl Timeline {
                     // `TimelineSelector::select` binary-searches this with
                     // `partition_point`, which silently returns nonsense on
                     // unsorted input — so re-sort rather than merely concatenate.
+                    // An instant archival has copied but not yet removed is on
+                    // both sides, and is kept once.
                     instants.append(&mut archived);
-                    instants.sort_unstable();
+                    sort_and_dedup(&mut instants);
                     if desc {
                         instants.reverse();
                     }
@@ -531,10 +535,76 @@ impl Timeline {
     }
 
     /// Get the instant metadata in JSON format.
+    ///
+    /// Read from the instant's active timeline file. When that read fails, the
+    /// instant is looked up on the archived timeline if
+    /// `hoodie.internal.timeline.archived.enabled` is set, on timeline layout 1:
+    /// see [`Self::get_archived_instants`]. An instant on both, as one is while
+    /// archival is removing it from the active timeline, is read from the active
+    /// one; Java's merged timeline serves the archived copy there.
     pub async fn get_instant_metadata_in_json(&self, instant: &Instant) -> Result<String> {
-        self.active_loader
+        let active = self
+            .active_loader
             .load_instant_metadata_as_json(instant)
+            .await;
+        match (active, self.layout_one_archived_loader()) {
+            (Ok(json), _) => Ok(json),
+            (Err(active_error), Some(archived_loader)) => archived_loader
+                .load_archived_instant_metadata_as_json(instant)
+                .await
+                .map_err(|archived_error| {
+                    CoreError::Timeline(format!(
+                        "Instant {} has no readable metadata: on the active timeline, \
+                         {active_error}; on the archived timeline, {archived_error}",
+                        instant.file_name()
+                    ))
+                }),
+            (Err(active_error), None) => Err(active_error),
+        }
+    }
+
+    /// The instants on the archived timeline, in every state an archived entry
+    /// records (Java archives each instant's requested, inflight and completed
+    /// states), sorted by instant time. Their metadata is read with
+    /// [`Self::get_instant_metadata_in_json`].
+    ///
+    /// Read from the `.commits_.archive*` files under
+    /// `.hoodie/<hoodie.archivelog.folder>`, as Java's `ArchivedTimelineV1`
+    /// reads them. An archived instant whose action [`Action`] does not name,
+    /// such as a savepoint, is skipped, as is an entry in Java's `NIL` state and,
+    /// with a warning, one whose time cannot be read.
+    ///
+    /// # Errors
+    ///
+    /// Unless `hoodie.internal.timeline.archived.enabled` is set; on timeline
+    /// layout 2, whose archived timeline is not read yet; and when an archive
+    /// file cannot be read.
+    pub async fn get_archived_instants(&self, desc: bool) -> Result<Vec<Instant>> {
+        let Some(archived_loader) = &self.archived_loader else {
+            return Err(CoreError::Unsupported(format!(
+                "Reading the archived timeline needs {} set to true.",
+                HudiInternalConfig::TimelineArchivedReadEnabled.as_ref()
+            )));
+        };
+        if self.layout_one_archived_loader().is_none() {
+            return Err(CoreError::Unsupported(
+                "Reading the archived timeline of timeline layout 2 is not implemented yet."
+                    .to_string(),
+            ));
+        }
+        // No actions and no states select every one of each.
+        let selector =
+            TimelineSelector::actions_in_range(&[], &[], self.hudi_configs.clone(), None, None)?;
+        archived_loader
+            .load_archived_instants(&selector, desc)
             .await
+    }
+
+    /// The archived loader, when there is one and it reads timeline layout 1.
+    fn layout_one_archived_loader(&self) -> Option<&TimelineLoader> {
+        self.archived_loader
+            .as_ref()
+            .filter(|loader| loader.is_layout_one_archived())
     }
 
     pub(crate) async fn get_latest_commit_metadata(&self) -> Result<Arc<Map<String, Value>>> {

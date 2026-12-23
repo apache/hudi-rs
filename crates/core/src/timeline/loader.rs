@@ -26,10 +26,11 @@ use crate::metadata::commit::HoodieCommitMetadata;
 use crate::metadata::replace_commit::HoodieReplaceCommitMetadata;
 use crate::storage::Storage;
 use crate::storage::file_metadata::FileMetadata;
-use crate::timeline::instant::{Instant, State};
+use crate::timeline::instant::{Action, Instant, State};
+use crate::timeline::layout_one_archive::visit_layout_one_archive;
 use crate::timeline::selector::TimelineSelector;
 use bytes::Bytes;
-use log::debug;
+use log::{debug, warn};
 use serde_json::{Map, Value};
 use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -184,7 +185,7 @@ fn layout_one_archive_dir(hudi_configs: &HudiConfigs) -> String {
 
 /// Java's layout-1 archive log files are named `.commits_.archive.*`
 /// (HoodieArchivedTimeline.java:256 at release-0.14.1).
-const LAYOUT_ONE_ARCHIVE_FILE_PREFIX: &str = ".commits_.archive";
+pub(crate) const LAYOUT_ONE_ARCHIVE_FILE_PREFIX: &str = ".commits_.archive";
 
 /// The layout-2 LSM history directory, shared by the reader and the archiver
 /// so both resolve the same folder.
@@ -267,6 +268,11 @@ impl TimelineLoader {
     #[cfg(test)]
     fn storage(&self) -> &Arc<Storage> {
         &self.storage
+    }
+
+    /// Whether this loader reads the archived timeline of timeline layout 1.
+    pub(crate) fn is_layout_one_archived(&self) -> bool {
+        matches!(self.layout, TimelineLayout::V1Archived)
     }
 
     /// Check if this is a Layout Two Active loader (for testing/assertions)
@@ -465,18 +471,18 @@ impl TimelineLoader {
     /// Note: This method assumes the archived loader was created only when
     /// `TimelineArchivedReadEnabled` is true. The config check is done in the builder.
     ///
+    /// Layout 1 reads the instants out of the `.commits_.archive*` files, one
+    /// per archived instant state the selector admits; an instant state archived
+    /// twice (a merge leaves the source files behind until it finishes) is
+    /// returned once. An archived instant whose action [`Action`] does not name,
+    /// such as a savepoint, is skipped, and so is one whose time cannot be read,
+    /// with a warning, as the active timeline skips such a file.
+    ///
     /// # Not yet implemented
     ///
-    /// Neither layout reads archived instants today. V2 returns empty outright.
-    /// V1 lists only the archive logs (`.commits_.archive.*`) in the archive
-    /// folder and parses their file *names* as instants, but Hudi stores
-    /// archived instants as records inside those Avro logs rather than as one
-    /// file per instant, so that listing yields nothing either.
-    ///
-    /// Callers must therefore not treat an empty result as "no archived instants
-    /// in range" — see `Table::warn_if_window_predates_active_timeline`, which
-    /// reports the shortfall rather than letting a range query return quietly
-    /// short.
+    /// Layout 2 (the LSM history of table version 8 and above) returns empty, so
+    /// callers must not treat an empty result there as "no archived instants in
+    /// range".
     ///
     /// # Arguments
     ///
@@ -495,20 +501,40 @@ impl TimelineLoader {
 
         match self.layout {
             TimelineLayout::V1Archived => {
-                let archive_dir = self.get_archived_timeline_dir();
-
-                // List files and try creating instants through selector
-                let files = self.storage.list_files(Some(&archive_dir)).await?;
                 let mut instants = Vec::new();
-                for file_info in files {
-                    if !file_info.name.starts_with(LAYOUT_ONE_ARCHIVE_FILE_PREFIX) {
-                        continue;
-                    }
-                    if let Ok(instant) = selector.try_create_instant(file_info.name.as_str()) {
-                        instants.push(instant);
-                    }
-                }
-                instants.sort_unstable();
+                visit_layout_one_archive(
+                    &self.hudi_configs,
+                    &self.storage,
+                    &self.get_archived_timeline_dir(),
+                    |entry| {
+                        if entry.action.parse::<Action>().is_err() {
+                            debug!(
+                                "Skipped archived instant {} of unsupported action {}",
+                                entry.requested_time, entry.action
+                            );
+                            return Ok(true);
+                        }
+                        // The selector rejects an instant it does not select and
+                        // one whose time cannot be read alike, so the second is
+                        // told apart here, where it can be reported.
+                        if let Err(reason) =
+                            check_archived_time(&entry.requested_time, selector.timezone())
+                        {
+                            warn!(
+                                "Skipped archived instant {} whose time cannot be read: {reason}",
+                                entry.instant_file_name()
+                            );
+                            return Ok(true);
+                        }
+                        if let Ok(instant) = selector.try_create_instant(&entry.instant_file_name())
+                        {
+                            instants.push(instant);
+                        }
+                        Ok(true)
+                    },
+                )
+                .await?;
+                sort_and_dedup(&mut instants);
                 if desc {
                     instants.reverse();
                 }
@@ -521,6 +547,56 @@ impl TimelineLoader {
             }
             _ => Ok(Vec::new()),
         }
+    }
+
+    /// The metadata of an instant on the layout-1 archived timeline, as JSON:
+    /// the archived entry's metadata field that Java's
+    /// `ArchivedTimelineV1.getInstantDetails` reads, with object keys sorted. `{}` when the archived entry carries none, as
+    /// hudi-cli's `show archived commits` prints it.
+    ///
+    /// # Errors
+    ///
+    /// When this is not a layout-1 archived loader, when the archive cannot be
+    /// read, or when no archived entry has the instant's time, action and state.
+    pub(crate) async fn load_archived_instant_metadata_as_json(
+        &self,
+        instant: &Instant,
+    ) -> Result<String> {
+        if self.layout != TimelineLayout::V1Archived {
+            return Err(CoreError::Unsupported(
+                "Archived instant metadata is read only from the archived timeline of timeline \
+                 layout 1."
+                    .to_string(),
+            ));
+        }
+        let mut found = None;
+        visit_layout_one_archive(
+            &self.hudi_configs,
+            &self.storage,
+            &self.get_archived_timeline_dir(),
+            |entry| {
+                if entry.requested_time == instant.requested_time
+                    && entry.action == instant.action.as_ref()
+                    && entry.state == instant.state
+                {
+                    found = Some(entry);
+                    return Ok(false);
+                }
+                Ok(true)
+            },
+        )
+        .await?;
+        let entry = found.ok_or_else(|| {
+            CoreError::Timeline(format!(
+                "Instant {} is not on the archived timeline",
+                instant.file_name()
+            ))
+        })?;
+        let metadata = entry
+            .into_metadata_json()?
+            .unwrap_or_else(|| Value::Object(Map::new()));
+        serde_json::to_string(&metadata)
+            .map_err(|e| CoreError::Timeline(format!("Failed to serialize metadata to JSON: {e}")))
     }
 
     /// Load instant metadata from storage and parse based on the layout version.
@@ -629,6 +705,32 @@ impl TimelineLoader {
             }
         }
     }
+}
+
+/// Whether an archived instant's time can be read as the active timeline reads
+/// one. It must be all digits, since anything else in the instant's file name
+/// would be rejected by the selector for its form rather than selection. A
+/// version-6 metadata table archives 20-digit times (a 17-digit time with an
+/// operation suffix), which the date parser, like Java, reads by their prefix.
+fn check_archived_time(time: &str, timezone: &str) -> std::result::Result<(), String> {
+    if !time.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("not all digits".to_string());
+    }
+    Instant::parse_datetime(time, timezone)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+/// Sort instants by time, state, requested time and action, then drop
+/// duplicates; the total order puts equal instants next to each other, which
+/// [`Vec::dedup`] needs.
+pub(crate) fn sort_and_dedup(instants: &mut Vec<Instant>) {
+    instants.sort_unstable_by(|a, b| {
+        a.cmp(b)
+            .then_with(|| a.requested_time.cmp(&b.requested_time))
+            .then_with(|| a.action.as_ref().cmp(b.action.as_ref()))
+    });
+    instants.dedup();
 }
 
 #[cfg(test)]
@@ -778,6 +880,23 @@ mod tests {
         let loader = TimelineLoader::new_layout_one_archived(configs, storage);
 
         assert_eq!(loader.get_archived_timeline_dir(), ".hoodie/custom_archive");
+    }
+
+    #[test]
+    fn test_check_archived_time_reads_what_the_active_timeline_reads() {
+        // Seconds, milliseconds, and a metadata table's operation suffix.
+        for time in [
+            "20240101000000",
+            "20240101000000000",
+            "20240101000000000001",
+        ] {
+            assert_eq!(check_archived_time(time, "UTC"), Ok(()), "{time}");
+        }
+        // A valid date followed by what the date parser ignores, and digits that
+        // are neither a date nor epoch milliseconds in range.
+        for time in ["20240101000000_x", "99999999999999999"] {
+            assert!(check_archived_time(time, "UTC").is_err(), "{time}");
+        }
     }
 
     /// Java writes `hoodie.archivelog.folder` relative to `.hoodie/`

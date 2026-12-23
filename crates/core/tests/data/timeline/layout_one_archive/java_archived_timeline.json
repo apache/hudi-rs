@@ -1,0 +1,645 @@
+[
+ {
+  "action": "deltacommit",
+  "archive": "mor",
+  "metadata": null,
+  "requested_time": "20261222130500946",
+  "state": "REQUESTED"
+ },
+ {
+  "action": "deltacommit",
+  "archive": "mor",
+  "metadata": {
+   "compacted": false,
+   "extraMetadata": {},
+   "operationType": "UPSERT",
+   "partitionToWriteStats": {
+    "p0": [
+     {
+      "baseFile": null,
+      "cdcStats": null,
+      "fileId": "",
+      "fileSizeInBytes": 0,
+      "logFiles": null,
+      "logOffset": null,
+      "logVersion": null,
+      "maxEventTime": null,
+      "minEventTime": null,
+      "numDeletes": 0,
+      "numInserts": 1,
+      "numUpdateWrites": 0,
+      "numUpdates": 0,
+      "numWrites": 0,
+      "partitionPath": null,
+      "path": null,
+      "prevBaseFile": null,
+      "prevCommit": "null",
+      "runtimeStats": null,
+      "tempPath": null,
+      "totalCorruptLogBlock": 0,
+      "totalLogBlocks": 0,
+      "totalLogFiles": null,
+      "totalLogFilesCompacted": 0,
+      "totalLogReadTimeMs": 0,
+      "totalLogRecords": 0,
+      "totalLogSizeCompacted": 0,
+      "totalRollbackBlocks": 0,
+      "totalUpdatedRecordsCompacted": 0,
+      "totalWriteBytes": 0,
+      "totalWriteErrors": 0
+     }
+    ]
+   },
+   "version": null
+  },
+  "requested_time": "20261222130500946",
+  "state": "INFLIGHT"
+ },
+ {
+  "action": "deltacommit",
+  "archive": "mor",
+  "metadata": {
+   "compacted": false,
+   "extraMetadata": {
+    "engine": "SPARK",
+    "hudi.version": "1.3.0-SNAPSHOT",
+    "schema": "{\"type\":\"record\",\"name\":\"v6_mor_history_record\",\"namespace\":\"hoodie.v6_mor_history\",\"fields\":[{\"name\":\"id\",\"type\":[\"null\",\"string\"],\"default\":null},{\"name\":\"ts\",\"type\":\"long\"},{\"name\":\"part\",\"type\":[\"null\",\"string\"],\"default\":null},{\"name\":\"val\",\"type\":[\"null\",\"string\"],\"default\":null}]}"
+   },
+   "operationType": "UPSERT",
+   "partitionToWriteStats": {
+    "p0": [
+     {
+      "baseFile": null,
+      "cdcStats": null,
+      "fileId": "0f170dd4-4a06-4b17-a4eb-3021592c5001-0",
+      "fileSizeInBytes": 434772,
+      "logFiles": null,
+      "logOffset": null,
+      "logVersion": null,
+      "maxEventTime": null,
+      "minEventTime": null,
+      "numDeletes": 0,
+      "numInserts": 1,
+      "numUpdateWrites": 0,
+      "numUpdates": 0,
+      "numWrites": 1,
+      "partitionPath": "p0",
+      "path": "p0/0f170dd4-4a06-4b17-a4eb-3021592c5001-0_0-247-224_20261222130500946.parquet",
+      "prevBaseFile": null,
+      "prevCommit": "null",
+      "runtimeStats": {
+       "totalCreateTime": 102,
+       "totalScanTime": 0,
+       "totalUpsertTime": 0
+      },
+      "tempPath": null,
+      "totalCorruptLogBlock": 0,
+      "totalLogBlocks": 0,
+      "totalLogFiles": null,
+      "totalLogFilesCompacted": 0,
+      "totalLogReadTimeMs": 0,
+      "totalLogRecords": 0,
+      "totalLogSizeCompacted": 0,
+      "totalRollbackBlocks": 0,
+      "totalUpdatedRecordsCompacted": 0,
+      "totalWriteBytes": 434772,
+      "totalWriteErrors": 0
+     }
+    ]
+   },
+   "version": null
+  },
+  "requested_time": "20261222130500946",
+  "state": "COMPLETED"
+ },
+ {
+  "action": "replacecommit",
+  "archive": "mor",
+  "metadata": {
+   "clusteringPlan": null,
+   "extraMetadata": null,
+   "operationType": null,
+   "version": null
+  },
+  "requested_time": "20261222130501458",
+  "state": "REQUESTED"
+ },
+ {
+  "action": "replacecommit",
+  "archive": "mor",
+  "metadata": null,
+  "requested_time": "20261222130501458",
+  "state": "INFLIGHT"
+ },
+ {
+  "action": "replacecommit",
+  "archive": "mor",
+  "metadata": {
+   "compacted": false,
+   "extraMetadata": {
+    "engine": "SPARK",
+    "hudi.version": "1.3.0-SNAPSHOT",
+    "schema": "{\"type\":\"record\",\"name\":\"v6_mor_history_record\",\"namespace\":\"hoodie.v6_mor_history\",\"fields\":[{\"name\":\"id\",\"type\":[\"null\",\"string\"],\"default\":null},{\"name\":\"ts\",\"type\":\"long\"},{\"name\":\"part\",\"type\":[\"null\",\"string\"],\"default\":null},{\"name\":\"val\",\"type\":[\"null\",\"string\"],\"default\":null}]}"
+   },
+   "operationType": "INSERT_OVERWRITE",
+   "partitionToReplaceFileIds": {
+    "p1": [
+     "1f1fb73a-ae80-4de0-af57-f773a41d935c-0"
+    ]
+   },
+   "partitionToWriteStats": {
+    "p1": [
+     {
+      "baseFile": null,
+      "cdcStats": null,
+      "fileId": "c74c121b-0a04-4c09-8a69-33c43f87fada-0",
+      "fileSizeInBytes": 434775,
+      "logFiles": null,
+      "logOffset": null,
+      "logVersion": null,
+      "maxEventTime": null,
+      "minEventTime": null,
+      "numDeletes": 0,
+      "numInserts": 1,
+      "numUpdateWrites": 0,
+      "numUpdates": 0,
+      "numWrites": 1,
+      "partitionPath": "p1",
+      "path": "p1/c74c121b-0a04-4c09-8a69-33c43f87fada-0_0-258-241_20261222130501458.parquet",
+      "prevBaseFile": null,
+      "prevCommit": "null",
+      "runtimeStats": {
+       "totalCreateTime": 93,
+       "totalScanTime": 0,
+       "totalUpsertTime": 0
+      },
+      "tempPath": null,
+      "totalCorruptLogBlock": 0,
+      "totalLogBlocks": 0,
+      "totalLogFiles": null,
+      "totalLogFilesCompacted": 0,
+      "totalLogReadTimeMs": 0,
+      "totalLogRecords": 0,
+      "totalLogSizeCompacted": 0,
+      "totalRollbackBlocks": 0,
+      "totalUpdatedRecordsCompacted": 0,
+      "totalWriteBytes": 434775,
+      "totalWriteErrors": 0
+     }
+    ]
+   },
+   "version": null
+  },
+  "requested_time": "20261222130501458",
+  "state": "COMPLETED"
+ },
+ {
+  "action": "compaction",
+  "archive": "mor",
+  "metadata_avro_bytes": true,
+  "requested_time": "20261222130503573",
+  "state": "REQUESTED"
+ },
+ {
+  "action": "compaction",
+  "archive": "mor",
+  "metadata": null,
+  "requested_time": "20261222130503573",
+  "state": "INFLIGHT"
+ },
+ {
+  "action": "commit",
+  "archive": "mor",
+  "metadata": {
+   "compacted": true,
+   "extraMetadata": {
+    "schema": "{\"type\":\"record\",\"name\":\"v6_mor_history_record\",\"namespace\":\"hoodie.v6_mor_history\",\"fields\":[{\"name\":\"id\",\"type\":[\"null\",\"string\"],\"default\":null},{\"name\":\"ts\",\"type\":\"long\"},{\"name\":\"part\",\"type\":[\"null\",\"string\"],\"default\":null},{\"name\":\"val\",\"type\":[\"null\",\"string\"],\"default\":null}]}"
+   },
+   "operationType": "COMPACT",
+   "partitionToWriteStats": {
+    "p0": [
+     {
+      "baseFile": null,
+      "cdcStats": null,
+      "fileId": "0f170dd4-4a06-4b17-a4eb-3021592c5001-0",
+      "fileSizeInBytes": 434037,
+      "logFiles": null,
+      "logOffset": null,
+      "logVersion": null,
+      "maxEventTime": null,
+      "minEventTime": null,
+      "numDeletes": 1,
+      "numInserts": 0,
+      "numUpdateWrites": 0,
+      "numUpdates": 0,
+      "numWrites": 1,
+      "partitionPath": "p0",
+      "path": "p0/0f170dd4-4a06-4b17-a4eb-3021592c5001-0_0-339-328_20261222130503573.parquet",
+      "prevBaseFile": "0f170dd4-4a06-4b17-a4eb-3021592c5001-0_0-282-266_20261222130501939.parquet",
+      "prevCommit": "20261222130501939",
+      "runtimeStats": {
+       "totalCreateTime": 0,
+       "totalScanTime": 13,
+       "totalUpsertTime": 199
+      },
+      "tempPath": null,
+      "totalCorruptLogBlock": 0,
+      "totalLogBlocks": 1,
+      "totalLogFiles": null,
+      "totalLogFilesCompacted": 1,
+      "totalLogReadTimeMs": 13,
+      "totalLogRecords": 1,
+      "totalLogSizeCompacted": 0,
+      "totalRollbackBlocks": 0,
+      "totalUpdatedRecordsCompacted": 1,
+      "totalWriteBytes": 434037,
+      "totalWriteErrors": 0
+     }
+    ]
+   },
+   "version": null
+  },
+  "requested_time": "20261222130503573",
+  "state": "COMPLETED"
+ },
+ {
+  "action": "deltacommit",
+  "archive": "mor",
+  "metadata": null,
+  "requested_time": "20261222130503983",
+  "state": "REQUESTED"
+ },
+ {
+  "action": "deltacommit",
+  "archive": "mor",
+  "metadata": {
+   "compacted": false,
+   "extraMetadata": {},
+   "operationType": "UPSERT",
+   "partitionToWriteStats": {
+    "p1": [
+     {
+      "baseFile": null,
+      "cdcStats": null,
+      "fileId": "",
+      "fileSizeInBytes": 0,
+      "logFiles": null,
+      "logOffset": null,
+      "logVersion": null,
+      "maxEventTime": null,
+      "minEventTime": null,
+      "numDeletes": 0,
+      "numInserts": 0,
+      "numUpdateWrites": 0,
+      "numUpdates": 0,
+      "numWrites": 0,
+      "partitionPath": null,
+      "path": null,
+      "prevBaseFile": null,
+      "prevCommit": "null",
+      "runtimeStats": null,
+      "tempPath": null,
+      "totalCorruptLogBlock": 0,
+      "totalLogBlocks": 0,
+      "totalLogFiles": null,
+      "totalLogFilesCompacted": 0,
+      "totalLogReadTimeMs": 0,
+      "totalLogRecords": 0,
+      "totalLogSizeCompacted": 0,
+      "totalRollbackBlocks": 0,
+      "totalUpdatedRecordsCompacted": 0,
+      "totalWriteBytes": 0,
+      "totalWriteErrors": 0
+     },
+     {
+      "baseFile": null,
+      "cdcStats": null,
+      "fileId": "c74c121b-0a04-4c09-8a69-33c43f87fada-0",
+      "fileSizeInBytes": 0,
+      "logFiles": null,
+      "logOffset": null,
+      "logVersion": null,
+      "maxEventTime": null,
+      "minEventTime": null,
+      "numDeletes": 0,
+      "numInserts": 0,
+      "numUpdateWrites": 1,
+      "numUpdates": 0,
+      "numWrites": 0,
+      "partitionPath": null,
+      "path": null,
+      "prevBaseFile": null,
+      "prevCommit": "20261222130502553",
+      "runtimeStats": null,
+      "tempPath": null,
+      "totalCorruptLogBlock": 0,
+      "totalLogBlocks": 0,
+      "totalLogFiles": null,
+      "totalLogFilesCompacted": 0,
+      "totalLogReadTimeMs": 0,
+      "totalLogRecords": 0,
+      "totalLogSizeCompacted": 0,
+      "totalRollbackBlocks": 0,
+      "totalUpdatedRecordsCompacted": 0,
+      "totalWriteBytes": 0,
+      "totalWriteErrors": 0
+     }
+    ]
+   },
+   "version": null
+  },
+  "requested_time": "20261222130503983",
+  "state": "INFLIGHT"
+ },
+ {
+  "action": "deltacommit",
+  "archive": "mor",
+  "metadata": {
+   "compacted": false,
+   "extraMetadata": {
+    "engine": "SPARK",
+    "hudi.version": "1.3.0-SNAPSHOT",
+    "schema": "{\"type\":\"record\",\"name\":\"v6_mor_history_record\",\"namespace\":\"hoodie.v6_mor_history\",\"fields\":[{\"name\":\"id\",\"type\":[\"null\",\"string\"],\"default\":null},{\"name\":\"ts\",\"type\":\"long\"},{\"name\":\"part\",\"type\":[\"null\",\"string\"],\"default\":null},{\"name\":\"val\",\"type\":[\"null\",\"string\"],\"default\":null}]}"
+   },
+   "operationType": "UPSERT",
+   "partitionToWriteStats": {
+    "p1": [
+     {
+      "baseFile": null,
+      "cdcStats": null,
+      "fileId": "c74c121b-0a04-4c09-8a69-33c43f87fada-0",
+      "fileSizeInBytes": 883,
+      "logFiles": null,
+      "logOffset": null,
+      "logVersion": null,
+      "maxEventTime": null,
+      "minEventTime": null,
+      "numDeletes": 0,
+      "numInserts": 0,
+      "numUpdateWrites": 1,
+      "numUpdates": 0,
+      "numWrites": 1,
+      "partitionPath": "p1",
+      "path": "p1/.c74c121b-0a04-4c09-8a69-33c43f87fada-0_20261222130502553.log.1_0-354-339",
+      "prevBaseFile": null,
+      "prevCommit": "20261222130502553",
+      "runtimeStats": {
+       "totalCreateTime": 0,
+       "totalScanTime": 0,
+       "totalUpsertTime": 88
+      },
+      "tempPath": null,
+      "totalCorruptLogBlock": 0,
+      "totalLogBlocks": 0,
+      "totalLogFiles": null,
+      "totalLogFilesCompacted": 0,
+      "totalLogReadTimeMs": 0,
+      "totalLogRecords": 0,
+      "totalLogSizeCompacted": 0,
+      "totalRollbackBlocks": 0,
+      "totalUpdatedRecordsCompacted": 0,
+      "totalWriteBytes": 883,
+      "totalWriteErrors": 0
+     }
+    ]
+   },
+   "version": null
+  },
+  "requested_time": "20261222130503983",
+  "state": "COMPLETED"
+ },
+ {
+  "action": "deltacommit",
+  "archive": "mor",
+  "metadata": null,
+  "requested_time": "20261222130504523",
+  "state": "REQUESTED"
+ },
+ {
+  "action": "deltacommit",
+  "archive": "mor",
+  "metadata": {
+   "compacted": false,
+   "extraMetadata": {},
+   "operationType": "UPSERT",
+   "partitionToWriteStats": {
+    "p0": [
+     {
+      "baseFile": null,
+      "cdcStats": null,
+      "fileId": "",
+      "fileSizeInBytes": 0,
+      "logFiles": null,
+      "logOffset": null,
+      "logVersion": null,
+      "maxEventTime": null,
+      "minEventTime": null,
+      "numDeletes": 0,
+      "numInserts": 0,
+      "numUpdateWrites": 0,
+      "numUpdates": 0,
+      "numWrites": 0,
+      "partitionPath": null,
+      "path": null,
+      "prevBaseFile": null,
+      "prevCommit": "null",
+      "runtimeStats": null,
+      "tempPath": null,
+      "totalCorruptLogBlock": 0,
+      "totalLogBlocks": 0,
+      "totalLogFiles": null,
+      "totalLogFilesCompacted": 0,
+      "totalLogReadTimeMs": 0,
+      "totalLogRecords": 0,
+      "totalLogSizeCompacted": 0,
+      "totalRollbackBlocks": 0,
+      "totalUpdatedRecordsCompacted": 0,
+      "totalWriteBytes": 0,
+      "totalWriteErrors": 0
+     },
+     {
+      "baseFile": null,
+      "cdcStats": null,
+      "fileId": "0f170dd4-4a06-4b17-a4eb-3021592c5001-0",
+      "fileSizeInBytes": 0,
+      "logFiles": null,
+      "logOffset": null,
+      "logVersion": null,
+      "maxEventTime": null,
+      "minEventTime": null,
+      "numDeletes": 0,
+      "numInserts": 0,
+      "numUpdateWrites": 1,
+      "numUpdates": 0,
+      "numWrites": 0,
+      "partitionPath": null,
+      "path": null,
+      "prevBaseFile": null,
+      "prevCommit": "20261222130503573",
+      "runtimeStats": null,
+      "tempPath": null,
+      "totalCorruptLogBlock": 0,
+      "totalLogBlocks": 0,
+      "totalLogFiles": null,
+      "totalLogFilesCompacted": 0,
+      "totalLogReadTimeMs": 0,
+      "totalLogRecords": 0,
+      "totalLogSizeCompacted": 0,
+      "totalRollbackBlocks": 0,
+      "totalUpdatedRecordsCompacted": 0,
+      "totalWriteBytes": 0,
+      "totalWriteErrors": 0
+     }
+    ]
+   },
+   "version": null
+  },
+  "requested_time": "20261222130504523",
+  "state": "INFLIGHT"
+ },
+ {
+  "action": "deltacommit",
+  "archive": "mor",
+  "metadata": {
+   "compacted": false,
+   "extraMetadata": {
+    "engine": "SPARK",
+    "hudi.version": "1.3.0-SNAPSHOT",
+    "schema": "{\"type\":\"record\",\"name\":\"v6_mor_history_record\",\"namespace\":\"hoodie.v6_mor_history\",\"fields\":[{\"name\":\"id\",\"type\":[\"null\",\"string\"],\"default\":null},{\"name\":\"ts\",\"type\":\"long\"},{\"name\":\"part\",\"type\":[\"null\",\"string\"],\"default\":null},{\"name\":\"val\",\"type\":[\"null\",\"string\"],\"default\":null}]}"
+   },
+   "operationType": "UPSERT",
+   "partitionToWriteStats": {
+    "p0": [
+     {
+      "baseFile": null,
+      "cdcStats": null,
+      "fileId": "0f170dd4-4a06-4b17-a4eb-3021592c5001-0",
+      "fileSizeInBytes": 883,
+      "logFiles": null,
+      "logOffset": null,
+      "logVersion": null,
+      "maxEventTime": null,
+      "minEventTime": null,
+      "numDeletes": 0,
+      "numInserts": 0,
+      "numUpdateWrites": 1,
+      "numUpdates": 0,
+      "numWrites": 1,
+      "partitionPath": "p0",
+      "path": "p0/.0f170dd4-4a06-4b17-a4eb-3021592c5001-0_20261222130503573.log.1_0-373-365",
+      "prevBaseFile": null,
+      "prevCommit": "20261222130503573",
+      "runtimeStats": {
+       "totalCreateTime": 0,
+       "totalScanTime": 0,
+       "totalUpsertTime": 94
+      },
+      "tempPath": null,
+      "totalCorruptLogBlock": 0,
+      "totalLogBlocks": 0,
+      "totalLogFiles": null,
+      "totalLogFilesCompacted": 0,
+      "totalLogReadTimeMs": 0,
+      "totalLogRecords": 0,
+      "totalLogSizeCompacted": 0,
+      "totalRollbackBlocks": 0,
+      "totalUpdatedRecordsCompacted": 0,
+      "totalWriteBytes": 883,
+      "totalWriteErrors": 0
+     }
+    ]
+   },
+   "version": null
+  },
+  "requested_time": "20261222130504523",
+  "state": "COMPLETED"
+ },
+ {
+  "action": "clean",
+  "archive": "cow",
+  "metadata": null,
+  "requested_time": "20261222130456232",
+  "state": "REQUESTED"
+ },
+ {
+  "action": "clean",
+  "archive": "cow",
+  "metadata": null,
+  "requested_time": "20261222130456232",
+  "state": "INFLIGHT"
+ },
+ {
+  "action": "clean",
+  "archive": "cow",
+  "metadata": {
+   "bootstrapPartitionMetadata": {},
+   "earliestCommitToRetain": "20261222130455313",
+   "extraMetadata": {},
+   "lastCompletedCommitTimestamp": "20261222130455313",
+   "partitionMetadata": {
+    "p1": {
+     "deletePathPatterns": [
+      "3058cdb0-a804-48a7-bd26-37b28601ce7b-0_0-13-9_20261222130452074.parquet"
+     ],
+     "failedDeleteFiles": [],
+     "isPartitionDeleted": false,
+     "partitionPath": "p1",
+     "policy": "KEEP_LATEST_COMMITS",
+     "successDeleteFiles": [
+      "3058cdb0-a804-48a7-bd26-37b28601ce7b-0_0-13-9_20261222130452074.parquet"
+     ]
+    }
+   },
+   "startCleanTime": "20261222130456232",
+   "timeTakenInMillis": 77,
+   "totalFilesDeleted": 1,
+   "version": 2
+  },
+  "requested_time": "20261222130456232",
+  "state": "COMPLETED"
+ },
+ {
+  "action": "clean",
+  "archive": "cow",
+  "metadata": null,
+  "requested_time": "20261222130456838",
+  "state": "REQUESTED"
+ },
+ {
+  "action": "clean",
+  "archive": "cow",
+  "metadata": null,
+  "requested_time": "20261222130456838",
+  "state": "INFLIGHT"
+ },
+ {
+  "action": "clean",
+  "archive": "cow",
+  "metadata": {
+   "bootstrapPartitionMetadata": {},
+   "earliestCommitToRetain": "20261222130456446",
+   "extraMetadata": {},
+   "lastCompletedCommitTimestamp": "20261222130456446",
+   "partitionMetadata": {
+    "p0": {
+     "deletePathPatterns": [
+      "910646fa-c944-488c-ace5-9cc09de00dec-0_0-28-20_20261222130454058.parquet"
+     ],
+     "failedDeleteFiles": [],
+     "isPartitionDeleted": false,
+     "partitionPath": "p0",
+     "policy": "KEEP_LATEST_COMMITS",
+     "successDeleteFiles": [
+      "910646fa-c944-488c-ace5-9cc09de00dec-0_0-28-20_20261222130454058.parquet"
+     ]
+    }
+   },
+   "startCleanTime": "20261222130456838",
+   "timeTakenInMillis": 50,
+   "totalFilesDeleted": 1,
+   "version": 2
+  },
+  "requested_time": "20261222130456838",
+  "state": "COMPLETED"
+ }
+]
