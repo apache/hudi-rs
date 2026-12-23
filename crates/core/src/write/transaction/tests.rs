@@ -4611,7 +4611,16 @@ async fn test_replace_operations_with_indexes_refused() {
         let dir = tempfile::tempdir().unwrap();
         let mut table = indexed_table(dir.path(), TableTypeValue::CopyOnWrite, index).await;
         for operation in [InsertOverwrite, InsertOverwriteTable, DeletePartition] {
-            let error = table.start_commit(operation).await.unwrap_err().to_string();
+            // A partition delete names its partitions, or it is refused first.
+            let options = match operation {
+                DeletePartition => StartCommitOptions::new().with_partition_paths(["city=sf"]),
+                _ => StartCommitOptions::new(),
+            };
+            let error = table
+                .start_commit_with_options(operation, &options)
+                .await
+                .unwrap_err()
+                .to_string();
             assert!(error.contains("replacecommits"), "{operation:?}: {error}");
             assert!(error.contains(&format!("'{index}'")), "{error}");
         }
