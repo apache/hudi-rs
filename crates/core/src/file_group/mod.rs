@@ -293,26 +293,6 @@ impl FileGroup {
     {
         let mut log_files: Vec<LogFile> = log_files.into_iter().collect();
         log_files.sort();
-        // Placed in completion order, a log file with no completion time (an
-        // archived delta commit's) comes last and, requested before the slice
-        // the others started, would start its own. With no slice yet, start
-        // the one they form at the earliest instant, as Java's
-        // `HoodieFileGroup.addLogFiles` does.
-        if self.file_slices.is_empty()
-            && let Some(earliest) = log_files
-                .iter()
-                .map(|log_file| &log_file.delta_commit_time)
-                .min()
-        {
-            self.file_slices.insert(
-                earliest.clone(),
-                FileSlice::new_log_only(
-                    self.file_id.clone(),
-                    earliest.clone(),
-                    self.partition_path.clone(),
-                ),
-            );
-        }
         for log_file in log_files {
             self.add_log_file(log_file)?;
         }
@@ -568,8 +548,8 @@ mod tests {
 
     /// A log-only file group with an archived delta commit's log file, which
     /// has no completion time, and an active one's forms one slice starting at
-    /// the archived instant. Placed in completion order, the archived one came
-    /// last and started a slice of its own, which the active one's hid.
+    /// the archived instant, rather than the archived one starting a slice of
+    /// its own that the active one's hides.
     #[test]
     fn test_add_log_files_with_an_archived_log_forms_one_slice() {
         let mut fg = FileGroup::new(
