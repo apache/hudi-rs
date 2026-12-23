@@ -6135,7 +6135,8 @@ async fn test_handle_marker_put_once_before_file() {
 /// A write that finds another writer's instant pending with no heartbeat lists
 /// the timeline again before rolling it back: here the other writer completes
 /// the instant and deletes its heartbeat between the write's first listing
-/// and its heartbeat read, and nothing is rolled back.
+/// and its heartbeat read. Nothing is rolled back, and the write is refused,
+/// since a commit completed after it listed the timeline.
 #[tokio::test]
 async fn test_write_keeps_a_commit_completed_before_its_heartbeat_read() {
     let dir = tempfile::tempdir().unwrap();
@@ -6174,21 +6175,27 @@ async fn test_write_keeps_a_commit_completed_before_its_heartbeat_read() {
         task.boxed(),
     );
     set_store(&mut table, store.clone());
-    table.append([batch("la", &[("d", 4)])]).await.unwrap();
+    let error = table.append([batch("la", &[("d", 4)])]).await.unwrap_err();
     assert!(!store.is_armed());
+    assert!(
+        matches!(&error, crate::error::CoreError::WriteConflict(message)
+            if message.contains(&format!("commit {instant} of another writer completed"))),
+        "{error}"
+    );
     assert_eq!(rollback_plans(dir.path()), 0);
     assert!(!completed_files(dir.path(), &instant).is_empty());
     assert_eq!(
         rows(dir.path()).await,
-        expected(&[("a", 1), ("b", 2), ("c", 3), ("d", 4)])
+        expected(&[("a", 1), ("b", 2), ("c", 3)])
     );
 }
 
-/// A write verb whose instant another writer's rollback targets once its data
-/// file is stored, with that rollback failing before it deletes the
-/// instant's `.inflight`, is refused with `WriteConflict` and deletes the data
-/// file the rollback, planned from the markers before it was stored, would
-/// leave; the next write resumes the rollback.
+/// A write verb whose heartbeat another writer judges expired once its data
+/// file is stored, and whose instant that writer's rollback then targets,
+/// failing before it deletes the instant's `.inflight`, is refused with
+/// `WriteConflict` and deletes the data file the rollback, planned from the
+/// markers before it was stored, would leave; the next write resumes the
+/// rollback.
 #[tokio::test]
 async fn test_verb_refused_when_another_writers_rollback_targets_it() {
     for metadata in [false, true] {
@@ -6197,10 +6204,24 @@ async fn test_verb_refused_when_another_writers_rollback_targets_it() {
         let uri = format!("file://{}", dir.path().display());
         let mut table = create_table(dir.path(), metadata).await;
         commit_base(&mut table).await;
+        let heartbeats = dir.path().join(".hoodie/.heartbeat");
         let task = async move {
-            let mut other = Table::new(&uri).await.unwrap();
-            let pending = other.pending_commits().await.unwrap();
-            assert_eq!(pending.len(), 1);
+            // The running write's heartbeat, as old as a stalled writer's.
+            for entry in std::fs::read_dir(&heartbeats).unwrap() {
+                std::fs::File::options()
+                    .write(true)
+                    .open(entry.unwrap().path())
+                    .unwrap()
+                    .set_modified(
+                        std::time::SystemTime::now() - std::time::Duration::from_secs(3600),
+                    )
+                    .unwrap();
+            }
+            let short = [
+                ("hoodie.client.heartbeat.interval_in_ms", "1000"),
+                ("hoodie.client.heartbeat.tolerable.misses", "1"),
+            ];
+            let mut other = Table::new_with_options(&uri, short).await.unwrap();
             let store = DeleteFails(
                 other.file_system_view.storage.object_store.clone(),
                 |path| {
@@ -6210,7 +6231,7 @@ async fn test_verb_refused_when_another_writers_rollback_targets_it() {
                 },
             );
             set_store(&mut other, Arc::new(store));
-            other.rollback(&pending[0]).await.unwrap_err();
+            other.append([batch("nyc", &[("x", 9)])]).await.unwrap_err();
         };
         let store = BeforeRequestStore::before_put(
             table.file_system_view.storage.object_store.clone(),
