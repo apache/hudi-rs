@@ -47,6 +47,7 @@ use hudi::error::CoreError;
 use hudi::error::Result as HudiResult;
 use hudi::file_group::file_slice::FileSlice;
 use hudi::file_group::reader::FileGroupReader;
+use hudi::storage::error::StorageError;
 use hudi::storage::util::join_path_segments;
 use hudi::table::CompactionResult;
 use hudi::table::builder::TableBuilder;
@@ -67,15 +68,116 @@ create_exception!(
     hudi._internal,
     HudiCoreError,
     PyException,
-    "Raised for errors from the Hudi core library."
+    "Raised for errors from the Hudi core library.\n\
+     \n\
+     The failures callers most often handle raise a subclass, so ``except HudiCoreError``\n\
+     catches every one of them. Errors raised through DataFusion keep this base class."
+);
+create_exception!(
+    hudi._internal,
+    HudiTableNotFoundError,
+    HudiCoreError,
+    "No Hudi table exists at the base URI: it has neither ``.hoodie/hoodie.properties``\n\
+     nor its backup."
+);
+create_exception!(
+    hudi._internal,
+    HudiSchemaMismatchError,
+    HudiCoreError,
+    "A schema error, most often data, a filter or a projection that does not match the\n\
+     table's schema, such as an append or upsert whose columns differ from the table's or\n\
+     a filter on a column the table lacks. A table schema or stored data that cannot be\n\
+     interpreted raises it too."
+);
+create_exception!(
+    hudi._internal,
+    HudiUnsupportedError,
+    HudiCoreError,
+    "The table, config or operation is valid Hudi but not supported here, such as an\n\
+     upsert with ``update_columns`` on a merge-on-read table."
+);
+create_exception!(
+    hudi._internal,
+    HudiWriteConflictError,
+    HudiCoreError,
+    "An instant file this write needs already exists, so the write stopped before\n\
+     committing. It changed no rows; a pending instant may remain for rollback.\n\
+     \n\
+     Another writer may have started the same instant, or a failed write left the file\n\
+     behind, so make sure no other writer is running on the table before retrying. Table\n\
+     creation writes the metadata table's first instants under fixed names, so a conflict\n\
+     there comes from files a failed creation left behind, and every retry fails the same\n\
+     way until they are removed."
+);
+create_exception!(
+    hudi._internal,
+    HudiInvalidConfigError,
+    HudiCoreError,
+    "A config value cannot be parsed or is not one the config accepts, or a user option\n\
+     conflicts with the table's ``hoodie.properties``."
+);
+create_exception!(
+    hudi._internal,
+    HudiStorageError,
+    HudiCoreError,
+    "A storage operation failed, such as denied access or a network error. A data file\n\
+     that fails to open or decode during a read raises :class:`HudiCoreError` instead."
 );
 
 fn convert_to_py_err<I>(err: I) -> PyErr
 where
     I: Error,
 {
-    // TODO(xushiyan): match and map all sub types
     HudiCoreError::new_err(err.to_string())
+}
+
+/// Raises the [`HudiCoreError`] subclass for the kind of failure `err` is.
+///
+/// [`StorageError`] also carries Arrow, Parquet and column errors from decoding a file,
+/// and an object a conditional write found already present; those are not storage
+/// failures and keep the base class. So does `Creation`: it reports an HFile or Lance
+/// file that failed to open or decode, whatever the cause, and a base URI or storage
+/// option no object store can be built from.
+#[cfg(not(tarpaulin_include))]
+fn core_error_to_py_err(err: CoreError) -> PyErr {
+    let message = err.to_string();
+    match py_error_class(&err) {
+        PyErrorClass::TableNotFound => HudiTableNotFoundError::new_err(message),
+        PyErrorClass::SchemaMismatch => HudiSchemaMismatchError::new_err(message),
+        PyErrorClass::Unsupported => HudiUnsupportedError::new_err(message),
+        PyErrorClass::WriteConflict => HudiWriteConflictError::new_err(message),
+        PyErrorClass::InvalidConfig => HudiInvalidConfigError::new_err(message),
+        PyErrorClass::Storage => HudiStorageError::new_err(message),
+        PyErrorClass::Core => HudiCoreError::new_err(message),
+    }
+}
+
+/// The Python exception class for a [`CoreError`], one variant per class.
+#[derive(Debug, PartialEq)]
+enum PyErrorClass {
+    TableNotFound,
+    SchemaMismatch,
+    Unsupported,
+    WriteConflict,
+    InvalidConfig,
+    Storage,
+    Core,
+}
+
+fn py_error_class(err: &CoreError) -> PyErrorClass {
+    match err {
+        CoreError::TableNotFound(_) => PyErrorClass::TableNotFound,
+        CoreError::Schema(_) => PyErrorClass::SchemaMismatch,
+        CoreError::Unsupported(_) => PyErrorClass::Unsupported,
+        CoreError::WriteConflict(_) => PyErrorClass::WriteConflict,
+        CoreError::Config(_) => PyErrorClass::InvalidConfig,
+        CoreError::Storage(
+            StorageError::ObjectStoreError(_)
+            | StorageError::ObjectStorePathError(_)
+            | StorageError::ReaderError(_),
+        ) => PyErrorClass::Storage,
+        _ => PyErrorClass::Core,
+    }
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -88,10 +190,11 @@ pub enum PythonError {
     DataFusionCore(#[from] DataFusionError),
 }
 
+#[cfg(not(tarpaulin_include))]
 impl From<PythonError> for PyErr {
     fn from(err: PythonError) -> PyErr {
         match err {
-            PythonError::HudiCore(err) => convert_to_py_err(err),
+            PythonError::HudiCore(err) => core_error_to_py_err(err),
             #[cfg(feature = "datafusion")]
             PythonError::DataFusionCore(err) => convert_to_py_err(err),
         }
@@ -1459,6 +1562,9 @@ impl HudiTable {
     ///
     /// Returns:
     ///     HudiWriteResult: ``num_writes`` and ``num_inserts`` are the rows written.
+    ///
+    /// Raises:
+    ///     HudiSchemaMismatchError: If ``data`` does not match the table schema.
     fn append(&mut self, data: &Bound<'_, PyAny>, py: Python) -> PyResult<HudiWriteResult> {
         let batches = to_batches(data)?;
         let result = py.detach(|| {
@@ -1477,6 +1583,10 @@ impl HudiTable {
     ///
     /// Returns:
     ///     HudiWriteResult: The commit and its update/insert counts.
+    ///
+    /// Raises:
+    ///     HudiSchemaMismatchError: If ``data`` does not match the table schema.
+    ///     HudiUnsupportedError: If ``update_columns`` is set on a merge-on-read table.
     #[pyo3(signature = (data, update_columns=None))]
     fn upsert(
         &mut self,
@@ -2599,10 +2709,10 @@ fn runtime_for_process(slot: &'static AtomicPtr<ProcessRuntime>, pid: u32) -> &'
 #[cfg(test)]
 mod tests {
     use super::{
-        HudiRecordBatchStream, HudiWriteResult, ProcessRuntime, RecordBatchBoxStream, StreamReader,
-        conform_batch, has_sub_microsecond, is_unnamed_pandas_index, last_path_segment, next_batch,
-        normalize_batch, pascal_to_screaming_snake, peek_schema, run_on_runtime, runtime_for_process,
-        writable_field, writable_type,
+        HudiRecordBatchStream, HudiWriteResult, ProcessRuntime, PyErrorClass, RecordBatchBoxStream,
+        StreamReader, conform_batch, has_sub_microsecond, is_unnamed_pandas_index,
+        last_path_segment, next_batch, normalize_batch, pascal_to_screaming_snake, peek_schema,
+        py_error_class, run_on_runtime, runtime_for_process, writable_field, writable_type,
     };
     use arrow::array::{
         Array, ArrayRef, DictionaryArray, Int8Array, Int64Array, LargeListArray, LargeStringArray,
@@ -2613,7 +2723,10 @@ mod tests {
     use arrow::error::ArrowError;
     use arrow::record_batch::{RecordBatch, RecordBatchReader};
     use hudi::WriteResult;
+    use hudi::config::error::ConfigError;
     use hudi::error::{CoreError, Result as HudiResult};
+    use hudi::object_store;
+    use hudi::storage::error::StorageError;
     use std::collections::HashMap;
     use std::sync::Arc;
     use std::sync::atomic::AtomicPtr;
@@ -3028,6 +3141,44 @@ mod tests {
         assert_eq!(last_path_segment("file:///data/trips//"), "trips");
         assert_eq!(last_path_segment("s3://bucket/warehouse/trips"), "trips");
         assert_eq!(last_path_segment("trips"), "trips");
+    }
+
+    #[test]
+    fn py_error_class_maps_each_core_error_kind() {
+        let msg = || "m".to_string();
+        let storage = |e| CoreError::Storage(e);
+        let object_store_error = object_store::Error::Generic {
+            store: "s",
+            source: "boom".into(),
+        };
+        let path_error = object_store::path::Path::parse("a//b").unwrap_err();
+        let io_error = std::io::Error::other("boom");
+        for (err, class) in [
+            (CoreError::TableNotFound(msg()), PyErrorClass::TableNotFound),
+            (CoreError::Schema(msg()), PyErrorClass::SchemaMismatch),
+            (CoreError::Unsupported(msg()), PyErrorClass::Unsupported),
+            (CoreError::WriteConflict(msg()), PyErrorClass::WriteConflict),
+            (
+                CoreError::Config(ConfigError::ParseLine(msg())),
+                PyErrorClass::InvalidConfig,
+            ),
+            (storage(object_store_error.into()), PyErrorClass::Storage),
+            (storage(path_error.into()), PyErrorClass::Storage),
+            (storage(io_error.into()), PyErrorClass::Storage),
+            (storage(StorageError::Creation(msg())), PyErrorClass::Core),
+            (
+                storage(StorageError::AlreadyExists(msg(), "exists".into())),
+                PyErrorClass::Core,
+            ),
+            (
+                storage(StorageError::InvalidColumn(msg())),
+                PyErrorClass::Core,
+            ),
+            (CoreError::Write(msg()), PyErrorClass::Core),
+            (CoreError::TimelineNoCommit, PyErrorClass::Core),
+        ] {
+            assert_eq!(py_error_class(&err), class, "{err:?}");
+        }
     }
 
     #[test]
