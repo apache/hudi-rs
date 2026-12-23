@@ -22,10 +22,10 @@ import shutil
 import pytest
 
 from hudi import (
-    SUPPORTED_TABLE_VERSIONS,
+    READABLE_TABLE_VERSIONS,
     HudiCoreError,
     HudiTable,
-    is_table_version_supported,
+    is_table_version_readable,
     read_table_version,
 )
 from hudi._internal import get_test_table_path
@@ -41,12 +41,12 @@ CASES = [
 ]
 
 
-def test_supported_table_versions():
-    assert SUPPORTED_TABLE_VERSIONS == (6, 8, 9)
+def test_readable_table_versions():
+    assert READABLE_TABLE_VERSIONS == (6, 8, 9)
     for version in (6, 8, 9):
-        assert is_table_version_supported(version)
+        assert is_table_version_readable(version)
     for version in (0, 5, 7, 10):
-        assert not is_table_version_supported(version)
+        assert not is_table_version_readable(version)
 
 
 @pytest.mark.parametrize("name,fmt,version,table_type,has_logs", CASES)
@@ -83,7 +83,7 @@ def test_unsupported_version_is_read_but_not_opened(tmp_path):
 
     version = read_table_version(str(path))
     assert version == 10
-    assert not is_table_version_supported(version)
+    assert not is_table_version_readable(version)
     with pytest.raises(HudiCoreError, match="Found: 10"):
         HudiTable(str(path))
 

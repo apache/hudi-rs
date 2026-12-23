@@ -40,7 +40,7 @@ pub use crate::index::{HoodieKey, SimpleIndex};
 pub use crate::write::TableCreateBuilder;
 pub use crate::write::{AppendOptions, CompactionResult, UpsertOptions, WriteResult};
 pub use builder::read_table_version;
-pub use validation::{SUPPORTED_TABLE_VERSIONS, is_table_version_supported};
+pub use validation::{READABLE_TABLE_VERSIONS, is_table_version_readable};
 
 use crate::Result;
 use crate::config::ConfigParser;

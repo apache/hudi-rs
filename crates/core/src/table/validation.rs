@@ -28,26 +28,28 @@ use crate::merge::record_merger::RecordMerger;
 use strum::IntoEnumIterator;
 
 /// The table versions (`hoodie.table.version`) this crate reads: 6 (written by Hudi 0.14 and
-/// 0.15), 8 (Hudi 1.0) and 9 (Hudi 1.1).
+/// 0.15), 8 (Hudi 1.0) and 9 (Hudi 1.1). Writes other than appends need table version 8 or 9.
 ///
 /// Opening a table of any other version fails with [`CoreError::Unsupported`], unless config
 /// validation is skipped with `hoodie.internal.skip.config.validation`. To ask before
 /// opening, read the version with [`read_table_version`](crate::table::read_table_version) and
-/// check it with [`is_table_version_supported`].
-pub const SUPPORTED_TABLE_VERSIONS: [isize; 3] = [6, 8, 9];
+/// check it with [`is_table_version_readable`].
+pub const READABLE_TABLE_VERSIONS: &[isize] = &[6, 8, 9];
 
 /// Whether this crate reads tables of the given `hoodie.table.version`; see
-/// [`SUPPORTED_TABLE_VERSIONS`].
+/// [`READABLE_TABLE_VERSIONS`]. A readable table is not necessarily writable: writes other
+/// than appends need table version 8 or 9.
 ///
 /// ```
-/// use hudi_core::table::is_table_version_supported;
+/// use hudi_core::table::is_table_version_readable;
 ///
-/// assert!(is_table_version_supported(9));
-/// assert!(!is_table_version_supported(7));
-/// assert!(!is_table_version_supported(10));
+/// assert!(is_table_version_readable(9));
+/// assert!(is_table_version_readable(6));
+/// assert!(!is_table_version_readable(7));
+/// assert!(!is_table_version_readable(10));
 /// ```
-pub fn is_table_version_supported(version: isize) -> bool {
-    SUPPORTED_TABLE_VERSIONS.contains(&version)
+pub fn is_table_version_readable(version: isize) -> bool {
+    READABLE_TABLE_VERSIONS.contains(&version)
 }
 
 pub fn validate_configs(hudi_configs: &HudiConfigs) -> crate::error::Result<()> {
@@ -65,8 +67,12 @@ pub fn validate_configs(hudi_configs: &HudiConfigs) -> crate::error::Result<()> 
 
     // additional validation
     let table_version: isize = hudi_configs.get(TableVersion)?.into();
-    if !is_table_version_supported(table_version) {
-        let supported = SUPPORTED_TABLE_VERSIONS.map(|v| v.to_string()).join(", ");
+    if !is_table_version_readable(table_version) {
+        let supported = READABLE_TABLE_VERSIONS
+            .iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
         return Err(CoreError::Unsupported(format!(
             "Only support table versions {supported}. Found: {table_version}"
         )));

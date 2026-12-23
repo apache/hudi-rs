@@ -352,19 +352,19 @@ const LIST_SINGLE_PAGE_FILES: usize = 500;
 /// the table.
 ///
 /// Opening a table whose version is not in
-/// [`SUPPORTED_TABLE_VERSIONS`](crate::table::SUPPORTED_TABLE_VERSIONS) fails (unless config
+/// [`READABLE_TABLE_VERSIONS`](crate::table::READABLE_TABLE_VERSIONS) fails (unless config
 /// validation is skipped), so this is how a caller learns the version of such a table and
 /// decides before opening it. `options` are resolved as [`Table::new_with_options`] resolves
 /// them, so storage options (credentials, endpoints) apply; a `hoodie.table.version` among
 /// them is ignored, since only the table's own properties say what it is.
 ///
 /// ```no_run
-/// use hudi_core::table::{Table, is_table_version_supported, read_table_version};
+/// use hudi_core::table::{Table, is_table_version_readable, read_table_version};
 ///
 /// # async fn run() -> hudi_core::error::Result<()> {
 /// let base_uri = "s3://bucket/table";
 /// let version = read_table_version(base_uri, [("aws_region", "us-west-2")]).await?;
-/// if is_table_version_supported(version) {
+/// if is_table_version_readable(version) {
 ///     let _table = Table::new_with_options(base_uri, [("aws_region", "us-west-2")]).await?;
 /// }
 /// # Ok(())

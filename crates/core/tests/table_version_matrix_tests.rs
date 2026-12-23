@@ -28,7 +28,7 @@ use hudi_core::config::table::HudiTableConfig;
 use hudi_core::error::{CoreError, Result};
 use hudi_core::table::partition::PartitionPruner;
 use hudi_core::table::{
-    ReadOptions, SUPPORTED_TABLE_VERSIONS, Table, is_table_version_supported, read_table_version,
+    READABLE_TABLE_VERSIONS, ReadOptions, Table, is_table_version_readable, read_table_version,
 };
 use hudi_test::{QuickstartTripsTable, SampleTable, TableFormat};
 
@@ -89,9 +89,9 @@ fn cases() -> Vec<Case> {
 
 #[test]
 fn test_supported_table_versions_are_6_8_and_9() {
-    assert_eq!(SUPPORTED_TABLE_VERSIONS, [6, 8, 9]);
+    assert_eq!(READABLE_TABLE_VERSIONS, &[6, 8, 9]);
     for version in [0, 5, 7, 10, 11] {
-        assert!(!is_table_version_supported(version), "version {version}");
+        assert!(!is_table_version_readable(version), "version {version}");
     }
 }
 
@@ -106,7 +106,7 @@ async fn test_table_version_matrix_reads_each_area() -> Result<()> {
             case.version,
             "{ctx}"
         );
-        assert!(is_table_version_supported(case.version), "{ctx}");
+        assert!(is_table_version_readable(case.version), "{ctx}");
         let table = Table::new(&case.path).await?;
         let options = table.hudi_options();
         assert_eq!(
@@ -207,7 +207,7 @@ async fn test_unsupported_table_version_is_read_but_not_opened() -> Result<()> {
 
     let version = read_table_version(base_uri, empty()).await?;
     assert_eq!(version, 10);
-    assert!(!is_table_version_supported(version));
+    assert!(!is_table_version_readable(version));
 
     // A version passed as an option does not mask the table's own.
     let version = read_table_version(base_uri, [("hoodie.table.version", "9")]).await?;

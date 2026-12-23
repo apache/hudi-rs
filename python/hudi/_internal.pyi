@@ -533,8 +533,7 @@ class HudiTable:
             options (Optional[Dict[str, str]]): Additional configuration options (optional).
 
         Raises:
-            HudiTableNotFoundError: If no table exists at ``base_uri``.
-            HudiInvalidConfigError: If an option conflicts with the table's
+                HudiInvalidConfigError: If an option conflicts with the table's
                 ``hoodie.properties`` or has an invalid value.
         """
         ...
@@ -1181,12 +1180,13 @@ class HudiTimeline:
         """
         ...
 
-SUPPORTED_TABLE_VERSIONS: Tuple[int, ...]
+READABLE_TABLE_VERSIONS: Tuple[int, ...]
 """
 The table versions (``hoodie.table.version``) hudi-rs reads: 6 (written by Hudi 0.14 and 0.15),
 8 (Hudi 1.0) and 9 (Hudi 1.1). Opening a table of any other version raises
 :class:`HudiCoreError`, unless config validation is skipped with
-``hoodie.internal.skip.config.validation``.
+``hoodie.internal.skip.config.validation``. Writes other than appends need table version
+8 or 9.
 """
 
 def read_table_version(base_uri: str, options: Optional[Dict[str, str]] = None) -> int:
@@ -1203,19 +1203,21 @@ def read_table_version(base_uri: str, options: Optional[Dict[str, str]] = None) 
         int: The table version.
 
     Raises:
-        HudiCoreError: When ``hoodie.properties`` cannot be read or holds no valid table version.
+        HudiCoreError: If ``hoodie.properties`` cannot be read or holds no valid table version.
     """
     ...
 
-def is_table_version_supported(version: int) -> bool:
+def is_table_version_readable(version: int) -> bool:
     """
-    Whether hudi-rs reads tables of the given version; see :data:`SUPPORTED_TABLE_VERSIONS`.
+    Whether hudi-rs reads tables of the given version; see :data:`READABLE_TABLE_VERSIONS`.
+    A readable table is not necessarily writable: writes other than appends need table
+    version 8 or 9.
 
     Parameters:
         version (int): a ``hoodie.table.version``, as :func:`read_table_version` returns it.
 
     Returns:
-        bool: ``True`` for a version in :data:`SUPPORTED_TABLE_VERSIONS`.
+        bool: ``True`` for a version in :data:`READABLE_TABLE_VERSIONS`.
     """
     ...
 

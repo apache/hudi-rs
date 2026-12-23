@@ -2641,7 +2641,19 @@ pub fn build_hudi_table(
     Ok(HudiTable { inner })
 }
 
-/// Reads `hoodie.table.version` from the table's `hoodie.properties` without opening the table.
+/// Reads ``hoodie.table.version`` from the table's ``.hoodie/hoodie.properties`` without
+/// opening the table, so it works on a table whose version hudi-rs cannot open.
+///
+/// Parameters:
+///     base_uri (str): location of a hudi table.
+///     options (Optional[Dict[str, str]]): storage options, as :class:`HudiTable` takes them.
+///         A ``hoodie.table.version`` among them is ignored.
+///
+/// Returns:
+///     int: The table version.
+///
+/// Raises:
+///     HudiCoreError: If ``hoodie.properties`` cannot be read or holds no valid table version.
 #[cfg(not(tarpaulin_include))]
 #[pyfunction]
 #[pyo3(signature = (base_uri, options=None))]
@@ -2660,11 +2672,19 @@ pub fn read_table_version(
     .map_err(PyErr::from)
 }
 
-/// Whether hudi-rs reads tables of the given `hoodie.table.version`.
+/// Whether hudi-rs reads tables of the given version; see :data:`READABLE_TABLE_VERSIONS`.
+/// A readable table is not necessarily writable: writes other than appends need table
+/// version 8 or 9.
+///
+/// Parameters:
+///     version (int): a ``hoodie.table.version``, as :func:`read_table_version` returns it.
+///
+/// Returns:
+///     bool: ``True`` for a version in :data:`READABLE_TABLE_VERSIONS`.
 #[cfg(not(tarpaulin_include))]
 #[pyfunction]
-pub fn is_table_version_supported(version: isize) -> bool {
-    hudi::table::is_table_version_supported(version)
+pub fn is_table_version_readable(version: isize) -> bool {
+    hudi::table::is_table_version_readable(version)
 }
 
 #[cfg(not(tarpaulin_include))]

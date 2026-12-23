@@ -76,10 +76,10 @@ fn _internal(_py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     m.add_function(wrap_pyfunction!(internal::_config_keys, m)?)?;
     m.add_function(wrap_pyfunction!(internal::read_table_version, m)?)?;
-    m.add_function(wrap_pyfunction!(internal::is_table_version_supported, m)?)?;
+    m.add_function(wrap_pyfunction!(internal::is_table_version_readable, m)?)?;
     m.add(
-        "SUPPORTED_TABLE_VERSIONS",
-        pyo3::types::PyTuple::new(m.py(), hudi::table::SUPPORTED_TABLE_VERSIONS)?,
+        "READABLE_TABLE_VERSIONS",
+        pyo3::types::PyTuple::new(m.py(), hudi::table::READABLE_TABLE_VERSIONS)?,
     )?;
 
     #[cfg(feature = "datafusion")]
