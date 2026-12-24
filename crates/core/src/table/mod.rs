@@ -31,6 +31,7 @@
 pub mod builder;
 pub mod file_pruner;
 pub(crate) mod fs_view;
+pub mod history;
 mod listing;
 pub mod partition;
 pub(crate) mod validation;
@@ -39,6 +40,7 @@ pub use crate::config::read_options::{QueryType, ReadOptions};
 pub use crate::index::{HoodieKey, SimpleIndex};
 pub use crate::write::TableCreateBuilder;
 pub use crate::write::{AppendOptions, CompactionResult, UpsertOptions, WriteResult};
+pub use history::HistoryEntry;
 
 use crate::Result;
 use crate::config::ConfigParser;
@@ -72,9 +74,13 @@ use crate::table::builder::TableBuilder;
 use crate::table::file_pruner::FilePruner;
 use crate::table::fs_view::FileSystemView;
 use crate::table::partition::{PartitionPruner, is_table_partitioned, project_partition_schema};
+use crate::timeline::instant::Instant;
 use crate::timeline::util::format_timestamp;
 use crate::timeline::view::TimelineView;
 use crate::timeline::{EARLIEST_START_TIMESTAMP, Timeline};
+use crate::util::arrow::project_batch_by_names;
+use crate::util::concurrency::{TIMELINE_READ_CONCURRENCY, bounded_in_order};
+use crate::write::{CommitOptions, StartCommitOptions, WriteOperationType, WriteStatus};
 use arrow::record_batch::RecordBatch;
 use arrow_schema::{DataType, Field, Schema};
 use std::borrow::Borrow;
@@ -126,6 +132,9 @@ pub struct Table {
     pub(crate) completed_writes_before_listing: Option<u64>,
     /// The [`WriteScope`] of the write verb running on this handle, if any.
     write_scope: std::sync::Weak<()>,
+    /// What staged commits on this handle have learned of committed file IDs.
+    pub(crate) committed_file_ids:
+        Arc<std::sync::Mutex<Option<crate::write::transaction::CommittedFileIds>>>,
 }
 
 /// One listing of a metadata table partition, taken at most once: its files,
@@ -199,6 +208,7 @@ impl Clone for Table {
             cached_metadata_partition_files: self.cached_metadata_partition_files.clone(),
             completed_writes_before_listing: self.completed_writes_before_listing,
             write_scope: self.write_scope.clone(),
+            committed_file_ids: self.committed_file_ids.clone(),
         }
     }
 }
@@ -249,10 +259,10 @@ fn instant_time_minus_one(instant_time: &str) -> String {
 enum KeyLookup {
     /// A snapshot of the latest commit, which the index reflects.
     UseIndex,
-    /// An incremental window. The index reflects every completed commit,
-    /// including one that completed after the window's end, so it can drop a
-    /// file group the window must read. Key-equality incremental reads on
-    /// indexed tables therefore plan every touched file group; this is a
+    /// An incremental window, or a snapshot that leaves out a commit that
+    /// completed after it. The index reflects every completed commit, so it can
+    /// drop a file group such a read must read. Key-equality incremental reads
+    /// on indexed tables therefore plan every touched file group; this is a
     /// deliberate correctness-over-speed trade.
     Skip,
 }
@@ -384,9 +394,10 @@ impl Table {
         // files, the reads do not. A failed read is the pruning's to report.
         let column_stats = async {
             let format = self.file_system_view.configured_base_file_format()?;
+            let mdt_pruner = file_pruner.without_float_filters();
             if !self
                 .file_system_view
-                .prunes_with_mdt_column_stats(file_pruner.referenced_columns(), format.as_ref())
+                .prunes_with_mdt_column_stats(mdt_pruner.referenced_columns(), format.as_ref())
             {
                 return Ok::<_, CoreError>(None);
             }
@@ -466,9 +477,9 @@ impl Table {
                 storage.list_files(Some(&dir)).await.ok()
             }
         };
-        // The read's file pruner also drops filters the table schema cannot
-        // bind, which is not read yet, so this may list for a plan that then
-        // does not prune.
+        // The read's file pruner also drops float filters and filters the table
+        // schema cannot bind, and the schema is not read yet, so this may list
+        // for a plan that then does not prune.
         let may_prune = base_file_only
             && self
                 .file_system_view
@@ -718,13 +729,13 @@ impl Table {
             .completed_commits
             .iter()
             .filter(|instant| instant.action == crate::timeline::instant::Action::DeltaCommit)
-            .map(|instant| instant.timestamp.as_str())
+            .map(|instant| instant.requested_time.as_str())
             .max();
         let latest_data = self
             .timeline
             .completed_commits
             .iter()
-            .map(|instant| instant.timestamp.as_str())
+            .map(|instant| instant.requested_time.as_str())
             .max();
         if latest_data > latest_metadata {
             self.clear_read_caches_for_write();
@@ -752,26 +763,37 @@ impl Table {
         &mut self,
         beside: impl Future<Output = Result<T>>,
     ) -> Result<T> {
-        crate::write::ensure_writable_table_version(self)?;
-        crate::write::ensure_complex_keygen_validated(&self.hudi_configs)?;
-        crate::index::record_index_lookup_concurrency(&self.hudi_configs)?;
-        crate::write::archival::validated_keep_range(&self.hudi_configs)?;
-        crate::write::metadata::metadata_hfile_codec_for(self)?;
+        crate::write::ensure_parquet_base_file_format(self)?;
+        self.validate_for_write_any_format(beside).await
+    }
+
+    /// [`Self::validate_for_write`] for a write that adds no base file, such
+    /// as a rollback, which a table of any base file format takes.
+    async fn validate_for_write_any_format<T>(
+        &mut self,
+        beside: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        self.validate_configs_for_write()?;
         let (layout, beside) = futures::join!(
             crate::write::metadata::ensure_supported_metadata_layout(self),
             beside
         );
         layout?;
         let beside = beside?;
-        // Instants must be minted in the table's declared timeline timezone
-        // (Spark writers default to LOCAL); set before any instant is minted.
-        crate::write::set_commit_timezone(&crate::write::metadata::timeline_timezone(
-            &self.hudi_configs,
-        ));
         // Boxed so the file slice listing's future does not deepen every write
         // future's layout past the compiler's query depth limit.
         Box::pin(self.refuse_write_to_bootstrap_skeletons()).await?;
         Ok(beside)
+    }
+
+    /// The checks of [`Self::validate_for_write`] that read only the table's configs.
+    pub(crate) fn validate_configs_for_write(&self) -> Result<()> {
+        crate::write::ensure_writable_table_version(self)?;
+        crate::write::ensure_complex_keygen_validated(&self.hudi_configs)?;
+        crate::index::record_index_lookup_concurrency(&self.hudi_configs)?;
+        crate::write::archival::validated_keep_range(&self.hudi_configs)?;
+        crate::write::metadata::metadata_hfile_codec_for(self)?;
+        Ok(())
     }
 
     /// Refuse a write to a table that still holds a METADATA_ONLY bootstrap skeleton.
@@ -791,13 +813,20 @@ impl Table {
         self.cached_metadata_partition_files = listed;
         let Some(latest) = self
             .timeline
-            .get_latest_commit_timestamp_as_option()
+            .get_latest_commit_time_as_option()
             .map(str::to_string)
         else {
             return Ok(());
         };
         let file_slices = self
-            .get_file_slices_inner(&latest, &[], false, FileStats::Skip)
+            .get_file_slices_inner(
+                &self.timeline,
+                KeyLookup::UseIndex,
+                &latest,
+                &[],
+                false,
+                FileStats::Skip,
+            )
             .await?;
         refuse_bootstrap_skeletons(&self.hudi_configs, &file_slices)
     }
@@ -1019,6 +1048,12 @@ impl Table {
     /// `_hoodie_record_key` are routed through [`Self::delete_keys`] (RLI when enabled).
     /// Other predicates scan the snapshot and rewrite (COW) or write delete logs (MOR).
     /// A filter that matches no rows succeeds without creating a commit and reports zero deletes.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`CoreError::Write`] on a filter that is not one comparison: its field must be
+    /// one token, and its value one literal, a quoted string or a token without spaces or
+    /// symbols. So `AND` and `OR` are refused outside a quoted value.
     pub async fn delete(&mut self, filter: &str) -> Result<WriteResult> {
         let filter = parse_write_filter(filter)?;
         ensure_record_key_list_parsable(&self.hudi_configs, &filter)?;
@@ -1030,8 +1065,19 @@ impl Table {
     /// Delete records identified by record key.
     ///
     /// Uses the table index (RLI when enabled, otherwise SimpleIndex) to locate
-    /// affected file groups. The input must contain at least one key. Unknown keys
-    /// succeed without creating a commit and report zero deletes.
+    /// affected file groups. Unknown keys, and an empty input, succeed without creating a
+    /// commit and report zero deletes.
+    ///
+    /// The index is the source of truth for where a key lives. When the record
+    /// index is enabled a single-writer table keeps it in step with the data: every
+    /// write updates it in the same commit as the data it names, so a key resolves
+    /// to the file group that holds it. SimpleIndex stores no index to keep in step;
+    /// it re-scans the latest file slices at lookup, so it is current by construction.
+    /// `num_deletes` is counted against the located file group — one tombstone per
+    /// key on merge-on-read, the rewritten rows on copy-on-write — so it equals the
+    /// rows a later scan removes while the location is accurate. It is a contract
+    /// with a trustworthy index, not a guarantee of the rows a later scan will
+    /// return.
     pub async fn delete_keys(
         &mut self,
         keys: impl IntoIterator<Item = crate::index::HoodieKey>,
@@ -1052,11 +1098,11 @@ impl Table {
     ///
     /// # Errors
     ///
-    /// Fails when `batches` hold no rows, when a record key field is missing, when a row's record
-    /// key is null or empty (for a composite key, when every component is; a single null or empty
-    /// component is kept as an upsert keeps it), when only some partition fields are present, and
-    /// with [`CoreError::Unsupported`] on a table without configured record key fields. Unknown
-    /// keys succeed without creating a commit and report zero deletes.
+    /// Fails when a record key field is missing, when a row's record key is null or empty (for a
+    /// composite key, when every component is; a single null or empty component is kept as an
+    /// upsert keeps it), when only some partition fields are present, and with
+    /// [`CoreError::Unsupported`] on a table without configured record key fields. Unknown keys,
+    /// and `batches` that hold no rows, succeed without creating a commit and report zero deletes.
     pub async fn delete_records(
         &mut self,
         batches: impl IntoIterator<Item = RecordBatch>,
@@ -1108,6 +1154,10 @@ impl Table {
     /// `updates` must contain exactly one row. Every non-meta data column present in
     /// `updates` is written onto matching target rows; other columns are preserved.
     /// Predicates may target any column. Zero matches succeed without a commit.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`CoreError::Write`] on a filter that [`Self::delete`] refuses.
     pub async fn update(&mut self, filter: &str, updates: RecordBatch) -> Result<WriteResult> {
         let filter = parse_write_filter(filter)?;
         ensure_record_key_list_parsable(&self.hudi_configs, &filter)?;
@@ -1238,6 +1288,39 @@ impl Table {
         self.get_schema_inner(true).await
     }
 
+    /// The schema of the batches [`Self::read`] and [`Self::read_stream`] return for
+    /// `options`, known before any row is read.
+    ///
+    /// It is the table's current schema, with the `_hoodie_*` meta fields in front when
+    /// the table populates them, narrowed to `options.projection` in its order. A read
+    /// that matches no rows returns no batches, so this is where its caller finds the
+    /// columns. A table with no completed commit and no create schema has no columns
+    /// yet, and its read schema is empty whatever the projection, as its read returns
+    /// no batches.
+    ///
+    /// This holds for file group reader version 2, the default. With
+    /// `hoodie.read.file.group.reader.version=1` a read can return a base file's own
+    /// columns instead.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::Schema`] when `options.projection` names a column the
+    /// table's schema does not have, as the read itself does.
+    pub async fn get_read_schema(&self, options: &ReadOptions) -> Result<Schema> {
+        let schema = match self.data_schema_for_read().await {
+            Ok(schema) => schema,
+            Err(CoreError::SchemaNotFound(_))
+                if self.timeline.get_latest_commit_time_as_option().is_none() =>
+            {
+                return Ok(Schema::empty());
+            }
+            Err(e) => return Err(e),
+        };
+        let empty = RecordBatch::new_empty(Arc::new(schema));
+        let projected = project_batch_by_names(empty, options.projection.as_deref())?;
+        Ok(Arc::unwrap_or_clone(projected.schema()))
+    }
+
     /// The schema a file slice's records actually carry.
     ///
     /// Meta fields are only in the data when the table populates them; handing
@@ -1312,6 +1395,109 @@ impl Table {
         &self.timeline
     }
 
+    /// The completed commits on the active timeline, newest version first, at
+    /// most `limit` of them, each with totals from its commit metadata.
+    ///
+    /// Every commit, deltacommit and replacecommit is listed, compactions and
+    /// clustering included, as Java's `show_commits` procedure lists the
+    /// commits timeline (`BaseTimelineV2.getCommitsTimeline`). Each is a
+    /// version a snapshot can be read as of
+    /// ([`ReadOptions::with_as_of_version`]), version 0 being the first commit;
+    /// see [`Self::commits_in_version_order`] for how they are numbered. A
+    /// table with archived commits has no count of the commits before its
+    /// active timeline, so its entries carry no version.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::CommitMetadata`] when a commit's metadata cannot be parsed.
+    pub async fn get_history(&self, limit: Option<usize>) -> Result<Vec<HistoryEntry>> {
+        let archived = self.timeline.has_archived_instants().await?;
+        let (commits, numbered) = self.commits_in_version_order();
+        let numbered = if archived { 0 } else { numbered };
+        let newest: Vec<(usize, &Instant)> = commits
+            .into_iter()
+            .enumerate()
+            .rev()
+            .take(limit.unwrap_or(usize::MAX))
+            .collect();
+        bounded_in_order(
+            &newest,
+            TIMELINE_READ_CONCURRENCY,
+            |(version, instant)| async move {
+                let metadata = self.timeline.get_instant_metadata(instant).await?;
+                let metadata = HoodieCommitMetadata::from_json_map(&metadata)?;
+                Ok(HistoryEntry::new(
+                    (*version < numbered).then_some(*version),
+                    instant,
+                    &metadata,
+                ))
+            },
+        )
+        .await
+    }
+
+    /// The completed commits on the active timeline in version order, and how
+    /// many of them, from the first, carry a version.
+    ///
+    /// Timeline layout 2 numbers commits by completion time, so a commit that
+    /// completes after a later-requested one, such as an async compaction,
+    /// takes the next version and no earlier version moves. Layout 1 records no
+    /// completion times, so it numbers commits by requested time, and only
+    /// those requested before the earliest pending instant: once that instant
+    /// completes it sorts below every commit requested after it.
+    fn commits_in_version_order(&self) -> (Vec<&Instant>, usize) {
+        let mut commits: Vec<&Instant> = self.timeline.completed_commits.iter().collect();
+        if self.timeline.is_layout_two() {
+            commits.sort_by_key(|&commit| {
+                let completed = commit.completion_time.as_deref();
+                (
+                    completed.unwrap_or(&commit.requested_time),
+                    commit.requested_time.as_str(),
+                )
+            });
+            let count = commits.len();
+            return (commits, count);
+        }
+        let numbered = match self.timeline.earliest_pending_instant() {
+            Some(pending) => commits.partition_point(|c| c.requested_time.as_str() < pending),
+            None => commits.len(),
+        };
+        (commits, numbered)
+    }
+
+    /// The version `value`, the [`HudiInternalConfig::AsOfVersion`] option,
+    /// names, and the timeline with only the commits up to it, numbered as
+    /// [`Self::commits_in_version_order`] numbers them, counted as completed.
+    ///
+    /// Only [`Self::resolve_as_of_version`] sets the option, after checking
+    /// that the version exists, and [`Self::prepare_reader_options`] drops a
+    /// caller's, so the error marks a broken invariant, not a caller's mistake.
+    fn timeline_as_of_version(&self, value: &str) -> Result<(usize, Timeline)> {
+        let (commits, _) = self.commits_in_version_order();
+        let version = value
+            .parse::<usize>()
+            .ok()
+            .filter(|version| *version < commits.len())
+            .ok_or_else(|| {
+                CoreError::InvalidValue(format!(
+                    "{}={value} names no version of this table",
+                    HudiInternalConfig::AsOfVersion.as_ref()
+                ))
+            })?;
+        let kept: HashSet<&str> = commits[..=version]
+            .iter()
+            .map(|commit| commit.requested_time.as_str())
+            .collect();
+        let completed = self
+            .timeline
+            .completed_commits
+            .iter()
+            .filter(|commit| kept.contains(commit.requested_time.as_str()))
+            .cloned()
+            .collect();
+        Ok((version, self.timeline.with_completed_commits(completed)))
+    }
+
     /// Get the [FileSlice]s the read targets, dispatching on `options.query_type`.
     ///
     /// - [`QueryType::Snapshot`]: returns slices visible at `options.as_of_timestamp`,
@@ -1322,7 +1508,8 @@ impl Table {
     ///   and latest respectively. `options.filters` drive partition pruning only;
     ///   data-column filters do not prune files at planning time.
     ///
-    /// Returns an empty vector when the table has no commits.
+    /// Slices are returned in (partition path, file id) order. Returns an empty
+    /// vector when the table has no commits.
     ///
     /// To bucket the result for parallel reads, use
     /// [`crate::util::collection::split_into_chunks`] or your engine's preferred
@@ -1353,7 +1540,7 @@ impl Table {
         options: &ReadOptions,
         file_stats: FileStats,
     ) -> Result<Vec<FileSlice>> {
-        let prepared = self.prepare_reader_options(options)?;
+        let prepared = self.prepare_reader_options(options).await?;
         let base_file_only = self.is_base_file_only(&prepared)?;
         match prepared.query_type()? {
             QueryType::Snapshot => {
@@ -1381,11 +1568,134 @@ impl Table {
         }
     }
 
+    /// Stream file slices targeted by a read, in unspecified order.
+    ///
+    /// Storage-backed snapshot reads limit concurrent partition listings. Discovery
+    /// lists every object under each top-level data directory, so its cost follows
+    /// the file count. Dropping the stream drops outstanding partition futures.
+    /// Metadata-backed reads and reads as of a version use the same materialized plan
+    /// as [`Self::get_file_slices`], to preserve index semantics and the version's
+    /// commits. Incremental reads retain the touched file IDs.
+    ///
+    /// # Example
+    /// ```ignore
+    /// use futures::TryStreamExt;
+    /// use hudi::table::ReadOptions;
+    ///
+    /// let mut slices = table.get_file_slices_stream(&ReadOptions::new()).await?;
+    /// while let Some(slice) = slices.try_next().await? {
+    ///     schedule(slice);
+    /// }
+    /// ```
+    pub async fn get_file_slices_stream(
+        &self,
+        options: &ReadOptions,
+    ) -> Result<futures::stream::BoxStream<'static, Result<FileSlice>>> {
+        use futures::{StreamExt, TryStreamExt, stream};
+
+        if self.is_metadata_table_enabled() || options.as_of_version.is_some() {
+            return Ok(
+                stream::iter(self.get_file_slices(options).await?.into_iter().map(Ok)).boxed(),
+            );
+        }
+        let prepared = self.prepare_reader_options(options).await?;
+        let base_file_only = self.is_base_file_only(&prepared)?;
+        let Some(timestamp) = prepared.end_timestamp() else {
+            return Ok(stream::empty().boxed());
+        };
+        let incremental = prepared.query_type()? == QueryType::Incremental;
+        if incremental && prepared.start_timestamp().is_none() {
+            return Ok(stream::empty().boxed());
+        }
+        if !incremental && prepared.as_of_timestamp().is_some() {
+            self.timeline
+                .validate_timestamp_as_of(timestamp, None)
+                .await?;
+        }
+        self.ensure_readable_schema_history().await?;
+        let estimator = self.get_or_init_estimator(timestamp).await;
+        let (timeline_view, touched) = if incremental {
+            let timeline = self
+                .timeline
+                .as_of_completion_time(Self::incremental_window_end(&prepared)?)?;
+            let groups = timeline
+                .get_file_groups_between(prepared.start_timestamp(), Some(timestamp), estimator)
+                .await?;
+            let mut touched: HashMap<String, HashSet<String>> = HashMap::new();
+            for group in groups {
+                touched
+                    .entry(group.partition_path)
+                    .or_default()
+                    .insert(group.file_id);
+            }
+            (timeline.create_view_as_of(timestamp).await?, Some(touched))
+        } else {
+            (self.timeline.create_view_as_of(timestamp).await?, None)
+        };
+        let filters = &prepared.filters;
+        let data_schema = self.get_schema().await?;
+        let partition_schema = match self.partition_path_schema()? {
+            Some(schema) => schema,
+            None => project_partition_schema(&data_schema, &self.partition_field_names()?)?,
+        };
+        let table_schema = prepend_meta_fields(Arc::new(data_schema))?;
+        validate_fields_against_schemas(filters, [&table_schema, &partition_schema])?;
+
+        let partition_pruner =
+            PartitionPruner::new(filters, &partition_schema, self.hudi_configs.as_ref())?;
+        // Base-file footer stats cannot exclude records introduced by MOR logs.
+        let file_pruner = if base_file_only {
+            FilePruner::new(filters, &table_schema, &partition_schema)?
+        } else {
+            FilePruner::empty()
+        };
+        let slices = self
+            .file_system_view
+            .get_file_slices_stream(
+                partition_pruner,
+                file_pruner,
+                table_schema,
+                Arc::new(timeline_view),
+                estimator.cloned(),
+                base_file_only,
+            )
+            .await?;
+        let configs = self.hudi_configs.clone();
+        Ok(slices
+            .try_filter(move |slice| {
+                futures::future::ready(
+                    (!base_file_only || slice.base_file.is_some())
+                        && touched.as_ref().is_none_or(|groups| {
+                            groups
+                                .get(&slice.partition_path)
+                                .is_some_and(|ids| ids.contains(slice.file_id()))
+                        }),
+                )
+            })
+            .and_then(move |mut slice| {
+                if base_file_only {
+                    slice.log_files.clear();
+                }
+                futures::future::ready(
+                    refuse_bootstrap_skeletons(&configs, std::slice::from_ref(&slice))
+                        .map(|()| slice),
+                )
+            })
+            .boxed())
+    }
+
     /// The file slices a snapshot read at `timestamp` plans, after refusing an
     /// explicit `as_of_timestamp` the cleaner has cleaned (see
     /// [`Timeline::validate_timestamp_as_of`]). A read with no `as_of_timestamp`
     /// targets the latest commit, which a clean always retains, so it skips
     /// reading the clean metadata.
+    ///
+    /// A read as of a version plans on exactly the commits up to it in version
+    /// order, which on layout 2 can leave out a commit requested before
+    /// `timestamp`. Such a read needs the file slices from before that commit,
+    /// which a clean retaining from after it may have deleted, and the
+    /// record-level index already reflects it, so the clean bound moves down to
+    /// it and the index is not used.
     async fn get_snapshot_file_slices(
         &self,
         prepared: &ReadOptions,
@@ -1393,15 +1703,66 @@ impl Table {
         base_file_only: bool,
         file_stats: FileStats,
     ) -> Result<Vec<FileSlice>> {
+        let (version, planning) = match prepared
+            .hudi_options
+            .get(HudiInternalConfig::AsOfVersion.as_ref())
+        {
+            Some(value) => {
+                let (version, planning) = self.timeline_as_of_version(value)?;
+                (Some(version), Some(planning))
+            }
+            None => (None, None),
+        };
+        let left_out = planning
+            .as_ref()
+            .and_then(|planning| self.timeline.earliest_commit_left_out_of(planning));
         if prepared.as_of_timestamp().is_some() {
-            self.timeline.validate_timestamp_as_of(timestamp).await?;
+            // The cleaner keeps each file group's newest slice from before its
+            // earliest commit to retain, so a read missing only `commit` needs
+            // that commit to be no earlier than the one retained.
+            let bound = match left_out {
+                Some(commit) if commit < timestamp => commit,
+                _ => timestamp,
+            };
+            self.timeline
+                .validate_timestamp_as_of(bound, left_out)
+                .await
+                .map_err(|e| match (e, version) {
+                    (CoreError::InvalidValue(message), Some(version)) => {
+                        let left_out = match left_out {
+                            Some(commit) if bound != timestamp => format!(
+                                " It leaves out commit {commit}, which was requested before \
+                                 it and completed no earlier than it, so it needs the file \
+                                 slices from before that commit."
+                            ),
+                            _ => String::new(),
+                        };
+                        CoreError::InvalidValue(format!(
+                            "Cannot read as of version {version}.{left_out} {message}"
+                        ))
+                    }
+                    (e, _) => e,
+                })?;
         }
-        self.get_file_slices_inner(timestamp, &prepared.filters, base_file_only, file_stats)
-            .await
+        let key_lookup = match left_out {
+            Some(_) => KeyLookup::Skip,
+            None => KeyLookup::UseIndex,
+        };
+        self.get_file_slices_inner(
+            planning.as_ref().unwrap_or(&self.timeline),
+            key_lookup,
+            timestamp,
+            &prepared.filters,
+            base_file_only,
+            file_stats,
+        )
+        .await
     }
 
     async fn get_file_slices_inner(
         &self,
+        timeline: &Timeline,
+        key_lookup: KeyLookup,
         timestamp: &str,
         filters: &[Filter],
         base_file_only: bool,
@@ -1414,10 +1775,10 @@ impl Table {
         let ((), file_slices) = futures::try_join!(self.ensure_readable_schema_history(), async {
             Ok(Box::pin(self.get_file_slices_in_view(
                 timestamp,
-                self.timeline.create_view_as_of(timestamp),
+                timeline.create_view_as_of(timestamp),
                 filters,
                 base_file_only,
-                KeyLookup::UseIndex,
+                key_lookup,
                 file_stats,
             ))
             .await)
@@ -1567,6 +1928,7 @@ impl Table {
                 timeline_view.borrow(),
                 metadata_listing,
                 estimator,
+                base_file_only,
             )
             .await?;
 
@@ -1641,7 +2003,7 @@ impl Table {
             || metadata_off
             || !self.is_metadata_table_enabled()
             || !is_record_index_enabled(self)
-            || self.timeline.get_latest_commit_timestamp_as_option() != Some(timestamp)
+            || self.timeline.get_latest_commit_time_as_option() != Some(timestamp)
         {
             return None;
         }
@@ -1807,6 +2169,9 @@ impl Table {
     /// caller with no timeline at all (the cxx bridge, which is handed paths) is
     /// left with that fallback; one handed the schema with its paths uses
     /// [`FileGroupReader::with_data_schema`].
+    ///
+    /// Like a read, this refuses a table whose schema-on-read history renames
+    /// a column or reuses a dropped column's name.
     pub async fn create_file_group_reader_with_options<S, K, V>(
         &self,
         read_options: Option<&ReadOptions>,
@@ -1817,8 +2182,9 @@ impl Table {
         K: AsRef<str>,
         V: Into<String>,
     {
+        self.ensure_readable_schema_history().await?;
         let hudi_opts: HashMap<String, String> = match read_options {
-            Some(opts) => self.prepare_reader_options(opts)?.hudi_options,
+            Some(opts) => self.prepare_reader_options(opts).await?.hudi_options,
             None => HashMap::new(),
         };
         let reader = self.build_file_group_reader(hudi_opts, extra_storage_overrides)?;
@@ -1906,10 +2272,15 @@ impl Table {
     /// [`FileGroupReader`] expects: `AsOfTimestamp` resolved to
     /// `EndTimestamp` for snapshots; `StartTimestamp` / `EndTimestamp`
     /// defaults filled for incremental queries.
-    fn prepare_reader_options(&self, options: &ReadOptions) -> Result<ReadOptions> {
-        let options = options.with_sanitized_timestamps();
+    async fn prepare_reader_options(&self, options: &ReadOptions) -> Result<ReadOptions> {
+        let mut options = options.with_sanitized_timestamps();
+        // Only `resolve_as_of_version` sets it.
+        options
+            .hudi_options
+            .remove(HudiInternalConfig::AsOfVersion.as_ref());
         match options.query_type()? {
             QueryType::Snapshot => {
+                let options = self.resolve_as_of_version(options).await?;
                 if let Some(ts) = self.resolve_snapshot_timestamp(&options)? {
                     Ok(options.clone().with_end_timestamp(&ts))
                 } else {
@@ -1967,7 +2338,9 @@ impl Table {
         crate::file_group::incremental::set_instants(
             &self.hudi_configs,
             &mut prepared.hudi_options,
-            admitted.iter().map(|instant| instant.timestamp.as_str()),
+            admitted
+                .iter()
+                .map(|instant| instant.requested_time.as_str()),
         )?;
         prepared.hudi_options.insert(
             HudiInternalConfig::IncrementalWindowEnd
@@ -1982,11 +2355,11 @@ impl Table {
             // least one of them parses it as a date.
             prepared.hudi_options.insert(
                 HudiReadConfig::StartTimestamp.as_ref().to_string(),
-                instant_time_minus_one(&first.timestamp),
+                instant_time_minus_one(&first.requested_time),
             );
             prepared.hudi_options.insert(
                 HudiReadConfig::EndTimestamp.as_ref().to_string(),
-                last.timestamp.clone(),
+                last.requested_time.clone(),
             );
         }
         Ok(prepared)
@@ -2224,7 +2597,7 @@ impl Table {
         scan: VariantScan,
     ) -> Result<Vec<RecordBatch>> {
         self.validate_variant_fields(&scan).await?;
-        let prepared = self.prepare_reader_options(options)?;
+        let prepared = self.prepare_reader_options(options).await?;
         match prepared.query_type()? {
             QueryType::Snapshot => self.read_snapshot_inner(&prepared, scan).await,
             QueryType::Incremental => self.read_incremental_inner(&prepared, scan).await,
@@ -2321,6 +2694,59 @@ impl Table {
         applicable
     }
 
+    /// Replace `options.as_of_version` with an `as_of_timestamp` that reads the
+    /// table after that version's commit, numbering commits as
+    /// [`Self::get_history`] does.
+    ///
+    /// The timestamp is the latest requested time among the versions up to
+    /// it, which on layout 1 is the version's own, and
+    /// [`HudiInternalConfig::AsOfVersion`] holds the version, so planning
+    /// counts exactly the commits up to it as completed. On layout 2 a commit
+    /// that completed after it, or in the same millisecond with a later
+    /// requested time, is therefore left out even when it was requested
+    /// before.
+    async fn resolve_as_of_version(&self, mut options: ReadOptions) -> Result<ReadOptions> {
+        let Some(version) = options.as_of_version.take() else {
+            return Ok(options);
+        };
+        if options.as_of_timestamp().is_some() {
+            return Err(CoreError::InvalidValue(format!(
+                "as of version {version} and as of timestamp are both set; set one"
+            )));
+        }
+        if self.timeline.has_archived_instants().await? {
+            return Err(CoreError::Unsupported(format!(
+                "cannot read as of version {version}: the table has archived commits, so \
+                 versions cannot be counted from its first commit; read as of a timestamp"
+            )));
+        }
+        let (commits, numbered) = self.commits_in_version_order();
+        let instant = commits.get(version).ok_or_else(|| {
+            CoreError::InvalidValue(format!(
+                "version {version} does not exist: the table has {} versions",
+                commits.len()
+            ))
+        })?;
+        if version >= numbered {
+            return Err(CoreError::Unsupported(format!(
+                "cannot read as of version {version}: instant {} is still pending and takes \
+                 a version at or below it when it completes; read as of a timestamp",
+                self.timeline.earliest_pending_instant().unwrap_or_default()
+            )));
+        }
+        let as_of = commits[..=version]
+            .iter()
+            .map(|commit| commit.requested_time.as_str())
+            .max()
+            .unwrap_or(&instant.requested_time)
+            .to_string();
+        options.hudi_options.insert(
+            HudiInternalConfig::AsOfVersion.as_ref().to_string(),
+            version.to_string(),
+        );
+        Ok(options.with_as_of_timestamp(as_of))
+    }
+
     /// Resolve the snapshot timestamp from `options`: explicit `as_of_timestamp` if set,
     /// otherwise the table's latest commit. Returns `None` only when the table has no
     /// commits and no explicit timestamp was given.
@@ -2330,7 +2756,7 @@ impl Table {
         }
         Ok(self
             .timeline
-            .get_latest_commit_timestamp_as_option()
+            .get_latest_commit_time_as_option()
             .map(|s| s.to_string()))
     }
 
@@ -2347,7 +2773,7 @@ impl Table {
         // completed strictly after the instant it was requested at.
         let Some(end) = options
             .end_timestamp()
-            .or_else(|| self.timeline.get_latest_completion_timestamp_as_option())
+            .or_else(|| self.timeline.get_latest_completion_time_as_option())
         else {
             return Ok(None);
         };
@@ -2409,7 +2835,7 @@ impl Table {
         scan: VariantScan,
     ) -> Result<futures::stream::BoxStream<'static, Result<RecordBatch>>> {
         self.validate_variant_fields(&scan).await?;
-        let prepared = self.prepare_reader_options(options)?;
+        let prepared = self.prepare_reader_options(options).await?;
         match prepared.query_type()? {
             QueryType::Snapshot => self.read_snapshot_stream_inner(&prepared, scan).await,
             QueryType::Incremental => Err(CoreError::Unsupported(
@@ -2531,6 +2957,227 @@ impl Table {
         self.end_write(result)
     }
 
+    /// Start a commit of `operation` for files staged with
+    /// [`CreateHandle`](crate::write::CreateHandle) and
+    /// [`MergeHandle`](crate::write::MergeHandle), and return its instant
+    /// time (Java `BaseHoodieWriteClient#startCommit`). The operation is
+    /// recorded on the inflight instant, where [`Self::commit`] reads it.
+    ///
+    /// Supports COW tables at version 8 or 9 whose metadata table, if any,
+    /// indexes only `files`. The instant's action follows Java
+    /// `CommitUtils#getCommitActionType`: insert, upsert, bulk insert and
+    /// delete start a commit; insert overwrite and insert overwrite table
+    /// start a replacecommit, whose requested file names the operation. A
+    /// delete partition, which names its partitions, starts with
+    /// [`Self::start_commit_with_options`]. Earlier instants stay
+    /// pending, so a caller may start the next commit before completing the
+    /// last. Any other writer's
+    /// eager rollback, such as that of [`Self::append`] and the other write
+    /// verbs, or of a Java writer with the EAGER failed-writes cleaning
+    /// policy, deletes the staged files of every open instant. Metadata table
+    /// compaction is skipped while any instant is pending.
+    ///
+    /// # Example
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use arrow_array::{Array, ArrayRef, Int64Array, RecordBatch, StringArray};
+    /// # use arrow_schema::{DataType, Field, Schema};
+    /// use hudi_core::table::{ReadOptions, Table};
+    /// use hudi_core::write::{CommitOptions, CreateHandle, WriteOperationType};
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # let dir = tempfile::tempdir()?;
+    /// # let base = dir.path().to_str().unwrap();
+    /// let schema = Arc::new(Schema::new(vec![
+    ///     Field::new("id", DataType::Utf8, false),
+    ///     Field::new("value", DataType::Int64, false),
+    /// ]));
+    /// let mut table = Table::create(base)
+    ///     .with_table_name("events")
+    ///     .with_record_key_fields(["id"])
+    ///     .with_record_index_enabled(false)
+    ///     .with_column_stats_enabled(false)
+    ///     .create()
+    ///     .await?;
+    ///
+    /// let instant = table.start_commit(WriteOperationType::Insert).await?;
+    /// let mut handle = CreateHandle::builder(table.base_url().as_str())
+    ///     .with_resolved_options(table.hudi_options())
+    ///     .with_data_schema(schema.clone())
+    ///     .with_instant_time(&instant)
+    ///     .with_partition_path("")
+    ///     .with_file_id("group-0")
+    ///     .with_write_token("0-1-0")
+    ///     .with_task_partition_id(0)
+    ///     .build()?;
+    /// handle.create_marker().await?;
+    /// let keys = Arc::new(StringArray::from(vec!["a", "b"])) as ArrayRef;
+    /// let batch = RecordBatch::try_from_iter([
+    ///     ("_hoodie_record_key", keys.clone()),
+    ///     ("id", keys),
+    ///     ("value", Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef),
+    /// ])?;
+    /// handle.write(&batch).await?;
+    /// // A caller that acks before the commit checkpoints this status.
+    /// let status = handle.close().await?;
+    /// table
+    ///     .commit(&instant, vec![status], &schema, &CommitOptions::default())
+    ///     .await?;
+    ///
+    /// let mut values = Vec::new();
+    /// for batch in table.read(&ReadOptions::new()).await? {
+    ///     let column = batch.column_by_name("value").unwrap();
+    ///     let column = column.as_any().downcast_ref::<Int64Array>().unwrap();
+    ///     values.extend(column.values().iter().copied());
+    /// }
+    /// values.sort();
+    /// assert_eq!(values, [1, 2]);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn start_commit(&mut self, operation: WriteOperationType) -> Result<String> {
+        self.start_commit_with_options(operation, &StartCommitOptions::default())
+            .await
+    }
+
+    /// [`Self::start_commit`] with `options`: the partition paths an insert
+    /// overwrite or a partition delete replaces, recorded in the
+    /// replacecommit's requested file so [`Self::commit`] and
+    /// [`Self::recommit`] replace the same ones. Fails, before anything is
+    /// stored, on partition paths for any other operation, a partition
+    /// delete with none, and a partition path with an empty, `.` or `..`
+    /// segment, an empty one on a partitioned table, or a non-empty one on an
+    /// unpartitioned table.
+    pub async fn start_commit_with_options(
+        &mut self,
+        operation: WriteOperationType,
+        options: &StartCommitOptions,
+    ) -> Result<String> {
+        self.validate_for_write(async { Ok(()) }).await?;
+        crate::write::transaction::start_commit(self, operation, options).await
+    }
+
+    /// Complete the inflight `instant` with the status of every flush it
+    /// staged, in flush order, recording `schema`, the data schema the
+    /// handles were built with, as the commit schema, and `options`'
+    /// extra metadata (Java `BaseHoodieWriteClient#commit`).
+    ///
+    /// Statuses of one file group are merged as Flink's coordinator merges
+    /// them, and marked files the merged statuses do not name are deleted
+    /// first (Java `HoodieTable#reconcileAgainstMarkers`), then the instant's
+    /// markers after. The operation is the one passed to
+    /// [`Self::start_commit`]. Fails, leaving the instant inflight, unless it
+    /// is inflight, its inflight file records an operation, and no pending
+    /// rollback targets it; and fails if a status belongs to another instant,
+    /// if a file group's statuses do not chain in flush order, if two different statuses name
+    /// one file, if a file group was merged from a base file other than its
+    /// latest completed one or was retired by a replacecommit, or if a new
+    /// file group's ID already has a committed base file. A repeated status
+    /// counts once.
+    ///
+    /// A replacecommit replaces, as Java does, the latest file groups of
+    /// the partition paths [`Self::start_commit_with_options`] recorded, or
+    /// without them of the partitions its statuses write (insert
+    /// overwrite), of every partition the table lists (insert overwrite
+    /// table), or of the partition paths (delete partition, which takes no
+    /// statuses), listed when it commits. It fails if a status was merged
+    /// from a base file, and if a commit that completed after the instant
+    /// started wrote or replaced a file group it replaces. A file group such
+    /// a commit, other than a replacecommit, created is not replaced and
+    /// survives. A replacecommit, or a
+    /// commit that merges into a base file, fails while any clustering is
+    /// pending.
+    ///
+    /// Call it once every handle of the instant has closed. A failure before
+    /// the commit is stored keeps the staged files; complete the instant with
+    /// [`Self::recommit`]. To abandon an instant, use [`Self::rollback`].
+    pub async fn commit(
+        &mut self,
+        instant: &str,
+        statuses: Vec<WriteStatus>,
+        schema: &Schema,
+        options: &CommitOptions,
+    ) -> Result<WriteResult> {
+        self.validate_for_write(async { Ok(()) }).await?;
+        let _scope = self.begin_write_scope();
+        let result =
+            crate::write::transaction::commit(self, instant, statuses, schema, options, false)
+                .await;
+        self.end_write(result)
+    }
+
+    /// [`Self::commit`] after a restart, from the statuses the caller
+    /// checkpointed for `instant`. An instant that already completed keeps
+    /// its commit and has its markers deleted. Fails if a status's file does
+    /// not exist.
+    ///
+    /// The table lock is in-process, so recommit an instant only once the
+    /// writer that started it has stopped.
+    pub async fn recommit(
+        &mut self,
+        instant: &str,
+        statuses: Vec<WriteStatus>,
+        schema: &Schema,
+        options: &CommitOptions,
+    ) -> Result<WriteResult> {
+        self.validate_for_write(async { Ok(()) }).await?;
+        let _scope = self.begin_write_scope();
+        let result =
+            crate::write::transaction::commit(self, instant, statuses, schema, options, true).await;
+        self.end_write(result)
+    }
+
+    /// Roll back the pending write `instant` (Java
+    /// `BaseHoodieWriteClient#rollback`): delete the files its markers name
+    /// and what it wrote to the metadata table, remove the instant, and
+    /// complete a rollback instant. Returns `false`, as Java does, when no
+    /// commit, deltacommit or replacecommit is pending at `instant`, so a
+    /// repeated rollback is not an error. Unlike Java, a completed instant is
+    /// not rolled back: that fails. The table lock is in-process, so the
+    /// writer that started the instant must have stopped.
+    pub async fn rollback(&mut self, instant: &str) -> Result<bool> {
+        self.validate_for_write_any_format(async { Ok(()) }).await?;
+        let _scope = self.begin_write_scope();
+        let result = crate::write::transaction::rollback(self, instant).await;
+        // Even a failed rollback may have deleted metadata table files.
+        self.clear_read_caches_for_write();
+        // Best effort: the rollback is done, and a reload failure must not
+        // read as one the caller should retry.
+        if let Err(error) = self.timeline.reload_completed_commits_from(None).await {
+            log::warn!("failed to reload the timeline after rolling back {instant}: {error}");
+        }
+        self.reopen_metadata_table_if_behind();
+        self.end_write(result)
+    }
+
+    /// Every partition path of the table, as Java's
+    /// `FSUtils#getAllPartitionPaths` lists them: from the metadata table
+    /// when it is enabled, else from storage. An unpartitioned table has the
+    /// one partition `""`.
+    pub(crate) async fn all_partition_paths(&self) -> Result<Vec<String>> {
+        if !is_table_partitioned(&self.hudi_configs)? {
+            return Ok(vec![String::new()]);
+        }
+        if self.is_metadata_table_enabled() {
+            return self.metadata_table_partition_paths().await;
+        }
+        listing::FileLister::new(
+            self.hudi_configs.clone(),
+            self.file_system_view.storage.clone(),
+            PartitionPruner::empty(),
+        )
+        .list_relevant_partition_paths()
+        .await
+    }
+
+    /// Inflight commit and replacecommit instants, the actions
+    /// [`Self::start_commit`] creates, oldest first. These include instants other writers left behind, so a caller recommits only the instants it
+    /// checkpointed, and rolls back with [`Self::rollback`] only instants
+    /// whose writers have stopped.
+    pub async fn pending_commits(&self) -> Result<Vec<String>> {
+        crate::write::transaction::pending_commits(self).await
+    }
+
     /// Compute estimated table-level statistics for scan planning.
     ///
     /// Returns `(estimated_num_rows, estimated_total_byte_size)` derived from
@@ -2580,7 +3227,7 @@ impl Table {
             return None;
         }
 
-        let latest_ts = self.timeline.get_latest_commit_timestamp().ok()?;
+        let latest_ts = self.timeline.get_latest_commit_time().ok()?;
         let estimator = self.get_or_init_estimator(&latest_ts).await?;
         let (estimated_total_byte_size, estimated_total_rows) = base_file_sizes
             .iter()
@@ -2750,16 +3397,32 @@ impl Table {
     }
 }
 
+/// The grammar [`Table::delete`] and [`Table::update`] accept, named in their errors.
+const WRITE_FILTER_GRAMMAR: &str = "a single comparison `<field> <op> <value>`, where <op> is one \
+     of =, !=, <, <=, >, >=, IN, NOT IN; AND/OR are not supported, so quote a value with \
+     spaces or symbols in it and use IN for several values of one field";
+
 fn parse_write_filter(filter: &str) -> Result<Filter> {
+    let filter = filter.trim();
+    let invalid = || {
+        CoreError::Write(format!(
+            "write filter must be {WRITE_FILTER_GRAMMAR}, got '{filter}'"
+        ))
+    };
     // `NOT IN` must be tried before `IN`, which it contains as a substring.
     const OPERATORS: [&str; 8] = ["!=", ">=", "<=", "=", ">", "<", " NOT IN ", " IN "];
-    let filter = filter.trim();
     for operator in OPERATORS {
-        if let Some((field, value)) = filter.split_once(operator) {
+        let at = find_outside_quotes(filter, operator);
+        if let Some((field, value)) = at.map(|i| (&filter[..i], &filter[i + operator.len()..])) {
             let field = field.trim();
             let raw = value.trim();
             if field.is_empty() || raw.is_empty() {
                 break;
+            }
+            // A comparison before the operator leaves more than one token in the field:
+            // `x > 1 AND id = 'a'` splits at `=` into the field `x > 1 AND id`.
+            if field.contains(is_separator) {
+                return Err(invalid());
             }
             let operator = operator.trim();
             if matches!(operator, "IN" | "NOT IN") {
@@ -2768,11 +3431,13 @@ fn parse_write_filter(filter: &str) -> Result<Filter> {
                     .strip_prefix('(')
                     .and_then(|v| v.strip_suffix(')'))
                     .unwrap_or(raw);
-                let values: Vec<String> = inner
-                    .split(',')
-                    .map(|v| v.trim().trim_matches('\'').trim_matches('"').to_string())
-                    .filter(|v| !v.is_empty())
-                    .collect();
+                let mut values = Vec::new();
+                for v in split_outside_quotes(inner, ',') {
+                    // A trailing comma leaves an empty item; a quoted '' is a value.
+                    if !v.trim().is_empty() {
+                        values.push(literal(v.trim()).ok_or_else(invalid)?.to_string());
+                    }
+                }
                 if values.is_empty() {
                     break;
                 }
@@ -2780,22 +3445,71 @@ fn parse_write_filter(filter: &str) -> Result<Filter> {
                 let operator = crate::expr::ExprOperator::from_str(operator)?;
                 return Filter::new(field.to_string(), operator, values);
             }
-            let value = raw.trim_matches('\'').trim_matches('"');
-            // Leftover quotes mean the input was more than one comparison
-            // (e.g. `id = 'a' OR id = 'b'`); erroring beats silently matching
-            // nothing.
-            if value.contains('\'') || value.contains('"') {
-                return Err(CoreError::Write(format!(
-                    "write filter must be a single comparison (AND/OR are not supported; \
-                     use `IN` for multiple keys), got '{filter}'"
-                )));
-            }
+            // Anything after one literal means the input was more than one comparison
+            // (`id = 'a' OR id = 'b'`, `id != a && x > 1`); erroring beats matching
+            // rows the caller did not name.
+            let value = literal(raw).ok_or_else(invalid)?;
             return Filter::try_from((field, operator, value));
         }
     }
-    Err(CoreError::Write(format!(
-        "write filter must be a single comparison such as `id = 'a'`, got '{filter}'"
-    )))
+    Err(invalid())
+}
+
+/// The byte offset of the first `pattern` in `filter` that is not inside a quoted value.
+fn find_outside_quotes(filter: &str, pattern: &str) -> Option<usize> {
+    let mut quote = None;
+    for (i, c) in filter.char_indices() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None if filter[i..].starts_with(pattern) => return Some(i),
+            None if c == '\'' || c == '"' => quote = Some(c),
+            None => {}
+        }
+    }
+    None
+}
+
+/// `list` split on each `sep` that is not inside a quoted value.
+fn split_outside_quotes(list: &str, sep: char) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut quote = None;
+    let mut start = 0;
+    for (i, c) in list.char_indices() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None if c == '\'' || c == '"' => quote = Some(c),
+            None if c == sep => {
+                parts.push(&list[start..i]);
+                start = i + c.len_utf8();
+            }
+            None => {}
+        }
+    }
+    parts.push(&list[start..]);
+    parts
+}
+
+/// Whether `c` cannot be part of an unquoted field or value: whitespace, a quote, an operator
+/// character, `;`, `&`, `|` or a parenthesis. A token with one in it holds more than one term,
+/// such as `a AND x > 1` or `a && x > 1`.
+fn is_separator(c: char) -> bool {
+    c.is_whitespace() || "'\"=<>!&|;()".contains(c)
+}
+
+/// The one literal `value` holds: a quoted string without its quotes, or an unquoted token.
+/// `None` when it holds more, such as a quote left inside it, or an unquoted value with
+/// whitespace or an operator, `;`, `&`, `|` or a parenthesis in it.
+fn literal(value: &str) -> Option<&str> {
+    match value.chars().next() {
+        Some(q @ ('\'' | '"')) => value
+            .strip_prefix(q)
+            .and_then(|v| v.strip_suffix(q))
+            .filter(|v| !v.contains(q)),
+        _ if value.contains(is_separator) => None,
+        _ => Some(value),
+    }
 }
 
 /// Java `HoodieTableConfig.BOOTSTRAP_BASE_PATH`, set on a bootstrapped table.
@@ -2828,8 +3542,9 @@ fn refuse_bootstrap_skeletons(hudi_configs: &HudiConfigs, file_slices: &[FileSli
     )))
 }
 
-/// [`parse_write_filter`] splits an `IN` list on every `,`, and every
-/// composite record key contains one, so the list would name key fragments.
+/// Every composite record key contains a `,`, which [`parse_write_filter`] reads as a list
+/// separator in an unquoted `IN` list, so an `IN` list on the record key field is refused
+/// whenever the keys are composite, quoted or not.
 fn ensure_record_key_list_parsable(hudi_configs: &HudiConfigs, filter: &Filter) -> Result<()> {
     if filter.field == MetaField::RecordKey.as_ref()
         && matches!(
@@ -2958,6 +3673,97 @@ mod tests {
         fn test_parse_write_filter_or_clause_errors_instead_of_silent_no_match() {
             let err = parse_write_filter("id = 'a' OR id = 'b'").unwrap_err();
             assert!(err.to_string().contains("single comparison"), "{err}");
+        }
+
+        #[test]
+        fn test_parse_write_filter_refuses_unquoted_and_or() {
+            for filter in [
+                "id != a AND value > 3",
+                "id = a or id = b",
+                "id NOT IN ('a') AND id IN ('b')",
+                "id IN ('a') OR(id = 'b')",
+                "value > 3 AND id = 'a'",
+                "id != a\tAND value > 3",
+                "id != a AND(value > 3)",
+            ] {
+                let err = parse_write_filter(filter).unwrap_err();
+                assert!(
+                    err.to_string().contains("AND/OR are not supported"),
+                    "{filter}: {err}"
+                );
+            }
+        }
+
+        #[test]
+        fn test_parse_write_filter_keeps_and_or_inside_quotes_and_words() {
+            let filter = parse_write_filter("band = 'rock AND roll'").unwrap();
+            assert_eq!(filter.field, "band");
+            assert_eq!(filter.values, vec!["rock AND roll".to_string()]);
+            let filter = parse_write_filter("brand IN (\"or\", andes)").unwrap();
+            assert_eq!(filter.values, vec!["or".to_string(), "andes".to_string()]);
+            let filter = parse_write_filter("name = \"O'Brien\"").unwrap();
+            assert_eq!(filter.values, vec!["O'Brien".to_string()]);
+            // An operator inside a quoted value is part of the value.
+            let filter = parse_write_filter("note = 'x != y'").unwrap();
+            assert_eq!(filter.field, "note");
+            assert_eq!(filter.values, vec!["x != y".to_string()]);
+        }
+
+        #[test]
+        fn test_parse_write_filter_keeps_and_or_as_whole_unquoted_values() {
+            for (filter, value) in [
+                ("state = OR", "OR"),
+                ("slug = terms-and-conditions", "terms-and-conditions"),
+                ("and = 1", "1"),
+            ] {
+                let parsed = parse_write_filter(filter).unwrap();
+                assert_eq!(parsed.values, vec![value.to_string()], "{filter}");
+            }
+            let parsed = parse_write_filter("state IN (CA, OR)").unwrap();
+            assert_eq!(parsed.values, vec!["CA".to_string(), "OR".to_string()]);
+        }
+
+        #[test]
+        fn test_parse_write_filter_refuses_more_than_one_unquoted_token() {
+            for filter in [
+                "id != a && value > 3",
+                "id != a || id != b",
+                "id != a;",
+                "id !== a",
+                "city = new york",
+                "id IN (a, b c)",
+            ] {
+                let err = parse_write_filter(filter).unwrap_err();
+                assert!(
+                    err.to_string().contains("single comparison"),
+                    "{filter}: {err}"
+                );
+            }
+            let filter = parse_write_filter("ts >= 2024-01-01T00:00:00").unwrap();
+            assert_eq!(filter.values, vec!["2024-01-01T00:00:00".to_string()]);
+        }
+
+        #[test]
+        fn test_parse_write_filter_keeps_a_quoted_empty_in_value() {
+            let filter = parse_write_filter("id NOT IN ('a', '', )").unwrap();
+            assert_eq!(filter.values, vec!["a".to_string(), String::new()]);
+        }
+
+        #[test]
+        fn test_parse_write_filter_in_list_keeps_a_quoted_comma() {
+            let filter = parse_write_filter("id IN ('a, b', c)").unwrap();
+            assert_eq!(filter.values, vec!["a, b".to_string(), "c".to_string()]);
+        }
+
+        #[test]
+        fn test_parse_write_filter_refuses_a_quote_left_inside_a_value() {
+            for filter in ["id IN ('a', b')", "id NOT IN ('a)", "id = 'a", "id = 'a'b'"] {
+                let err = parse_write_filter(filter).unwrap_err();
+                assert!(
+                    err.to_string().contains("single comparison"),
+                    "{filter}: {err}"
+                );
+            }
         }
 
         #[test]
@@ -3168,6 +3974,43 @@ mod tests {
         Ok(())
     }
 
+    /// A table that does not populate meta fields can still have them in its
+    /// base files; `read_stream` returns the table's columns for it, as `read`
+    /// does, not the file's.
+    #[tokio::test]
+    async fn read_stream_returns_read_columns_when_base_files_carry_unpopulated_meta_fields()
+    -> Result<()> {
+        use futures::TryStreamExt;
+
+        let base_url = SampleTable::V6SimplekeygenHivestyleNoMetafields.url_to_mor_parquet();
+        let table = Table::new(base_url.path()).await?;
+        let names = |schema: &Schema| -> Vec<String> {
+            schema.fields().iter().map(|f| f.name().clone()).collect()
+        };
+        let expected = names(&table.get_schema().await?);
+        assert!(!expected.iter().any(|name| name.starts_with("_hoodie_")));
+
+        let eager = table.read(&ReadOptions::new()).await?;
+        let streamed: Vec<RecordBatch> = table
+            .read_stream(&ReadOptions::new())
+            .await?
+            .try_collect()
+            .await?;
+        for batch in eager.iter().chain(&streamed) {
+            assert_eq!(names(&batch.schema()), expected);
+        }
+        // The same rows with the same values, in whatever order each read emits them.
+        let sorted = |batches: &[RecordBatch]| -> Result<RecordBatch> {
+            let batch = arrow::compute::concat_batches(&batches[0].schema(), batches)?;
+            let indices = crate::util::arrow::lexsort_to_indices(batch.columns(), false);
+            Ok(arrow::compute::take_record_batch(&batch, &indices)?)
+        };
+        let eager = sorted(&eager)?;
+        assert_eq!(eager.num_rows(), 4);
+        assert_eq!(sorted(&streamed)?, eager);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_hudi_table_get_hudi_options() {
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
@@ -3351,6 +4194,134 @@ mod tests {
         let hudi_table = Table::new(base_url.path()).await.unwrap();
         let schema = hudi_table.get_partition_schema().await.unwrap();
         assert_arrow_field_names_eq!(schema, ["byteField", "shortField"]);
+    }
+
+    /// Asserts that every batch `read` and `read_stream` return for `options`
+    /// has the fields `get_read_schema` declares, and returns the declared schema.
+    async fn assert_read_schema_matches_read(table: &Table, options: &ReadOptions) -> Schema {
+        use futures::TryStreamExt;
+        let declared = table.get_read_schema(options).await.unwrap();
+        let eager = table.read(options).await.unwrap();
+        let streamed: Vec<RecordBatch> = table
+            .read_stream(options)
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        for batches in [&eager, &streamed] {
+            assert!(!batches.is_empty(), "the read returned no batch to compare");
+            for batch in batches {
+                assert_eq!(batch.schema().fields(), declared.fields());
+            }
+        }
+        declared
+    }
+
+    #[tokio::test]
+    async fn hudi_table_get_read_schema_matches_read_batches() {
+        use hudi_test::QuickstartTripsTable;
+        let tables = [
+            SampleTable::V6Nonpartitioned.path_to_cow(),
+            SampleTable::V9TxnsNonpartMeta.path_to_mor_avro(),
+            SampleTable::V8SimplekeygenHivestyleNoMetafields.path_to_cow(),
+            SampleTable::V6SimplekeygenHivestyleNoMetafields.path_to_mor_parquet(),
+            SampleTable::V9TxnsSimpleMeta.path_to_mor_avro(),
+            QuickstartTripsTable::V8Trips8I3U1D.path_to_mor_avro(),
+            QuickstartTripsTable::MorLayoutAllDataTypes.path_to_mor_avro(),
+            QuickstartTripsTable::MorLayoutNullContainers.path_to_mor_avro(),
+            QuickstartTripsTable::MorEvoAddCol.path_to_mor_avro(),
+            QuickstartTripsTable::MorEvoPromotion.path_to_mor_avro(),
+        ];
+        for path in tables {
+            let table = Table::new(&path).await.unwrap();
+            let full = assert_read_schema_matches_read(&table, &ReadOptions::new()).await;
+            let populates_meta_fields: bool = table
+                .hudi_configs
+                .get_or_default(HudiTableConfig::PopulatesMetaFields)
+                .into();
+            let expected = if populates_meta_fields {
+                table.get_schema_with_meta_fields().await.unwrap()
+            } else {
+                table.get_schema().await.unwrap()
+            };
+            assert_eq!(full.fields(), expected.fields(), "{path}");
+
+            // A projection keeps its own order, not the table's.
+            let names = full.fields().iter().map(|f| f.name().clone());
+            let reversed: Vec<String> = names.rev().take(2).collect();
+            let options = ReadOptions::new().with_projection(reversed.clone());
+            let projected = assert_read_schema_matches_read(&table, &options).await;
+            let projected: Vec<&str> = projected
+                .fields()
+                .iter()
+                .map(|f| f.name().as_str())
+                .collect();
+            assert_eq!(projected, reversed, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn hudi_table_get_read_schema_without_matching_rows_or_commits() {
+        use futures::StreamExt;
+        let table = Table::new(&SampleTable::V6Nonpartitioned.path_to_cow())
+            .await
+            .unwrap();
+        let options = ReadOptions::new()
+            .with_filters([("id", "=", "-1")])
+            .unwrap()
+            .with_projection(["name", "id"]);
+        assert!(
+            table
+                .read_stream(&options)
+                .await
+                .unwrap()
+                .next()
+                .await
+                .is_none()
+        );
+        let schema = table.get_read_schema(&options).await.unwrap();
+        assert_arrow_field_names_eq!(schema, ["name", "id"]);
+
+        let err = table
+            .get_read_schema(&ReadOptions::new().with_projection(["no_such_column"]))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CoreError::Schema(_)), "{err}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let base_uri = dir.path().join("t").to_str().unwrap().to_string();
+        let created = Table::create(base_uri)
+            .with_table_name("t")
+            .with_record_key_fields(["id"])
+            .create()
+            .await
+            .unwrap();
+        assert!(created.read(&ReadOptions::new()).await.unwrap().is_empty());
+        let schema = created.get_read_schema(&ReadOptions::new()).await.unwrap();
+        assert!(schema.fields().is_empty());
+        let projected = ReadOptions::new().with_projection(["id"]);
+        assert!(created.read(&projected).await.unwrap().is_empty());
+        let schema = created.get_read_schema(&projected).await.unwrap();
+        assert!(schema.fields().is_empty());
+    }
+
+    #[tokio::test]
+    async fn hudi_table_get_read_schema_reports_an_unreadable_commit() {
+        let path = SampleTable::V6Nonpartitioned.path_to_cow_fresh();
+        let latest = std::fs::read_dir(std::path::Path::new(&path).join(".hoodie"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|ext| ext == "commit"))
+            .max()
+            .unwrap();
+        std::fs::write(latest, "{}").unwrap();
+        let table = Table::new(&path).await.unwrap();
+        let err = table
+            .get_read_schema(&ReadOptions::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CoreError::CommitMetadata(_)), "{err}");
     }
 
     #[tokio::test]
@@ -3623,7 +4594,7 @@ mod tests {
     async fn hudi_table_read_snapshot_and_as_of() {
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
         let hudi_table = Table::new(base_url.path()).await.unwrap();
-        let latest_timestamp = hudi_table.timeline.get_latest_commit_timestamp().unwrap();
+        let latest_timestamp = hudi_table.timeline.get_latest_commit_time().unwrap();
 
         let snapshot_batches = hudi_table.read(&ReadOptions::new()).await.unwrap();
         assert!(!snapshot_batches.is_empty());
@@ -3642,7 +4613,7 @@ mod tests {
 
     #[tokio::test]
     async fn empty_hudi_table_read_apis_return_empty() {
-        use futures::StreamExt;
+        use futures::{StreamExt, TryStreamExt};
 
         let base_url = SampleTable::V6Empty.url_to_cow();
         let hudi_table = Table::new(base_url.path()).await.unwrap();
@@ -3662,6 +4633,15 @@ mod tests {
 
         let mut snapshot_stream = hudi_table.read_stream(&ReadOptions::new()).await.unwrap();
         assert!(snapshot_stream.next().await.is_none());
+
+        let file_slices = hudi_table
+            .get_file_slices_stream(&ReadOptions::new())
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert!(file_slices.is_empty());
     }
 
     #[tokio::test]
@@ -3825,6 +4805,152 @@ mod tests {
             .unwrap();
         assert!(!snapshot_slices.is_empty());
         assert!(!incremental_slices.is_empty());
+    }
+
+    #[tokio::test]
+    async fn hudi_table_get_file_slices_stream_matches_eager_snapshot() -> Result<()> {
+        use futures::TryStreamExt;
+
+        let base_url = SampleTable::V6SimplekeygenNonhivestyle.url_to_cow();
+        let hudi_table = Table::new(base_url.path()).await?;
+        let options = ReadOptions::new().with_filters([("byteField", ">=", "20")])?;
+
+        let mut eager = hudi_table.get_file_slices(&options).await?;
+        let mut streamed = hudi_table
+            .get_file_slices_stream(&options)
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?;
+
+        let compare = |left: &FileSlice, right: &FileSlice| {
+            left.partition_path
+                .cmp(&right.partition_path)
+                .then_with(|| left.file_id().cmp(right.file_id()))
+                .then_with(|| left.base_instant_time().cmp(right.base_instant_time()))
+        };
+        eager.sort_by(compare);
+        streamed.sort_by(compare);
+        assert_eq!(streamed, eager);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_file_slices_stream_uses_column_stats_without_per_file_reads() -> Result<()> {
+        use crate::storage::recording::{RequestKind, record_storage_requests};
+        use futures::TryStreamExt;
+
+        let path = SampleTable::V9TxnsSimpleMeta.path_to_cow_fresh();
+        let options = ReadOptions::new().with_filters([("txn_ts", ">=", "1700800000000")])?;
+        let mut eager = Table::new(&path).await?.get_file_slices(&options).await?;
+        let recording = record_storage_requests(std::time::Duration::ZERO, false);
+        let table = Table::new(&path).await?;
+        let mut streamed = table
+            .get_file_slices_stream(&options)
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?;
+        let requests = recording.log.requests();
+        drop(recording);
+        assert!(
+            requests.iter().any(|r| r.kind == RequestKind::Get
+                && r.path.contains("/.hoodie/metadata/column_stats/"))
+        );
+        let data_files: HashSet<_> = requests
+            .iter()
+            .filter(|r| {
+                r.kind == RequestKind::Get
+                    && !r.path.contains("/.hoodie/")
+                    && r.path.ends_with(".parquet")
+            })
+            .map(|r| r.path.as_str())
+            .collect();
+        assert!(data_files.len() <= 1, "{data_files:?}");
+        assert!(!eager.is_empty());
+        eager.sort_by(|a, b| a.file_id().cmp(b.file_id()));
+        streamed.sort_by(|a, b| a.file_id().cmp(b.file_id()));
+        assert_eq!(streamed, eager);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn hudi_table_get_file_slices_stream_matches_eager_metadata_snapshot() -> Result<()> {
+        use futures::TryStreamExt;
+
+        let base_url = SampleTable::V9TxnsSimpleMeta.url_to_cow();
+        let hudi_table = Table::new(base_url.path()).await?;
+        assert!(hudi_table.is_metadata_table_enabled());
+
+        let mut eager = hudi_table.get_file_slices(&ReadOptions::new()).await?;
+        let mut streamed = hudi_table
+            .get_file_slices_stream(&ReadOptions::new())
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?;
+        eager.sort_by(|left, right| {
+            left.partition_path
+                .cmp(&right.partition_path)
+                .then_with(|| left.file_id().cmp(right.file_id()))
+        });
+        streamed.sort_by(|left, right| {
+            left.partition_path
+                .cmp(&right.partition_path)
+                .then_with(|| left.file_id().cmp(right.file_id()))
+        });
+        assert_eq!(streamed, eager);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn hudi_table_get_file_slices_stream_matches_eager_metadata_fallback() -> Result<()> {
+        use futures::TryStreamExt;
+
+        let table_path = SampleTable::V9TxnsSimpleMeta.path_to_cow_fresh();
+        let root = std::path::Path::new(&table_path);
+        std::fs::rename(
+            root.join(".hoodie/metadata"),
+            root.join(".hoodie/metadata-unavailable"),
+        )
+        .unwrap();
+        let table = Table::new(&table_path).await?;
+        assert!(table.is_metadata_table_enabled());
+        assert!(table.get_or_init_metadata_table().await.is_err());
+        let options = ReadOptions::new();
+        let mut eager = table.get_file_slices(&options).await?;
+        let mut streamed = table
+            .get_file_slices_stream(&options)
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?;
+        assert!(!eager.is_empty());
+        let compare = |left: &FileSlice, right: &FileSlice| {
+            left.partition_path
+                .cmp(&right.partition_path)
+                .then_with(|| left.file_id().cmp(right.file_id()))
+        };
+        eager.sort_by(compare);
+        streamed.sort_by(compare);
+        assert_eq!(streamed, eager);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn hudi_table_get_file_slices_stream_matches_eager_incremental() -> Result<()> {
+        use futures::TryStreamExt;
+
+        let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
+        let hudi_table = Table::new(base_url.path()).await?;
+        let options = ReadOptions::new()
+            .with_query_type(QueryType::Incremental)
+            .with_start_timestamp(EARLIEST_START_TIMESTAMP);
+
+        let eager = hudi_table.get_file_slices(&options).await?;
+        let streamed = hudi_table
+            .get_file_slices_stream(&options)
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?;
+        assert_eq!(streamed, eager);
+        Ok(())
     }
 
     #[tokio::test]
@@ -4170,7 +5296,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let latest_ts = table.timeline.get_latest_commit_timestamp().unwrap();
+        let latest_ts = table.timeline.get_latest_commit_time().unwrap();
         assert!(table.get_or_init_estimator(&latest_ts).await.is_none());
     }
 
@@ -4185,7 +5311,7 @@ mod tests {
 
         // A later request should still be able to initialize and cache the estimator,
         // and the subsequent early-timestamp call must hit the same cached instance.
-        let latest_ts = table.timeline.get_latest_commit_timestamp().unwrap();
+        let latest_ts = table.timeline.get_latest_commit_time().unwrap();
         let initialized = table.get_or_init_estimator(&latest_ts).await.unwrap();
         let cached = table.get_or_init_estimator(early_ts).await.unwrap();
         assert!(std::ptr::eq(initialized, cached));
@@ -4242,7 +5368,7 @@ mod tests {
             .await
             .unwrap();
         table.append([batch("a")]).await.unwrap();
-        let latest_ts = table.timeline.get_latest_commit_timestamp().unwrap();
+        let latest_ts = table.timeline.get_latest_commit_time().unwrap();
         assert!(table.get_or_init_estimator(&latest_ts).await.is_some());
         let before = table.timeline.get_latest_commit_metadata().await.unwrap();
 
@@ -4323,7 +5449,7 @@ mod tests {
         other.append([id_value_batch("b")]).await.unwrap();
         table.completed_writes_before_listing = completed_writes();
         table.timeline.reload_completed_commits().await.unwrap();
-        let latest = table.timeline.get_latest_commit_timestamp().unwrap();
+        let latest = table.timeline.get_latest_commit_time().unwrap();
         table.reopen_metadata_table_if_behind();
         assert!(table.opened_metadata_table().is_none());
         assert!(table.write_in_progress());
@@ -4333,7 +5459,7 @@ mod tests {
             mdt.timeline
                 .completed_commits
                 .iter()
-                .any(|instant| instant.timestamp == latest),
+                .any(|instant| instant.requested_time == latest),
             "{latest}"
         );
     }
@@ -4394,7 +5520,7 @@ mod tests {
 
         let mut table = starting.lock().await;
         table.timeline.reload_completed_commits().await.unwrap();
-        let latest = table.timeline.get_latest_commit_timestamp().unwrap();
+        let latest = table.timeline.get_latest_commit_time().unwrap();
         assert!(latest > compaction, "{latest} {compaction}");
         table.reopen_metadata_table_if_behind();
         assert!(table.opened_metadata_table().is_none());
@@ -4472,7 +5598,7 @@ mod tests {
     async fn test_sample_base_file_recorded_size() -> Result<()> {
         let base = SampleTable::V9TxnsNonpartMeta.path_to_cow();
         let table = Table::new(&base).await?;
-        let ts = table.timeline.get_latest_commit_timestamp()?;
+        let ts = table.timeline.get_latest_commit_time()?;
         let (path, size) = table.sample_base_file_path_at_or_before(&ts).await.unwrap();
         let on_disk = std::fs::metadata(std::path::Path::new(&base).join(&path))
             .unwrap()
@@ -4699,6 +5825,7 @@ mod tests {
                     .with_start_timestamp("20260807223520000")
                     .with_end_timestamp("20260807223532000"),
             )
+            .await
             .unwrap();
 
         let start = prepared
@@ -4739,7 +5866,7 @@ mod tests {
             .with_start_timestamp("20260807223520000")
             .with_end_timestamp("20260807223532000");
 
-        let prepared = table.prepare_reader_options(&window).unwrap();
+        let prepared = table.prepare_reader_options(&window).await.unwrap();
         assert_eq!(
             Table::incremental_window_end(&prepared).unwrap(),
             "20260807223532000"
@@ -6707,7 +7834,7 @@ mod tests {
             table: &Table,
             filters: &[Filter],
         ) -> Result<Vec<FileSlice>> {
-            let timestamp = table.timeline.get_latest_commit_timestamp()?;
+            let timestamp = table.timeline.get_latest_commit_time()?;
             let timeline_view = table.timeline.create_view_as_of(&timestamp).await?;
             let partition_schema = table.get_partition_schema().await?;
             let table_schema = table.get_schema_with_meta_fields().await?;
@@ -6733,6 +7860,7 @@ mod tests {
                         column_stats: None,
                     }),
                     None,
+                    false,
                 )
                 .await
         }
@@ -7234,6 +8362,59 @@ mod tests {
                 || p.ends_with(".hoodie/metadata/.hoodie/timeline")),
             "{lookup_lists:?}"
         );
+        Ok(())
+    }
+
+    /// Without the `lance` feature a snapshot read of a Lance table fails naming
+    /// the feature, rather than returning only the slices it could read.
+    #[cfg(not(feature = "lance"))]
+    #[tokio::test]
+    async fn lance_table_snapshot_reads_fail_without_the_lance_feature() -> Result<()> {
+        use futures::StreamExt;
+        use hudi_test::TableFormat;
+
+        let refused = |err: &CoreError| {
+            err.to_string().contains("Unsupported base file format: lance (hudi-core was built without its `lance` feature")
+        };
+        for (sample, format) in [
+            (SampleTable::V9LanceNonpartitioned, TableFormat::Cow),
+            (SampleTable::V9LanceNonhivestyle, TableFormat::MorAvro),
+        ] {
+            // Without the format config each slice's reader resolves from its
+            // extension, so a slice the table layer skipped would read as success.
+            for strip_format in [false, true] {
+                let path = sample.path_fresh(format);
+                if strip_format {
+                    let props = PathBuf::from(&path).join(".hoodie/hoodie.properties");
+                    let text = std::fs::read_to_string(&props).unwrap();
+                    assert!(text.contains("hoodie.table.base.file.format=LANCE"));
+                    let kept: Vec<&str> = text
+                        .lines()
+                        .filter(|line| !line.starts_with("hoodie.table.base.file.format="))
+                        .collect();
+                    std::fs::write(&props, kept.join("\n")).unwrap();
+                }
+                let table = Table::new(&path).await?;
+                let err = table
+                    .read(&ReadOptions::new())
+                    .await
+                    .expect_err("read must not skip an unreadable Lance slice");
+                assert!(refused(&err), "{path} strip={strip_format}: read: {err}");
+
+                let streamed = match table.read_stream(&ReadOptions::new()).await {
+                    Ok(stream) => stream.collect::<Vec<_>>().await,
+                    Err(err) => vec![Err(err)],
+                };
+                assert!(
+                    streamed
+                        .iter()
+                        .any(|item| item.as_ref().is_err_and(&refused)),
+                    "{path} strip={strip_format}: read_stream must fail on an unreadable \
+                     Lance slice, got {} items",
+                    streamed.len()
+                );
+            }
+        }
         Ok(())
     }
 }
