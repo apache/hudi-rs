@@ -16,7 +16,8 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-//! A plain C ABI over hudi-rs, so a JVM or a C++ engine can read a file slice.
+//! A plain C ABI over hudi-rs, so a JVM or a C++ engine can read a file slice
+//! and stage and commit writes.
 //!
 //! The `cpp` crate already exposes the same reads, but `cxx` generates
 //! C++-mangled symbols and `CxxString`/`CxxVector` arguments, which a JVM cannot
@@ -34,18 +35,35 @@
 //!
 //! # Errors and panics
 //!
-//! A failing call returns null and leaves a message retrievable with
-//! [`hudi_ffi_last_error`] until the next call on the same thread. A call that
-//! failed because another writer conflicts with it also leaves a code from
+//! A failing call returns null, or [`HUDI_FFI_ERROR`] (`-1`) when it returns a
+//! status, where success is [`HUDI_FFI_OK`] (`0`). It leaves a message
+//! retrievable with [`hudi_ffi_last_error`] until the next call on the same
+//! thread; the free functions leave that message in place. A call that failed
+//! because another writer conflicts with it also leaves a code from
 //! [`hudi_ffi_last_write_conflict`] saying whether the write's instant is still
-//! the caller's. Panics are caught at every boundary and turned into that same
-//! null-plus-message, because a panic unwinding into the caller aborts the
-//! process.
+//! the caller's. Panics are caught at
+//! every boundary and turned into that same failure plus message, because a
+//! panic unwinding into the caller aborts the process.
+//!
+//! # Runtime
+//!
+//! Calls block the calling thread on one multi-thread Tokio runtime the crate
+//! creates on first use, whose workers also run background tasks between
+//! calls. A failure to create it is returned and retried on the next call. A
+//! Rust caller that links this crate as an rlib must not call it from inside a
+//! Tokio runtime of the same Tokio copy: the call then fails rather than
+//! blocking a runtime thread.
+//!
+//! Once a call has created the runtime, the process must not `fork` and keep
+//! using the library in the child, and the library must not be unloaded
+//! (`dlclose`, or closing the Java arena it was loaded in): the runtime's
+//! threads keep running its code.
 
 use std::cell::{Cell, RefCell};
 use std::ffi::{CStr, CString, c_char, c_int};
 use std::fmt::Display;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::OnceLock;
 
 use arrow::array::RecordBatchIterator;
 use arrow::ffi_stream::FFI_ArrowArrayStream;
@@ -66,6 +84,14 @@ pub const HUDI_FFI_WRITE_CONFLICT_INSTANT_LOST: c_int = 1;
 /// caller rolls the instant back and writes again, or gives up.
 pub const HUDI_FFI_WRITE_CONFLICT_CONFLICTING_WRITE: c_int = 2;
 
+mod write;
+pub use write::*;
+
+/// Returned by a call that reports a status when it succeeds.
+pub const HUDI_FFI_OK: c_int = 0;
+/// Returned by a call that reports a status when it fails; see [`hudi_ffi_last_error`].
+pub const HUDI_FFI_ERROR: c_int = -1;
+
 thread_local! {
     static LAST_ERROR: RefCell<Option<CString>> = const { RefCell::new(None) };
     static LAST_WRITE_CONFLICT: Cell<c_int> = const { Cell::new(HUDI_FFI_NO_WRITE_CONFLICT) };
@@ -75,6 +101,12 @@ thread_local! {
 struct Failure {
     message: String,
     write_conflict: c_int,
+}
+
+impl From<&str> for Failure {
+    fn from(message: &str) -> Self {
+        message.to_string().into()
+    }
 }
 
 impl From<String> for Failure {
@@ -121,17 +153,26 @@ fn set_error(message: impl Into<String>) {
 /// ABI aborts the process, so catching it here is what keeps a Rust bug from
 /// killing the process that called us.
 fn guard<T>(what: &str, body: impl FnOnce() -> Result<*mut T, Failure>) -> *mut T {
+    guard_or(what, std::ptr::null_mut(), body)
+}
+
+/// [`guard`] for a call that reports [`HUDI_FFI_OK`] or [`HUDI_FFI_ERROR`].
+fn guard_status(what: &str, body: impl FnOnce() -> Result<(), Failure>) -> c_int {
+    guard_or(what, HUDI_FFI_ERROR, || body().map(|()| HUDI_FFI_OK))
+}
+
+fn guard_or<R>(what: &str, failed: R, body: impl FnOnce() -> Result<R, Failure>) -> R {
     // The previous call's message dies here, so `hudi_ffi_last_error` means
     // "the last call failed", not "some call once failed" — a binding that
     // checks the message rather than the return value must not see a stale one.
     LAST_ERROR.with(|slot| *slot.borrow_mut() = None);
     LAST_WRITE_CONFLICT.set(HUDI_FFI_NO_WRITE_CONFLICT);
     match catch_unwind(AssertUnwindSafe(body)) {
-        Ok(Ok(ptr)) => ptr,
+        Ok(Ok(value)) => value,
         Ok(Err(failure)) => {
             set_error(format!("{what}: {}", failure.message));
             LAST_WRITE_CONFLICT.set(failure.write_conflict);
-            std::ptr::null_mut()
+            failed
         }
         Err(payload) => {
             let detail = payload
@@ -140,8 +181,41 @@ fn guard<T>(what: &str, body: impl FnOnce() -> Result<*mut T, Failure>) -> *mut 
                 .or_else(|| payload.downcast_ref::<String>().cloned())
                 .unwrap_or_else(|| "non-string panic payload".to_string());
             set_error(format!("{what} panicked: {detail}"));
-            std::ptr::null_mut()
+            failed
         }
+    }
+}
+
+/// The crate's runtime, created on first use. A failed build is not kept, so
+/// the next call tries again.
+fn runtime() -> Result<&'static tokio::runtime::Runtime, String> {
+    static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    if let Some(runtime) = RUNTIME.get() {
+        return Ok(runtime);
+    }
+    let built = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("failed to build a tokio runtime: {e}"))?;
+    // A thread that lost the race drops its runtime and uses the winner's.
+    Ok(RUNTIME.get_or_init(|| built))
+}
+
+/// Run `free`, keeping a panic in a destructor on this side of the ABI.
+///
+/// Unlike [`guard`], this leaves the last error in place unless `free`
+/// panics, so a caller can free a handle before it reads why a call on it
+/// failed.
+fn release(what: &str, free: impl FnOnce()) {
+    if catch_unwind(AssertUnwindSafe(free)).is_err() {
+        set_error(format!("{what} panicked"));
+    }
+}
+
+/// Drop a box this library handed out. Null is ignored.
+unsafe fn release_box<T>(what: &str, ptr: *mut T) {
+    if !ptr.is_null() {
+        release(what, || drop(unsafe { Box::from_raw(ptr) }));
     }
 }
 
@@ -175,26 +249,34 @@ unsafe fn as_strs<'a>(
         .collect()
 }
 
-/// A reader plus the runtime its async calls are driven on.
-///
-/// The runtime is owned here rather than created per read: a current-thread
-/// runtime is cheap to build but the reader holds object-store clients whose
-/// connection pools should outlive one call.
-pub struct HudiFfiReader {
-    inner: FileGroupReader,
-    runtime: tokio::runtime::Runtime,
+/// Borrow `count` key-value pairs from parallel arrays named `{name}_keys`
+/// and `{name}_values`.
+unsafe fn as_pairs<'a>(
+    keys: *const *const c_char,
+    values: *const *const c_char,
+    count: usize,
+    name: &str,
+) -> Result<Vec<(&'a str, &'a str)>, String> {
+    let keys = unsafe { as_strs(keys, count, &format!("{name}_keys")) }?;
+    let values = unsafe { as_strs(values, count, &format!("{name}_values")) }?;
+    Ok(keys.into_iter().zip(values).collect())
 }
 
-/// A table handle, for the metadata read.
+/// A file group reader. It holds object-store clients whose connection pools
+/// outlive one read.
+pub struct HudiFfiReader {
+    inner: FileGroupReader,
+}
+
+/// A table handle, for the metadata read and the commit API.
 ///
 /// Separate from [`HudiFfiReader`] because the two wrap different things: a file
 /// group reader is handed a slice, while a metadata read resolves its own.
 pub struct HudiFfiTable {
     inner: Table,
-    runtime: tokio::runtime::Runtime,
 }
 
-/// Open the table at `base_uri` for a metadata read.
+/// Open the table at `base_uri` for a metadata read or for commits.
 ///
 /// # Safety
 /// Pointers must be null-terminated C strings valid for the call, and the two
@@ -208,18 +290,12 @@ pub unsafe extern "C" fn hudi_ffi_table_open(
 ) -> *mut HudiFfiTable {
     guard("hudi_ffi_table_open", || {
         let base_uri = unsafe { as_str(base_uri, "base_uri") }?;
-        let keys = unsafe { as_strs(option_keys, option_count, "option_keys") }?;
-        let values = unsafe { as_strs(option_values, option_count, "option_values") }?;
-        let options: Vec<(&str, &str)> = keys.into_iter().zip(values).collect();
+        let options = unsafe { as_pairs(option_keys, option_values, option_count, "option") }?;
 
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|e| format!("failed to build a tokio runtime: {e}"))?;
-        let inner = runtime
+        let inner = runtime()?
             .block_on(Table::new_with_options(base_uri, options))
             .map_err(|e| Failure::core(format_args!("failed to open {base_uri}"), e))?;
-        Ok(Box::into_raw(Box::new(HudiFfiTable { inner, runtime })))
+        Ok(Box::into_raw(Box::new(HudiFfiTable { inner })))
     })
 }
 
@@ -246,8 +322,7 @@ pub unsafe extern "C" fn hudi_ffi_read_metadata_files_partition(
         let table = unsafe { &*table };
         let keys = unsafe { as_strs(keys, key_count, "keys") }?;
 
-        let batch = table
-            .runtime
+        let batch = runtime()?
             .block_on(table.inner.read_metadata_table_files_partition_arrow(&keys))
             .map_err(|e| Failure::core("failed to read the metadata table", e))?;
 
@@ -265,9 +340,7 @@ pub unsafe extern "C" fn hudi_ffi_read_metadata_files_partition(
 /// `table` must come from [`hudi_ffi_table_open`] and be released once only.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hudi_ffi_free_table(table: *mut HudiFfiTable) {
-    if !table.is_null() {
-        drop(unsafe { Box::from_raw(table) });
-    }
+    unsafe { release_box("hudi_ffi_free_table", table) }
 }
 
 /// Open a reader for the table at `base_uri`.
@@ -287,25 +360,20 @@ pub unsafe extern "C" fn hudi_ffi_reader_open(
 ) -> *mut HudiFfiReader {
     guard("hudi_ffi_reader_open", || {
         let base_uri = unsafe { as_str(base_uri, "base_uri") }?;
-        let keys = unsafe { as_strs(option_keys, option_count, "option_keys") }?;
-        let values = unsafe { as_strs(option_values, option_count, "option_values") }?;
-        let options: Vec<(&str, &str)> = keys.into_iter().zip(values).collect();
+        let options = unsafe { as_pairs(option_keys, option_values, option_count, "option") }?;
 
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|e| format!("failed to build a tokio runtime: {e}"))?;
-        let inner = runtime
+        let inner = runtime()?
             .block_on(FileGroupReader::new_with_options(base_uri, options))
             .map_err(|e| Failure::core(format_args!("failed to open {base_uri}"), e))?;
-        Ok(Box::into_raw(Box::new(HudiFfiReader { inner, runtime })))
+        Ok(Box::into_raw(Box::new(HudiFfiReader { inner })))
     })
 }
 
 /// Read one file slice, named by its base file and log files, into a stream.
 ///
 /// `log_file_paths` may be null when `log_file_count` is zero, which reads a
-/// base file on its own. Returns null on failure.
+/// base file on its own. Returns null on failure. Reads on one reader may
+/// run concurrently, and the stream stays readable after the reader is freed.
 ///
 /// # Safety
 /// `reader` must come from [`hudi_ffi_reader_open`] and not yet be freed. The
@@ -326,8 +394,7 @@ pub unsafe extern "C" fn hudi_ffi_read_slice(
         let base_file_path = unsafe { as_str(base_file_path, "base_file_path") }?;
         let logs = unsafe { as_strs(log_file_paths, log_file_count, "log_file_paths") }?;
 
-        let batch = reader
-            .runtime
+        let batch = runtime()?
             .block_on(reader.inner.read_file_slice_from_paths(
                 base_file_path,
                 logs,
@@ -354,9 +421,7 @@ pub unsafe extern "C" fn hudi_ffi_read_slice(
 /// `reader` must come from [`hudi_ffi_reader_open`] and be released once only.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hudi_ffi_free_reader(reader: *mut HudiFfiReader) {
-    if !reader.is_null() {
-        drop(unsafe { Box::from_raw(reader) });
-    }
+    unsafe { release_box("hudi_ffi_free_reader", reader) }
 }
 
 /// Release a stream. Null is accepted and ignored.
@@ -365,9 +430,7 @@ pub unsafe extern "C" fn hudi_ffi_free_reader(reader: *mut HudiFfiReader) {
 /// `stream` must come from [`hudi_ffi_read_slice`] and be released once only.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hudi_ffi_free_stream(stream: *mut FFI_ArrowArrayStream) {
-    if !stream.is_null() {
-        drop(unsafe { Box::from_raw(stream) });
-    }
+    unsafe { release_box("hudi_ffi_free_stream", stream) }
 }
 
 /// The last error on this thread, or null if the last call succeeded.
