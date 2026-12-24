@@ -1548,7 +1548,7 @@ impl Table {
     /// Every file group of the latest snapshot, sorted by partition path and
     /// file id, with all the file slices it retains, oldest first: the whole
     /// table, or the partition at `partition_path` (empty for a table with no
-    /// partitions).
+    /// partitions), with any leading or trailing `/` ignored.
     ///
     /// Each slice holds its base file and log files. Listing uses the
     /// metadata table when it is enabled and readable as of the snapshot, and
@@ -1571,14 +1571,17 @@ impl Table {
     /// include the file group.
     ///
     /// It fails when a pending plan cannot be read, or when one file group is
-    /// in two pending compaction plans or two pending clustering plans, which
-    /// Java's file system view refuses too.
+    /// in two pending clustering plans, or in two pending compaction plans
+    /// with different operations for it, which Java's file system view refuses
+    /// too. Of two identical compaction operations, the later plan's instant is kept.
     ///
     /// Besides the listing, when an instant is pending this lists the active
     /// timeline once and reads the plan of each pending compaction and
     /// clustering. It reads the metadata of each completed replace commit
     /// twice, once for the timeline view and once for the flags.
     pub async fn get_file_groups(&self, partition_path: Option<&str>) -> Result<Vec<FileGroup>> {
+        // The listing and the flag lookups key on the partition path as stored.
+        let partition_path = partition_path.map(|path| path.trim_matches('/'));
         let Some(timestamp) = self.timeline.get_latest_commit_time_as_option() else {
             return Ok(Vec::new());
         };
@@ -1595,6 +1598,7 @@ impl Table {
                 partition_path,
                 &timeline_view,
                 files_partition_records.as_ref(),
+                &compactions,
             )
             .await?;
         for file_group in &mut file_groups {
@@ -1602,10 +1606,6 @@ impl Table {
                 file_group.partition_path.clone(),
                 file_group.file_id.clone(),
             );
-            if let Some(instant) = compactions.get(&key) {
-                file_group.add_pending_compaction_slice(instant);
-                file_group.pending_compaction_instant = Some(instant.clone());
-            }
             file_group.pending_clustering_instant = clusterings.get(&key).cloned();
             file_group.replaced_instant = replaced.get(&key).cloned();
         }

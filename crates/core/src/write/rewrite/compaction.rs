@@ -1596,6 +1596,133 @@ mod tests {
         (delta_commit, delta_commit_completion, moved)
     }
 
+    /// While the compaction is still pending, the log of an archived delta
+    /// commit requested before it and completed after it belongs to the
+    /// pending compaction's slice of every retained slice of its file group,
+    /// as in Java's file system view, which reads the archived completion
+    /// time.
+    #[tokio::test]
+    async fn test_log_of_archived_delta_commit_completed_after_pending_compaction_joins_its_slice()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let (delta_commit, _, compaction) =
+            table_with_archived_delta_commit_completed_after_compaction(dir.path()).await;
+        // Back to only scheduled: the plan stays, its commit, inflight file
+        // and base file go.
+        let timeline = dir.path().join(".hoodie/timeline");
+        for name in timeline_files(dir.path()) {
+            if name.starts_with(&compaction) && !name.ends_with(".compaction.requested") {
+                std::fs::remove_file(timeline.join(name)).unwrap();
+            }
+        }
+        for entry in std::fs::read_dir(dir.path().join("city=sf")).unwrap() {
+            let path = entry.unwrap().path();
+            if path
+                .to_string_lossy()
+                .ends_with(&format!("_{compaction}.parquet"))
+            {
+                std::fs::remove_file(path).unwrap();
+            }
+        }
+
+        let table = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+        let sf = latest_slices(&table)
+            .await
+            .into_iter()
+            .find(|slice| slice.partition_path == "city=sf")
+            .unwrap();
+        let file_group = table
+            .get_file_group("city=sf", sf.file_id())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            file_group.pending_compaction_instant.as_deref(),
+            Some(compaction.as_str())
+        );
+        let slices: Vec<(String, bool, Vec<String>)> = file_group
+            .file_slices
+            .into_values()
+            .map(|slice| {
+                let logs = slice.log_files.iter().map(|l| l.delta_commit_time.clone());
+                (
+                    slice.base_instant_time().to_string(),
+                    slice.base_file.is_some(),
+                    logs.collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            slices.last(),
+            Some(&(compaction.clone(), false, vec![delta_commit.clone()])),
+            "{slices:?}"
+        );
+        assert!(
+            slices[..slices.len() - 1]
+                .iter()
+                .all(|(_, _, logs)| !logs.contains(&delta_commit)),
+            "{slices:?}"
+        );
+    }
+
+    /// With a compaction pending after the completed one, the log of an
+    /// archived delta commit the completed compaction's plan does not list
+    /// stays in that compaction's slice when the LSM history does not hold its
+    /// completion time.
+    #[tokio::test]
+    async fn test_log_of_archived_delta_commit_stays_in_the_slice_its_plan_proved() {
+        let dir = tempfile::tempdir().unwrap();
+        let (delta_commit, _, compaction) =
+            table_with_archived_delta_commit_completed_after_compaction(dir.path()).await;
+        let timeline = dir.path().join(".hoodie/timeline");
+        let latest = timeline_files(dir.path()).last().unwrap()[..17].to_string();
+        let pending = plus_millis(&latest, 1);
+        let mut plan = CompactionPlan::from_avro_bytes(
+            &std::fs::read(timeline.join(format!("{compaction}.compaction.requested"))).unwrap(),
+        )
+        .unwrap();
+        for operation in plan.operations.iter_mut().flatten() {
+            operation.base_instant_time = Some(compaction.clone());
+            operation.delta_file_paths = Some(Vec::new());
+        }
+        std::fs::write(
+            timeline.join(format!("{pending}.compaction.requested")),
+            plan.to_avro_bytes().unwrap(),
+        )
+        .unwrap();
+        std::fs::remove_dir_all(timeline.join("history")).unwrap();
+
+        let table = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+        let file_group = table
+            .get_file_groups(Some("city=sf"))
+            .await
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        assert_eq!(file_group.pending_compaction_instant, Some(pending.clone()));
+        let slices: Vec<(String, Vec<String>)> = file_group
+            .file_slices
+            .into_values()
+            .map(|slice| {
+                let logs = slice.log_files.iter().map(|l| l.delta_commit_time.clone());
+                (slice.base_instant_time().to_string(), logs.collect())
+            })
+            .collect();
+        let at = |instant: &str| {
+            slices
+                .iter()
+                .find(|(base, _)| base == instant)
+                .map(|(_, logs)| logs.clone())
+        };
+        assert_eq!(
+            at(&compaction),
+            Some(vec![delta_commit.clone()]),
+            "{slices:?}"
+        );
+        assert_eq!(at(&pending), Some(vec![]), "{slices:?}");
+    }
+
     /// The log of an archived delta commit that completed after a compaction
     /// of its file group belongs to the compaction's slice, so reads return
     /// its rows from then on. The compaction's plan, which does not list it,

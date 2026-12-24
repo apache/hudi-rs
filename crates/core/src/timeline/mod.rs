@@ -353,7 +353,7 @@ impl Timeline {
     pub(crate) async fn pending_table_service_file_groups(
         &self,
     ) -> Result<(PendingFileGroups, PendingFileGroups)> {
-        use crate::metadata::compaction::CompactionPlan;
+        use crate::metadata::compaction::{CompactionOperation, CompactionPlan};
         use crate::metadata::replace_commit::HoodieRequestedReplaceMetadata;
         use crate::storage::util::join_path_segments;
         use crate::util::concurrency::{TIMELINE_READ_CONCURRENCY, bounded_in_order};
@@ -377,7 +377,11 @@ impl Timeline {
                             .unwrap_or_default()
                             .into_iter()
                             .filter_map(|op| {
-                                Some((op.partition_path.unwrap_or_default(), op.file_id?))
+                                let file_group = (
+                                    op.partition_path.clone().unwrap_or_default(),
+                                    op.file_id.clone()?,
+                                );
+                                Some((file_group, Some(op)))
                             })
                             .collect::<Vec<_>>(),
                     )
@@ -414,30 +418,44 @@ impl Timeline {
                     HoodieRequestedReplaceMetadata::from_avro_bytes(&bytes).map_err(|e| {
                         CoreError::Timeline(format!("Failed to read clustering plan {path}: {e}"))
                     })?;
-                Ok(requested.clustering_file_groups())
+                Ok(requested
+                    .clustering_file_groups()
+                    .into_iter()
+                    .map(|file_group| (file_group, None))
+                    .collect())
             },
         )
         .await?;
 
-        // Java refuses a file group that two pending plans of one kind name
-        // (`CompactionUtils.getAllPendingCompactionOperations`,
-        // `ClusteringUtils.getAllFileGroupsInPendingClusteringPlans`).
-        let by_file_group = |kind: &str,
-                             instants: Vec<&String>,
-                             plans: Vec<Vec<(String, String)>>| {
-            let mut pending = PendingFileGroups::new();
+        // Java refuses a file group that two pending clustering plans name
+        // (`ClusteringUtils.getAllFileGroupsInPendingClusteringPlans`), and
+        // two pending compaction plans with different operations for it,
+        // keeping the later of two identical ones
+        // (`CompactionUtils.getAllPendingCompactionOperationsInPendingCompactionPlans`).
+        // A clustering's file groups carry no operation.
+        type PlannedFileGroups = Vec<((String, String), Option<CompactionOperation>)>;
+        let by_file_group = |kind: &str, instants: Vec<&String>, plans: Vec<PlannedFileGroups>| {
+            let mut pending: std::collections::HashMap<
+                (String, String),
+                (String, Option<CompactionOperation>),
+            > = std::collections::HashMap::new();
             for (instant, file_groups) in instants.into_iter().zip(plans) {
-                for file_group in file_groups {
-                    if let Some(other) = pending.get(&file_group) {
+                for (file_group, operation) in file_groups {
+                    if let Some((other, other_operation)) = pending.get(&file_group)
+                        && (operation.is_none() || operation != *other_operation)
+                    {
                         return Err(CoreError::Timeline(format!(
                             "File group {}/{} is in two pending {kind} plans, {other} and {instant}",
                             file_group.0, file_group.1
                         )));
                     }
-                    pending.insert(file_group, instant.clone());
+                    pending.insert(file_group, (instant.clone(), operation));
                 }
             }
-            Ok(pending)
+            Ok(pending
+                .into_iter()
+                .map(|(file_group, (instant, _))| (file_group, instant))
+                .collect::<PendingFileGroups>())
         };
         Ok((
             by_file_group("compaction", compactions, compaction_plans)?,

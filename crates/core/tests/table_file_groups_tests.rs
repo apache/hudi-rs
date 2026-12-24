@@ -23,6 +23,7 @@
 
 use hudi_core::error::Result;
 use hudi_core::file_group::FileGroup;
+use hudi_core::metadata::compaction::CompactionPlan;
 use hudi_core::table::{ReadOptions, Table};
 use hudi_test::{QuickstartTripsTable, SampleTable, TableFormat};
 use std::path::Path;
@@ -383,6 +384,43 @@ async fn test_get_file_groups_of_a_partition_and_one_file_group() -> Result<()> 
     Ok(())
 }
 
+/// A partition path with a leading or trailing `/` lists the same file
+/// groups, with the same slices and flags, through the metadata table and
+/// through storage.
+#[tokio::test]
+async fn test_get_file_groups_ignores_slashes_around_a_partition_path() -> Result<()> {
+    let path = v9_txns_simple_meta_without("20260307162618152_20260307162619230.commit");
+    for metadata_table in [true, false] {
+        let table = open(&path, metadata_table).await?;
+        let expected = table.get_file_groups(Some("region=apac")).await?;
+        let expected_flags = format!("{:?}", flags(&expected));
+        assert!(
+            expected_flags.contains("Some(\"20260307162618152\")")
+                && expected_flags.contains("Some(\"20260307162619269\")"),
+            "a pending compaction and a replaced file group: {expected_flags}"
+        );
+        for partition_path in ["region=apac/", "/region=apac"] {
+            let file_groups = table.get_file_groups(Some(partition_path)).await?;
+            assert_eq!(
+                listing(&file_groups),
+                listing(&expected),
+                "{partition_path}"
+            );
+            assert_eq!(
+                format!("{:?}", flags(&file_groups)),
+                expected_flags,
+                "{partition_path} metadata table {metadata_table}"
+            );
+        }
+        let id = &expected[0].file_id;
+        assert_eq!(
+            listing(&[table.get_file_group("region=apac/", id).await?.unwrap()]),
+            listing(&expected[..1])
+        );
+    }
+    Ok(())
+}
+
 /// A non-partitioned table's only partition is the empty path, through the
 /// metadata table and through storage.
 #[tokio::test]
@@ -473,15 +511,61 @@ async fn test_get_file_groups_flags_the_later_of_two_replace_commits() -> Result
     Ok(())
 }
 
-/// A file group two pending compaction plans name is refused, as Java's file
-/// system view refuses it.
+/// Of two pending compaction plans with the same operation for a file group,
+/// the later is kept; two with different operations are refused, as are two
+/// pending clustering plans naming it, identical or not. Java's file system
+/// view does all three.
 #[tokio::test]
-async fn test_get_file_groups_refuses_a_file_group_in_two_pending_compactions() -> Result<()> {
-    let path = v9_txns_simple_meta_without("20260307162618152_20260307162619230.commit");
+async fn test_get_file_groups_of_a_file_group_in_two_pending_plans() -> Result<()> {
+    const PLAN: &str = "20260307162618152.compaction.requested";
+    const LATER: &str = "20260307162618153";
+    for identical in [true, false] {
+        let path = v9_txns_simple_meta_without("20260307162618152_20260307162619230.commit");
+        let timeline = Path::new(&path).join(".hoodie/timeline");
+        let mut plan =
+            CompactionPlan::from_avro_bytes(&std::fs::read(timeline.join(PLAN)).unwrap())?;
+        if !identical {
+            let operation = &mut plan.operations.as_mut().unwrap()[0];
+            operation.delta_file_paths = Some(Vec::new());
+        }
+        std::fs::write(
+            timeline.join(format!("{LATER}.compaction.requested")),
+            plan.to_avro_bytes()?,
+        )
+        .unwrap();
+        let file_groups = Table::new(&path).await?.get_file_groups(None).await;
+        if identical {
+            let flagged: Vec<(String, Vec<String>)> = file_groups?
+                .iter()
+                .filter(|fg| fg.pending_compaction_instant.is_some())
+                .map(|fg| {
+                    assert_eq!(fg.pending_compaction_instant.as_deref(), Some(LATER));
+                    (
+                        fg.file_id.clone(),
+                        slices(fg).into_iter().map(|s| s.0).collect(),
+                    )
+                })
+                .collect();
+            assert_eq!(flagged.len(), 2, "{flagged:?}");
+            for (file_id, instants) in flagged {
+                assert_eq!(instants, ["20260307162557587", LATER], "{file_id}");
+            }
+        } else {
+            let error = file_groups.unwrap_err().to_string();
+            assert!(
+                error.contains(&format!(
+                    "two pending compaction plans, 20260307162618152 and {LATER}"
+                )),
+                "{error}"
+            );
+        }
+    }
+
+    let path = v9_txns_simple_meta_without("20260307162619269_20260307162620442.replacecommit");
     let timeline = Path::new(&path).join(".hoodie/timeline");
     std::fs::copy(
-        timeline.join("20260307162618152.compaction.requested"),
-        timeline.join("20260307162618153.compaction.requested"),
+        timeline.join("20260307162619269.clustering.requested"),
+        timeline.join("20260307162619270.clustering.requested"),
     )
     .unwrap();
     let error = Table::new(&path)
@@ -491,7 +575,7 @@ async fn test_get_file_groups_refuses_a_file_group_in_two_pending_compactions() 
         .unwrap_err()
         .to_string();
     assert!(
-        error.contains("two pending compaction plans, 20260307162618152 and 20260307162618153"),
+        error.contains("two pending clustering plans, 20260307162619269 and 20260307162619270"),
         "{error}"
     );
     Ok(())

@@ -190,7 +190,10 @@ impl TimelineView {
     /// archived ones from the LSM history (`CompletionTimeQueryViewV2`).
     ///
     /// Only a log file with no completion time, below the archival boundary,
-    /// and followed by a slice with a base file can move. The plans of the
+    /// and followed by a slice with a base file or at a pending compaction
+    /// ([`FileGroup::pending_compaction_instant`]) can move. A pending
+    /// compaction's plan does not decide: the history does, falling back to
+    /// the slice the plans before it proved, if any. The plans of the
     /// compactions after it decide first, read in order until one does
     /// ([`slice_by_compaction_plans`]). The LSM history is read only for the
     /// completion times of the log files the plans cannot place, and only the
@@ -217,7 +220,7 @@ impl TimelineView {
         let is_active_compaction = |instant: &str| reader.is_active_compaction(instant);
         let mut plans: HashMap<PlanKey, PlanEntry> = HashMap::new();
         let mut moves: Vec<(usize, LogFile, String)> = Vec::new();
-        let mut undecided: Vec<(usize, LogFile)> = Vec::new();
+        let mut undecided: Vec<(usize, LogFile, Option<String>)> = Vec::new();
         loop {
             let mut needed = BTreeSet::new();
             for fg in &file_groups {
@@ -240,7 +243,10 @@ impl TimelineView {
                     PlanVerdict::Slice(Some(slice)) => moves.push((index, log_file.clone(), slice)),
                     PlanVerdict::Slice(None) => {}
                     PlanVerdict::History | PlanVerdict::Read(_) => {
-                        undecided.push((index, log_file.clone()))
+                        undecided.push((index, log_file.clone(), None))
+                    }
+                    PlanVerdict::HistoryOr(slice) => {
+                        undecided.push((index, log_file.clone(), Some(slice)))
                     }
                 }
             }
@@ -248,16 +254,17 @@ impl TimelineView {
         if !undecided.is_empty() {
             let requested: BTreeSet<String> = undecided
                 .iter()
-                .map(|(_, log_file)| log_file.delta_commit_time.clone())
+                .map(|(_, log_file, _)| log_file.delta_commit_time.clone())
                 .collect();
             let archived = reader.archived_completion_times(&requested).await?;
-            for (index, log_file) in undecided {
+            for (index, log_file, proved) in undecided {
                 if let Some(slice) = archived
                     .get(&log_file.delta_commit_time)
                     .and_then(Option::as_deref)
                     .and_then(|completion| file_groups[index].slice_starting_by(completion))
+                    .map(str::to_string)
+                    .or(proved)
                 {
-                    let slice = slice.to_string();
                     moves.push((index, log_file, slice));
                 }
             }

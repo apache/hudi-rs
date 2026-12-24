@@ -51,6 +51,7 @@ use std::str::FromStr;
 /// The [FileSlice]s are keyed by `commit_time` (request/base instant time).
 /// This is consistent for both v6 and v8+ tables.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct FileGroup {
     pub file_id: String,
     pub partition_path: String,
@@ -123,6 +124,8 @@ impl FileGroup {
     /// Merge another file group into this one.
     ///
     /// The file slices are merged by their keys (commit_time / base instant time).
+    /// A pending or replaced flag this file group does not carry is taken from
+    /// `other`.
     pub fn merge(&mut self, other: &FileGroup) -> Result<()> {
         if self != other {
             return Err(CoreError::FileGroup(format!(
@@ -136,6 +139,21 @@ impl FileGroup {
             } else {
                 self.file_slices
                     .insert(key.clone(), other_file_slice.clone());
+            }
+        }
+        for (flag, other_flag) in [
+            (
+                &mut self.pending_compaction_instant,
+                &other.pending_compaction_instant,
+            ),
+            (
+                &mut self.pending_clustering_instant,
+                &other.pending_clustering_instant,
+            ),
+            (&mut self.replaced_instant, &other.replaced_instant),
+        ] {
+            if flag.is_none() {
+                flag.clone_from(other_flag);
             }
         }
 
@@ -358,15 +376,19 @@ impl FileGroup {
             })
     }
 
-    /// The instants of the slices with a base file that start after `instant`,
-    /// in order.
+    /// The instants of the slices that start after `instant` with a base file,
+    /// or at the pending compaction, whose base file is not written yet, in
+    /// order.
     pub(crate) fn base_instants_after<'a>(
         &'a self,
         instant: &str,
     ) -> impl Iterator<Item = &'a str> + 'a {
         self.file_slices
             .range::<str, _>((Bound::Excluded(instant), Bound::Unbounded))
-            .filter(|(_, file_slice)| file_slice.base_file.is_some())
+            .filter(|(instant, file_slice)| {
+                file_slice.base_file.is_some()
+                    || self.pending_compaction_instant.as_ref() == Some(*instant)
+            })
             .map(|(instant, _)| instant.as_str())
     }
 
@@ -411,10 +433,12 @@ impl FileGroup {
     ///
     /// The log files of the slice before it that a slice at `instant` would
     /// have taken move into it: those completed at or after `instant`, or,
-    /// without a completion time, named at or after it. A log file with no
-    /// completion time that an earlier placement moved past its own instant
-    /// stays where it is.
+    /// without a completion time, named at or after it. It sets
+    /// [`Self::pending_compaction_instant`], which makes the slice a boundary
+    /// for the log files of archived delta commits that placing them by
+    /// completion time moves afterwards.
     pub(crate) fn add_pending_compaction_slice(&mut self, instant: &str) {
+        self.pending_compaction_instant = Some(instant.to_string());
         if self.file_slices.contains_key(instant) {
             return;
         }
@@ -1094,11 +1118,22 @@ mod tests {
         let base2 = create_base_file_with_completion("file-id-0", "20240101130000000", None);
         fg2.add_base_file(base2).unwrap();
 
+        fg1.replaced_instant = Some("20240101140000000".to_string());
+        fg2.replaced_instant = Some("20240101150000000".to_string());
+        fg2.pending_compaction_instant = Some("20240101160000000".to_string());
+
         // Merge should add the new slice from fg2 into fg1
         fg1.merge(&fg2).unwrap();
         assert_eq!(fg1.file_slices.len(), 2);
         assert!(fg1.file_slices.contains_key("20240101120000000"));
         assert!(fg1.file_slices.contains_key("20240101130000000"));
+        // A flag only fg2 carries is kept; fg1's own wins.
+        assert_eq!(
+            fg1.pending_compaction_instant.as_deref(),
+            Some("20240101160000000")
+        );
+        assert_eq!(fg1.pending_clustering_instant, None);
+        assert_eq!(fg1.replaced_instant.as_deref(), Some("20240101140000000"));
     }
 
     #[test]

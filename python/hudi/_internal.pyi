@@ -700,7 +700,7 @@ class HudiTable:
         """
         Get every file group of the latest snapshot with all the file slices it retains, for
         the whole table or for the partition at ``partition_path`` (``""`` for a table with no
-        partitions), sorted by partition path and file id.
+        partitions, any leading or trailing ``/`` ignored), sorted by partition path and file id.
 
         Listing uses the metadata table when it is enabled, and storage otherwise, as
         :meth:`get_file_slices` does. Only files of committed instants are listed. A file group a

@@ -40,6 +40,7 @@ use crate::table::Table;
 use crate::table::file_pruner::FilePruner;
 use crate::table::listing::FileLister;
 use crate::table::partition::PartitionPruner;
+use crate::timeline::PendingFileGroups;
 use crate::timeline::view::TimelineView;
 use crate::write::metadata::ColumnStatsSource;
 use futures::TryStreamExt;
@@ -622,12 +623,16 @@ impl FileSystemView {
     /// in the partition at `partition_path` or in every partition: from
     /// `files_partition_records`, which hold only the partitions asked for, or
     /// else listed from storage. The file groups the view excludes, such as
-    /// those a replace commit replaced, are kept.
+    /// those a replace commit replaced, are kept. A file group in
+    /// `pending_compactions` gets a slice at the compaction's instant before
+    /// the log files of archived delta commits are placed, so one that
+    /// completed after the compaction was scheduled lands in it.
     pub(crate) async fn get_file_groups(
         &self,
         partition_path: Option<&str>,
         timeline_view: &TimelineView,
         files_partition_records: Option<&HashMap<String, FilesPartitionRecord>>,
+        pending_compactions: &PendingFileGroups,
     ) -> Result<Vec<FileGroup>> {
         let mut file_groups: Vec<FileGroup> = match files_partition_records {
             Some(records) => file_groups_from_files_partition_records(
@@ -660,6 +665,15 @@ impl FileSystemView {
                 }
             }
         };
+        for file_group in &mut file_groups {
+            let key = (
+                file_group.partition_path.clone(),
+                file_group.file_id.clone(),
+            );
+            if let Some(instant) = pending_compactions.get(&key) {
+                file_group.add_pending_compaction_slice(instant);
+            }
+        }
         timeline_view
             .place_archived_log_files(file_groups.iter_mut())
             .await?;
