@@ -369,7 +369,7 @@ pub(super) async fn mor_upsert_batches(
             path: Some(log_file),
             base_file: Some(String::new()),
             log_files: Some(vec![log_name]),
-            num_writes: Some(moved.len() as i64),
+            num_writes: Some(0),
             num_deletes: Some(moved.len() as i64),
             total_write_bytes: Some(size),
             file_size_in_bytes: Some(size),
@@ -446,7 +446,7 @@ pub(super) async fn mor_upsert_batches(
         base_basename: String,
         base_instant: String,
         update_count: usize,
-        in_place_delete_count: usize,
+        delete_marker_count: usize,
         prepared: Vec<RecordBatch>,
     }
     let mut log_plans: Vec<LogTaskPlan> = Vec::new();
@@ -473,11 +473,9 @@ pub(super) async fn mor_upsert_batches(
             .iter()
             .map(|row| &tagged_keys[*row as usize])
             .collect();
-        let in_place_delete_count = update_rows
+        let delete_marker_count = update_rows
             .iter()
-            .filter(|row| {
-                winning_in_place_delete_keys.contains(&tagged_keys[**row as usize].record_key)
-            })
+            .filter(|row| delete_markers[**row as usize])
             .count();
         // Java's append handle stamps log records with the file group id.
         let prepared = vec![prepare_batch_for_write_with_keys(
@@ -495,7 +493,7 @@ pub(super) async fn mor_upsert_batches(
             base_basename,
             base_instant,
             update_count: update_rows.len(),
-            in_place_delete_count,
+            delete_marker_count,
             prepared,
         });
     }
@@ -637,10 +635,10 @@ pub(super) async fn mor_upsert_batches(
                     prev_commit: Some(plan.base_instant.clone()),
                     num_writes: Some(total),
                     num_update_writes: Some(
-                        (plan.update_count as i64 - plan.in_place_delete_count as i64).max(0),
+                        (plan.update_count as i64 - plan.delete_marker_count as i64).max(0),
                     ),
                     num_inserts: Some(0),
-                    num_deletes: Some(plan.in_place_delete_count as i64),
+                    num_deletes: Some(plan.delete_marker_count as i64),
                     total_write_bytes: Some(output.size),
                     file_size_in_bytes: Some(output.size),
                     total_log_records: Some(total),

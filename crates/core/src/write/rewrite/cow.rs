@@ -630,17 +630,6 @@ impl MergePlan {
                         }
                     }
                 }
-                // Event-time merging can keep the stored row while rejecting
-                // an incoming delete marker. Java counts that stale marker as
-                // an update of the stored row.
-                for (row, marker) in markers.iter().enumerate() {
-                    if *marker
-                        && matched_keys.contains(incoming_keys.value(row))
-                        && !kept_incoming.contains(&(row as u32))
-                    {
-                        matched += 1;
-                    }
-                }
                 // Stored rows the upsert keeps, then the rows it writes.
                 let (stored, written) = if let Some(columns) = partial_columns {
                     let combined = if old.num_rows() == 0 {
@@ -742,11 +731,7 @@ impl MergePlan {
                             .is_some_and(|partitions| partitions.contains(partition));
                     if doomed {
                         if evictions.get(key) == Some(&EvictionKind::DeleteMarker) {
-                            if evict_only {
-                                evicted_marker_deletes += 1;
-                            } else {
-                                marker_deletes += 1;
-                            }
+                            evicted_marker_deletes += 1;
                         }
                         if evict_only {
                             evicted_deletes += 1;

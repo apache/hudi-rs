@@ -469,9 +469,7 @@ pub async fn upsert_batches(
                 Some(location.file_id.clone())
             }
             Some(location) => {
-                if !delete_markers[index] {
-                    updates += 1;
-                }
+                updates += 1;
                 evictions_by_group
                     .entry(location.file_id.clone())
                     .or_default()

@@ -4062,7 +4062,7 @@ async fn test_upsert_hoodie_is_deleted_removes_row_and_index_entry() {
             );
             assert_eq!(
                 sf_stats[0]["numUpdateWrites"].as_i64(),
-                Some(1),
+                Some(0),
                 "{table_type:?}"
             );
         } else {
@@ -4077,13 +4077,13 @@ async fn test_upsert_hoodie_is_deleted_removes_row_and_index_entry() {
                     .unwrap_or_else(|| panic!("missing MOR log {version}: {sf_stats:?}"));
                 assert_eq!(
                     stat["numDeletes"].as_i64(),
-                    Some(1),
+                    Some(if version == 2 { 2 } else { 1 }),
                     "{table_type:?}, log {version}"
                 );
                 if version == 2 {
                     assert_eq!(
                         stat["numUpdateWrites"].as_i64(),
-                        Some(1),
+                        Some(0),
                         "{table_type:?}, log {version}"
                     );
                 }
@@ -4181,6 +4181,7 @@ async fn test_upsert_moved_delete_marker_counts_old_group_delete_stat() {
                 "{table_type:?}: {:?}",
                 sf_stats[0]
             );
+            assert_eq!(sf_stats[0]["numWrites"].as_i64(), Some(0), "{table_type:?}");
         }
         assert!(rows_by_id(&table.read(&ReadOptions::new()).await.unwrap()).is_empty());
     }
