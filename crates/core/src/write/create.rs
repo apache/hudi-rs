@@ -28,6 +28,7 @@ use crate::config::table::{HudiTableConfig, TableTypeValue, TimelineTimezoneValu
 use crate::error::CoreError;
 use crate::metadata::HUDI_METADATA_DIR;
 use crate::storage::Storage;
+use crate::storage::util::absolute_base_uri;
 use crate::table::Table;
 use crate::write::metadata::bootstrap_metadata_table;
 
@@ -93,10 +94,11 @@ pub struct TableCreateBuilder {
 
 impl TableCreateBuilder {
     /// Starts a builder for a table at `base_uri`; same as
-    /// [`Table::create`](crate::table::Table::create).
+    /// [`Table::create`](crate::table::Table::create). A relative local path is resolved
+    /// against the current directory here, once.
     pub fn new(base_uri: impl Into<String>) -> Self {
         Self {
-            base_uri: base_uri.into(),
+            base_uri: absolute_base_uri(&base_uri.into()),
             table_name: None,
             table_type: TableTypeValue::CopyOnWrite,
             table_version: 9,
@@ -435,7 +437,6 @@ impl TableCreateBuilder {
             .transpose()?
             .unwrap_or(TimelineTimezoneValue::Local)
             .java_name();
-        crate::write::set_commit_timezone(timeline_timezone);
         // A write option, not a table property: it is used for the bootstrap
         // HFiles and handed to the returned handle, never persisted.
         let metadata_hfile_compression = self
@@ -670,6 +671,7 @@ impl TableCreateBuilder {
                     self.column_stats_enabled,
                     partition_stats_enabled,
                     metadata_hfile_codec,
+                    timeline_timezone,
                 )
                 .await?;
             }
