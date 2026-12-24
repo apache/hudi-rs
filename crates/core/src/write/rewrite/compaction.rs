@@ -1621,4 +1621,704 @@ mod tests {
             "a table with an injected store builds no store of its own"
         );
     }
+
+    /// Archival down to two commits once more than four are active.
+    const ARCHIVING: [(&str, &str); 2] = [
+        ("hoodie.keep.min.commits", "2"),
+        ("hoodie.keep.max.commits", "4"),
+    ];
+
+    /// A merge-on-read table that archives under `options` and keeps no
+    /// metadata table, so plans list the files that tests rename.
+    async fn archiving_mor_table(path: &Path, options: [(&str, &str); 2]) -> Table {
+        let mut builder = Table::create(path.to_str().unwrap())
+            .with_table_name("t")
+            .with_table_type(TableTypeValue::MergeOnRead)
+            .with_record_key_fields(["id"])
+            .with_partition_fields(["city"])
+            .with_ordering_fields(["ts"])
+            .with_metadata_table_enabled(false);
+        for (key, value) in options {
+            builder = builder.with_option(key, value);
+        }
+        builder.create().await.unwrap()
+    }
+
+    /// A handle on the table at `path` whose requests `counts` counts.
+    async fn counted_table(path: &Path) -> (Table, Arc<crate::storage::counting::RequestCounts>) {
+        let (store, counts) = crate::storage::counting::CountingObjectStore::new(Arc::new(
+            object_store::local::LocalFileSystem::new(),
+        ));
+        let table = TableBuilder::from_base_uri(path.to_str().unwrap())
+            .with_object_store(store)
+            .build()
+            .await
+            .unwrap();
+        (table, counts)
+    }
+
+    fn plus_millis(instant: &str, millis: i64) -> String {
+        const FORMAT: &str = "%Y%m%d%H%M%S%3f";
+        let time = chrono::NaiveDateTime::parse_from_str(instant, FORMAT).unwrap();
+        (time + chrono::Duration::milliseconds(millis))
+            .format(FORMAT)
+            .to_string()
+    }
+
+    fn rename_files_named_for(dir: &Path, from: &str, to: &str) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                rename_files_named_for(&path, from, to);
+                continue;
+            }
+            let name = path.file_name().unwrap().to_string_lossy().to_string();
+            if name.contains(from) {
+                std::fs::rename(&path, path.with_file_name(name.replace(from, to))).unwrap();
+            }
+        }
+    }
+
+    /// Move compaction `compaction` to request time `to`, completing at
+    /// `completed`: its timeline files and base files are renamed, and the
+    /// plans that compacted its slice name `to` as their base instant.
+    fn move_compaction(path: &Path, compaction: &CompactionResult, to: &str, completed: &str) {
+        let (requested, completion) = (
+            compaction.requested_time.as_deref().unwrap(),
+            compaction.completion_time.as_deref().unwrap(),
+        );
+        let timeline = path.join(".hoodie/timeline");
+        std::fs::rename(
+            timeline.join(format!("{requested}_{completion}.commit")),
+            timeline.join(format!("{requested}_{completed}.commit")),
+        )
+        .unwrap();
+        rename_files_named_for(path, requested, to);
+        for name in timeline_files(path) {
+            if !name.ends_with(".compaction.requested") {
+                continue;
+            }
+            let plan_path = timeline.join(name);
+            let mut plan =
+                CompactionPlan::from_avro_bytes(&std::fs::read(&plan_path).unwrap()).unwrap();
+            for operation in plan.operations.iter_mut().flatten() {
+                if operation.base_instant_time.as_deref() == Some(requested) {
+                    operation.base_instant_time = Some(to.to_string());
+                }
+            }
+            std::fs::write(plan_path, plan.to_avro_bytes().unwrap()).unwrap();
+        }
+    }
+
+    /// Make delta commit `requested` complete at `completed`.
+    fn complete_delta_commit_at(path: &Path, requested: &str, completed: &str) {
+        let timeline = path.join(".hoodie/timeline");
+        let name = timeline_files(path)
+            .into_iter()
+            .find(|name| name.starts_with(&format!("{requested}_")))
+            .unwrap();
+        std::fs::rename(
+            timeline.join(name),
+            timeline.join(format!("{requested}_{completed}.deltacommit")),
+        )
+        .unwrap();
+    }
+
+    fn history_files(path: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(path.join(".hoodie/timeline/history"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+            .filter(|name| name.ends_with(".parquet"))
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// `(id, city, ts, v)` of a read of `table` as of `timestamp`.
+    async fn rows_as_of(table: &Table, timestamp: &str) -> Vec<(String, String, i64, i64)> {
+        data_only(&snapshot_with(table, &ReadOptions::new().with_as_of_timestamp(timestamp)).await)
+    }
+
+    /// [`rows_as_of`] in `city=sf` alone: the later write to `ny` can be
+    /// requested before the instants these tests move compactions to.
+    async fn sf_rows_as_of(table: &Table, timestamp: &str) -> Vec<(String, String, i64, i64)> {
+        let mut rows = rows_as_of(table, timestamp).await;
+        rows.retain(|row| row.1 == "sf");
+        rows
+    }
+
+    fn row(id: &str, city: &str, ts: i64, v: i64) -> (String, String, i64, i64) {
+        (id.to_string(), city.to_string(), ts, v)
+    }
+
+    /// A table whose delta commit D on `b` was requested before a compaction
+    /// C of b's file group and completed after it, then archived while C
+    /// stays active. Returns `(D, D's completion time, C)`.
+    ///
+    /// One writer cannot interleave the two, so C runs before D and is then
+    /// moved to 2 ms after D's requested time, completing 1 ms later, with D
+    /// completing 1 ms after that. Moving C renames its timeline files and
+    /// base file; the commit metadata and plan inside them keep naming the old
+    /// base file, which nothing that plans a read from a listing consults.
+    async fn table_with_archived_delta_commit_completed_after_compaction(
+        path: &Path,
+    ) -> (String, String, String) {
+        let mut table = archiving_mor_table(path, ARCHIVING).await;
+        table
+            .append([batch(&[("a", "sf", 1, 10), ("b", "sf", 1, 20)])])
+            .await
+            .unwrap();
+        table.upsert([batch(&[("a", "sf", 2, 11)])]).await.unwrap();
+        let compaction = table.compact().await.unwrap();
+        let delta_commit = table
+            .upsert([batch(&[("b", "sf", 2, 21)])])
+            .await
+            .unwrap()
+            .requested_time
+            .unwrap();
+
+        let moved = plus_millis(&delta_commit, 2);
+        let moved_completion = plus_millis(&delta_commit, 3);
+        move_compaction(path, &compaction, &moved, &moved_completion);
+        let delta_commit_completion = plus_millis(&delta_commit, 4);
+        complete_delta_commit_at(path, &delta_commit, &delta_commit_completion);
+
+        // The fifth commit archives the three oldest by requested time: the
+        // insert, the first upsert and D.
+        let mut table = Table::new_with_options(path.to_str().unwrap(), ARCHIVING)
+            .await
+            .unwrap();
+        table.append([batch(&[("c", "ny", 1, 30)])]).await.unwrap();
+        let active = timeline_files(path);
+        assert!(
+            active.iter().all(|name| !name.starts_with(&delta_commit)),
+            "D must be archived: {active:?}"
+        );
+        assert!(
+            active.contains(&format!("{moved}_{moved_completion}.commit")),
+            "C must stay active: {active:?}"
+        );
+        assert!(!path.join(".hoodie/metadata").exists());
+        (delta_commit, delta_commit_completion, moved)
+    }
+
+    /// The log of an archived delta commit that completed after a compaction
+    /// of its file group belongs to the compaction's slice, so reads return
+    /// its rows from then on. The compaction's plan, which does not list it,
+    /// says so without reading the LSM history.
+    #[tokio::test]
+    async fn test_log_of_archived_delta_commit_completed_after_compaction_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let (delta_commit, delta_commit_completion, compaction) =
+            table_with_archived_delta_commit_completed_after_compaction(dir.path()).await;
+
+        let (table, counts) = counted_table(dir.path()).await;
+        let expected = vec![
+            row("a", "sf", 2, 11),
+            row("b", "sf", 2, 21),
+            row("c", "ny", 1, 30),
+        ];
+        assert_eq!(data_only(&snapshot(&table).await), expected);
+
+        let slices = latest_slices(&table).await;
+        let sf = slices
+            .iter()
+            .find(|slice| slice.partition_path == "city=sf")
+            .unwrap();
+        assert_eq!(sf.base_instant_time(), compaction);
+        assert_eq!(
+            sf.log_files
+                .iter()
+                .map(|log_file| log_file.delta_commit_time.as_str())
+                .collect::<Vec<_>>(),
+            vec![delta_commit.as_str()],
+            "D's log joins the slice its completion time falls in"
+        );
+        let mut streamed: Vec<FileSlice> = futures::TryStreamExt::try_collect(
+            table
+                .get_file_slices_stream(&ReadOptions::new())
+                .await
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        streamed.sort_by(|a, b| a.file_id().cmp(b.file_id()));
+        let placement = |slices: &[FileSlice]| -> Vec<(String, String, Vec<String>)> {
+            slices
+                .iter()
+                .map(|slice| {
+                    (
+                        slice.file_id().to_string(),
+                        slice.base_instant_time().to_string(),
+                        slice
+                            .log_files
+                            .iter()
+                            .map(|log_file| log_file.file_name())
+                            .collect(),
+                    )
+                })
+                .collect()
+        };
+        assert_eq!(
+            placement(&streamed),
+            placement(&slices),
+            "the streamed slices place D's log as the listed ones do"
+        );
+
+        let latest = table.timeline.get_latest_commit_time().unwrap();
+        assert_eq!(rows_as_of(&table, &latest).await, expected);
+        // Before C, D's update is not visible; from C on, it is, though D
+        // completed later: time travel bounds requested times.
+        assert_eq!(
+            sf_rows_as_of(&table, &plus_millis(&delta_commit, 1)).await,
+            vec![row("a", "sf", 2, 11), row("b", "sf", 1, 20)]
+        );
+        assert_eq!(
+            sf_rows_as_of(&table, &plus_millis(&delta_commit, 3)).await,
+            vec![row("a", "sf", 2, 11), row("b", "sf", 2, 21)]
+        );
+        let incremental = snapshot_with(
+            &table,
+            &ReadOptions::new()
+                .with_query_type(QueryType::Incremental)
+                .with_start_timestamp(&delta_commit_completion),
+        )
+        .await;
+        assert_eq!(data_only(&incremental), expected[2..].to_vec());
+
+        assert_eq!(counts.requests_to("history/_version_"), (0, 0));
+        assert_eq!(
+            counts.requests_to(&format!("{compaction}.compaction.requested")),
+            (0, 1),
+            "C's plan is read once per handle"
+        );
+    }
+
+    /// Compaction plans from the slice the log of an archived delta commit
+    /// belongs to, so it folds D's update into the new base file.
+    #[tokio::test]
+    async fn test_compact_folds_the_log_of_an_archived_delta_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let (delta_commit, _, _) =
+            table_with_archived_delta_commit_completed_after_compaction(dir.path()).await;
+        let mut table = Table::new_with_options(dir.path().to_str().unwrap(), ARCHIVING)
+            .await
+            .unwrap();
+        let result = table.compact().await.unwrap();
+        let instant = result
+            .requested_time
+            .expect("D's log is in the latest slice");
+        assert_eq!(result.num_log_files, 1);
+        let b = snapshot(&table)
+            .await
+            .into_iter()
+            .find(|r| r.0 == "b")
+            .unwrap();
+        assert_eq!((b.2, b.3, b.4.as_str()), (2, 21, delta_commit.as_str()));
+        assert!(b.5.ends_with(&format!("_{instant}.parquet")), "{}", b.5);
+        let sf = latest_slices(&table)
+            .await
+            .into_iter()
+            .find(|slice| slice.partition_path == "city=sf")
+            .unwrap();
+        assert_eq!(sf.base_instant_time(), instant);
+        assert!(sf.log_files.is_empty(), "{:?}", sf.log_files);
+    }
+
+    /// [`table_with_archived_delta_commit_completed_after_compaction`] with
+    /// the compaction C archived too. Returns `(D, C)`.
+    async fn table_with_archived_compaction(path: &Path) -> (String, String) {
+        let (delta_commit, _, compaction) =
+            table_with_archived_delta_commit_completed_after_compaction(path).await;
+        let mut table = Table::new_with_options(path.to_str().unwrap(), ARCHIVING)
+            .await
+            .unwrap();
+        for (id, v) in [("d", 40), ("e", 50), ("f", 60)] {
+            table.append([batch(&[(id, "ny", 1, v)])]).await.unwrap();
+        }
+        assert!(
+            timeline_files(path)
+                .iter()
+                .all(|name| !name.starts_with(&compaction)),
+            "C must be archived"
+        );
+        (delta_commit, compaction)
+    }
+
+    /// The rows of [`table_with_archived_compaction`], with D's update to `b`
+    /// read or not.
+    fn rows_with_archived_compaction(d_read: bool) -> Vec<(String, String, i64, i64)> {
+        vec![
+            row("a", "sf", 2, 11),
+            if d_read {
+                row("b", "sf", 2, 21)
+            } else {
+                row("b", "sf", 1, 20)
+            },
+            row("c", "ny", 1, 30),
+            row("d", "ny", 1, 40),
+            row("e", "ny", 1, 50),
+            row("f", "ny", 1, 60),
+        ]
+    }
+
+    /// Once the compaction is archived too, its plan is gone and the
+    /// completion time comes from the LSM history: one read of `_version_`, of
+    /// the manifest and of the two time columns of the history file holding
+    /// D, for every read of the handle.
+    #[tokio::test]
+    async fn test_log_of_archived_delta_commit_is_placed_from_history_once_compaction_is_archived()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let (delta_commit, _) = table_with_archived_compaction(dir.path()).await;
+
+        let (table, counts) = counted_table(dir.path()).await;
+        let expected = rows_with_archived_compaction(true);
+        assert_eq!(data_only(&snapshot(&table).await), expected);
+        let sf = latest_slices(&table)
+            .await
+            .into_iter()
+            .find(|slice| slice.partition_path == "city=sf")
+            .unwrap();
+        assert_eq!(
+            sf.log_files
+                .iter()
+                .map(|log_file| log_file.delta_commit_time.clone())
+                .collect::<Vec<_>>(),
+            vec![delta_commit.clone()]
+        );
+
+        assert_eq!(counts.requests_to("history/_version_"), (0, 1));
+        assert_eq!(counts.requests_to("history/manifest_2"), (0, 1));
+        for file in history_files(dir.path()) {
+            let mut range = file.splitn(3, '_');
+            let (min, max) = (range.next().unwrap(), range.next().unwrap());
+            let holds_d = (min..=max).contains(&delta_commit.as_str());
+            assert_eq!(
+                counts.requests_to(&file),
+                (0, if holds_d { 2 } else { 0 }),
+                "{file}: footer and columns of the file holding D only"
+            );
+        }
+    }
+
+    /// A history whose `_version_` a Java archiver has removed to publish the
+    /// next one is read from the latest manifest listed, as Java's
+    /// `LSMTimeline.latestSnapshotVersion` reads it, so D's completion time
+    /// still places its log. With no manifest either, D is not found and its
+    /// log stays where its requested time put it.
+    #[tokio::test]
+    async fn test_history_without_version_file_is_read_from_the_latest_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        table_with_archived_compaction(dir.path()).await;
+        let history = dir.path().join(".hoodie/timeline/history");
+        let latest = std::fs::read_to_string(history.join("_version_")).unwrap();
+        std::fs::remove_file(history.join("_version_")).unwrap();
+        // Only the latest manifest names D's history file.
+        for version in 1..latest.trim().parse::<i64>().unwrap() {
+            std::fs::write(
+                history.join(format!("manifest_{version}")),
+                r#"{"files":[]}"#,
+            )
+            .unwrap();
+        }
+        let table = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+        assert_eq!(
+            data_only(&snapshot(&table).await),
+            rows_with_archived_compaction(true)
+        );
+
+        for entry in std::fs::read_dir(&history).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().to_string();
+            if name.starts_with("manifest_") {
+                std::fs::remove_file(history.join(name)).unwrap();
+            }
+        }
+        let table = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+        assert_eq!(
+            data_only(&snapshot(&table).await),
+            rows_with_archived_compaction(false)
+        );
+    }
+
+    /// A table under commit-time ordering whose `a` is updated to 11 by an
+    /// upsert U1, compacted by C1, updated to 12 by U2 and compacted by C2;
+    /// U1 is archived and C1 stays active. Returns `(U2, C1, C2)`.
+    async fn table_compacted_twice(path: &Path, metadata_table: bool) -> (String, String, String) {
+        let mut table = Table::create(path.to_str().unwrap())
+            .with_table_name("t")
+            .with_table_type(TableTypeValue::MergeOnRead)
+            .with_record_key_fields(["id"])
+            .with_partition_fields(["city"])
+            .with_metadata_table_enabled(metadata_table)
+            .with_option("hoodie.record.merge.mode", "COMMIT_TIME_ORDERING")
+            .with_option("hoodie.keep.min.commits", "4")
+            .with_option("hoodie.keep.max.commits", "5")
+            .create()
+            .await
+            .unwrap();
+        table
+            .append([batch(&[("a", "sf", 1, 10), ("b", "sf", 1, 20)])])
+            .await
+            .unwrap();
+        let upsert = table.upsert([batch(&[("a", "sf", 3, 11)])]).await.unwrap();
+        let first = table.compact().await.unwrap().requested_time.unwrap();
+        let second_upsert = table
+            .upsert([batch(&[("a", "sf", 2, 12)])])
+            .await
+            .unwrap()
+            .requested_time
+            .unwrap();
+        let second = table.compact().await.unwrap().requested_time.unwrap();
+        table.append([batch(&[("c", "ny", 1, 30)])]).await.unwrap();
+        let active = timeline_files(path);
+        assert!(
+            active
+                .iter()
+                .all(|name| !name.starts_with(upsert.requested_time.as_deref().unwrap())),
+            "the first upsert must be archived: {active:?}"
+        );
+        assert!(active.iter().any(|name| name.starts_with(&first)));
+        (second_upsert, first, second)
+    }
+
+    /// The archived log of a compacted file group, listed by the first
+    /// compaction after it, stays in the slice before it: one read of that
+    /// plan per handle, none of a later compaction's, and none of the LSM
+    /// history, with the metadata table listing the files or not. Merging by
+    /// commit time, the log re-applied in a later slice would bring back its
+    /// older value.
+    #[tokio::test]
+    async fn test_archived_logs_listed_by_a_compaction_plan_read_no_history() {
+        for metadata_table in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (_, first, second) = table_compacted_twice(dir.path(), metadata_table).await;
+
+            let (table, counts) = counted_table(dir.path()).await;
+            for _ in 0..2 {
+                assert_eq!(
+                    data_only(&snapshot(&table).await),
+                    vec![
+                        row("a", "sf", 2, 12),
+                        row("b", "sf", 1, 20),
+                        row("c", "ny", 1, 30)
+                    ],
+                    "metadata table: {metadata_table}"
+                );
+            }
+            let sf = latest_slices(&table)
+                .await
+                .into_iter()
+                .find(|slice| slice.partition_path == "city=sf")
+                .unwrap();
+            assert_eq!(sf.base_instant_time(), second);
+            assert!(sf.log_files.is_empty(), "{:?}", sf.log_files);
+            assert_eq!(counts.requests_to("history/_version_"), (0, 0));
+            assert_eq!(
+                counts.requests_to(&format!("{first}.compaction.requested")),
+                (0, 1),
+                "metadata table: {metadata_table}"
+            );
+            assert_eq!(
+                counts.requests_to(&format!("{second}.compaction.requested")),
+                (0, 0)
+            );
+        }
+    }
+
+    /// With the slice C1 wrote gone, as a cleaner retaining a savepointed
+    /// older slice leaves it, C2's plan compacted a slice that is not listed
+    /// and says nothing of the archived U1's log: the history keeps it before
+    /// C1, so U1's older value does not return over C2's base.
+    #[tokio::test]
+    async fn test_plan_of_a_compaction_after_a_missing_slice_does_not_place_logs() {
+        let dir = tempfile::tempdir().unwrap();
+        let (second_upsert, first, second) = table_compacted_twice(dir.path(), false).await;
+        let sf = dir.path().join("city=sf");
+        for entry in std::fs::read_dir(&sf).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().to_string();
+            if name.ends_with(&format!("_{first}.parquet")) || name.contains(&second_upsert) {
+                std::fs::remove_file(sf.join(name)).unwrap();
+            }
+        }
+
+        let (table, counts) = counted_table(dir.path()).await;
+        assert_eq!(
+            data_only(&snapshot(&table).await),
+            vec![
+                row("a", "sf", 2, 12),
+                row("b", "sf", 1, 20),
+                row("c", "ny", 1, 30)
+            ]
+        );
+        let sf = latest_slices(&table)
+            .await
+            .into_iter()
+            .find(|slice| slice.partition_path == "city=sf")
+            .unwrap();
+        assert_eq!(sf.base_instant_time(), second);
+        assert!(sf.log_files.is_empty(), "{:?}", sf.log_files);
+        assert_eq!(counts.requests_to("history/_version_"), (0, 1));
+    }
+
+    /// A delta commit requested before compaction C1 and completed before C2
+    /// is in neither C1's plan nor C2's base slice: C2's plan lists it, so it
+    /// belongs to C1's slice.
+    #[tokio::test]
+    async fn test_log_of_archived_delta_commit_between_two_compactions_joins_the_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let options = [
+            ("hoodie.keep.min.commits", "3"),
+            ("hoodie.keep.max.commits", "5"),
+        ];
+        let mut table = archiving_mor_table(path, options).await;
+        table
+            .append([batch(&[("a", "sf", 1, 10), ("b", "sf", 1, 20)])])
+            .await
+            .unwrap();
+        table.upsert([batch(&[("a", "sf", 2, 11)])]).await.unwrap();
+        let first = table.compact().await.unwrap();
+        let delta_commit = table
+            .upsert([batch(&[("b", "sf", 2, 21)])])
+            .await
+            .unwrap()
+            .requested_time
+            .unwrap();
+        let second = table.compact().await.unwrap();
+        // C2 moves first: its real time is later than D's and could equal one
+        // of the times the others move to.
+        let (c1, c2) = (plus_millis(&delta_commit, 2), plus_millis(&delta_commit, 6));
+        move_compaction(path, &second, &c2, &plus_millis(&delta_commit, 7));
+        complete_delta_commit_at(path, &delta_commit, &plus_millis(&delta_commit, 4));
+        move_compaction(path, &first, &c1, &plus_millis(&delta_commit, 3));
+
+        // The sixth commit archives the insert, the first upsert and D.
+        let mut table = Table::new_with_options(path.to_str().unwrap(), options)
+            .await
+            .unwrap();
+        table.append([batch(&[("c", "ny", 1, 30)])]).await.unwrap();
+        let active = timeline_files(path);
+        assert!(active.iter().all(|name| !name.starts_with(&delta_commit)));
+        assert!(active.iter().any(|name| name.starts_with(&c1)));
+
+        let (table, counts) = counted_table(path).await;
+        let sf_as_of = |slices: Vec<FileSlice>| {
+            slices
+                .into_iter()
+                .find(|slice| slice.partition_path == "city=sf")
+                .unwrap()
+        };
+        let at_c1 = sf_as_of(
+            table
+                .get_file_slices(
+                    &ReadOptions::new().with_as_of_timestamp(plus_millis(&delta_commit, 3)),
+                )
+                .await
+                .unwrap(),
+        );
+        assert_eq!(at_c1.base_instant_time(), c1);
+        assert_eq!(
+            at_c1
+                .log_files
+                .iter()
+                .map(|log_file| log_file.delta_commit_time.clone())
+                .collect::<Vec<_>>(),
+            vec![delta_commit.clone()]
+        );
+        let latest = sf_as_of(latest_slices(&table).await);
+        assert_eq!(latest.base_instant_time(), c2);
+        assert!(latest.log_files.is_empty());
+        assert_eq!(
+            sf_rows_as_of(&table, &plus_millis(&delta_commit, 3)).await,
+            vec![row("a", "sf", 2, 11), row("b", "sf", 2, 21)]
+        );
+        assert_eq!(counts.requests_to("history/_version_"), (0, 0));
+        for compaction in [&c1, &c2] {
+            assert_eq!(
+                counts.requests_to(&format!("{compaction}.compaction.requested")),
+                (0, 1)
+            );
+        }
+    }
+
+    /// A compaction plan that archival removes after the handle listed it
+    /// leaves the LSM history to decide, and is not remembered as missing.
+    #[tokio::test]
+    async fn test_plan_removed_after_listing_falls_back_to_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let (delta_commit, _, compaction) =
+            table_with_archived_delta_commit_completed_after_compaction(dir.path()).await;
+        let plan_name = format!("{compaction}.compaction.requested");
+        let plan_path = dir.path().join(".hoodie/timeline").join(&plan_name);
+        let suffix = plan_name.clone();
+        let removing = crate::storage::fault::BeforeRequestStore::before_get(
+            Arc::new(object_store::local::LocalFileSystem::new()),
+            move |path| path.as_ref().ends_with(&suffix),
+            Box::pin(async move { std::fs::remove_file(plan_path).unwrap() }),
+        );
+        let (store, counts) = crate::storage::counting::CountingObjectStore::new(removing);
+        let table = TableBuilder::from_base_uri(dir.path().to_str().unwrap())
+            .with_object_store(store)
+            .build()
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            assert_eq!(
+                data_only(&snapshot(&table).await),
+                vec![
+                    row("a", "sf", 2, 11),
+                    row("b", "sf", 2, 21),
+                    row("c", "ny", 1, 30)
+                ]
+            );
+        }
+        let sf = latest_slices(&table)
+            .await
+            .into_iter()
+            .find(|slice| slice.partition_path == "city=sf")
+            .unwrap();
+        assert_eq!(
+            sf.log_files
+                .iter()
+                .map(|log_file| log_file.delta_commit_time.clone())
+                .collect::<Vec<_>>(),
+            vec![delta_commit]
+        );
+        assert_eq!(counts.requests_to("history/_version_"), (0, 1));
+        assert_eq!(
+            counts.requests_to(&plan_name),
+            (0, 3),
+            "asked again each plan"
+        );
+    }
+
+    /// Archived delta commits whose file group starts no slice after them land
+    /// in the same slice by requested time, so a read leaves the LSM history
+    /// unread.
+    #[tokio::test]
+    async fn test_archived_logs_without_a_later_slice_read_no_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut table = archiving_mor_table(dir.path(), ARCHIVING).await;
+        table
+            .append([batch(&[("a", "sf", 1, 10), ("b", "sf", 1, 20)])])
+            .await
+            .unwrap();
+        for v in 11..15 {
+            table.upsert([batch(&[("a", "sf", v, v)])]).await.unwrap();
+        }
+        assert!(
+            dir.path()
+                .join(".hoodie/timeline/history/_version_")
+                .exists(),
+            "archival must have run"
+        );
+
+        let (table, counts) = counted_table(dir.path()).await;
+        assert_eq!(
+            data_only(&snapshot(&table).await),
+            vec![row("a", "sf", 14, 14), row("b", "sf", 1, 20)]
+        );
+        assert_eq!(counts.requests_to("history/_version_"), (0, 0));
+    }
 }
