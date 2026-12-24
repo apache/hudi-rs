@@ -20,6 +20,8 @@ Resources:
 
 - Quick start: https://hudi.apache.org/docs/python-rust-quick-start-guide, and the shorter
   README quick start at https://github.com/apache/hudi-rs#quick-start.
+- Python user guide, one page per task:
+  https://github.com/apache/hudi-rs/blob/main/docs/python/README.md.
 - Python API reference: the docstrings in this file.
 - Rust API reference: https://docs.rs/hudi (also https://docs.rs/hudi-core and
   https://docs.rs/hudi-datafusion).
@@ -33,7 +35,17 @@ Resources:
 """
 
 from dataclasses import dataclass
-from typing import Any, ClassVar, Dict, List, Optional, Protocol, Tuple, Union
+from typing import (
+    Any,
+    ClassVar,
+    Dict,
+    List,
+    Optional,
+    Protocol,
+    Sequence,
+    Tuple,
+    Union,
+)
 
 import pyarrow  # type: ignore[import-untyped]
 
@@ -127,26 +139,28 @@ class HudiReadOptions:
     """
     Options for all Hudi read APIs (snapshot, time-travel, incremental, eager and streaming).
 
-    Mirrors the Rust ``ReadOptions`` struct shape, with only three stored attributes:
-    ``filters``, ``projection``, ``hudi_options``. All other knobs (query type,
-    timestamps, batch size) are set via the chainable ``with_*`` builders, which
-    insert into ``hudi_options`` under the matching ``HudiReadConfig`` key.
-    Typed accessors (``query_type()``, ``as_of_timestamp()``, etc.) read back
-    from the bag.
+    Mirrors the Rust ``ReadOptions`` struct shape: three stored attributes,
+    ``filters``, ``projection`` and ``hudi_options``, plus the version set with
+    ``with_as_of_version`` and read back with ``as_of_version()``. All other knobs
+    (query type, timestamps, batch size) are set via the chainable ``with_*``
+    builders, which insert into ``hudi_options`` under the matching
+    ``HudiReadConfig`` key. Typed accessors (``query_type()``, ``as_of_timestamp()``,
+    etc.) read back from the bag.
 
     Attributes:
-        filters (List[Tuple[str, str, str]]): Column filters as ``(field, op, value)`` tuples.
+        filters (List[Tuple[str, str, Union[str, List[str]]]]): Column filters as ``(field, op, value)``
+            tuples. ``IN`` and ``NOT IN`` values are returned as a list, also when set as a string.
         projection (Optional[List[str]]): Column names to read. If None, all columns are read.
         hudi_options (Dict[str, str]): Per-read Hudi configs (``hoodie.*``).
     """
 
-    filters: List[Tuple[str, str, str]]
+    filters: List[Tuple[str, str, Union[str, List[str]]]]
     projection: Optional[List[str]]
     hudi_options: Dict[str, str]
 
     def __init__(
         self,
-        filters: Optional[List[Tuple[str, str, str]]] = None,
+        filters: Optional[List[Tuple[str, str, Union[str, Sequence[str]]]]] = None,
         projection: Optional[List[str]] = None,
         hudi_options: Optional[Dict[str, str]] = None,
     ):
@@ -154,9 +168,10 @@ class HudiReadOptions:
         Initializes the HudiReadOptions.
 
         Parameters:
-            filters (Optional[List[Tuple[str, str, str]]]): Column filters as ``(field, op, value)``
-                tuples. Parsed and cardinality-validated immediately; an unrecognized operator
-                or empty ``IN`` / ``NOT IN`` value list raises ``HudiCoreError``.
+            filters (Optional[List[Tuple[str, str, Union[str, Sequence[str]]]]]): Column filters as
+                ``(field, op, value)`` tuples, with ``value`` as in :meth:`with_filters`. Parsed
+                and cardinality-validated immediately; an unrecognized operator or empty ``IN`` /
+                ``NOT IN`` value list raises ``HudiCoreError``.
             projection (Optional[List[str]]): Column names to read. If None, all columns are read.
             hudi_options (Optional[Dict[str, str]]): Per-read Hudi configs (``hoodie.*``).
         """
@@ -183,6 +198,36 @@ class HudiReadOptions:
         miss file versions the cleaner removed.
         """
         ...
+    def with_as_of_version(self, version: int) -> "HudiReadOptions":
+        """
+        Set the version a snapshot (time-travel) read reads as of.
+
+        Version ``n`` is the table after its ``n``-th completed commit, counting from 0 at
+        the first. Every commit counts, compactions and clustering included, as
+        :meth:`HudiTable.get_history` numbers them; each entry there carries its ``version``.
+        From table version 8, commits are numbered in the order they completed and the read
+        sees exactly the commits up to version ``n``, so a version keeps its number and its
+        rows until the table is restored, its latest commit is rolled back, or it is
+        archived. On table version 6, which records no completion times, commits are
+        numbered in requested order and the read plans what :meth:`with_as_of_timestamp`
+        plans at the version's ``requested_time``, though it is refused in more cases; a
+        pending log compaction is not counted as pending there, and renumbers the versions
+        after it when it completes. The cleaner limits it as it limits a read as of a
+        timestamp; from table version 8 the read is also refused when the cleaner may have
+        removed the files from before a commit that was requested before the version's
+        commit and completed after it. After a clean that keeps the latest file versions,
+        which records no commit to retain, a version that leaves out a commit requested
+        before that clean is refused on any table version, where a read as of a timestamp
+        is checked only against the first active commit.
+
+        The read raises ``HudiCoreError`` when the version does not exist, when
+        ``as_of_timestamp`` is also set, when the table has archived commits (by default
+        once it has more than 30), since the commits before the active timeline then cannot
+        be counted, or, on table version 6, when the version's commit was requested after
+        an instant that is still pending; read as of a timestamp instead. Incremental
+        queries ignore it.
+        """
+        ...
     def with_start_timestamp(self, timestamp: str) -> "HudiReadOptions":
         """
         Set the exclusive start of an incremental read window. Stored under
@@ -207,8 +252,21 @@ class HudiReadOptions:
     def with_batch_size(self, size: int) -> "HudiReadOptions":
         """Target rows per batch for streaming reads. Raises ``HudiCoreError`` if ``size == 0``."""
         ...
-    def with_filters(self, filters: List[Tuple[str, str, str]]) -> "HudiReadOptions":
-        """Set column filters as ``(field, op, value)`` tuples. Parses and cardinality-validates immediately; an unrecognized operator or empty ``IN`` / ``NOT IN`` value list raises ``HudiCoreError``."""
+    def with_filters(
+        self, filters: List[Tuple[str, str, Union[str, Sequence[str]]]]
+    ) -> "HudiReadOptions":
+        """
+        Set column filters as ``(field, op, value)`` tuples. Parses and cardinality-validates
+        immediately; an unrecognized operator or empty ``IN`` / ``NOT IN`` value list raises
+        ``HudiCoreError``.
+
+        For ``IN`` and ``NOT IN``, each item of a list or tuple ``value`` is matched exactly:
+        ``("id", "IN", [" a", "c,d"])`` matches the keys ``" a"`` and ``"c,d"``. The items must
+        be ``str``; any other item raises ``TypeError``. A string ``value`` is split on commas
+        and each item is trimmed of surrounding whitespace; ``\\,`` is a literal comma and ``\\\\``
+        a literal backslash. Other operators take a string ``value``; a list raises
+        ``HudiCoreError``.
+        """
         ...
     def with_projection(self, columns: List[str]) -> "HudiReadOptions":
         """Set the column names to read, replacing any previous projection."""
@@ -226,6 +284,9 @@ class HudiReadOptions:
         ...
     def as_of_timestamp(self) -> Optional[str]:
         """The snapshot (time-travel) timestamp as stored, or ``None`` if unset."""
+        ...
+    def as_of_version(self) -> Optional[int]:
+        """The snapshot (time-travel) version, or ``None`` if unset."""
         ...
     def start_timestamp(self) -> Optional[str]:
         """The exclusive start of the incremental window as stored, or ``None`` if unset."""
@@ -299,6 +360,10 @@ class HudiFileGroupReader:
     ) -> "pyarrow.RecordBatch":
         """
         Read a file slice from a base file path and a list of log file paths.
+
+        An empty ``base_file_path`` merges the log files alone. From table version 8,
+        pass :meth:`HudiFileSlice.log_files_relative_paths` to leave out the log files
+        of a commit that never completed.
         """
         ...
 
@@ -716,6 +781,36 @@ class HudiTable:
             pyarrow.Schema: The schema used for partitioning the table.
         """
         ...
+    def get_history(self, limit: Optional[int] = None) -> List[Dict[str, Any]]:
+        """
+        The table's completed commits, newest version first, at most ``limit`` of them.
+
+        Every commit, deltacommit and replacecommit on the active timeline is listed,
+        compactions and clustering included, with totals over its commit metadata. Each
+        entry is a dict with these keys:
+
+        - ``version`` (Optional[int]): what :meth:`HudiReadOptions.with_as_of_version` takes
+          to read the table as of this commit; 0 is the first commit. ``None`` when the
+          table has archived commits, so versions cannot be counted, or, on table version
+          6, when the commit was requested after an instant that is still pending.
+        - ``requested_time`` (str): the commit's instant time; ``with_as_of_timestamp``
+          reads as of it.
+        - ``completion_time`` (Optional[str]): when it completed; ``None`` on tables whose
+          timeline records no completion times (before table version 8).
+        - ``action`` (str): ``commit``, ``deltacommit`` or ``replacecommit``.
+        - ``operation_type`` (Optional[str]): as Hudi records it, such as ``INSERT``,
+          ``UPSERT``, ``DELETE``, ``COMPACT`` or ``INSERT_OVERWRITE``.
+        - ``num_writes``, ``num_inserts``, ``num_updates``, ``num_deletes`` (int): rows
+          written, inserted, updated and deleted, from the write stats.
+        - ``files_added`` (int): files written for new file groups.
+        - ``files_updated`` (int): files written onto existing file groups.
+        - ``file_groups_replaced`` (int): file groups a replacecommit replaced.
+        - ``bytes_written`` (int): bytes written.
+
+        ``pyarrow.Table.from_pylist(table.get_history())`` turns it into a table.
+        Commits archived out of the active timeline are not listed.
+        """
+        ...
     def get_timeline(self) -> HudiTimeline:
         """
         Returns the timeline of the Hudi table.
@@ -998,7 +1093,8 @@ class HudiTable:
                 partitioning. A bare key is looked up in every partition.
 
         Returns:
-            HudiWriteResult: No commit is created when no key exists.
+            HudiWriteResult: No commit is created when no key exists, including when
+            ``keys`` is empty.
         """
         ...
     def delete_records(self, data: WriteData) -> "HudiWriteResult":
@@ -1016,7 +1112,8 @@ class HudiTable:
                 :meth:`append` for accepted types.
 
         Returns:
-            HudiWriteResult: No commit is created when no key exists.
+            HudiWriteResult: No commit is created when no key exists, including when
+            ``data`` holds no rows.
         """
         ...
     def overwrite(self, data: WriteData) -> "HudiWriteResult":
@@ -1075,6 +1172,160 @@ class HudiTable:
             HudiCoreError: If the background compaction failed.
         """
         ...
+    def start_commit(
+        self, operation: str, *, partition_paths: Optional[List[str]] = None
+    ) -> str:
+        """
+        Start a write whose files are staged by write handles, possibly on other
+        processes or machines, and return its instant time.
+
+        The instant is created as requested, then inflight, with ``operation``
+        recorded on it for :meth:`commit`. An insert overwrite, insert overwrite
+        table or partition delete starts a replacecommit; the other operations
+        start a commit. Other pending instants stay pending, so
+        the next instant can start before this one commits, but the eager rollback
+        of any other write, such as :meth:`append` and the other write methods,
+        deletes the staged files of every pending instant. Supports copy-on-write
+        tables at version 8 or 9 whose metadata table, if enabled, indexes only
+        ``files``: a table with ``record_index``, ``column_stats`` or
+        ``partition_stats`` is refused (create it with ``record_index_enabled=False``
+        and ``column_stats_enabled=False``, which also turns off ``partition_stats``).
+
+        Start worker processes that build write handles with the ``spawn`` or
+        ``forkserver`` start method: a forked child inherits this process's async
+        runtime without its threads.
+
+        Parameters:
+            operation (str): The Java ``WriteOperationType`` name or its lower-case
+                value, case-insensitive: ``"insert"``, ``"upsert"``, ``"bulk_insert"``,
+                ``"delete"``, ``"insert_overwrite"``, ``"insert_overwrite_table"`` or
+                ``"delete_partition"``.
+            partition_paths (Optional[List[str]]): Relative partition paths, such as
+                ``"city=sf"``, or ``""`` on an unpartitioned table, recorded in the
+                replacecommit's requested file so :meth:`commit` and :meth:`recommit`,
+                even from another :class:`HudiTable` after a restart, replace the same
+                partitions. For ``"insert_overwrite"``, the only partitions it replaces
+                (a static overwrite): a status in another partition is a plain insert,
+                and an overwrite with no statuses empties the partitions. For
+                ``"delete_partition"``, the partitions it deletes; required, and the
+                commit takes no statuses. Refused for every other operation.
+
+        Returns:
+            str: The instant time to pass to each handle and to :meth:`commit`.
+
+        Raises:
+            ValueError: If ``operation`` is not a write operation.
+            HudiCoreError: If the table is not supported, such as a merge-on-read
+                table or the metadata table index above; if ``partition_paths`` is
+                non-empty for an operation other than ``"insert_overwrite"`` and
+                ``"delete_partition"``, or is missing or empty for ``"delete_partition"``;
+                or if a partition path has an empty, ``.`` or ``..`` segment, is empty on a
+                partitioned table, or is not empty on an unpartitioned table. No
+                instant is created.
+        """
+        ...
+    def commit(
+        self,
+        instant: str,
+        statuses: List["HudiWriteStatus"],
+        schema: "pyarrow.Schema",
+        *,
+        extra_metadata: Optional[Dict[str, str]] = None,
+    ) -> "HudiWriteResult":
+        """
+        Complete the inflight ``instant`` from the statuses of every handle that
+        staged a file for it.
+
+        Statuses of one file group are merged in flush order. Marked files that no
+        status names, such as those of a failed task attempt, are deleted first.
+
+        A replacecommit replaces the latest file groups, listed when it commits,
+        of the ``partition_paths`` given to :meth:`start_commit`, or without them of
+        the partitions its statuses write (insert overwrite) or of every partition
+        of the table (insert overwrite table). Its statuses may only name new file
+        groups.
+
+        Parameters:
+            instant (str): The instant from :meth:`start_commit`.
+            statuses (List[HudiWriteStatus]): Every flush's status, in flush order.
+                A repeated status counts once.
+            schema (pyarrow.Schema): The data schema the handles were built with,
+                recorded as the commit schema.
+            extra_metadata (Optional[Dict[str, str]]): Entries for the commit
+                metadata's ``extraMetadata``, such as an engine checkpoint. A
+                ``"schema"`` entry is replaced by ``schema``.
+
+        Returns:
+            HudiWriteResult: The completed commit and its counts.
+
+        Raises:
+            HudiCoreError: If the instant is not inflight, a status belongs to another
+                instant, a file group's statuses do not chain, or a merged file group
+                changed since its base file was read, or if the statuses do not fit
+                the operation. The instant stays inflight and its staged files stay
+                in place: retry with :meth:`recommit` or abandon it with
+                :meth:`rollback`.
+        """
+        ...
+    def recommit(
+        self,
+        instant: str,
+        statuses: List["HudiWriteStatus"],
+        schema: "pyarrow.Schema",
+        *,
+        extra_metadata: Optional[Dict[str, str]] = None,
+    ) -> "HudiWriteResult":
+        """
+        :meth:`commit` after a restart, from the statuses the caller kept for
+        ``instant``. A replacecommit replaces the partitions :meth:`start_commit`
+        recorded. An instant that already completed keeps its commit and only has
+        its markers deleted.
+
+        The table lock is in-process, so recommit an instant only once the writer
+        that started it has stopped.
+
+        Parameters:
+            instant (str): An instant from :meth:`pending_commits`.
+            statuses (List[HudiWriteStatus]): Every flush's status, in flush order.
+            schema (pyarrow.Schema): The data schema the handles were built with.
+            extra_metadata (Optional[Dict[str, str]]): Entries for ``extraMetadata``.
+
+        Returns:
+            HudiWriteResult: The completed commit and its counts.
+
+        Raises:
+            HudiCoreError: If a status's file does not exist, or as :meth:`commit`.
+        """
+        ...
+    def rollback(self, instant: str) -> bool:
+        """
+        Roll back the pending write ``instant``: delete the files its markers name
+        and what it wrote to the metadata table, remove the instant, and complete a
+        rollback instant. The writer that started the instant must have stopped.
+
+        Parameters:
+            instant (str): A pending instant.
+
+        Returns:
+            bool: ``False`` when no write is pending at ``instant``, so a repeated
+            rollback is not an error.
+
+        Raises:
+            HudiCoreError: If ``instant`` has completed.
+        """
+        ...
+    def pending_commits(self) -> List[str]:
+        """
+        Inflight instants of the actions :meth:`start_commit` creates, oldest first.
+
+        These include instants other writers left behind, so recommit only the
+        instants whose statuses you kept, and roll back only instants whose writers
+        have stopped.
+
+        Returns:
+            List[str]: The pending instant times.
+        """
+        ...
 
 @dataclass(init=False)
 class HudiWriteResult:
@@ -1122,6 +1373,289 @@ class HudiCompactionResult:
     num_file_groups: int
     num_log_files: int
     num_writes: int
+
+class HudiWriteStatus:
+    """
+    The statistics of one file a write handle staged, to pass to
+    :meth:`HudiTable.commit`.
+
+    It pickles, so a worker can return it to the committing process, and
+    round-trips through :meth:`to_json` for a checkpoint that
+    :meth:`HudiTable.recommit` reads after a restart. The JSON form carries no
+    format version: read it with the same ``hudi`` version that wrote it, on the
+    driver and every worker. Unknown fields are ignored.
+
+    Attributes:
+        file_id (Optional[str]): The file group ID.
+        partition_path (Optional[str]): The table-relative partition path.
+        path (Optional[str]): The staged file's path relative to the table root.
+        prev_base_file (Optional[str]): The base file a merge rewrote.
+        num_writes (Optional[int]): Rows in the staged file.
+        num_inserts (Optional[int]): Rows that were new records.
+        num_update_writes (Optional[int]): Rows that replaced existing records.
+        num_deletes (Optional[int]): Records deleted.
+        file_size_in_bytes (Optional[int]): Size of the staged file.
+    """
+
+    file_id: Optional[str]
+    partition_path: Optional[str]
+    path: Optional[str]
+    prev_base_file: Optional[str]
+    num_writes: Optional[int]
+    num_inserts: Optional[int]
+    num_update_writes: Optional[int]
+    num_deletes: Optional[int]
+    file_size_in_bytes: Optional[int]
+
+    def to_json(self) -> str:
+        """
+        The status as JSON, with the Java ``HoodieWriteStat`` field names under
+        ``stat``.
+        """
+        ...
+    @classmethod
+    def from_json(cls, json: str) -> "HudiWriteStatus":
+        """
+        Read a status written by :meth:`to_json`.
+
+        Raises:
+            ValueError: If ``json`` is not a write status.
+        """
+        ...
+
+class HudiCreateHandle:
+    """
+    Stages one new Parquet base file of a file group for a write started with
+    :meth:`HudiTable.start_commit`. It needs no :class:`HudiTable`, so a worker
+    builds it from what the driver sends.
+
+    Call :meth:`write`, then :meth:`close` and send the status to the driver;
+    :meth:`close` stores the handle's marker before the file unless
+    :meth:`create_marker` already did. Delete-marked rows are counted and skipped.
+    A handle is invalidated by a failed write; retry the task with a new write
+    token. A handle serializes calls from several threads.
+
+    Use handles in the process that built them, or in worker processes started
+    with the ``spawn`` or ``forkserver`` method, not ``fork``: a forked child
+    inherits the parent's async runtime without its threads.
+    """
+
+    def __init__(
+        self,
+        base_uri: str,
+        *,
+        hudi_options: Dict[str, str],
+        data_schema: "pyarrow.Schema",
+        instant: str,
+        partition_path: str,
+        file_id: str,
+        write_token: str,
+        task_partition_id: int,
+        storage_options: Optional[Dict[str, str]] = None,
+    ):
+        """
+        Validate the inputs and derive the output path. Creates no file.
+
+        Parameters:
+            base_uri (str): The table's base URI, as :attr:`HudiTable.base_url` gives.
+            hudi_options (Dict[str, str]): The resolved table options,
+                :meth:`HudiTable.hudi_options`.
+            data_schema (pyarrow.Schema): The table data schema without Hudi meta
+                fields, as :meth:`HudiTable.get_schema` returns.
+            instant (str): The instant from :meth:`HudiTable.start_commit`.
+            partition_path (str): The table-relative partition path, ``""`` for an
+                unpartitioned table.
+            file_id (str): The file group ID, unique within the partition: ASCII
+                letters, digits and ``-``.
+            write_token (str): The Java write token of this task attempt, such as
+                ``"0-1-0"``, distinct per attempt.
+            task_partition_id (int): The task's partition ID, recorded in
+                ``_hoodie_commit_seqno``.
+            storage_options (Optional[Dict[str, str]]): Storage options,
+                :meth:`HudiTable.storage_options`.
+
+        Raises:
+            HudiCoreError: For an invalid input or an unsupported table option.
+        """
+        ...
+    def path(self) -> str:
+        """The output path relative to the table root."""
+        ...
+    def create_marker(self) -> None:
+        """Create the CREATE marker for :meth:`path` now, to fail before encoding
+        rows. Optional: :meth:`close` stores it otherwise."""
+        ...
+    def can_write(self) -> bool:
+        """
+        Whether the estimated file size is below ``hoodie.parquet.max.file.size``.
+        When ``False``, close this handle and open one for a new file group.
+        """
+        ...
+    def write(self, data: WriteData) -> None:
+        """
+        Add rows routed to this file group.
+
+        Parameters:
+            data (WriteData): Rows with a string ``_hoodie_record_key`` column and
+                the data schema's columns. A Boolean ``_hoodie_is_deleted`` column
+                marks deletes; see :meth:`HudiTable.append` for accepted types.
+
+        Raises:
+            ValueError: If a timestamp has sub-microsecond precision or a column
+                cannot be cast to its writable type.
+            TypeError: If ``data`` is not a supported tabular type.
+            HudiCoreError: If the rows do not match the data schema or the handle is
+                closed.
+        """
+        ...
+    def close(self) -> HudiWriteStatus:
+        """
+        Finish and store the file without committing it.
+
+        Raises:
+            HudiCoreError: If no rows were written (delete-marked rows count), the
+                handle is closed or was invalidated by a failed write, or the output
+                already exists.
+        """
+        ...
+
+class HudiMergeHandle:
+    """
+    Stages one rewrite of a copy-on-write base file with upserts and deletes for
+    its file group, for a write started with :meth:`HudiTable.start_commit`.
+
+    The base may be the latest committed base file or a file an earlier flush of
+    the same instant staged; pass each flush's status to :meth:`HudiTable.commit`
+    in flush order.
+    """
+
+    def __init__(
+        self,
+        base_uri: str,
+        *,
+        hudi_options: Dict[str, str],
+        data_schema: "pyarrow.Schema",
+        instant: str,
+        partition_path: str,
+        file_id: str,
+        write_token: str,
+        task_partition_id: int,
+        base_file_path: Optional[str] = None,
+        log_file_paths: Optional[List[str]] = None,
+        storage_options: Optional[Dict[str, str]] = None,
+    ):
+        """
+        Validate the inputs and derive the output path. Reads and creates no file.
+
+        Parameters:
+            base_file_path (Optional[str]): The table-relative path of the base file to
+                rewrite, such as an earlier status's ``path``. Required.
+            log_file_paths (Optional[List[str]]): Must be empty: copy-on-write slices
+                have no log files.
+
+        The other parameters are those of :class:`HudiCreateHandle`.
+
+        Raises:
+            HudiCoreError: For an invalid input, a missing base file path, or an
+                unsupported table option.
+        """
+        ...
+    def path(self) -> str:
+        """The output path relative to the table root."""
+        ...
+    def create_marker(self) -> None:
+        """Create the MERGE marker for :meth:`path` now, to fail before encoding
+        rows. Optional: :meth:`close` stores it otherwise."""
+        ...
+    def write(self, data: WriteData) -> None:
+        """
+        Add upserts and deletes for this file group; see :meth:`HudiCreateHandle.write`.
+        The table's merge mode and ordering fields decide which version of a key wins.
+
+        The rows are buffered without a copy until :meth:`close`, so do not mutate
+        the buffers behind ``data`` before then.
+        """
+        ...
+    def close(self) -> Optional[HudiWriteStatus]:
+        """
+        Rewrite the base file and store the result without committing it.
+
+        Returns:
+            Optional[HudiWriteStatus]: ``None`` when nothing changed: no rows were
+            written, or they only deleted keys the base file does not have. Deleting
+            the last row is a rewrite and returns a status.
+        """
+        ...
+
+class HudiAppendHandle:
+    """
+    Stages one log file of a merge-on-read file group, with at most one data block
+    and one delete block.
+
+    :meth:`HudiTable.commit` does not yet complete merge-on-read instants.
+    """
+
+    def __init__(
+        self,
+        base_uri: str,
+        *,
+        hudi_options: Dict[str, str],
+        data_schema: "pyarrow.Schema",
+        instant: str,
+        partition_path: str,
+        file_id: str,
+        write_token: str,
+        task_partition_id: int,
+        log_version: int,
+        base_file_path: Optional[str] = None,
+        log_file_paths: Optional[List[str]] = None,
+        storage_options: Optional[Dict[str, str]] = None,
+    ):
+        """
+        Validate the inputs and derive the output path. Reads and creates no file.
+
+        Parameters:
+            log_version (int): The log file version, starting at 1 and increasing
+                when a flush rolls over within one instant.
+            base_file_path (Optional[str]): The table-relative path of the file
+                group's base file, if any.
+            log_file_paths (Optional[List[str]]): The table-relative paths of the file
+                group's log files. Omit both for a new file group.
+
+        The other parameters are those of :class:`HudiCreateHandle`.
+
+        Raises:
+            HudiCoreError: For an invalid input, a copy-on-write table, or an
+                unsupported table option.
+        """
+        ...
+    def path(self) -> str:
+        """The log file path relative to the table root."""
+        ...
+    def create_marker(self) -> None:
+        """Create the CREATE marker for :meth:`path` now, to fail before encoding
+        rows. Optional: :meth:`close` stores it otherwise."""
+        ...
+    def can_write(self) -> bool:
+        """Whether the buffered rows are below ``hoodie.logfile.max.size``."""
+        ...
+    def write(self, data: WriteData) -> None:
+        """
+        Add upserts and deletes; see :meth:`HudiCreateHandle.write`.
+
+        The rows are buffered without a copy until :meth:`close`, so do not mutate
+        the buffers behind ``data`` before then.
+        """
+        ...
+    def close(self) -> HudiWriteStatus:
+        """
+        Resolve each key's winning operation and store the log file without
+        committing it.
+
+        Raises:
+            HudiCoreError: If no rows were written or the handle is closed.
+        """
+        ...
 
 @dataclass(init=False)
 class HudiTimeline:

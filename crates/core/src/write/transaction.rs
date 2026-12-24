@@ -38,12 +38,15 @@ use crate::file_group::FileGroup;
 use crate::file_group::base_file::BaseFile;
 use crate::file_group::builder::replaced_file_groups_from_replace_commit;
 use crate::metadata::commit::{HoodieCommitMetadata, HoodieWriteStat};
+use crate::metadata::replace_commit::HoodieRequestedReplaceMetadata;
 use crate::storage::Storage;
 use crate::storage::file_metadata::FileMetadata;
 use crate::table::Table;
+use crate::table::partition::is_table_partitioned;
 use crate::timeline::instant::{Action, Instant, State};
 
 use super::WriteOperationType;
+use super::operation::table_commit_action_type;
 
 /// Options for [`Table::commit`](crate::table::Table::commit) and
 /// [`Table::recommit`](crate::table::Table::recommit).
@@ -68,6 +71,46 @@ impl CommitOptions {
         self
     }
 }
+
+/// Options for
+/// [`Table::start_commit_with_options`](crate::table::Table::start_commit_with_options).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct StartCommitOptions {
+    /// Relative partition paths whose latest file groups the replacecommit
+    /// replaces, recorded in its requested file so every commit and recommit
+    /// of the instant replaces the same ones. For `INSERT_OVERWRITE`, the only
+    /// partitions it replaces, in place of those the statuses write, so an
+    /// overwrite with no statuses still replaces them and a status in another
+    /// partition stays a plain insert (Java's static overwrite,
+    /// `SparkInsertOverwriteCommitActionExecutor#getPartitionToReplacedFileIds`).
+    /// For `DELETE_PARTITION`, the partitions it deletes, which it requires
+    /// (the `partitions` of `SparkRDDWriteClient#deletePartitions`). Refused
+    /// for every other operation. A path has no empty, `.` or `..` segment,
+    /// and is `""` only on an unpartitioned table.
+    pub partition_paths: Vec<String>,
+}
+
+impl StartCommitOptions {
+    /// Options with no partition paths.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Add partitions to [`Self::partition_paths`].
+    pub fn with_partition_paths(
+        mut self,
+        partitions: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.partition_paths
+            .extend(partitions.into_iter().map(Into::into));
+        self
+    }
+}
+
+/// The `extraMetadata` entry of a replacecommit's requested file that holds
+/// [`StartCommitOptions::partition_paths`], as a JSON array.
+const PARTITION_PATHS_KEY: &str = "partitionPaths";
 
 /// Refused before any side effect: the commit derives no record keys or
 /// column ranges, so a table whose metadata table indexes them would go stale.
@@ -99,15 +142,31 @@ fn ensure_supported(table: &Table) -> Result<()> {
 }
 
 /// Java `BaseHoodieWriteClient#startCommit` without its eager rollback: the
-/// caller may keep earlier instants open and complete them later.
-pub(crate) async fn start_commit(table: &Table, operation: WriteOperationType) -> Result<String> {
+/// caller may keep earlier instants open and complete them later. A
+/// replacecommit's requested file names the operation, as the overwrite
+/// verbs write it, and the partition paths it replaces.
+pub(crate) async fn start_commit(
+    table: &Table,
+    operation: WriteOperationType,
+    options: &StartCommitOptions,
+) -> Result<String> {
     ensure_supported(table)?;
-    if operation.is_replace() {
-        return Err(CoreError::Unsupported(format!(
-            "staged commits do not support the {} operation",
-            operation.as_ref()
-        )));
-    }
+    ensure_partition_paths(table, operation, &options.partition_paths)?;
+    let action = operation.commit_action_type(table.is_mor());
+    let requested_bytes = if action == Action::ReplaceCommit {
+        let mut requested = HoodieRequestedReplaceMetadata::for_operation(operation.as_ref());
+        if !options.partition_paths.is_empty() {
+            let paths = serde_json::to_string(&options.partition_paths)
+                .map_err(|e| CoreError::Write(format!("cannot record partition paths: {e}")))?;
+            requested
+                .extra_metadata
+                .get_or_insert_with(HashMap::new)
+                .insert(PARTITION_PATHS_KEY.to_string(), paths);
+        }
+        requested.to_avro_bytes()?
+    } else {
+        Vec::new()
+    };
     let storage = table.file_system_view.storage.clone();
     let lock = super::lock::lock_provider_for(table);
     let _locked = lock.lock().await?;
@@ -116,9 +175,13 @@ pub(crate) async fn start_commit(table: &Table, operation: WriteOperationType) -
     ))
     .await;
     let timeline = timeline_dir(table);
-    let requested = format!("{timeline}/{instant}.{}.requested", Action::Commit.as_ref());
-    let inflight = format!("{timeline}/{instant}.inflight");
-    storage.put_file_if_absent(&requested, Vec::new()).await?;
+    let mut fencing: Instant = format!("{instant}.{}.requested", action.as_ref()).parse()?;
+    let requested = fencing.relative_path_with_base(&timeline)?;
+    fencing.state = State::Inflight;
+    let inflight = fencing.relative_path_with_base(&timeline)?;
+    storage
+        .put_file_if_absent(&requested, requested_bytes)
+        .await?;
     // The commit reads the operation back from here, so a recommit after a
     // restart needs only the instant.
     let inflight_bytes = inflight_commit_metadata_bytes(operation.as_ref(), is_layout_two(table))?;
@@ -132,9 +195,11 @@ pub(crate) async fn start_commit(table: &Table, operation: WriteOperationType) -
     Ok(instant)
 }
 
-/// The state of a commit instant on the active timeline.
+/// The state of an instant of an action [`start_commit`] creates, on the
+/// active timeline.
 enum CommitState {
-    Inflight,
+    /// Inflight, with its action and the name of its inflight file.
+    Inflight(Action, String),
     /// Completed, with its completion time on timeline layout 2.
     Completed(Option<String>),
     Other,
@@ -145,38 +210,54 @@ async fn timeline_files(table: &Table) -> Result<Vec<FileMetadata>> {
     Ok(storage.list_files(Some(&timeline_dir(table))).await?)
 }
 
-fn is_inflight_commit(pending: &PendingInstant) -> bool {
-    pending.action == Action::Commit.as_ref()
-        && pending
-            .fencing_files
-            .iter()
-            .any(|name| name.ends_with(".inflight"))
+/// Whether [`start_commit`] creates instants of `action` on `table`: those
+/// of `CommitUtils#getCommitActionType` for every operation.
+fn is_staged_action(table: &Table, action: &str) -> bool {
+    action == Action::ReplaceCommit.as_ref()
+        || action == table_commit_action_type(table.is_mor()).as_ref()
 }
 
-fn commit_state(files: &[FileMetadata], instant: &str) -> CommitState {
+/// The inflight file of `pending` when it is an inflight instant of an
+/// action [`start_commit`] creates.
+fn staged_inflight_file<'a>(table: &Table, pending: &'a PendingInstant) -> Option<&'a str> {
+    if !is_staged_action(table, &pending.action) {
+        return None;
+    }
+    pending
+        .fencing_files
+        .iter()
+        .map(String::as_str)
+        .find(|name| name.ends_with(".inflight"))
+}
+
+fn commit_state(table: &Table, files: &[FileMetadata], instant: &str) -> CommitState {
     for file in files {
         if let Ok(parsed) = file.name.parse::<Instant>()
             && parsed.requested_time == instant
-            && parsed.action == Action::Commit
+            && is_staged_action(table, parsed.action.as_ref())
             && parsed.state == State::Completed
         {
             return CommitState::Completed(parsed.completion_time);
         }
     }
-    if timeline_listing(files)
+    timeline_listing(files)
         .pending
         .iter()
-        .any(|pending| pending.timestamp == instant && is_inflight_commit(pending))
-    {
-        CommitState::Inflight
-    } else {
-        CommitState::Other
-    }
+        .filter(|pending| pending.timestamp == instant)
+        .find_map(|pending| {
+            let inflight = staged_inflight_file(table, pending)?;
+            Some(CommitState::Inflight(
+                pending.action.parse().ok()?,
+                inflight.to_string(),
+            ))
+        })
+        .unwrap_or(CommitState::Other)
 }
 
-fn ensure_inflight(state: &CommitState, instant: &str) -> Result<()> {
+/// The action and inflight file name of an inflight `state`.
+fn ensure_inflight<'a>(state: &'a CommitState, instant: &str) -> Result<(&'a Action, &'a str)> {
     match state {
-        CommitState::Inflight => Ok(()),
+        CommitState::Inflight(action, inflight) => Ok((action, inflight)),
         CommitState::Completed(_) => Err(CoreError::Write(format!(
             "cannot commit {instant}: it is already completed"
         ))),
@@ -205,12 +286,12 @@ async fn ensure_not_rolling_back(
     Ok(())
 }
 
-/// Inflight commit instants, oldest first.
+/// Inflight instants of the actions [`start_commit`] creates, oldest first.
 pub(crate) async fn pending_commits(table: &Table) -> Result<Vec<String>> {
     Ok(timeline_listing(&timeline_files(table).await?)
         .pending
         .into_iter()
-        .filter(is_inflight_commit)
+        .filter(|pending| staged_inflight_file(table, pending).is_some())
         .map(|pending| pending.timestamp)
         .collect())
 }
@@ -235,25 +316,49 @@ pub(crate) async fn commit(
         .collect();
     let parallelism = write_task_parallelism(table);
     let bytes;
+    let action;
+    let partition_to_replace_file_ids;
     let metadata_commit_fenced = {
         let lock = super::lock::lock_provider_for(table);
         let locked = lock.lock().await?;
         let files = timeline_files(table).await?;
-        match commit_state(&files, instant) {
-            CommitState::Completed(completion) if recommit => {
-                drop(locked);
-                markers::delete_marker_dir(storage.as_ref(), instant).await;
-                return Ok(write_result(instant, completion, &stats));
-            }
-            state => ensure_inflight(&state, instant)?,
+        let state = commit_state(table, &files, instant);
+        if let CommitState::Completed(completion) = &state
+            && recommit
+        {
+            drop(locked);
+            markers::delete_marker_dir(storage.as_ref(), instant).await;
+            return Ok(write_result(instant, completion.clone(), &stats));
         }
+        let (started_action, inflight) = ensure_inflight(&state, instant)?;
+        action = started_action.clone();
         ensure_not_rolling_back(table, &files, instant).await?;
-        let operation = started_operation(table, instant).await?;
+        let operation = started_operation(table, instant, inflight).await?;
+        let partition_paths = if action == Action::ReplaceCommit {
+            started_partition_paths(table, instant).await?
+        } else {
+            Vec::new()
+        };
+        ensure_operation_input(instant, operation, &stats, &partition_paths)?;
+        ensure_no_pending_clustering(&files, instant, action == Action::ReplaceCommit, &stats)?;
+        partition_to_replace_file_ids = if action == Action::ReplaceCommit {
+            let replaced = partition_to_replace_file_ids_at_commit(
+                table,
+                &files,
+                instant,
+                operation,
+                &stats,
+                &partition_paths,
+            );
+            Some(replaced.await?)
+        } else {
+            None
+        };
         bytes = commit_metadata_bytes_with_extra(
             table,
             operation.as_ref(),
             stats_by_partition(stats.clone()),
-            None,
+            partition_to_replace_file_ids.clone(),
             schema,
             &options.extra_metadata,
         )?;
@@ -296,26 +401,27 @@ pub(crate) async fn commit(
     let updated = update_metadata_table(table, instant, schema, updates).await?;
     // No paths to delete on failure: the caller may have acked the files, and
     // completes the instant again with `recommit`.
-    let completed = complete_updated_write(
-        table,
-        instant,
-        Action::Commit,
-        bytes,
-        updated,
-        &[],
-        Some(&stats),
-    )
-    .await?;
+    let staged = StagedCommit {
+        stats: &stats,
+        partition_to_replace_file_ids: partition_to_replace_file_ids.as_ref(),
+    };
+    let completed =
+        complete_updated_write(table, instant, action, bytes, updated, &[], Some(staged)).await?;
     Ok(WriteResult {
         completion_time: completed.completion_time,
         ..result
     })
 }
 
-/// The operation [`start_commit`] recorded in the inflight file of `instant`.
-/// An empty or unreadable file, as some writers leave, records none.
-async fn started_operation(table: &Table, instant: &str) -> Result<WriteOperationType> {
-    let path = format!("{}/{instant}.inflight", timeline_dir(table));
+/// The operation [`start_commit`] recorded in `inflight`, the inflight file
+/// of `instant`. An empty or unreadable file, as some writers leave, records
+/// none.
+async fn started_operation(
+    table: &Table,
+    instant: &str,
+    inflight: &str,
+) -> Result<WriteOperationType> {
+    let path = format!("{}/{inflight}", timeline_dir(table));
     let bytes = table.file_system_view.storage.get_file_data(&path).await?;
     let metadata = if is_layout_two(table) {
         HoodieCommitMetadata::from_avro_bytes(&bytes).ok()
@@ -330,6 +436,264 @@ async fn started_operation(table: &Table, instant: &str) -> Result<WriteOperatio
     }
 }
 
+/// The partition paths [`start_commit`] recorded in the requested file of the
+/// replacecommit `instant`: none when it was given none, or when the file is
+/// empty or unreadable, as another writer may leave it.
+async fn started_partition_paths(table: &Table, instant: &str) -> Result<Vec<String>> {
+    let requested: Instant =
+        format!("{instant}.{}.requested", Action::ReplaceCommit.as_ref()).parse()?;
+    let path = requested.relative_path_with_base(&timeline_dir(table))?;
+    let bytes = table.file_system_view.storage.get_file_data(&path).await?;
+    let metadata = HoodieRequestedReplaceMetadata::from_avro_bytes(&bytes).ok();
+    match metadata
+        .as_ref()
+        .and_then(|metadata| metadata.extra_metadata.as_ref())
+        .and_then(|extra| extra.get(PARTITION_PATHS_KEY))
+    {
+        Some(paths) => serde_json::from_str(paths).map_err(|e| {
+            CoreError::Write(format!(
+                "cannot commit {instant}: its requested file records unreadable partition \
+                 paths: {e}"
+            ))
+        }),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// Refused before [`start_commit`] stores anything: partition paths for an
+/// operation that does not take them, a `DELETE_PARTITION` with none, or a
+/// malformed one. Only `INSERT_OVERWRITE` and `DELETE_PARTITION` name
+/// partitions.
+fn ensure_partition_paths(
+    table: &Table,
+    operation: WriteOperationType,
+    partition_paths: &[String],
+) -> Result<()> {
+    let name = operation.as_ref();
+    let deletes_partitions = operation == WriteOperationType::DeletePartition;
+    let names_partitions = deletes_partitions || operation == WriteOperationType::InsertOverwrite;
+    if deletes_partitions && partition_paths.is_empty() {
+        return Err(CoreError::Write(format!(
+            "cannot start {name}: it names no partitions to delete"
+        )));
+    }
+    if !names_partitions && !partition_paths.is_empty() {
+        return Err(CoreError::Write(format!(
+            "cannot start {name}: partition paths are for INSERT_OVERWRITE and \
+             DELETE_PARTITION"
+        )));
+    }
+    let partitioned = is_table_partitioned(&table.hudi_configs)?;
+    let malformed = |path: &&String| {
+        if path.is_empty() {
+            partitioned
+        } else {
+            !partitioned
+                || path
+                    .split('/')
+                    .any(|segment| matches!(segment, "" | "." | ".."))
+        }
+    };
+    if let Some(path) = partition_paths.iter().find(malformed) {
+        return Err(CoreError::Write(format!(
+            "cannot start {name}: '{path}' is not a partition path of this table; a path has \
+             no empty, '.' or '..' segment, and is empty only on an unpartitioned table"
+        )));
+    }
+    Ok(())
+}
+
+/// Refused before any side effect: input the operation does not take. An
+/// overwrite writes only new file groups, as Java's insert-overwrite
+/// partitioner assigns its records only to new ones, and a partition delete
+/// (Java `SparkDeletePartitionCommitActionExecutor`) writes no files and
+/// names its partitions, which an instant another writer started may not
+/// record.
+fn ensure_operation_input(
+    instant: &str,
+    operation: WriteOperationType,
+    stats: &[HoodieWriteStat],
+    partition_paths: &[String],
+) -> Result<()> {
+    let name = operation.as_ref();
+    let deletes_partitions = operation == WriteOperationType::DeletePartition;
+    if deletes_partitions && partition_paths.is_empty() {
+        return Err(CoreError::Write(format!(
+            "cannot commit {instant}: {name} names no partitions to delete"
+        )));
+    }
+    if deletes_partitions && let Some(stat) = stats.first() {
+        return Err(CoreError::Write(format!(
+            "cannot commit {instant}: {name} writes no files, and a status names {}",
+            stat.path.as_deref().unwrap_or_default()
+        )));
+    }
+    if operation.is_replace()
+        && let Some(stat) = stats.iter().find(|stat| stat.prev_base_file.is_some())
+    {
+        return Err(CoreError::Write(format!(
+            "cannot commit {instant}: {name} writes only new file groups, and {} was merged \
+             from {}",
+            stat.path.as_deref().unwrap_or_default(),
+            stat.prev_base_file.as_deref().unwrap_or_default()
+        )));
+    }
+    Ok(())
+}
+
+/// Whether a status writes a file group that already has files, which a
+/// pending clustering plan may read.
+fn touches_existing_file_group(stat: &HoodieWriteStat) -> bool {
+    stat.prev_base_file.is_some()
+}
+
+/// Java refuses to replace or write a file group a pending clustering plan
+/// reads (`BaseSparkCommitActionExecutor#clusteringHandleUpdate`,
+/// `DeletePartitionUtils#checkForPendingTableServiceActions`, and the pending
+/// clustering candidates of
+/// `SimpleConcurrentFileWritesConflictResolutionStrategy`). This crate does
+/// not read clustering plans, so any pending clustering refuses a
+/// replacecommit or a commit that writes an existing file group. A pending
+/// clustering is a `.clustering.*` instant: table version 8 names it so,
+/// and the upgrade to it renames version 6's clustering replacecommits.
+fn ensure_no_pending_clustering(
+    timeline: &[FileMetadata],
+    instant: &str,
+    replaces: bool,
+    stats: &[HoodieWriteStat],
+) -> Result<()> {
+    if !replaces && !stats.iter().any(touches_existing_file_group) {
+        return Ok(());
+    }
+    match timeline_listing(timeline)
+        .pending
+        .iter()
+        .find(|pending| pending.action == "clustering")
+    {
+        Some(clustering) => Err(CoreError::Write(format!(
+            "cannot commit {instant}: clustering {} is pending, and a commit that replaces or \
+             writes an existing file group is not checked against clustering plans",
+            clustering.timestamp
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// The replacecommit's `partitionToReplaceFileIds`: the latest file groups of
+/// the partition paths [`start_commit`] recorded, or without them of the
+/// partitions the statuses write (Java
+/// `SparkInsertOverwriteCommitActionExecutor#getPartitionToReplacedFileIds`),
+/// of every partition the table lists
+/// (`SparkInsertOverwriteTableCommitActionExecutor`), or of the partitions to
+/// delete (`SparkDeletePartitionCommitActionExecutor`). Every such partition
+/// has an entry, empty when it has no file group, as in Java. Read under the
+/// table lock from the timeline as it is now, not as this handle loaded it,
+/// listing only the named partitions unless the whole table is replaced.
+///
+/// On a copy-on-write table, a file group that a commit (not a
+/// replacecommit) completed after `instant` was requested created is left
+/// out: the overwrite did not read it, and it survives, as when Java lists
+/// the partition before that commit completes. Counting it would make that
+/// commit conflict with every attempt to commit the instant. A replacecommit's
+/// new file groups, the output of another overwrite or of a clustering, stay
+/// in, so it conflicts; so do those of a merge-on-read deltacommit, whose
+/// log-file stats do not mark a new file group.
+async fn partition_to_replace_file_ids_at_commit(
+    table: &mut Table,
+    timeline: &[FileMetadata],
+    instant: &str,
+    operation: WriteOperationType,
+    stats: &[HoodieWriteStat],
+    partition_paths: &[String],
+) -> Result<HashMap<String, Vec<String>>> {
+    table.timeline.reload_completed_commits().await?;
+    table.clear_read_caches();
+    let mut replaced =
+        list_partition_to_replace_file_ids(table, operation, stats, partition_paths).await?;
+    if table.is_mor() || replaced.values().all(Vec::is_empty) {
+        return Ok(replaced);
+    }
+    let mut created: HashSet<(String, String)> = HashSet::new();
+    for (other, metadata) in commits_completed_since(table, timeline, instant).await? {
+        if other.action != Action::Commit {
+            continue;
+        }
+        for (partition, stat) in HoodieCommitMetadata::from_json_map(&metadata)?.iter_write_stats()
+        {
+            if let Some(file_id) = &stat.file_id
+                && creates_file_group(stat, &other.requested_time)
+            {
+                created.insert((partition.clone(), file_id.clone()));
+            }
+        }
+    }
+    for (partition, ids) in &mut replaced {
+        ids.retain(|id| !created.contains(&(partition.clone(), id.clone())));
+    }
+    Ok(replaced)
+}
+
+/// Whether `stat` of the copy-on-write commit `instant` is the first write
+/// of its file group: Java records the previous commit of a new file group as
+/// `"null"`. A group the commit created and then merged into again records
+/// `instant` itself, with no previous base file, as [`merge_stat`] keeps the
+/// last flush's previous commit and the first flush's previous base file.
+fn creates_file_group(stat: &HoodieWriteStat, instant: &str) -> bool {
+    match stat.prev_commit.as_deref() {
+        None | Some("null") => true,
+        Some(previous) => {
+            previous == instant && stat.prev_base_file.as_deref().is_none_or(str::is_empty)
+        }
+    }
+}
+
+async fn list_partition_to_replace_file_ids(
+    table: &Table,
+    operation: WriteOperationType,
+    stats: &[HoodieWriteStat],
+    partition_paths: &[String],
+) -> Result<HashMap<String, Vec<String>>> {
+    if operation == WriteOperationType::InsertOverwriteTable {
+        let mut replaced: HashMap<String, Vec<String>> = table
+            .all_partition_paths()
+            .await?
+            .into_iter()
+            .map(|partition| (partition, Vec::new()))
+            .collect();
+        for (partition, file_id) in super::rewrite::latest_file_groups(table).await? {
+            replaced.entry(partition).or_default().push(file_id);
+        }
+        return Ok(replaced);
+    }
+    let partitions: BTreeSet<String> = if partition_paths.is_empty() {
+        stats.iter().map(|s| partition_of(s).to_string()).collect()
+    } else {
+        partition_paths.iter().cloned().collect()
+    };
+    let Some(timestamp) = table.timeline.get_latest_commit_time_as_option() else {
+        return Ok(partitions.into_iter().map(|p| (p, Vec::new())).collect());
+    };
+    let view = table.timeline.create_view_as_of(timestamp).await?;
+    let fs_view = &table.file_system_view;
+    let listings: Vec<_> = partitions
+        .into_iter()
+        .map(|partition| {
+            let view = &view;
+            async move {
+                let slices = fs_view
+                    .get_file_slices_of_partition(&partition, view, None)
+                    .await?;
+                let ids = slices.iter().map(|s| s.file_id().to_string()).collect();
+                Ok::<_, CoreError>((partition, ids))
+            }
+        })
+        .collect();
+    futures::stream::iter(listings)
+        .buffer_unordered(write_task_parallelism(table))
+        .try_collect()
+        .await
+}
+
 /// Java `BaseHoodieWriteClient#rollback` for a pending write instant: deletes
 /// the files its markers name and its metadata table writes, then completes a
 /// rollback instant. A rollback that a crash left pending on `instant` is
@@ -340,7 +704,7 @@ pub(crate) async fn rollback(table: &Table, instant: &str) -> Result<bool> {
     let lock = super::lock::lock_provider_for(table);
     let _locked = lock.lock().await?;
     let files = timeline_files(table).await?;
-    if let CommitState::Completed(_) = commit_state(&files, instant) {
+    if let CommitState::Completed(_) = commit_state(table, &files, instant) {
         return Err(CoreError::Write(format!(
             "cannot roll back {instant}: it is already completed"
         )));
@@ -365,28 +729,53 @@ async fn rollback_and_fence_metadata_commit(table: &Table, instant: &str) -> Res
     Ok(true)
 }
 
+/// What a staged commit completes, checked under the table lock first.
+#[derive(Clone, Copy)]
+pub(crate) struct StagedCommit<'a> {
+    pub(crate) stats: &'a [HoodieWriteStat],
+    /// The file groups a replacecommit replaces, by partition.
+    pub(crate) partition_to_replace_file_ids: Option<&'a HashMap<String, Vec<String>>>,
+}
+
 /// Checks run under the table lock before a staged commit completes: the
 /// instant is still inflight, no pending rollback targets it (one may have
 /// been stored since the commit first checked), and every file group it
 /// writes is still at the base file it was merged from and not retired by a
 /// completed replacecommit, a narrower check than Java's OCC conflict
 /// resolution. A partition with no merge is checked through
-/// `committed_file_ids`. On a refusal of an instant that has not completed,
-/// what this commit wrote to the metadata table is rolled back.
+/// `committed_file_ids`. A replacecommit is also checked against the commits
+/// that completed since it was requested. On a refusal of an instant that has
+/// not completed, what this commit wrote to the metadata table is rolled back.
 pub(crate) async fn ensure_committable(
     table: &Table,
     instant: &str,
-    stats: &[HoodieWriteStat],
+    staged: StagedCommit<'_>,
 ) -> Result<()> {
     let storage = table.file_system_view.storage.as_ref();
     let files = timeline_files(table).await?;
-    let state = commit_state(&files, instant);
+    let state = commit_state(table, &files, instant);
     let checked = match ensure_inflight(&state, instant) {
-        Ok(()) => match ensure_not_rolling_back(table, &files, instant).await {
-            Ok(()) => ensure_no_conflict(table, &files, instant, stats).await,
+        Ok(_) => match ensure_not_rolling_back(table, &files, instant).await {
+            Ok(()) => match ensure_no_conflict(table, &files, instant, staged.stats).await {
+                Ok(()) => match ensure_no_pending_clustering(
+                    &files,
+                    instant,
+                    staged.partition_to_replace_file_ids.is_some(),
+                    staged.stats,
+                ) {
+                    Ok(()) => match staged.partition_to_replace_file_ids {
+                        Some(replaced) => {
+                            ensure_no_replace_conflict(table, &files, instant, replaced).await
+                        }
+                        None => Ok(()),
+                    },
+                    error => error,
+                },
+                error => error,
+            },
             error => error,
         },
-        error => error,
+        Err(error) => Err(error),
     };
     if checked.is_err()
         && !matches!(state, CommitState::Completed(_))
@@ -447,6 +836,96 @@ async fn ensure_no_conflict(
                  '{file_id}' in partition '{partition}', whose latest base file is {latest:?}, \
                  not {:?}",
                 stat.prev_base_file
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The commits, deltacommits and replacecommits in `timeline` that completed
+/// after `instant` was requested, leaving out compactions on a merge-on-read
+/// table, with their commit metadata: the candidates of Java
+/// `SimpleConcurrentFileWritesConflictResolutionStrategy#getCandidateInstants`.
+async fn commits_completed_since(
+    table: &Table,
+    timeline: &[FileMetadata],
+    instant: &str,
+) -> Result<
+    Vec<(
+        Instant,
+        std::sync::Arc<serde_json::Map<String, serde_json::Value>>,
+    )>,
+> {
+    let candidates: Vec<Instant> = timeline
+        .iter()
+        .filter_map(|file| file.name.parse::<Instant>().ok())
+        .filter(|other| {
+            other.state == State::Completed
+                && matches!(
+                    other.action,
+                    Action::Commit | Action::DeltaCommit | Action::ReplaceCommit
+                )
+                && !(table.is_mor() && other.action == Action::Commit)
+                && other
+                    .completion_time
+                    .as_deref()
+                    .is_some_and(|completion| completion > instant)
+        })
+        .collect();
+    let reads: Vec<_> = candidates
+        .into_iter()
+        .map(|other| async move {
+            let metadata = table.timeline.get_instant_metadata(&other).await?;
+            Ok::<_, CoreError>((other, metadata))
+        })
+        .collect();
+    futures::stream::iter(reads)
+        .buffer_unordered(write_task_parallelism(table))
+        .try_collect()
+        .await
+}
+
+/// Java `SimpleConcurrentFileWritesConflictResolutionStrategy#hasConflict`
+/// for a replacecommit, against [`commits_completed_since`] `instant` was
+/// requested: one that wrote or replaced a file group this commit replaces
+/// conflicts (`ConcurrentOperation#getMutatedPartitionAndFileIds`).
+async fn ensure_no_replace_conflict(
+    table: &Table,
+    timeline: &[FileMetadata],
+    instant: &str,
+    partition_to_replace_file_ids: &HashMap<String, Vec<String>>,
+) -> Result<()> {
+    let replaced: HashSet<(&str, &str)> = partition_to_replace_file_ids
+        .iter()
+        .flat_map(|(partition, ids)| ids.iter().map(move |id| (partition.as_str(), id.as_str())))
+        .collect();
+    if replaced.is_empty() {
+        return Ok(());
+    }
+    for (other, metadata) in commits_completed_since(table, timeline, instant).await? {
+        let mut mutated: Vec<(String, String, &str)> =
+            HoodieCommitMetadata::from_json_map(&metadata)?
+                .iter_write_stats()
+                .filter_map(|(partition, stat)| {
+                    Some((partition.clone(), stat.file_id.clone()?, "wrote"))
+                })
+                .collect();
+        if other.action == Action::ReplaceCommit {
+            mutated.extend(
+                replaced_file_groups_from_replace_commit(&metadata)?
+                    .into_iter()
+                    .map(|group| (group.partition_path, group.file_id, "replaced")),
+            );
+        }
+        if let Some((partition, file_id, how)) = mutated
+            .iter()
+            .find(|(partition, id, _)| replaced.contains(&(partition.as_str(), id.as_str())))
+        {
+            return Err(CoreError::Write(format!(
+                "cannot commit {instant}: it conflicts with commit {}, which completed after it \
+                 started and {how} file group '{file_id}' in partition '{partition}' that this \
+                 commit replaces",
+                other.requested_time
             )));
         }
     }

@@ -33,6 +33,7 @@ use crate::config::HudiConfigs;
 use crate::config::table::HudiTableConfig::RecordKeyFields;
 use crate::error::CoreError;
 use crate::keygen::{KeyGeneratorKind, encodes_single_key_field_name, key_generator_kind};
+use crate::write::ensure_complex_keygen_validated;
 
 /// Java `KeyGenerator.NULL_RECORDKEY_PLACEHOLDER`.
 pub(crate) const NULL_RECORDKEY_PLACEHOLDER: &str = "__null__";
@@ -108,17 +109,31 @@ pub(crate) fn construct_record_key(
     values: &[StringArray],
     row: usize,
 ) -> std::result::Result<String, String> {
-    let parts = fields.iter().zip(values);
-    let len: usize = parts
-        .clone()
+    let len: usize = fields
+        .iter()
+        .zip(values)
         .map(|(field, column)| {
             let value = column.value_length(row) as usize;
             field.len() + 2 + value.max(EMPTY_RECORDKEY_PLACEHOLDER.len())
         })
         .sum();
     let mut key = String::with_capacity(len);
+    if write_record_key(&mut key, fields, values, row) {
+        return Err(entirely_null_or_empty_message(&key, fields));
+    }
+    Ok(key)
+}
+
+/// Appends the [`construct_record_key`] key of `row` to `key` and returns
+/// whether every part was null or empty, which Java rejects.
+fn write_record_key(
+    key: &mut String,
+    fields: &[String],
+    values: &[StringArray],
+    row: usize,
+) -> bool {
     let mut entirely_null_or_empty = true;
-    for (i, (field, column)) in parts.enumerate() {
+    for (i, (field, column)) in fields.iter().zip(values).enumerate() {
         if i > 0 {
             key.push(RECORD_KEY_PARTS_SEPARATOR);
         }
@@ -133,13 +148,14 @@ pub(crate) fn construct_record_key(
             entirely_null_or_empty = false;
         }
     }
-    if entirely_null_or_empty {
-        return Err(format!(
-            "recordKey values: \"{key}\" for fields: [{}] cannot be entirely null or empty.",
-            fields.join(", ")
-        ));
-    }
-    Ok(key)
+    entirely_null_or_empty
+}
+
+fn entirely_null_or_empty_message(key: &str, fields: &[String]) -> String {
+    format!(
+        "recordKey values: \"{key}\" for fields: [{}] cannot be entirely null or empty.",
+        fields.join(", ")
+    )
 }
 
 /// Java `KeyGenUtils.getRecordKeyFields`: the configured record key fields,
@@ -157,30 +173,104 @@ pub(crate) fn configured_record_key_fields(hudi_configs: &HudiConfigs) -> Result
         .collect())
 }
 
-/// Record keys of `batch` derived from the configured record key fields, as
-/// the table's key generator encodes them (Java `KeyGenerator.getRecordKey`).
-/// Fails on a table with auto-generated keys, which no row value determines.
+/// Builds the `_hoodie_record_key` column of `batch` from the table's record
+/// key fields, as its key generator encodes them, for the write handles'
+/// `write`. Pass the table's configs (`table.hudi_configs`), or the options
+/// given to `WriteHandleBuilder::with_resolved_options`.
+///
+/// Keys are `field:value` parts joined by `,`, with `__null__` and `__empty__`
+/// placeholders. A single field is the bare value when the key generator does
+/// not encode the field name: the simple and non-partitioned key generators,
+/// and the complex one below table version 9 with
+/// `hoodie.write.complex.keygen.new.encoding=true`.
+///
+/// # Errors
+///
+/// [`CoreError::Unsupported`] for a table with auto-generated keys, an
+/// unsupported key generator, the simple key generator with several fields,
+/// a key field type whose rendering is not reproduced, or a table below
+/// version 9 declaring the complex key generator with one field while
+/// `hoodie.write.complex.keygen.validation.enable` is on. [`CoreError::Schema`]
+/// for a missing key field. [`CoreError::Write`] for a null or empty bare key,
+/// a key whose every part is null or empty, or keys over 2 GiB in one batch.
+///
+/// # Example
+///
+/// ```
+/// use std::sync::Arc;
+///
+/// use arrow::array::{Array, ArrayRef, Int32Array, StringArray};
+/// use arrow::record_batch::RecordBatch;
+/// use hudi_core::config::HudiConfigs;
+/// use hudi_core::keygen::record_key_column;
+///
+/// let configs = HudiConfigs::new([("hoodie.table.recordkey.fields", "id,region")]);
+/// let batch = RecordBatch::try_from_iter([
+///     ("id", Arc::new(Int32Array::from(vec![1, 2])) as ArrayRef),
+///     ("region", Arc::new(StringArray::from(vec![Some("us"), None])) as ArrayRef),
+/// ])?;
+/// let keys = record_key_column(&configs, &batch)?;
+/// assert_eq!(keys.value(0), "id:1,region:us");
+/// assert_eq!(keys.value(1), "id:2,region:__null__");
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn record_key_column(hudi_configs: &HudiConfigs, batch: &RecordBatch) -> Result<StringArray> {
+    ensure_complex_keygen_validated(hudi_configs)?;
+    configured_record_key_column(hudi_configs, batch)
+}
+
+/// Record keys from the configured fields, as owned strings (Java
+/// `KeyGenerator.getRecordKey`). Write callers run the guards in `Table::validate_for_write`.
 pub(crate) fn record_keys_for_batch(
     hudi_configs: &HudiConfigs,
     batch: &RecordBatch,
 ) -> Result<Vec<String>> {
+    Ok(into_strings(&configured_record_key_column(
+        hudi_configs,
+        batch,
+    )?))
+}
+
+fn configured_record_key_column(
+    hudi_configs: &HudiConfigs,
+    batch: &RecordBatch,
+) -> Result<StringArray> {
     let record_key_fields = configured_record_key_fields(hudi_configs)?;
     if record_key_fields.is_empty() {
         return Err(CoreError::Unsupported(
             "auto-generated record keys cannot be derived from row values".to_string(),
         ));
     }
-    encode_record_keys(hudi_configs, &record_key_fields, batch)
+    encode_record_key_column(hudi_configs, &record_key_fields, batch)
 }
 
-/// Several fields, or one field under the complex key generator, encode as
-/// `field:value` parts (Java `KeyGenUtils.getRecordKey(record, fields, ..)`);
-/// one field otherwise is the bare value, which may not be null or empty.
+/// [`encode_record_key_column`] as owned strings.
 pub(crate) fn encode_record_keys(
     hudi_configs: &HudiConfigs,
     fields: &[String],
     batch: &RecordBatch,
 ) -> Result<Vec<String>> {
+    Ok(into_strings(&encode_record_key_column(
+        hudi_configs,
+        fields,
+        batch,
+    )?))
+}
+
+fn into_strings(keys: &StringArray) -> Vec<String> {
+    (0..keys.len())
+        .map(|row| keys.value(row).to_string())
+        .collect()
+}
+
+/// Several fields, or one field under the complex key generator, encode as
+/// `field:value` parts (Java `KeyGenUtils.getRecordKey(record, fields, ..)`);
+/// one field otherwise is the bare value, which may not be null or empty.
+pub(crate) fn encode_record_key_column(
+    hudi_configs: &HudiConfigs,
+    fields: &[String],
+    batch: &RecordBatch,
+) -> Result<StringArray> {
     if fields.len() > 1 && key_generator_kind(hudi_configs)? == KeyGeneratorKind::Simple {
         return Err(CoreError::Unsupported(format!(
             "the simple key generator expects a single record key field; got '{}'",
@@ -199,20 +289,59 @@ pub(crate) fn encode_record_keys(
     if let ([field], [column]) = (fields, values.as_slice())
         && !encodes_single_key_field_name(hudi_configs)?
     {
-        return (0..batch.num_rows())
-            .map(|row| {
-                if column.is_null(row) || column.value(row).is_empty() {
-                    return Err(CoreError::Write(format!(
-                        "record key field '{field}' must be non-null and non-empty"
-                    )));
-                }
-                Ok(column.value(row).to_string())
-            })
-            .collect();
+        // The rendered column is already the key column once every value is valid.
+        if (0..column.len()).any(|row| column.is_null(row) || column.value(row).is_empty()) {
+            return Err(CoreError::Write(format!(
+                "record key field '{field}' must be non-null and non-empty"
+            )));
+        }
+        return Ok(column.clone());
     }
-    (0..batch.num_rows())
-        .map(|row| construct_record_key(fields, &values, row).map_err(CoreError::Write))
-        .collect()
+    build_composite_keys(fields, &values, batch.num_rows(), MAX_KEY_BYTES)
+}
+
+/// i32 offsets bound a `StringArray`'s value bytes.
+const MAX_KEY_BYTES: usize = i32::MAX as usize;
+
+/// Encodes every row through one reused key buffer into one builder, failing
+/// instead of overflowing the offsets past `max_bytes`.
+fn build_composite_keys(
+    fields: &[String],
+    values: &[StringArray],
+    rows: usize,
+    max_bytes: usize,
+) -> Result<StringArray> {
+    let bytes: usize = fields
+        .iter()
+        .zip(values)
+        .map(|(field, column)| {
+            let offsets = column.value_offsets();
+            let value_bytes = offsets
+                .first()
+                .zip(offsets.last())
+                .map_or(0, |(first, last)| (last - first) as usize);
+            value_bytes
+                + column.null_count() * NULL_RECORDKEY_PLACEHOLDER.len()
+                + rows * (field.len() + 2)
+        })
+        .sum();
+    let mut keys = StringBuilder::with_capacity(rows, bytes.min(max_bytes));
+    let mut key = String::new();
+    for row in 0..rows {
+        key.clear();
+        if write_record_key(&mut key, fields, values, row) {
+            return Err(CoreError::Write(entirely_null_or_empty_message(
+                &key, fields,
+            )));
+        }
+        if keys.values_slice().len() + key.len() > max_bytes {
+            return Err(CoreError::Write(
+                "record keys of one batch exceed 2 GiB; split the batch".to_string(),
+            ));
+        }
+        keys.append_value(&key);
+    }
+    Ok(keys.finish())
 }
 
 fn downcast<'a, A: 'static>(column: &'a dyn Array, field: &str) -> Result<&'a A> {
@@ -358,6 +487,280 @@ mod tests {
             construct_record_key(&fields, &values, 2).unwrap_err(),
             "recordKey values: \"a:__empty__,b:__null__\" for fields: [a, b] cannot be \
              entirely null or empty."
+        );
+    }
+
+    fn key_configs(pairs: &[(&str, &str)]) -> HudiConfigs {
+        HudiConfigs::new(pairs.iter().map(|(k, v)| (*k, v.to_string())))
+    }
+
+    fn batch_of(columns: Vec<(&str, ArrayRef)>) -> RecordBatch {
+        RecordBatch::try_from_iter(columns).unwrap()
+    }
+
+    /// An oracle independent of the key writer: one `format!` per part, joined.
+    fn per_row_record_keys(hudi_configs: &HudiConfigs, batch: &RecordBatch) -> Vec<String> {
+        let fields = configured_record_key_fields(hudi_configs).unwrap();
+        let values: Vec<StringArray> = fields
+            .iter()
+            .map(|f| render_key_field(batch.column_by_name(f).unwrap().as_ref(), f).unwrap())
+            .collect();
+        if fields.len() == 1 && !encodes_single_key_field_name(hudi_configs).unwrap() {
+            return (0..batch.num_rows())
+                .map(|row| values[0].value(row).to_string())
+                .collect();
+        }
+        (0..batch.num_rows())
+            .map(|row| {
+                let parts: Vec<String> = fields
+                    .iter()
+                    .zip(&values)
+                    .map(
+                        |(field, column)| match column.is_valid(row).then(|| column.value(row)) {
+                            None => format!("{field}:__null__"),
+                            Some("") => format!("{field}:__empty__"),
+                            Some(value) => format!("{field}:{value}"),
+                        },
+                    )
+                    .collect();
+                parts.join(",")
+            })
+            .collect()
+    }
+
+    /// Asserts the column against `expected`, the owned-string path and the oracle.
+    fn assert_record_key_column(
+        hudi_configs: &HudiConfigs,
+        batch: &RecordBatch,
+        expected: &[&str],
+    ) {
+        let column = record_key_column(hudi_configs, batch).unwrap();
+        assert_eq!(column.null_count(), 0);
+        let keys: Vec<&str> = (0..column.len()).map(|row| column.value(row)).collect();
+        assert_eq!(keys, expected);
+        assert_eq!(
+            record_keys_for_batch(hudi_configs, batch).unwrap(),
+            expected
+        );
+        assert_eq!(per_row_record_keys(hudi_configs, batch), expected);
+    }
+
+    fn assert_same_error(hudi_configs: &HudiConfigs, batch: &RecordBatch) -> CoreError {
+        let column_err = record_key_column(hudi_configs, batch).unwrap_err();
+        let keys_err = record_keys_for_batch(hudi_configs, batch).unwrap_err();
+        assert_eq!(column_err.to_string(), keys_err.to_string());
+        column_err
+    }
+
+    fn complex_batch() -> RecordBatch {
+        batch_of(vec![
+            (
+                "id",
+                Arc::new(Int64Array::from(vec![Some(1), None, Some(-3), Some(4)])),
+            ),
+            (
+                "region",
+                Arc::new(StringArray::from(vec![
+                    Some("us"),
+                    Some(""),
+                    None,
+                    Some("a,b:c"),
+                ])),
+            ),
+            (
+                "name",
+                Arc::new(StringViewArray::from(vec![
+                    Some("x"),
+                    Some("y"),
+                    Some(""),
+                    None,
+                ])),
+            ),
+        ])
+    }
+
+    #[test]
+    fn test_record_key_column_complex_fields_with_null_and_empty_values() {
+        let configs = key_configs(&[("hoodie.table.recordkey.fields", "id, region,name")]);
+        assert_record_key_column(
+            &configs,
+            &complex_batch(),
+            &[
+                "id:1,region:us,name:x",
+                "id:__null__,region:__empty__,name:y",
+                "id:-3,region:__null__,name:__empty__",
+                "id:4,region:a,b:c,name:__null__",
+            ],
+        );
+    }
+
+    #[test]
+    fn test_record_key_column_sliced_batch_matches_its_rows() {
+        let configs = key_configs(&[("hoodie.table.recordkey.fields", "id,region,name")]);
+        assert_record_key_column(
+            &configs,
+            &complex_batch().slice(1, 2),
+            &[
+                "id:__null__,region:__empty__,name:y",
+                "id:-3,region:__null__,name:__empty__",
+            ],
+        );
+        let simple = key_configs(&[
+            ("hoodie.table.recordkey.fields", "region"),
+            ("hoodie.table.keygenerator.type", "SIMPLE"),
+        ]);
+        let batch = batch_of(vec![(
+            "region",
+            Arc::new(StringArray::from(vec![
+                None,
+                Some("eu"),
+                Some("us"),
+                Some(""),
+            ])),
+        )]);
+        assert_record_key_column(&simple, &batch.slice(1, 2), &["eu", "us"]);
+    }
+
+    #[test]
+    fn test_record_key_column_single_field_simple_keygen_is_bare_value() {
+        let simple = key_configs(&[
+            ("hoodie.table.recordkey.fields", "id"),
+            ("hoodie.table.keygenerator.type", "SIMPLE"),
+        ]);
+        let ints = batch_of(vec![("id", Arc::new(Int32Array::from(vec![7, -8])))]);
+        assert_record_key_column(&simple, &ints, &["7", "-8"]);
+        let strings = batch_of(vec![("id", Arc::new(StringArray::from(vec!["a:b", "c"])))]);
+        assert_record_key_column(&simple, &strings, &["a:b", "c"]);
+    }
+
+    #[test]
+    fn test_record_key_column_single_field_complex_keygen_encodes_field_name() {
+        let complex = key_configs(&[
+            ("hoodie.table.recordkey.fields", "id"),
+            ("hoodie.table.keygenerator.type", "COMPLEX"),
+        ]);
+        let batch = batch_of(vec![("id", Arc::new(UInt8Array::from(vec![1, 0, 255])))]);
+        assert_record_key_column(&complex, &batch, &["id:1", "id:0", "id:255"]);
+        let null = batch_of(vec![(
+            "id",
+            Arc::new(UInt8Array::from(vec![Some(1), None])),
+        )]);
+        let err = assert_same_error(&complex, &null);
+        assert!(
+            err.to_string().contains(
+                "recordKey values: \"id:__null__\" for fields: [id] cannot be entirely null or empty."
+            ),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn test_record_key_column_rejects_what_record_keys_for_batch_rejects() {
+        let complex = key_configs(&[("hoodie.table.recordkey.fields", "id,region")]);
+        let err = assert_same_error(&complex, &complex_batch().project(&[0]).unwrap());
+        assert!(matches!(err, CoreError::Schema(_)), "{err:?}");
+        assert!(
+            err.to_string()
+                .contains("record key field 'region' is missing")
+        );
+
+        let empty_key = batch_of(vec![
+            ("id", Arc::new(Int64Array::from(vec![Some(1), None]))),
+            (
+                "region",
+                Arc::new(StringArray::from(vec![Some("us"), Some("")])),
+            ),
+        ]);
+        let err = assert_same_error(&complex, &empty_key);
+        assert!(
+            err.to_string().contains(
+                "recordKey values: \"id:__null__,region:__empty__\" for fields: [id, region] \
+                 cannot be entirely null or empty."
+            ),
+            "{err}"
+        );
+
+        let simple = key_configs(&[
+            ("hoodie.table.recordkey.fields", "region"),
+            ("hoodie.table.keygenerator.type", "SIMPLE"),
+        ]);
+        for region in [None, Some("")] {
+            let batch = batch_of(vec![(
+                "region",
+                Arc::new(StringArray::from(vec![Some("us"), region])),
+            )]);
+            let err = assert_same_error(&simple, &batch);
+            assert!(matches!(err, CoreError::Write(_)), "{err:?}");
+            assert!(
+                err.to_string()
+                    .contains("record key field 'region' must be non-null and non-empty"),
+                "{err}"
+            );
+        }
+
+        let timestamps = batch_of(vec![(
+            "ts",
+            Arc::new(TimestampMicrosecondArray::from(vec![1])),
+        )]);
+        let ts_key = key_configs(&[("hoodie.table.recordkey.fields", "ts")]);
+        let err = assert_same_error(&ts_key, &timestamps);
+        assert!(matches!(err, CoreError::Unsupported(_)), "{err:?}");
+
+        let err = assert_same_error(&key_configs(&[]), &complex_batch());
+        assert!(matches!(err, CoreError::Unsupported(_)), "{err:?}");
+        assert!(
+            err.to_string().contains("auto-generated record keys"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn test_record_key_column_guards_single_field_complex_keygen_below_v9() {
+        let v8 = [
+            ("hoodie.table.recordkey.fields", "id"),
+            ("hoodie.table.keygenerator.type", "COMPLEX"),
+            ("hoodie.table.version", "8"),
+        ];
+        let batch = batch_of(vec![("id", Arc::new(Int32Array::from(vec![1])))]);
+        let err = record_key_column(&key_configs(&v8), &batch).unwrap_err();
+        assert!(matches!(err, CoreError::Unsupported(_)), "{err:?}");
+        assert!(
+            err.to_string()
+                .contains("hoodie.write.complex.keygen.validation.enable=false"),
+            "{err}"
+        );
+
+        let unguarded = [
+            &v8[..],
+            &[("hoodie.write.complex.keygen.validation.enable", "false")],
+        ]
+        .concat();
+        assert_record_key_column(&key_configs(&unguarded), &batch, &["id:1"]);
+        let new_encoding = [
+            &unguarded[..],
+            &[("hoodie.write.complex.keygen.new.encoding", "true")],
+        ]
+        .concat();
+        assert_record_key_column(&key_configs(&new_encoding), &batch, &["1"]);
+    }
+
+    #[test]
+    fn test_build_composite_keys_fails_past_the_byte_limit() {
+        let fields = ["a", "b"].map(str::to_string);
+        let values = [
+            StringArray::from(vec!["x", "yy"]),
+            StringArray::from(vec![Some("1"), None]),
+        ];
+        // "a:x,b:1" and "a:yy,b:__null__" are 7 and 15 bytes.
+        let keys = build_composite_keys(&fields, &values, 2, 22).unwrap();
+        assert_eq!(keys.value(1), "a:yy,b:__null__");
+        assert_eq!(keys.value_offsets(), &[0, 7, 22]);
+        let err = build_composite_keys(&fields, &values, 2, 21).unwrap_err();
+        assert!(matches!(err, CoreError::Write(_)), "{err:?}");
+        assert!(
+            err.to_string()
+                .contains("record keys of one batch exceed 2 GiB; split the batch"),
+            "{err}"
         );
     }
 }

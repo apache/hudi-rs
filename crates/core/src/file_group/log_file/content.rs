@@ -328,7 +328,8 @@ pub struct Decoder {
     /// it is safe to evaluate before the merge. See
     /// [`Decoder::with_row_filter`].
     row_filter: Option<RowFilterBuilder>,
-    /// Table schema for logical Variant reconstruction and row-filter safety. See [`Decoder::with_repair_table_schema`].
+    /// Table schema for logical Variant reconstruction, promoted columns and
+    /// row-filter safety. See [`Decoder::with_repair_table_schema`].
     table_schema: Option<arrow_schema::SchemaRef>,
     /// Schema an Avro block is resolved up to, as Avro JSON. See
     /// [`Decoder::with_reader_schema`].
@@ -358,7 +359,8 @@ impl Decoder {
     }
 
     /// The schema a parquet block is read as, for deciding whether the row filter
-    /// may be pushed into it and restoring logical Variant columns before merging.
+    /// may be pushed into it, and for restoring logical Variant columns and
+    /// converting promoted columns to the table's types before merging.
     ///
     /// A pushed predicate sees the block's physical values. A block whose footer
     /// needs the logical timestamp repair against this schema stores values its
@@ -429,7 +431,8 @@ impl Decoder {
     /// ignoring ASCII case) when no reader schema is set: the block's own
     /// schema, narrowed to them, becomes the reader schema, so Avro resolution
     /// skips the other fields instead of building arrays for them. A partial
-    /// block and an HFile block are still decoded whole.
+    /// block and an HFile block are still decoded whole. A parquet block is also
+    /// decoded whole, but only these columns are promoted to the table's types.
     pub fn with_projection(mut self, projection: Option<Arc<Vec<String>>>) -> Self {
         self.projection = projection;
         self
@@ -813,15 +816,31 @@ impl Decoder {
             builder = builder.with_row_filter(row_filter);
         }
         // The merge compares log and base columns when retaining a prior value.
-        // Align Variant layouts while preserving columns omitted by partial updates.
+        // Align Variant layouts, and columns the read needs that the table reads
+        // through promotions (an Avro enum the parquet reader returns as Binary,
+        // possibly nested), while preserving columns omitted by partial updates.
         let source = builder.schema();
+        let needed = |name: &str| {
+            self.projection
+                .as_ref()
+                .is_none_or(|columns| columns.iter().any(|c| c.eq_ignore_ascii_case(name)))
+        };
+        let mut promoted = Vec::new();
         let logical = self.table_schema.as_ref().and_then(|table| {
             let mut fields = None;
             for (i, field) in source.fields().iter().enumerate() {
                 if let Ok(target) = table.field_with_name(field.name())
-                    && target.has_valid_extension_type::<parquet::variant::VariantType>()
                     && target.data_type() != field.data_type()
+                    && (target.has_valid_extension_type::<parquet::variant::VariantType>()
+                        || (needed(field.name())
+                            && crate::schema::batch_evolution::promotion_only(
+                                field.data_type(),
+                                target.data_type(),
+                            ) == Some(true)))
                 {
+                    if !target.has_valid_extension_type::<parquet::variant::VariantType>() {
+                        promoted.push(i);
+                    }
                     fields.get_or_insert_with(|| source.fields().to_vec())[i] =
                         Arc::new(target.clone().with_nullable(field.is_nullable()));
                 }
@@ -840,9 +859,11 @@ impl Decoder {
             batches.push_data_batch(match &logical {
                 Some(target) => {
                     // Unshredding a Variant column calls into the parquet crate.
-                    panic_as_error(|| {
+                    let projected = panic_as_error(|| {
                         crate::schema::batch_evolution::project_batch_to_schema(&batch, target)
-                    })?
+                    })?;
+                    ensure_promotions_kept_values(&batch, &projected, &promoted)?;
+                    projected
                 }
                 None => batch,
             });
@@ -1274,6 +1295,29 @@ fn hoist_avro_definitions(
         }
         _ => {}
     }
+}
+
+/// A promotion keeps every value, so a null it adds at any depth is a value the
+/// table type cannot represent, such as bytes that are not UTF-8 read as text.
+fn ensure_promotions_kept_values(
+    file: &RecordBatch,
+    table: &RecordBatch,
+    columns: &[usize],
+) -> Result<()> {
+    fn nulls(data: &arrow::array::ArrayData) -> usize {
+        data.null_count() + data.child_data().iter().map(nulls).sum::<usize>()
+    }
+    for &i in columns {
+        if nulls(&file.column(i).to_data()) != nulls(&table.column(i).to_data()) {
+            let field = table.schema_ref().field(i).clone();
+            return Err(CoreError::Schema(format!(
+                "parquet log block column '{}' holds a value its table type {} cannot represent",
+                field.name(),
+                field.data_type()
+            )));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2858,6 +2902,136 @@ mod tests {
             Field::new("key", DataType::Utf8, false),
             Field::new("ts", ts_type, false),
         ]))
+    }
+
+    fn one_row_parquet_block(column: ArrayRef) -> Bytes {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("key", DataType::Utf8, false),
+            Field::new("c", column.data_type().clone(), true),
+        ]));
+        let key: ArrayRef = Arc::new(StringArray::from(vec!["k"]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![key, column]).unwrap();
+        let mut buf = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut buf, schema, None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        Bytes::from(buf)
+    }
+
+    /// The parquet reader returns an ENUM-annotated column as Binary where the table
+    /// reads the Avro enum as Utf8. At the top level and inside a struct that
+    /// promotion must bring the block to the table's type, while a difference that
+    /// is not a promotion is left for the merge to refuse rather than cast here.
+    #[test]
+    fn parquet_log_block_promotes_a_nested_column_to_the_table_type() {
+        use arrow_array::cast::AsArray;
+        use arrow_array::{BinaryArray, StructArray};
+        let child = |name: &str, data_type| Arc::new(Field::new(name, data_type, true));
+        let decode = |column: ArrayRef, table_type: DataType| {
+            let table = Arc::new(Schema::new(vec![
+                Field::new("key", DataType::Utf8, false),
+                Field::new("c", table_type, true),
+            ]));
+            Decoder::new(Arc::new(HudiConfigs::empty()))
+                .with_repair_table_schema(Some(table))
+                .decode_parquet_record_content(one_row_parquet_block(column).as_ref())
+                .map(|batches| batches.data_batches[0].column(1).clone())
+        };
+        let table_struct = |children: Vec<Arc<Field>>| DataType::Struct(children.into());
+
+        let top_level = |value: &[u8]| -> ArrayRef { Arc::new(BinaryArray::from(vec![value])) };
+        let text = decode(top_level(b"INLINE"), DataType::Utf8).unwrap();
+        assert_eq!(text.as_string::<i32>().value(0), "INLINE");
+        let err = decode(top_level(&[0xFF]), DataType::Utf8).unwrap_err();
+        assert!(err.to_string().contains("cannot represent"), "{err}");
+
+        // The sibling ahead of the enum checks children are matched by name.
+        let enum_struct: ArrayRef = Arc::new(StructArray::from(vec![
+            (
+                child("n", DataType::Int64),
+                Arc::new(Int64Array::from(vec![7])) as ArrayRef,
+            ),
+            (
+                child("type", DataType::Binary),
+                Arc::new(BinaryArray::from(vec![b"INLINE".as_ref()])) as ArrayRef,
+            ),
+        ]));
+        let promoted = decode(
+            enum_struct,
+            table_struct(vec![
+                child("n", DataType::Int64),
+                child("type", DataType::Utf8),
+            ]),
+        )
+        .unwrap();
+        let promoted = promoted.as_struct();
+        assert_eq!(
+            promoted
+                .column(0)
+                .as_primitive::<arrow_array::types::Int64Type>()
+                .value(0),
+            7
+        );
+        assert_eq!(promoted.column(1).as_string::<i32>().value(0), "INLINE");
+
+        let wide_struct: ArrayRef = Arc::new(StructArray::from(vec![(
+            child("n", DataType::Int64),
+            Arc::new(Int64Array::from(vec![5_000_000_000])) as ArrayRef,
+        )]));
+        let narrowed =
+            decode(wide_struct, table_struct(vec![child("n", DataType::Int32)])).unwrap();
+        assert_eq!(
+            narrowed.as_struct().column(0).data_type(),
+            &DataType::Int64,
+            "a narrowing is not converted at decode time"
+        );
+
+        // Bytes that are not UTF-8 are refused rather than read as a null string,
+        // and a null stays null.
+        let types = |value: Option<&[u8]>| -> ArrayRef {
+            Arc::new(StructArray::from(vec![(
+                child("type", DataType::Binary),
+                Arc::new(BinaryArray::from(vec![value])) as ArrayRef,
+            )]))
+        };
+        let text_struct = || table_struct(vec![child("type", DataType::Utf8)]);
+        let err = decode(types(Some(&[0xFF])), text_struct()).unwrap_err();
+        assert!(err.to_string().contains("cannot represent"), "{err}");
+        let null = decode(types(None), text_struct()).unwrap();
+        let null = null.as_struct().column(0);
+        assert_eq!(null.data_type(), &DataType::Utf8);
+        assert!(null.is_null(0));
+    }
+
+    /// A column the read does not need keeps its file type: bytes it could not
+    /// promote do not fail the read, and it is not cast. One it needs is promoted,
+    /// matched to the projection ignoring case.
+    #[test]
+    fn parquet_log_block_promotes_only_the_projected_columns() {
+        use arrow_array::BinaryArray;
+        use arrow_array::cast::AsArray;
+        let table = Arc::new(Schema::new(vec![
+            Field::new("key", DataType::Utf8, false),
+            Field::new("c", DataType::Utf8, true),
+        ]));
+        let decode = |value: &[u8], projection: &[&str]| {
+            let column: ArrayRef = Arc::new(BinaryArray::from(vec![value]));
+            Decoder::new(Arc::new(HudiConfigs::empty()))
+                .with_repair_table_schema(Some(table.clone()))
+                .with_projection(Some(Arc::new(
+                    projection.iter().map(|c| c.to_string()).collect(),
+                )))
+                .decode_parquet_record_content(one_row_parquet_block(column).as_ref())
+                .map(|batches| batches.data_batches[0].clone())
+        };
+
+        let unneeded = decode(&[0xFF], &["key"]).unwrap();
+        assert_eq!(unneeded.column(0).as_string::<i32>().value(0), "k");
+        assert_eq!(unneeded.column(1).as_binary::<i32>().value(0), [0xFF]);
+
+        let needed = decode(b"INLINE", &["KEY", "C"]).unwrap();
+        assert_eq!(needed.column(1).as_string::<i32>().value(0), "INLINE");
+        assert!(decode(&[0xFF], &["key", "c"]).is_err());
     }
 
     /// A predicate pushed into a parquet log block that needs the logical

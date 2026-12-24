@@ -1642,7 +1642,9 @@ pub(crate) async fn list_mdt_partition(
 /// timeline, or below its earliest instant, which archival only moves past
 /// completed ones.
 pub(crate) struct CommittedInstants {
-    completed: std::collections::HashSet<String>,
+    /// Completed instants, each with its completion time when the timeline
+    /// records one.
+    completed: HashMap<String, Option<String>>,
     earliest_active: Option<String>,
 }
 
@@ -1653,7 +1655,12 @@ impl CommittedInstants {
             completed: mdt_timeline
                 .completed_commits
                 .iter()
-                .map(|instant| instant.requested_time.clone())
+                .map(|instant| {
+                    (
+                        instant.requested_time.clone(),
+                        instant.completion_time.clone(),
+                    )
+                })
                 .collect(),
             earliest_active: mdt_timeline.earliest_active_instant.clone(),
         }
@@ -1674,7 +1681,7 @@ impl CommittedInstants {
     /// From one listing of a timeline directory.
     pub(crate) fn from_files(files: &[crate::storage::file_metadata::FileMetadata]) -> Self {
         use std::str::FromStr;
-        let mut completed: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut completed: HashMap<String, Option<String>> = HashMap::new();
         let mut earliest_active: Option<String> = None;
         for file in files {
             let name = &file.name;
@@ -1692,7 +1699,14 @@ impl CommittedInstants {
             {
                 continue;
             }
-            completed.insert(name.chars().take_while(char::is_ascii_digit).collect());
+            // `{requested}.{action}`, or `{requested}_{completion}.{action}`
+            // from timeline layout 2.
+            let times = name.split('.').next().unwrap_or_default();
+            let (requested, completion) = match times.split_once('_') {
+                Some((requested, completion)) => (requested, Some(completion.to_string())),
+                None => (times, None),
+            };
+            completed.insert(requested.to_string(), completion);
         }
         Self {
             completed,
@@ -1700,8 +1714,13 @@ impl CommittedInstants {
         }
     }
 
+    /// When `timestamp` completed, or `None` when the timeline does not say.
+    fn completion_time(&self, timestamp: &str) -> Option<&str> {
+        self.completed.get(timestamp)?.as_deref()
+    }
+
     pub(crate) fn is_committed(&self, timestamp: &str) -> bool {
-        self.completed.contains(timestamp)
+        self.completed.contains_key(timestamp)
             || self
                 .earliest_active
                 .as_deref()
@@ -1755,10 +1774,18 @@ async fn mdt_partition_latest_slices_fenced(
             && crate::file_group::log_file::LogFile::is_log_file_name(&name)
         {
             let mut log = crate::file_group::log_file::LogFile::from_str(&name)?;
-            // MDT logs are named by their deltacommit instant; using it as the
-            // completion time gives v8 completion-based slice attachment (and
-            // correctly excludes pre-compaction logs from a newer base slice).
-            log.completion_time = Some(log.delta_commit_time.clone());
+            // A log belongs to the slice of the last base file compacted before
+            // its deltacommit *completed*. Its request time cannot stand in for
+            // that: Java compacts the metadata table inside a data commit, so
+            // the compaction sorts above that commit's instant without holding
+            // its changes. One the timeline has no completion time for has been
+            // archived, below every active compaction, or is not committed.
+            log.completion_time = Some(
+                committed
+                    .completion_time(&log.delta_commit_time)
+                    .unwrap_or(&log.delta_commit_time)
+                    .to_string(),
+            );
             logs.push(log);
         }
     }

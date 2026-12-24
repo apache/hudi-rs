@@ -25,6 +25,8 @@ Resources:
 
 - Quick start: https://hudi.apache.org/docs/python-rust-quick-start-guide, and the shorter
   README quick start at https://github.com/apache/hudi-rs#quick-start.
+- Python user guide, one page per task:
+  https://github.com/apache/hudi-rs/blob/main/docs/python/README.md.
 - Python API reference: the docstrings in the bundled type stubs, ``hudi/_internal.pyi``
   (https://github.com/apache/hudi-rs/blob/main/python/hudi/_internal.pyi).
 - Rust API reference: https://docs.rs/hudi (also https://docs.rs/hudi-core and
@@ -41,14 +43,17 @@ Resources:
 from hudi._config import HudiPlanConfig, HudiReadConfig, HudiTableConfig
 from hudi._dataset import HudiDataset
 from hudi._internal import (
+    HudiAppendHandle,
     HudiCompactionResult,
     HudiCoreError,
+    HudiCreateHandle,
     HudiDataFusionDataSource,
     HudiFileGroupReader,
     HudiFileSlice,
     HudiInstant,
     HudiInvalidConfigError,
     HudiLogBlock,
+    HudiMergeHandle,
     HudiQueryType,
     HudiReadOptions,
     HudiRecordBatchStream,
@@ -60,13 +65,16 @@ from hudi._internal import (
     HudiUnsupportedError,
     HudiWriteConflictError,
     HudiWriteResult,
+    HudiWriteStatus,
 )
 from hudi._internal import __version__ as __version__
 from hudi.table.builder import HudiTableBuilder
 
 __all__ = [
+    "HudiAppendHandle",
     "HudiCompactionResult",
     "HudiCoreError",
+    "HudiCreateHandle",
     "HudiDataFusionDataSource",
     "HudiDataset",
     "HudiFileGroupReader",
@@ -74,6 +82,7 @@ __all__ = [
     "HudiInstant",
     "HudiInvalidConfigError",
     "HudiLogBlock",
+    "HudiMergeHandle",
     "HudiQueryType",
     "HudiPlanConfig",
     "HudiReadConfig",
@@ -89,4 +98,5 @@ __all__ = [
     "HudiUnsupportedError",
     "HudiWriteConflictError",
     "HudiWriteResult",
+    "HudiWriteStatus",
 ]
