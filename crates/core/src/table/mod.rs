@@ -2168,7 +2168,9 @@ impl Table {
     /// records back into that older shape — wrong values, with no error. Only a
     /// caller with no timeline at all (the cxx bridge, which is handed paths) is
     /// left with that fallback; one handed the schema with its paths uses
-    /// [`FileGroupReader::with_data_schema`].
+    /// [`FileGroupReader::with_data_schema`]. A table with no completed commit
+    /// and no create schema has no data schema yet; its reader carries none,
+    /// and the table plans no file slice for it to read.
     ///
     /// Like a read, this refuses a table whose schema-on-read history renames
     /// a column or reuses a dropped column's name.
@@ -2199,7 +2201,14 @@ impl Table {
     /// the log scan admits uncommitted blocks. Both return plausible rows. So the
     /// steps live here and each path calls this rather than repeating them.
     async fn finish_reader(&self, mut reader: FileGroupReader) -> Result<FileGroupReader> {
-        reader.set_data_schema(std::sync::Arc::new(self.data_schema_for_read().await?));
+        match self.data_schema_for_read().await {
+            Ok(schema) => reader.set_data_schema(std::sync::Arc::new(schema)),
+            // A table with no completed commit and no create schema has no
+            // columns yet, and no file slice for the reader to read.
+            Err(CoreError::SchemaNotFound(_))
+                if self.timeline.get_latest_commit_time_as_option().is_none() => {}
+            Err(e) => return Err(e),
+        }
         // This table holds the timeline, so it can tell a committed instant from
         // one still inflight — the log-block scan cannot work that out from the
         // slice alone.
@@ -4304,6 +4313,42 @@ mod tests {
         assert!(created.read(&projected).await.unwrap().is_empty());
         let schema = created.get_read_schema(&projected).await.unwrap();
         assert!(schema.fields().is_empty());
+    }
+
+    /// A created table with no commit still gets a file group reader, and its
+    /// empty plan reads no rows, as `read` returns none.
+    #[tokio::test]
+    async fn hudi_table_create_file_group_reader_without_commits() {
+        for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
+            let dir = tempfile::tempdir().unwrap();
+            let table = Table::create(dir.path().to_str().unwrap())
+                .with_table_name("t")
+                .with_table_type(table_type.clone())
+                .with_record_key_fields(["id"])
+                .create()
+                .await
+                .unwrap();
+            let options = ReadOptions::new();
+            for read_options in [None, Some(&options)] {
+                let reader = table
+                    .create_file_group_reader_with_options(
+                        read_options,
+                        std::iter::empty::<(&str, &str)>(),
+                    )
+                    .await
+                    .unwrap();
+                let mut num_rows = 0;
+                for slice in table.get_file_slices(&options).await.unwrap() {
+                    num_rows += reader
+                        .read_file_slice(&slice, &options)
+                        .await
+                        .unwrap()
+                        .num_rows();
+                }
+                assert_eq!(num_rows, 0, "{table_type:?}");
+            }
+            assert!(table.read(&options).await.unwrap().is_empty());
+        }
     }
 
     #[tokio::test]
