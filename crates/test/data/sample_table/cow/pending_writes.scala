@@ -50,9 +50,9 @@
 // instants line is the instant time, action, state and HoodieInstant
 // getCompletionTime(), which on layout 2 is empty for a pending instant. On
 // layout 1 Java takes the completion time from the file's modification time,
-// pending instants included, so a rerun gives other values there. The fixture zip holds the table and
-// gold_timeline/, without the .crc files and the empty .hoodie/.aux and
-// .hoodie/.temp folders.
+// pending instants included, so a rerun gives other values there. The
+// fixture zip holds the table and gold_timeline/, without the .crc files and
+// the empty .hoodie/.aux and .hoodie/.temp folders.
 
 import org.apache.spark.sql.SaveMode
 import spark.implicits._
