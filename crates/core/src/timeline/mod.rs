@@ -20,6 +20,7 @@ pub mod builder;
 pub mod completion_time;
 pub mod instant;
 pub(crate) mod layout_one_archive;
+pub(crate) mod layout_two_archive;
 pub mod loader;
 pub(crate) mod log_placement;
 pub mod lsm_tree;
@@ -489,9 +490,10 @@ impl Timeline {
     /// judged from `files`, the listing of the active timeline the caller
     /// reads.
     ///
-    /// Java's `TimelineArchiverV1` moves commits, delta commits and replace
-    /// commits (with their compactions) only from below the earliest one still
-    /// active in any state, as it never archives past a pending one. So a
+    /// Java's `TimelineArchiverV1` and `TimelineArchiverV2` move commits, delta
+    /// commits and replace commits (with their compactions) only from below the
+    /// earliest one still active in any state, as they never archive past a
+    /// pending one. So a
     /// window that selects only those actions and starts at or above that
     /// instant finds in the archive only copies the active timeline holds.
     /// Cleans and rollbacks get no bound: they are archived apart from commits,
@@ -661,8 +663,8 @@ impl Timeline {
     ///
     /// Read from the instant's active timeline file. When that read fails, the
     /// instant is looked up on the archived timeline if
-    /// `hoodie.internal.timeline.archived.enabled` is set, on timeline layout 1:
-    /// see [`Self::get_archived_instants`]. An instant on both, as one is while
+    /// `hoodie.internal.timeline.archived.enabled` is set: see
+    /// [`Self::get_archived_instants`]. An instant on both, as one is while
     /// archival is removing it from the active timeline, is read from the active
     /// one; Java's merged timeline serves the archived copy there.
     pub async fn get_instant_metadata_in_json(&self, instant: &Instant) -> Result<String> {
@@ -670,7 +672,7 @@ impl Timeline {
             .active_loader
             .load_instant_metadata_as_json(instant)
             .await;
-        match (active, self.layout_one_archived_loader()) {
+        match (active, &self.archived_loader) {
             (Ok(json), _) => Ok(json),
             (Err(active_error), Some(archived_loader)) => archived_loader
                 .load_archived_instant_metadata_as_json(instant)
@@ -686,22 +688,24 @@ impl Timeline {
         }
     }
 
-    /// The instants on the archived timeline, in every state an archived entry
-    /// records (Java archives each instant's requested, inflight and completed
-    /// states), sorted by instant time. Their metadata is read with
-    /// [`Self::get_instant_metadata_in_json`].
+    /// The instants on the archived timeline, sorted by instant time. Their
+    /// metadata is read with [`Self::get_instant_metadata_in_json`].
     ///
-    /// Read from the `.commits_.archive*` files under
-    /// `.hoodie/<hoodie.archivelog.folder>`, as Java's `ArchivedTimelineV1`
-    /// reads them. An archived instant whose action [`Action`] does not name,
-    /// such as a savepoint, is skipped, as is an entry in Java's `NIL` state and,
-    /// with a warning, one whose time cannot be read.
+    /// On timeline layout 1 they are read from the `.commits_.archive*` files
+    /// under `.hoodie/<hoodie.archivelog.folder>`, as Java's `ArchivedTimelineV1`
+    /// reads them, in every state an archived entry records (Java archives each
+    /// instant's requested, inflight and completed states); an entry in Java's
+    /// `NIL` state is skipped. On timeline layout 2 they are the completed
+    /// instants, with their completion times, of the current version of the LSM
+    /// history, as Java's `ArchivedTimelineV2` reads them. On either layout an
+    /// archived instant whose action [`Action`] does not name, such as a
+    /// savepoint, is skipped, and so is, with a warning, one whose time cannot
+    /// be read.
     ///
     /// # Errors
     ///
-    /// Unless `hoodie.internal.timeline.archived.enabled` is set; on timeline
-    /// layout 2, whose archived timeline is not read yet; and when an archive
-    /// file cannot be read.
+    /// Unless `hoodie.internal.timeline.archived.enabled` is set, and when the
+    /// archive cannot be read.
     pub async fn get_archived_instants(&self, desc: bool) -> Result<Vec<Instant>> {
         let Some(archived_loader) = &self.archived_loader else {
             return Err(CoreError::Unsupported(format!(
@@ -709,25 +713,12 @@ impl Timeline {
                 HudiInternalConfig::TimelineArchivedReadEnabled.as_ref()
             )));
         };
-        if self.layout_one_archived_loader().is_none() {
-            return Err(CoreError::Unsupported(
-                "Reading the archived timeline of timeline layout 2 is not implemented yet."
-                    .to_string(),
-            ));
-        }
         // No actions and no states select every one of each.
         let selector =
             TimelineSelector::actions_in_range(&[], &[], self.hudi_configs.clone(), None, None)?;
         archived_loader
             .load_archived_instants(&selector, desc)
             .await
-    }
-
-    /// The archived loader, when there is one and it reads timeline layout 1.
-    fn layout_one_archived_loader(&self) -> Option<&TimelineLoader> {
-        self.archived_loader
-            .as_ref()
-            .filter(|loader| loader.is_layout_one_archived())
     }
 
     pub(crate) async fn get_latest_commit_metadata(&self) -> Result<Arc<Map<String, Value>>> {

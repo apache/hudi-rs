@@ -2903,15 +2903,17 @@ impl HudiTimeline {
         })
     }
 
-    /// Returns the instants on the archived timeline, in every state an archived entry records
-    /// (requested, inflight and completed), sorted by instant time and then state. Their
-    /// metadata is read with :meth:`get_instant_metadata_in_json`. An archived instant whose
-    /// action is not a commit, delta commit, replace commit, rollback, restore, compaction or
-    /// clean is skipped, as is one whose time cannot be read.
+    /// Returns the instants on the archived timeline, sorted by instant time and then state.
+    /// Their metadata is read with :meth:`get_instant_metadata_in_json`.
+    ///
+    /// Before table version 8 they are in every state an archived entry records (requested,
+    /// inflight and completed). From table version 8 they are the completed instants of the
+    /// LSM history, with their completion times. An archived instant whose action is not a
+    /// commit, delta commit, replace commit, rollback, restore, compaction or clean is skipped,
+    /// as is one whose time cannot be read.
     ///
     /// Needs ``hoodie.internal.timeline.archived.enabled`` set to ``"true"`` in the table's
-    /// options. Only timeline layout 1 (tables before version 8) is read; raises
-    /// ``HudiCoreError`` otherwise, or when an archive file cannot be read.
+    /// options; raises ``HudiCoreError`` otherwise, or when the archive cannot be read.
     ///
     /// Parameters:
     ///     desc (bool): Sort by instant time in descending order instead of ascending.

@@ -50,12 +50,11 @@ pub enum HudiInternalConfig {
     /// Enable reading the archived timeline. Defaults to `false`, which reads only the active
     /// timeline.
     ///
-    /// When enabled, on timeline layout 1, `Timeline::get_archived_instants` lists the archived
-    /// instants, `Timeline::get_instant_metadata_in_json` falls back to the archive, and
-    /// timeline queries with a time range filter include archived instants, unless the range
-    /// starts at or above every instant archival can have moved. Queries without one (e.g.,
-    /// `get_completed_commits()`) never load archived instants. Layout 2's LSM history is not
-    /// read yet.
+    /// When enabled, `Timeline::get_archived_instants` lists the archived instants,
+    /// `Timeline::get_instant_metadata_in_json` falls back to the archive, and timeline queries
+    /// with a time range filter include archived instants, unless the range starts at or above
+    /// every instant archival can have moved. Queries without one (e.g.,
+    /// `get_completed_commits()`) never load archived instants.
     TimelineArchivedReadEnabled,
     /// The instant times an incremental read admits, comma-separated.
     ///

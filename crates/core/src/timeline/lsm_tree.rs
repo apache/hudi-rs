@@ -18,7 +18,7 @@
  */
 
 //! The LSM timeline history of timeline layout 2: the published files Java's
-//! `LSMTimeline` reads, and the completion times they record.
+//! `LSMTimeline` reads, and the instants they record.
 
 use crate::Result;
 use crate::config::HudiConfigs;
@@ -227,39 +227,24 @@ pub(crate) async fn read_archived_completion_times(
     history_dir: &str,
     requested: &BTreeSet<String>,
 ) -> Result<HashMap<String, String>> {
-    let mut version = read_version(storage, history_dir).await?;
-    let mut retried = false;
-    loop {
-        let read = async {
-            let manifest = read_manifest_at(storage, history_dir, version).await?;
-            let files: Vec<&LsmFileEntry> = manifest
-                .files
-                .iter()
-                .filter(|entry| {
-                    file_range(entry).is_some_and(|(file_min, file_max)| {
-                        requested
-                            .range::<str, _>((Bound::Included(file_min), Bound::Included(file_max)))
-                            .next()
-                            .is_some()
-                    })
+    with_current_manifest(storage, history_dir, |manifest| async move {
+        let files: Vec<&LsmFileEntry> = manifest
+            .files
+            .iter()
+            .filter(|entry| {
+                file_range(entry).is_some_and(|(file_min, file_max)| {
+                    requested
+                        .range::<str, _>((Bound::Included(file_min), Bound::Included(file_max)))
+                        .next()
+                        .is_some()
                 })
-                .collect();
-            let mut times = completion_times_in_files(storage, history_dir, &files).await?;
-            times.retain(|instant, _| requested.contains(instant));
-            Ok(times)
-        };
-        match read.await {
-            Err(error) if !retried => {
-                let latest = read_version(storage, history_dir).await?;
-                if latest == version {
-                    return Err(error);
-                }
-                version = latest;
-                retried = true;
-            }
-            result => return result,
-        }
-    }
+            })
+            .collect();
+        let mut times = completion_times_in_files(storage, history_dir, &files).await?;
+        times.retain(|instant, _| requested.contains(instant));
+        Ok(times)
+    })
+    .await
 }
 
 /// Completion times, keyed by requested time, of the instants held by the
@@ -310,6 +295,52 @@ async fn completion_times_in(
     history_dir: &str,
     entry: &LsmFileEntry,
 ) -> Result<Vec<(String, String)>> {
+    Ok(
+        read_history_file(storage, history_dir, entry, HistoryColumns::Times, None)
+            .await?
+            .into_iter()
+            .map(|row| (row.requested_time, row.completion_time))
+            .collect(),
+    )
+}
+
+/// Which columns of a history file a read fetches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HistoryColumns {
+    /// `instantTime` and `completionTime`.
+    Times,
+    /// The times and `action`.
+    Instants,
+    /// The times, `action` and `metadata`.
+    Metadata,
+}
+
+/// One instant a history file holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HistoryRow {
+    pub(crate) requested_time: String,
+    /// The completion time, or the requested time for an instant archived
+    /// without one, as Java's `ArchivedTimelineV2.completionTimeOrInstantTime`
+    /// maps it.
+    pub(crate) completion_time: String,
+    /// Read for [`HistoryColumns::Instants`] and [`HistoryColumns::Metadata`].
+    pub(crate) action: Option<String>,
+    /// The serialized metadata, read for [`HistoryColumns::Metadata`]; `None`
+    /// when the instant was archived without any, or the file has no
+    /// `metadata` column, which Java's `LSMTimelineWriter` always writes.
+    pub(crate) metadata: Option<Vec<u8>>,
+}
+
+/// The rows of one history file, fetching only `columns`. A row without an
+/// `instantTime` is skipped, and so is, when `only` is given, one of another
+/// requested time.
+pub(crate) async fn read_history_file(
+    storage: &Storage,
+    history_dir: &str,
+    entry: &LsmFileEntry,
+    columns: HistoryColumns,
+    only: Option<&str>,
+) -> Result<Vec<HistoryRow>> {
     let read_error = |e: parquet::errors::ParquetError| {
         CoreError::Timeline(format!("read LSM file {}: {e}", entry.file_name))
     };
@@ -335,10 +366,17 @@ async fn completion_times_in(
     let builder = ParquetRecordBatchStreamBuilder::new(reader)
         .await
         .map_err(read_error)?;
-    let times =
-        ProjectionMask::columns(builder.parquet_schema(), ["instantTime", "completionTime"]);
-    let mut batches = builder.with_projection(times).build().map_err(read_error)?;
-    let mut completion_times = Vec::new();
+    let names: &[&str] = match columns {
+        HistoryColumns::Times => &["instantTime", "completionTime"],
+        HistoryColumns::Instants => &["instantTime", "completionTime", "action"],
+        HistoryColumns::Metadata => &["instantTime", "completionTime", "action", "metadata"],
+    };
+    let projection = ProjectionMask::columns(builder.parquet_schema(), names.iter().copied());
+    let mut batches = builder
+        .with_projection(projection)
+        .build()
+        .map_err(read_error)?;
+    let mut rows = Vec::new();
     while let Some(batch) = batches.try_next().await.map_err(read_error)? {
         // A layout this reader does not know fails the read, rather than
         // reading as if the history held none of its instants.
@@ -380,18 +418,107 @@ async fn completion_times_in(
             )));
         };
         let completions = string_column("completionTime")?;
+        let actions = if columns == HistoryColumns::Times {
+            None
+        } else {
+            let Some(actions) = string_column("action")? else {
+                return Err(CoreError::Timeline(format!(
+                    "read LSM file {}: it has no 'action' column",
+                    entry.file_name
+                )));
+            };
+            Some(actions)
+        };
+        let metadata = if columns == HistoryColumns::Metadata {
+            match batch.column_by_name("metadata") {
+                None => None,
+                Some(column) => {
+                    let binary = arrow_cast::cast(column, &DataType::LargeBinary).map_err(|e| {
+                        CoreError::Timeline(format!(
+                            "read LSM file {}: column 'metadata': {e}",
+                            entry.file_name
+                        ))
+                    })?;
+                    binary
+                        .as_any()
+                        .downcast_ref::<arrow_array::LargeBinaryArray>()
+                        .cloned()
+                }
+            }
+        } else {
+            None
+        };
         for (row, requested) in requested_times.iter().enumerate() {
-            let Some(requested) = requested else {
+            let Some(requested) = requested.filter(|r| only.is_none_or(|only| only == *r)) else {
                 continue;
             };
             let completion = completions
                 .as_ref()
                 .filter(|c| c.is_valid(row))
                 .map_or(requested, |c| c.value(row));
-            completion_times.push((requested.to_string(), completion.to_string()));
+            rows.push(HistoryRow {
+                requested_time: requested.to_string(),
+                completion_time: completion.to_string(),
+                action: actions
+                    .as_ref()
+                    .filter(|a| a.is_valid(row))
+                    .map(|a| a.value(row).to_string()),
+                metadata: metadata
+                    .as_ref()
+                    .filter(|m| m.is_valid(row))
+                    .map(|m| m.value(row).to_vec()),
+            });
         }
     }
-    Ok(completion_times)
+    Ok(rows)
+}
+
+/// Run `read` over the manifest the current version names, retrying once
+/// with the newer version if it fails after `_version_` has moved: a
+/// manifest or file the old version named can be gone once another writer
+/// publishes a newer one.
+pub(crate) async fn with_current_manifest<T, F, Fut>(
+    storage: &Storage,
+    history_dir: &str,
+    read: F,
+) -> Result<T>
+where
+    F: Fn(LsmManifest) -> Fut,
+    Fut: Future<Output = Result<T>>,
+{
+    let mut version = read_version(storage, history_dir).await?;
+    let mut retried = false;
+    loop {
+        let attempt = async {
+            let manifest = read_manifest_at(storage, history_dir, version).await?;
+            read(manifest).await
+        };
+        match attempt.await {
+            Err(error) if !retried => {
+                let latest = read_version(storage, history_dir).await?;
+                if latest == version {
+                    return Err(error);
+                }
+                version = latest;
+                retried = true;
+            }
+            result => return result,
+        }
+    }
+}
+
+/// The files of `manifest` whose name range holds `instant`. A file Java
+/// wrote while upgrading a table from layout 1 can be named for a range that
+/// does not hold every instant in it, so a miss here is not proof of absence.
+pub(crate) fn files_holding<'a>(manifest: &'a LsmManifest, instant: &str) -> Vec<&'a LsmFileEntry> {
+    manifest
+        .files
+        .iter()
+        .filter(|entry| {
+            file_range(entry)
+                .is_some_and(|(file_min, file_max)| file_min <= instant && instant <= file_max)
+        })
+        .collect()
 }
 
 #[cfg(test)]

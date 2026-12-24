@@ -144,15 +144,22 @@ impl ArchivedEntry {
         {
             return Ok(None);
         }
-        let mut value = value;
-        non_finite_as_string(&mut value);
-        serde_json::Value::try_from(value).map(Some).map_err(|e| {
+        avro_value_to_json(value).map(Some).map_err(|e| {
             CoreError::Timeline(format!(
                 "Failed to render {key} of archived instant {} {} as JSON: {e}",
                 self.requested_time, self.action
             ))
         })
     }
+}
+
+/// An archived Avro value as JSON: object keys sorted, bytes as arrays of
+/// numbers, and a NaN or infinite number as the string Java prints for it.
+pub(crate) fn avro_value_to_json(
+    mut value: Value,
+) -> std::result::Result<serde_json::Value, apache_avro::Error> {
+    non_finite_as_string(&mut value);
+    serde_json::Value::try_from(value)
 }
 
 /// Replace each NaN or infinite number in `value` with the string Java's
@@ -1247,21 +1254,6 @@ mod tests {
         assert_eq!(
             sorted_keys(found.iter().map(key_of).collect::<Vec<_>>().iter()),
             sorted_keys(expected.iter())
-        );
-    }
-
-    #[tokio::test]
-    async fn test_timeline_refuses_the_archived_timeline_of_layout_two() {
-        let table = table_with(&[(".hoodie/timeline/history/_version_", b"1".to_vec())]);
-        let timeline = timeline_for(&table, "8", "true").await.unwrap();
-        let err = timeline
-            .get_archived_instants(false)
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err.contains("timeline layout 2 is not implemented yet"),
-            "{err}"
         );
     }
 }

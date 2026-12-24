@@ -269,3 +269,40 @@ def test_timeline_get_archived_instants(tmp_path):
         json.loads(timeline.get_instant_metadata_in_json(instant))
         == (expected["metadata"])
     )
+
+
+LSM_HISTORY_FIXTURE = (
+    Path(__file__).resolve().parents[2]
+    / "crates/core/tests/data/timeline/layout_two_archive"
+)
+
+
+def test_timeline_get_archived_instants_of_lsm_history(tmp_path):
+    table = tmp_path / "table"
+    shutil.copytree(get_test_table_path("v9_txns_simple_nometa", "cow"), table)
+    history = table / ".hoodie" / "timeline" / "history"
+    shutil.rmtree(history, ignore_errors=True)
+    shutil.copytree(LSM_HISTORY_FIXTURE / "v9_mor" / "history", history)
+    golden = [
+        g
+        for g in json.loads(
+            (LSM_HISTORY_FIXTURE / "java_archived_timeline.json").read_text()
+        )
+        if g["history"] == "v9_mor"
+    ]
+
+    timeline = HudiTable(
+        str(table), {"hoodie.internal.timeline.archived.enabled": "true"}
+    ).get_timeline()
+    instants = timeline.get_archived_instants()
+    assert [
+        (i.requested_time, i.completion_time, i.action, i.state) for i in instants
+    ] == [(g["requested_time"], g["completion_time"], g["action"], "") for g in golden]
+    expected = next(g for g in golden if g["action"] == "clean")
+    instant = next(
+        i for i in instants if i.requested_time == expected["requested_time"]
+    )
+    assert (
+        json.loads(timeline.get_instant_metadata_in_json(instant))
+        == expected["metadata"]
+    )

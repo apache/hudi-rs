@@ -29,6 +29,10 @@ use crate::storage::Storage;
 use crate::storage::file_metadata::FileMetadata;
 use crate::timeline::instant::{Action, Instant, State};
 use crate::timeline::layout_one_archive::visit_layout_one_archive;
+use crate::timeline::layout_two_archive::{
+    ArchivedRow, classify_archived_row, layout_two_metadata_json, read_layout_two_archive,
+    read_layout_two_archived_metadata,
+};
 use crate::timeline::selector::TimelineSelector;
 use bytes::Bytes;
 use log::{debug, warn};
@@ -275,11 +279,6 @@ impl TimelineLoader {
     #[cfg(test)]
     fn storage(&self) -> &Arc<Storage> {
         &self.storage
-    }
-
-    /// Whether this loader reads the archived timeline of timeline layout 1.
-    pub(crate) fn is_layout_one_archived(&self) -> bool {
-        matches!(self.layout, TimelineLayout::V1Archived)
     }
 
     /// Whether this loader reads timeline layout 2, which records completion times.
@@ -556,11 +555,10 @@ impl TimelineLoader {
     /// such as a savepoint, is skipped, and so is one whose time cannot be read,
     /// with a warning, as the active timeline skips such a file.
     ///
-    /// # Not yet implemented
-    ///
-    /// Layout 2 (the LSM history of table version 8 and above) returns empty, so
-    /// callers must not treat an empty result there as "no archived instants in
-    /// range".
+    /// Layout 2 reads the completed instants, with their completion times, out
+    /// of the current version of the LSM history, skipping alike an action
+    /// `Action` does not name and, with a warning, a time the active timeline
+    /// could not read either.
     ///
     /// # Arguments
     ///
@@ -619,38 +617,82 @@ impl TimelineLoader {
                 Ok(instants)
             }
             TimelineLayout::V2Archived => {
-                // TODO: Implement v2 LSM history reader. For now, return empty.
-                let _ = (selector, desc);
-                Ok(Vec::new())
+                let rows =
+                    read_layout_two_archive(&self.storage, &self.get_archived_timeline_dir())
+                        .await?;
+                let mut instants = Vec::new();
+                for row in rows {
+                    match classify_archived_row(row, selector) {
+                        ArchivedRow::Selected(instant) => instants.push(instant),
+                        ArchivedRow::NotSelected => {}
+                        ArchivedRow::Unsupported(reason) => debug!("{reason}"),
+                        ArchivedRow::Unreadable(reason) => warn!("{reason}"),
+                    }
+                }
+                sort_and_dedup(&mut instants);
+                if desc {
+                    instants.reverse();
+                }
+                Ok(instants)
             }
             _ => Ok(Vec::new()),
         }
     }
 
-    /// The metadata of an instant on the layout-1 archived timeline, as JSON:
-    /// the archived entry's metadata field that Java's
-    /// `ArchivedTimelineV1.getInstantDetails` reads, with object keys sorted.
-    /// An empty string when the entry carries none: Java gives no content
-    /// there, and an empty instant file on the active timeline reads the same.
+    /// The metadata of an instant on the archived timeline, as JSON with object
+    /// keys sorted, or an empty string when the archived entry carries none:
+    /// Java gives no content there, and an empty instant file on the active
+    /// timeline reads the same.
     ///
-    /// Archive files are read newest first and the read stops at the first
-    /// entry that matches, so a recently archived instant is found without
-    /// decoding the older files.
+    /// On layout 1 it is the archived entry's metadata field that Java's
+    /// `ArchivedTimelineV1.getInstantDetails` reads. Archive files are read
+    /// newest first and the read stops at the first entry that matches, so a
+    /// recently archived instant is found without decoding the older files.
+    ///
+    /// On layout 2 it is the record in the LSM history entry's `metadata`
+    /// payload, which hudi-cli's `show archived commits` renders. The history
+    /// files whose name range holds the instant are read first, and every
+    /// other file only when those miss it.
     ///
     /// # Errors
     ///
-    /// When this is not a layout-1 archived loader, when the archive cannot be
-    /// read, or when no archived entry has the instant's time, action and state.
+    /// When this is not an archived loader, when the archive cannot be read, or
+    /// when no archived entry has the instant's time, action and state.
     pub(crate) async fn load_archived_instant_metadata_as_json(
         &self,
         instant: &Instant,
     ) -> Result<String> {
-        if self.layout != TimelineLayout::V1Archived {
-            return Err(CoreError::Unsupported(
-                "Archived instant metadata is read only from the archived timeline of timeline \
-                 layout 1."
-                    .to_string(),
-            ));
+        let not_archived = || {
+            CoreError::Timeline(format!(
+                "Instant {} is not on the archived timeline",
+                instant.file_name()
+            ))
+        };
+        match self.layout {
+            TimelineLayout::V1Archived => {}
+            TimelineLayout::V2Archived => {
+                // The history holds completed instants only.
+                if instant.state != State::Completed {
+                    return Err(not_archived());
+                }
+                let metadata = read_layout_two_archived_metadata(
+                    &self.storage,
+                    &self.get_archived_timeline_dir(),
+                    &instant.requested_time,
+                    instant.action.as_ref(),
+                )
+                .await?
+                .ok_or_else(not_archived)?;
+                return match metadata {
+                    Some(payload) => layout_two_metadata_json(&payload, &instant.file_name()),
+                    None => Ok(String::new()),
+                };
+            }
+            TimelineLayout::V1Active | TimelineLayout::V2Active => {
+                return Err(CoreError::Unsupported(
+                    "Archived instant metadata is read only from an archived timeline.".to_string(),
+                ));
+            }
         }
         let mut found = None;
         visit_layout_one_archive(
@@ -669,12 +711,7 @@ impl TimelineLoader {
             },
         )
         .await?;
-        let entry = found.ok_or_else(|| {
-            CoreError::Timeline(format!(
-                "Instant {} is not on the archived timeline",
-                instant.file_name()
-            ))
-        })?;
+        let entry = found.ok_or_else(not_archived)?;
         let Some(metadata) = entry.into_metadata_json()? else {
             return Ok(String::new());
         };
@@ -795,7 +832,7 @@ impl TimelineLoader {
 /// would be rejected by the selector for its form rather than selection. A
 /// version-6 metadata table archives 20-digit times (a 17-digit time with an
 /// operation suffix), which the date parser, like Java, reads by their prefix.
-fn check_archived_time(time: &str, timezone: &str) -> std::result::Result<(), String> {
+pub(crate) fn check_archived_time(time: &str, timezone: &str) -> std::result::Result<(), String> {
     if !time.bytes().all(|b| b.is_ascii_digit()) {
         return Err("not all digits".to_string());
     }
