@@ -284,8 +284,10 @@ impl TableCreateBuilder {
     ///
     /// Fails, among other cases, when a table already exists at the base URI, the table name is
     /// missing or empty, [`Self::with_option`] set a key that a dedicated builder method owns,
-    /// the version settings are unsupported, or an index is enabled without what it depends on
-    /// (the record index and `column_stats` need the metadata table, `partition_stats` needs
+    /// the version settings are unsupported, an option sets `hoodie.write.concurrency.mode` or
+    /// `hoodie.write.lock.provider` to a value writes refuse (only a single writer with the
+    /// in-process lock is supported), or an index is enabled without what it depends on (the
+    /// record index and `column_stats` need the metadata table, `partition_stats` needs
     /// `column_stats`).
     pub async fn create(mut self) -> Result<Table> {
         // The builder derives the metadata table layout, key generator and
@@ -300,6 +302,9 @@ impl TableCreateBuilder {
                 "'{key}' is set by a dedicated table builder method and cannot be passed to with_option"
             )));
         }
+        // Every option is stored as a table property, and writes refuse these
+        // settings, so a table created with them could never be written.
+        crate::write::lock::ensure_supported_concurrency_options(&self.options)?;
         let table_name = self.table_name.ok_or_else(|| {
             CoreError::Write("Table name is required to create a Hudi table".to_string())
         })?;

@@ -718,7 +718,7 @@ impl MergePlan {
                 (vec![filter_record_batch(&old, &keep)?], matched)
             }
             GroupOp::DeleteWhere { filter } => {
-                let mask = filters_to_row_mask(std::slice::from_ref(&filter), &old)?;
+                let mask = filters_to_row_mask_strict(std::slice::from_ref(&filter), &old)?;
                 let mut selected = Vec::with_capacity(old.num_rows());
                 let mut matched = 0usize;
                 let old_keys = string_column(&old, key_field)?;
@@ -742,7 +742,7 @@ impl MergePlan {
                 (vec![take_batch(&old, &selected)?], matched)
             }
             GroupOp::UpdateWhere { filter, set } => {
-                let mask = filters_to_row_mask(std::slice::from_ref(&filter), &old)?;
+                let mask = filters_to_row_mask_strict(std::slice::from_ref(&filter), &old)?;
                 let (updated, matched) = apply_set_updates(&old, &mask, &set)?;
                 if matched == 0 {
                     return Ok((MergeOutput::unchanged(), None));
@@ -804,16 +804,8 @@ pub(super) async fn abort_requested_instant(
 ) -> Result<()> {
     let storage = table.file_system_view.storage.clone();
     crate::write::markers::delete_marker_dir(storage.as_ref(), instant).await;
-    let dir = timeline_dir(table);
-    let requested = format!("{dir}/{instant}.{}.requested", action.as_ref());
-    let inflight = if action == Action::Commit {
-        format!("{dir}/{instant}.inflight")
-    } else {
-        format!("{dir}/{instant}.{}.inflight", action.as_ref())
-    };
-    storage.delete_file(&requested).await?;
-    storage.delete_file(&inflight).await?;
-    Ok(())
+    crate::write::delete_fencing_files(storage.as_ref(), &timeline_dir(table), instant, action)
+        .await
 }
 
 /// Which result slot worker `matched` counts land in.

@@ -363,12 +363,16 @@ impl ReaderContext {
         )
     }
 
-    /// Get the timeline timezone from table config, defaulting to "utc".
+    /// Get the timeline timezone from table config, with the config's default when unset.
     pub fn timezone(&self) -> String {
         self.table_config
             .get(HudiTableConfig::TimelineTimezone.as_ref())
             .cloned()
-            .unwrap_or_else(|| "utc".to_string())
+            .unwrap_or_else(|| {
+                crate::config::table::TimelineTimezoneValue::default()
+                    .as_ref()
+                    .to_string()
+            })
     }
 
     /// Rebuild the stored `record_context` from the current `table_config`

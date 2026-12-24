@@ -45,11 +45,13 @@ use crate::file_group::file_slice::FileSlice;
 use crate::file_group::reader::FileGroupReader;
 use crate::metadata::commit::HoodieWriteStat;
 use crate::metadata::meta_field::MetaField;
+use crate::metadata::table::column_stats::ColumnRangeStats;
 use crate::storage::Storage;
 use crate::table::ReadOptions;
 use crate::write::append::{arrow_schema_to_avro_json, repeated_strings, with_meta_columns};
 use crate::write::file::{base_file_bloom_filter_config, parquet_writer_props};
 use crate::write::markers::{self, Marker, MarkerIoType};
+use crate::write::metadata::is_column_stats_listed;
 use crate::write::{ParquetFileWriter, align_batch_to_schema};
 
 const DELETE_FIELD: &str = "_hoodie_is_deleted";
@@ -65,12 +67,36 @@ static NEXT_SEQUENCE: AtomicUsize = AtomicUsize::new(0);
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct WriteStatus {
     stat: HoodieWriteStat,
+    #[serde(
+        rename = "columnRanges",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "column_ranges_or_none"
+    )]
+    column_ranges: Option<Vec<ColumnRangeStats>>,
+}
+
+/// Checkpointed column ranges, or `None` when they do not parse, as in a
+/// form a later release writes, so the commit reads the file's footer.
+fn column_ranges_or_none<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<Vec<ColumnRangeStats>>, D::Error> {
+    let value = <serde_json::Value as serde::Deserialize>::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).ok())
 }
 
 impl WriteStatus {
     /// Borrow the file statistics to send to the caller's commit coordinator.
     pub fn stat(&self) -> &HoodieWriteStat {
         &self.stat
+    }
+
+    /// The column ranges of the staged base file, from its Parquet footer
+    /// (Java `HoodieWriteStat#getColumnStats`). Present when the handle's
+    /// table options list the `column_stats` metadata table partition; a
+    /// commit reads the footer of a file whose status has none.
+    pub fn column_ranges(&self) -> Option<&[ColumnRangeStats]> {
+        self.column_ranges.as_deref()
     }
 }
 
@@ -100,6 +126,7 @@ impl StagedWrite {
     fn base_writer(&self) -> Result<ParquetFileWriter> {
         ParquetFileWriter::for_base_file(self.physical_schema())
             .with_resolved_options(self.configs.as_options())
+            .with_column_ranges(is_column_stats_listed(&self.configs))
             .build()
     }
 
@@ -306,6 +333,31 @@ impl StagedWrite {
         })
     }
 
+    /// Finish and stage the first base file of a group, counting every row as
+    /// an insert and `deletes` as the delete-marked rows it skipped.
+    async fn put_new_base_file(
+        self,
+        writer: ParquetFileWriter,
+        deletes: i64,
+    ) -> Result<WriteStatus> {
+        let mut encoded = tokio::task::spawn_blocking(move || writer.finish_parquet(deletes == 0))
+            .await
+            .map_err(|e| write_error(format!("create footer task failed: {e}")))??;
+        let rows = encoded.num_records() as i64;
+        let column_ranges = encoded.column_ranges.take();
+        let mut stat = self.put(encoded.into_bytes()).await?;
+        stat.base_file = Some(self.file_name);
+        stat.prev_commit = Some("null".into());
+        stat.num_writes = Some(rows);
+        stat.num_inserts = Some(rows);
+        stat.num_update_writes = Some(0);
+        stat.num_deletes = Some(deletes);
+        Ok(WriteStatus {
+            stat,
+            column_ranges,
+        })
+    }
+
     async fn put(&self, bytes: Vec<u8>) -> Result<HoodieWriteStat> {
         let size = i64::try_from(bytes.len())
             .map_err(|e| write_error(format!("invalid file size: {e}")))?;
@@ -465,24 +517,14 @@ impl CreateHandle {
     /// Returns an error for an empty or invalid handle, an existing output path, or an I/O failure.
     pub async fn close(self) -> Result<WriteStatus> {
         let writer = self.writer.ok_or_else(invalid_handle)?;
-        let deletes = self.deletes;
-        let encoded = tokio::task::spawn_blocking(move || writer.finish_parquet(deletes == 0))
-            .await
-            .map_err(|e| write_error(format!("create footer task failed: {e}")))??;
-        let rows = encoded.num_records() as i64;
-        let mut stat = self.staged.put(encoded.into_bytes()).await?;
-        stat.base_file = Some(self.staged.file_name);
-        stat.prev_commit = Some("null".into());
-        stat.num_writes = Some(rows);
-        stat.num_inserts = Some(rows);
-        stat.num_update_writes = Some(0);
-        stat.num_deletes = Some(deletes);
-        Ok(WriteStatus { stat })
+        self.staged.put_new_base_file(writer, self.deletes).await
     }
 }
 
 /// Stages one COW rewrite of a caller-supplied base file, including a base
 /// file staged by an earlier flush of the same instant and task attempt.
+/// [`WriteHandleBuilder::with_empty_file_group`] instead stages the first base
+/// file of a group with no committed base file.
 ///
 /// # Example
 /// ```
@@ -544,7 +586,7 @@ pub struct MergeHandle {
 }
 
 impl MergeHandle {
-    /// Start building a rewrite handle for an existing COW base file.
+    /// Start building a merge handle for a COW file group.
     pub fn builder(base_uri: impl Into<String>) -> WriteHandleBuilder<Self> {
         WriteHandleBuilder::new(base_uri)
     }
@@ -561,10 +603,12 @@ impl MergeHandle {
         &self.staged.path
     }
 
-    /// Create the MERGE marker for [`Self::path`], as Flink's handles do with
-    /// `WriteMarkers#createIfNotExists`. Optional: [`Self::close`] creates it
-    /// before storing the file unless this future completed first; await it
-    /// before the first [`Self::write`] to fail before any rows are encoded.
+    /// Create the marker for [`Self::path`], as Flink's handles do with
+    /// `WriteMarkers#createIfNotExists`: MERGE for a rewrite, CREATE for the
+    /// first base file of an empty file group. Optional: [`Self::close`]
+    /// creates it before storing the file unless this future completed first;
+    /// await it before the first [`Self::write`] to fail before any rows are
+    /// encoded.
     pub fn create_marker(&self) -> impl Future<Output = Result<()>> + Send + 'static {
         self.staged.create_marker()
     }
@@ -594,10 +638,9 @@ impl MergeHandle {
             return Ok(None);
         };
         let staged = self.staged;
-        let base = staged
-            .base
-            .clone()
-            .ok_or_else(|| write_error("MergeHandle requires a base file"))?;
+        let Some(base) = staged.base.clone() else {
+            return Self::stage_new_group(staged, incoming).await;
+        };
         let reader = FileGroupReader::from_storage(staged.configs.clone(), staged.storage.clone())?
             .with_data_schema(staged.physical_schema());
         let slice = FileSlice::new(base.clone(), staged.partition.clone());
@@ -644,7 +687,7 @@ impl MergeHandle {
             .map(|batch| staged.output_batch(batch))
             .collect::<Result<Vec<_>>>()?;
         let mut writer = staged.base_writer()?;
-        let encoded = tokio::task::spawn_blocking(move || {
+        let mut encoded = tokio::task::spawn_blocking(move || {
             for batch in batches {
                 writer.write(&batch)?;
             }
@@ -652,6 +695,7 @@ impl MergeHandle {
         })
         .await
         .map_err(|e| write_error(format!("merge encoding task failed: {e}")))??;
+        let column_ranges = encoded.column_ranges.take();
         let mut stat = staged.put(encoded.into_bytes()).await?;
         if let Some(base) = staged.base {
             stat.prev_base_file = Some(base.file_name());
@@ -662,7 +706,41 @@ impl MergeHandle {
         stat.num_inserts = Some(output.inserted as i64);
         stat.num_update_writes = Some(output.matched as i64);
         stat.num_deletes = Some(output.marker_deletes as i64);
-        Ok(Some(WriteStatus { stat }))
+        Ok(Some(WriteStatus {
+            stat,
+            column_ranges,
+        }))
+    }
+
+    async fn stage_new_group(
+        staged: StagedWrite,
+        incoming: RecordBatch,
+    ) -> Result<Option<WriteStatus>> {
+        let ordering = staged.ordering.clone();
+        let selected = tokio::task::spawn_blocking(move || {
+            let (data, deletes) = select_mutations(&incoming, Some(&ordering))?;
+            if data.is_empty() {
+                return Ok::<_, CoreError>(None);
+            }
+            Ok(Some((take_selected(incoming, &data)?, deletes.len())))
+        })
+        .await
+        .map_err(|e| write_error(format!("staged merge task failed: {e}")))??;
+        let Some((batch, deletes)) = selected else {
+            return Ok(None);
+        };
+        let batch = staged.output_batch(&batch)?;
+        let mut writer = staged.base_writer()?;
+        let writer = tokio::task::spawn_blocking(move || {
+            writer.write(&batch)?;
+            Ok::<_, CoreError>(writer)
+        })
+        .await
+        .map_err(|e| write_error(format!("merge encoding task failed: {e}")))??;
+        staged
+            .put_new_base_file(writer, deletes as i64)
+            .await
+            .map(Some)
     }
 }
 
@@ -714,6 +792,7 @@ pub struct AppendHandle {
     batches: Option<Vec<RecordBatch>>,
     estimated_size: usize,
     version: i32,
+    precombine: bool,
 }
 
 impl AppendHandle {
@@ -722,10 +801,11 @@ impl AppendHandle {
         WriteHandleBuilder::new(base_uri)
     }
 
-    fn new(staged: StagedWrite, version: i32) -> Self {
+    fn new(staged: StagedWrite, version: i32, precombine: bool) -> Self {
         Self {
             staged,
             version,
+            precombine,
             batches: Some(Vec::new()),
             estimated_size: 0,
         }
@@ -766,7 +846,8 @@ impl AppendHandle {
         Ok(())
     }
 
-    /// Resolve per-key winners, stage the log file, and return its status.
+    /// Resolve per-key winners unless precombine is off, stage the log file,
+    /// and return its status.
     ///
     /// # Errors
     /// Returns an error for an empty or invalid handle, an encoding error, or a storage failure.
@@ -774,19 +855,16 @@ impl AppendHandle {
         let batch = collect_mutations(self.batches)?
             .ok_or_else(|| write_error("cannot finish an empty log file"))?;
         let staged = self.staged;
-        let ordering = staged.ordering.clone();
+        let ordering = self.precombine.then(|| staged.ordering.clone());
         let (batch, data, deletes) = tokio::task::spawn_blocking(move || {
-            let markers = delete_marker_rows(&batch);
-            let (deletes, data): (Vec<_>, Vec<_>) = winning_rows(&batch, &ordering)?
-                .into_iter()
-                .partition(|row| markers[*row as usize]);
+            let (data, deletes) = select_mutations(&batch, ordering.as_deref())?;
             Ok::<_, CoreError>((batch, data, deletes))
         })
         .await
         .map_err(|e| write_error(format!("append merge task failed: {e}")))??;
         let mut bytes = Vec::new();
         if !data.is_empty() {
-            let batch = staged.output_batch(&take_batch(&batch, &data)?)?;
+            let batch = staged.output_batch(&take_selected(batch.clone(), &data)?)?;
             let schema = arrow_schema_to_avro_json(batch.schema().as_ref())?;
             let mut writer = ParquetFileWriter::for_log_block(batch.schema())
                 .with_resolved_options(staged.configs.as_options())
@@ -827,7 +905,32 @@ impl AppendHandle {
         stat.total_log_records = Some(data_rows + deleted_rows);
         stat.total_log_files = Some(1);
         stat.total_log_blocks = Some(i64::from(!data.is_empty()) + i64::from(!deletes.is_empty()));
-        Ok(WriteStatus { stat })
+        Ok(WriteStatus {
+            stat,
+            column_ranges: None,
+        })
+    }
+}
+
+fn select_mutations(
+    batch: &RecordBatch,
+    ordering: Option<&[String]>,
+) -> Result<(Vec<u32>, Vec<u32>)> {
+    let markers = delete_marker_rows(batch);
+    let is_data = |row: &u32| !markers[*row as usize];
+    match ordering {
+        Some(ordering) => Ok(winning_rows(batch, ordering)?
+            .into_iter()
+            .partition(is_data)),
+        None => Ok((0..batch.num_rows() as u32).partition(is_data)),
+    }
+}
+
+fn take_selected(batch: RecordBatch, rows: &[u32]) -> Result<RecordBatch> {
+    if rows.len() == batch.num_rows() {
+        Ok(batch)
+    } else {
+        take_batch(&batch, rows)
     }
 }
 
