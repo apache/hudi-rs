@@ -170,7 +170,7 @@ pub(super) fn ensure_mor_merge_supported(table: &Table) -> Result<()> {
     Ok(())
 }
 
-/// Refuses a copy-on-write upsert that would drop event-time ordering.
+/// Refuses a copy-on-write upsert that would not honor the table's merge mode.
 ///
 /// With `hoodie.populate.meta.fields=false` the merge strategy resolves to
 /// append-only, so the upsert never compares ordering values and an older row
@@ -185,16 +185,17 @@ pub(super) fn ensure_cow_upsert_ordering_supported(table: &Table) -> Result<()> 
     if populates_meta_fields {
         return Ok(());
     }
-    if let Ok(MergeMode::EventTimeOrdering) =
-        crate::file_group::reader_v2::resolver::resolve_merge_mode(&table.hudi_configs)
-    {
-        return Err(CoreError::Unsupported(
-            "upsert on a table with hoodie.populate.meta.fields=false does not support \
-             EVENT_TIME_ORDERING; set hoodie.record.merge.mode=COMMIT_TIME_ORDERING"
+    // Only commit-time ordering can be honored: event-time ordering is never
+    // compared, and a merge mode that cannot be resolved (such as a custom
+    // merger named only by its strategy id) would run as last write wins.
+    match crate::file_group::reader_v2::resolver::resolve_merge_mode(&table.hudi_configs)? {
+        MergeMode::CommitTimeOrdering => Ok(()),
+        _ => Err(CoreError::Unsupported(
+            "upsert on a table with hoodie.populate.meta.fields=false supports only \
+             COMMIT_TIME_ORDERING"
                 .to_string(),
-        ));
+        )),
     }
-    Ok(())
 }
 
 pub(super) fn ensure_supported_merge_configs(table: &Table) -> Result<()> {
