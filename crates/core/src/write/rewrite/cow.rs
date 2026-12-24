@@ -436,7 +436,10 @@ pub(super) fn restamp_file_name(batch: &RecordBatch, out_name: &str) -> Result<R
         return Ok(batch.clone());
     };
     let mut columns = batch.columns().to_vec();
-    columns[index] = std::sync::Arc::new(StringArray::from(vec![out_name; batch.num_rows()]));
+    columns[index] = std::sync::Arc::new(crate::write::append::repeated_strings(
+        out_name,
+        batch.num_rows(),
+    )?);
     RecordBatch::try_new(batch.schema(), columns).map_err(CoreError::ArrowError)
 }
 
@@ -455,7 +458,10 @@ pub(super) fn restamp_matched_rows(
     ) else {
         return Ok(batch.clone());
     };
-    let new_ct: ArrayRef = std::sync::Arc::new(StringArray::from(vec![instant; batch.num_rows()]));
+    let new_ct: ArrayRef = std::sync::Arc::new(crate::write::append::repeated_strings(
+        instant,
+        batch.num_rows(),
+    )?);
     let new_sq: ArrayRef = std::sync::Arc::new(crate::write::append::commit_seqnos(
         instant,
         0,
@@ -712,7 +718,7 @@ impl MergePlan {
                 (vec![filter_record_batch(&old, &keep)?], matched)
             }
             GroupOp::DeleteWhere { filter } => {
-                let mask = filters_to_row_mask(std::slice::from_ref(&filter), &old)?;
+                let mask = filters_to_row_mask_strict(std::slice::from_ref(&filter), &old)?;
                 let mut selected = Vec::with_capacity(old.num_rows());
                 let mut matched = 0usize;
                 let old_keys = string_column(&old, key_field)?;
@@ -736,7 +742,7 @@ impl MergePlan {
                 (vec![take_batch(&old, &selected)?], matched)
             }
             GroupOp::UpdateWhere { filter, set } => {
-                let mask = filters_to_row_mask(std::slice::from_ref(&filter), &old)?;
+                let mask = filters_to_row_mask_strict(std::slice::from_ref(&filter), &old)?;
                 let (updated, matched) = apply_set_updates(&old, &mask, &set)?;
                 if matched == 0 {
                     return Ok((MergeOutput::unchanged(), None));

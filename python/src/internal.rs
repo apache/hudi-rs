@@ -37,6 +37,8 @@ use std::sync::atomic::{AtomicPtr, Ordering};
 use tokio::runtime::Runtime;
 use tokio::sync::Mutex;
 
+use crate::write_handle_internal::HudiWriteStatus;
+
 #[cfg(feature = "datafusion")]
 use datafusion::error::DataFusionError;
 
@@ -56,6 +58,7 @@ use hudi::table::builder::TableBuilder;
 use hudi::table::{QueryType, ReadOptions, Table};
 use hudi::timeline::Timeline;
 use hudi::timeline::instant::Instant;
+use hudi::write::{CommitOptions, StartCommitOptions, WriteOperationType};
 use hudi::{HoodieKey, UpsertOptions, WriteResult};
 use pyo3::exceptions::PyException;
 use pyo3::exceptions::{PyAttributeError, PyNotImplementedError, PyTypeError, PyValueError};
@@ -1111,7 +1114,7 @@ impl HudiInstant {
     }
 
     /// The requested time (:attr:`requested_time`) as milliseconds since the Unix epoch, reading
-    /// it in the table's timeline timezone (``hoodie.table.timeline.timezone``, UTC when unset).
+    /// it in the table's timeline timezone (``hoodie.table.timeline.timezone``, local when unset).
     ///
     /// Returns:
     ///     int: Milliseconds since the Unix epoch.
@@ -1234,7 +1237,8 @@ impl HudiTable {
     /// Get timezone.
     ///
     /// Returns:
-    ///     str: The timezone of the table.
+    ///     str: The timezone of the table's instant times (``hoodie.table.timeline.timezone``),
+    ///         ``utc`` or ``local``; ``local`` when the table does not set it.
     #[getter]
     fn timezone(&self) -> String {
         self.inner.timezone()
@@ -1942,6 +1946,219 @@ impl HudiTable {
         })?;
         Ok(result.map(HudiCompactionResult::from))
     }
+
+    /// Start a write whose files are staged by write handles, possibly on other
+    /// processes or machines, and return its instant time.
+    ///
+    /// The instant is created as requested, then inflight, with ``operation``
+    /// recorded on it for :meth:`commit`. An insert overwrite, insert overwrite
+    /// table or partition delete starts a replacecommit; the other operations
+    /// start a commit. Other pending instants stay pending, so
+    /// the next instant can start before this one commits, but the eager rollback
+    /// of any other write, such as :meth:`append` and the other write methods,
+    /// deletes the staged files of every pending instant. Supports copy-on-write
+    /// tables at version 8 or 9 whose metadata table, if enabled, indexes only
+    /// ``files``: a table with ``record_index``, ``column_stats`` or
+    /// ``partition_stats`` is refused (create it with ``record_index_enabled=False``
+    /// and ``column_stats_enabled=False``, which also turns off ``partition_stats``).
+    ///
+    /// Start worker processes that build write handles with the ``spawn`` or
+    /// ``forkserver`` start method: a forked child inherits this process's async
+    /// runtime without its threads.
+    ///
+    /// Parameters:
+    ///     operation (str): The Java ``WriteOperationType`` name or its lower-case
+    ///         value, case-insensitive: ``"insert"``, ``"upsert"``, ``"bulk_insert"``,
+    ///         ``"delete"``, ``"insert_overwrite"``, ``"insert_overwrite_table"`` or
+    ///         ``"delete_partition"``.
+    ///     partition_paths (Optional[List[str]]): Relative partition paths, such as
+    ///         ``"city=sf"``, or ``""`` on an unpartitioned table, recorded in the
+    ///         replacecommit's requested file so :meth:`commit` and :meth:`recommit`,
+    ///         even from another :class:`HudiTable` after a restart, replace the same
+    ///         partitions. For ``"insert_overwrite"``, the only partitions it replaces
+    ///         (a static overwrite): a status in another partition is a plain insert,
+    ///         and an overwrite with no statuses empties the partitions. For
+    ///         ``"delete_partition"``, the partitions it deletes; required, and the
+    ///         commit takes no statuses. Refused for every other operation.
+    ///
+    /// Returns:
+    ///     str: The instant time to pass to each handle and to :meth:`commit`.
+    ///
+    /// Raises:
+    ///     ValueError: If ``operation`` is not a write operation.
+    ///     HudiCoreError: If the table is not supported, such as a merge-on-read
+    ///         table or the metadata table index above; if ``partition_paths`` is
+    ///         non-empty for an operation other than ``"insert_overwrite"`` and
+    ///         ``"delete_partition"``, or is missing or empty for ``"delete_partition"``;
+    ///         or if a partition path has an empty, ``.`` or ``..`` segment, is empty on a
+    ///         partitioned table, or is not empty on an unpartitioned table. No
+    ///         instant is created.
+    #[pyo3(signature = (operation, *, partition_paths=None))]
+    fn start_commit(
+        &mut self,
+        operation: &str,
+        partition_paths: Option<Vec<String>>,
+        py: Python,
+    ) -> PyResult<String> {
+        let operation = WriteOperationType::from_str(operation)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let options =
+            StartCommitOptions::new().with_partition_paths(partition_paths.unwrap_or_default());
+        let instant = py.detach(|| {
+            rt().block_on(self.inner.start_commit_with_options(operation, &options))
+                .map_err(PythonError::from)
+        })?;
+        Ok(instant)
+    }
+
+    /// Complete the inflight ``instant`` from the statuses of every handle that
+    /// staged a file for it.
+    ///
+    /// Statuses of one file group are merged in flush order. Marked files that no
+    /// status names, such as those of a failed task attempt, are deleted first.
+    ///
+    /// A replacecommit replaces the latest file groups, listed when it commits,
+    /// of the ``partition_paths`` given to :meth:`start_commit`, or without them of
+    /// the partitions its statuses write (insert overwrite) or of every partition
+    /// of the table (insert overwrite table). Its statuses may only name new file
+    /// groups.
+    ///
+    /// Parameters:
+    ///     instant (str): The instant from :meth:`start_commit`.
+    ///     statuses (List[HudiWriteStatus]): Every flush's status, in flush order.
+    ///         A repeated status counts once.
+    ///     schema (pyarrow.Schema): The data schema the handles were built with,
+    ///         recorded as the commit schema.
+    ///     extra_metadata (Optional[Dict[str, str]]): Entries for the commit
+    ///         metadata's ``extraMetadata``, such as an engine checkpoint. A
+    ///         ``"schema"`` entry is replaced by ``schema``.
+    ///
+    /// Returns:
+    ///     HudiWriteResult: The completed commit and its counts.
+    ///
+    /// Raises:
+    ///     HudiCoreError: If the instant is not inflight, a status belongs to another
+    ///         instant, a file group's statuses do not chain, or a merged file group
+    ///         changed since its base file was read, or if the statuses do not fit
+    ///         the operation. The instant stays inflight and its staged files stay
+    ///         in place: retry with :meth:`recommit` or abandon it with
+    ///         :meth:`rollback`.
+    #[pyo3(signature = (instant, statuses, schema, *, extra_metadata=None))]
+    fn commit(
+        &mut self,
+        instant: &str,
+        statuses: Vec<HudiWriteStatus>,
+        schema: &Bound<'_, PyAny>,
+        extra_metadata: Option<HashMap<String, String>>,
+        py: Python,
+    ) -> PyResult<HudiWriteResult> {
+        let options = commit_options(extra_metadata);
+        self.complete(py, instant, statuses, schema, &options, false)
+    }
+
+    /// :meth:`commit` after a restart, from the statuses the caller kept for
+    /// ``instant``. A replacecommit replaces the partitions :meth:`start_commit`
+    /// recorded. An instant that already completed keeps its commit and only has
+    /// its markers deleted.
+    ///
+    /// The table lock is in-process, so recommit an instant only once the writer
+    /// that started it has stopped.
+    ///
+    /// Parameters:
+    ///     instant (str): An instant from :meth:`pending_commits`.
+    ///     statuses (List[HudiWriteStatus]): Every flush's status, in flush order.
+    ///     schema (pyarrow.Schema): The data schema the handles were built with.
+    ///     extra_metadata (Optional[Dict[str, str]]): Entries for ``extraMetadata``.
+    ///
+    /// Returns:
+    ///     HudiWriteResult: The completed commit and its counts.
+    ///
+    /// Raises:
+    ///     HudiCoreError: If a status's file does not exist, or as :meth:`commit`.
+    #[pyo3(signature = (instant, statuses, schema, *, extra_metadata=None))]
+    fn recommit(
+        &mut self,
+        instant: &str,
+        statuses: Vec<HudiWriteStatus>,
+        schema: &Bound<'_, PyAny>,
+        extra_metadata: Option<HashMap<String, String>>,
+        py: Python,
+    ) -> PyResult<HudiWriteResult> {
+        let options = commit_options(extra_metadata);
+        self.complete(py, instant, statuses, schema, &options, true)
+    }
+
+    /// Roll back the pending write ``instant``: delete the files its markers name
+    /// and what it wrote to the metadata table, remove the instant, and complete a
+    /// rollback instant. The writer that started the instant must have stopped.
+    ///
+    /// Parameters:
+    ///     instant (str): A pending instant.
+    ///
+    /// Returns:
+    ///     bool: ``False`` when no write is pending at ``instant``, so a repeated
+    ///     rollback is not an error.
+    ///
+    /// Raises:
+    ///     HudiCoreError: If ``instant`` has completed.
+    fn rollback(&mut self, instant: &str, py: Python) -> PyResult<bool> {
+        let rolled_back = py.detach(|| {
+            rt().block_on(self.inner.rollback(instant))
+                .map_err(PythonError::from)
+        })?;
+        Ok(rolled_back)
+    }
+
+    /// Inflight instants of the actions :meth:`start_commit` creates, oldest first.
+    ///
+    /// These include instants other writers left behind, so recommit only the
+    /// instants whose statuses you kept, and roll back only instants whose writers
+    /// have stopped.
+    ///
+    /// Returns:
+    ///     List[str]: The pending instant times.
+    fn pending_commits(&self, py: Python) -> PyResult<Vec<String>> {
+        let instants = py.detach(|| {
+            rt().block_on(self.inner.pending_commits())
+                .map_err(PythonError::from)
+        })?;
+        Ok(instants)
+    }
+}
+
+#[cfg(not(tarpaulin_include))]
+fn commit_options(extra_metadata: Option<HashMap<String, String>>) -> CommitOptions {
+    extra_metadata
+        .unwrap_or_default()
+        .into_iter()
+        .fold(CommitOptions::new(), |options, (k, v)| {
+            options.with_extra_metadata(k, v)
+        })
+}
+
+#[cfg(not(tarpaulin_include))]
+impl HudiTable {
+    fn complete(
+        &mut self,
+        py: Python,
+        instant: &str,
+        statuses: Vec<HudiWriteStatus>,
+        schema: &Bound<'_, PyAny>,
+        options: &CommitOptions,
+        recommit: bool,
+    ) -> PyResult<HudiWriteResult> {
+        let schema = writable_schema(schema)?;
+        let statuses = statuses.into_iter().map(|s| s.inner).collect();
+        let result = py.detach(|| {
+            let completion = if recommit {
+                rt().block_on(self.inner.recommit(instant, statuses, &schema, options))
+            } else {
+                rt().block_on(self.inner.commit(instant, statuses, &schema, options))
+            };
+            completion.map_err(PythonError::from)
+        })?;
+        Ok(HudiWriteResult::from(result))
+    }
 }
 
 /// Outcome of :meth:`HudiTable.compact`.
@@ -2109,7 +2326,7 @@ fn last_path_segment(base_uri: &str) -> String {
 /// and pandas >= 2.2. The pyarrow class checks serve pyarrow releases that
 /// predate the PyCapsule interface.
 #[cfg(not(tarpaulin_include))]
-fn to_batches(data: &Bound<'_, PyAny>) -> PyResult<Vec<RecordBatch>> {
+pub(crate) fn to_batches(data: &Bound<'_, PyAny>) -> PyResult<Vec<RecordBatch>> {
     collect_batches(data)?
         .into_iter()
         .map(|batch| normalize_batch(batch).map_err(PyValueError::new_err))
@@ -2124,12 +2341,11 @@ fn to_batches(data: &Bound<'_, PyAny>) -> PyResult<Vec<RecordBatch>> {
 /// Errors are plain strings so the function runs without an interpreter.
 fn normalize_batch(batch: RecordBatch) -> Result<RecordBatch, String> {
     let schema = batch.schema();
-    let from_pandas = schema.metadata().contains_key("pandas");
     let mut changed = false;
     let mut fields = Vec::with_capacity(batch.num_columns());
     let mut columns = Vec::with_capacity(batch.num_columns());
     for (field, column) in schema.fields().iter().zip(batch.columns()) {
-        if from_pandas && is_unnamed_pandas_index(field.name()) {
+        if is_pandas_index_field(schema.metadata(), field) {
             changed = true;
             continue;
         }
@@ -2209,12 +2425,35 @@ fn referenced_values<O: OffsetSizeTrait>(list: &GenericListArray<O>) -> ArrayRef
     list.values().slice(start, end - start)
 }
 
+/// Whether `field` of a schema with `metadata` is an unnamed index pandas
+/// added, which writes drop.
+fn is_pandas_index_field(metadata: &HashMap<String, String>, field: &FieldRef) -> bool {
+    metadata.contains_key(PANDAS_METADATA_KEY) && is_unnamed_pandas_index(field.name())
+}
+
+const PANDAS_METADATA_KEY: &str = "pandas";
+
 /// pandas exports an unnamed index as `__index_level_N__`; a named index
 /// keeps its name and may be the record key.
 fn is_unnamed_pandas_index(name: &str) -> bool {
     name.strip_prefix("__index_level_")
         .and_then(|rest| rest.strip_suffix("__"))
         .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// A pyarrow schema with the fields and types [`to_batches`] gives its
+/// batches, without the pandas metadata that describes the dropped index.
+#[cfg(not(tarpaulin_include))]
+pub(crate) fn writable_schema(schema: &Bound<'_, PyAny>) -> PyResult<SchemaRef> {
+    let mut schema = Schema::from_pyarrow_bound(schema)?;
+    let fields: Vec<FieldRef> = schema
+        .fields()
+        .iter()
+        .filter(|field| !is_pandas_index_field(schema.metadata(), field))
+        .map(|field| writable_field(field).unwrap_or_else(|| field.clone()))
+        .collect();
+    schema.metadata.remove(PANDAS_METADATA_KEY);
+    Ok(Arc::new(Schema::new_with_metadata(fields, schema.metadata)))
 }
 
 /// The writable form of `field`, or `None` when it is already writable.

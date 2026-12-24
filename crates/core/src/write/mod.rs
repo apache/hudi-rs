@@ -221,32 +221,32 @@ pub(crate) fn normalize_write_batch(
     batch: &arrow_array::RecordBatch,
     version: isize,
 ) -> Result<arrow_array::RecordBatch> {
-    use arrow_schema::Field;
     let batch = strip_meta_columns(batch)?;
     let source = batch.schema();
     for (field, column) in source.fields().iter().zip(batch.columns()) {
-        if version < 9 && crate::schema::variant::contains_variant(field) {
-            return Err(CoreError::Unsupported(
-                "Variant writes require table version 9".into(),
-            ));
-        }
+        check_variant_version(field, version)?;
         variant::validate(field, column)?;
     }
-    let read_back = crate::schema::resolver::avro_json_to_arrow_schema(
-        &append::arrow_schema_to_avro_json(&source)?,
-    )?;
+    let target = normalize_write_schema(&source, version)?;
+    cast_batch_to(&batch, &std::sync::Arc::new(target))
+}
+
+/// Casts each column of `batch` whose type differs from the same column of `target`.
+pub(crate) fn cast_batch_to(
+    batch: &arrow_array::RecordBatch,
+    target: &arrow_schema::SchemaRef,
+) -> Result<arrow_array::RecordBatch> {
     let mut changed = false;
-    let mut fields = Vec::with_capacity(batch.num_columns());
     let mut columns = Vec::with_capacity(batch.num_columns());
-    for ((field, column), read_back) in source
+    for ((field, column), to) in batch
+        .schema()
         .fields()
         .iter()
         .zip(batch.columns())
-        .zip(read_back.fields())
+        .zip(target.fields())
     {
-        let target = read_back.data_type();
-        if target == field.data_type() {
-            fields.push(field.clone());
+        let to = to.data_type();
+        if to == field.data_type() {
             columns.push(column.clone());
             continue;
         }
@@ -256,34 +256,109 @@ pub(crate) fn normalize_write_batch(
             safe: false,
             ..Default::default()
         };
-        let casted =
-            arrow::compute::cast_with_options(column.as_ref(), target, &options).map_err(|e| {
-                CoreError::Schema(format!(
-                    "cannot convert column '{}' from {} to {target} for writing: {e}",
-                    field.name(),
-                    field.data_type()
-                ))
-            })?;
-        fields.push(std::sync::Arc::new(
-            Field::new(field.name(), target.clone(), field.is_nullable())
-                .with_metadata(field.metadata().clone()),
-        ));
+        let casted = arrow::compute::cast_with_options(column.as_ref(), to, &options)
+            .map_err(|e| write_cast_error(field, to, e))?;
         columns.push(casted);
     }
     if !changed {
-        return Ok(batch);
+        return Ok(batch.clone());
     }
-    let schema = std::sync::Arc::new(arrow_schema::Schema::new_with_metadata(
-        fields,
-        source.metadata().clone(),
-    ));
-    arrow_array::RecordBatch::try_new(schema, columns)
-        .map_err(|e| CoreError::Schema(format!("cannot rebuild batch for writing: {e}")))
+    arrow_array::RecordBatch::try_new_with_options(
+        target.clone(),
+        columns,
+        &arrow_array::RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+    )
+    .map_err(|e| CoreError::Schema(format!("cannot rebuild batch for writing: {e}")))
 }
 
-/// Java-style data file id used by FSUtils.createNewFileId.
-pub(crate) fn new_file_id() -> String {
+pub(crate) fn write_cast_error(
+    field: &arrow_schema::Field,
+    to: &arrow_schema::DataType,
+    detail: impl std::fmt::Display,
+) -> CoreError {
+    CoreError::Schema(format!(
+        "cannot convert column '{}' from {} to {to} for writing: {detail}",
+        field.name(),
+        field.data_type()
+    ))
+}
+
+/// The schema [`normalize_write_batch`] gives a batch of `source` without meta columns.
+pub(crate) fn normalize_write_schema(
+    source: &arrow_schema::Schema,
+    version: isize,
+) -> Result<arrow_schema::Schema> {
+    use arrow_schema::Field;
+    for field in source.fields() {
+        check_variant_version(field, version)?;
+    }
+    let read_back = crate::schema::resolver::avro_json_to_arrow_schema(
+        &append::arrow_schema_to_avro_json(source)?,
+    )?;
+    let fields: Vec<_> = source
+        .fields()
+        .iter()
+        .zip(read_back.fields())
+        .map(|(field, read_back)| {
+            if read_back.data_type() == field.data_type() {
+                field.clone()
+            } else {
+                std::sync::Arc::new(
+                    Field::new(
+                        field.name(),
+                        read_back.data_type().clone(),
+                        field.is_nullable(),
+                    )
+                    .with_metadata(field.metadata().clone()),
+                )
+            }
+        })
+        .collect();
+    Ok(arrow_schema::Schema::new_with_metadata(
+        fields,
+        source.metadata().clone(),
+    ))
+}
+
+fn check_variant_version(field: &arrow_schema::Field, version: isize) -> Result<()> {
+    if version < 9 && crate::schema::variant::contains_variant(field) {
+        return Err(CoreError::Unsupported(
+            "Variant writes require table version 9".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// A file ID for a new file group, as Java's create handles name one: a random
+/// UUID prefix (`FSUtils.createNewFileIdPfx`) with the `-0` suffix
+/// `FSUtils.createNewFileId(prefix, 0)` appends for the first file written
+/// under it. Pass it to [`WriteHandleBuilder::with_file_id`].
+///
+/// # Example
+///
+/// ```
+/// let file_id = hudi_core::write::new_file_id();
+/// assert_eq!(file_id.len(), 38);
+/// assert!(file_id.ends_with("-0"));
+/// ```
+pub fn new_file_id() -> String {
     format!("{}-0", uuid::Uuid::new_v4())
+}
+
+/// The write token of one attempt at a handle, Java
+/// `FSUtils.makeWriteToken(taskPartitionId, stageId, taskAttemptId)`:
+/// `{task_partition_id}-{stage_id}-{task_attempt_id}`. It names the handle's
+/// output file, so a retried attempt takes a new token. Pass it to
+/// [`WriteHandleBuilder::with_write_token`], with the same task partition ID
+/// passed to [`WriteHandleBuilder::with_task_partition_id`].
+///
+/// # Example
+///
+/// ```
+/// assert_eq!(hudi_core::write::make_write_token(3, 1, 12), "3-1-12");
+/// ```
+pub fn make_write_token(task_partition_id: u32, stage_id: u32, task_attempt_id: u64) -> String {
+    format!("{task_partition_id}-{stage_id}-{task_attempt_id}")
 }
 
 /// Write `{ts}.{action}.requested` then inflight markers (Java ActiveTimeline fencing).

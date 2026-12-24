@@ -21,6 +21,7 @@ use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
+use arrow::compute::can_cast_types;
 use arrow_schema::{DataType, SchemaRef};
 use object_store::ObjectStore;
 use url::Url;
@@ -40,6 +41,7 @@ use crate::write::file::max_parquet_file_size;
 use crate::write::keygen::relative_data_path;
 use crate::write::markers::MarkerIoType;
 use crate::write::rewrite::validate::{event_time_ordering_fields, validate_merge_options};
+use crate::write::{normalize_write_schema, write_cast_error};
 
 /// Configures a write handle over a caller-assigned Hudi file group.
 pub struct WriteHandleBuilder<H> {
@@ -261,6 +263,14 @@ impl<H> WriteHandleBuilder<H> {
             }
         }
 
+        let stored = Arc::new(normalize_write_schema(&schema, version)?);
+        for (input, stored) in schema.fields().iter().zip(stored.fields()) {
+            let to = stored.data_type();
+            if to != input.data_type() && !can_cast_types(input.data_type(), to) {
+                return Err(write_cast_error(input, to, "no cast exists"));
+            }
+        }
+
         let (base, logs) = self.slice.parse(&self.partition, &self.file_id)?;
         let file_name = match kind {
             HandleKind::Create => {
@@ -332,7 +342,8 @@ impl<H> WriteHandleBuilder<H> {
         Ok(StagedWrite {
             storage,
             configs,
-            schema,
+            input: schema,
+            schema: stored,
             instant: self.instant,
             partition: self.partition,
             file_id: self.file_id,

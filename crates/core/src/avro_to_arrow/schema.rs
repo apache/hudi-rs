@@ -107,8 +107,9 @@ impl SchemaConverter<'_> {
                 // An Arrow dictionary key must be an integer, so the `Dictionary(Utf8, V)`
                 // this used to produce was not a valid type and could not reconcile
                 // against the `Map` a parquet base file carries. Avro map keys are
-                // always strings, and the entry struct is never null.
-                let value_field = self.field(&value_schema.types, Some("value"), true, None)?;
+                // always strings, and the entry struct is never null. As for array items,
+                // a value is nullable only when its Avro type is a union with null.
+                let value_field = self.field(&value_schema.types, Some("value"), false, None)?;
                 let entries = Field::new(
                     MAP_ENTRIES_FIELD,
                     DataType::Struct(
@@ -440,6 +441,29 @@ mod tests {
         assert!(!fields[0].is_nullable(), "an Avro map key is never null");
         assert_eq!(fields[1].name(), "value");
         assert_eq!(fields[1].data_type(), &DataType::Int32);
+        assert!(
+            !fields[1].is_nullable(),
+            "a non-union map value is required"
+        );
+
+        let avro = AvroSchema::parse_str(
+            r#"{"type":"record","name":"r","fields":[
+                 {"name":"m","type":{"type":"map","values":["null","int"]}}]}"#,
+        )
+        .unwrap();
+        let DataType::Map(entries, _) =
+            to_arrow_schema(&avro).unwrap().field(0).data_type().clone()
+        else {
+            panic!("expected a Map");
+        };
+        let DataType::Struct(fields) = entries.data_type() else {
+            panic!("entries must be a struct");
+        };
+        assert_eq!(fields[1].data_type(), &DataType::Int32);
+        assert!(
+            fields[1].is_nullable(),
+            "a map value unioned with null is nullable"
+        );
     }
 
     /// A map whose values are records nests as a struct inside the entry, rather
