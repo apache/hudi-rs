@@ -59,7 +59,6 @@ pub(crate) use keygen::{
 };
 pub use lock::{InProcessLockProvider, LockLease, LockProvider};
 pub use operation::WriteOperationType;
-pub(crate) use rewrite::ensure_writable_table_version;
 pub use rewrite::handles::{
     AppendHandle, CreateHandle, MergeHandle, WriteHandleBuilder, WriteStatus,
 };
@@ -69,6 +68,7 @@ pub(crate) use rewrite::{
     dynamic_partition_overwrite_batches, maybe_compact_inline, overwrite_batches, update_filter,
     upsert_batches,
 };
+pub(crate) use rewrite::{ensure_parquet_base_file_format, ensure_writable_table_version};
 pub use transaction::{CommitOptions, StartCommitOptions};
 
 use std::collections::HashMap;
@@ -517,7 +517,7 @@ pub(crate) async fn post_complete_bookkeeping(
     archival::archive_timeline_if_needed(
         storage,
         &crate::write::append::timeline_dir(table),
-        &crate::timeline::loader::lsm_history_dir(&table.hudi_configs),
+        &crate::timeline::lsm_tree::history_dir(&table.hudi_configs),
         min_keep,
         max_keep,
     )
