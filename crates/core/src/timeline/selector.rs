@@ -575,11 +575,16 @@ impl TimelineSelector {
     }
 }
 
-/// `start`, unless it is at or below [`EARLIEST_START_TIMESTAMP`]: such a start means from
-/// the beginning, and the sentinel instant times of a bootstrap commit (`00000000000002`)
-/// sort below it, so as a bound it would leave that commit out.
+/// `start`, unless it is a timestamp at or below [`EARLIEST_START_TIMESTAMP`]: such a start
+/// means from the beginning, and the sentinel instant times of a bootstrap commit
+/// (`00000000000002`) sort below it, so as a bound it would leave that commit out. A start
+/// of another width, such as the short instants of some tests, stays a bound, compared as
+/// a string the way Java compares it.
 fn lower_bound(start: Option<&str>) -> Option<&str> {
-    start.filter(|start| instant_time_sort_key(start).as_ref() > EARLIEST_START_TIMESTAMP)
+    start.filter(|start| {
+        let key = instant_time_sort_key(start);
+        key.len() != EARLIEST_START_TIMESTAMP.len() || key.as_ref() > EARLIEST_START_TIMESTAMP
+    })
 }
 
 #[cfg(test)]
