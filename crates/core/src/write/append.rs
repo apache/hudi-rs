@@ -55,6 +55,12 @@ use crate::write::{WriteResult, table_version};
 
 static LAST_EPOCH_MILLIS: AtomicI64 = AtomicI64::new(0);
 
+/// The last instant time minted in UTC and in local time, guarded by
+/// `generate_instant_time`'s lock. Instants order by their time strings, and a local
+/// time can go back when clocks do, so each zone's strings must rise on their own.
+static LAST_MINTED: std::sync::Mutex<[String; 2]> =
+    std::sync::Mutex::new([String::new(), String::new()]);
+
 /// Append one or more record batches as a single INSERT commit.
 pub async fn append_batches(
     table: &mut Table,
@@ -100,8 +106,9 @@ pub async fn append_batches(
     } else {
         Action::Commit
     };
-    let timeline_dir = timeline_dir(table);
     let storage = table.file_system_view.storage.clone();
+    let fence = crate::write::WriteFence::new(table, false)?;
+    let inflight_bytes = crate::write::inflight_commit_metadata_bytes("INSERT", layout_two)?;
     let lock = crate::write::lock::lock_provider_for(table);
     // Critical section 1: mint the instant and fence it, then work unlocked.
     let cs1 = lock.lock().await?;
@@ -109,16 +116,16 @@ pub async fn append_batches(
         &table.hudi_configs,
     ))
     .await;
-    crate::write::fence_timeline_instant(
-        storage.as_ref(),
-        &timeline_dir,
-        &request_instant,
-        action.clone(),
-        Vec::new(),
-        crate::write::inflight_commit_metadata_bytes("INSERT", layout_two)?,
-    )
-    .await?;
-    drop(cs1);
+    fence
+        .fence(
+            &request_instant,
+            action.clone(),
+            Vec::new(),
+            inflight_bytes,
+            cs1,
+            async { Ok(()) },
+        )
+        .await?;
 
     // Group rows across batches by partition path: per partition, each batch's
     // rows in batch order.
@@ -573,6 +580,7 @@ fn ensure_rows_present(batches: &[RecordBatch]) -> Result<usize> {
 /// `complete_write` with the version 8 path, and a crashed write leaves
 /// nothing on the timeline for a later writer to roll back.
 async fn append_version_6(table: &mut Table, batches: &[RecordBatch]) -> Result<WriteResult> {
+    crate::write::lock::ensure_supported_concurrency(&table.hudi_configs)?;
     ensure_batches_share_schema(batches)?;
     let batches = &match_table_schema(table, batches).await?;
     let schema = batches[0].schema();
@@ -744,7 +752,11 @@ const MAX_EXPECTED_CLOCK_SKEW_MS: u64 = 1;
 ///
 /// Under a process-wide lock: capture the clock, wait out the max expected
 /// clock skew, and return the captured time — retrying (never bumping +1) until
-/// it exceeds every previously minted instant. Used for both requested and
+/// it exceeds every previously minted instant, both as epoch millis and as a
+/// time string in its zone. Java compares the strings: after clocks go back, a
+/// local time string falls below the ones minted before the change, and the
+/// mint waits until local time passes them again, up to the hour the clocks
+/// repeat. Used for both requested and
 /// completion timestamps, so completion times are strictly greater than the
 /// requested times minted before them. Format `yyyyMMddHHmmssSSS`, in
 /// `timezone`: the table's `hoodie.table.timeline.timezone` as
@@ -759,15 +771,24 @@ pub(crate) async fn generate_instant_time(timezone: &str) -> String {
         let now = Utc::now();
         tokio::time::sleep(std::time::Duration::from_millis(MAX_EXPECTED_CLOCK_SKEW_MS)).await;
         let candidate_millis = now.timestamp_millis();
-        // Store is race-free: all mints serialize through TIME_LOCK.
-        if candidate_millis > LAST_EPOCH_MILLIS.load(Ordering::Acquire) {
-            LAST_EPOCH_MILLIS.store(candidate_millis, Ordering::Release);
-            let format = "%Y%m%d%H%M%S%3f";
-            return if local {
-                now.with_timezone(&chrono::Local).format(format).to_string()
-            } else {
-                now.format(format).to_string()
-            };
+        let format = "%Y%m%d%H%M%S%3f";
+        let minted = if local {
+            now.with_timezone(&chrono::Local).format(format).to_string()
+        } else {
+            now.format(format).to_string()
+        };
+        // Stores are race-free: all mints serialize through TIME_LOCK. The guard is
+        // dropped before the next await, so the write futures stay `Send`.
+        {
+            let mut last = LAST_MINTED.lock().unwrap_or_else(|e| e.into_inner());
+            let last_in_zone = &mut last[usize::from(local)];
+            if candidate_millis > LAST_EPOCH_MILLIS.load(Ordering::Acquire)
+                && minted.as_str() > last_in_zone.as_str()
+            {
+                LAST_EPOCH_MILLIS.store(candidate_millis, Ordering::Release);
+                *last_in_zone = minted.clone();
+                return minted;
+            }
         }
     }
 }
@@ -901,6 +922,30 @@ fn arrow_field_to_avro_type_json(field: &arrow_schema::Field, path: &str) -> Res
                 item
             };
             Ok(format!("{{\"type\":\"array\",\"items\":{item}}}"))
+        }
+        DataType::Map(entries, _) => {
+            let (key, value) = match entries.data_type() {
+                DataType::Struct(kv) if kv.len() == 2 => (&kv[0], &kv[1]),
+                other => {
+                    return Err(CoreError::Schema(format!(
+                        "map entries must be a key-value struct, got {other}"
+                    )));
+                }
+            };
+            // Avro map keys are strings; Spark rejects other key types the same way.
+            if !matches!(key.data_type(), DataType::Utf8 | DataType::LargeUtf8) {
+                return Err(CoreError::Unsupported(format!(
+                    "cannot map Arrow map key type {} to Avro, whose map keys are strings",
+                    key.data_type()
+                )));
+            }
+            let values = arrow_field_to_avro_type_json(value, &format!("{path}_value"))?;
+            let values = if value.is_nullable() {
+                format!("[\"null\",{values}]")
+            } else {
+                values
+            };
+            Ok(format!("{{\"type\":\"map\",\"values\":{values}}}"))
         }
         DataType::Struct(fields) => {
             let nested: Vec<String> = fields
@@ -1060,6 +1105,9 @@ pub(super) fn write_fields_match(a: &arrow_schema::Field, b: &arrow_schema::Fiel
             x.len() == y.len() && x.iter().zip(y).all(|(l, r)| nested(l, r))
         }
         (DataType::List(x), DataType::List(y)) => nested(x, y),
+        (DataType::Map(x, x_sorted), DataType::Map(y, y_sorted)) => {
+            x_sorted == y_sorted && nested(x, y)
+        }
         _ => false,
     }
 }
@@ -1081,6 +1129,25 @@ pub(crate) fn commit_seqnos(
         builder.append_value("");
     }
     builder.finish()
+}
+
+/// A string column holding `value` in each of its `rows` rows.
+pub(crate) fn repeated_strings(value: &str, rows: usize) -> Result<StringArray> {
+    if value
+        .len()
+        .checked_mul(rows)
+        .is_none_or(|bytes| i32::try_from(bytes).is_err())
+    {
+        return Err(CoreError::Write(format!(
+            "{rows} copies of a {}-byte value overflow a string column",
+            value.len()
+        )));
+    }
+    Ok(StringArray::try_new(
+        arrow::buffer::OffsetBuffer::from_repeated_length(value.len(), rows),
+        arrow::buffer::Buffer::from_vec(value.repeat(rows).into_bytes()),
+        None,
+    )?)
 }
 
 pub(crate) fn prepare_batches_for_write(
@@ -1275,10 +1342,7 @@ fn prepare_batches_with_keys(
             with_meta_columns(
                 batch,
                 Arc::new(StringArray::from_iter_values(keys)),
-                Arc::new(StringArray::from_iter_values(std::iter::repeat_n(
-                    partition_path,
-                    keys.len(),
-                ))),
+                Arc::new(repeated_strings(partition_path, keys.len())?),
                 instant,
                 file_name,
                 row_id_offset + rows.start,
@@ -1303,11 +1367,11 @@ pub(super) fn with_meta_columns(
     let mut fields = MetaField::schema().fields().to_vec();
     fields.extend(batch.schema().fields().iter().cloned());
     let mut columns: Vec<ArrayRef> = vec![
-        Arc::new(StringArray::from(vec![instant; rows])),
+        Arc::new(repeated_strings(instant, rows)?),
         Arc::new(commit_seqnos(instant, partition_id, row_id_offset, rows)),
         record_keys,
         partition_paths,
-        Arc::new(StringArray::from(vec![file_name; rows])),
+        Arc::new(repeated_strings(file_name, rows)?),
     ];
     columns.extend(batch.columns().iter().cloned());
     RecordBatch::try_new(Arc::new(arrow_schema::Schema::new(fields)), columns)
@@ -1359,6 +1423,20 @@ mod tests {
             ]
         );
         assert_eq!(commit_seqnos("20260101000000000", 0, 0, 0).len(), 0);
+    }
+
+    #[test]
+    fn test_repeated_strings_matches_a_column_of_copies() -> Result<()> {
+        for (value, rows) in [("p=1", 3), ("p=1", 1), ("p=1", 0), ("", 4)] {
+            assert_eq!(
+                repeated_strings(value, rows)?,
+                StringArray::from(vec![value; rows])
+            );
+        }
+        let wide = "x".repeat(1 << 16);
+        let error = repeated_strings(&wide, 1 << 15).unwrap_err();
+        assert!(error.to_string().contains("overflow"), "{error}");
+        Ok(())
     }
 
     #[test]
@@ -1506,28 +1584,62 @@ mod tests {
             false,
         )]);
         assert!(arrow_schema_to_avro_json(&schema).is_err());
+    }
 
+    fn map_schema(key: DataType, value: Field) -> Schema {
+        let entries = Field::new(
+            "entries",
+            DataType::Struct(vec![Field::new("keys", key, false), value].into()),
+            false,
+        );
+        Schema::new(vec![Field::new(
+            "m",
+            DataType::Map(std::sync::Arc::new(entries), false),
+            true,
+        )])
+    }
+
+    #[test]
+    fn test_arrow_schema_to_avro_json_maps_map_columns() {
+        let schema = map_schema(DataType::Utf8, Field::new("values", DataType::Int64, true));
+        let value: serde_json::Value =
+            serde_json::from_str(&arrow_schema_to_avro_json(&schema).unwrap()).unwrap();
+        assert_eq!(
+            value["fields"][0],
+            serde_json::json!({
+                "name": "m",
+                "type": ["null", {"type": "map", "values": ["null", "long"]}]
+            })
+        );
+        let schema = map_schema(
+            DataType::LargeUtf8,
+            Field::new("values", DataType::Utf8, false),
+        );
+        let value: serde_json::Value =
+            serde_json::from_str(&arrow_schema_to_avro_json(&schema).unwrap()).unwrap();
+        assert_eq!(
+            value["fields"][0]["type"][1],
+            serde_json::json!({"type": "map", "values": {"type": "string", "avro.java.string": "String"}})
+        );
+
+        let schema = map_schema(DataType::Int32, Field::new("values", DataType::Utf8, true));
+        let error = arrow_schema_to_avro_json(&schema).unwrap_err();
+        assert!(
+            matches!(&error, CoreError::Unsupported(msg) if msg.contains("map key type Int32")),
+            "unexpected error: {error}"
+        );
+
+        let entries = Field::new("entries", DataType::Utf8, false);
         let schema = Schema::new(vec![Field::new(
             "m",
-            DataType::Map(
-                std::sync::Arc::new(Field::new(
-                    "entries",
-                    DataType::Struct(
-                        vec![
-                            Field::new("keys", DataType::Utf8, false),
-                            Field::new("values", DataType::Int64, true),
-                        ]
-                        .into(),
-                    ),
-                    false,
-                )),
-                false,
-            ),
-            false,
+            DataType::Map(std::sync::Arc::new(entries), false),
+            true,
         )]);
-        // Either a mapped type or a hard error is acceptable long-term; today
-        // unmapped compound types must error rather than degrade to string.
-        assert!(arrow_schema_to_avro_json(&schema).is_err());
+        let error = arrow_schema_to_avro_json(&schema).unwrap_err();
+        assert!(
+            matches!(&error, CoreError::Schema(msg) if msg.contains("key-value struct")),
+            "unexpected error: {error}"
+        );
     }
 
     #[test]
@@ -1548,6 +1660,38 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["id", "_hoodie_is_deleted"]
         );
+    }
+
+    #[test]
+    fn test_write_fields_match_java_variant_layout_in_containers() {
+        use parquet::variant::VariantType;
+        use std::sync::Arc;
+        let binary = |name: &str| Field::new(name, DataType::Binary, false);
+        let doc = |f: Field| f.with_metadata([("avro::doc".into(), "d".into())].into());
+        let variant = |children: Vec<Field>| {
+            Field::new("v", DataType::Struct(children.into()), true)
+                .with_extension_type(VariantType)
+        };
+        let ours = variant(vec![binary("metadata"), binary("value")]);
+        let java = variant(vec![doc(binary("value")), doc(binary("metadata"))]);
+        let list = |v: &Field| {
+            let element = Arc::new(v.clone().with_name("element"));
+            Field::new("c", DataType::List(element), true)
+        };
+        let map = |v: &Field, sorted: bool| {
+            let kv = vec![
+                Field::new("key", DataType::Utf8, false),
+                v.clone().with_name("value"),
+            ];
+            let entries = Field::new("key_value", DataType::Struct(kv.into()), false);
+            Field::new("c", DataType::Map(Arc::new(entries), sorted), true)
+        };
+        assert!(write_fields_match(&ours, &java));
+        assert!(write_fields_match(&list(&ours), &list(&java)));
+        assert!(write_fields_match(&map(&ours, false), &map(&java, false)));
+        assert!(!write_fields_match(&map(&ours, true), &map(&java, false)));
+        let plain = Field::new("v", DataType::Struct(vec![binary("value")].into()), true);
+        assert!(!write_fields_match(&map(&ours, false), &map(&plain, false)));
     }
 
     fn id_batch(n: usize) -> arrow_array::RecordBatch {
