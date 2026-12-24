@@ -32,8 +32,9 @@ use hudi::table::{ReadOptions, Table};
 
 use super::*;
 use crate::{
-    HUDI_FFI_ERROR, HUDI_FFI_OK, HudiFfiReader, hudi_ffi_free_reader, hudi_ffi_free_stream,
-    hudi_ffi_free_table, hudi_ffi_last_error, hudi_ffi_read_slice, hudi_ffi_reader_open,
+    HUDI_FFI_ERROR, HUDI_FFI_NO_WRITE_CONFLICT, HUDI_FFI_OK, HUDI_FFI_WRITE_CONFLICT_INSTANT_LOST,
+    HudiFfiReader, hudi_ffi_free_reader, hudi_ffi_free_stream, hudi_ffi_free_table,
+    hudi_ffi_last_error, hudi_ffi_last_write_conflict, hudi_ffi_read_slice, hudi_ffi_reader_open,
     hudi_ffi_table_open,
 };
 
@@ -537,6 +538,7 @@ fn test_refused_commit_leaves_the_instant_inflight_for_recommit() {
     let (status, result) = commit(table, &instant, &[foreign], &[], false);
     assert_eq!(status, HUDI_FFI_ERROR);
     assert!(last_error().contains(&format!("failed to commit {instant}")));
+    assert_eq!(hudi_ffi_last_write_conflict(), HUDI_FFI_NO_WRITE_CONFLICT);
     assert!(result.is_none());
     assert_eq!(pending(table), [other.clone(), instant.clone()]);
 
@@ -545,6 +547,38 @@ fn test_refused_commit_leaves_the_instant_inflight_for_recommit() {
     assert_eq!(result.unwrap()["requested_time"], instant.as_str());
     assert_eq!(pending(table), [other]);
     assert_eq!(rows(&base), expected(&[("b", 2)]));
+    unsafe { hudi_ffi_free_table(table) };
+}
+
+/// A commit of an instant another call rolled back fails with the write
+/// conflict code saying the instant is no longer the caller's, and the next
+/// call that succeeds clears it.
+#[test]
+fn test_commit_of_rolled_back_instant_reports_instant_lost() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = create_table(dir.path(), TableTypeValue::CopyOnWrite);
+    let table = open_table(&base);
+    let instant = start(table, "insert");
+    let context = new_context(table, &base, &instant);
+    let (_, staged) = stage(context, "sf", "group-0", &[("a", 1)]);
+    unsafe { hudi_ffi_free_write_context(context) };
+    let mut rolled_back = false;
+    let status = unsafe { hudi_ffi_table_rollback(table, c(&instant).as_ptr(), &mut rolled_back) };
+    assert_eq!(status, HUDI_FFI_OK, "{}", last_error());
+    assert!(rolled_back);
+
+    let (status, result) = commit(table, &instant, &[staged], &[], false);
+    assert_eq!(status, HUDI_FFI_ERROR);
+    assert!(result.is_none());
+    assert_eq!(
+        hudi_ffi_last_write_conflict(),
+        HUDI_FFI_WRITE_CONFLICT_INSTANT_LOST,
+        "{}",
+        last_error()
+    );
+    assert!(pending(table).is_empty());
+    let _ = start(table, "insert");
+    assert_eq!(hudi_ffi_last_write_conflict(), HUDI_FFI_NO_WRITE_CONFLICT);
     unsafe { hudi_ffi_free_table(table) };
 }
 

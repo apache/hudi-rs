@@ -33,6 +33,7 @@ from hudi import (
     HudiCreateHandle,
     HudiMergeHandle,
     HudiTable,
+    HudiWriteConflictError,
     HudiWriteStatus,
 )
 
@@ -217,6 +218,21 @@ def test_rollback_deletes_staged_files_and_the_instant(tmp_path):
     assert snapshot(table) == {"seed": 0}
 
 
+def test_commit_of_rolled_back_instant_raises_instant_lost(tmp_path):
+    table = new_table(tmp_path)
+    instant = table.start_commit("insert")
+    status = stage_file(
+        table.base_url, handle_args(table, instant, "group-0"), rows(("a", 1))
+    )
+    assert table.rollback(instant) is True
+
+    with pytest.raises(HudiWriteConflictError) as conflict:
+        table.commit(instant, [status], SCHEMA)
+    assert conflict.value.reason == "instant_lost"
+    assert table.pending_commits() == []
+    assert snapshot(table) == {"seed": 0}
+
+
 def test_commit_records_operation_and_extra_metadata(tmp_path):
     table = new_table(tmp_path)
     instant = table.start_commit("bulk_insert")
@@ -248,11 +264,6 @@ def test_start_commit_rejects_an_unknown_operation(tmp_path):
     with pytest.raises(ValueError, match="unknown write operation type 'merge'"):
         table.start_commit("merge")
     assert table.pending_commits() == []
-
-    mor = new_table(tmp_path / "mor", table_type="mor")
-    with pytest.raises(HudiCoreError, match="support COPY_ON_WRITE tables"):
-        mor.start_commit("insert_overwrite")
-    assert mor.pending_commits() == []
 
 
 def test_write_status_json_round_trip(tmp_path):
@@ -414,13 +425,14 @@ def stage_city(table, instant, city, file_id, *pairs):
     return stage_file(table.base_url, args, city_rows(city, *pairs))
 
 
-def city_table(tmp_path):
+def city_table(tmp_path, table_type="cow"):
     """sf, nyc and la each hold one file group: group-0, group-1 and group-2."""
     table = HudiTable.create(
         str(tmp_path / "cities"),
         record_key="id",
         partition_by="city",
         ordering_fields="value",
+        table_type=table_type,
         record_index_enabled=False,
         column_stats_enabled=False,
     )
@@ -442,8 +454,9 @@ def replaced_file_groups(table, instant):
     return metadata["operationType"], metadata["partitionToReplaceFileIds"]
 
 
-def test_insert_overwrite_replaces_written_or_named_partitions(tmp_path):
-    table = city_table(tmp_path)
+@pytest.mark.parametrize("table_type", ["cow", "mor"])
+def test_insert_overwrite_replaces_written_or_named_partitions(tmp_path, table_type):
+    table = city_table(tmp_path, table_type)
 
     instant = table.start_commit("insert_overwrite")
     assert table.pending_commits() == [instant]
