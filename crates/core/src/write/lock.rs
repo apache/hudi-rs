@@ -26,13 +26,18 @@
 //!    archival) → unlock.
 //!
 //! Only [`InProcessLockProvider`] exists today (Java's single-writer default);
-//! the trait is the seam for external providers (DynamoDB, ZK, ...) later.
+//! the trait is the seam for external providers (DynamoDB, ZK, ...) later. A
+//! write refuses `hoodie.write.lock.provider` naming any other provider, and
+//! `hoodie.write.concurrency.mode` other than `SINGLE_WRITER`.
 //!
 //! A table supports one writer handle at a time, in this process or any
-//! other. The lock serializes instant minting and completion only: there is
-//! no conflict detection at commit, and eager rollback treats every pending
-//! write instant as failed, so a second concurrent writer handle can roll back
-//! a write that is still running.
+//! other. The lock serializes instant minting and completion only. A second
+//! writer is refused rather than resolved: each data write on table version 8
+//! and later keeps a heartbeat, the eager rollback at write start does not
+//! roll back an instant whose heartbeat is live, and each such write checks
+//! the timeline again once its own fencing files are stored (see
+//! [`crate::write::WriteFence`]). Compactions, of the table or of its metadata
+//! table, take part in neither.
 
 use std::collections::HashMap;
 use std::sync::atomic::AtomicU64;
@@ -41,8 +46,18 @@ use std::sync::{Arc, Mutex, OnceLock};
 use futures::future::BoxFuture;
 
 use crate::Result;
+use crate::config::HudiConfigs;
 use crate::config::table::HudiTableConfig;
+use crate::error::CoreError;
 use crate::table::Table;
+
+const CONCURRENCY_MODE_KEY: &str = "hoodie.write.concurrency.mode";
+const LOCK_PROVIDER_KEY: &str = "hoodie.write.lock.provider";
+/// Java `InProcessLockProvider`, under its current and its pre-1.3.0 name.
+const IN_PROCESS_LOCK_PROVIDERS: [&str; 2] = [
+    "org.apache.hudi.core.transaction.lock.InProcessLockProvider",
+    "org.apache.hudi.client.transaction.lock.InProcessLockProvider",
+];
 
 /// A held table lock; releases on drop.
 pub struct LockLease {
@@ -125,4 +140,37 @@ pub(crate) fn lock_provider_for(table: &Table) -> Arc<dyn LockProvider> {
         .get_or_default(HudiTableConfig::BasePath)
         .into();
     Arc::new(InProcessLockProvider::new(base_path))
+}
+
+/// Refuse lock and concurrency settings this writer cannot honor: it takes
+/// only the in-process lock, and refuses a concurrent writer rather than
+/// resolving the conflict. The mode is matched without regard to case, as
+/// Java's `getWriteConcurrencyMode` does.
+pub(crate) fn ensure_supported_concurrency(configs: &HudiConfigs) -> Result<()> {
+    ensure_supported_concurrency_options(&configs.as_options())
+}
+
+/// [`ensure_supported_concurrency`] for options not yet resolved into configs,
+/// such as those `Table::create` stores.
+pub(crate) fn ensure_supported_concurrency_options(
+    options: &std::collections::HashMap<String, String>,
+) -> Result<()> {
+    if let Some(mode) = options.get(CONCURRENCY_MODE_KEY)
+        && !mode.eq_ignore_ascii_case("SINGLE_WRITER")
+    {
+        return Err(CoreError::Unsupported(format!(
+            "{CONCURRENCY_MODE_KEY}={mode} is not supported: hudi-rs writes as a single \
+             writer (SINGLE_WRITER)"
+        )));
+    }
+    if let Some(provider) = options.get(LOCK_PROVIDER_KEY)
+        && !IN_PROCESS_LOCK_PROVIDERS.contains(&provider.as_str())
+    {
+        return Err(CoreError::Unsupported(format!(
+            "{LOCK_PROVIDER_KEY}={provider} is not supported: hudi-rs takes only the \
+             in-process lock ({})",
+            IN_PROCESS_LOCK_PROVIDERS[0]
+        )));
+    }
+    Ok(())
 }
