@@ -200,14 +200,17 @@ instants move into `.hoodie/timeline/history/` as `HoodieLSMTimelineInstant`
 parquet files tracked by `manifest_N` + `_version_` files. Archival keeps
 the last completed commit before the earliest pending write instant (including
 Spark-scheduled compaction and clustering), so the reader's archival boundary
-never passes a pending instant. Reads never open the history: an instant below
-the earliest active instant counts as committed (Java's
+never passes a pending instant. Commit visibility never opens the history: an
+instant below the earliest active instant counts as committed (Java's
 `isBeforeTimelineStarts`), since archival only moves completed instants, and
 the same rule admits MDT base files whose instant the MDT timeline has
-archived. The MDT's own timeline is *not* archived yet. Java's archiver also
-holds data archival behind the latest MDT compaction; this one does not, since
-an archived instant's MDT log blocks stay readable through its active MDT
-deltacommit (§3.3).
+archived. Slice planning on layout 2 reads it only to place the log file of an
+archived delta commit that a later base slice follows, when the plans of the
+active compactions after it cannot: it then reads the completion times of those
+instants from the history files whose range holds them. The MDT's own
+timeline is *not* archived yet. Java's archiver also holds data archival behind
+the latest MDT compaction; this one does not, since an archived instant's MDT
+log blocks stay readable through its active MDT deltacommit (§3.3).
 
 ## 4. Writing data
 
@@ -366,9 +369,10 @@ After a data write completes, still inside its completion critical section,
 the writer compacts the metadata table once it holds
 `hoodie.metadata.compact.max.delta.commits` (default 20, twice Java's) delta
 commits since its latest compaction, and only while no data instant is pending:
-a pending instant's metadata log blocks would otherwise sort below the
-compaction instant and attach to the superseded slice, since this writer
-places metadata logs by the instant in their name. Java instead schedules the
+the compaction leaves out a pending instant's metadata log blocks, and when
+that instant's metadata delta commit has already completed, its logs also stay
+on the superseded slice, since a log belongs to the slice of the last
+compaction before its delta commit completed. Java instead schedules the
 compaction 1 ms below the earliest pending data instant whose metadata delta
 commit completed and leaves out logs that completed later; that rule is not
 yet implemented here. Every slice of the

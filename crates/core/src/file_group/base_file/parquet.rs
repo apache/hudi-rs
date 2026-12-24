@@ -79,7 +79,7 @@ impl MetadataFetch for UncountedStoreFetch<'_> {
 /// with the known file size and normalized. Nothing here is counted:
 /// [`CountingReader`] wraps the reads above the split.
 #[derive(Clone)]
-struct ObjectStoreReader {
+pub(crate) struct ObjectStoreReader {
     store: Arc<dyn ObjectStore>,
     path: ObjPath,
     file_size: u64,
@@ -87,7 +87,7 @@ struct ObjectStoreReader {
 }
 
 impl ObjectStoreReader {
-    fn new(store: Arc<dyn ObjectStore>, path: ObjPath, file_size: u64) -> Self {
+    pub(crate) fn new(store: Arc<dyn ObjectStore>, path: ObjPath, file_size: u64) -> Self {
         Self {
             store,
             path,
@@ -98,7 +98,7 @@ impl ObjectStoreReader {
 
     /// Fetch the last `hint` bytes for the footer in one request rather than
     /// reading its length first.
-    fn with_footer_size_hint(mut self, hint: usize) -> Self {
+    pub(crate) fn with_footer_size_hint(mut self, hint: usize) -> Self {
         self.footer_size_hint = Some(hint);
         self
     }
