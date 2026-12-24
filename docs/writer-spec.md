@@ -56,6 +56,16 @@ and append uses the existing log block framing. Runnable examples are in
   The caller also supplies the requested instant, partition path, file ID,
   attempt-specific write token, and task partition ID. The task partition ID
   feeds `_hoodie_commit_seqno`.
+- The caller plans these with public helpers.
+  `hudi_core::keygen::partition_path_column` renders each row's partition
+  path with the code the table's own writes use.
+  `hudi_core::index::for_table_checked(&table)` with `tag_location` is the
+  lookup the table's writes run for the file group holding each key (Java
+  `HoodieIndex#tagLocation`), and `Table::get_file_slices` gives that file
+  group's latest slice. `hudi_core::write::new_file_id` mints the ID of a new
+  file group as the table's writes do. `hudi_core::write::make_write_token`
+  builds Java's `FSUtils.makeWriteToken` token; the table's own writes use
+  the fixed token `0-0-0` instead.
 - `build()` validates the inputs and derives the table-relative `path()` using
   Java Hudi naming rules. It does not create the output. `close` stores the
   handle's marker before the file, unless `create_marker()`, which any
