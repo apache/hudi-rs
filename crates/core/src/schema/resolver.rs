@@ -77,8 +77,8 @@ pub async fn resolve_avro_schema_with_meta_fields(table: &Table) -> Result<Strin
     prepend_meta_fields_to_avro_schema_str(&avro_schema_str)
 }
 
-/// Replaces the error for a missing schema with one that names the data table to open, when
-/// `table` is a metadata table. Other errors are returned as they are.
+/// Adds the data table to open to the error for a schema that cannot be resolved, when `table` is
+/// a metadata table. Other errors are returned as they are.
 fn name_metadata_table(table: &Table, err: CoreError) -> CoreError {
     if !table.is_metadata_table()
         || !matches!(
@@ -92,7 +92,7 @@ fn name_metadata_table(table: &Table, err: CoreError) -> CoreError {
     let path = base_url.as_str().trim_end_matches('/');
     let parent = path.strip_suffix("/.hoodie/metadata").unwrap_or(path);
     CoreError::MetadataTable(format!(
-        "{path} is the metadata table of the table at {parent}; open {parent} to read the table"
+        "{err}; {path} is the metadata table of the table at {parent}; open {parent} to read the table"
     ))
 }
 
