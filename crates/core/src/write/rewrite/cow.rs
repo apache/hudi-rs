@@ -38,9 +38,15 @@ pub(super) async fn rewrite(
     mut rli_deletes: Vec<RecordIndexEntry>,
 ) -> Result<WriteResult> {
     let storage = table.file_system_view.storage.clone();
-    // Resolve the record-index time before any file or marker is written, so a
-    // malformed instant fails cleanly.
-    let instant_time_millis = crate::write::metadata::instant_millis(&table.hudi_configs, instant)?;
+    // Resolve the record-index time before any data file or marker is written.
+    let instant_time_millis = if is_record_index_enabled(table) {
+        Some(crate::write::metadata::instant_millis(
+            &table.hudi_configs,
+            instant,
+        )?)
+    } else {
+        None
+    };
     // The instant was already requested (fenced) under critical section 1 by
     // request_rewrite_instant in the calling verb.
 
@@ -228,7 +234,9 @@ pub(super) async fn rewrite(
     }
 
     let rli_entries = {
-        let mut entries = if batch.num_rows() > 0 && is_record_index_enabled(table) {
+        let mut entries = if batch.num_rows() > 0
+            && let Some(instant_time_millis) = instant_time_millis
+        {
             hoodie_keys_for_batch(&table.hudi_configs, batch, Some(instant))?
                 .into_iter()
                 .enumerate()

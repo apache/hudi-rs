@@ -567,46 +567,56 @@ pub async fn upsert_batches(
         }
     }
 
-    let instant_time_millis =
-        crate::write::metadata::instant_millis(&table.hudi_configs, &instant)?;
+    let instant_time_millis = if is_record_index_enabled(table) {
+        Some(crate::write::metadata::instant_millis(
+            &table.hudi_configs,
+            &instant,
+        )?)
+    } else {
+        None
+    };
     // RLI adds: every input row's final location is known from the plan. A
     // REJECTED cross-partition move keeps the old row, so its index entry
     // must carry the old partition, not the losing incoming value.
-    let rli_entries = incoming_hoodie_keys
-        .iter()
-        .zip(row_target)
-        .enumerate()
-        .filter_map(|(row, (key, target))| {
-            let file_id = target.or_else(|| new_group_by_row.get(&(row as u32)).cloned())?;
-            let partition_path = if rejected_moves.contains(&key.record_key) {
-                locations
-                    .get(key)
-                    .and_then(Option::as_ref)
-                    .map(|location| location.partition_path.clone())
-                    .unwrap_or_else(|| key.partition_path.clone())
-            } else {
-                route_keys[row].partition_path.clone()
-            };
-            Some(RecordIndexEntry {
-                record_key: key.record_key.clone(),
-                partition_path,
-                file_id,
-                instant_time_millis,
-                is_deleted: false,
-            })
-        })
-        .chain(
-            moved_deletes
-                .into_iter()
-                .map(|(record_key, partition_path)| RecordIndexEntry {
-                    record_key,
+    let rli_entries = if let Some(instant_time_millis) = instant_time_millis {
+        incoming_hoodie_keys
+            .iter()
+            .zip(row_target)
+            .enumerate()
+            .filter_map(|(row, (key, target))| {
+                let file_id = target.or_else(|| new_group_by_row.get(&(row as u32)).cloned())?;
+                let partition_path = if rejected_moves.contains(&key.record_key) {
+                    locations
+                        .get(key)
+                        .and_then(Option::as_ref)
+                        .map(|location| location.partition_path.clone())
+                        .unwrap_or_else(|| key.partition_path.clone())
+                } else {
+                    route_keys[row].partition_path.clone()
+                };
+                Some(RecordIndexEntry {
+                    record_key: key.record_key.clone(),
                     partition_path,
-                    file_id: String::new(),
+                    file_id,
                     instant_time_millis,
-                    is_deleted: true,
-                }),
-        )
-        .collect();
+                    is_deleted: false,
+                })
+            })
+            .chain(
+                moved_deletes
+                    .into_iter()
+                    .map(|(record_key, partition_path)| RecordIndexEntry {
+                        record_key,
+                        partition_path,
+                        file_id: String::new(),
+                        instant_time_millis,
+                        is_deleted: true,
+                    }),
+            )
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     let schema = incoming.schema();
     commit_merge_plans(
