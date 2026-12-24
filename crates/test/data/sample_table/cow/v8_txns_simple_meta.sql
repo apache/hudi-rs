@@ -1,19 +1,17 @@
 -- ============================================================================
--- Table: v9_txns_cow_simple_meta
+-- Table: v8_txns_simple_meta
 -- Type: COW (Copy-on-Write)
 -- Key Generation: Simple (single primary key)
--- Table Version: 9
+-- Table Version: 8
 -- Hudi Version: 1.1.1
 -- ============================================================================
 -- Features:
---   - Metadata table: ENABLED
---   - Record index: ENABLED
---   - Secondary indexes: on merchant_name, txn_date
+--   - Metadata table: ENABLED (files, column_stats, partition_stats)
 --   - Partitioned: YES (by region)
 --   - Primary key: txn_id
 --
 -- Operations demonstrated:
---   - INSERT, UPDATE, DELETE, INSERT OVERWRITE, CLUSTERING
+--   - INSERT, UPDATE, DELETE
 -- ============================================================================
 
 -- Written with Hudi 1.1.1 on Spark 3.5; `hoodie.write.table.version` = 8 makes it a version 8 table.
