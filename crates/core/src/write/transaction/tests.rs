@@ -2556,7 +2556,8 @@ async fn test_commit_schema_checked_against_latest_recorded_schema() {
 
 /// Readers resolve the schema of the commit requested last, so a commit that
 /// completes after a later-requested one is refused when its schema evolves
-/// that commit's, and stays inflight; with the same schema it commits.
+/// that commit's, or makes a column or struct child nullable that it requires,
+/// and stays inflight; with the same schema it commits.
 #[tokio::test]
 async fn test_commit_schema_evolved_before_later_requested_commit_refused() {
     let dir = tempfile::tempdir().unwrap();
@@ -2591,7 +2592,36 @@ async fn test_commit_schema_evolved_before_later_requested_commit_refused() {
         Field::new("note", DataType::Utf8, true),
         Field::new("n", DataType::Int64, true),
     ]);
-    for (schema, column) in [(added, "extra"), (promoted, "n")] {
+    // `value` is required in the later commit's schema, and so is each tag's
+    // `key`: this instant may not write either as nullable.
+    let relaxed = {
+        let mut fields: Vec<Field> = first_schema()
+            .fields()
+            .iter()
+            .map(|f| f.as_ref().clone())
+            .collect();
+        let index = fields.iter().position(|f| f.name() == "value").unwrap();
+        fields[index] = fields[index].clone().with_nullable(true);
+        Arc::new(Schema::new(fields))
+    };
+    let relaxed_child = schema_with(&[
+        Field::new(
+            "tags",
+            entries_with(&[
+                Field::new("key", DataType::Utf8, true),
+                Field::new("value", DataType::Utf8, true),
+            ]),
+            true,
+        ),
+        Field::new("note", DataType::Utf8, true),
+        Field::new("n", DataType::Int32, true),
+    ]);
+    for (schema, column) in [
+        (added, "extra"),
+        (promoted, "n"),
+        (relaxed, "value"),
+        (relaxed_child, "tags"),
+    ] {
         let error = table
             .commit(
                 &early,

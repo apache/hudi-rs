@@ -263,12 +263,14 @@ async fn evolved_schema(
     }
     // Readers resolve the schema of the commit requested last, so when that
     // commit was requested after `instant`, this instant's files are read as
-    // its schema, which `schema` then may not evolve.
+    // its schema, which `schema` then may not evolve or make nullable.
     if latest.requested_time.as_str() > instant {
         for field in recorded.fields() {
             let same = crate::schema::batch_evolution::index_of_ci(&table_schema, field.name())?
                 .is_some_and(|index| {
-                    evolves_to(field.data_type(), table_schema.field(index).data_type())
+                    let table_field = table_schema.field(index);
+                    evolves_to(field.data_type(), table_field.data_type())
+                        && !nullable_where_required(field, table_field)
                 });
             if !same {
                 return Err(CoreError::Schema(format!(
@@ -295,6 +297,26 @@ async fn evolved_schema(
         fields,
         schema.metadata().clone(),
     ))
+}
+
+/// Whether `field`, its struct children or its list items of the same name
+/// may hold a null where `table` declares the value required: a reader that
+/// reads `field`'s values as `table` fails on such a null.
+fn nullable_where_required(field: &arrow_schema::Field, table: &arrow_schema::Field) -> bool {
+    use arrow_schema::DataType::*;
+    if field.is_nullable() && !table.is_nullable() {
+        return true;
+    }
+    match (field.data_type(), table.data_type()) {
+        (Struct(children), Struct(table_children)) => children.iter().any(|child| {
+            table_children
+                .iter()
+                .find(|t| t.name() == child.name())
+                .is_some_and(|t| nullable_where_required(child, t))
+        }),
+        (List(item), List(table_item)) => nullable_where_required(item, table_item),
+        _ => false,
+    }
 }
 
 /// `field`, nullable wherever `table` is, through struct children and list
