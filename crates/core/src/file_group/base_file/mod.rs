@@ -20,7 +20,7 @@ pub mod hfile;
 #[cfg(feature = "lance")]
 pub mod lance;
 #[cfg(feature = "lance")]
-mod lance_object_store;
+mod lance_arrow;
 pub mod parquet;
 pub mod reader;
 

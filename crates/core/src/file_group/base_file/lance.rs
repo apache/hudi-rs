@@ -42,11 +42,10 @@ use lance_io::scheduler::{FileScheduler, ScanScheduler, SchedulerConfig};
 use lance_io::utils::CachedFileSize;
 use object_store::ObjectStoreExt;
 use object_store::path::Path as ObjPath;
-use object_store_lance::path::Path as LancePath;
 use tokio::sync::OnceCell;
 use url::Url;
 
-use super::lance_object_store::LanceObjectStoreAdapter;
+use super::lance_arrow;
 use super::reader::{BaseFileReadOptions, BaseFileReader, BaseFileStream};
 use crate::statistics::{ColumnStatistics, StatisticsContainer, StatsGranularity};
 use crate::storage::Storage;
@@ -99,9 +98,7 @@ impl LanceBaseFileReader {
                 // (64 KiB) block sizes.
                 let lance_store = Arc::new(
                     LanceObjectStore::try_new(
-                        Arc::new(LanceObjectStoreAdapter::new(
-                            self.storage.object_store.clone(),
-                        )),
+                        self.storage.object_store.clone(),
                         lance_url,
                         None,
                         None,
@@ -136,7 +133,7 @@ impl LanceBaseFileReader {
     ) -> Result<FileScheduler> {
         let scheduler = self.scheduler().await?;
         let obj_url = join_url_segments(&self.storage.base_url, &[relative_path])?;
-        let obj_path = LancePath::from_url_path(obj_url.path())
+        let obj_path = ObjPath::from_url_path(obj_url.path())
             .map_err(|e| StorageError::InvalidPath(e.to_string()))?;
         let cached_size = match known_size {
             Some(size) => CachedFileSize::new(size),
@@ -242,7 +239,13 @@ impl LanceBaseFileReader {
         let (reader, _) = self
             .open_file_reader_with_metadata(relative_path, None, None)
             .await?;
-        Ok(arrow_schema::Schema::from(reader.schema().as_ref()))
+        Self::file_schema(&reader)
+    }
+
+    /// The Lance file's schema in the workspace's arrow.
+    fn file_schema(reader: &FileReader) -> Result<arrow_schema::Schema> {
+        let lance_schema = arrow_schema_lance::Schema::from(reader.schema().as_ref());
+        lance_arrow::schema_to_host(&lance_schema)
     }
 
     /// Build a single zero-column [`RecordBatch`] with the Lance file's
@@ -330,10 +333,12 @@ impl BaseFileReader for LanceBaseFileReader {
                     ))
                 })?;
 
-            let arrow_schema = lance_stream.schema().clone();
+            let arrow_schema: SchemaRef =
+                Arc::new(lance_arrow::schema_to_host(lance_stream.schema().as_ref())?);
 
+            let batch_schema = arrow_schema.clone();
             let mapped_stream = lance_stream
-                .map(|result| result.map_err(StorageError::from))
+                .map(move |result| lance_arrow::batch_to_host(result?, batch_schema.clone()))
                 .boxed();
 
             Ok(BaseFileStream::new(arrow_schema, mapped_stream))
@@ -378,7 +383,7 @@ impl BaseFileReader for LanceBaseFileReader {
             // pruning falls back to "include".
             let mut col_stats = StatisticsContainer::new(StatsGranularity::File);
             col_stats.num_rows = Some(num_rows);
-            let file_schema = arrow_schema::Schema::from(reader.schema().as_ref());
+            let file_schema = Self::file_schema(&reader)?;
             for field in file_schema.fields() {
                 let field_name = field.name().clone();
                 col_stats.columns.insert(

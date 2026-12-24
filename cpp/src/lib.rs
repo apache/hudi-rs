@@ -317,7 +317,7 @@ pub fn new_file_slice_from_file_names(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow_array::ffi_stream::{ArrowArrayStreamReader, FFI_ArrowArrayStream};
+    use arrow_array::ffi_stream::{FFI_ArrowArrayStream, RecordBatchStreamReader};
     use arrow_array::{Array, Int32Array, RecordBatchReader, StringArray};
     use cxx::let_cxx_string;
     use hudi::file_group::FileGroup;
@@ -329,7 +329,7 @@ mod tests {
         // SAFETY: `raw` is the one box the bridge leaks for the C++ caller,
         // reclaimed here instead.
         let stream = unsafe { Box::from_raw(raw as *mut FFI_ArrowArrayStream) };
-        let reader = ArrowArrayStreamReader::try_new(*stream).unwrap();
+        let reader = RecordBatchStreamReader::try_new(*stream).unwrap();
         let schema = reader.schema();
         let batches: Vec<RecordBatch> = reader.map(Result::unwrap).collect();
         arrow::compute::concat_batches(&schema, &batches).unwrap()

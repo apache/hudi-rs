@@ -123,8 +123,8 @@ print(df.groupby("city")["fare"].sum().to_dict())
 
 `HudiDataFusionDataSource` is a DataFusion table provider: register it on a `SessionContext`
 and query with SQL, with filters pushed down to the Hudi reader. Install the matching
-`datafusion` package with `pip install "hudi[datafusion]"` (DataFusion 55 for hudi-rs 0.6 and
-0.7).
+`datafusion` package with `pip install "hudi[datafusion]"` (DataFusion 56 for hudi-rs 0.9,
+55 for 0.6 to 0.8).
 
 <!-- docs-test: requires datafusion -->
 ```python

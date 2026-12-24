@@ -23,7 +23,8 @@ use arrow_array::{ArrayRef, BooleanArray, RecordBatch};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use parquet::file::metadata::ParquetMetaData;
 use parquet::variant::{
-    VariantArray, VariantPath, VariantPathElement, VariantType, unshred_variant,
+    GetOptions, VariantArray, VariantPath, VariantPathElement, VariantType, unshred_variant,
+    variant_get,
 };
 
 use crate::Result;
@@ -147,10 +148,15 @@ impl TypedVariantPath {
         let path = path
             .iter()
             .map(|part| match part {
-                VariantPathElement::Field { name } => VariantPathElement::field(name.to_string()),
-                VariantPathElement::Index { index } => VariantPathElement::index(*index),
+                VariantPathElement::Field { name } => {
+                    Ok(VariantPathElement::field(name.to_string()))
+                }
+                VariantPathElement::Index { index } => Ok(VariantPathElement::index(*index)),
+                VariantPathElement::ListElement => Err(CoreError::Unsupported(
+                    "unsupported list wildcard `[*]` in a Variant path".to_string(),
+                )),
             })
-            .collect();
+            .collect::<Result<_>>()?;
         Ok(Self {
             elements: path,
             target: as_type,
@@ -201,30 +207,22 @@ impl TypedVariantPath {
     }
 
     fn extract_values(&self, name: &str, column: &ArrayRef) -> Result<ArrayRef> {
-        use arrow_array::builder::{
-            BooleanBuilder, Float64Builder, Int32Builder, Int64Builder, StringBuilder,
+        let array = VariantArray::try_new(column.as_ref())?;
+        // An unshredded column is read as it is: `unshred_variant` fills a missing
+        // value with a Variant null, which would hide it from the check below.
+        let logical = if array.typed_value_column().is_some() {
+            unshred_variant(&array)?
+        } else {
+            array
         };
-        let logical = unshred_variant(&VariantArray::try_new(column.as_ref())?)?;
-        macro_rules! extract {
-            ($builder:ty, $accessor:ident) => {{
-                let mut out = <$builder>::new();
-                crate::schema::variant::visit_logical_values(&logical, name, |value| {
-                    let selected = value.as_ref().and_then(|v| v.get_path(&self.elements));
-                    out.append_option(selected.as_ref().and_then(|v| v.$accessor()));
-                })?;
-                Ok(Arc::new(out.finish()) as ArrayRef)
-            }};
-        }
-        match &self.target {
-            DataType::Boolean => extract!(BooleanBuilder, as_boolean),
-            DataType::Int32 => extract!(Int32Builder, as_int32),
-            DataType::Int64 => extract!(Int64Builder, as_int64),
-            DataType::Float64 => extract!(Float64Builder, as_f64),
-            DataType::Utf8 => extract!(StringBuilder, as_string),
-            ty => Err(CoreError::Unsupported(format!(
-                "unsupported Variant scalar type {ty}"
-            ))),
-        }
+        crate::schema::variant::visit_logical_values(&logical, name, |_| {})?;
+        // `variant_get` applies Arrow's Variant casts (any number reads as a double,
+        // a number or a string as a boolean), which `Variant::as_*` does not.
+        let as_type = Arc::new(Field::new(name, self.target.clone(), true));
+        Ok(variant_get(
+            &ArrayRef::from(logical),
+            GetOptions::new_with_path(self.elements.clone()).with_as_type(Some(as_type)),
+        )?)
     }
 }
 
@@ -284,7 +282,7 @@ impl VariantPredicate {
             .iter()
             .map(|part| match part {
                 VariantPathElement::Field { name } => Some(name.as_ref()),
-                VariantPathElement::Index { .. } => None,
+                VariantPathElement::Index { .. } | VariantPathElement::ListElement => None,
             })
             .collect::<Option<Vec<_>>>()?;
         Some((
@@ -386,5 +384,146 @@ mod tests {
             out.as_primitive::<Int64Type>().iter().collect::<Vec<_>>(),
             [Some(0), None, None, None, None, None]
         );
+    }
+
+    /// A scalar is read from any Variant value Arrow can cast to it, not only
+    /// from a value already of that type.
+    #[test]
+    fn typed_extraction_casts_scalars() {
+        use arrow_array::types::{Float64Type, Int32Type};
+        use parquet::variant::{Variant, VariantArrayBuilder, VariantDecimal4};
+        let mut builder = VariantArrayBuilder::new(9);
+        builder.append_variant(Variant::from(3i8));
+        builder.append_variant(Variant::from(7i64));
+        builder.append_variant(Variant::from(1.5f32));
+        builder.append_variant(Variant::from(-2.5f64));
+        builder.append_variant(Variant::from(VariantDecimal4::try_new(1250, 2).unwrap()));
+        builder.append_variant(Variant::from(true));
+        builder.append_variant(Variant::from("true"));
+        builder.append_variant(Variant::from(0i32));
+        builder.append_variant(Variant::Null);
+        let array = builder.build();
+        let field = array.field("v");
+        let value: ArrayRef = Arc::new(array.into_inner());
+        let extract = |ty: DataType| {
+            TypedVariantPath::new("", ty)
+                .unwrap()
+                .extract(&field, &value)
+                .unwrap()
+        };
+
+        let doubles = extract(DataType::Float64);
+        assert_eq!(
+            doubles
+                .as_primitive::<Float64Type>()
+                .iter()
+                .collect::<Vec<_>>(),
+            [
+                Some(3.0),
+                Some(7.0),
+                Some(1.5),
+                Some(-2.5),
+                Some(12.5),
+                Some(1.0),
+                None,
+                Some(0.0),
+                None
+            ]
+        );
+        let longs = extract(DataType::Int64);
+        assert_eq!(
+            longs.as_primitive::<Int64Type>().iter().collect::<Vec<_>>(),
+            [
+                Some(3),
+                Some(7),
+                Some(1),
+                Some(-2),
+                Some(12),
+                Some(1),
+                None,
+                Some(0),
+                None
+            ]
+        );
+        let ints = extract(DataType::Int32);
+        assert_eq!(
+            ints.as_primitive::<Int32Type>().iter().collect::<Vec<_>>(),
+            [
+                Some(3),
+                Some(7),
+                Some(1),
+                Some(-2),
+                Some(12),
+                Some(1),
+                None,
+                Some(0),
+                None
+            ]
+        );
+        let booleans = extract(DataType::Boolean);
+        assert_eq!(
+            booleans.as_boolean().iter().collect::<Vec<_>>(),
+            [
+                Some(true),
+                Some(true),
+                Some(true),
+                Some(true),
+                None,
+                Some(true),
+                Some(true),
+                Some(false),
+                None
+            ]
+        );
+        let strings = extract(DataType::Utf8);
+        assert_eq!(
+            strings.as_string::<i32>().iter().collect::<Vec<_>>(),
+            [None, None, None, None, None, None, Some("true"), None, None]
+        );
+    }
+
+    #[test]
+    fn missing_value_bytes_are_an_error_and_a_null_row_is_null() {
+        use arrow_array::{Array, BinaryArray, StructArray};
+        use arrow_buffer::NullBuffer;
+        let json: ArrayRef = Arc::new(StringArray::from(vec!["7"]));
+        let encoded = json_to_variant(&json).unwrap();
+        let metadata = arrow_cast::cast(encoded.metadata_column(), &DataType::Binary).unwrap();
+        let fields = vec![
+            Arc::new(Field::new("metadata", DataType::Binary, false)),
+            Arc::new(Field::new("value", DataType::Binary, true)),
+        ];
+        let no_bytes: ArrayRef = Arc::new(BinaryArray::from(vec![None::<&[u8]>]));
+        let path = TypedVariantPath::new("", DataType::Int64).unwrap();
+        for (row_is_null, expected) in [(false, None), (true, Some(vec![None]))] {
+            let value = StructArray::new(
+                fields.clone().into(),
+                vec![metadata.clone(), no_bytes.clone()],
+                row_is_null.then(|| NullBuffer::new_null(1)),
+            );
+            let field =
+                Field::new("v", value.data_type().clone(), true).with_extension_type(VariantType);
+            let out = path.extract(&field, &(Arc::new(value) as ArrayRef));
+            match expected {
+                None => {
+                    let err = out.unwrap_err();
+                    assert!(err.to_string().contains("missing Variant bytes"), "{err}");
+                }
+                Some(expected) => assert_eq!(
+                    out.unwrap()
+                        .as_primitive::<Int64Type>()
+                        .iter()
+                        .collect::<Vec<_>>(),
+                    expected
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn list_wildcard_path_is_rejected() {
+        let err = TypedVariantPath::new("items[*].a", DataType::Int64).unwrap_err();
+        assert!(matches!(err, CoreError::Unsupported(_)), "{err}");
+        assert!(err.to_string().contains("list wildcard"), "{err}");
     }
 }

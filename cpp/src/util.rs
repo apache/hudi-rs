@@ -36,7 +36,7 @@ pub fn create_raw_pointer_for_record_batches(
 mod tests {
     use super::*;
     use arrow::datatypes::{DataType, Field, Schema};
-    use arrow_array::ffi_stream::ArrowArrayStreamReader;
+    use arrow_array::ffi_stream::RecordBatchStreamReader;
     use arrow_array::{Int32Array, StringArray};
     use std::sync::Arc;
 
@@ -65,7 +65,7 @@ mod tests {
         // leaks, taken back here rather than by the C++ caller that normally frees it.
         let stream = unsafe { Box::from_raw(raw as *mut FFI_ArrowArrayStream) };
 
-        let mut reader = ArrowArrayStreamReader::try_new(*stream).unwrap();
+        let mut reader = RecordBatchStreamReader::try_new(*stream).unwrap();
         assert_eq!(reader.next().unwrap().unwrap(), batch);
         assert!(reader.next().is_none());
     }
