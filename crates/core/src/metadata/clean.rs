@@ -64,14 +64,14 @@ impl CleanMetadata {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use apache_avro::types::Record;
     use apache_avro::{Schema, Writer};
 
     /// Encode one clean record under a schema holding only the fields every
     /// clean metadata version shares.
-    fn encode(earliest_commit_to_retain: &str) -> Vec<u8> {
+    pub(crate) fn encode(earliest_commit_to_retain: &str) -> Vec<u8> {
         let schema = Schema::parse_str(
             r#"{"type": "record", "name": "HoodieCleanMetadata", "fields": [
                 {"name": "startCleanTime", "type": "string"},
