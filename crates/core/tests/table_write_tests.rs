@@ -3134,7 +3134,8 @@ async fn test_append_of_interleaved_batches_stamps_each_row_with_its_own_keys() 
                 partition_path: partition.clone(),
             })
             .collect();
-        let located = hudi_core::index::for_table(&table)
+        let located = hudi_core::index::for_table_checked(&table)
+            .await
             .tag_location(&table, &keys)
             .await
             .unwrap();
@@ -3211,7 +3212,8 @@ async fn test_auto_keys_unique_across_overwrite_batches() {
                 partition_path: "city=sf".to_string(),
             })
             .collect();
-        let located = hudi_core::index::for_table(&table)
+        let located = hudi_core::index::for_table_checked(&table)
+            .await
             .tag_location(&table, &candidates)
             .await
             .unwrap();
@@ -3246,7 +3248,8 @@ async fn test_cow_delete_then_rli_lookup_misses_deleted_key() {
         .await
         .unwrap();
 
-    let tagged = hudi_core::index::for_table(&table)
+    let tagged = hudi_core::index::for_table_checked(&table)
+        .await
         .tag_location(
             &table,
             &[
@@ -4123,7 +4126,8 @@ async fn test_upsert_hoodie_is_deleted_removes_row_and_index_entry() {
             partition_path: format!("city={city}"),
         })
         .collect();
-        let located = hudi_core::index::for_table(&table)
+        let located = hudi_core::index::for_table_checked(&table)
+            .await
             .tag_location(&table, &keys)
             .await
             .unwrap();
@@ -4181,7 +4185,8 @@ async fn test_update_setting_hoodie_is_deleted_removes_row_and_index_entry() {
                 partition_path: "city=sf".to_string(),
             })
             .collect();
-        let located = hudi_core::index::for_table(&table)
+        let located = hudi_core::index::for_table_checked(&table)
+            .await
             .tag_location(&table, &keys)
             .await
             .unwrap();

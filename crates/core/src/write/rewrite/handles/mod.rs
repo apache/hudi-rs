@@ -333,7 +333,7 @@ fn invalid_handle() -> CoreError {
 ///
 /// # Example
 /// ```
-/// use hudi_core::write::CreateHandle;
+/// use hudi_core::write::{CreateHandle, make_write_token, new_file_id};
 /// # use std::sync::Arc;
 /// # use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
 /// # use arrow_schema::{DataType, Field, Schema};
@@ -360,8 +360,8 @@ fn invalid_handle() -> CoreError {
 ///     .with_data_schema(schema)
 ///     .with_instant_time(instant)
 ///     .with_partition_path("")
-///     .with_file_id("group-0")
-///     .with_write_token("0-1-0")
+///     .with_file_id(new_file_id())
+///     .with_write_token(make_write_token(0, 1, 0))
 ///     .with_task_partition_id(0)
 ///     .build()?;
 /// handle.create_marker().await?;
@@ -414,6 +414,7 @@ impl CreateHandle {
 
     /// Add rows with precomputed UTF-8 record keys. Delete-marked rows are
     /// counted and skipped.
+    /// Build `_hoodie_record_key` with [`crate::keygen::record_key_column`].
     ///
     /// # Errors
     /// Invalid input or an encoding error invalidates the handle.
@@ -557,6 +558,7 @@ impl MergeHandle {
     }
 
     /// Add a batch of upserts or deletes for this file group.
+    /// Build `_hoodie_record_key` with [`crate::keygen::record_key_column`].
     ///
     /// # Errors
     /// Invalid input invalidates the handle.
@@ -737,6 +739,7 @@ impl AppendHandle {
     }
 
     /// Add a batch of upserts or deletes to this log flush.
+    /// Build `_hoodie_record_key` with [`crate::keygen::record_key_column`].
     ///
     /// # Errors
     /// Invalid input invalidates the handle.
