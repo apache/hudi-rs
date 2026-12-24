@@ -5971,3 +5971,97 @@ async fn test_update_refuses_compound_filter_and_updates_nothing() {
         }
     }
 }
+
+/// On a table that does not populate meta fields, a delete or update filtering on a
+/// `_hoodie_*` column is refused rather than matching every row, as no file has the
+/// column.
+#[tokio::test]
+async fn test_cow_filter_on_meta_field_refused_without_meta_fields() {
+    let dir = tempdir().unwrap();
+    let mut table = Table::create(dir.path().to_str().unwrap())
+        .with_table_name("trips")
+        .with_record_key_fields(["id"])
+        .with_populates_meta_fields(false)
+        .create()
+        .await
+        .unwrap();
+    table
+        .append([batch(vec![("a", 1), ("b", 2)])])
+        .await
+        .unwrap();
+    let before = timelines_and_markers(dir.path());
+
+    for field in ["_hoodie_record_key", "_hoodie_commit_time"] {
+        let filter = format!("{field} = 'nope'");
+        let err = table.update(&filter, set_value(99)).await.unwrap_err();
+        assert!(
+            matches!(&err, CoreError::Schema(message) if message.contains(field)),
+            "update {filter}: {err:?}"
+        );
+    }
+    let err = table
+        .delete("_hoodie_commit_time = 'nope'")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, CoreError::Schema(message) if message.contains("_hoodie_commit_time")),
+        "{err:?}"
+    );
+
+    // Refused before an instant is requested.
+    assert_eq!(timelines_and_markers(dir.path()), before);
+    let rows = rows_by_id(&table.read(&ReadOptions::new()).await.unwrap());
+    assert_eq!(rows, vec![("a".to_string(), 1), ("b".to_string(), 2)]);
+}
+
+/// With meta fields populated, the same filters select only the rows they name.
+#[tokio::test]
+async fn test_cow_filter_on_meta_field_with_meta_fields() {
+    let dir = tempdir().unwrap();
+    let mut table = Table::create(dir.path().to_str().unwrap())
+        .with_table_name("trips")
+        .with_record_key_fields(["id"])
+        .with_populates_meta_fields(true)
+        .create()
+        .await
+        .unwrap();
+    table
+        .append([batch(vec![("a", 1), ("b", 2)])])
+        .await
+        .unwrap();
+
+    let updated = table
+        .update("_hoodie_record_key = 'a'", set_value(99))
+        .await
+        .unwrap();
+    assert_eq!(updated.num_updates, 1);
+    let batches = table.read(&ReadOptions::new()).await.unwrap();
+    assert_eq!(
+        rows_by_id(&batches),
+        vec![("a".to_string(), 99), ("b".to_string(), 2)]
+    );
+
+    let b_commit_time = batches
+        .iter()
+        .find_map(|batch| {
+            let ids = batch
+                .column_by_name("id")?
+                .as_any()
+                .downcast_ref::<StringArray>()?;
+            let times = batch
+                .column_by_name("_hoodie_commit_time")?
+                .as_any()
+                .downcast_ref::<StringArray>()?;
+            (0..batch.num_rows())
+                .find(|&row| ids.value(row) == "b")
+                .map(|row| times.value(row).to_string())
+        })
+        .unwrap();
+    let deleted = table
+        .delete(&format!("_hoodie_commit_time = '{b_commit_time}'"))
+        .await
+        .unwrap();
+    assert_eq!(deleted.num_deletes, 1);
+    let rows = rows_by_id(&table.read(&ReadOptions::new()).await.unwrap());
+    assert_eq!(rows, vec![("a".to_string(), 99)]);
+}

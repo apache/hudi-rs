@@ -135,6 +135,8 @@ pub struct Table {
     /// What staged commits on this handle have learned of committed file IDs.
     pub(crate) committed_file_ids:
         Arc<std::sync::Mutex<Option<crate::write::transaction::CommittedFileIds>>>,
+    /// The heartbeats of the instants this handle writes, shared by its clones.
+    pub(crate) heartbeats: Arc<crate::write::heartbeat::HeartbeatClient>,
 }
 
 /// One listing of a metadata table partition, taken at most once: its files,
@@ -159,9 +161,17 @@ struct WriteReads {
 /// Held by a write verb for as long as it runs. A verb's future that is
 /// dropped before the verb ends never reaches [`Table::end_write`]; dropping
 /// this with it ends the write all the same, so what the write read is not
-/// served to the handle's later reads.
+/// served to the handle's later reads, and the heartbeats it started stop.
 struct WriteScope {
-    _alive: Arc<()>,
+    alive: Arc<()>,
+    heartbeats: Arc<crate::write::heartbeat::HeartbeatClient>,
+}
+
+impl Drop for WriteScope {
+    fn drop(&mut self) {
+        self.heartbeats
+            .abandon_started_in(&Arc::downgrade(&self.alive));
+    }
 }
 
 /// The metadata table as a plan of the whole table read it: the handle, the
@@ -209,6 +219,7 @@ impl Clone for Table {
             completed_writes_before_listing: self.completed_writes_before_listing,
             write_scope: self.write_scope.clone(),
             committed_file_ids: self.committed_file_ids.clone(),
+            heartbeats: self.heartbeats.clone(),
         }
     }
 }
@@ -522,7 +533,7 @@ impl Table {
     /// the clearing that ends the write, a metadata partition is listed once.
     fn clear_read_caches_for_write(&mut self) {
         self.clear_read_caches();
-        let scope = (self.write_scope.strong_count() > 0).then(|| self.write_scope.clone());
+        let scope = self.current_write_scope();
         self.cached_metadata_partition_files = Arc::new(std::sync::Mutex::new(Some(WriteReads {
             scope,
             ..WriteReads::default()
@@ -533,7 +544,15 @@ impl Table {
     fn begin_write_scope(&mut self) -> WriteScope {
         let alive = Arc::new(());
         self.write_scope = Arc::downgrade(&alive);
-        WriteScope { _alive: alive }
+        WriteScope {
+            alive,
+            heartbeats: self.heartbeats.clone(),
+        }
+    }
+
+    /// The scope of the write verb running on this handle, if any.
+    pub(crate) fn current_write_scope(&self) -> Option<std::sync::Weak<()>> {
+        (self.write_scope.strong_count() > 0).then(|| self.write_scope.clone())
     }
 
     /// Run `f` on the reads of the write in progress, or return `None` when
@@ -562,9 +581,11 @@ impl Table {
 
     /// End the write [`Self::reload_timeline_for_write`] started, however it
     /// went: one that failed, or found nothing to do, completed no instant
-    /// and so never dropped what it listed.
-    fn end_write<T>(&mut self, result: Result<T>) -> Result<T> {
+    /// and so never dropped what it listed, nor stopped the heartbeat of the
+    /// instant it started, which the next write then rolls back at once.
+    async fn end_write<T>(&mut self, result: Result<T>) -> Result<T> {
         self.cached_metadata_partition_files = Arc::default();
+        self.heartbeats.stop_started_in(&self.write_scope).await;
         result
     }
 
@@ -742,6 +763,13 @@ impl Table {
         }
     }
 
+    /// Reload the completed commits for a staged commit, rolling back
+    /// nothing: the caller may keep other instants open.
+    pub(crate) async fn reload_timeline_for_staged_commit(&mut self) -> Result<()> {
+        self.clear_read_caches_for_write();
+        self.timeline.reload_completed_commits().await
+    }
+
     /// [`Self::reload_timeline_for_write`] for a compaction, which rolls back
     /// only a compaction a crash left pending. A compaction may run alongside
     /// a write of this process, whose pending instant is live rather than
@@ -788,6 +816,8 @@ impl Table {
 
     /// The checks of [`Self::validate_for_write`] that read only the table's configs.
     pub(crate) fn validate_configs_for_write(&self) -> Result<()> {
+        crate::write::lock::ensure_supported_concurrency(&self.hudi_configs)?;
+        crate::write::heartbeat::HeartbeatSettings::from_configs(&self.hudi_configs)?;
         crate::write::ensure_writable_table_version(self)?;
         crate::write::ensure_complex_keygen_validated(&self.hudi_configs)?;
         crate::index::record_index_lookup_concurrency(&self.hudi_configs)?;
@@ -1000,7 +1030,7 @@ impl Table {
         let batches: Vec<RecordBatch> = batches.into_iter().collect();
         let _scope = self.begin_write_scope();
         let result = crate::write::upsert_batches(self, &batches, options).await;
-        self.end_write(result)
+        self.end_write(result).await
     }
 
     /// Replaces all data in the table with `batches` (`INSERT_OVERWRITE_TABLE`), as one
@@ -1019,7 +1049,7 @@ impl Table {
         let batches: Vec<RecordBatch> = batches.into_iter().collect();
         let _scope = self.begin_write_scope();
         let result = crate::write::overwrite_batches(self, &batches).await;
-        self.end_write(result)
+        self.end_write(result).await
     }
 
     /// Replaces only the partitions present in `batches` (`INSERT_OVERWRITE`), leaving the others
@@ -1039,7 +1069,7 @@ impl Table {
         let batches: Vec<RecordBatch> = batches.into_iter().collect();
         let _scope = self.begin_write_scope();
         let result = crate::write::dynamic_partition_overwrite_batches(self, &batches).await;
-        self.end_write(result)
+        self.end_write(result).await
     }
 
     /// Delete rows matching a single binary filter such as `id = 'a'` or `value = 2`.
@@ -1059,7 +1089,7 @@ impl Table {
         ensure_record_key_list_parsable(&self.hudi_configs, &filter)?;
         let _scope = self.begin_write_scope();
         let result = crate::write::delete_filter(self, filter).await;
-        self.end_write(result)
+        self.end_write(result).await
     }
 
     /// Delete records identified by record key.
@@ -1085,7 +1115,7 @@ impl Table {
         let keys: Vec<crate::index::HoodieKey> = keys.into_iter().collect();
         let _scope = self.begin_write_scope();
         let result = crate::write::delete_keys(self, &keys).await;
-        self.end_write(result)
+        self.end_write(result).await
     }
 
     /// Delete the records whose keys are in `batches`.
@@ -1108,7 +1138,9 @@ impl Table {
         batches: impl IntoIterator<Item = RecordBatch>,
     ) -> Result<WriteResult> {
         let batches: Vec<RecordBatch> = batches.into_iter().collect();
-        crate::write::delete_records(self, &batches).await
+        let _scope = self.begin_write_scope();
+        let result = crate::write::delete_records(self, &batches).await;
+        self.end_write(result).await
     }
 
     /// Compact a merge-on-read table (experimental): every file group whose
@@ -1132,7 +1164,7 @@ impl Table {
     pub async fn compact(&mut self) -> Result<CompactionResult> {
         let _scope = self.begin_write_scope();
         let result = crate::write::compact_table(self).await;
-        self.end_write(result)
+        self.end_write(result).await
     }
 
     /// Wait for a background compaction started by a write of this process
@@ -1163,7 +1195,7 @@ impl Table {
         ensure_record_key_list_parsable(&self.hudi_configs, &filter)?;
         let _scope = self.begin_write_scope();
         let result = crate::write::update_filter(self, filter, updates).await;
-        self.end_write(result)
+        self.end_write(result).await
     }
 
     /// A copy of the resolved Hudi configs as key-value pairs.
@@ -1240,8 +1272,8 @@ impl Table {
     }
 
     /// The timezone of the timeline's instant times (`hoodie.table.timeline.timezone`): `utc` or
-    /// `local`, and `utc` when the config is unset. [`Table::create`] records `local` unless that
-    /// config is passed with [`TableCreateBuilder::with_option`].
+    /// `local`, and `local` when the config is unset, as in Java. [`Table::create`] records
+    /// `local` unless that config is passed with [`TableCreateBuilder::with_option`].
     pub fn timezone(&self) -> String {
         self.hudi_configs
             .get_or_default(HudiTableConfig::TimelineTimezone)
@@ -2963,28 +2995,53 @@ impl Table {
         let batches: Vec<RecordBatch> = batches.into_iter().collect();
         let _scope = self.begin_write_scope();
         let result = crate::write::append_batches(self, &batches, options).await;
-        self.end_write(result)
+        self.end_write(result).await
     }
 
     /// Start a commit of `operation` for files staged with
-    /// [`CreateHandle`](crate::write::CreateHandle) and
-    /// [`MergeHandle`](crate::write::MergeHandle), and return its instant
+    /// [`CreateHandle`](crate::write::CreateHandle),
+    /// [`MergeHandle`](crate::write::MergeHandle) and
+    /// [`AppendHandle`](crate::write::AppendHandle), and return its instant
     /// time (Java `BaseHoodieWriteClient#startCommit`). The operation is
     /// recorded on the inflight instant, where [`Self::commit`] reads it.
     ///
-    /// Supports COW tables at version 8 or 9 whose metadata table, if any,
-    /// indexes only `files`. The instant's action follows Java
+    /// Supports tables at version 8 or 9. The instant's action follows Java
     /// `CommitUtils#getCommitActionType`: insert, upsert, bulk insert and
-    /// delete start a commit; insert overwrite and insert overwrite table
-    /// start a replacecommit, whose requested file names the operation. A
-    /// delete partition, which names its partitions, starts with
-    /// [`Self::start_commit_with_options`]. Earlier instants stay
+    /// delete start a commit on a COW table and a deltacommit on a MOR
+    /// table; insert overwrite and insert overwrite table start a
+    /// replacecommit, whose requested file names the operation. A delete
+    /// partition, which names its partitions, starts with
+    /// [`Self::start_commit_with_options`]. A metadata table that indexes
+    /// `record_index`, `column_stats` or `partition_stats` is refused on a
+    /// MOR table and for a replacecommit. Earlier instants stay
     /// pending, so a caller may start the next commit before completing the
-    /// last. Any other writer's
-    /// eager rollback, such as that of [`Self::append`] and the other write
-    /// verbs, or of a Java writer with the EAGER failed-writes cleaning
-    /// policy, deletes the staged files of every open instant. Metadata table
-    /// compaction is skipped while any instant is pending.
+    /// last. Metadata table compaction is skipped while any instant is
+    /// pending.
+    ///
+    /// The instant keeps a heartbeat at `.hoodie/.heartbeat/<instant>`,
+    /// stored before its requested file and again every
+    /// `hoodie.client.heartbeat.interval_in_ms`, until [`Self::commit`] or
+    /// [`Self::rollback`] ends it. While the heartbeat is live, a write verb
+    /// such as [`Self::append`], on this handle or any other, fails with
+    /// [`CoreError::WriteConflict`] rather than roll the instant back, as does
+    /// a Java writer under the LAZY failed-writes cleaning policy. A Java
+    /// writer under the EAGER policy ignores heartbeats and rolls back every
+    /// open instant. The heartbeat is refreshed by a task on the Tokio runtime
+    /// this call runs on, so that runtime must keep running between calls: a
+    /// current-thread runtime that is idle until the next call refreshes
+    /// nothing, and once the heartbeat is older than the interval times
+    /// `hoodie.client.heartbeat.tolerable.misses`, another writer rolls the
+    /// instant back and its commit fails. Dropping the last clone of this
+    /// `Table` stops the refresh and leaves the instant, its files and its
+    /// heartbeat, which expires the same way.
+    ///
+    /// Like a write verb, it fails with [`CoreError::WriteConflict`] when
+    /// another writer's pending instant has a live heartbeat, and when it
+    /// finds another pending write once the instant's fencing files are
+    /// stored, which it then removes. Unlike a verb, it rolls back no failed
+    /// write, so a caller can start an instant before it recommits those it
+    /// checkpointed: a pending write whose heartbeat is missing or expired,
+    /// and the other open instants of this handle, do not count.
     ///
     /// # Example
     /// ```
@@ -3080,9 +3137,20 @@ impl Table {
     /// rollback targets it; and fails if a status belongs to another instant,
     /// if a file group's statuses do not chain in flush order, if two different statuses name
     /// one file, if a file group was merged from a base file other than its
-    /// latest completed one or was retired by a replacecommit, or if a new
-    /// file group's ID already has a committed base file. A repeated status
-    /// counts once.
+    /// latest completed one or was retired by a replacecommit, if a new
+    /// file group's ID already has a committed base or log file, or, with a
+    /// record index, if a record key is inserted into two file groups. A
+    /// repeated status counts once. A commit on a COW table updates the
+    /// metadata table's `record_index`, `column_stats` and `partition_stats`
+    /// partitions as the write verbs update them; a replacecommit, or any
+    /// commit on a MOR table, fails before any side effect when the metadata
+    /// table holds one of them.
+    ///
+    /// On a MOR table the statuses are those of create and append handles; a
+    /// merged base file is refused, as is a log file on a COW table. Each log
+    /// keeps its own delta write stat, and is checked only against
+    /// replacecommits, since it attaches to the file slice its completion
+    /// time falls in: narrower than Java's OCC, as under its NBCC.
     ///
     /// A replacecommit replaces, as Java does, the latest file groups of
     /// the partition paths [`Self::start_commit_with_options`] recorded, or
@@ -3090,16 +3158,37 @@ impl Table {
     /// overwrite), of every partition the table lists (insert overwrite
     /// table), or of the partition paths (delete partition, which takes no
     /// statuses), listed when it commits. It fails if a status was merged
-    /// from a base file, and if a commit that completed after the instant
-    /// started wrote or replaced a file group it replaces. A file group such
-    /// a commit, other than a replacecommit, created is not replaced and
-    /// survives. A replacecommit, or a
-    /// commit that merges into a base file, fails while any clustering is
+    /// from a base file or is a log, and if a commit that completed after the
+    /// instant started wrote or replaced a file group it replaces. On a COW
+    /// table, a file group such a commit, other than a replacecommit, created
+    /// is not replaced and survives; on a MOR table it conflicts, so roll the
+    /// instant back and start again. A replacecommit, or a commit that merges
+    /// into a base file or appends a log, fails while any clustering is
     /// pending.
     ///
+    /// A refusal caused by another writer is a
+    /// [`CoreError::WriteConflict`](crate::error::CoreError::WriteConflict),
+    /// whose reason says whether the instant is still the caller's:
+    /// [`InstantLost`](crate::error::WriteConflictReason::InstantLost) when it
+    /// is not inflight or a pending rollback targets it, so the caller does not
+    /// recommit it, finishes a pending rollback with [`Self::rollback`], and
+    /// writes again under a new instant (an instant the caller completed
+    /// itself is done, and [`Self::recommit`] returns it), and
+    /// [`ConflictingWrite`](crate::error::WriteConflictReason::ConflictingWrite)
+    /// when a file group conflicts with another commit, so the caller rolls the
+    /// instant back and writes again, or gives up.
+    ///
     /// Call it once every handle of the instant has closed. A failure before
-    /// the commit is stored keeps the staged files; complete the instant with
-    /// [`Self::recommit`]. To abandon an instant, use [`Self::rollback`].
+    /// the commit is stored keeps the staged files and the heartbeat;
+    /// complete the instant with [`Self::recommit`]. To abandon an instant,
+    /// use [`Self::rollback`]. Fails with [`CoreError::WriteConflict`] before
+    /// any side effect when the heartbeat this handle keeps for the instant
+    /// has expired, since another writer may be rolling it back, and when a
+    /// write verb on this handle, or a clone of it, is still writing the
+    /// instant. A handle that keeps no heartbeat starts it, as
+    /// [`Self::recommit`] does. The heartbeat is deleted once the instant
+    /// completes, or once the commit finds it completed, gone, or targeted by
+    /// a pending rollback.
     pub async fn commit(
         &mut self,
         instant: &str,
@@ -3112,7 +3201,7 @@ impl Table {
         let result =
             crate::write::transaction::commit(self, instant, statuses, schema, options, false)
                 .await;
-        self.end_write(result)
+        self.end_write(result).await
     }
 
     /// [`Self::commit`] after a restart, from the statuses the caller
@@ -3120,8 +3209,21 @@ impl Table {
     /// its commit and has its markers deleted. Fails if a status's file does
     /// not exist.
     ///
-    /// The table lock is in-process, so recommit an instant only once the
-    /// writer that started it has stopped.
+    /// The instant's heartbeat is restarted on this handle before the
+    /// timeline is read, as Flink's coordinator restarts it on recommit, so
+    /// from then on other writers do not roll the instant back. A writer
+    /// that found the heartbeat expired before the restart may already be
+    /// rolling the instant back: the recommit fails if that rollback shows on
+    /// the timeline when the recommit reads it, and otherwise races it. The
+    /// table lock is in-process and the heartbeat is not read, so recommit an
+    /// instant only once the writer that started it has stopped; check
+    /// [`Self::has_live_heartbeat`] before taking over another writer's instant.
+    /// Staged commits support one writer process per table: the heartbeat
+    /// does not keep a process stalled past its expiry from completing an
+    /// instant another process has recovered meanwhile. A handle that found
+    /// the instant's heartbeat expired keeps refusing to commit it while it
+    /// keeps that heartbeat, as another writer may be rolling it back;
+    /// recommit it from another handle.
     pub async fn recommit(
         &mut self,
         instant: &str,
@@ -3133,7 +3235,7 @@ impl Table {
         let _scope = self.begin_write_scope();
         let result =
             crate::write::transaction::commit(self, instant, statuses, schema, options, true).await;
-        self.end_write(result)
+        self.end_write(result).await
     }
 
     /// Roll back the pending write `instant` (Java
@@ -3142,8 +3244,14 @@ impl Table {
     /// complete a rollback instant. Returns `false`, as Java does, when no
     /// commit, deltacommit or replacecommit is pending at `instant`, so a
     /// repeated rollback is not an error. Unlike Java, a completed instant is
-    /// not rolled back: that fails. The table lock is in-process, so the
-    /// writer that started the instant must have stopped.
+    /// not rolled back: that fails. The heartbeat this handle keeps for the
+    /// instant is stopped, and the heartbeat is deleted. As in Java, the
+    /// heartbeat is not read: the table lock is in-process, so the writer
+    /// that started the instant must have stopped, as after a restart; check
+    /// [`Self::has_live_heartbeat`] before taking over another writer's instant.
+    /// Staged commits support one writer process per table, as for
+    /// [`Self::recommit`]. An instant that a write verb on this handle, or a
+    /// clone of it, is still writing fails with [`CoreError::WriteConflict`].
     pub async fn rollback(&mut self, instant: &str) -> Result<bool> {
         self.validate_for_write_any_format(async { Ok(()) }).await?;
         let _scope = self.begin_write_scope();
@@ -3156,7 +3264,7 @@ impl Table {
             log::warn!("failed to reload the timeline after rolling back {instant}: {error}");
         }
         self.reopen_metadata_table_if_behind();
-        self.end_write(result)
+        self.end_write(result).await
     }
 
     /// Every partition path of the table, as Java's
@@ -3179,12 +3287,53 @@ impl Table {
         .await
     }
 
-    /// Inflight commit and replacecommit instants, the actions
-    /// [`Self::start_commit`] creates, oldest first. These include instants other writers left behind, so a caller recommits only the instants it
-    /// checkpointed, and rolls back with [`Self::rollback`] only instants
-    /// whose writers have stopped.
+    /// Inflight commit (deltacommit on a MOR table) and replacecommit
+    /// instants, the actions [`Self::start_commit`] creates, oldest first.
+    /// These include instants other writers left behind, so a caller
+    /// recommits only the instants it checkpointed, and rolls back with
+    /// [`Self::rollback`] only instants whose writers have stopped, which
+    /// [`Self::has_live_heartbeat`] tells for a writer that keeps a heartbeat.
     pub async fn pending_commits(&self) -> Result<Vec<String>> {
         crate::write::transaction::pending_commits(self).await
+    }
+
+    /// Whether the heartbeat of `instant` is live: stored, and last stored
+    /// within the expiry, `hoodie.client.heartbeat.interval_in_ms` times
+    /// `hoodie.client.heartbeat.tolerable.misses` as this handle reads them.
+    /// This is Java `HoodieHeartbeatClient#isHeartbeatExpired` negated: a
+    /// missing heartbeat is not live, and for an instant this handle keeps
+    /// open its own record of the last refresh decides. Every writer of this
+    /// crate keeps one; a Java writer keeps one only under the `LAZY` failed
+    /// writes cleaning policy, so under `EAGER` its running instant reads as
+    /// not live.
+    ///
+    /// Neither [`Self::recommit`] nor [`Self::rollback`] reads the heartbeat,
+    /// so check this before taking over an instant another process may still
+    /// be writing. A live heartbeat protects an instant from a cleanup
+    /// rollback and an expired one lets a restarted writer recover it; neither
+    /// makes concurrent writer processes safe, as staged commits support one
+    /// writer process per table. The heartbeat names only the instant: a writer restarted
+    /// after a crash finds its own instant live until it expires, and
+    /// recommits the instants it checkpointed without asking. Fails with
+    /// [`CoreError::InvalidValue`] if `instant` has anything but ASCII
+    /// digits, or if the heartbeat settings are invalid, and with the
+    /// storage error if the heartbeat cannot be read.
+    pub async fn has_live_heartbeat(&self, instant: &str) -> Result<bool> {
+        crate::write::transaction::has_live_heartbeat(self, instant).await
+    }
+
+    /// When the heartbeat of `instant` was last stored, as the store's
+    /// last-modified time reports it (Java
+    /// `HoodieHeartbeatUtils#getLastHeartbeatTime`), or `None` when it has
+    /// none. It is always read from the store, never from this handle's own
+    /// record, so two reads compare on the store's clock: a later time means
+    /// the heartbeat's writer refreshed it in between, whatever this host's
+    /// clock says. Fails as [`Self::has_live_heartbeat`] does.
+    pub async fn last_heartbeat_time(
+        &self,
+        instant: &str,
+    ) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
+        crate::write::transaction::last_heartbeat_time(self, instant).await
     }
 
     /// Compute estimated table-level statistics for scan planning.
@@ -4471,7 +4620,7 @@ mod tests {
         assert!(panic::catch_unwind(|| configs.get_or_default(TableVersion)).is_err());
         assert!(panic::catch_unwind(|| configs.get_or_default(TimelineLayoutVersion)).is_err());
         let actual: String = configs.get_or_default(TimelineTimezone).into();
-        assert_eq!(actual, "utc");
+        assert_eq!(actual, "local");
     }
 
     #[tokio::test]
