@@ -31,7 +31,8 @@ use crate::expr::filter::{Filter, from_str_tuples};
 
 /// Options for all Hudi read APIs (snapshot, time-travel, incremental, etc).
 ///
-/// `filters` and `projection` are typed because they don't have a Hudi config equivalent.
+/// `filters`, `projection` and `as_of_version` are typed because they don't have a Hudi
+/// config equivalent.
 /// Every other knob — query type, timestamps, batch size, ad-hoc Hudi configs — is stored
 /// in `hudi_options` under its `HudiReadConfig` key. Builder methods like
 /// [`Self::with_query_type`], [`Self::with_as_of_timestamp`], [`Self::with_start_timestamp`],
@@ -91,6 +92,9 @@ pub struct ReadOptions {
     /// [`Self::with_hudi_option`] for any keys that don't have a typed builder.
     /// Keys are `HudiReadConfig` strings (`hoodie.*`).
     pub hudi_options: HashMap<String, String>,
+
+    /// The version a snapshot reads as of; see [`Self::with_as_of_version`].
+    pub as_of_version: Option<usize>,
 }
 
 impl ReadOptions {
@@ -123,6 +127,40 @@ impl ReadOptions {
             HudiReadConfig::AsOfTimestamp.as_ref().to_string(),
             timestamp.as_ref().to_string(),
         );
+        self
+    }
+
+    /// Sets the version a snapshot query reads as of.
+    ///
+    /// Version `n` is the table after its `n`-th completed commit, counting from 0
+    /// at the first: every commit, deltacommit and replacecommit, compactions and
+    /// clustering included, as
+    /// [`Table::get_history`](crate::table::Table::get_history) numbers them.
+    ///
+    /// On timeline layout 2 (table versions 8 and 9) commits are numbered in the
+    /// order they completed, and the read sees exactly the commits up to version
+    /// `n`, so a version keeps its number until the table is restored, its
+    /// latest commit is rolled back, or its commits are archived. Layout 1
+    /// (table version 6) records no completion times: commits are numbered in
+    /// requested-time order, the read plans what [`Self::with_as_of_timestamp`]
+    /// plans at version `n`'s requested time but is refused in more cases (see
+    /// below), and a version at or after the earliest pending instant is
+    /// refused, since that instant takes a version below it when it completes.
+    /// A pending log compaction is not counted as pending: it completes as a
+    /// deltacommit at its requested time, which renumbers the versions after it.
+    ///
+    /// The read also fails when the table has archived commits, since the count
+    /// of commits before the active timeline is then unknown (read as of a
+    /// timestamp instead), when `as_of_timestamp` is set too, and when the
+    /// cleaner may have removed a file slice it needs, including on layout 2 a
+    /// slice from before a commit requested before the version's that
+    /// completed after it. A clean that keeps the latest file versions records
+    /// no commit to retain, so after one, a version that leaves out a commit
+    /// requested before that clean is refused, on either layout, where a read
+    /// as of a timestamp is checked only against the first active commit.
+    /// Incremental queries ignore it.
+    pub fn with_as_of_version(mut self, version: usize) -> Self {
+        self.as_of_version = Some(version);
         self
     }
 
@@ -167,6 +205,10 @@ impl ReadOptions {
     /// operator or empty `IN`/`NOT IN` value list errors here rather than
     /// at read time. Schema-level validation (column existence, value
     /// castability) still happens at read time when the schema is known.
+    ///
+    /// An `IN`/`NOT IN` value is parsed as [`from_str_tuples`] describes, so its
+    /// items are trimmed; set [`Self::filters`] to filters built with
+    /// [`Filter::new`] to match values exactly.
     pub fn with_filters<I, S1, S2, S3>(mut self, filters: I) -> crate::Result<Self>
     where
         I: IntoIterator<Item = (S1, S2, S3)>,
@@ -251,8 +293,8 @@ impl ReadOptions {
 
     /// Return a copy with timestamps irrelevant to the resolved query type stripped.
     ///
-    /// Snapshot keeps only `as_of_timestamp`; incremental keeps only
-    /// `start_timestamp` / `end_timestamp`.
+    /// Snapshot keeps only `as_of_timestamp` and `as_of_version`; incremental keeps
+    /// only `start_timestamp` / `end_timestamp`.
     pub(crate) fn with_sanitized_timestamps(&self) -> Self {
         let mut opts = self.clone();
         match opts.query_type().unwrap_or_default() {
@@ -265,6 +307,7 @@ impl ReadOptions {
             QueryType::Incremental => {
                 opts.hudi_options
                     .remove(HudiReadConfig::AsOfTimestamp.as_ref());
+                opts.as_of_version = None;
             }
         }
         opts

@@ -173,9 +173,11 @@ pub(crate) fn metadata_compaction_not_due(table: &Table) -> bool {
 /// compaction reach the threshold. Called with the table lock held, after
 /// the data instant completed; returns the compaction instant, if one ran.
 ///
-/// Skips while any data instant is pending: its metadata log blocks would be
-/// named below the compaction instant, and this writer attaches metadata logs
-/// to slices by that name, so they would land on the superseded slice. Java
+/// Skips while any data instant is pending. The compaction leaves out such an
+/// instant's metadata log blocks. When its metadata delta commit has already
+/// completed, its log files also stay on the superseded slice, because a log
+/// file belongs to the slice of the last compaction before its delta commit
+/// completed, so its changes would be lost once the data instant completes. Java
 /// does not skip: it schedules the compaction 1 ms below the earliest pending
 /// data instant whose metadata delta commit completed, and its planner leaves
 /// out log files that completed after that time.
@@ -1308,7 +1310,8 @@ mod tests {
                     partition_path: String::new(),
                 })
                 .collect();
-            let located = crate::index::for_table(&table)
+            let located = crate::index::for_table_checked(&table)
+                .await
                 .tag_location(&table, &keys)
                 .await
                 .unwrap();

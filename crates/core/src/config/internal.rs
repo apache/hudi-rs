@@ -87,6 +87,15 @@ pub enum HudiInternalConfig {
     /// re-expressed over requested times by then, and a commit requested
     /// before that end can still have completed after the window.
     IncrementalWindowEnd,
+    /// The version a snapshot read as of a version plans its file slices at:
+    /// the commits up to it in version order count as completed, and no other.
+    ///
+    /// Set by [`Table::read`](crate::table::Table::read) when
+    /// [`ReadOptions::as_of_version`](crate::table::ReadOptions::as_of_version)
+    /// is set. The as-of timestamp cannot stand in for it: it bounds requested
+    /// times, and on timeline layout v2 a commit requested before it can
+    /// complete after the version.
+    AsOfVersion,
 }
 
 impl AsRef<str> for HudiInternalConfig {
@@ -96,6 +105,7 @@ impl AsRef<str> for HudiInternalConfig {
             Self::TimelineArchivedReadEnabled => "hoodie.internal.timeline.archived.enabled",
             Self::IncrementalInstantTimes => "hoodie.internal.read.incremental.instant.times",
             Self::IncrementalWindowEnd => "hoodie.internal.read.incremental.window.end",
+            Self::AsOfVersion => "hoodie.internal.read.as.of.version",
         }
     }
 }
@@ -118,6 +128,7 @@ impl ConfigParser for HudiInternalConfig {
             // correctly admit nothing).
             Self::IncrementalInstantTimes => None,
             Self::IncrementalWindowEnd => None,
+            Self::AsOfVersion => None,
         }
     }
 
@@ -138,7 +149,7 @@ impl ConfigParser for HudiInternalConfig {
                     bool::from_str(v).map_err(|e| ParseBool(self.key(), v.to_string(), e))
                 })
                 .map(HudiConfigValue::Boolean),
-            Self::IncrementalInstantTimes | Self::IncrementalWindowEnd => {
+            Self::IncrementalInstantTimes | Self::IncrementalWindowEnd | Self::AsOfVersion => {
                 get_result.map(|v| HudiConfigValue::String(v.to_string()))
             }
         }

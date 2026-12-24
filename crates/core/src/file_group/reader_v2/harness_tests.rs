@@ -1172,7 +1172,7 @@ fg_case_test!(
 // block (INSTANT_TIME=c2, in range) applies. Watermark left at default.
 // => same expectation as case (a).
 fn instant_range_up_to_c2() -> InstantRange {
-    InstantRange::up_to(NONPART_C2, "UTC")
+    InstantRange::up_to(NONPART_C2, "local")
 }
 
 fg_case_test!(
@@ -1205,7 +1205,7 @@ fg_case_test!(
 // only the id=1 UPDATE (Alice-V2/31); id=2 has no log record, so with its base
 // row filtered out it disappears. => only id=1 Alice-V2.
 fn instant_range_excludes_base() -> InstantRange {
-    InstantRange::within_open_closed(I8I4U_BASE, I8I4U_LOG, "UTC")
+    InstantRange::within_open_closed(I8I4U_BASE, I8I4U_LOG, "local")
 }
 
 fg_case_test!(
@@ -1230,7 +1230,7 @@ fg_case_test!(
 // (INSTANT_TIME=log > base) is outside the range and skipped; the base commit
 // (INSTANT_TIME=base, inclusive end) is in range. => original Alice(30)/Bob(25).
 fn instant_range_up_to_base() -> InstantRange {
-    InstantRange::up_to(I8I4U_BASE, "UTC")
+    InstantRange::up_to(I8I4U_BASE, "local")
 }
 
 fg_case_test!(
@@ -2202,7 +2202,7 @@ fg_case_test!(
 // is outside the range and skipped, so k3 survives with its insert values and
 // k1 keeps the c2 update.
 fn log_only_instant_range_up_to_c2() -> InstantRange {
-    InstantRange::up_to(LOG_ONLY_C2, "UTC")
+    InstantRange::up_to(LOG_ONLY_C2, "local")
 }
 
 fg_case_test!(

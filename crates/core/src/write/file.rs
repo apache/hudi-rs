@@ -830,7 +830,7 @@ mod tests {
         storage.put_file(path, log_bytes).await?;
         let mut reader = LogFileReader::new(hudi_configs, storage, path).await?;
         let blocks = reader
-            .read_all_blocks(&InstantRange::up_to(instant, "UTC"))
+            .read_all_blocks(&InstantRange::up_to(instant, "local"))
             .await?;
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0].block_type, BlockType::ParquetData);

@@ -21,6 +21,7 @@ use std::str::FromStr;
 use strum_macros::AsRefStr;
 
 use crate::error::CoreError;
+use crate::timeline::instant::Action;
 
 /// The write operation of a commit (Java `WriteOperationType`). `as_ref()`
 /// gives the name stored as the commit metadata's `operationType`; parsing
@@ -53,13 +54,32 @@ pub enum WriteOperationType {
 }
 
 impl WriteOperationType {
-    /// Whether the operation completes as a replacecommit (Java
-    /// `CommitUtils#getCommitActionType(WriteOperationType, HoodieTableType)`).
+    /// Whether the operation completes as a replacecommit.
     pub(crate) fn is_replace(self) -> bool {
         match self {
             Self::InsertOverwrite | Self::InsertOverwriteTable | Self::DeletePartition => true,
             Self::Insert | Self::Upsert | Self::BulkInsert | Self::Delete => false,
         }
+    }
+
+    /// The action an instant of the operation completes as (Java
+    /// `CommitUtils#getCommitActionType(WriteOperationType, HoodieTableType)`).
+    pub(crate) fn commit_action_type(self, merge_on_read: bool) -> Action {
+        if self.is_replace() {
+            Action::ReplaceCommit
+        } else {
+            table_commit_action_type(merge_on_read)
+        }
+    }
+}
+
+/// The action a write that replaces no file groups completes as (Java
+/// `CommitUtils#getCommitActionType(HoodieTableType)`).
+pub(crate) fn table_commit_action_type(merge_on_read: bool) -> Action {
+    if merge_on_read {
+        Action::DeltaCommit
+    } else {
+        Action::Commit
     }
 }
 
@@ -110,27 +130,18 @@ mod tests {
         assert!("upsert_prepped".parse::<WriteOperationType>().is_err());
     }
 
+    /// Java `TestCommitUtils#testSpecialOverwriteOperationsReturnReplaceCommit` and
+    /// `#testNormalOperationsDelegateBasedOnTableType`.
     #[test]
-    fn only_overwrites_and_partition_deletes_replace() {
-        let replace: Vec<_> = [
-            WriteOperationType::Insert,
-            WriteOperationType::Upsert,
-            WriteOperationType::BulkInsert,
-            WriteOperationType::Delete,
-            WriteOperationType::InsertOverwrite,
-            WriteOperationType::InsertOverwriteTable,
-            WriteOperationType::DeletePartition,
-        ]
-        .into_iter()
-        .filter(|operation| operation.is_replace())
-        .collect();
-        assert_eq!(
-            replace,
-            [
-                WriteOperationType::InsertOverwrite,
-                WriteOperationType::InsertOverwriteTable,
-                WriteOperationType::DeletePartition,
-            ]
-        );
+    fn commit_action_type_matches_java() {
+        use WriteOperationType::*;
+        for operation in [Insert, Upsert, BulkInsert, Delete] {
+            assert_eq!(operation.commit_action_type(false), Action::Commit);
+            assert_eq!(operation.commit_action_type(true), Action::DeltaCommit);
+        }
+        for operation in [InsertOverwrite, InsertOverwriteTable, DeletePartition] {
+            assert_eq!(operation.commit_action_type(false), Action::ReplaceCommit);
+            assert_eq!(operation.commit_action_type(true), Action::ReplaceCommit);
+        }
     }
 }

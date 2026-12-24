@@ -21,7 +21,7 @@ use crate::config::table::TimelineTimezoneValue;
 use crate::error::CoreError;
 use crate::metadata::HUDI_METADATA_DIR;
 use crate::storage::util::join_path_segments;
-use chrono::{DateTime, Local, NaiveDateTime, TimeZone, Timelike, Utc};
+use chrono::{DateTime, Local, LocalResult, NaiveDateTime, TimeDelta, TimeZone, Timelike, Utc};
 use std::cmp::Ordering;
 use std::str::FromStr;
 
@@ -160,10 +160,40 @@ impl PartialOrd for Instant {
 }
 
 impl Ord for Instant {
+    /// By instant time string, as Java compares instant times, not by `epoch_millis`: a local
+    /// time skipped by a clock change maps past the times just after the gap, so ordering by
+    /// the moment would put its commit after later ones.
     fn cmp(&self, other: &Self) -> Ordering {
-        self.epoch_millis
-            .cmp(&other.epoch_millis)
+        instant_time_sort_key(&self.requested_time)
+            .cmp(&instant_time_sort_key(&other.requested_time))
             .then_with(|| self.state.cmp(&other.state))
+    }
+}
+
+/// `instant_time` in a form whose string order is time order: a seconds-only
+/// `yyyyMMddHHmmss` time is read as its first millisecond, as it parses.
+pub(crate) fn instant_time_sort_key(instant_time: &str) -> std::borrow::Cow<'_, str> {
+    if instant_time.len() == 14 {
+        format!("{instant_time}000").into()
+    } else {
+        instant_time.into()
+    }
+}
+
+/// The moment a local wall-clock time names, resolved as Java's `LocalDateTime.atZone` does:
+/// the earlier of two moments in the hour repeated when clocks go back, and, for a time
+/// skipped when clocks go forward, the moment it would be under the offset before the gap.
+/// A commit minted in either hour stays on the timeline rather than failing to parse.
+fn local_to_utc(naive_dt: NaiveDateTime) -> DateTime<Utc> {
+    match Local.from_local_datetime(&naive_dt) {
+        LocalResult::Single(dt) => dt.to_utc(),
+        LocalResult::Ambiguous(a, b) => a.min(b).to_utc(),
+        LocalResult::None => {
+            // Offsets change at most a few times a year, so a day earlier is before the gap.
+            let before = Local.offset_from_utc_datetime(&(naive_dt - TimeDelta::days(1)));
+            let offset = TimeDelta::seconds(i64::from(before.local_minus_utc()));
+            DateTime::from_naive_utc_and_offset(naive_dt - offset, Utc)
+        }
     }
 }
 
@@ -342,11 +372,7 @@ impl Instant {
     fn convert_to_timezone(naive_dt: NaiveDateTime, timezone: &str) -> Result<DateTime<Utc>> {
         match TimelineTimezoneValue::from_str(timezone)? {
             TimelineTimezoneValue::UTC => Ok(DateTime::from_naive_utc_and_offset(naive_dt, Utc)),
-            TimelineTimezoneValue::Local => Ok(Local
-                .from_local_datetime(&naive_dt)
-                .single()
-                .ok_or_else(|| CoreError::Timeline("Invalid local datetime".to_string()))?
-                .to_utc()),
+            TimelineTimezoneValue::Local => Ok(local_to_utc(naive_dt)),
         }
     }
 
