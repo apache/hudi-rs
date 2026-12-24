@@ -198,9 +198,10 @@ fn string_field<'a>(fields: &'a [(String, Value)], name: &str) -> Option<&'a str
     }
 }
 
-/// The numeric version a Java archive file name carries after the prefix, by
-/// which Java orders the files; 0 when it carries none.
-fn archive_file_version(name: &str) -> u64 {
+/// The version a Java archive file name `.commits_.archive.<version>_<write token>`
+/// carries, by which Java's `ArchiveFileVersionComparator` orders the files: 0
+/// when the name carries none, or one that overflows Java's `int`.
+fn archive_file_version(name: &str) -> i32 {
     name.strip_prefix(LAYOUT_ONE_ARCHIVE_FILE_PREFIX)
         .and_then(|rest| rest.strip_prefix('.'))
         .map(|rest| {
@@ -210,8 +211,23 @@ fn archive_file_version(name: &str) -> u64 {
         .unwrap_or(0)
 }
 
-/// Visit every entry of the layout-1 archive in `dir`, file by file, until
-/// `visit` returns `false`.
+/// Archive file names in the order Java reads them: highest version first. An
+/// archival run appends to the newest file or rolls over to a new version, so
+/// short of a merge of small files (whose output takes a new version) newer
+/// files hold newer instants, and a lookup of a recently archived instant
+/// stops after the files that hold it. An entry in two files is a merge's copy
+/// of itself, so the order never changes which copy is read. Names of one
+/// version keep their listed (name) order, as Java's stable sort keeps them.
+fn sort_newest_first(names: &mut [String]) {
+    names.sort_by(|a, b| {
+        archive_file_version(b)
+            .cmp(&archive_file_version(a))
+            .then_with(|| a.cmp(b))
+    });
+}
+
+/// Visit every entry of the layout-1 archive in `dir`, newest file first (see
+/// [`sort_newest_first`]), until `visit` returns `false`.
 ///
 /// Only `.commits_.archive*` files are read, so a folder shared with other files
 /// (the active timeline's own, when the folder resolves to `.hoodie`) is never
@@ -232,11 +248,7 @@ pub(crate) async fn visit_layout_one_archive(
         .map(|file| file.name)
         .filter(|name| name.starts_with(LAYOUT_ONE_ARCHIVE_FILE_PREFIX))
         .collect();
-    names.sort_by(|a, b| {
-        archive_file_version(a)
-            .cmp(&archive_file_version(b))
-            .then_with(|| a.cmp(b))
-    });
+    sort_newest_first(&mut names);
 
     for name in names {
         let path = format!("{dir}/{name}");
@@ -549,11 +561,92 @@ mod tests {
     }
 
     #[test]
-    fn test_archive_file_version_orders_numerically() {
+    fn test_archive_file_version_reads_as_java_does() {
         assert_eq!(archive_file_version(".commits_.archive.12_1-0-1"), 12);
         assert_eq!(archive_file_version(".commits_.archive.2"), 2);
         assert_eq!(archive_file_version(".commits_.archive"), 0);
         assert_eq!(archive_file_version(".commits_.archiveX"), 0);
+        assert_eq!(archive_file_version(".commits_.archive._1-0-1"), 0);
+        // Java's `Integer.parseInt` fails past `int`, and the version reads as 0.
+        assert_eq!(
+            archive_file_version(".commits_.archive.2147483647_1"),
+            i32::MAX
+        );
+        assert_eq!(archive_file_version(".commits_.archive.2147483648_1"), 0);
+    }
+
+    #[test]
+    fn test_sort_newest_first_orders_as_java_comparator() {
+        let mut names: Vec<String> = [
+            ".commits_.archive.2_1-0-1",
+            ".commits_.archive.10_1-0-1",
+            ".commits_.archive",
+            ".commits_.archive.10_0-0-1",
+            ".commits_.archive.9_1-0-1",
+            ".commits_.archive.99999999999_1-0-1",
+        ]
+        .map(String::from)
+        .to_vec();
+        sort_newest_first(&mut names);
+        assert_eq!(
+            names,
+            [
+                // Versions descending; one version's files by name.
+                ".commits_.archive.10_0-0-1",
+                ".commits_.archive.10_1-0-1",
+                ".commits_.archive.9_1-0-1",
+                ".commits_.archive.2_1-0-1",
+                // No version, or one past Java's `int`: version 0, by name.
+                ".commits_.archive",
+                ".commits_.archive.99999999999_1-0-1",
+            ]
+        );
+    }
+
+    /// The lookup reads the newest file first and stops at the entry, so an
+    /// older file it never needed cannot fail it; an entry only the older file
+    /// holds still reaches it, and its error.
+    #[tokio::test]
+    async fn test_metadata_lookup_stops_at_the_newest_file_holding_the_entry() {
+        let table = table_with(&[
+            (
+                ".hoodie/archived/.commits_.archive.1_1-0-1",
+                b"not a log file".to_vec(),
+            ),
+            (
+                ".hoodie/archived/.commits_.archive.2_1-0-1",
+                fixture_file(COW_FILE),
+            ),
+        ]);
+        let configs = configs_for(&table, &[]);
+        let loader = archived_loader(&configs);
+        for entry in java_entries(Some("cow")) {
+            let (time, action, state) = &entry.key;
+            let file_name = match state {
+                State::Completed => format!("{time}.{action}"),
+                _ => format!("{time}.{action}.{}", state.as_ref()),
+            };
+            let instant = Instant::from_str(&file_name).unwrap();
+            let json = loader
+                .load_archived_instant_metadata_as_json(&instant)
+                .await
+                .unwrap();
+            assert_eq!(
+                entry.metadata,
+                (!json.is_empty()).then(|| serde_json::from_str(&json).unwrap()),
+                "{file_name}"
+            );
+        }
+        let not_in_newer = Instant::from_str("20200101000000000.commit").unwrap();
+        let err = loader
+            .load_archived_instant_metadata_as_json(&not_in_newer)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(".commits_.archive.1_1-0-1") && err.contains("Invalid magic"),
+            "{err}"
+        );
     }
 
     #[tokio::test]

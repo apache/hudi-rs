@@ -555,6 +555,10 @@ impl TimelineLoader {
     /// An empty string when the entry carries none: Java gives no content
     /// there, and an empty instant file on the active timeline reads the same.
     ///
+    /// Archive files are read newest first and the read stops at the first
+    /// entry that matches, so a recently archived instant is found without
+    /// decoding the older files.
+    ///
     /// # Errors
     ///
     /// When this is not a layout-1 archived loader, when the archive cannot be
