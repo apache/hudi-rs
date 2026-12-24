@@ -1504,7 +1504,10 @@ mod tests {
 
         // One commit writes file group `group-0` to both partitions.
         let storage = table.file_system_view.storage.clone();
-        let instant = crate::write::append::generate_instant_time().await;
+        let instant = crate::write::append::generate_instant_time(
+            &crate::write::metadata::timeline_timezone(&table.hudi_configs),
+        )
+        .await;
         crate::write::fence_timeline_instant(
             storage.as_ref(),
             &crate::write::append::timeline_dir(&table),
