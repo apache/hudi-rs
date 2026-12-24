@@ -119,7 +119,8 @@ pub(super) async fn mor_upsert_batches(
     // refuses leaves no timeline trace.
     let (incoming, tagged_keys) = deduplicate_and_key(table, &incoming, &ordering_fields)?;
     let (instant, fencing) = begin_deltacommit(table, "UPSERT").await?;
-    let instant_time_millis = crate::write::metadata::instant_millis(&table.hudi_configs, &instant);
+    let instant_time_millis =
+        crate::write::metadata::instant_millis(&table.hudi_configs, &instant)?;
     let incoming_keys: Vec<String> = tagged_keys.iter().map(|k| k.record_key.clone()).collect();
     // The instant is fenced while the write looks its keys up and plans.
     let locations =
@@ -796,7 +797,8 @@ async fn mor_delete_copies(
     let mut written_paths = Vec::<String>::new();
     let mut files_mdt = Vec::new();
     let mut deleted = 0;
-    let instant_time_millis = crate::write::metadata::instant_millis(&table.hudi_configs, &instant);
+    let instant_time_millis =
+        crate::write::metadata::instant_millis(&table.hudi_configs, &instant)?;
     let mut record_index = Vec::new();
     // One delete log per file group. Each task encodes its block and puts it,
     // so no more blocks than the task parallelism are held at once.

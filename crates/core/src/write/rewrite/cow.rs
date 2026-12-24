@@ -38,6 +38,9 @@ pub(super) async fn rewrite(
     mut rli_deletes: Vec<RecordIndexEntry>,
 ) -> Result<WriteResult> {
     let storage = table.file_system_view.storage.clone();
+    // Resolve the record-index time before any file or marker is written, so a
+    // malformed instant fails cleanly.
+    let instant_time_millis = crate::write::metadata::instant_millis(&table.hudi_configs, instant)?;
     // The instant was already requested (fenced) under critical section 1 by
     // request_rewrite_instant in the calling verb.
 
@@ -224,7 +227,6 @@ pub(super) async fn rewrite(
         return Err(error);
     }
 
-    let instant_time_millis = crate::write::metadata::instant_millis(&table.hudi_configs, instant);
     let rli_entries = {
         let mut entries = if batch.num_rows() > 0 && is_record_index_enabled(table) {
             hoodie_keys_for_batch(&table.hudi_configs, batch, Some(instant))?
@@ -861,6 +863,14 @@ pub(super) async fn commit_merge_plans(
     let bloom = crate::write::file::base_file_bloom_filter_config(&table.hudi_configs);
     let collect_ranges = is_column_stats_enabled(table);
     let rli_enabled = table.is_metadata_table_enabled() && is_record_index_enabled(table);
+    let rli_instant_millis = if rli_enabled {
+        Some(crate::write::metadata::instant_millis(
+            &table.hudi_configs,
+            instant,
+        )?)
+    } else {
+        None
+    };
     let ctx = MergeCtx {
         hudi_configs: table.hudi_configs.clone(),
         storage: storage.clone(),
@@ -1081,9 +1091,7 @@ pub(super) async fn commit_merge_plans(
 
     // RLI tombstones from the workers (deleted rows' actual key/partition),
     // replacing the driver's entry for a key an upsert delete marker removed.
-    if rli_enabled {
-        let instant_time_millis =
-            crate::write::metadata::instant_millis(&table.hudi_configs, instant);
+    if let Some(instant_time_millis) = rli_instant_millis {
         let removed: HashSet<&str> = outputs
             .iter()
             .flat_map(|output| output.rli_deletes.iter().map(|(key, _)| key.as_str()))

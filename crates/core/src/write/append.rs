@@ -151,8 +151,14 @@ pub async fn append_batches(
 
     let mut write_stats: HashMap<String, Vec<HoodieWriteStat>> = HashMap::new();
     let mut files_mdt = Vec::new();
-    let rli_instant_millis = crate::index::is_record_index_enabled(table)
-        .then(|| crate::write::metadata::instant_millis(&table.hudi_configs, &request_instant));
+    let rli_instant_millis = if crate::index::is_record_index_enabled(table) {
+        Some(crate::write::metadata::instant_millis(
+            &table.hudi_configs,
+            &request_instant,
+        )?)
+    } else {
+        None
+    };
     let mut stats_updates = Vec::new();
     let mut written_paths: Vec<String> = Vec::new();
     let max_records = max_records_per_file(table);
