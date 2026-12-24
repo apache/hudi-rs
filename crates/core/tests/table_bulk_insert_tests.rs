@@ -361,7 +361,7 @@ async fn append_only_rejects_zero_rows_and_table_schema_mismatch() -> Result<()>
         )?;
         let error = table.append([ids_only]).await.unwrap_err();
         assert!(
-            matches!(error, CoreError::Write(message) if message.contains("does not match table schema"))
+            matches!(error, CoreError::Schema(message) if message.contains("does not match table schema"))
         );
     }
 
@@ -406,6 +406,36 @@ async fn append_only_accepts_cleared_metadata_partitions_property() -> Result<()
         .append([id_name_batch(vec![1], vec!["alice"])])
         .await?;
     assert_eq!((result.num_writes, result.num_inserts), (1, 1));
+
+    Ok(())
+}
+
+/// The version 6 append path writes a Parquet base file too, which a table
+/// whose base file format is lance never lists, so it is refused before
+/// anything is written.
+#[tokio::test]
+async fn append_only_version_6_refuses_a_lance_table() -> Result<()> {
+    let temp_dir = tempdir()?;
+    write_table_properties(temp_dir.path())?;
+    append_property(temp_dir.path(), "hoodie.table.base.file.format=LANCE")?;
+    let mut table = Table::new(temp_dir.path().to_str().expect("valid temp path")).await?;
+
+    let error = table
+        .append([id_name_batch(vec![1], vec!["alice"])])
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(&error, CoreError::Unsupported(message)
+            if message.contains("base file format is lance")),
+        "{error}"
+    );
+    let mut listed: Vec<String> = fs::read_dir(temp_dir.path())?
+        .chain(fs::read_dir(temp_dir.path().join(".hoodie"))?)
+        .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+        .collect::<Result<_>>()?;
+    listed.sort();
+    assert_eq!(listed, [".hoodie", "hoodie.properties"]);
 
     Ok(())
 }
@@ -709,7 +739,7 @@ async fn append_only_accepts_types_the_avro_commit_schema_widens() -> Result<()>
         )?;
         let error = table.append([retyped]).await.unwrap_err();
         assert!(
-            matches!(error, CoreError::Write(message) if message.contains("does not match table schema"))
+            matches!(error, CoreError::Schema(message) if message.contains("does not match table schema"))
         );
     }
 

@@ -42,6 +42,8 @@ use crate::table::listing::FileLister;
 use crate::table::partition::PartitionPruner;
 use crate::timeline::view::TimelineView;
 use crate::write::metadata::ColumnStatsSource;
+use futures::TryStreamExt;
+use futures::stream::BoxStream;
 
 /// A view of the Hudi table's data files (files stored outside the `.hoodie/` directory) in the file system. It provides APIs to load and
 /// access the file groups and file slices.
@@ -213,6 +215,8 @@ impl FileSystemView {
     /// Returns `true` when MDT-based pruning ran (the caller skips footer
     /// pruning). Files with no MDT stats record for some filter column are
     /// kept (conservative), matching the footer path's missing-stats behavior.
+    /// Float filters are left to the row filter (see
+    /// [`FilePruner::without_float_filters`]), matching the footer path.
     async fn apply_stats_pruning_from_mdt_column_stats(
         &self,
         partitions: &mut [(String, Vec<FileGroup>)],
@@ -228,15 +232,16 @@ impl FileSystemView {
         let Some(metadata_table) = metadata_table else {
             return false;
         };
+        let mdt_pruner = file_pruner.without_float_filters();
         if !self.prunes_with_mdt_column_stats(
-            file_pruner.referenced_columns(),
+            mdt_pruner.referenced_columns(),
             configured_base_file_format,
         ) {
             return false;
         }
 
         let filter_columns: Vec<String> = {
-            let mut cols: Vec<String> = file_pruner
+            let mut cols: Vec<String> = mdt_pruner
                 .referenced_columns()
                 .map(str::to_string)
                 .collect();
@@ -357,7 +362,7 @@ impl FileSystemView {
                         },
                     );
                 }
-                file_pruner.should_include(&container)
+                mdt_pruner.should_include(&container)
             });
         }
         true
@@ -367,7 +372,8 @@ impl FileSystemView {
     ///
     /// Returns the filtered list of file groups that pass the pruning check.
     /// Files are included (not pruned) if:
-    /// - The pruner has no filters
+    /// - The pruner has no non-float filters (float columns are left to the row
+    ///   filter because Parquet statistics omit NaN from their ranges)
     /// - The table's base file format does not support footer stats
     /// - The file does not match the configured base file extension
     /// - Column stats cannot be loaded (conservative behavior)
@@ -380,7 +386,8 @@ impl FileSystemView {
         as_of_timestamp: &str,
         configured_base_file_format: Option<&BaseFileFormatValue>,
     ) -> Vec<FileGroup> {
-        if file_pruner.is_empty() {
+        let footer_pruner = file_pruner.without_float_filters();
+        if footer_pruner.is_empty() {
             return file_groups;
         }
 
@@ -400,6 +407,7 @@ impl FileSystemView {
         let retained: Vec<FileGroup> = stream::iter(file_groups)
             .map(|mut fg| {
                 let parquet_reader = &parquet_reader;
+                let footer_pruner = &footer_pruner;
                 async move {
                     let Some(fsl) = fg.get_file_slice_mut_as_of(as_of_timestamp) else {
                         // No file slice as of timestamp, include the file group
@@ -445,7 +453,7 @@ impl FileSystemView {
                         }
                     };
 
-                    if file_pruner.should_include(&col_stats) {
+                    if footer_pruner.should_include(&col_stats) {
                         if let Some(base_file) = fsl.base_file.as_mut() {
                             base_file.file_metadata = Some(file_metadata);
                         }
@@ -474,12 +482,18 @@ impl FileSystemView {
         let timestamp = timeline_view.as_of_timestamp();
         let excluding_file_groups = timeline_view.excluding_file_groups();
 
-        partition_to_file_groups
+        let mut file_slices: Vec<FileSlice> = partition_to_file_groups
             .iter()
             .flat_map(|(_, file_groups)| file_groups)
             .filter(|fg| !excluding_file_groups.contains(*fg))
             .filter_map(|fg| fg.get_file_slice_as_of(timestamp).cloned())
-            .collect()
+            .collect();
+        // A partition's file groups come out of the listing in hash order, so
+        // sort to give every read of the same table the same slice order.
+        file_slices.sort_unstable_by(|a, b| {
+            (a.partition_path.as_str(), a.file_id()).cmp(&(b.partition_path.as_str(), b.file_id()))
+        });
+        file_slices
     }
 
     /// Get file slices using a [`TimelineView`].
@@ -500,6 +514,7 @@ impl FileSystemView {
     /// * `timeline_view` - The timeline view containing query context
     /// * `metadata_table` - Metadata table listing to load from, or [`None`] to
     ///   list from storage
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn get_file_slices(
         &self,
         partition_pruner: &PartitionPruner,
@@ -508,6 +523,7 @@ impl FileSystemView {
         timeline_view: &TimelineView,
         metadata_table: Option<MetadataListing<'_>>,
         estimator: Option<&FileStatsEstimator>,
+        base_file_only: bool,
     ) -> Result<Vec<FileSlice>> {
         let file_groups = self
             .load_file_groups(
@@ -520,8 +536,59 @@ impl FileSystemView {
                 estimator,
             )
             .await?;
+        Self::file_slices_of(file_groups, timeline_view, base_file_only).await
+    }
 
-        Ok(Self::collect_file_slices(&file_groups, timeline_view))
+    /// Stream storage-backed file slices as each partition becomes available,
+    /// with each partition's archived log files placed as
+    /// [`Self::get_file_slices`] places them.
+    pub(crate) async fn get_file_slices_stream(
+        &self,
+        partition_pruner: PartitionPruner,
+        file_pruner: FilePruner,
+        table_schema: Schema,
+        timeline_view: Arc<TimelineView>,
+        estimator: Option<FileStatsEstimator>,
+        base_file_only: bool,
+    ) -> Result<BoxStream<'static, Result<FileSlice>>> {
+        let format = self.configured_base_file_format()?;
+        let lister = FileLister::new(
+            self.hudi_configs.clone(),
+            self.storage.clone(),
+            partition_pruner,
+        );
+        let groups = lister
+            .list_file_groups_for_relevant_partitions_stream(timeline_view.clone(), estimator)
+            .await?;
+        let view = self.clone();
+        Ok(groups
+            .and_then(move |(partition, groups)| {
+                let view = view.clone();
+                let pruner = file_pruner.clone();
+                let schema = table_schema.clone();
+                let timeline = timeline_view.clone();
+                let format = format.clone();
+                async move {
+                    let retained = view
+                        .apply_stats_pruning_from_footers(
+                            groups,
+                            &pruner,
+                            &schema,
+                            timeline.as_of_timestamp(),
+                            format.as_ref(),
+                        )
+                        .await;
+                    let slices = Self::file_slices_of(
+                        vec![(partition, retained)],
+                        &timeline,
+                        base_file_only,
+                    )
+                    .await?;
+                    Ok(stream::iter(slices.into_iter().map(Ok)))
+                }
+            })
+            .try_flatten()
+            .boxed())
     }
 
     /// The file slices of the partition at `partition_path`, from `listed` or
@@ -549,8 +616,33 @@ impl FileSystemView {
                     .await?
             }
         };
+        Self::file_slices_of(
+            vec![(partition_path.to_string(), file_groups)],
+            timeline_view,
+            false,
+        )
+        .await
+    }
+
+    /// Each listed file group's file slice as of the timeline view, after
+    /// placing the log files of archived delta commits, which a read of base
+    /// files alone does not need.
+    async fn file_slices_of(
+        mut partition_to_file_groups: Vec<(String, Vec<FileGroup>)>,
+        timeline_view: &TimelineView,
+        base_file_only: bool,
+    ) -> Result<Vec<FileSlice>> {
+        if !base_file_only {
+            timeline_view
+                .place_archived_log_files(
+                    partition_to_file_groups
+                        .iter_mut()
+                        .flat_map(|(_, file_groups)| file_groups),
+                )
+                .await?;
+        }
         Ok(Self::collect_file_slices(
-            &[(partition_path.to_string(), file_groups)],
+            &partition_to_file_groups,
             timeline_view,
         ))
     }
@@ -596,6 +688,7 @@ mod tests {
                 &timeline_view,
                 None,
                 None,
+                false,
             )
             .await
             .unwrap()
@@ -657,7 +750,7 @@ mod tests {
         let partition_schema = hudi_table.get_partition_schema().await.unwrap();
         let filters = vec![Filter::try_from(filter).unwrap()];
         let file_pruner = FilePruner::new(&filters, &table_schema, &partition_schema).unwrap();
-        let as_of = hudi_table.timeline.get_latest_commit_timestamp().unwrap();
+        let as_of = hudi_table.timeline.get_latest_commit_time().unwrap();
         (hudi_table, table_schema, file_pruner, as_of)
     }
 
@@ -665,7 +758,7 @@ mod tests {
     async fn fs_view_get_latest_file_slices() {
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
         let hudi_table = Table::new(base_url.path()).await.unwrap();
-        let latest_timestamp = hudi_table.timeline.get_latest_commit_timestamp().unwrap();
+        let latest_timestamp = hudi_table.timeline.get_latest_commit_time().unwrap();
         let fs_view = &hudi_table.file_system_view;
 
         let timeline_view = hudi_table
@@ -685,6 +778,7 @@ mod tests {
                 &timeline_view,
                 None,
                 None,
+                false,
             )
             .await
             .unwrap();
@@ -711,7 +805,7 @@ mod tests {
     async fn fs_view_get_latest_file_slices_with_estimator_populates_estimated_metadata() {
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
         let hudi_table = Table::new(base_url.path()).await.unwrap();
-        let latest_timestamp = hudi_table.timeline.get_latest_commit_timestamp().unwrap();
+        let latest_timestamp = hudi_table.timeline.get_latest_commit_time().unwrap();
         let fs_view = &hudi_table.file_system_view;
 
         let timeline_view = hudi_table
@@ -736,6 +830,7 @@ mod tests {
                 &timeline_view,
                 None,
                 estimator,
+                false,
             )
             .await
             .unwrap();
@@ -759,7 +854,7 @@ mod tests {
     async fn fs_view_get_latest_file_slices_with_replace_commit() {
         let base_url = SampleTable::V6SimplekeygenNonhivestyleOverwritetable.url_to_cow();
         let hudi_table = Table::new(base_url.path()).await.unwrap();
-        let latest_timestamp = hudi_table.timeline.get_latest_commit_timestamp().unwrap();
+        let latest_timestamp = hudi_table.timeline.get_latest_commit_time().unwrap();
 
         let partition_counts = partition_counts_as_of(&hudi_table, &latest_timestamp).await;
         assert_eq!(
@@ -791,7 +886,7 @@ mod tests {
     async fn fs_view_get_file_slices_with_v9_replace_commit() {
         let base_url = SampleTable::V9TxnsSimpleOverwrite.url_to_cow();
         let hudi_table = Table::new(base_url.path()).await.unwrap();
-        let latest_timestamp = hudi_table.timeline.get_latest_commit_timestamp().unwrap();
+        let latest_timestamp = hudi_table.timeline.get_latest_commit_time().unwrap();
         let latest_counts = partition_counts_as_of(&hudi_table, &latest_timestamp).await;
         assert_eq!(
             latest_counts,
@@ -808,7 +903,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(commits.len(), 2);
-        let partition_counts = partition_counts_as_of(&hudi_table, &commits[1].timestamp).await;
+        let partition_counts =
+            partition_counts_as_of(&hudi_table, &commits[1].requested_time).await;
         assert_eq!(
             partition_counts,
             BTreeMap::from([
@@ -825,7 +921,7 @@ mod tests {
             .unwrap();
         assert_eq!(replacecommits.len(), 1);
         let replace_counts =
-            partition_counts_as_of(&hudi_table, &replacecommits[0].timestamp).await;
+            partition_counts_as_of(&hudi_table, &replacecommits[0].requested_time).await;
         assert_eq!(replace_counts, latest_counts);
     }
 
@@ -833,7 +929,7 @@ mod tests {
     async fn fs_view_load_file_groups_from_metadata_records() {
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
         let hudi_table = Table::new(base_url.path()).await.unwrap();
-        let latest_timestamp = hudi_table.timeline.get_latest_commit_timestamp().unwrap();
+        let latest_timestamp = hudi_table.timeline.get_latest_commit_time().unwrap();
         let timeline_view = hudi_table
             .timeline
             .create_view_as_of(&latest_timestamp)
@@ -879,7 +975,7 @@ mod tests {
         let filters = vec![Filter::try_from(("intField", ">=", "0")).unwrap()];
         let file_pruner = FilePruner::new(&filters, &table_schema, &partition_schema).unwrap();
         assert!(!file_pruner.is_empty());
-        let as_of = table.timeline.get_latest_commit_timestamp().unwrap();
+        let as_of = table.timeline.get_latest_commit_time().unwrap();
 
         let file_group =
             FileGroup::new_with_base_file_name("fileid_0-0-1_20240418173551906.parquet", "")
@@ -924,7 +1020,7 @@ mod tests {
 
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
         let mut hudi_table = Table::new(base_url.path()).await.unwrap();
-        let latest_timestamp = hudi_table.timeline.get_latest_commit_timestamp().unwrap();
+        let latest_timestamp = hudi_table.timeline.get_latest_commit_time().unwrap();
         let timeline_view = hudi_table
             .timeline
             .create_view_as_of(&latest_timestamp)
@@ -959,6 +1055,7 @@ mod tests {
                 &timeline_view,
                 None,
                 None,
+                false,
             )
             .await
             .unwrap();
@@ -976,7 +1073,7 @@ mod tests {
     async fn fs_view_get_latest_file_slices_with_partition_filters() {
         let base_url = SampleTable::V6ComplexkeygenHivestyle.url_to_cow();
         let hudi_table = Table::new(base_url.path()).await.unwrap();
-        let latest_timestamp = hudi_table.timeline.get_latest_commit_timestamp().unwrap();
+        let latest_timestamp = hudi_table.timeline.get_latest_commit_time().unwrap();
         let fs_view = &hudi_table.file_system_view;
 
         let timeline_view = hudi_table
@@ -1006,6 +1103,7 @@ mod tests {
                 &timeline_view,
                 None,
                 None,
+                false,
             )
             .await
             .unwrap();
@@ -1033,7 +1131,7 @@ mod tests {
     async fn fs_view_load_file_groups_from_metadata_records_respects_partition_pruner() {
         let base_url = SampleTable::V6SimplekeygenNonhivestyle.url_to_cow();
         let hudi_table = Table::new(base_url.path()).await.unwrap();
-        let latest_timestamp = hudi_table.timeline.get_latest_commit_timestamp().unwrap();
+        let latest_timestamp = hudi_table.timeline.get_latest_commit_time().unwrap();
         let timeline_view = hudi_table
             .timeline
             .create_view_as_of(&latest_timestamp)
@@ -1208,11 +1306,56 @@ mod tests {
         assert_eq!(retained.len(), 1);
     }
 
+    #[test]
+    fn fs_view_collect_file_slices_orders_by_partition_then_file_id() {
+        let file_group = |file_id: &str, partition: &str| {
+            FileGroup::new_with_base_file_name(
+                &format!("{file_id}_0-1-1_20240101000000000.parquet"),
+                partition,
+            )
+            .unwrap()
+        };
+        // Listed out of order, as a hash-ordered listing hands them over.
+        let listed = vec![
+            (
+                "p2".to_string(),
+                vec![file_group("fg-b-0", "p2"), file_group("fg-a-0", "p2")],
+            ),
+            (
+                "p1".to_string(),
+                vec![file_group("fg-c-0", "p1"), file_group("fg-a-0", "p1")],
+            ),
+        ];
+        let timeline_view = TimelineView::new(
+            "99999999999999999".to_string(),
+            None,
+            &[],
+            std::collections::HashSet::new(),
+            &Arc::new(HudiConfigs::empty()),
+        );
+
+        let slices = FileSystemView::collect_file_slices(&listed, &timeline_view);
+
+        let order: Vec<(&str, &str)> = slices
+            .iter()
+            .map(|s| (s.partition_path.as_str(), s.file_id()))
+            .collect();
+        assert_eq!(
+            order,
+            vec![
+                ("p1", "fg-a-0"),
+                ("p1", "fg-c-0"),
+                ("p2", "fg-a-0"),
+                ("p2", "fg-b-0")
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn fs_view_get_file_slices_with_metadata_table() {
         let table_path = QuickstartTripsTable::V8Trips8I3U1D.path_to_mor_avro();
         let hudi_table = Table::new(&table_path).await.unwrap();
-        let latest_timestamp = hudi_table.timeline.get_latest_commit_timestamp().unwrap();
+        let latest_timestamp = hudi_table.timeline.get_latest_commit_time().unwrap();
         let timeline_view = hudi_table
             .timeline
             .create_view_as_of(&latest_timestamp)
@@ -1254,6 +1397,7 @@ mod tests {
                     column_stats: None,
                 }),
                 None,
+                false,
             )
             .await
             .unwrap();
@@ -1341,7 +1485,7 @@ mod tests {
     async fn fs_view_get_file_slices_without_metadata_table_lists_storage() {
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
         let hudi_table = Table::new(base_url.path()).await.unwrap();
-        let latest_timestamp = hudi_table.timeline.get_latest_commit_timestamp().unwrap();
+        let latest_timestamp = hudi_table.timeline.get_latest_commit_time().unwrap();
         let timeline_view = hudi_table
             .timeline
             .create_view_as_of(&latest_timestamp)
@@ -1360,6 +1504,7 @@ mod tests {
                 &timeline_view,
                 None,
                 None,
+                false,
             )
             .await
             .unwrap();
@@ -1413,7 +1558,7 @@ mod tests {
         let fs_view = FileSystemView::new(hudi_configs, storage);
 
         let hudi_table = Table::new(base_url.path()).await.unwrap();
-        let latest_timestamp = hudi_table.timeline.get_latest_commit_timestamp().unwrap();
+        let latest_timestamp = hudi_table.timeline.get_latest_commit_time().unwrap();
         let timeline_view = hudi_table
             .timeline
             .create_view_as_of(&latest_timestamp)
@@ -1442,7 +1587,7 @@ mod tests {
     async fn fs_view_get_file_slices_excludes_partitions_outside_pruner() {
         let base_url = SampleTable::V6SimplekeygenNonhivestyle.url_to_cow();
         let hudi_table = Table::new(base_url.path()).await.unwrap();
-        let latest_timestamp = hudi_table.timeline.get_latest_commit_timestamp().unwrap();
+        let latest_timestamp = hudi_table.timeline.get_latest_commit_time().unwrap();
         let timeline_view = hudi_table
             .timeline
             .create_view_as_of(&latest_timestamp)
@@ -1460,6 +1605,7 @@ mod tests {
                 &timeline_view,
                 None,
                 None,
+                false,
             )
             .await
             .unwrap();
@@ -1483,6 +1629,7 @@ mod tests {
                 &timeline_view,
                 None,
                 None,
+                false,
             )
             .await
             .unwrap();
@@ -1491,5 +1638,220 @@ mod tests {
             file_slices.iter().map(|fsl| &fsl.partition_path).collect();
         assert_eq!(returned_partitions.len(), 1);
         assert!(returned_partitions.contains(&"10".to_string()));
+    }
+
+    /// Parquet footer and MDT `column_stats` bounds can omit NaN from float
+    /// min/max ranges, so both file-pruning paths must keep files with NaN rows
+    /// for float predicates while still pruning on non-float predicates in
+    /// mixed filters.
+    #[tokio::test]
+    async fn fs_view_stats_pruning_keeps_files_holding_nan_in_float_columns() {
+        use crate::config::read_options::ReadOptions;
+        use crate::config::util::empty_options;
+        use crate::storage::counting::CountingObjectStore;
+        use crate::storage::recording::{RequestKind, record_storage_requests};
+        use arrow_array::{Array, Float32Array, Float64Array, RecordBatch, StringArray};
+        use arrow_schema::{DataType, Field};
+
+        let collect_ids = |batches: Vec<RecordBatch>| -> Vec<String> {
+            let mut ids: Vec<String> = batches
+                .iter()
+                .flat_map(|batch| {
+                    let col = batch
+                        .column_by_name("id")
+                        .unwrap()
+                        .as_any()
+                        .downcast_ref::<StringArray>()
+                        .unwrap();
+                    (0..col.len())
+                        .map(|i| col.value(i).to_string())
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            ids.sort();
+            ids
+        };
+
+        for column_stats_enabled in [false, true] {
+            let dir = tempdir().unwrap();
+            let base_path = dir.path().to_str().unwrap();
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Utf8, false),
+                Field::new("f32_col", DataType::Float32, false),
+                Field::new("f64_col", DataType::Float64, false),
+            ]));
+
+            let mut writer = Table::create(base_path)
+                .with_table_name("nan_floats")
+                .with_record_key_fields(["id"])
+                .with_column_stats_enabled(column_stats_enabled)
+                .with_option("hoodie.parquet.small.file.limit", "0")
+                .create()
+                .await
+                .unwrap();
+
+            let batch_pos_nan = RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(StringArray::from(vec!["a1", "a2", "a3"])),
+                    Arc::new(Float32Array::from(vec![1.0_f32, f32::NAN, 10.0])),
+                    Arc::new(Float64Array::from(vec![1.0_f64, f64::NAN, 10.0])),
+                ],
+            )
+            .unwrap();
+            let batch_neg_nan = RecordBatch::try_new(
+                schema,
+                vec![
+                    Arc::new(StringArray::from(vec!["b1", "b2", "b3"])),
+                    Arc::new(Float32Array::from(vec![1.0_f32, -f32::NAN, 10.0])),
+                    Arc::new(Float64Array::from(vec![1.0_f64, -f64::NAN, 10.0])),
+                ],
+            )
+            .unwrap();
+            writer.append([batch_pos_nan]).await.unwrap();
+            writer.append([batch_neg_nan]).await.unwrap();
+
+            let mut table = Table::new(base_path).await.unwrap();
+            assert_eq!(
+                table
+                    .get_metadata_table_partitions()
+                    .contains(&"column_stats".to_string()),
+                column_stats_enabled
+            );
+            let all_slices = table.get_file_slices(&ReadOptions::new()).await.unwrap();
+            assert_eq!(all_slices.len(), 2, "expected two separate base files");
+
+            let read_unpruned = |options: ReadOptions| {
+                let table = &table;
+                let all_slices = &all_slices;
+                async move {
+                    let reader = table
+                        .create_file_group_reader_with_options(Some(&options), empty_options())
+                        .await
+                        .unwrap();
+                    let mut batches = Vec::new();
+                    for slice in all_slices {
+                        batches.push(reader.read_file_slice(slice, &options).await.unwrap());
+                    }
+                    collect_ids(batches)
+                }
+            };
+
+            for (filters, expected_ids, expected_slices) in [
+                (vec![("f64_col", ">", "50")], vec!["a2"], 2usize),
+                (vec![("f64_col", "<", "0")], vec!["b2"], 2usize),
+                (vec![("f32_col", ">", "50")], vec!["a2"], 2usize),
+                (vec![("f32_col", "<", "0")], vec!["b2"], 2usize),
+                (
+                    vec![("id", ">=", "b1"), ("f64_col", "<", "0")],
+                    vec!["b2"],
+                    1usize,
+                ),
+            ] {
+                let options = ReadOptions::new().with_filters(filters.clone()).unwrap();
+                let pruned_ids = collect_ids(table.read(&options).await.unwrap());
+                let unpruned_ids = read_unpruned(options.clone()).await;
+                assert_eq!(
+                    pruned_ids, expected_ids,
+                    "column_stats={column_stats_enabled}, filters {filters:?}"
+                );
+                assert_eq!(
+                    pruned_ids, unpruned_ids,
+                    "column_stats={column_stats_enabled}, filters {filters:?}"
+                );
+                let planned_slices = table.get_file_slices(&options).await.unwrap();
+                assert_eq!(
+                    planned_slices.len(),
+                    expected_slices,
+                    "column_stats={column_stats_enabled}, filters {filters:?}"
+                );
+            }
+
+            // Warm-table check: float-only filters skip Parquet footer reads on
+            // both paths and skip MDT column_stats lookups when enabled.
+            let storage = table.file_system_view.storage.clone();
+            let (store, counts) = CountingObjectStore::new(storage.object_store.clone());
+            table.file_system_view.storage = Storage::new_with_object_store(
+                storage.base_url.as_ref().clone(),
+                store,
+                storage.hudi_configs.clone(),
+            );
+
+            let float_only = ReadOptions::new()
+                .with_filters([("f64_col", "<", "0")])
+                .unwrap();
+            let float_only_slices = table.get_file_slices(&float_only).await.unwrap();
+            assert_eq!(
+                float_only_slices.len(),
+                2,
+                "column_stats={column_stats_enabled}"
+            );
+            assert!(
+                float_only_slices
+                    .iter()
+                    .all(|slice| slice.base_file_column_stats.is_none()),
+                "column_stats={column_stats_enabled}: float-only filters should not populate footer stats"
+            );
+            assert_eq!(
+                counts.requests_to(".parquet"),
+                (0, 0),
+                "column_stats={column_stats_enabled}: float-only filters should not fetch Parquet footers"
+            );
+
+            if column_stats_enabled {
+                assert_eq!(counts.gets(), 0);
+                assert_eq!(counts.heads(), 0);
+                assert!(
+                    !counts
+                        .listed_prefixes()
+                        .iter()
+                        .any(|p| p.contains("column_stats")),
+                    "float-only filters should not list column_stats: {:?}",
+                    counts.listed_prefixes()
+                );
+
+                let mixed = ReadOptions::new()
+                    .with_filters([("id", ">=", "b1"), ("f64_col", "<", "0")])
+                    .unwrap();
+                assert_eq!(table.get_file_slices(&mixed).await.unwrap().len(), 1);
+                assert!(
+                    counts
+                        .listed_prefixes()
+                        .iter()
+                        .any(|p| p.ends_with(".hoodie/metadata/column_stats")),
+                    "mixed filters should prune via MDT column_stats: {:?}",
+                    counts.listed_prefixes()
+                );
+                assert!(counts.gets() > 0);
+                assert_eq!(
+                    counts.requests_to(".parquet"),
+                    (0, 0),
+                    "mixed filters should not fall back to Parquet footers"
+                );
+
+                // Cold-table check: read_metadata_snapshot skips reading
+                // column_stats files for float-only filters.
+                let recording = record_storage_requests(std::time::Duration::ZERO, false);
+                let cold_table = Table::new(base_path).await.unwrap();
+                assert_eq!(
+                    cold_table.get_file_slices(&float_only).await.unwrap().len(),
+                    2
+                );
+                let column_stats_gets: Vec<_> = recording
+                    .log
+                    .requests()
+                    .into_iter()
+                    .filter(|r| {
+                        r.kind == RequestKind::Get
+                            && r.path.contains("/.hoodie/metadata/column_stats/")
+                    })
+                    .collect();
+                drop(recording);
+                assert!(
+                    column_stats_gets.is_empty(),
+                    "cold float-only plan should not read column_stats files: {column_stats_gets:#?}"
+                );
+            }
+        }
     }
 }

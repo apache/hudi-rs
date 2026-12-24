@@ -66,8 +66,8 @@ pub(crate) use compaction::{await_async_compaction, compact_table, maybe_compact
 use cow::*;
 use mor::*;
 use rows::*;
-pub(crate) use validate::ensure_writable_table_version;
 use validate::*;
+pub(crate) use validate::{ensure_parquet_base_file_format, ensure_writable_table_version};
 
 /// Options controlling an upsert.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -142,7 +142,10 @@ async fn begin_instant(
     let fences_metadata_commit = crate::write::metadata::fences_metadata_commit_with_instant(table);
     let lock = crate::write::lock::lock_provider_for(table);
     let critical_section = lock.lock().await?;
-    let instant = generate_instant_time().await;
+    let instant = generate_instant_time(&crate::write::metadata::timeline_timezone(
+        &table.hudi_configs,
+    ))
+    .await;
     let fenced = instant.clone();
     let fencing = Box::pin(async move {
         let _critical_section = critical_section;
@@ -508,7 +511,7 @@ pub async fn upsert_batches(
             partition,
             file_id: file_id.clone(),
             out_name,
-            prev_commit: slice.creation_instant_time().to_string(),
+            prev_commit: slice.base_instant_time().to_string(),
             slice,
             op: GroupOp::Upsert {
                 incoming: take_batch(&incoming, &rows)?,
@@ -532,7 +535,7 @@ pub async fn upsert_batches(
             partition,
             file_id: file_id.clone(),
             out_name,
-            prev_commit: slice.creation_instant_time().to_string(),
+            prev_commit: slice.base_instant_time().to_string(),
             slice,
             op: GroupOp::DeleteKeys {
                 exact: std::sync::Arc::new(HashMap::new()),
@@ -788,13 +791,19 @@ pub async fn delete_records(table: &mut Table, batches: &[RecordBatch]) -> Resul
 }
 
 pub async fn delete_keys(table: &mut Table, delete_keys: &[HoodieKey]) -> Result<WriteResult> {
+    ensure_configured_record_key(table)?;
     if delete_keys.is_empty() {
-        return Err(CoreError::Write(
-            "delete requires at least one record key".to_string(),
-        ));
+        // Nothing to write, but a table a delete is refused on still refuses it.
+        table.validate_configs_for_write()?;
+        ensure_parquet_base_file_format(table)?;
+        if table.is_mor() {
+            ensure_mor_merge_supported(table)?;
+        } else {
+            ensure_rewrite_supported(table)?;
+        }
+        return Ok(WriteResult::default());
     }
     table.reload_timeline_for_write().await?;
-    ensure_configured_record_key(table)?;
     if table.is_mor() {
         return mor_delete_keys(table, delete_keys).await;
     }
@@ -927,6 +936,17 @@ async fn replaced_groups_from_listing(
     ))
 }
 
+/// The (partition, file id) of each latest file slice of the table that
+/// [`replaced_groups_from_listing`] lists: the file groups an overwrite of
+/// the whole table replaces.
+pub(crate) async fn latest_file_groups(table: &Table) -> Result<Vec<(String, String)>> {
+    let (.., slices, _) = replaced_groups_from_listing(table, None).await?;
+    Ok(slices
+        .into_iter()
+        .map(|slice| (slice.partition_path.clone(), slice.file_id().to_string()))
+        .collect())
+}
+
 /// RLI tombstones for keys that a replace commit drops.
 ///
 /// Java emits these at replacecommit time (BaseRecordIndexer's left-anti-join
@@ -1011,7 +1031,7 @@ where
             partition: slice.partition_path.clone(),
             file_id,
             out_name,
-            prev_commit: slice.creation_instant_time().to_string(),
+            prev_commit: slice.base_instant_time().to_string(),
             op: op(&slice),
             slice,
         });
