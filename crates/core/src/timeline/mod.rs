@@ -434,8 +434,9 @@ impl Timeline {
     /// 1. The selector has a time filter (start or end timestamp)
     /// 2. `TimelineArchivedReadEnabled` config is set to `true`
     /// 3. The archive can hold an instant the selector admits: a window that
-    ///    starts above every instant archival can have moved reads only the
-    ///    active timeline (see `Timeline::archive_may_hold`)
+    ///    selects only commit actions and starts at or above the earliest
+    ///    active commit reads only the active timeline (see
+    ///    `Timeline::archive_may_hold`)
     ///
     /// This gating ensures:
     /// - Queries without time filters, or over recent instants only, read only
@@ -499,6 +500,12 @@ impl Timeline {
     /// A restore, no start, an empty active timeline, or a savepoint, which
     /// archival can archive past (`hoodie.archive.beyond.savepoint`), reads
     /// the archive too.
+    ///
+    /// One case this misses, as Java's `isBeforeTimelineStarts` does: when
+    /// archival went past a savepoint that was then deleted, commits above the
+    /// savepointed one are archived while it stays active, until the next
+    /// archival moves it. The active timeline keeps no trace of that, so a
+    /// window starting between them skips commits only the archive holds.
     fn archive_may_hold(
         &self,
         selector: &TimelineSelector,

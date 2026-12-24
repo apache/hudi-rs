@@ -1031,10 +1031,10 @@ mod tests {
         );
     }
 
-    /// A window that starts at or above every instant archival can have moved
-    /// reads only the active timeline, so an archive file it cannot read does
-    /// not fail it; a window that can reach an archived instant still reads the
-    /// archive, and fails on that file.
+    /// A window that selects only commit actions and starts at or above the
+    /// earliest active commit reads only the active timeline, so an archive
+    /// file it cannot read does not fail it; a window that can reach an
+    /// archived instant still reads the archive, and fails on that file.
     #[tokio::test]
     async fn test_time_filtered_load_reads_the_archive_only_when_it_can_hold_the_window() {
         use crate::timeline::instant::Action;
