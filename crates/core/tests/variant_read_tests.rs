@@ -64,9 +64,8 @@ async fn test_spark_variant_tables_snapshot_time_travel_and_projection() {
         let batches: Vec<_> = table
             .read_stream_with_variant(
                 &ReadOptions {
-                    filters: vec![],
                     projection: Some(vec!["v".into()]),
-                    hudi_options: Default::default(),
+                    ..Default::default()
                 },
                 VariantScan::default().with_projection("v", path),
             )

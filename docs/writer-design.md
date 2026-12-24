@@ -46,11 +46,13 @@ design as implemented in `crates/core/src/write/`.
   locking.
 - Merge-on-read compaction (experimental), on demand or triggered after delta
   commits, and inline compaction of the metadata table (§5.1).
+- DataFusion `INSERT INTO` and `INSERT OVERWRITE` through the `hudi-datafusion`
+  table provider, which run `append` and `overwrite`.
 
 **Not yet implemented**
 
-- Write bindings for C++ / DataFusion (the read path covers those; Python has the
-  full write API).
+- Write bindings for C++ (the read path covers it; Python has the full write
+  API).
 - Clustering and cleaning as *drivers* (hudi-rs interoperates with Spark-run
   clustering and cleaning, but does not schedule or execute them natively);
   log compaction; compaction strategies other than "every file slice with log
@@ -369,9 +371,10 @@ After a data write completes, still inside its completion critical section,
 the writer compacts the metadata table once it holds
 `hoodie.metadata.compact.max.delta.commits` (default 20, twice Java's) delta
 commits since its latest compaction, and only while no data instant is pending:
-a pending instant's metadata log blocks would otherwise sort below the
-compaction instant and attach to the superseded slice, since this writer
-places metadata logs by the instant in their name. Java instead schedules the
+the compaction leaves out a pending instant's metadata log blocks, and when
+that instant's metadata delta commit has already completed, its logs also stay
+on the superseded slice, since a log belongs to the slice of the last
+compaction before its delta commit completed. Java instead schedules the
 compaction 1 ms below the earliest pending data instant whose metadata delta
 commit completed and leaves out logs that completed later; that rule is not
 yet implemented here. Every slice of the

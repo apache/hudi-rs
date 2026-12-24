@@ -36,6 +36,7 @@ use crate::config::{ConfigParser, HUDI_CONF_DIR, HudiConfigs};
 use crate::error::CoreError;
 use crate::storage::Storage;
 use crate::storage::error::StorageError;
+use crate::storage::util::absolute_base_uri;
 use crate::table::Table;
 use crate::table::fs_view::FileSystemView;
 use crate::table::validation::validate_configs;
@@ -127,7 +128,9 @@ impl_with_options!(
 );
 
 impl TableBuilder {
-    /// Create Hudi table builder from base table uri
+    /// Create Hudi table builder from base table uri.
+    ///
+    /// A relative local path is resolved against the current directory here, once.
     pub fn from_base_uri(base_uri: &str) -> Self {
         let option_resolver = OptionResolver::new(base_uri);
         TableBuilder {
@@ -320,7 +323,11 @@ impl TableBuilder {
 /// Also supports standard cloud storage env vars like `AWS_ACCESS_KEY_ID`, `GOOGLE_APPLICATION_CREDENTIALS`, `AZURE_STORAGE_ACCOUNT_KEY`, etc.
 ///
 /// [note] All keys will be converted to lowercase.
-pub(crate) fn resolve_storage_env_vars(storage_options: &mut HashMap<String, String>) {
+///
+/// A [`Table`](crate::table::Table) resolves its storage options this way, so
+/// a caller that builds a store from storage options it was given calls this to
+/// get the store the table would build.
+pub fn resolve_storage_env_vars(storage_options: &mut HashMap<String, String>) {
     for (env_key, env_value) in std::env::vars() {
         let lower_option_key = if let Some(stripped) = env_key.strip_prefix("HOODIE_ENV_") {
             Some(stripped.replace("_DOT_", ".").to_ascii_lowercase())
@@ -349,7 +356,7 @@ impl OptionResolver {
     /// Create a new [OptionResolver] with the given base URI.
     pub fn new(base_uri: &str) -> Self {
         Self {
-            base_uri: base_uri.to_string(),
+            base_uri: absolute_base_uri(base_uri),
             hudi_options: HashMap::new(),
             storage_options: HashMap::new(),
             options: HashMap::new(),
@@ -368,7 +375,7 @@ impl OptionResolver {
             .map(|(k, v)| (k.as_ref().to_string(), v.into()))
             .collect();
         Self {
-            base_uri: base_uri.to_string(),
+            base_uri: absolute_base_uri(base_uri),
             hudi_options: HashMap::new(),
             storage_options: HashMap::new(),
             options,

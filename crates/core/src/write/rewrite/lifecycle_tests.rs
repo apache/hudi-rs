@@ -22,7 +22,7 @@
 /// with log-only inserts produces, which rs verbs never create themselves.
 async fn fabricate_log_only_slice(table: &mut Table, partition: &str, rows: RecordBatch) {
     let storage = table.file_system_view.storage.clone();
-    let instant = crate::write::append::generate_instant_time().await;
+    let instant = crate::write::append::generate_instant_time("local").await;
     crate::write::fence_timeline_instant(
         storage.as_ref(),
         &super::timeline_dir(table),
@@ -188,7 +188,8 @@ async fn test_replace_emits_rli_deletes_for_mor_slices() {
             partition_path: "city=sf".to_string(),
         })
         .collect();
-    let located = crate::index::for_table(&table)
+    let located = crate::index::for_table_checked(&table)
+        .await
         .tag_location(&table, &dropped)
         .await
         .unwrap();
@@ -240,7 +241,8 @@ async fn test_replace_verbs_emit_rli_deletes_for_dropped_keys() {
             record_key: "a".to_string(),
             partition_path: "city=sf".to_string(),
         };
-        let located = crate::index::for_table(&table)
+        let located = crate::index::for_table_checked(&table)
+            .await
             .tag_location(&table, &[dropped.clone(), kept.clone()])
             .await
             .unwrap();
@@ -280,7 +282,8 @@ async fn test_rejected_move_keeps_rli_partition() {
         partition_path: "city=nyc".to_string(),
     };
     use crate::index::HoodieIndex;
-    let locations = crate::index::for_table(&table)
+    let locations = crate::index::for_table_checked(&table)
+        .await
         .tag_location(&table, std::slice::from_ref(&key))
         .await
         .unwrap();
@@ -789,7 +792,8 @@ async fn test_tag_location_on_a_handle_that_is_not_writing_reads_the_index_in_st
         })
         .collect();
     async fn located(table: &Table, keys: &[HoodieKey]) -> Vec<String> {
-        let found = crate::index::for_table(table)
+        let found = crate::index::for_table_checked(table)
+            .await
             .tag_location(table, keys)
             .await
             .unwrap();
@@ -1294,7 +1298,7 @@ async fn test_rollback_removes_a_lone_metadata_requested_file() {
         .await
         .unwrap();
 
-    let failed = crate::write::append::generate_instant_time().await;
+    let failed = crate::write::append::generate_instant_time("local").await;
     let storage = table.file_system_view.storage.clone();
     for name in [
         format!(".hoodie/timeline/{failed}.commit.requested"),

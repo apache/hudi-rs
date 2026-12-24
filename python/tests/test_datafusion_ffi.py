@@ -113,3 +113,40 @@ def test_datafusion_ffi_reads_a_lance_table():
         for row in batch.to_pylist()
     )
     assert got == expected
+
+
+@pytest.mark.parametrize(
+    "select",
+    [
+        "SELECT id, n FROM src",
+        # The consumer round-robins the union's output under the sink.
+        "SELECT id, n FROM src WHERE n < 20 UNION ALL SELECT id, n FROM src WHERE n >= 20",
+    ],
+)
+def test_datafusion_ffi_insert_writes_every_source_partition(tmp_path, select):
+    # The consumer sees the insert plan as a foreign plan, which does not ask
+    # for its input to be merged, so the sink gets several partitions.
+    pa = pytest.importorskip("pyarrow")
+    schema = pa.schema([("id", pa.string()), ("n", pa.int64())])
+
+    def rows(lo, hi):
+        ids = [f"k{i:02}" for i in range(lo, hi)]
+        return pa.record_batch([ids, list(range(lo, hi))], schema=schema)
+
+    base_uri = str(tmp_path / "t")
+    HudiTable.create(base_uri, record_key="id").append(
+        pa.Table.from_batches([rows(0, 1)])
+    )
+    ctx = datafusion.SessionContext(
+        datafusion.SessionConfig().with_target_partitions(4)
+    )
+    ctx.register_table("hudi_t", HudiDataFusionDataSource(base_uri))
+    ctx.register_record_batches("src", [[rows(lo, lo + 10)] for lo in (10, 20, 30, 40)])
+
+    inserted = ctx.sql(f"INSERT INTO hudi_t (id, n) {select}").collect()
+
+    assert inserted[0].to_pydict()["count"] == [40]
+    ids = sorted(
+        row["id"] for batch in HudiTable(base_uri).read() for row in batch.to_pylist()
+    )
+    assert ids == [f"k{i:02}" for i in [0, *range(10, 50)]]

@@ -18,20 +18,16 @@
  */
 //! Derive Hoodie record keys and hive-style partition paths from write batches.
 
-use arrow::array::{Array, StringArray};
 use arrow::record_batch::RecordBatch;
 
 use crate::Result;
 use crate::config::HudiConfigs;
-use crate::config::table::HudiTableConfig::{
-    IsHiveStylePartitioning, IsPartitionPathUrlencoded, PartitionFields, TableVersion,
-};
+use crate::config::table::HudiTableConfig::TableVersion;
 use crate::error::CoreError;
 use crate::index::HoodieKey;
+use crate::keygen::partition_path::PartitionPathFormat;
 use crate::keygen::record_key::{configured_record_key_fields, encode_record_keys};
-use crate::keygen::{
-    DEFAULT_PARTITION_PATH, declares_complex_key_generator, encodes_single_key_field_name,
-};
+use crate::keygen::{declares_complex_key_generator, encodes_single_key_field_name};
 use crate::storage::util::join_path_segments;
 
 /// Build per-row [`HoodieKey`]s from a write batch.
@@ -148,24 +144,14 @@ pub(crate) fn keys_with_partition_paths(
     record_keys: Vec<String>,
 ) -> Result<Vec<HoodieKey>> {
     ensure_supported_key_generator(hudi_configs)?;
-    let partition_fields: Vec<String> = hudi_configs.get_or_default(PartitionFields).into();
-    let hive_style: bool = hudi_configs.get_or_default(IsHiveStylePartitioning).into();
-    let url_encode: bool = hudi_configs
-        .get_or_default(IsPartitionPathUrlencoded)
-        .into();
+    let partition_path = PartitionPathFormat::from_configs(hudi_configs);
     record_keys
         .into_iter()
         .enumerate()
         .map(|(row, record_key)| {
             Ok(HoodieKey {
                 record_key,
-                partition_path: partition_path_for_row(
-                    batch,
-                    row,
-                    &partition_fields,
-                    hive_style,
-                    url_encode,
-                )?,
+                partition_path: partition_path.path_for_row(batch, row)?,
             })
         })
         .collect()
@@ -185,8 +171,9 @@ pub(crate) fn delete_keys_for_batch(
             "deleting by records requires hoodie.table.recordkey.fields".to_string(),
         ));
     }
-    let partition_fields: Vec<String> = hudi_configs.get_or_default(PartitionFields).into();
-    let (present, absent): (Vec<&String>, Vec<&String>) = partition_fields
+    let partition_path = PartitionPathFormat::from_configs(hudi_configs);
+    let (present, absent): (Vec<&String>, Vec<&String>) = partition_path
+        .fields()
         .iter()
         .partition(|field| batch.column_by_name(field).is_some());
     if !present.is_empty() && !absent.is_empty() {
@@ -205,110 +192,16 @@ pub(crate) fn delete_keys_for_batch(
             })
             .collect());
     }
-    let hive_style: bool = hudi_configs.get_or_default(IsHiveStylePartitioning).into();
-    let url_encode: bool = hudi_configs
-        .get_or_default(IsPartitionPathUrlencoded)
-        .into();
     record_keys
         .into_iter()
         .enumerate()
         .map(|(row, record_key)| {
             Ok(HoodieKey {
                 record_key,
-                partition_path: partition_path_for_row(
-                    batch,
-                    row,
-                    &partition_fields,
-                    hive_style,
-                    url_encode,
-                )?,
+                partition_path: partition_path.path_for_row(batch, row)?,
             })
         })
         .collect()
-}
-
-fn partition_path_for_row(
-    batch: &RecordBatch,
-    row: usize,
-    partition_fields: &[String],
-    hive_style: bool,
-    url_encode: bool,
-) -> Result<String> {
-    if partition_fields.is_empty() {
-        return Ok(String::new());
-    }
-    let mut segments = Vec::with_capacity(partition_fields.len());
-    for field in partition_fields {
-        let column = batch.column_by_name(field).ok_or_else(|| {
-            CoreError::Schema(format!(
-                "partition field '{field}' is missing from write batch"
-            ))
-        })?;
-        let value = if column.is_null(row) {
-            DEFAULT_PARTITION_PATH.to_string()
-        } else {
-            match array_value_as_string(column.as_ref(), row)? {
-                value if value.is_empty() => DEFAULT_PARTITION_PATH.to_string(),
-                value if url_encode => escape_path_name(&value),
-                value => value,
-            }
-        };
-        if hive_style {
-            segments.push(format!("{field}={value}"));
-        } else {
-            segments.push(value);
-        }
-    }
-    Ok(segments.join("/"))
-}
-
-/// Java `PartitionPathEncodeUtils.escapePathName` (Hive `FileUtils`): percent-encode
-/// ASCII control characters and `"#%'*/:=?\{[]^` plus DEL; other characters,
-/// including non-ASCII, pass through.
-fn escape_path_name(value: &str) -> String {
-    let mut escaped = String::with_capacity(value.len());
-    for c in value.chars() {
-        let needs_escape = c < ' '
-            || matches!(
-                c,
-                '"' | '#'
-                    | '%'
-                    | '\''
-                    | '*'
-                    | '/'
-                    | ':'
-                    | '='
-                    | '?'
-                    | '\\'
-                    | '\u{7F}'
-                    | '{'
-                    | '['
-                    | ']'
-                    | '^'
-            );
-        if needs_escape {
-            escaped.push_str(&format!("%{:02X}", c as u32));
-        } else {
-            escaped.push(c);
-        }
-    }
-    escaped
-}
-
-fn array_value_as_string(array: &dyn Array, row: usize) -> Result<String> {
-    if let Some(strings) = array.as_any().downcast_ref::<StringArray>() {
-        return Ok(strings.value(row).to_string());
-    }
-    use arrow::array::{Int32Array, Int64Array};
-    if let Some(values) = array.as_any().downcast_ref::<Int64Array>() {
-        return Ok(values.value(row).to_string());
-    }
-    if let Some(values) = array.as_any().downcast_ref::<Int32Array>() {
-        return Ok(values.value(row).to_string());
-    }
-    Err(CoreError::Unsupported(
-        "partition field types currently support Utf8, Int32, and Int64".to_string(),
-    ))
 }
 
 /// Join a partition path and file name into a table-relative path.
@@ -319,6 +212,7 @@ pub fn relative_data_path(partition_path: &str, file_name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::keygen::DEFAULT_PARTITION_PATH;
     use arrow::array::{Int32Array, Int64Array, StringArray};
     use arrow_schema::{DataType, Field, Schema};
     use std::sync::Arc;
@@ -504,18 +398,6 @@ mod tests {
             ],
         );
         assert!(hoodie_keys_for_batch(&cfg, &b, None).is_err());
-    }
-
-    #[test]
-    fn test_escape_path_name_matches_java() {
-        assert_eq!(escape_path_name("2024/01/02"), "2024%2F01%2F02");
-        assert_eq!(
-            escape_path_name("a b:c=d%e#f?g*h'i\"j\\k{l[m]n^o"),
-            "a b%3Ac%3Dd%25e%23f%3Fg%2Ah%27i%22j%5Ck%7Bl%5Bm%5Dn%5Eo"
-        );
-        assert_eq!(escape_path_name("\u{0}\t\u{1F}\u{7F}"), "%00%09%1F%7F");
-        // Java leaves `-`, `_`, `}`, `.` and non-ASCII characters alone.
-        assert_eq!(escape_path_name("a-b_c}d.e\u{e9}"), "a-b_c}d.e\u{e9}");
     }
 
     #[test]

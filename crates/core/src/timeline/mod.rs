@@ -306,6 +306,27 @@ impl Timeline {
         self.completed_commits = completed;
     }
 
+    /// Whether instants have been archived out of the active timeline, so the
+    /// completed commits it holds do not start at the table's first.
+    pub(crate) async fn has_archived_instants(&self) -> Result<bool> {
+        self.active_loader.has_archived_instants().await
+    }
+
+    /// Whether this timeline is on layout 2, which records completion times.
+    pub(crate) fn is_layout_two(&self) -> bool {
+        self.active_loader.is_layout_two()
+    }
+
+    /// The earliest requested time of an active commit or compaction that has
+    /// not completed.
+    pub(crate) fn earliest_pending_instant(&self) -> Option<&str> {
+        self.pending_instants
+            .iter()
+            .chain(&self.pending_compactions)
+            .map(String::as_str)
+            .min()
+    }
+
     /// The inputs the log-block scan needs to tell a committed instant from one
     /// that never finished.
     ///
@@ -785,9 +806,18 @@ impl Timeline {
     /// cleaned instant skips every file group the clean emptied and returns the
     /// rest as if it were the whole table.
     ///
+    /// A read as of a version passes `left_out`, the earliest commit it leaves
+    /// out, and is held to more under such a clean: it is refused when that
+    /// commit was requested before the clean, which kept only the newest file
+    /// versions it saw and so may have removed the ones the read needs.
+    ///
     /// The clean comes from the listing the handle opened on, so the check and
     /// the plan it guards see the same timeline.
-    pub(crate) async fn validate_timestamp_as_of(&self, timestamp: &str) -> Result<()> {
+    pub(crate) async fn validate_timestamp_as_of(
+        &self,
+        timestamp: &str,
+        left_out: Option<&str>,
+    ) -> Result<()> {
         let Some(clean) = &self.listed.latest_clean else {
             return Ok(());
         };
@@ -816,6 +846,15 @@ impl Timeline {
                 clean.requested_time
             ))),
             Some(_) => Ok(()),
+            None if left_out.is_some_and(|commit| commit < clean.requested_time.as_str()) => {
+                Err(CoreError::InvalidValue(format!(
+                    "Cleaner may have cleaned up the file versions of interest: clean {} \
+                     records no earliest commit to retain, and the read leaves out commit \
+                     '{}', which was requested before it.",
+                    clean.requested_time,
+                    left_out.unwrap_or_default()
+                )))
+            }
             None => match self.completed_commits.first() {
                 Some(first) if timestamp < first.requested_time.as_str() => {
                     Err(CoreError::InvalidValue(format!(
@@ -967,19 +1006,43 @@ impl Timeline {
     /// the log-block gate and the metadata table's valid instants must keep
     /// reading the untruncated timeline.
     pub(crate) fn as_of_completion_time(&self, completion_time: &str) -> Result<Self> {
-        Ok(Self {
+        Ok(self.with_completed_commits(
+            self.get_completed_commits_in_range(None, Some(completion_time))?,
+        ))
+    }
+
+    /// This timeline with only `completed_commits`, a subset of its own, counted
+    /// as completed; see [`Self::as_of_completion_time`] for what stays the
+    /// handle's.
+    pub(crate) fn with_completed_commits(&self, completed_commits: Vec<Instant>) -> Self {
+        Self {
             hudi_configs: self.hudi_configs.clone(),
             storage: self.storage.clone(),
             active_loader: self.active_loader.clone(),
             archived_loader: self.archived_loader.clone(),
-            completed_commits: self.get_completed_commits_in_range(None, Some(completion_time))?,
+            completed_commits,
             earliest_active_instant: self.earliest_active_instant.clone(),
             pending_instants: self.pending_instants.clone(),
             pending_compactions: self.pending_compactions.clone(),
             completed_compactions: self.completed_compactions.clone(),
             log_placement_cache: self.log_placement_cache.clone(),
             listed: self.listed.clone(),
-        })
+        }
+    }
+
+    /// The requested time of the earliest commit this timeline holds completed
+    /// that `narrowed`, a timeline derived from it, does not.
+    pub(crate) fn earliest_commit_left_out_of(&self, narrowed: &Self) -> Option<&str> {
+        let kept: HashSet<&str> = narrowed
+            .completed_commits
+            .iter()
+            .map(|commit| commit.requested_time.as_str())
+            .collect();
+        self.completed_commits
+            .iter()
+            .map(|commit| commit.requested_time.as_str())
+            .filter(|timestamp| !kept.contains(timestamp))
+            .min()
     }
 
     pub(crate) async fn get_file_groups_between(
@@ -1309,8 +1372,10 @@ mod tests {
         assert_eq!(
             timeline.completed_commits,
             vec![
-                Instant::from_str("20240402123035233.commit").unwrap(),
-                Instant::from_str("20240402144910683.commit").unwrap(),
+                Instant::try_from_file_name_and_timezone("20240402123035233.commit", "local")
+                    .unwrap(),
+                Instant::try_from_file_name_and_timezone("20240402144910683.commit", "local")
+                    .unwrap(),
             ]
         )
     }
@@ -1668,7 +1733,7 @@ mod tests {
             let mut timeline = create_test_timeline(base_url).await;
             timeline.completed_commits = file_names
                 .iter()
-                .map(|name| Instant::from_str(name).unwrap())
+                .map(|name| Instant::try_from_file_name_and_timezone(name, "local").unwrap())
                 .collect();
 
             let as_of = timeline.as_of_completion_time("20240101000005000").unwrap();
@@ -1708,7 +1773,7 @@ mod tests {
             let mut timeline = create_test_timeline(base_url).await;
             timeline.completed_commits = file_names
                 .iter()
-                .map(|name| Instant::from_str(name).unwrap())
+                .map(|name| Instant::try_from_file_name_and_timezone(name, "local").unwrap())
                 .collect();
             assert_eq!(timeline.get_latest_completion_time().unwrap(), expected);
 
