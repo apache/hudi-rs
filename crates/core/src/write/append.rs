@@ -67,6 +67,9 @@ pub async fn append_batches(
     batches: &[RecordBatch],
     options: super::AppendOptions,
 ) -> Result<WriteResult> {
+    // Ahead of the version dispatch: the version 6 path never reaches the
+    // checks every other write takes.
+    crate::write::ensure_parquet_base_file_format(table)?;
     let version = table_version(table);
     let batches = &crate::write::normalize_for_write(table, batches)?;
     if version < 9 && !options.variant_shredding.is_empty() {

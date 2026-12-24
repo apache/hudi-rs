@@ -763,6 +763,16 @@ impl Table {
         &mut self,
         beside: impl Future<Output = Result<T>>,
     ) -> Result<T> {
+        crate::write::ensure_parquet_base_file_format(self)?;
+        self.validate_for_write_any_format(beside).await
+    }
+
+    /// [`Self::validate_for_write`] for a write that adds no base file, such
+    /// as a rollback, which a table of any base file format takes.
+    async fn validate_for_write_any_format<T>(
+        &mut self,
+        beside: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
         self.validate_configs_for_write()?;
         let (layout, beside) = futures::join!(
             crate::write::metadata::ensure_supported_metadata_layout(self),
@@ -1647,6 +1657,7 @@ impl Table {
                 table_schema,
                 Arc::new(timeline_view),
                 estimator.cloned(),
+                base_file_only,
             )
             .await?;
         let configs = self.hudi_configs.clone();
@@ -1917,6 +1928,7 @@ impl Table {
                 timeline_view.borrow(),
                 metadata_listing,
                 estimator,
+                base_file_only,
             )
             .await?;
 
@@ -3090,7 +3102,7 @@ impl Table {
     /// not rolled back: that fails. The table lock is in-process, so the
     /// writer that started the instant must have stopped.
     pub async fn rollback(&mut self, instant: &str) -> Result<bool> {
-        self.validate_for_write(async { Ok(()) }).await?;
+        self.validate_for_write_any_format(async { Ok(()) }).await?;
         let _scope = self.begin_write_scope();
         let result = crate::write::transaction::rollback(self, instant).await;
         // Even a failed rollback may have deleted metadata table files.
@@ -7794,6 +7806,7 @@ mod tests {
                         column_stats: None,
                     }),
                     None,
+                    false,
                 )
                 .await
         }
