@@ -514,6 +514,7 @@ impl FileSystemView {
     /// * `timeline_view` - The timeline view containing query context
     /// * `metadata_table` - Metadata table listing to load from, or [`None`] to
     ///   list from storage
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn get_file_slices(
         &self,
         partition_pruner: &PartitionPruner,
@@ -522,6 +523,7 @@ impl FileSystemView {
         timeline_view: &TimelineView,
         metadata_table: Option<MetadataListing<'_>>,
         estimator: Option<&FileStatsEstimator>,
+        base_file_only: bool,
     ) -> Result<Vec<FileSlice>> {
         let file_groups = self
             .load_file_groups(
@@ -534,11 +536,12 @@ impl FileSystemView {
                 estimator,
             )
             .await?;
-
-        Ok(Self::collect_file_slices(&file_groups, timeline_view))
+        Self::file_slices_of(file_groups, timeline_view, base_file_only).await
     }
 
-    /// Stream storage-backed file slices as each partition becomes available.
+    /// Stream storage-backed file slices as each partition becomes available,
+    /// with each partition's archived log files placed as
+    /// [`Self::get_file_slices`] places them.
     pub(crate) async fn get_file_slices_stream(
         &self,
         partition_pruner: PartitionPruner,
@@ -546,6 +549,7 @@ impl FileSystemView {
         table_schema: Schema,
         timeline_view: Arc<TimelineView>,
         estimator: Option<FileStatsEstimator>,
+        base_file_only: bool,
     ) -> Result<BoxStream<'static, Result<FileSlice>>> {
         let format = self.configured_base_file_format()?;
         let lister = FileLister::new(
@@ -574,7 +578,12 @@ impl FileSystemView {
                             format.as_ref(),
                         )
                         .await;
-                    let slices = Self::collect_file_slices(&[(partition, retained)], &timeline);
+                    let slices = Self::file_slices_of(
+                        vec![(partition, retained)],
+                        &timeline,
+                        base_file_only,
+                    )
+                    .await?;
                     Ok(stream::iter(slices.into_iter().map(Ok)))
                 }
             })
@@ -607,8 +616,33 @@ impl FileSystemView {
                     .await?
             }
         };
+        Self::file_slices_of(
+            vec![(partition_path.to_string(), file_groups)],
+            timeline_view,
+            false,
+        )
+        .await
+    }
+
+    /// Each listed file group's file slice as of the timeline view, after
+    /// placing the log files of archived delta commits, which a read of base
+    /// files alone does not need.
+    async fn file_slices_of(
+        mut partition_to_file_groups: Vec<(String, Vec<FileGroup>)>,
+        timeline_view: &TimelineView,
+        base_file_only: bool,
+    ) -> Result<Vec<FileSlice>> {
+        if !base_file_only {
+            timeline_view
+                .place_archived_log_files(
+                    partition_to_file_groups
+                        .iter_mut()
+                        .flat_map(|(_, file_groups)| file_groups),
+                )
+                .await?;
+        }
         Ok(Self::collect_file_slices(
-            &[(partition_path.to_string(), file_groups)],
+            &partition_to_file_groups,
             timeline_view,
         ))
     }
@@ -654,6 +688,7 @@ mod tests {
                 &timeline_view,
                 None,
                 None,
+                false,
             )
             .await
             .unwrap()
@@ -743,6 +778,7 @@ mod tests {
                 &timeline_view,
                 None,
                 None,
+                false,
             )
             .await
             .unwrap();
@@ -794,6 +830,7 @@ mod tests {
                 &timeline_view,
                 None,
                 estimator,
+                false,
             )
             .await
             .unwrap();
@@ -1018,6 +1055,7 @@ mod tests {
                 &timeline_view,
                 None,
                 None,
+                false,
             )
             .await
             .unwrap();
@@ -1065,6 +1103,7 @@ mod tests {
                 &timeline_view,
                 None,
                 None,
+                false,
             )
             .await
             .unwrap();
@@ -1358,6 +1397,7 @@ mod tests {
                     column_stats: None,
                 }),
                 None,
+                false,
             )
             .await
             .unwrap();
@@ -1464,6 +1504,7 @@ mod tests {
                 &timeline_view,
                 None,
                 None,
+                false,
             )
             .await
             .unwrap();
@@ -1564,6 +1605,7 @@ mod tests {
                 &timeline_view,
                 None,
                 None,
+                false,
             )
             .await
             .unwrap();
@@ -1587,6 +1629,7 @@ mod tests {
                 &timeline_view,
                 None,
                 None,
+                false,
             )
             .await
             .unwrap();

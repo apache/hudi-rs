@@ -181,6 +181,19 @@ fn completion_time(dir: &Path, instant: &str) -> String {
     completion.split('.').next().unwrap().to_string()
 }
 
+/// The instant that wrote the base file at `path`.
+fn instant_of(path: &str) -> String {
+    let (_, instant) = file_name(path).rsplit_once('_').unwrap();
+    instant.split('.').next().unwrap().to_string()
+}
+
+/// The completion time of the completed `instant`.
+fn completion_time(dir: &Path, instant: &str) -> String {
+    let name = &completed_files(dir, instant)[0];
+    let (_, completion) = name.split_once('_').unwrap();
+    completion.split('.').next().unwrap().to_string()
+}
+
 fn commit_metadata(dir: &Path, instant: &str) -> HoodieCommitMetadata {
     let completed = dir
         .join(".hoodie/timeline")
@@ -1956,6 +1969,58 @@ async fn test_rollback_one_pending_instant() {
             expected(&[("a", 1), ("b", 2), ("d", 4)]),
             "{ctx}"
         );
+    }
+}
+
+/// A rollback writes no base file, so it clears a pending instant on a table
+/// whose base file format is lance, where starting or committing an instant
+/// is refused.
+#[tokio::test]
+async fn test_rollback_pending_instant_on_lance_table() {
+    for metadata in [false, true] {
+        let ctx = format!("metadata table enabled: {metadata}");
+        let dir = tempfile::tempdir().unwrap();
+        let mut table = create_table(dir.path(), metadata).await;
+        let pending = table
+            .start_commit(WriteOperationType::Upsert)
+            .await
+            .unwrap();
+        let status = stage(&table, &pending, "nyc", "group-1", &[("c", 3)]).await;
+        let staged = path(&status);
+        let props = dir.path().join(".hoodie/hoodie.properties");
+        let text = std::fs::read_to_string(&props).unwrap();
+        let parquet = "hoodie.table.base.file.format=PARQUET";
+        assert!(text.contains(parquet), "{ctx}");
+        let text = text.replace(parquet, "hoodie.table.base.file.format=LANCE");
+        std::fs::write(&props, text).unwrap();
+        let mut table = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+
+        let refused = |error: crate::error::CoreError| {
+            assert!(
+                matches!(&error, crate::error::CoreError::Unsupported(message)
+                    if message.contains("base file format is lance")),
+                "{ctx}: {error}"
+            );
+        };
+        refused(
+            table
+                .start_commit(WriteOperationType::Upsert)
+                .await
+                .unwrap_err(),
+        );
+        refused(
+            table
+                .commit(&pending, vec![status], &schema(), &CommitOptions::default())
+                .await
+                .unwrap_err(),
+        );
+        assert_eq!(table.pending_commits().await.unwrap(), [pending.as_str()]);
+
+        assert!(table.rollback(&pending).await.unwrap(), "{ctx}");
+        assert!(!dir.path().join(&staged).exists(), "{ctx}");
+        assert!(table.pending_commits().await.unwrap().is_empty(), "{ctx}");
+        assert!(markers(&table, &pending).await.is_empty(), "{ctx}");
+        assert!(metadata_writes(dir.path(), &pending).is_empty(), "{ctx}");
     }
 }
 
