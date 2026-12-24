@@ -2220,7 +2220,12 @@ mod tests {
             .iter()
             .position(|c| c.column_descr().name() == "id")
             .unwrap();
-        let pages = footer.offset_index().unwrap()[0][id_column].page_locations();
+        let pages = footer
+            .page_index()
+            .unwrap()
+            .offset_index(0, id_column)
+            .unwrap()
+            .page_locations();
         assert!(
             pages.len() > 2,
             "expected several pages, got {}",

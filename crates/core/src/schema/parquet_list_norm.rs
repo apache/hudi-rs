@@ -210,13 +210,11 @@ pub fn normalize_parquet_metadata(meta: Arc<ParquetMetaData>) -> Arc<ParquetMeta
     // Move the (schema-independent) row groups and page indexes over unchanged.
     let mut src = ParquetMetaDataBuilder::from((*meta).clone());
     let row_groups = src.take_row_groups();
-    let column_index = src.take_column_index();
-    let offset_index = src.take_offset_index();
+    let page_index = src.take_page_index();
 
     let new_meta = ParquetMetaDataBuilder::new(new_file_md)
         .set_row_groups(row_groups)
-        .set_column_index(column_index)
-        .set_offset_index(offset_index)
+        .set_page_index(page_index)
         .build();
 
     Arc::new(new_meta)

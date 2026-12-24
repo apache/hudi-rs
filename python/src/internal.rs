@@ -24,7 +24,7 @@ use arrow::compute::{cast, concat_batches};
 use arrow::datatypes::TimestampNanosecondType;
 use arrow::datatypes::{DataType, FieldRef, Schema, SchemaRef, TimeUnit};
 use arrow::error::ArrowError;
-use arrow::ffi_stream::{ArrowArrayStreamReader, FFI_ArrowArrayStream};
+use arrow::ffi_stream::{FFI_ArrowArrayStream, RecordBatchStreamReader};
 use arrow::pyarrow::{FromPyArrow, IntoPyArrow, Table as ArrowTable, ToPyArrow};
 use arrow::record_batch::{RecordBatch, RecordBatchOptions, RecordBatchReader};
 use futures::StreamExt;
@@ -617,7 +617,7 @@ impl HudiRecordBatchStream {
             }
             _ => export_stream(
                 py,
-                Box::new(ArrowArrayStreamReader::from_pyarrow_bound(&exported)?),
+                Box::new(RecordBatchStreamReader::from_pyarrow_bound(&exported)?),
             ),
         }
     }
@@ -2295,7 +2295,7 @@ fn collect_batches(data: &Bound<'_, PyAny>) -> PyResult<Vec<RecordBatch>> {
 
 #[cfg(not(tarpaulin_include))]
 fn collect_stream(data: &Bound<'_, PyAny>) -> PyResult<Vec<RecordBatch>> {
-    ArrowArrayStreamReader::from_pyarrow_bound(data)?
+    RecordBatchStreamReader::from_pyarrow_bound(data)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| PyValueError::new_err(format!("failed to read Arrow stream: {e}")))
 }

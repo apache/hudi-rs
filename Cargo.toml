@@ -38,31 +38,31 @@ repository = "https://github.com/apache/hudi-rs"
 
 [workspace.dependencies]
 # arrow
-arrow = { version = "59.2.0" }
-arrow-arith = { version = "59.2.0" }
-arrow-array = { version = "59.2.0" }
-arrow-buffer = { version = "59.2.0" }
-arrow-cast = { version = "59.2.0" }
-arrow-ipc = { version = "59.2.0" }
-arrow-json = { version = "59.2.0" }
-arrow-ord = { version = "59.2.0" }
-arrow-row = { version = "59.2.0" }
-arrow-schema = { version = "59.2.0", features = ["serde"] }
-arrow-select = { version = "59.2.0" }
-object_store = { version = "0.13.2", features = ["aws", "azure", "gcp"] }
-parquet = { version = "59.2.0", features = ["async", "object_store", "variant_experimental"] }
+arrow = { version = "60.2.0" }
+arrow-arith = { version = "60.2.0" }
+arrow-array = { version = "60.2.0" }
+arrow-buffer = { version = "60.2.0" }
+arrow-cast = { version = "60.2.0" }
+arrow-ipc = { version = "60.2.0" }
+arrow-json = { version = "60.2.0" }
+arrow-ord = { version = "60.2.0" }
+arrow-row = { version = "60.2.0" }
+arrow-schema = { version = "60.2.0", features = ["serde"] }
+arrow-select = { version = "60.2.0" }
+object_store = { version = "0.14.2", features = ["aws", "azure", "gcp"] }
+parquet = { version = "60.2.0", features = ["async", "object_store", "variant_experimental"] }
 
 # avro
-arrow-avro = { version = "59.2.0" }
+arrow-avro = { version = "60.2.0" }
 apache-avro = { version = "0.21", features = ["derive"] }
 apache-avro-derive = { version = "0.21" }
 
 # datafusion
-datafusion = { version = "55.2" }
-datafusion-expr = { version = "55.2" }
-datafusion-common = { version = "55.2" }
-datafusion-physical-expr = { version = "55.2" }
-datafusion-ffi = { version = "55.2" }
+datafusion = { version = "56.0" }
+datafusion-expr = { version = "56.0" }
+datafusion-common = { version = "56.0" }
+datafusion-physical-expr = { version = "56.0" }
+datafusion-ffi = { version = "56.0" }
 
 # serde
 percent-encoding = { version = "2" }

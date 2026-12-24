@@ -1176,7 +1176,12 @@ impl ParquetBaseFileReader {
         row_index_column: Option<&str>,
     ) -> Result<ArrowReaderMetadata> {
         let footer = file.metadata.metadata();
-        if footer.column_index().is_some() && footer.offset_index().is_some() {
+        // A loaded page index always has the offset index; a file written
+        // without page statistics has no column index to wait for.
+        if footer
+            .page_index()
+            .is_some_and(|index| index.has_offset_indexes())
+        {
             return Ok(file.metadata.clone());
         }
         let mut loader = ParquetMetaDataReader::new_with_metadata(footer.as_ref().clone())
@@ -1845,13 +1850,16 @@ mod tests {
             move |footer: &ParquetMetaData, _: &[usize]| {
                 asked_by_reader.fetch_add(1, Relaxed);
                 // The reader loads the page index before asking.
-                footer.offset_index().map(|_| {
-                    RowSelection::from(vec![
-                        RowSelector::skip(8),
-                        RowSelector::select(4),
-                        RowSelector::skip(28),
-                    ])
-                })
+                footer
+                    .page_index()
+                    .filter(|index| index.has_offset_indexes())
+                    .map(|_| {
+                        RowSelection::from(vec![
+                            RowSelector::skip(8),
+                            RowSelector::select(4),
+                            RowSelector::skip(28),
+                        ])
+                    })
             },
         ));
         let gets = |options: BaseFileReadOptions| {
@@ -2960,8 +2968,9 @@ mod tests {
                     );
                 }
             }
-            let offset_index = meta.metadata().offset_index().unwrap();
-            for (column, pages) in offset_index[2].iter().enumerate() {
+            let page_index = meta.metadata().page_index().unwrap();
+            for column in 0..meta.metadata().row_group(2).num_columns() {
+                let pages = page_index.offset_index(2, column).unwrap();
                 let whole = chunk(meta.metadata(), 2, column);
                 assert!(
                     !fetches.contains(&whole),
@@ -3735,7 +3744,85 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(counts.gets() - before, 1, "the page index came with it");
-        assert!(footer.column_index().is_some() && footer.offset_index().is_some());
+        assert!(footer.page_index().is_some_and(|index| index.is_complete()));
+    }
+
+    /// A file written without page statistics has an offset index and no column
+    /// index. Its footer fetch is still the only page index fetch of a read
+    /// with a page selector.
+    #[tokio::test]
+    async fn test_a_file_without_a_column_index_fetches_its_page_index_once() {
+        use crate::expr::filter::col;
+        use crate::file_group::pushdown::filter_pushdown;
+        use crate::storage::counting::CountingObjectStore;
+        use arrow_array::Int64Array;
+        #[allow(unused_imports)]
+        use object_store::ObjectStore;
+        use object_store::PutPayload;
+        use parquet::file::properties::{EnabledStatistics, WriterProperties};
+
+        let rows = 1_000_000_i64;
+        let schema = arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+            "id",
+            arrow_schema::DataType::Int64,
+            false,
+        )]);
+        let batch = RecordBatch::try_new(
+            Arc::new(schema.clone()),
+            vec![Arc::new(Int64Array::from_iter_values(0..rows)) as ArrayRef],
+        )
+        .unwrap();
+        let props = WriterProperties::builder()
+            .set_dictionary_enabled(false)
+            .set_statistics_enabled(EnabledStatistics::Chunk)
+            .build();
+        let mut bytes = Vec::new();
+        let mut writer =
+            ArrowWriter::try_new(&mut bytes, Arc::new(schema.clone()), Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let file_size = bytes.len() as u64;
+        assert!(file_size >= FOOTER_HINT_MIN_FILE_SIZE, "{file_size} bytes");
+
+        let memory = object_store::memory::InMemory::new();
+        memory
+            .put(
+                &ObjPath::from("table/chunk_stats.parquet"),
+                PutPayload::from(bytes),
+            )
+            .await
+            .unwrap();
+        let (store, counts) = CountingObjectStore::new(Arc::new(memory));
+        let storage = Storage::new_with_object_store(
+            Url::parse("memory:///table/").unwrap(),
+            store,
+            Arc::new(crate::config::HudiConfigs::empty()),
+        );
+        let pushdown = filter_pushdown(&[col("id").eq("500000")], &[], &schema, false).unwrap();
+        let reader =
+            ParquetBaseFileReader::new(storage).with_page_selector(pushdown.pages.unwrap());
+        let (footer, _) = reader
+            .fetch_metadata("chunk_stats.parquet", Some(file_size))
+            .await
+            .unwrap();
+        let page_index = footer.page_index().expect("the footer fetch loads it");
+        assert!(page_index.has_offset_indexes() && !page_index.has_column_indexes());
+
+        let before = counts.gets();
+        let options = BaseFileReadOptions::default()
+            .with_known_file_size(file_size)
+            .with_row_group_selector(pushdown.row_groups)
+            .with_row_filter(pushdown.row_filter);
+        let read = reader
+            .read_data("chunk_stats.parquet", options)
+            .await
+            .unwrap();
+        assert_eq!(read.num_rows(), 1);
+        assert_eq!(
+            counts.gets() - before,
+            2,
+            "one fetch for the footer and its page index, one for the column chunk"
+        );
     }
 
     /// A merging read's seed: [`ParquetBaseFileReader::seed_row_group`]

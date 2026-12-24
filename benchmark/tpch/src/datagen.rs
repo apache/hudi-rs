@@ -18,7 +18,8 @@
 use std::sync::Arc;
 
 use arrow::datatypes::SchemaRef;
-use arrow::record_batch::RecordBatch;
+use arrow::error::ArrowError;
+use arrow::record_batch::{RecordBatch, RecordBatchReader};
 use object_store::buffered::BufWriter;
 use object_store::path::Path as ObjectPath;
 use object_store::{ObjectStore, parse_url_opts};
@@ -31,8 +32,8 @@ use tpchgen::generators::{
     PartSuppGenerator, RegionGenerator, SupplierGenerator,
 };
 use tpchgen_arrow::{
-    CustomerArrow, LineItemArrow, NationArrow, OrderArrow, PartArrow, PartSuppArrow,
-    RecordBatchIterator, RegionArrow, SupplierArrow,
+    CustomerArrow, LineItemArrow, NationArrow, OrderArrow, PartArrow, PartSuppArrow, RegionArrow,
+    SupplierArrow,
 };
 use url::Url;
 
@@ -45,21 +46,21 @@ fn writer_props() -> WriterProperties {
 }
 
 fn write_parquet_local(
-    batches: &mut dyn Iterator<Item = RecordBatch>,
+    batches: &mut dyn Iterator<Item = Result<RecordBatch, ArrowError>>,
     schema: &SchemaRef,
     path: &std::path::Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let file = std::fs::File::create(path)?;
     let mut writer = ArrowWriter::try_new(file, schema.clone(), Some(writer_props()))?;
     for batch in batches {
-        writer.write(&batch)?;
+        writer.write(&batch?)?;
     }
     writer.close()?;
     Ok(())
 }
 
 async fn write_parquet_cloud(
-    batches: &mut dyn Iterator<Item = RecordBatch>,
+    batches: &mut dyn Iterator<Item = Result<RecordBatch, ArrowError>>,
     schema: &SchemaRef,
     store: &Arc<dyn ObjectStore>,
     path: &ObjectPath,
@@ -67,7 +68,7 @@ async fn write_parquet_cloud(
     let buf_writer = BufWriter::new(Arc::clone(store), path.clone());
     let mut writer = AsyncArrowWriter::try_new(buf_writer, schema.clone(), Some(writer_props()))?;
     for batch in batches {
-        writer.write(&batch).await?;
+        writer.write(&batch?).await?;
     }
     writer.close().await?;
     Ok(())
@@ -76,7 +77,7 @@ async fn write_parquet_cloud(
 fn generate_table_local(
     name: &str,
     output_dir: &std::path::Path,
-    batches: &mut dyn Iterator<Item = RecordBatch>,
+    batches: &mut dyn Iterator<Item = Result<RecordBatch, ArrowError>>,
     schema: &SchemaRef,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let table_dir = output_dir.join(name);
@@ -91,7 +92,7 @@ async fn generate_table_cloud(
     name: &str,
     store: &Arc<dyn ObjectStore>,
     base_path: &ObjectPath,
-    batches: &mut dyn Iterator<Item = RecordBatch>,
+    batches: &mut dyn Iterator<Item = Result<RecordBatch, ArrowError>>,
     schema: &SchemaRef,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let file_path = ObjectPath::from(format!("{base_path}/{name}/data.parquet"));
@@ -103,38 +104,38 @@ async fn generate_table_cloud(
 
 macro_rules! gen_all_tables {
     ($sf:expr, $gen_fn:ident $(, $ctx:expr)*) => {{
-        let tables: Vec<(&str, Box<dyn FnOnce(f64) -> (Box<dyn Iterator<Item = RecordBatch>>, SchemaRef)>)> = vec![
+        let tables: Vec<(&str, Box<dyn FnOnce(f64) -> (Box<dyn Iterator<Item = Result<RecordBatch, ArrowError>>>, SchemaRef)>)> = vec![
             ("nation", Box::new(|sf| {
                 let it = NationArrow::new(NationGenerator::new(sf, 1, 1));
-                let s = it.schema().clone(); (Box::new(it) as Box<dyn Iterator<Item = RecordBatch>>, s)
+                let s = it.schema(); (Box::new(it) as Box<dyn Iterator<Item = Result<RecordBatch, ArrowError>>>, s)
             })),
             ("region", Box::new(|sf| {
                 let it = RegionArrow::new(RegionGenerator::new(sf, 1, 1));
-                let s = it.schema().clone(); (Box::new(it) as _, s)
+                let s = it.schema(); (Box::new(it) as _, s)
             })),
             ("part", Box::new(|sf| {
                 let it = PartArrow::new(PartGenerator::new(sf, 1, 1));
-                let s = it.schema().clone(); (Box::new(it) as _, s)
+                let s = it.schema(); (Box::new(it) as _, s)
             })),
             ("supplier", Box::new(|sf| {
                 let it = SupplierArrow::new(SupplierGenerator::new(sf, 1, 1));
-                let s = it.schema().clone(); (Box::new(it) as _, s)
+                let s = it.schema(); (Box::new(it) as _, s)
             })),
             ("partsupp", Box::new(|sf| {
                 let it = PartSuppArrow::new(PartSuppGenerator::new(sf, 1, 1));
-                let s = it.schema().clone(); (Box::new(it) as _, s)
+                let s = it.schema(); (Box::new(it) as _, s)
             })),
             ("customer", Box::new(|sf| {
                 let it = CustomerArrow::new(CustomerGenerator::new(sf, 1, 1));
-                let s = it.schema().clone(); (Box::new(it) as _, s)
+                let s = it.schema(); (Box::new(it) as _, s)
             })),
             ("orders", Box::new(|sf| {
                 let it = OrderArrow::new(OrderGenerator::new(sf, 1, 1));
-                let s = it.schema().clone(); (Box::new(it) as _, s)
+                let s = it.schema(); (Box::new(it) as _, s)
             })),
             ("lineitem", Box::new(|sf| {
                 let it = LineItemArrow::new(LineItemGenerator::new(sf, 1, 1));
-                let s = it.schema().clone(); (Box::new(it) as _, s)
+                let s = it.schema(); (Box::new(it) as _, s)
             })),
         ];
         for (name, factory) in tables {
@@ -146,7 +147,7 @@ macro_rules! gen_all_tables {
 
 async fn do_generate_local(
     name: &str,
-    batches: &mut dyn Iterator<Item = RecordBatch>,
+    batches: &mut dyn Iterator<Item = Result<RecordBatch, ArrowError>>,
     schema: &SchemaRef,
     output_dir: &std::path::Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -155,7 +156,7 @@ async fn do_generate_local(
 
 async fn do_generate_cloud(
     name: &str,
-    batches: &mut dyn Iterator<Item = RecordBatch>,
+    batches: &mut dyn Iterator<Item = Result<RecordBatch, ArrowError>>,
     schema: &SchemaRef,
     ctx: &(Arc<dyn ObjectStore>, ObjectPath),
 ) -> Result<(), Box<dyn std::error::Error>> {

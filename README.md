@@ -117,7 +117,7 @@ print(sorted(snapshot.column("doc_id").to_pylist()))  # ['doc1', 'doc2', 'doc4']
 
 ```shell
 cargo add hudi
-cargo add arrow@59
+cargo add arrow@60  # the arrow major that pairs with the hudi release, see the table under Apache DataFusion
 cargo add tokio@1 --features macros,rt-multi-thread
 ```
 
@@ -819,6 +819,8 @@ bindings) are not tied to these versions. The `hudi[datafusion]` extra first shi
 
 | hudi-rs | DataFusion | arrow | Python `datafusion` package |
 |---------|------------|-------|-----------------------------|
+| 0.9 | 56 | 60 | `>=56.0.0,<57` |
+| 0.8 | 55 | 59 | `>=55.0.0,<56` |
 | 0.7 | 55 | 59 | `>=55.0.0,<56` |
 | 0.6 | 55 | 59 | `>=55.0.0,<56` |
 | 0.5 | 54 | 58 | `>=54.0.0,<55` |
@@ -836,7 +838,7 @@ provider built directly, which does not see a session-level `SET`) or handle bot
 
 ```shell
 cargo new my_project --bin && cd my_project
-cargo add tokio@1 datafusion@55  # the DataFusion major that pairs with the hudi release, see the table above
+cargo add tokio@1 datafusion@56  # the DataFusion major that pairs with the hudi release, see the table above
 cargo add hudi --features datafusion
 ```
 

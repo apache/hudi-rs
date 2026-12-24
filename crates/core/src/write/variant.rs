@@ -167,8 +167,8 @@ pub(super) fn writer_options(
     )
 }
 
-// Arrow 59 omits specification_version; parquet-java interprets that as zero,
-// while Spark's Variant reader accepts version 1. Keep the standard annotation
+// parquet-java interprets a missing specification_version as zero, while
+// Spark's Variant reader accepts version 1. Keep the standard annotation
 // and its encoding version explicit without changing physical fields or levels.
 fn variant_v1(node: &TypePtr) -> Result<TypePtr> {
     if node.is_primitive() {

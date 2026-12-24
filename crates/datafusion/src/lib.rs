@@ -1038,7 +1038,7 @@ impl HudiDataSource {
     async fn scan_parquet(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         limit: Option<usize>,
         flat_slices: &[FileSlice],
     ) -> Result<Arc<dyn ExecutionPlan>> {
@@ -1160,7 +1160,7 @@ impl HudiDataSource {
 
         let mut fsc_builder = FileScanConfigBuilder::new(url, Arc::new(parquet_source))
             .with_file_groups(file_groups)
-            .with_projection_indices(projection.cloned())?
+            .with_projection_indices(projection.map(<[usize]>::to_vec))?
             .with_limit(limit);
 
         if let Some(statistics) = statistics {
@@ -1175,7 +1175,7 @@ impl HudiDataSource {
 
     async fn scan_hudi(
         &self,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         limit: Option<usize>,
         input_partitions: usize,
         flat_slices: Arc<Vec<FileSlice>>,
@@ -1223,7 +1223,7 @@ impl HudiDataSource {
             input_partitions,
             file_slice_read_concurrency,
             self.schema.clone(),
-            projection.cloned(),
+            projection.map(<[usize]>::to_vec),
             limit,
         )))
     }
@@ -1291,7 +1291,7 @@ impl TableProvider for HudiDataSource {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
@@ -3010,7 +3010,7 @@ mod tests {
                 keys(cached.file_metadata().key_value_metadata()),
                 expected_keys
             );
-            assert!(cached.column_index().is_none() && cached.offset_index().is_none());
+            assert!(cached.page_index().is_none());
             assert_eq!(cached.row_groups(), footer.row_groups());
             assert_eq!(
                 cached.file_metadata().schema_descr(),

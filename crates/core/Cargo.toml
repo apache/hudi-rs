@@ -102,10 +102,13 @@ lance-file = { version = "15.0.0", optional = true }
 # Default features build Lance's own S3/Azure/GCS stores (AWS SDK, OpenDAL,
 # reqsign); hudi-core passes its own `object_store` to Lance, so keep them off.
 lance-io = { version = "15.0.0", default-features = false, optional = true }
-# Lance is built on object_store 0.14 while the workspace is on 0.13; the
-# Lance reader wraps the workspace's store in Lance's `ObjectStore` trait; see
-# `file_group::base_file::lance_object_store`. Drop it once the majors line up.
-object_store-lance = { package = "object_store", version = "0.14.2", default-features = false, optional = true }
+# Lance is built on arrow 59 while the workspace is on 60. These are the arrow
+# crates Lance's API speaks, renamed so the Lance reader can export its batches
+# through the Arrow C data interface and import them as the workspace's arrow;
+# see `file_group::base_file::lance_arrow`. Drop them once a Lance release
+# shares the workspace's arrow major.
+arrow-array-lance = { package = "arrow-array", version = "59.2.0", features = ["ffi"], optional = true }
+arrow-schema-lance = { package = "arrow-schema", version = "59.2.0", features = ["ffi"], optional = true }
 
 # datafusion
 datafusion = { workspace = true, optional = true }
@@ -161,7 +164,9 @@ lance = [
     "dep:lance-encoding",
     "dep:lance-file",
     "dep:lance-io",
-    "dep:object_store-lance",
+    "dep:arrow-array-lance",
+    "dep:arrow-schema-lance",
+    "arrow/ffi",
 ]
 
 datafusion = [
