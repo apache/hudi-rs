@@ -26,6 +26,7 @@ use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use futures::FutureExt;
 
 use crate::config::table::TableTypeValue;
+use crate::error::{CoreError, WriteConflictReason};
 use crate::metadata::commit::HoodieCommitMetadata;
 use crate::metadata::replace_commit::{
     HoodieReplaceCommitMetadata, HoodieRequestedReplaceMetadata,
@@ -36,6 +37,13 @@ use crate::write::{
     AppendHandle, CommitOptions, CreateHandle, MergeHandle, StartCommitOptions, WriteOperationType,
     WriteStatus,
 };
+
+/// Whether `error` is a write conflict for `reason` whose message holds each
+/// of `parts`.
+fn is_conflict(error: &CoreError, reason: WriteConflictReason, parts: &[&str]) -> bool {
+    matches!(error, CoreError::WriteConflict { reason: r, message }
+        if *r == reason && parts.iter().all(|part| message.contains(part)))
+}
 
 fn schema() -> SchemaRef {
     Arc::new(Schema::new(vec![
@@ -780,7 +788,11 @@ async fn test_commit_overlapping_merge_conflicts_stays_inflight() {
                 .await
                 .unwrap_err();
             assert!(
-                error.to_string().contains(refusal.as_str()),
+                is_conflict(
+                    &error,
+                    WriteConflictReason::ConflictingWrite,
+                    &[refusal.as_str()]
+                ),
                 "{ctx}: {error}"
             );
             assert_eq!(
@@ -840,10 +852,15 @@ async fn test_commit_insert_only_lists_partition_once() {
                 .any(|prefix| !prefix.contains(".hoodie") && prefix.ends_with("city=sf"))
         };
         let refused = |error: crate::error::CoreError, file_id: &str| {
-            let error = error.to_string();
             assert!(
-                error.contains(&format!("file group '{file_id}'"))
-                    && error.contains("that this commit creates"),
+                is_conflict(
+                    &error,
+                    WriteConflictReason::ConflictingWrite,
+                    &[
+                        &format!("file group '{file_id}'"),
+                        "that this commit creates"
+                    ]
+                ),
                 "{ctx}: {error}"
             );
         };
@@ -1005,10 +1022,13 @@ async fn test_commit_reuse_of_file_id_archived_since_listing_refused() {
         let error = table
             .commit(&reuse, vec![status], &schema(), &CommitOptions::default())
             .await
-            .unwrap_err()
-            .to_string();
+            .unwrap_err();
         assert!(
-            error.contains("file group 'group-f'") && error.contains("that this commit creates"),
+            is_conflict(
+                &error,
+                WriteConflictReason::ConflictingWrite,
+                &["file group 'group-f'", "that this commit creates"]
+            ),
             "{ctx}: {error}"
         );
         assert_eq!(
@@ -1113,10 +1133,13 @@ async fn test_commit_unreadable_commit_metadata_lists_again() {
         let error = table
             .commit(&reuse, vec![status], &schema(), &CommitOptions::default())
             .await
-            .unwrap_err()
-            .to_string();
+            .unwrap_err();
         assert!(
-            error.contains("which also wrote file group 'group-x'"),
+            is_conflict(
+                &error,
+                WriteConflictReason::ConflictingWrite,
+                &["which also wrote file group 'group-x'"]
+            ),
             "{ctx}: {error}"
         );
     }
@@ -1155,7 +1178,11 @@ async fn test_commit_merge_into_replaced_file_group_conflicts() {
             .await
             .unwrap_err();
         assert!(
-            error.to_string().contains("conflicts with a later commit"),
+            is_conflict(
+                &error,
+                WriteConflictReason::ConflictingWrite,
+                &["conflicts with a later commit"]
+            ),
             "{ctx}: {error}"
         );
         assert_eq!(
@@ -1327,7 +1354,10 @@ async fn test_commit_instant_finished_concurrently_fails() {
         } else {
             "not an inflight commit"
         };
-        assert!(error.to_string().contains(expected_error), "{ctx}: {error}");
+        assert!(
+            is_conflict(&error, WriteConflictReason::InstantLost, &[expected_error]),
+            "{ctx}: {error}"
+        );
         let completed = usize::from(finisher == "commit");
         assert_eq!(
             completed_files(dir.path(), &instant).len(),
@@ -1403,7 +1433,11 @@ async fn test_commit_rollback_started_after_first_check_refused() {
             .unwrap_err();
         assert!(!store.is_armed(), "{ctx}");
         assert!(
-            error.to_string().contains("pending rollback"),
+            is_conflict(
+                &error,
+                WriteConflictReason::InstantLost,
+                &["pending rollback"]
+            ),
             "{ctx}: {error}"
         );
         assert!(!dir.path().join(&staged).exists(), "{ctx}");
@@ -1801,7 +1835,11 @@ async fn test_commit_unknown_instant_fails() {
         .await
         .unwrap_err();
     assert!(
-        error.to_string().contains("not an inflight commit"),
+        is_conflict(
+            &error,
+            WriteConflictReason::InstantLost,
+            &["not an inflight commit"]
+        ),
         "{error}"
     );
 }
@@ -1828,7 +1866,14 @@ async fn test_commit_completed_instant_fails() {
         .commit(&instant, vec![status], &schema(), &CommitOptions::default())
         .await
         .unwrap_err();
-    assert!(error.to_string().contains("already completed"), "{error}");
+    assert!(
+        is_conflict(
+            &error,
+            WriteConflictReason::InstantLost,
+            &["already completed"]
+        ),
+        "{error}"
+    );
     assert_eq!(completed_files(dir.path(), &instant).len(), 1);
 }
 
@@ -2168,7 +2213,10 @@ async fn test_rollback_completed_or_unknown_instant_refused() {
     let completed = commit_base(&mut table).await;
     let completed = super::base_file_instant(&completed).unwrap();
     let error = table.rollback(&completed).await.unwrap_err();
-    assert!(error.to_string().contains("already completed"), "{error}");
+    assert!(
+        matches!(&error, CoreError::Write(message) if message.contains("already completed")),
+        "{error}"
+    );
     assert!(!table.rollback("20991231000000000").await.unwrap());
     assert_eq!(rows(dir.path()).await, expected(&[("a", 1), ("b", 2)]));
 }
@@ -2226,7 +2274,14 @@ async fn test_rollback_pending_rollback_scoped_and_resumed() {
         )
         .await
         .unwrap_err();
-    assert!(error.to_string().contains("pending rollback"), "{error}");
+    assert!(
+        is_conflict(
+            &error,
+            WriteConflictReason::InstantLost,
+            &["pending rollback"]
+        ),
+        "{error}"
+    );
 
     assert!(table.rollback(&other).await.unwrap());
     assert!(!dir.path().join(&other_path).exists());
@@ -2543,12 +2598,16 @@ async fn test_commit_replace_with_concurrent_commit() {
                 "overwrite" => Some("group-1"),
                 _ => None,
             } {
-                let error = committed.unwrap_err().to_string();
+                let error = committed.unwrap_err();
                 assert!(
-                    error.contains(&format!("conflicts with commit {later}"))
-                        && error.contains(&format!(
-                            "wrote file group '{group}' in partition 'city=sf'"
-                        )),
+                    is_conflict(
+                        &error,
+                        WriteConflictReason::ConflictingWrite,
+                        &[
+                            &format!("conflicts with commit {later}"),
+                            &format!("wrote file group '{group}' in partition 'city=sf'"),
+                        ]
+                    ),
                     "{ctx}: {error}"
                 );
                 assert_eq!(table.pending_commits().await.unwrap(), [overwrite.as_str()]);
@@ -2631,13 +2690,18 @@ async fn test_commit_replace_conflicts_with_replacecommit_between_locks() {
         let error = table
             .commit(&overwrite, vec![staged], &schema(), &CommitOptions::new())
             .await
-            .unwrap_err()
-            .to_string();
+            .unwrap_err();
         assert!(!store.is_armed(), "{ctx}");
         let delete = delete_rx.await.unwrap();
         assert!(
-            error.contains(&format!("conflicts with commit {delete}"))
-                && error.contains("replaced file group 'group-0' in partition 'city=sf'"),
+            is_conflict(
+                &error,
+                WriteConflictReason::ConflictingWrite,
+                &[
+                    &format!("conflicts with commit {delete}"),
+                    "replaced file group 'group-0' in partition 'city=sf'",
+                ]
+            ),
             "{ctx}: {error}"
         );
         assert_eq!(table.pending_commits().await.unwrap(), [overwrite.as_str()]);
@@ -3758,7 +3822,11 @@ async fn test_rollback_failed_data_file_delete_resumed() {
             .await
             .unwrap_err();
         assert!(
-            error.to_string().contains("pending rollback"),
+            is_conflict(
+                &error,
+                WriteConflictReason::InstantLost,
+                &["pending rollback"]
+            ),
             "{ctx}: {error}"
         );
         assert!(completed_files(dir.path(), &instant).is_empty(), "{ctx}");
@@ -3904,4 +3972,54 @@ async fn test_handle_marker_put_once_before_file() {
         }
         assert_eq!(puts.len(), 6, "{ctx}: {puts:?}");
     }
+}
+
+/// A commit whose metadata table fencing put lands and then reports the file
+/// already exists, as a retried request can, fails without a write conflict:
+/// the instant is still the caller's, and a recommit completes it.
+#[tokio::test]
+async fn test_commit_metadata_fence_landed_then_already_exists_recommits() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut table = create_table(dir.path(), true).await;
+    commit_base(&mut table).await;
+    let instant = table
+        .start_commit(WriteOperationType::Upsert)
+        .await
+        .unwrap();
+    let statuses = vec![stage(&table, &instant, "nyc", "group-1", &[("c", 3)]).await];
+    let store = FaultyPutStore::new(
+        table.file_system_view.storage.object_store.clone(),
+        PutFault::LandedThenAlreadyExists,
+        |path| {
+            let path = path.as_ref();
+            path.contains(".hoodie/metadata/.hoodie/timeline/")
+                && path.ends_with(".deltacommit.inflight")
+        },
+    );
+    set_store(&mut table, store.clone());
+    let error = table
+        .commit(
+            &instant,
+            statuses.clone(),
+            &schema(),
+            &CommitOptions::default(),
+        )
+        .await
+        .unwrap_err();
+    assert!(!store.is_armed());
+    assert!(
+        matches!(&error, CoreError::Write(message) if message.contains("recommit")),
+        "{error:?}"
+    );
+    assert_eq!(table.pending_commits().await.unwrap(), [instant.as_str()]);
+
+    let mut table = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+    table
+        .recommit(&instant, statuses, &schema(), &CommitOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        rows(dir.path()).await,
+        expected(&[("a", 1), ("b", 2), ("c", 3)])
+    );
 }

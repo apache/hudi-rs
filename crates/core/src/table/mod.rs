@@ -3097,6 +3097,18 @@ impl Table {
     /// into a base file or appends a log, fails while any clustering is
     /// pending.
     ///
+    /// A refusal caused by another writer is a
+    /// [`CoreError::WriteConflict`](crate::error::CoreError::WriteConflict),
+    /// whose reason says whether the instant is still the caller's:
+    /// [`InstantLost`](crate::error::WriteConflictReason::InstantLost) when it
+    /// is not inflight or a pending rollback targets it, so the caller does not
+    /// recommit it, finishes a pending rollback with [`Self::rollback`], and
+    /// writes again under a new instant (an instant the caller completed
+    /// itself is done, and [`Self::recommit`] returns it), and
+    /// [`ConflictingWrite`](crate::error::WriteConflictReason::ConflictingWrite)
+    /// when a file group conflicts with another commit, so the caller rolls the
+    /// instant back and writes again, or gives up.
+    ///
     /// Call it once every handle of the instant has closed. A failure before
     /// the commit is stored keeps the staged files; complete the instant with
     /// [`Self::recommit`]. To abandon an instant, use [`Self::rollback`].

@@ -337,8 +337,16 @@ create, the same file group conflict: the second to commit fails and stays
 inflight, and the caller rolls it back and merges again from the first one's
 output under a newer instant, since an instant may only merge from a base
 file older than itself. Two open instants that append logs to one file group
-do not conflict (step 3). This check is narrower than Java's OCC conflict
-resolution: it compares base files, file IDs and replaced file groups only.
+do not conflict (step 3). A refusal caused by another writer is a
+`CoreError::WriteConflict` whose reason says whether the instant is still the
+caller's, which the timeline cannot tell after a restart: `ConflictingWrite`
+for a file group conflict, where the instant is the caller's to roll back,
+and `InstantLost` when the instant is not inflight or a pending rollback
+targets it, where the caller does not recommit it, finishes a pending
+rollback with `rollback`, and writes again under a new instant; an instant
+the caller completed itself is done, and `recommit` returns it.
+This check is narrower than Java's OCC conflict resolution: it compares base
+files, file IDs and replaced file groups only.
 
 Tables whose metadata table holds `record_index`, `column_stats`, or
 `partition_stats` are refused, since the commit does not derive keys or
