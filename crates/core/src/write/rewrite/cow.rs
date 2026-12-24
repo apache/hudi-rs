@@ -804,16 +804,8 @@ pub(super) async fn abort_requested_instant(
 ) -> Result<()> {
     let storage = table.file_system_view.storage.clone();
     crate::write::markers::delete_marker_dir(storage.as_ref(), instant).await;
-    let dir = timeline_dir(table);
-    let requested = format!("{dir}/{instant}.{}.requested", action.as_ref());
-    let inflight = if action == Action::Commit {
-        format!("{dir}/{instant}.inflight")
-    } else {
-        format!("{dir}/{instant}.{}.inflight", action.as_ref())
-    };
-    storage.delete_file(&requested).await?;
-    storage.delete_file(&inflight).await?;
-    Ok(())
+    crate::write::delete_fencing_files(storage.as_ref(), &timeline_dir(table), instant, action)
+        .await
 }
 
 /// Which result slot worker `matched` counts land in.

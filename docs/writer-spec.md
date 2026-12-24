@@ -384,7 +384,12 @@ mints in between is not seen. Concurrent writers on one table are outside the
 single-writer model (#1294).
 
 Any other writer's eager rollback deletes the staged files of
-every open instant: the Rust write verbs such as `append` roll back every
-pending instant, and so does a Java writer with the EAGER failed-writes
-cleaning policy. Metadata table compaction is skipped while any instant is
+every open instant, which keeps no heartbeat: the Rust write verbs such as
+`append` roll back every pending instant whose heartbeat is missing or
+expired, and a Java writer with the EAGER failed-writes cleaning policy rolls
+back every pending instant. A writer judges a heartbeat by its own
+`hoodie.client.heartbeat.interval_in_ms` and
+`hoodie.client.heartbeat.tolerable.misses`, so every writer of a table must use
+the same values; one with a shorter expiry rolls back a write that is still
+running. Metadata table compaction is skipped while any instant is
 pending, so a caller that always keeps an instant open defers it.

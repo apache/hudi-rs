@@ -907,6 +907,56 @@ pub(crate) async fn ensure_committable(
     checked
 }
 
+/// Checked under the table lock right before a data write stores its
+/// completed instant, for a write verb as for a staged commit: the instant is
+/// still inflight and no pending rollback targets it. Another writer that
+/// judged its heartbeat expired may have rolled it back while it ran. On that
+/// refusal what it wrote to the metadata table is rolled back and
+/// `written_paths` are deleted, since a rollback planned from the markers
+/// before a file was stored does not delete it. A staged commit passes none
+/// and leaves its files to its caller's rollback. An instant another commit
+/// completed meanwhile is refused with its metadata table writes left as they
+/// are. An action that is not a data write of the table, as a compaction
+/// completing as a `commit`, is not checked.
+pub(crate) async fn ensure_not_rolled_back(
+    table: &Table,
+    instant: &str,
+    action: &Action,
+    written_paths: &[String],
+) -> Result<()> {
+    if !is_staged_action(table, action.as_ref()) {
+        return Ok(());
+    }
+    let files = timeline_files(table).await?;
+    let refusal = match commit_state(table, &files, instant) {
+        CommitState::Completed(_) => {
+            return Err(CoreError::instant_lost(format!(
+                "instant {instant} was not committed because another commit completed it"
+            )));
+        }
+        CommitState::Other => "it is no longer inflight, so another writer rolled it back",
+        CommitState::Inflight(..) => {
+            if !super::rollback::pending_rollback_targets(table, timeline_listing(&files))
+                .await?
+                .contains(instant)
+            {
+                return Ok(());
+            }
+            "a pending rollback of another writer targets it"
+        }
+    };
+    let storage = table.file_system_view.storage.as_ref();
+    for path in written_paths {
+        let _ = storage.delete_file(path).await;
+    }
+    if table.is_metadata_table_enabled() {
+        super::rollback::rollback_orphan_mdt_writes(storage, instant).await?;
+    }
+    Err(CoreError::instant_lost(format!(
+        "instant {instant} was not committed because {refusal}"
+    )))
+}
+
 async fn ensure_no_conflict(
     table: &Table,
     timeline: &[FileMetadata],

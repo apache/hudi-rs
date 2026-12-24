@@ -1398,6 +1398,76 @@ async fn test_commit_instant_finished_concurrently_fails() {
     }
 }
 
+/// A commit whose instant another process completes after this commit's
+/// first check, while this commit completes its metadata table delta commit,
+/// is refused right before it stores the completed instant, and leaves the
+/// metadata table writes of the other completion in place.
+#[tokio::test]
+async fn test_commit_completed_meanwhile_keeps_its_metadata_table_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut table = create_table(dir.path(), true).await;
+    let instant = table
+        .start_commit(WriteOperationType::Upsert)
+        .await
+        .unwrap();
+    let statuses = vec![stage(&table, &instant, "sf", "group-0", &[("a", 1)]).await];
+    let kept = Arc::new(std::sync::Mutex::new(None));
+    let (slot, other_dir, other_instant, other_statuses) = (
+        kept.clone(),
+        dir.path().to_path_buf(),
+        instant.clone(),
+        statuses.clone(),
+    );
+    // Spelled as a file URL, the other handle does not share this one's lock.
+    let task = async move {
+        let mut other = Table::new(&format!("file://{}", other_dir.display()))
+            .await
+            .unwrap();
+        other
+            .commit(
+                &other_instant,
+                other_statuses,
+                &schema(),
+                &CommitOptions::default(),
+            )
+            .await
+            .unwrap();
+        *slot.lock().unwrap() = Some(metadata_writes(&other_dir, &other_instant));
+    };
+    let store = BeforeRequestStore::before_put(
+        table.file_system_view.storage.object_store.clone(),
+        |path| {
+            path.as_ref().contains("/metadata/.hoodie/timeline/")
+                && path.as_ref().ends_with(".deltacommit")
+        },
+        task.boxed(),
+    );
+    set_store(&mut table, store.clone());
+    let error = table
+        .commit(&instant, statuses, &schema(), &CommitOptions::default())
+        .await
+        .unwrap_err();
+    assert!(!store.is_armed());
+    let kept = kept.lock().unwrap().take().unwrap();
+    assert!(
+        kept.iter().any(|name| name.ends_with(".deltacommit")),
+        "{kept:?}"
+    );
+    let left = metadata_writes(dir.path(), &instant);
+    let missing: Vec<&String> = kept.iter().filter(|name| !left.contains(name)).collect();
+    assert_eq!(
+        missing,
+        Vec::<&String>::new(),
+        "metadata table writes removed"
+    );
+    assert!(
+        matches!(&error, crate::error::CoreError::WriteConflict { reason: crate::error::WriteConflictReason::InstantLost, message } if message.contains("completed")),
+        "{error}"
+    );
+    assert_eq!(completed_files(dir.path(), &instant).len(), 1);
+    assert_eq!(rows(dir.path()).await, expected(&[("a", 1)]));
+}
+
 /// A rollback of the instant that starts after the commit's first check, and
 /// fails once it has deleted the staged file, leaves the instant inflight: the
 /// commit is refused under the lock rather than completed over the missing
@@ -5194,4 +5264,149 @@ async fn test_commit_metadata_fence_landed_then_already_exists_recommits() {
         rows(dir.path()).await,
         expected(&[("a", 1), ("b", 2), ("c", 3)])
     );
+}
+
+/// A write that finds another writer's instant pending with no heartbeat lists
+/// the timeline again before rolling it back: here the other writer completes
+/// the instant and deletes its heartbeat between the write's first listing
+/// and its heartbeat read. Nothing is rolled back, and the write is refused,
+/// since a commit completed after it listed the timeline.
+#[tokio::test]
+async fn test_write_keeps_a_commit_completed_before_its_heartbeat_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut other = create_table(dir.path(), false).await;
+    commit_base(&mut other).await;
+    let instant = other
+        .start_commit(WriteOperationType::Upsert)
+        .await
+        .unwrap();
+    let status = stage(&other, &instant, "nyc", "group-1", &[("c", 3)]).await;
+    let heartbeat = dir.path().join(".hoodie/.heartbeat").join(&instant);
+    std::fs::create_dir_all(heartbeat.parent().unwrap()).unwrap();
+    std::fs::File::create(&heartbeat).unwrap();
+    let completing = instant.clone();
+    let task = async move {
+        other
+            .commit(
+                &completing,
+                vec![status],
+                &schema(),
+                &CommitOptions::default(),
+            )
+            .await
+            .unwrap();
+        let _ = std::fs::remove_file(&heartbeat);
+    };
+    // Opened as another process opens it, sharing neither the lock nor the
+    // heartbeats of the handle that started the instant.
+    let mut table = Table::new(&format!("file://{}", dir.path().display()))
+        .await
+        .unwrap();
+    let heartbeat_path = format!(".hoodie/.heartbeat/{instant}");
+    let store = BeforeRequestStore::before_head(
+        table.file_system_view.storage.object_store.clone(),
+        move |path| path.as_ref().ends_with(&heartbeat_path),
+        task.boxed(),
+    );
+    set_store(&mut table, store.clone());
+    let error = table.append([batch("la", &[("d", 4)])]).await.unwrap_err();
+    assert!(!store.is_armed());
+    assert!(
+        matches!(&error, crate::error::CoreError::WriteConflict { reason: crate::error::WriteConflictReason::InstantLost, message }
+            if message.contains(&format!("commit {instant} of another writer completed"))),
+        "{error}"
+    );
+    assert_eq!(rollback_plans(dir.path()), 0);
+    assert!(!completed_files(dir.path(), &instant).is_empty());
+    assert_eq!(
+        rows(dir.path()).await,
+        expected(&[("a", 1), ("b", 2), ("c", 3)])
+    );
+}
+
+/// A write verb whose heartbeat another writer judges expired once its data
+/// file is stored, and whose instant that writer's rollback then targets,
+/// failing before it deletes the instant's `.inflight`, is refused with
+/// `WriteConflict` and deletes the data file the rollback, planned from the
+/// markers before it was stored, would leave; the next write resumes the
+/// rollback.
+#[tokio::test]
+async fn test_verb_refused_when_another_writers_rollback_targets_it() {
+    for metadata in [false, true] {
+        let ctx = format!("metadata table enabled: {metadata}");
+        let dir = tempfile::tempdir().unwrap();
+        let uri = format!("file://{}", dir.path().display());
+        let mut table = create_table(dir.path(), metadata).await;
+        commit_base(&mut table).await;
+        let heartbeats = dir.path().join(".hoodie/.heartbeat");
+        let task = async move {
+            // The running write's heartbeat, as old as a stalled writer's.
+            for entry in std::fs::read_dir(&heartbeats).unwrap() {
+                std::fs::File::options()
+                    .write(true)
+                    .open(entry.unwrap().path())
+                    .unwrap()
+                    .set_modified(
+                        std::time::SystemTime::now() - std::time::Duration::from_secs(3600),
+                    )
+                    .unwrap();
+            }
+            let short = [
+                ("hoodie.client.heartbeat.interval_in_ms", "1000"),
+                ("hoodie.client.heartbeat.tolerable.misses", "1"),
+            ];
+            let mut other = Table::new_with_options(&uri, short).await.unwrap();
+            let store = DeleteFails(
+                other.file_system_view.storage.object_store.clone(),
+                |path| {
+                    !path.contains(".hoodie/metadata/")
+                        && path.contains(".hoodie/timeline/")
+                        && path.ends_with(".inflight")
+                },
+            );
+            set_store(&mut other, Arc::new(store));
+            other.append([batch("nyc", &[("x", 9)])]).await.unwrap_err();
+        };
+        let store = BeforeRequestStore::before_put(
+            table.file_system_view.storage.object_store.clone(),
+            |path| {
+                let path = path.as_ref();
+                !path.contains(".hoodie") && path.ends_with(".parquet")
+            },
+            task.boxed(),
+        );
+        set_store(&mut table, store.clone());
+        let error = table.append([batch("la", &[("d", 4)])]).await.unwrap_err();
+        assert!(!store.is_armed(), "{ctx}");
+        assert!(
+            matches!(&error, crate::error::CoreError::WriteConflict { reason: crate::error::WriteConflictReason::InstantLost, message } if message.contains("pending rollback")),
+            "{ctx}: {error}"
+        );
+        let instant = table.pending_commits().await.unwrap().remove(0);
+        let la = dir.path().join("city=la");
+        let left: Vec<_> = std::fs::read_dir(&la)
+            .into_iter()
+            .flatten()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(&instant) && name.ends_with(".parquet"))
+            .collect();
+        assert!(left.is_empty(), "{ctx}: {left:?}");
+        assert!(completed_files(dir.path(), &instant).is_empty(), "{ctx}");
+        if metadata {
+            assert_eq!(completed_metadata_commits(dir.path(), &instant), 0, "{ctx}");
+        }
+
+        let mut next = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+        next.append([batch("la", &[("e", 5)])]).await.unwrap();
+        assert_eq!(rollback_plans(dir.path()), 1, "{ctx}");
+        assert!(
+            !next.pending_commits().await.unwrap().contains(&instant),
+            "{ctx}"
+        );
+        assert_eq!(
+            rows(dir.path()).await,
+            expected(&[("a", 1), ("b", 2), ("e", 5)]),
+            "{ctx}"
+        );
+    }
 }

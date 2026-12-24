@@ -128,13 +128,14 @@ pub enum CoreError {
     Write(String),
 
     /// Another writer's action conflicts with this write, which stops before
-    /// committing: it started the same instant, or a failed write left an
-    /// instant file this write needs; it completed or rolled back the instant
-    /// this write commits, or plans to roll it back; or it merged into or
-    /// retired a file group this write merges into, or created one this write
-    /// also creates. A commit of an instant that is not inflight, as one never
-    /// started or already committed, fails the same way. The caller reads the
-    /// table's current state before writing again.
+    /// committing (Java `HoodieWriteConflictException`): it started the same
+    /// instant, or a failed write left an instant file this write needs; it
+    /// completed or rolled back the instant this write commits, or plans to
+    /// roll it back; or it merged into or retired a file group this write
+    /// merges into, or created one this write also creates. A commit of an
+    /// instant that is not inflight, as one never started or already
+    /// committed, fails the same way. The table supports one writer at a time;
+    /// the caller reads the table's current state before writing again.
     ///
     /// `reason` tells the caller whether the instant is still its own, which
     /// the instant's state on the timeline cannot tell after a restart.
@@ -158,18 +159,22 @@ pub enum CoreError {
 pub enum WriteConflictReason {
     /// The instant is not the caller's: another writer started the same
     /// instant, or a failed write left an instant file at its time; another
-    /// writer completed it or rolled it back; or a pending rollback targets
-    /// it. A commit of an instant that is not inflight, as one never started
-    /// or already committed, has this reason too. The caller does not recommit
-    /// the instant: it finishes a pending rollback with `rollback`, and writes
-    /// again under a new instant. An instant the caller completed itself, whose
-    /// completion request landed but reported a failure, is done, and
+    /// writer completed it or rolled it back; a pending rollback targets it;
+    /// its heartbeat expired, so another writer may roll it back; or the write
+    /// found another writer's live instant, or a completed write its plan did
+    /// not see, as the table takes one writer at a time. A commit of an
+    /// instant that is not inflight, as one never started or already
+    /// committed, has this reason too. The caller does not recommit the
+    /// instant: it finishes a pending rollback with `rollback`, and writes
+    /// again under a new instant. An instant the caller completed itself,
+    /// whose completion request landed but reported a failure, is done, and
     /// `recommit` returns it.
     InstantLost,
     /// The instant is still the caller's and inflight, but another writer's
     /// completed commit conflicts with it: a file group it merges into has a
     /// latest base file other than the one it merged from, or a replacecommit
-    /// retired it; another commit wrote a file group it creates; or a file
+    /// retired it; another commit wrote a file group it creates; a commit
+    /// wrote or replaced a file group this replacecommit replaces; or a file
     /// was merged from a base file a later instant wrote. The caller decides
     /// whether to roll the instant back and write again from the table's
     /// current state.

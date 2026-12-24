@@ -117,8 +117,9 @@ create_exception!(
      \n\
      ``reason`` says whether the write's instant is still the caller's.\n\
      ``\"instant_lost\"``: another writer started, completed or rolled back the instant,\n\
-     or a pending rollback targets it, so do not recommit it: finish a pending rollback\n\
-     with ``rollback`` and write again under a new instant.\n\
+     may roll it back, or is writing to the table, or a pending rollback targets it, so\n\
+     do not recommit it: finish a pending rollback with ``rollback`` and write again\n\
+     under a new instant.\n\
      ``\"conflicting_write\"``: the instant is still the caller's, but another\n\
      writer's commit changed a file group it writes, so roll it back and write again\n\
      against the table's current state, or give up."

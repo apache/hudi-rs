@@ -106,8 +106,9 @@ pub async fn append_batches(
     } else {
         Action::Commit
     };
-    let timeline_dir = timeline_dir(table);
     let storage = table.file_system_view.storage.clone();
+    let fence = crate::write::WriteFence::new(table, false)?;
+    let inflight_bytes = crate::write::inflight_commit_metadata_bytes("INSERT", layout_two)?;
     let lock = crate::write::lock::lock_provider_for(table);
     // Critical section 1: mint the instant and fence it, then work unlocked.
     let cs1 = lock.lock().await?;
@@ -115,16 +116,16 @@ pub async fn append_batches(
         &table.hudi_configs,
     ))
     .await;
-    crate::write::fence_timeline_instant(
-        storage.as_ref(),
-        &timeline_dir,
-        &request_instant,
-        action.clone(),
-        Vec::new(),
-        crate::write::inflight_commit_metadata_bytes("INSERT", layout_two)?,
-    )
-    .await?;
-    drop(cs1);
+    fence
+        .fence(
+            &request_instant,
+            action.clone(),
+            Vec::new(),
+            inflight_bytes,
+            cs1,
+            async { Ok(()) },
+        )
+        .await?;
 
     // Group rows across batches by partition path: per partition, each batch's
     // rows in batch order.
@@ -579,6 +580,7 @@ fn ensure_rows_present(batches: &[RecordBatch]) -> Result<usize> {
 /// `complete_write` with the version 8 path, and a crashed write leaves
 /// nothing on the timeline for a later writer to roll back.
 async fn append_version_6(table: &mut Table, batches: &[RecordBatch]) -> Result<WriteResult> {
+    crate::write::lock::ensure_supported_concurrency(&table.hudi_configs)?;
     ensure_batches_share_schema(batches)?;
     let batches = &match_table_schema(table, batches).await?;
     let schema = batches[0].schema();
