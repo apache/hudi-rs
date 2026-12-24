@@ -496,7 +496,7 @@ jobs:
         with:
           target: ${{ matrix.target }}
           command: build
-          args: --release -m python/Cargo.toml --out dist
+          args: --release --strip -m python/Cargo.toml --out dist
           # Pin the image rather than relying on the default, so this job and the
           # release steps are provably the same environment.
           manylinux: '2014'
@@ -508,6 +508,7 @@ jobs:
       # compile time. Each runner installs the wheel it just built.
       - name: Import the built wheel
         run: |
+          ls -l dist/*.whl
           python -m pip install --upgrade pip
           python -m pip install dist/*.whl
           python -c "import hudi; print(hudi.__file__)"
