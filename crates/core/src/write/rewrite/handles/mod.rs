@@ -47,7 +47,7 @@ use crate::metadata::commit::HoodieWriteStat;
 use crate::metadata::meta_field::MetaField;
 use crate::storage::Storage;
 use crate::table::ReadOptions;
-use crate::write::append::{arrow_schema_to_avro_json, with_meta_columns};
+use crate::write::append::{arrow_schema_to_avro_json, repeated_strings, with_meta_columns};
 use crate::write::file::{base_file_bloom_filter_config, parquet_writer_props};
 use crate::write::markers::{self, Marker, MarkerIoType};
 use crate::write::{ParquetFileWriter, align_batch_to_schema};
@@ -77,6 +77,9 @@ impl WriteStatus {
 struct StagedWrite {
     storage: Arc<Storage>,
     configs: Arc<HudiConfigs>,
+    /// The caller's data schema, which input batches must match.
+    input: SchemaRef,
+    /// `input` as `Table::append` stores it.
     schema: SchemaRef,
     instant: String,
     partition: String,
@@ -174,8 +177,9 @@ impl StagedWrite {
         let has_data = (0..rows).any(|row| !deleted(row));
 
         let mut fields = Vec::with_capacity(self.schema.fields().len() + 1);
+        let mut targets = Vec::with_capacity(fields.capacity());
         let mut arrays = Vec::with_capacity(fields.capacity());
-        for field in self.schema.fields() {
+        for (field, target) in self.input.fields().iter().zip(self.schema.fields()) {
             let name = field.name();
             let array = match batch.column_by_name(name) {
                 Some(array) if array.data_type() == field.data_type() => array.clone(),
@@ -206,15 +210,22 @@ impl StagedWrite {
                     "write batch has a null in required column '{name}'"
                 )));
             }
-            fields.push(if mutations {
-                Arc::new(field.as_ref().clone().with_nullable(true))
-            } else {
-                field.clone()
-            });
+            crate::write::variant::validate(field, &array)?;
+            let nullable = |field: &Arc<Field>| {
+                if mutations {
+                    Arc::new(field.as_ref().clone().with_nullable(true))
+                } else {
+                    field.clone()
+                }
+            };
+            fields.push(nullable(field));
+            targets.push(nullable(target));
             arrays.push(array);
         }
         if mutations && self.schema.column_with_name(DELETE_FIELD).is_none() {
-            fields.push(Arc::new(Field::new(DELETE_FIELD, DataType::Boolean, true)));
+            let delete = Arc::new(Field::new(DELETE_FIELD, DataType::Boolean, true));
+            fields.push(delete.clone());
+            targets.push(delete);
             arrays.push(
                 batch
                     .column_by_name(DELETE_FIELD)
@@ -247,6 +258,7 @@ impl StagedWrite {
             arrays,
             &RecordBatchOptions::new().with_row_count(Some(rows)),
         )?;
+        let data = crate::write::cast_batch_to(&data, &Arc::new(Schema::new(targets)))?;
         let offset = NEXT_SEQUENCE
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |start| {
                 start.checked_add(rows)
@@ -255,7 +267,7 @@ impl StagedWrite {
         with_meta_columns(
             &data,
             Arc::new(keys.clone()),
-            Arc::new(StringArray::from(vec![self.partition.as_str(); rows])),
+            Arc::new(repeated_strings(&self.partition, rows)?),
             &self.instant,
             file_name,
             offset,
@@ -354,7 +366,7 @@ fn invalid_handle() -> CoreError {
 ///
 /// # Example
 /// ```
-/// use hudi_core::write::CreateHandle;
+/// use hudi_core::write::{CreateHandle, make_write_token, new_file_id};
 /// # use std::sync::Arc;
 /// # use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
 /// # use arrow_schema::{DataType, Field, Schema};
@@ -381,8 +393,8 @@ fn invalid_handle() -> CoreError {
 ///     .with_data_schema(schema)
 ///     .with_instant_time(instant)
 ///     .with_partition_path("")
-///     .with_file_id("group-0")
-///     .with_write_token("0-1-0")
+///     .with_file_id(new_file_id())
+///     .with_write_token(make_write_token(0, 1, 0))
 ///     .with_task_partition_id(0)
 ///     .build()?;
 /// handle.create_marker().await?;
@@ -435,6 +447,7 @@ impl CreateHandle {
 
     /// Add rows with precomputed UTF-8 record keys. Delete-marked rows are
     /// counted and skipped.
+    /// Build `_hoodie_record_key` with [`crate::keygen::record_key_column`].
     ///
     /// # Errors
     /// Invalid input or an encoding error invalidates the handle.
@@ -570,6 +583,7 @@ impl MergeHandle {
     }
 
     /// Add a batch of upserts or deletes for this file group.
+    /// Build `_hoodie_record_key` with [`crate::keygen::record_key_column`].
     ///
     /// # Errors
     /// Invalid input invalidates the handle.
@@ -782,6 +796,7 @@ impl AppendHandle {
     }
 
     /// Add a batch of upserts or deletes to this log flush.
+    /// Build `_hoodie_record_key` with [`crate::keygen::record_key_column`].
     ///
     /// # Errors
     /// Invalid input invalidates the handle.

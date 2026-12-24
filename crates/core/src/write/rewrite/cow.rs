@@ -436,7 +436,10 @@ pub(super) fn restamp_file_name(batch: &RecordBatch, out_name: &str) -> Result<R
         return Ok(batch.clone());
     };
     let mut columns = batch.columns().to_vec();
-    columns[index] = std::sync::Arc::new(StringArray::from(vec![out_name; batch.num_rows()]));
+    columns[index] = std::sync::Arc::new(crate::write::append::repeated_strings(
+        out_name,
+        batch.num_rows(),
+    )?);
     RecordBatch::try_new(batch.schema(), columns).map_err(CoreError::ArrowError)
 }
 
@@ -455,7 +458,10 @@ pub(super) fn restamp_matched_rows(
     ) else {
         return Ok(batch.clone());
     };
-    let new_ct: ArrayRef = std::sync::Arc::new(StringArray::from(vec![instant; batch.num_rows()]));
+    let new_ct: ArrayRef = std::sync::Arc::new(crate::write::append::repeated_strings(
+        instant,
+        batch.num_rows(),
+    )?);
     let new_sq: ArrayRef = std::sync::Arc::new(crate::write::append::commit_seqnos(
         instant,
         0,

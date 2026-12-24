@@ -46,11 +46,13 @@ design as implemented in `crates/core/src/write/`.
   locking.
 - Merge-on-read compaction (experimental), on demand or triggered after delta
   commits, and inline compaction of the metadata table (§5.1).
+- DataFusion `INSERT INTO` and `INSERT OVERWRITE` through the `hudi-datafusion`
+  table provider, which run `append` and `overwrite`.
 
 **Not yet implemented**
 
-- Write bindings for C++ / DataFusion (the read path covers those; Python has the
-  full write API).
+- Write bindings for C++ (the read path covers it; Python has the full write
+  API).
 - Clustering and cleaning as *drivers* (hudi-rs interoperates with Spark-run
   clustering and cleaning, but does not schedule or execute them natively);
   log compaction; compaction strategies other than "every file slice with log

@@ -180,6 +180,55 @@ async fn test_create_stages_only_the_marked_file_and_never_overwrites() -> Resul
 }
 
 #[tokio::test]
+async fn test_create_writes_meta_columns_as_utf8_with_per_file_values() -> Result<()> {
+    let store = Arc::new(InMemory::new());
+    let mut handle = create(&store, FIRST).build()?;
+    let path = handle.path().to_owned();
+    handle
+        .write(&batch(
+            &["a", "b"],
+            &[Some(1), Some(2)],
+            &[Some(1), Some(2)],
+            &[false, false],
+        ))
+        .await?;
+    handle
+        .write(&batch(&["c"], &[Some(3)], &[Some(3)], &[false]))
+        .await?;
+    handle.close().await?;
+
+    let saved = read_base(&store, &path).await?;
+    let meta: Vec<Field> = saved.schema().fields()[..5]
+        .iter()
+        .map(|field| field.as_ref().clone())
+        .collect();
+    let expected: Vec<Field> = MetaField::field_names()
+        .into_iter()
+        .map(|name| Field::new(name, DataType::Utf8, false))
+        .collect();
+    assert_eq!(meta, expected);
+    let values = |name| -> Result<Vec<String>> {
+        Ok(string_column(&saved, name)?
+            .iter()
+            .map(|value| value.unwrap_or_default().to_owned())
+            .collect())
+    };
+    let file_name = path.rsplit('/').next().unwrap_or_default();
+    assert_eq!(values("_hoodie_commit_time")?, [FIRST; 3]);
+    assert_eq!(values("_hoodie_partition_path")?, ["p=1"; 3]);
+    assert_eq!(values("_hoodie_file_name")?, [file_name; 3]);
+    assert_eq!(values("_hoodie_record_key")?, ["a", "b", "c"]);
+    let seqnos: Vec<usize> = values("_hoodie_commit_seqno")?
+        .iter()
+        .map(|seqno| seqno.strip_prefix(&format!("{FIRST}_5_"))?.parse().ok())
+        .collect::<Option<_>>()
+        .expect("sequence numbers carry the instant and task partition");
+    assert_eq!(seqnos[1], seqnos[0] + 1);
+    assert!(seqnos[2] > seqnos[1]);
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_create_counts_and_skips_deletes_for_new_groups() -> Result<()> {
     let store = Arc::new(InMemory::new());
     let key_only = batch(&["key-only"], &[None], &[None], &[true]).project(&[0, 3])?;
@@ -986,5 +1035,565 @@ async fn test_append_without_precombine_commits_and_reads_back() -> Result<()> {
             "event time: {event_time}, precombine: {precombine}"
         );
     }
+    Ok(())
+}
+
+type MapRow = (
+    &'static str,
+    Option<Vec<(&'static str, Option<&'static str>)>>,
+);
+
+/// `id`, an `attrs` map with the field names `MapBuilder` gives it, and `v`.
+fn map_rows(rows: &[MapRow], v: i64, with_key: bool) -> RecordBatch {
+    use arrow_array::builder::{MapBuilder, StringBuilder};
+    let mut attrs = MapBuilder::new(None, StringBuilder::new(), StringBuilder::new());
+    for (_, entries) in rows {
+        for (k, v) in entries.iter().flatten() {
+            attrs.keys().append_value(k);
+            attrs.values().append_option(*v);
+        }
+        attrs.append(entries.is_some()).unwrap();
+    }
+    let ids: ArrayRef = Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.0)));
+    let mut columns = vec![
+        ("id", ids.clone()),
+        ("attrs", Arc::new(attrs.finish()) as ArrayRef),
+        (
+            "v",
+            Arc::new(Int64Array::from(vec![v; rows.len()])) as ArrayRef,
+        ),
+    ];
+    if with_key {
+        columns.insert(0, ("_hoodie_record_key", ids));
+    }
+    RecordBatch::try_from_iter_with_nullable(
+        columns
+            .into_iter()
+            .map(|(name, array)| (name, array, name == "attrs")),
+    )
+    .unwrap()
+}
+
+/// A COW table holding `rows` written by `Table::append`, and that file's path.
+async fn appended_map_table(dir: &tempfile::TempDir, rows: &[MapRow]) -> Result<(Table, String)> {
+    let mut table = Table::create(dir.path().to_str().unwrap())
+        .with_table_name("maps")
+        .with_record_key_fields(["id"])
+        .with_ordering_fields(["v"])
+        .create()
+        .await?;
+    table.append([map_rows(rows, 1, false)]).await?;
+    let mut files = std::fs::read_dir(dir.path())?
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.ends_with(".parquet"));
+    let file = files.next().unwrap();
+    assert!(files.next().is_none());
+    Ok((table, file))
+}
+
+fn map_handle<H>(table: &Table, builder: WriteHandleBuilder<H>) -> WriteHandleBuilder<H> {
+    builder
+        .with_resolved_options(table.hudi_configs.as_options())
+        .with_data_schema(map_rows(&[], 1, false).schema())
+        .with_instant_time("29991231000000000")
+        .with_partition_path("")
+        .with_write_token("0-1-0")
+        .with_task_partition_id(0)
+}
+
+fn file_fields(dir: &tempfile::TempDir, file: &str) -> arrow_schema::Fields {
+    let file = std::fs::File::open(dir.path().join(file)).unwrap();
+    let builder = ParquetRecordBatchReaderBuilder::try_new(file).unwrap();
+    builder.schema().fields().clone()
+}
+
+type MapEntries = Vec<(String, Option<Vec<String>>)>;
+
+/// `(id, attrs)` of every row, read with the table's commit schema.
+async fn read_map_rows(table: &Table, file: &str) -> Result<MapEntries> {
+    let reader = table
+        .create_file_group_reader_with_options(None, Vec::<(String, String)>::new())
+        .await?;
+    let rows = reader
+        .read_file_slice_from_paths(file, Vec::<String>::new(), &ReadOptions::new())
+        .await?;
+    map_entries(&rows)
+}
+
+/// `(id, attrs)` of every row, sorted by id.
+fn map_entries(rows: &RecordBatch) -> Result<MapEntries> {
+    let ids = string_column(rows, "id")?;
+    let attrs = rows
+        .column_by_name("attrs")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<arrow_array::MapArray>()
+        .unwrap();
+    let mut out: Vec<_> = (0..rows.num_rows())
+        .map(|i| {
+            let entries = attrs.is_valid(i).then(|| {
+                let entry = attrs.value(i);
+                let keys = entry.column(0).as_any().downcast_ref::<StringArray>();
+                let values = entry.column(1).as_any().downcast_ref::<StringArray>();
+                let (keys, values) = (keys.unwrap(), values.unwrap());
+                (0..entry.len())
+                    .map(|j| format!("{}={}", keys.value(j), values.value(j)))
+                    .collect()
+            });
+            (ids.value(i).to_owned(), entries)
+        })
+        .collect();
+    out.sort();
+    Ok(out)
+}
+
+#[tokio::test]
+async fn test_create_handle_stores_map_columns_as_append_does() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (table, appended) =
+        appended_map_table(&dir, &[("a", Some(vec![("k", Some("v"))]))]).await?;
+    let mut handle = map_handle(&table, CreateHandle::builder(table.base_url()))
+        .with_file_id("created-0")
+        .build()?;
+    let path = handle.path().to_owned();
+    let rows: [MapRow; 3] = [
+        ("b", None),
+        ("c", Some(vec![])),
+        ("d", Some(vec![("k1", Some("x")), ("k2", Some("y"))])),
+    ];
+    handle.write(&map_rows(&rows, 1, true)).await?;
+    handle.close().await?;
+
+    let expected = |pairs: &[&str]| Some(pairs.iter().map(|p| p.to_string()).collect());
+    assert_eq!(
+        read_map_rows(&table, &path).await?,
+        [
+            ("b".into(), None),
+            ("c".into(), expected(&[])),
+            ("d".into(), expected(&["k1=x", "k2=y"])),
+        ]
+    );
+    assert_eq!(file_fields(&dir, &path), file_fields(&dir, &appended));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_merge_handle_rewrites_map_columns_as_append_stores_them() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (table, appended) =
+        appended_map_table(&dir, &[("a", Some(vec![("k", Some("v"))])), ("b", None)]).await?;
+    let file_id = appended.split('_').next().unwrap().to_owned();
+    let mut handle = map_handle(&table, MergeHandle::builder(table.base_url()))
+        .with_file_id(file_id)
+        .with_file_slice(Some(&appended), &[])
+        .build()?;
+    let path = handle.path().to_owned();
+    let rows: [MapRow; 2] = [("b", Some(vec![("k2", Some("y"))])), ("c", Some(vec![]))];
+    handle.write(&map_rows(&rows, 1, true)).await?;
+    handle.close().await?.unwrap();
+
+    assert_eq!(file_fields(&dir, &path), file_fields(&dir, &appended));
+    let expected = |pairs: &[&str]| Some(pairs.iter().map(|p| p.to_string()).collect());
+    assert_eq!(
+        read_map_rows(&table, &path).await?,
+        [
+            ("a".into(), expected(&["k=v"])),
+            ("b".into(), expected(&["k2=y"])),
+            ("c".into(), expected(&[])),
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_handles_reject_sorted_maps_as_append_does() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut table, _) = appended_map_table(&dir, &[("a", None)]).await?;
+    let rows = map_rows(&[("b", Some(vec![("k", Some("v"))]))], 1, true);
+    let sorted = |batch: &RecordBatch| -> RecordBatch {
+        let schema = batch.schema();
+        let (index, field) = schema.column_with_name("attrs").unwrap();
+        let DataType::Map(entries, false) = field.data_type() else {
+            unreachable!()
+        };
+        let data_type = DataType::Map(entries.clone(), true);
+        let data = batch
+            .column(index)
+            .to_data()
+            .into_builder()
+            .data_type(data_type.clone());
+        let mut columns = batch.columns().to_vec();
+        columns[index] = arrow_array::make_array(data.build().unwrap());
+        let mut fields = schema.fields().to_vec();
+        fields[index] = Arc::new(field.clone().with_data_type(data_type));
+        RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap()
+    };
+    let appended = table
+        .append([sorted(&rows).project(&[1, 2, 3])?])
+        .await
+        .unwrap_err();
+    let built = map_handle(&table, CreateHandle::builder(table.base_url()))
+        .with_data_schema(sorted(&rows).project(&[1, 2, 3])?.schema())
+        .with_file_id("created-0")
+        .build()
+        .err()
+        .expect("a sorted map cannot be stored, so build must refuse it");
+    let shape = |error: &CoreError| {
+        let message = error.to_string();
+        message.split_once(" for writing: ").unwrap().0.to_owned()
+    };
+    assert_eq!(shape(&built), shape(&appended));
+    assert!(shape(&built).contains("cannot convert column 'attrs'"));
+    Ok(())
+}
+
+/// [`schema`] with `field` appended.
+fn schema_with(field: Field) -> SchemaRef {
+    let mut fields = schema().fields().to_vec();
+    fields.push(Arc::new(field));
+    Arc::new(Schema::new(fields))
+}
+
+fn variant_field(name: &str) -> Field {
+    let bytes = |name| Field::new(name, DataType::Binary, false);
+    Field::new(
+        name,
+        DataType::Struct(vec![bytes("metadata"), bytes("value")].into()),
+        false,
+    )
+    .with_extension_type(parquet::variant::VariantType)
+}
+
+fn string_map(key: DataType, sorted: bool) -> DataType {
+    let entries = Field::new(
+        "entries",
+        DataType::Struct(
+            vec![
+                Field::new("keys", key, false),
+                Field::new("values", DataType::Utf8, true),
+            ]
+            .into(),
+        ),
+        false,
+    );
+    DataType::Map(Arc::new(entries), sorted)
+}
+
+/// Each schema `build()` refuses, with the cause its error names; `None` is a type the
+/// commit schema has no Avro mapping for.
+#[test]
+fn test_build_refuses_schemas_a_table_cannot_store() {
+    use arrow_schema::TimeUnit;
+    let column = |data_type| Field::new("c", data_type, true);
+    let cases = [
+        (
+            "8",
+            variant_field("c"),
+            Some("Variant writes require table version 9"),
+        ),
+        ("9", column(DataType::Utf8View), None),
+        ("9", column(DataType::UInt8), None),
+        ("9", column(DataType::UInt16), None),
+        ("9", column(DataType::UInt32), None),
+        ("9", column(DataType::UInt64), None),
+        ("9", column(DataType::Time32(TimeUnit::Millisecond)), None),
+        ("9", column(DataType::Time64(TimeUnit::Microsecond)), None),
+        ("9", column(DataType::Date64), None),
+        (
+            "9",
+            column(DataType::Timestamp(TimeUnit::Second, None)),
+            Some("does not support Arrow timestamp unit Second"),
+        ),
+        (
+            "9",
+            column(DataType::Timestamp(
+                TimeUnit::Nanosecond,
+                Some("UTC".into()),
+            )),
+            Some("does not support Arrow timestamp unit Nanosecond"),
+        ),
+        (
+            "9",
+            Field::new_dictionary("c", DataType::Int32, DataType::Utf8, true),
+            None,
+        ),
+        (
+            "9",
+            column(string_map(DataType::Int32, false)),
+            Some("cannot map Arrow map key type Int32 to Avro"),
+        ),
+        (
+            "9",
+            column(string_map(DataType::Utf8, true)),
+            Some("no cast exists"),
+        ),
+    ];
+    let store = Arc::new(InMemory::new());
+    let mut wrong = Vec::new();
+    for (version, field, cause) in cases {
+        let data_type = field.data_type().clone();
+        let cause = cause.map_or_else(
+            || format!("cannot map Arrow type {data_type:?} to Avro"),
+            str::to_owned,
+        );
+        let error = create(&store, FIRST)
+            .with_resolved_options(
+                OPTIONS
+                    .into_iter()
+                    .chain([("hoodie.table.version", version)]),
+            )
+            .with_data_schema(schema_with(field))
+            .build()
+            .err();
+        if !error
+            .as_ref()
+            .is_some_and(|e| e.to_string().contains(&cause))
+        {
+            wrong.push(format!("{data_type}: expected '{cause}', got {error:?}"));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "build must refuse each schema: {wrong:#?}"
+    );
+}
+
+#[tokio::test]
+async fn test_handle_rejects_invalid_variant_and_stages_nothing() -> Result<()> {
+    use arrow_array::{BinaryArray, MapArray, StructArray};
+    let variant = |metadata: &'static [u8], value: &'static [u8]| -> ArrayRef {
+        let DataType::Struct(fields) = variant_field("v").data_type().clone() else {
+            unreachable!()
+        };
+        Arc::new(StructArray::new(
+            fields,
+            vec![
+                Arc::new(BinaryArray::from_vec(vec![metadata])),
+                Arc::new(BinaryArray::from_vec(vec![value])),
+            ],
+            None,
+        ))
+    };
+    let in_map = |values: ArrayRef| -> (Field, ArrayRef) {
+        let entries = StructArray::from(vec![
+            (
+                Arc::new(Field::new("keys", DataType::Utf8, false)),
+                Arc::new(StringArray::from(vec!["k"])) as ArrayRef,
+            ),
+            (Arc::new(variant_field("values")), values),
+        ]);
+        let entries_field = Arc::new(Field::new("entries", entries.data_type().clone(), false));
+        let map = MapArray::try_new(
+            entries_field,
+            arrow_buffer::OffsetBuffer::new(vec![0, 1].into()),
+            entries,
+            None,
+            false,
+        )
+        .unwrap();
+        (
+            Field::new("v", map.data_type().clone(), false),
+            Arc::new(map),
+        )
+    };
+    // A valid null Variant over an empty dictionary, and the bytes append's Variant tests reject.
+    let valid = variant(&[1, 0, 0], &[0]);
+    let invalid = variant(&[255, 255], &[0]);
+    let cases = [
+        (
+            (variant_field("v"), valid.clone()),
+            (variant_field("v"), invalid.clone()),
+        ),
+        (in_map(valid), in_map(invalid)),
+    ];
+    for ((field, good), (_, bad)) in cases {
+        let store = Arc::new(InMemory::new());
+        let data_type = field.data_type().clone();
+        let schema = schema_with(field);
+        let mut handle = create(&store, FIRST)
+            .with_data_schema(schema.clone())
+            .build()?;
+        let rows = |column: ArrayRef| {
+            let mut columns = batch(&["a"], &[Some(10)], &[Some(5)], &[false])
+                .project(&[0, 1, 2])?
+                .columns()
+                .to_vec();
+            columns.push(column);
+            let key = Field::new("_hoodie_record_key", DataType::Utf8, false);
+            let fields = [Arc::new(key)]
+                .into_iter()
+                .chain(schema.fields().iter().cloned());
+            RecordBatch::try_new(Arc::new(Schema::new(fields.collect::<Vec<_>>())), columns)
+        };
+        handle.write(&rows(good)?).await?;
+        let error = handle.write(&rows(bad)?).await.unwrap_err();
+        assert!(
+            error.to_string().contains("invalid Variant"),
+            "{data_type}: {error}"
+        );
+        assert!(handle.close().await.is_err(), "{data_type}");
+        let staged: Vec<_> = futures::TryStreamExt::try_collect(object_store::ObjectStore::list(
+            store.as_ref(),
+            None,
+        ))
+        .await
+        .map_err(crate::storage::error::StorageError::from)?;
+        assert!(staged.is_empty(), "{data_type}: {staged:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_append_handle_logs_map_columns_as_append_stores_them() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut table = Table::create(dir.path().to_str().unwrap())
+        .with_table_name("maps")
+        .with_table_type(crate::config::table::TableTypeValue::MergeOnRead)
+        .with_record_key_fields(["id"])
+        .with_ordering_fields(["v"])
+        .create()
+        .await?;
+    table.append([map_rows(&[("z", None)], 1, false)]).await?;
+    let mut base = map_handle(&table, CreateHandle::builder(table.base_url()))
+        .with_file_id("group-0")
+        .build()?;
+    let base_path = base.path().to_owned();
+    let first: [MapRow; 2] = [("a", Some(vec![("k", Some("v"))])), ("b", None)];
+    base.write(&map_rows(&first, 1, true)).await?;
+    base.close().await?;
+
+    let mut log = map_handle(&table, AppendHandle::builder(table.base_url()))
+        .with_file_id("group-0")
+        .with_instant_time("29991231000000001")
+        .with_log_version(1)
+        .with_file_slice(Some(&base_path), &[])
+        .build()?;
+    let log_path = log.path().to_owned();
+    let second: [MapRow; 2] = [("b", Some(vec![("k2", Some("y"))])), ("c", Some(vec![]))];
+    log.write(&map_rows(&second, 2, true)).await?;
+    log.close().await?;
+
+    let reader = FileGroupReader::builder(table.base_url().to_string())
+        .with_resolved_options(table.hudi_configs.as_options())
+        .with_data_schema(Arc::new(table.get_schema_with_meta_fields().await?))
+        .build()?;
+    let rows = reader
+        .read_file_slice_from_paths(&base_path, [&log_path], &ReadOptions::new())
+        .await?;
+    let expected = |pairs: &[&str]| Some(pairs.iter().map(|p| p.to_string()).collect());
+    assert_eq!(
+        map_entries(&rows)?,
+        [
+            ("a".into(), expected(&["k=v"])),
+            ("b".into(), expected(&["k2=y"])),
+            ("c".into(), expected(&[])),
+        ]
+    );
+    let storage = Storage::new(Arc::default(), table.hudi_configs.clone())?;
+    let mut log = LogFileReader::new(table.hudi_configs.clone(), storage, &log_path).await?;
+    let blocks = log
+        .read_all_blocks(&InstantRange::up_to("30001231000000000", "UTC"))
+        .await?;
+    let LogBlockContent::Records(data) = &blocks[0].content else {
+        panic!("expected Parquet records");
+    };
+    let stored = table.get_schema().await?;
+    assert_eq!(
+        data.data_batches[0].schema().field_with_name("attrs")?,
+        stored.field_with_name("attrs")?
+    );
+    Ok(())
+}
+
+/// `id`, a `counts` map whose Int64 values are required, and `v`.
+fn required_value_map_rows(ids: &[&str], with_key: bool) -> RecordBatch {
+    use arrow_array::builder::{Int64Builder, MapBuilder, StringBuilder};
+    let mut counts = MapBuilder::new(None, StringBuilder::new(), Int64Builder::new())
+        .with_values_field(Field::new("values", DataType::Int64, false));
+    for _ in ids {
+        counts.keys().append_value("k");
+        counts.values().append_value(1);
+        counts.append(true).unwrap();
+    }
+    let ids: ArrayRef = Arc::new(StringArray::from_iter_values(ids.iter().copied()));
+    let v: ArrayRef = Arc::new(Int64Array::from(vec![1; ids.len()]));
+    let mut columns = vec![
+        ("id", ids.clone()),
+        ("counts", Arc::new(counts.finish()) as ArrayRef),
+        ("v", v),
+    ];
+    if with_key {
+        columns.insert(0, ("_hoodie_record_key", ids));
+    }
+    RecordBatch::try_from_iter_with_nullable(
+        columns
+            .into_iter()
+            .map(|(name, array)| (name, array, name == "counts")),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn test_handles_keep_required_map_values_required() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut table = Table::create(dir.path().to_str().unwrap())
+        .with_table_name("maps")
+        .with_table_type(crate::config::table::TableTypeValue::MergeOnRead)
+        .with_record_key_fields(["id"])
+        .with_ordering_fields(["v"])
+        .create()
+        .await?;
+    table
+        .append([required_value_map_rows(&["z"], false)])
+        .await?;
+    let required_values = serde_json::json!({"type": "map", "values": "long"});
+    let counts_type = |avro: &str| {
+        let avro: serde_json::Value = serde_json::from_str(avro).unwrap();
+        let fields = avro["fields"].as_array().unwrap().clone();
+        let counts = fields.into_iter().find(|f| f["name"] == "counts").unwrap();
+        counts["type"][1].clone()
+    };
+    assert_eq!(
+        counts_type(&table.get_schema_in_avro_str().await?),
+        required_values
+    );
+
+    let schema = required_value_map_rows(&[], false).schema();
+    let mut base = map_handle(&table, CreateHandle::builder(table.base_url()))
+        .with_data_schema(schema.clone())
+        .with_file_id("group-0")
+        .build()?;
+    let base_path = base.path().to_owned();
+    base.write(&required_value_map_rows(&["a"], true)).await?;
+    base.close().await?;
+    let file = file_fields(&dir, &base_path);
+    let DataType::Map(entries, _) = file.find("counts").unwrap().1.data_type() else {
+        panic!("counts must be a map");
+    };
+    let DataType::Struct(kv) = entries.data_type() else {
+        panic!("map entries must be a struct");
+    };
+    assert!(
+        !kv[1].is_nullable(),
+        "the base file keeps the value required"
+    );
+
+    let mut log = map_handle(&table, AppendHandle::builder(table.base_url()))
+        .with_data_schema(schema)
+        .with_file_id("group-0")
+        .with_instant_time("29991231000000001")
+        .with_log_version(1)
+        .with_file_slice(Some(&base_path), &[])
+        .build()?;
+    let log_path = log.path().to_owned();
+    log.write(&required_value_map_rows(&["b"], true)).await?;
+    log.close().await?;
+    let storage = Storage::new(Arc::default(), table.hudi_configs.clone())?;
+    let mut log = LogFileReader::new(table.hudi_configs.clone(), storage, &log_path).await?;
+    let blocks = log
+        .read_all_blocks(&InstantRange::up_to("30001231000000000", "UTC"))
+        .await?;
+    let header = &blocks[0].header[&crate::file_group::log_file::BlockMetadataKey::Schema];
+    assert_eq!(counts_type(header), required_values);
     Ok(())
 }
