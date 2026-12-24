@@ -84,6 +84,20 @@ fn batch(city: &str, rows: &[(&str, i64)]) -> RecordBatch {
     .unwrap()
 }
 
+fn delete_batch(keys: &[&str]) -> RecordBatch {
+    RecordBatch::try_from_iter([
+        (
+            "_hoodie_record_key",
+            Arc::new(StringArray::from(keys.to_vec())) as ArrayRef,
+        ),
+        (
+            "_hoodie_is_deleted",
+            Arc::new(BooleanArray::from(vec![true; keys.len()])),
+        ),
+    ])
+    .unwrap()
+}
+
 /// The partition of `city`'s rows, or the unpartitioned table's for `""`.
 fn partition(city: &str) -> String {
     if city.is_empty() {
@@ -156,6 +170,21 @@ fn merge_handle(table: &Table, instant: &str, city: &str, base: &str, token: &st
         .with_write_token(token)
         .with_task_partition_id(0)
         .with_file_slice(Some(base), &[])
+        .build()
+        .unwrap()
+}
+
+/// A merge handle for the first flush into a group with no base file.
+fn empty_group_handle(table: &Table, instant: &str, city: &str, file_id: &str) -> MergeHandle {
+    MergeHandle::builder(table.base_url().as_str())
+        .with_resolved_options(table.hudi_options())
+        .with_data_schema(schema())
+        .with_instant_time(instant)
+        .with_partition_path(format!("city={city}"))
+        .with_file_id(file_id)
+        .with_write_token("0-1-0")
+        .with_task_partition_id(0)
+        .with_empty_file_group()
         .build()
         .unwrap()
 }
@@ -492,6 +521,125 @@ async fn test_commit_two_merge_flushes_keeps_last_file() {
         assert_eq!(
             stats[0].prev_commit.as_deref(),
             Some(instant.as_str()),
+            "{ctx}"
+        );
+    }
+}
+
+/// Flushes into a file group with no base file, beside a merge of a committed
+/// group in the partition, commit or recommit as one stat that creates the
+/// group: the last flush's file, no `prevBaseFile`, and the flushes' summed
+/// counts, while the superseded file is deleted. An earlier flush that ends
+/// with every key deleted leaves only its marker, and the next one reuses it.
+#[tokio::test]
+async fn test_commit_empty_group_flushes_keeps_last_file() {
+    for (metadata, recommit) in [(false, false), (true, false), (false, true), (true, true)] {
+        let ctx = format!("metadata table enabled: {metadata}, recommit: {recommit}");
+        let dir = tempfile::tempdir().unwrap();
+        let mut table = create_table(dir.path(), metadata).await;
+        let base = commit_base(&mut table).await;
+        let instant = table
+            .start_commit(WriteOperationType::Upsert)
+            .await
+            .unwrap();
+        let rewrite = merge(&table, &instant, "sf", &base, &[("a", 10)]).await;
+        let mut deletes = empty_group_handle(&table, &instant, "sf", "group-1");
+        deletes.create_marker().await.unwrap();
+        deletes.write(&delete_batch(&["x"])).await.unwrap();
+        assert!(deletes.close().await.unwrap().is_none(), "{ctx}");
+        let mut handle = empty_group_handle(&table, &instant, "sf", "group-1");
+        handle
+            .write(&batch("sf", &[("w", 1), ("w", 2), ("x", 1), ("y", 3)]))
+            .await
+            .unwrap();
+        let first = handle.close().await.unwrap().unwrap();
+        let first_path = path(&first);
+        assert_eq!(first.stat().prev_commit.as_deref(), Some("null"), "{ctx}");
+        let mut handle = merge_handle(&table, &instant, "sf", &first_path, "0-1-0");
+        handle
+            .write(&batch("sf", &[("y", 30), ("z", 4)]))
+            .await
+            .unwrap();
+        handle.write(&delete_batch(&["x"])).await.unwrap();
+        let second = handle.close().await.unwrap().unwrap();
+        let second_path = path(&second);
+
+        let statuses = vec![rewrite, first, second];
+        let options = CommitOptions::default();
+        let result = if recommit {
+            table
+                .recommit(&instant, statuses, &schema(), &options)
+                .await
+        } else {
+            table.commit(&instant, statuses, &schema(), &options).await
+        }
+        .unwrap();
+        assert_eq!(
+            (result.num_inserts, result.num_updates, result.num_deletes),
+            (4, 2, 1),
+            "{ctx}"
+        );
+        assert_eq!(
+            rows(dir.path()).await,
+            expected(&[("a", 10), ("b", 2), ("w", 2), ("y", 30), ("z", 4)]),
+            "{ctx}"
+        );
+        assert!(!dir.path().join(&first_path).exists(), "{ctx}");
+        assert!(markers(&table, &instant).await.is_empty(), "{ctx}");
+        let metadata = commit_metadata(dir.path(), &instant);
+        let stats: Vec<_> = metadata
+            .iter_write_stats()
+            .map(|(_, stat)| stat)
+            .filter(|stat| stat.file_id.as_deref() == Some("group-1"))
+            .collect();
+        assert_eq!(stats.len(), 1, "{ctx}");
+        assert_eq!(
+            stats[0].path.as_deref(),
+            Some(second_path.as_str()),
+            "{ctx}"
+        );
+        assert_eq!(stats[0].prev_base_file, None, "{ctx}");
+        assert_eq!(
+            stats[0].prev_commit.as_deref(),
+            Some(instant.as_str()),
+            "{ctx}"
+        );
+    }
+}
+
+/// An empty-group flush into a group that has a committed base file would hide
+/// that file's rows, so its commit is refused, with or without a merge of
+/// another group in the partition, and the instant stays inflight.
+#[tokio::test]
+async fn test_commit_empty_group_over_committed_group_conflicts() {
+    for with_merge in [false, true] {
+        let ctx = format!("merge in the partition: {with_merge}");
+        let dir = tempfile::tempdir().unwrap();
+        let mut table = create_table(dir.path(), true).await;
+        let base = commit_base(&mut table).await;
+        commit_file(&mut table, "sf", "group-1", &[("x", 1)]).await;
+        let instant = table
+            .start_commit(WriteOperationType::Upsert)
+            .await
+            .unwrap();
+        let mut handle = empty_group_handle(&table, &instant, "sf", "group-1");
+        handle.write(&batch("sf", &[("y", 2)])).await.unwrap();
+        let mut statuses = vec![handle.close().await.unwrap().unwrap()];
+        if with_merge {
+            statuses.push(merge(&table, &instant, "sf", &base, &[("a", 10)]).await);
+        }
+
+        let error = table
+            .commit(&instant, statuses, &schema(), &CommitOptions::default())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("conflicts with"), "{ctx}: {error}");
+        assert!(error.contains("group-1"), "{ctx}: {error}");
+        assert_eq!(table.pending_commits().await.unwrap(), [instant], "{ctx}");
+        assert_eq!(
+            rows(dir.path()).await,
+            expected(&[("a", 1), ("b", 2), ("x", 1)]),
             "{ctx}"
         );
     }
@@ -3652,11 +3800,15 @@ async fn test_rollback_deletes_file_closed_without_create_marker() {
         let mut handle = create_handle(&table, &instant, "sf", "group-x");
         handle.write(&batch("sf", &[("x", 1)])).await.unwrap();
         let staged = path(&handle.close().await.unwrap());
+        let mut handle = empty_group_handle(&table, &instant, "sf", "group-z");
+        handle.write(&batch("sf", &[("z", 3)])).await.unwrap();
+        let merged = path(&handle.close().await.unwrap().unwrap());
 
         assert!(table.rollback(&instant).await.unwrap(), "{ctx}");
         commit_file(&mut table, "sf", "group-y", &[("y", 2)]).await;
         assert_eq!(rows(dir.path()).await, expected(&[("y", 2)]), "{ctx}");
         assert!(!dir.path().join(&staged).exists(), "{ctx}");
+        assert!(!dir.path().join(&merged).exists(), "{ctx}");
     }
 }
 
@@ -3700,7 +3852,8 @@ async fn test_commit_deletes_superseded_flush_closed_without_create_marker() {
 
 /// Each handle stores its marker with one PUT, before the PUT of its file,
 /// whether or not `create_marker` was awaited first: CREATE for a create
-/// handle, MERGE for a merge handle.
+/// handle and for a merge handle of an empty file group, MERGE for a merge
+/// handle that rewrites a base file.
 #[tokio::test]
 async fn test_handle_marker_put_once_before_file() {
     use crate::storage::recording::{RequestKind, record_all_storage_requests};
@@ -3717,14 +3870,18 @@ async fn test_handle_marker_put_once_before_file() {
         let recording = record_all_storage_requests(std::time::Duration::ZERO);
         let mut create = create_handle(&table, &instant, "nyc", "group-1");
         let mut merge = merge_handle(&table, &instant, "sf", &base, "0-1-0");
+        let mut empty = empty_group_handle(&table, &instant, "sf", "group-2");
         if marked_first {
             create.create_marker().await.unwrap();
             merge.create_marker().await.unwrap();
+            empty.create_marker().await.unwrap();
         }
         create.write(&batch("nyc", &[("c", 3)])).await.unwrap();
         let created = path(&create.close().await.unwrap());
         merge.write(&batch("sf", &[("a", 10)])).await.unwrap();
         let merged = path(&merge.close().await.unwrap().unwrap());
+        empty.write(&batch("sf", &[("d", 4)])).await.unwrap();
+        let first = path(&empty.close().await.unwrap().unwrap());
 
         let puts: Vec<String> = recording
             .log
@@ -3741,10 +3898,10 @@ async fn test_handle_marker_put_once_before_file() {
             assert_eq!(found.len(), 1, "{ctx}: {suffix} in {puts:?}");
             found[0]
         };
-        for (file, io_type) in [(&created, "CREATE"), (&merged, "MERGE")] {
+        for (file, io_type) in [(&created, "CREATE"), (&merged, "MERGE"), (&first, "CREATE")] {
             let marker = position(&format!("{temp}/{file}.marker.{io_type}"));
             assert!(marker < position(file), "{ctx}: {puts:?}");
         }
-        assert_eq!(puts.len(), 4, "{ctx}: {puts:?}");
+        assert_eq!(puts.len(), 6, "{ctx}: {puts:?}");
     }
 }
