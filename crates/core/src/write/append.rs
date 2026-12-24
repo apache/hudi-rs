@@ -55,6 +55,12 @@ use crate::write::{WriteResult, table_version};
 
 static LAST_EPOCH_MILLIS: AtomicI64 = AtomicI64::new(0);
 
+/// The last instant time minted in UTC and in local time, guarded by
+/// `generate_instant_time`'s lock. Instants order by their time strings, and a local
+/// time can go back when clocks do, so each zone's strings must rise on their own.
+static LAST_MINTED: std::sync::Mutex<[String; 2]> =
+    std::sync::Mutex::new([String::new(), String::new()]);
+
 /// Append one or more record batches as a single INSERT commit.
 pub async fn append_batches(
     table: &mut Table,
@@ -741,7 +747,11 @@ const MAX_EXPECTED_CLOCK_SKEW_MS: u64 = 1;
 ///
 /// Under a process-wide lock: capture the clock, wait out the max expected
 /// clock skew, and return the captured time — retrying (never bumping +1) until
-/// it exceeds every previously minted instant. Used for both requested and
+/// it exceeds every previously minted instant, both as epoch millis and as a
+/// time string in its zone. Java compares the strings: after clocks go back, a
+/// local time string falls below the ones minted before the change, and the
+/// mint waits until local time passes them again, up to the hour the clocks
+/// repeat. Used for both requested and
 /// completion timestamps, so completion times are strictly greater than the
 /// requested times minted before them. Format `yyyyMMddHHmmssSSS`, in
 /// `timezone`: the table's `hoodie.table.timeline.timezone` as
@@ -756,15 +766,24 @@ pub(crate) async fn generate_instant_time(timezone: &str) -> String {
         let now = Utc::now();
         tokio::time::sleep(std::time::Duration::from_millis(MAX_EXPECTED_CLOCK_SKEW_MS)).await;
         let candidate_millis = now.timestamp_millis();
-        // Store is race-free: all mints serialize through TIME_LOCK.
-        if candidate_millis > LAST_EPOCH_MILLIS.load(Ordering::Acquire) {
-            LAST_EPOCH_MILLIS.store(candidate_millis, Ordering::Release);
-            let format = "%Y%m%d%H%M%S%3f";
-            return if local {
-                now.with_timezone(&chrono::Local).format(format).to_string()
-            } else {
-                now.format(format).to_string()
-            };
+        let format = "%Y%m%d%H%M%S%3f";
+        let minted = if local {
+            now.with_timezone(&chrono::Local).format(format).to_string()
+        } else {
+            now.format(format).to_string()
+        };
+        // Stores are race-free: all mints serialize through TIME_LOCK. The guard is
+        // dropped before the next await, so the write futures stay `Send`.
+        {
+            let mut last = LAST_MINTED.lock().unwrap_or_else(|e| e.into_inner());
+            let last_in_zone = &mut last[usize::from(local)];
+            if candidate_millis > LAST_EPOCH_MILLIS.load(Ordering::Acquire)
+                && minted.as_str() > last_in_zone.as_str()
+            {
+                LAST_EPOCH_MILLIS.store(candidate_millis, Ordering::Release);
+                *last_in_zone = minted.clone();
+                return minted;
+            }
         }
     }
 }

@@ -23,7 +23,7 @@
 
 use std::sync::Arc;
 
-use arrow::array::{Int64Array, StringArray};
+use arrow::array::{Array, Int64Array, StringArray};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 use chrono::{Datelike, Duration, Local, LocalResult, TimeZone, Timelike, Utc};
@@ -158,6 +158,52 @@ async fn test_writes_in_the_repeated_local_hour() {
         }
     }
     assert!(broken.is_empty(), "{broken:#?}");
+
+    // The second pass of the repeated hour: local time goes back. A fixed offset a few
+    // seconds ahead of the next one stands in for the change, so the next write's local
+    // time sorts below the commits just written. Instants order by their time strings, so
+    // its instant must still sort after them, or reads miss it. Both offsets are east of
+    // the summer time the writes above used, so only these 5 seconds have to pass.
+    set_tz("<-065955>6:59:55").await;
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().to_str().unwrap();
+    let mut table = Table::create(base)
+        .with_table_name("trips")
+        .with_record_key_fields(["id"])
+        .create()
+        .await
+        .unwrap();
+    table.append([batch(&["a"], 1)]).await.unwrap();
+    let before = table.upsert([batch(&["a"], 2)]).await.unwrap();
+    set_tz("<-07>7").await;
+    // Bounded, so a mint that waits for the clock in the wrong zone fails rather than hangs.
+    let after = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        table.upsert([batch(&["a"], 3)]),
+    )
+    .await
+    .expect("the write after the clock went back waited more than a minute")
+    .unwrap();
+    let (before, after) = (
+        before.completion_time.unwrap(),
+        after.requested_time.unwrap(),
+    );
+    assert!(after > before, "{after} must sort after {before}");
+    let batches = Table::new(base)
+        .await
+        .unwrap()
+        .read(&ReadOptions::new())
+        .await
+        .unwrap();
+    let values: Vec<i64> = batches
+        .iter()
+        .flat_map(|b| {
+            let column = b.column_by_name("value").unwrap();
+            let column = column.as_any().downcast_ref::<Int64Array>().unwrap();
+            column.values().to_vec()
+        })
+        .collect();
+    assert_eq!(values, [3]);
 
     // A clock never shows a skipped hour, so only its parse is checked; a commit minted
     // by a writer in another zone can still carry one.
