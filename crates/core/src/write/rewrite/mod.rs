@@ -66,8 +66,8 @@ pub(crate) use compaction::{await_async_compaction, compact_table, maybe_compact
 use cow::*;
 use mor::*;
 use rows::*;
-pub(crate) use validate::ensure_writable_table_version;
 use validate::*;
+pub(crate) use validate::{ensure_parquet_base_file_format, ensure_writable_table_version};
 
 /// Options controlling an upsert.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -795,6 +795,7 @@ pub async fn delete_keys(table: &mut Table, delete_keys: &[HoodieKey]) -> Result
     if delete_keys.is_empty() {
         // Nothing to write, but a table a delete is refused on still refuses it.
         table.validate_configs_for_write()?;
+        ensure_parquet_base_file_format(table)?;
         if table.is_mor() {
             ensure_mor_merge_supported(table)?;
         } else {
@@ -933,6 +934,17 @@ async fn replaced_groups_from_listing(
         replaced_slices,
         replaced_log_paths,
     ))
+}
+
+/// The (partition, file id) of each latest file slice of the table that
+/// [`replaced_groups_from_listing`] lists: the file groups an overwrite of
+/// the whole table replaces.
+pub(crate) async fn latest_file_groups(table: &Table) -> Result<Vec<(String, String)>> {
+    let (.., slices, _) = replaced_groups_from_listing(table, None).await?;
+    Ok(slices
+        .into_iter()
+        .map(|slice| (slice.partition_path.clone(), slice.file_id().to_string()))
+        .collect())
 }
 
 /// RLI tombstones for keys that a replace commit drops.
