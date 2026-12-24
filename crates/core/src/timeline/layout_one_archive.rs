@@ -1080,8 +1080,8 @@ mod tests {
         let commits = &[Action::Commit];
         let cleans = &[Action::Clean];
 
-        // Commits are bounded by the earliest active one, cleans by the earliest
-        // active clean.
+        // Commits are bounded by the earliest active one. Cleans have no bound:
+        // one that completes late can sort below cleans already archived.
         let active = [
             "20250101000000123.commit",
             "20250201000000123.clean",
@@ -1099,8 +1099,14 @@ mod tests {
             ),
             (commits, Some("20250101000000122"), None, true),
             (commits, None, Some("20991231000000000"), true),
-            (cleans, Some("20250201000000123"), None, false),
-            (cleans, Some("20250101000000123"), None, true),
+            (cleans, Some("20250201000000123"), None, true),
+            (&[Action::Rollback], Some("20250301000000000"), None, true),
+            (
+                &[Action::Commit, Action::Clean],
+                Some("20250301000000000"),
+                None,
+                true,
+            ),
             // A restore has no bound, and no actions selects restores too.
             (&[], Some("20250201000000123"), None, true),
             (
@@ -1116,6 +1122,12 @@ mod tests {
                 "{actions:?} from {start:?} to {end:?}"
             );
         }
+
+        // The bound comes from the listing the load reads, not the one the
+        // timeline opened with: once another writer archives the earliest
+        // commit, a window above it can find the archived copy only there.
+        std::fs::remove_file(table.path().join(".hoodie/20250101000000123.commit")).unwrap();
+        assert!(reads_archive(&timeline, commits, Some("20250201000000000"), None).await);
 
         // A savepoint lets archival move commits above the one it holds.
         let mut with_savepoint = active.to_vec();

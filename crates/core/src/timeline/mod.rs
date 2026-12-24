@@ -43,6 +43,7 @@ use crate::schema::resolver::{
 };
 use crate::statistics::estimator::FileStatsEstimator;
 use crate::storage::Storage;
+use crate::storage::file_metadata::FileMetadata;
 use crate::timeline::builder::TimelineBuilder;
 use crate::timeline::instant::{Action, State};
 use crate::timeline::loader::{PrelistedTimeline, TimelineLoader, sort_and_dedup};
@@ -119,15 +120,6 @@ pub(crate) struct ListedInstants {
     /// The latest completed clean, which bounds how far back time travel can
     /// read.
     pub latest_clean: Option<Instant>,
-    /// Request time of the earliest completed clean. Archival moves the
-    /// oldest completed cleans, so every archived clean sorts below it; see
-    /// `Timeline::archive_may_hold`.
-    pub earliest_clean: Option<String>,
-    /// Request time of the earliest completed rollback, which bounds the
-    /// archived rollbacks as [`Self::earliest_clean`] bounds the cleans.
-    pub earliest_rollback: Option<String>,
-    /// Whether the listing holds a savepoint, in any state.
-    pub has_savepoint: bool,
     /// [`Self::latest_clean`]'s earliest commit to retain, decoded once: a
     /// DataFusion scan plans more than once per query.
     pub retained_by_latest_clean: Arc<tokio::sync::OnceCell<Option<String>>>,
@@ -263,20 +255,17 @@ impl Timeline {
             None,
         )?;
         let admitted = TimelineLoader::instants_from_files(&files, selector, false);
-        let rollbacks_and_restores =
-            TimelineLoader::instants_from_files(&files, &rollbacks_and_restores, false);
-        let cleans = TimelineLoader::instants_from_files(&files, &cleans, false);
         self.listed = Arc::new(ListedInstants {
             pending: TimelineLoader::pending_instant_times(&files),
-            earliest_rollback: rollbacks_and_restores
-                .iter()
-                .find(|i| i.action == Action::Rollback)
-                .map(|i| i.requested_time.clone()),
-            rollbacks_and_restores,
+            rollbacks_and_restores: TimelineLoader::instants_from_files(
+                &files,
+                &rollbacks_and_restores,
+                false,
+            ),
             latest: TimelineLoader::latest_instant_time(&files),
-            earliest_clean: cleans.first().map(|i| i.requested_time.clone()),
-            latest_clean: cleans.last().cloned(),
-            has_savepoint: TimelineLoader::has_savepoint(&files),
+            latest_clean: TimelineLoader::instants_from_files(&files, &cleans, true)
+                .into_iter()
+                .next(),
             retained_by_latest_clean: Arc::default(),
             // The same instant `set_active_instants` ends `completed_commits` with.
             latest_commit: admitted
@@ -423,9 +412,13 @@ impl Timeline {
     ) -> Result<Vec<Instant>> {
         // If a time filter is present and we have an archived loader, include archived as well.
         if selector.has_time_filter() {
-            let mut instants = self.active_loader.load_instants(selector, desc).await?;
+            // One listing serves both the active instants and the archival
+            // bound: a bound from an older listing would miss instants another
+            // writer archived since, which the active side no longer holds.
+            let files = self.active_loader.list_active_files().await?;
+            let mut instants = TimelineLoader::instants_from_files(&files, selector, desc);
             if let Some(archived_loader) = &self.archived_loader
-                && self.archive_may_hold(selector)
+                && self.archive_may_hold(selector, &files)?
             {
                 let mut archived = archived_loader
                     .load_archived_instants(selector, desc)
@@ -451,52 +444,50 @@ impl Timeline {
         }
     }
 
-    /// Whether the archived timeline can hold an instant `selector` admits.
+    /// Whether the archived timeline can hold an instant `selector` admits,
+    /// judged from `files`, the listing of the active timeline the caller
+    /// reads.
     ///
-    /// Java's `TimelineArchiverV1` moves the oldest completed instants of each
-    /// kind it archives, keeping the rest active: commits, delta commits and
-    /// replace commits (with their compactions) from below the earliest one
-    /// still active, as it never archives past a pending one; cleans and
-    /// rollbacks each from below the earliest completed one of their action,
-    /// apart from commits. So every archived instant of an action sorts below
-    /// that action's bound, and a window that starts at or above the bound of
-    /// every action it admits finds in the archive only copies the active
-    /// timeline holds. An action with no bound (a restore, or one with nothing
-    /// active), no start, or a savepoint, which archival can archive past
-    /// (`hoodie.archive.beyond.savepoint`), reads the archive.
-    fn archive_may_hold(&self, selector: &TimelineSelector) -> bool {
-        const EVERY_ACTION: &[Action] = &[
-            Action::Commit,
-            Action::DeltaCommit,
-            Action::ReplaceCommit,
-            Action::Rollback,
-            Action::Restore,
-            Action::Compaction,
-            Action::Clean,
-        ];
+    /// Java's `TimelineArchiverV1` moves commits, delta commits and replace
+    /// commits (with their compactions) only from below the earliest one still
+    /// active in any state, as it never archives past a pending one. So a
+    /// window that selects only those actions and starts at or above that
+    /// instant finds in the archive only copies the active timeline holds.
+    /// Cleans and rollbacks get no bound: they are archived apart from commits,
+    /// and one that completes late can sort below cleans already archived.
+    /// A restore, no start, an empty active timeline, or a savepoint, which
+    /// archival can archive past (`hoodie.archive.beyond.savepoint`), reads
+    /// the archive too.
+    fn archive_may_hold(
+        &self,
+        selector: &TimelineSelector,
+        files: &[FileMetadata],
+    ) -> Result<bool> {
         let Some(start) = selector.start_datetime() else {
-            return true;
+            return Ok(true);
         };
-        if self.listed.has_savepoint {
-            return true;
+        let commit_group_only = !selector.actions().is_empty()
+            && selector.actions().iter().all(|action| {
+                matches!(
+                    action,
+                    Action::Commit
+                        | Action::DeltaCommit
+                        | Action::ReplaceCommit
+                        | Action::Compaction
+                )
+            });
+        if !commit_group_only || TimelineLoader::has_savepoint(files) {
+            return Ok(true);
         }
-        let actions = match selector.actions() {
-            [] => EVERY_ACTION,
-            actions => actions,
-        };
-        let timezone = selector.timezone();
-        !actions.iter().all(|action| {
-            let bound = match action {
-                Action::Commit
-                | Action::DeltaCommit
-                | Action::ReplaceCommit
-                | Action::Compaction => self.earliest_active_instant.as_deref(),
-                Action::Clean => self.listed.earliest_clean.as_deref(),
-                Action::Rollback => self.listed.earliest_rollback.as_deref(),
-                Action::Restore => None,
-            };
-            bound.is_some_and(|bound| starts_above(start, bound, timezone))
-        })
+        // The same boundary as `Timeline::earliest_active_instant`, from this
+        // listing.
+        let active = active_instants_selector(self.hudi_configs.clone())?;
+        let bound = TimelineLoader::instants_from_files(files, &active, false)
+            .into_iter()
+            .filter(|instant| instant.action != Action::Compaction)
+            .map(|instant| instant.requested_time)
+            .min();
+        Ok(!bound.is_some_and(|bound| starts_above(start, &bound, selector.timezone())))
     }
 
     async fn load_instants_inner(
