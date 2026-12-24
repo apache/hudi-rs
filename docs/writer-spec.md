@@ -218,8 +218,24 @@ following Java's write client:
    `..` segment, an empty one on a partitioned table, or a non-empty one on
    an unpartitioned table. It does
    not roll back other pending instants, so the caller can start the next
-   instant before it commits the current one. If the inflight file cannot be
-   stored, the requested file is deleted.
+   instant before it commits the current one. Before the requested file it
+   stores the instant's heartbeat, `.hoodie/.heartbeat/<instant>`, as Java
+   does under the LAZY failed-writes cleaning policy, and keeps refreshing it
+   past the call, until the instant is committed or rolled back. If the
+   inflight file cannot be stored, the requested file and the heartbeat are
+   deleted, and a call dropped before it returns abandons the heartbeat.
+   Like a write verb, it fails with `WriteConflict` when another writer's
+   pending instant has a live heartbeat, and when the timeline, listed again
+   once its fencing files are stored, shows another pending write; it then
+   removes its fencing files. Unlike a verb, it rolls back no failed write,
+   since the caller may start an instant before it recommits the ones it
+   checkpointed: pending writes whose heartbeats were missing or expired at
+   the start, and the other open instants of the same `Table` handle, do not
+   count, and as nothing is planned yet, writes completed meanwhile are not
+   checked, except one at the call's own instant time. A call that loses its
+   instant time to another writer that minted the same one, as two processes
+   can, fails with `WriteConflict` and leaves the heartbeat, which is named by
+   the instant time alone, to that writer.
 2. Each handle stores a direct marker for its `path()` before the file, in
    `close` unless `create_marker()` already did: CREATE for create and append
    handles (Java `WriteMarkers#createLogMarkerIfNotExists` for log files),
@@ -235,6 +251,9 @@ following Java's write client:
    instant, `baseFile` is empty, and `logFiles` names the log). On a MOR
    table it refuses a status merged from a base file: Java merges into a
    small base file there, but the merge handle rewrites only COW base files.
+   It then starts the instant's heartbeat if this `Table` handle keeps none,
+   and fails with `WriteConflict` if the heartbeat it keeps has expired
+   (`WriterHeartbeatUtils#abortIfHeartbeatExpired`).
    Under the table lock it checks that the instant is inflight and, when the
    metadata table is enabled, rolls back whatever an earlier attempt left on
    the metadata table for the instant, fenced or completed, and fences its
@@ -265,10 +284,18 @@ following Java's write client:
    orphan files. On a refusal it rolls back what it wrote to the metadata
    table and leaves the instant inflight. Then it
    completes the metadata table deltacommit and the instant, and deletes the
-   instant's markers. The commit metadata records the operation from the
+   instant's markers and heartbeat. A commit that finds the instant completed
+   or gone deletes the heartbeat too. The commit metadata records the operation from the
    inflight file, and `options.extra_metadata` under its `schema` entry, as
    `CommitUtils#buildMetadata` orders them. An inflight instant with no
-   recorded operation is refused, and so is one a pending rollback targets.
+   recorded operation is refused, and so is one a pending rollback targets,
+   checked again under the lock before the commit completes and once more
+   right before the completed instant is stored; that refusal fails with
+   `WriteConflict` and also deletes the heartbeat, since the instant can no
+   longer commit. A
+   rollback plan that cannot be read fails the commit. An instant that a
+   write verb on the same handle, or a clone of it, is still writing is
+   refused with `WriteConflict`.
 4. A replacecommit records `partitionToReplaceFileIds`, read under the
    first table lock before the metadata table is touched, from the timeline
    as it is then: for `INSERT_OVERWRITE` the latest file groups of the
@@ -316,26 +343,43 @@ following Java's write client:
    `.clustering.*` instant.
 5. `pending_commits()` lists inflight commit or deltacommit, and
    replacecommit, instants, including those other writers left behind.
+   `has_live_heartbeat(instant)` tells whether one's heartbeat is live: stored
+   and no older than the expiry, as Java's
+   `HoodieHeartbeatClient#isHeartbeatExpired` judges it, negated. A missing
+   heartbeat is not live, and a heartbeat the same handle keeps is judged by
+   that handle's record of its last refresh. Every writer of this crate keeps
+   a heartbeat; a Java writer keeps one only under the `LAZY` failed writes
+   cleaning policy.
 6. `recommit(instant, statuses, schema, options)` completes an inflight instant from
    the statuses the caller checkpointed (`WriteStatus` serializes), as
-   Flink's coordinator recommits an instant on restore. It fails if a
-   status's file is missing, before it touches the metadata table. On a
-   completed instant, it only deletes the markers. The table lock is
-   in-process, so `recommit` requires the writer that started the instant to
-   have stopped.
+   Flink's coordinator recommits an instant on restore. It first restarts the
+   instant's heartbeat, as the coordinator does (`restartHeartbeat`), so no
+   writer that reads the heartbeat after that rolls the instant back. It fails
+   if a status's file is missing, before it touches the metadata table. On a
+   completed instant, it only deletes the markers and the heartbeat. The table
+   lock is in-process, so `recommit` requires the writer that started the
+   instant to have stopped.
 7. `rollback(instant)` rolls back one pending write instant
    (`BaseHoodieWriteClient#rollback`): it deletes the files its markers name
    and its metadata table writes, removes the instant, and completes a
    rollback instant. Like Java, it returns `false` when no write is pending
    at the instant. A rollback a crash left pending on the instant is
    resumed. Other open instants and their rollbacks are left as they are.
-   Unlike Java, a completed instant is not rolled back. The table lock is
-   in-process, so the writer that started the instant must have stopped.
+   Unlike Java, a completed instant is not rolled back. It stops the
+   heartbeat it keeps for the instant and deletes the heartbeat file. As in
+   Java, it does not read the heartbeat, so it can roll back an instant of a
+   writer that stopped before its heartbeat expired; the table lock is
+   in-process, so the writer that started the instant must have stopped. An
+   instant that a write verb on the same handle, or a clone of it, is still
+   writing is refused with `WriteConflict`.
 
 A caller that acknowledges files before the commit keeps their statuses
 durable and calls `recommit` for each instant it checkpointed after a
 restart, and rolls back the instants it did not checkpoint once their
-writers have stopped. A failed commit
+writers have stopped, which `has_live_heartbeat` tells for another process's
+instant when its writer keeps a heartbeat. The heartbeat is named by the instant alone, so a writer restarted
+after a crash finds its own instants live until their heartbeats expire. A
+failed commit
 leaves the staged files in place. Two open instants that merge into, or
 create, the same file group conflict: the second to commit fails and stays
 inflight, and the caller rolls it back and merges again from the first one's
@@ -383,13 +427,39 @@ as they start, before minting their instant, so an instant another writer
 mints in between is not seen. Concurrent writers on one table are outside the
 single-writer model (#1294).
 
-Any other writer's eager rollback deletes the staged files of
-every open instant, which keeps no heartbeat: the Rust write verbs such as
-`append` roll back every pending instant whose heartbeat is missing or
-expired, and a Java writer with the EAGER failed-writes cleaning policy rolls
-back every pending instant. A writer judges a heartbeat by its own
-`hoodie.client.heartbeat.interval_in_ms` and
-`hoodie.client.heartbeat.tolerable.misses`, so every writer of a table must use
-the same values; one with a shorter expiry rolls back a write that is still
-running. Metadata table compaction is skipped while any instant is
+While an open instant's heartbeat is live, the Rust write
+verbs such as `append`, on any `Table` handle including the one that started
+the instant, fail with `WriteConflict` rather than roll it back, so the table
+keeps one writer at a time. A Java writer with the EAGER failed-writes
+cleaning policy ignores heartbeats and still rolls back every open instant.
+A writer judges a heartbeat by its own `hoodie.client.heartbeat.interval_in_ms`
+and `hoodie.client.heartbeat.tolerable.misses`, so every writer of a table must
+use the same values; one with a shorter expiry rolls back a write that is still
+running.
+The heartbeat is refreshed on the Tokio runtime that started it: a
+current-thread runtime left idle between calls refreshes nothing, so the
+heartbeat expires, other writers roll the instant back, and its commit
+fails. A `Table` dropped with instants open stops refreshing their
+heartbeats and leaves their files, so other writers roll them back once the
+heartbeats expire. Metadata table compaction is skipped while any instant is
 pending, so a caller that always keeps an instant open defers it.
+
+Staged commits support one writer process per table. The heartbeat lets a
+restarted writer recover its own instant once the process that started it is
+gone, and keeps a cleanup rollback off an instant that is still being written;
+it does not make concurrent writer processes safe. The table lock is
+in-process, and a commit checks its heartbeat under the lock right before its
+completed instant is stored, but a process stalled past its heartbeat's expiry
+after that check can still complete an instant another process has recovered
+or rolled back meanwhile; only one process may recover a table's instants. A
+heartbeat refresh that does not finish within an interval counts as one missed
+beat rather than holding up the next. Completion fenced across processes is not
+yet implemented.
+
+A handle that finds an instant's heartbeat expired does not commit the
+instant, as Java's `WriterHeartbeatUtils.abortIfHeartbeatExpired` aborts: another
+writer may already be rolling it back. The instant is recovered with
+`recommit`, as after a restart; while the handle still keeps the expired
+heartbeat, which a refusal before the table lock leaves, only another handle
+can, so a store stall longer than the expiry stops that handle's commits of
+the instant.

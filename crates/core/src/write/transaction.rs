@@ -25,6 +25,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use futures::{StreamExt, TryStreamExt};
 
 use super::append::{generate_instant_time, is_layout_two, timeline_dir};
+use super::heartbeat::{HeartbeatSettings, heartbeat_age};
 use super::markers;
 use super::rollback::{PendingInstant, timeline_listing};
 use super::{
@@ -172,7 +173,21 @@ fn ensure_indexes_from_base_files_only(table: &Table, commits: &str) -> Result<(
 /// Java `BaseHoodieWriteClient#startCommit` without its eager rollback: the
 /// caller may keep earlier instants open and complete them later. A
 /// replacecommit's requested file names the operation, as the overwrite
-/// verbs write it, and the partition paths it replaces.
+/// verbs write it, and the partition paths it replaces. The instant's heartbeat starts before its requested file,
+/// as under Java's LAZY failed-writes policy, and runs past this call until
+/// the instant is committed or rolled back.
+///
+/// Another writer is refused with the write verbs' start guard and
+/// post-fence check: a pending write with a live heartbeat fails the start,
+/// and so does another pending write found when the timeline is listed again
+/// once the fencing files are stored, which are then removed. Unlike a verb,
+/// the start rolls no failed write back, since a caller may start an instant
+/// before it recommits the ones it checkpointed: pending writes whose
+/// heartbeats were missing or expired at the start, and the other open
+/// instants of this handle, are not another writer. Nothing is planned yet,
+/// so only a write completed at the start's own instant time is checked. A
+/// start that loses its instant time to another writer leaves the heartbeat,
+/// named by the instant time alone, to that writer.
 pub(crate) async fn start_commit(
     table: &Table,
     operation: WriteOperationType,
@@ -196,13 +211,87 @@ pub(crate) async fn start_commit(
     } else {
         Vec::new()
     };
+    let settings = HeartbeatSettings::from_configs(&table.hudi_configs)?;
     let storage = table.file_system_view.storage.clone();
     let lock = super::lock::lock_provider_for(table);
-    let _locked = lock.lock().await?;
+    let locked = lock.lock().await?;
+    let listed = super::rollback::list_timeline(storage.as_ref(), &timeline_dir(table)).await?;
+    let failed = super::rollback::ensure_no_other_live_writer(table, listed).await?;
+    let fence = super::WriteFence::for_staged_commit(table, failed)?;
     let instant = generate_instant_time(&crate::write::metadata::timeline_timezone(
         &table.hudi_configs,
     ))
     .await;
+    let mut started = AbandonOnDrop {
+        heartbeats: &table.heartbeats,
+        instant: Some(instant.clone()),
+    };
+    let heartbeat_started = table
+        .heartbeats
+        .start(storage.clone(), &instant, settings, None)
+        .await?;
+    let fenced = match fence_commit(
+        table,
+        storage.as_ref(),
+        &instant,
+        &action,
+        requested_bytes,
+        operation,
+    )
+    .await
+    {
+        Ok(()) => {
+            drop(locked);
+            fence
+                .refuse_other_writer(&instant, action, heartbeat_started)
+                .await
+        }
+        Err(error) => match super::same_instant_time_conflict(&instant, &error) {
+            Some(conflict) => {
+                if heartbeat_started {
+                    table.heartbeats.release(&instant);
+                }
+                Err(conflict)
+            }
+            None => Err(error),
+        },
+    };
+    started.instant = None;
+    if let Err(error) = fenced {
+        // Does nothing for a heartbeat left to another writer, which is no
+        // longer this handle's.
+        table.heartbeats.stop(&instant).await;
+        return Err(error);
+    }
+    Ok(instant)
+}
+
+/// Abandons the heartbeat of `instant` when dropped while still set, as when
+/// the caller drops [`start_commit`]'s future before it returns: nothing
+/// would stop that heartbeat, and its live file would refuse every writer.
+struct AbandonOnDrop<'a> {
+    heartbeats: &'a super::heartbeat::HeartbeatClient,
+    instant: Option<String>,
+}
+
+impl Drop for AbandonOnDrop<'_> {
+    fn drop(&mut self) {
+        if let Some(instant) = self.instant.take() {
+            self.heartbeats.abandon(&instant);
+        }
+    }
+}
+
+/// Store the requested and inflight files of the staged commit `instant` of
+/// `action`.
+async fn fence_commit(
+    table: &Table,
+    storage: &Storage,
+    instant: &str,
+    action: &Action,
+    requested_bytes: Vec<u8>,
+    operation: WriteOperationType,
+) -> Result<()> {
     let timeline = timeline_dir(table);
     let mut fencing: Instant = format!("{instant}.{}.requested", action.as_ref()).parse()?;
     let requested = fencing.relative_path_with_base(&timeline)?;
@@ -221,7 +310,7 @@ pub(crate) async fn start_commit(
         let _ = storage.delete_file(&requested).await;
         return Err(error.into());
     }
-    Ok(instant)
+    Ok(())
 }
 
 /// The state of an instant of an action [`start_commit`] creates, on the
@@ -283,6 +372,40 @@ fn commit_state(table: &Table, files: &[FileMetadata], instant: &str) -> CommitS
         .unwrap_or(CommitState::Other)
 }
 
+/// [`ensure_inflight`], stopping the heartbeat of an instant that is no
+/// longer open: it guards nothing then.
+async fn ensure_open<'a>(
+    table: &Table,
+    state: &'a CommitState,
+    instant: &str,
+) -> Result<(&'a Action, &'a str)> {
+    let checked = ensure_inflight(state, instant);
+    if checked.is_err() {
+        table.heartbeats.stop(instant).await;
+    }
+    checked
+}
+
+/// Refuse to commit `instant` when a pending rollback targets it: a rollback
+/// that failed partway may have deleted its files already, so the instant can
+/// never commit, and its heartbeat is stopped.
+async fn ensure_not_rolling_back(
+    table: &Table,
+    files: &[FileMetadata],
+    instant: &str,
+) -> Result<()> {
+    if super::rollback::pending_rollback_targets(table, timeline_listing(files))
+        .await?
+        .contains(instant)
+    {
+        table.heartbeats.stop(instant).await;
+        return Err(CoreError::instant_lost(format!(
+            "cannot commit {instant}: a pending rollback targets it; complete it with rollback"
+        )));
+    }
+    Ok(())
+}
+
 /// The action and inflight file name of an inflight `state`.
 fn ensure_inflight<'a>(state: &'a CommitState, instant: &str) -> Result<(&'a Action, &'a str)> {
     match state {
@@ -296,25 +419,6 @@ fn ensure_inflight<'a>(state: &'a CommitState, instant: &str) -> Result<(&'a Act
     }
 }
 
-/// Refuse to commit `instant` when a pending rollback targets it: a rollback
-/// that failed partway may have deleted its files already, so the instant can
-/// never commit.
-async fn ensure_not_rolling_back(
-    table: &Table,
-    files: &[FileMetadata],
-    instant: &str,
-) -> Result<()> {
-    if super::rollback::pending_rollback_targets(table, timeline_listing(files))
-        .await?
-        .contains(instant)
-    {
-        return Err(CoreError::instant_lost(format!(
-            "cannot commit {instant}: a pending rollback targets it; complete it with rollback"
-        )));
-    }
-    Ok(())
-}
-
 /// Inflight instants of the actions [`start_commit`] creates, oldest first.
 pub(crate) async fn pending_commits(table: &Table) -> Result<Vec<String>> {
     Ok(timeline_listing(&timeline_files(table).await?)
@@ -323,6 +427,46 @@ pub(crate) async fn pending_commits(table: &Table) -> Result<Vec<String>> {
         .filter(|pending| staged_inflight_file(table, pending).is_some())
         .map(|pending| pending.timestamp)
         .collect())
+}
+
+/// Java `HoodieHeartbeatClient#isHeartbeatExpired`, negated: this handle's
+/// own record of a heartbeat it keeps decides, and otherwise the age of the
+/// stored heartbeat, where a missing one is expired.
+pub(crate) async fn has_live_heartbeat(table: &Table, instant: &str) -> Result<bool> {
+    ensure_instant_time(instant)?;
+    if let Some(live) = table.heartbeats.is_live_here(instant) {
+        return Ok(live);
+    }
+    let expiry = HeartbeatSettings::from_configs(&table.hudi_configs)?.expiry();
+    Ok(heartbeat_age(&table.file_system_view.storage, instant)
+        .await?
+        .is_some_and(|age| age <= expiry))
+}
+
+/// When the heartbeat of `instant` was last stored, as the store reports it
+/// (Java `HoodieHeartbeatUtils#getLastHeartbeatTime`), or `None` when it has
+/// none. Always read from the store, so two reads compare on its clock.
+pub(crate) async fn last_heartbeat_time(
+    table: &Table,
+    instant: &str,
+) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
+    ensure_instant_time(instant)?;
+    Ok(table
+        .file_system_view
+        .storage
+        .last_modified(&super::heartbeat::heartbeat_path(instant))
+        .await?)
+}
+
+/// The instant names its heartbeat's file, so anything but an instant time
+/// would read some other file.
+fn ensure_instant_time(instant: &str) -> Result<()> {
+    if instant.is_empty() || !instant.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(CoreError::InvalidValue(format!(
+            "'{instant}' is not an instant time: an instant time has only ASCII digits"
+        )));
+    }
+    Ok(())
 }
 
 /// Java `BaseHoodieWriteClient#commitStats` for an inflight instant, or, with
@@ -345,6 +489,23 @@ pub(crate) async fn commit(
         .filter_map(|stat| stat.path.as_deref())
         .collect();
     let parallelism = write_task_parallelism(table);
+    if table.heartbeats.runs_scoped(instant) {
+        return Err(CoreError::instant_lost(format!(
+            "cannot commit {instant}: a write on this table handle is still writing it"
+        )));
+    }
+    // A handle that did not start the instant, as after a restart, runs no
+    // heartbeat for it. Starting one before the timeline is listed keeps other
+    // writers from rolling the instant back from here on (Flink
+    // `restartHeartbeat` on recommit); a heartbeat already running is kept.
+    let settings = HeartbeatSettings::from_configs(&table.hudi_configs)?;
+    table
+        .heartbeats
+        .start(storage.clone(), instant, settings, None)
+        .await?;
+    // Before any side effect, as Java's `commitStats` checks it: another
+    // writer may already be rolling the instant back.
+    table.heartbeats.ensure_not_expired(instant)?;
     // Only reads, before any side effect, so a refused key leaves the instant
     // as it was.
     let record_index = if table.is_metadata_table_enabled()
@@ -372,10 +533,13 @@ pub(crate) async fn commit(
             && recommit
         {
             drop(locked);
-            markers::delete_marker_dir(storage.as_ref(), instant).await;
+            futures::join!(
+                markers::delete_marker_dir(storage.as_ref(), instant),
+                table.heartbeats.stop(instant)
+            );
             return Ok(write_result(instant, completion.clone(), &stats));
         }
-        let (started_action, inflight) = ensure_inflight(&state, instant)?;
+        let (started_action, inflight) = ensure_open(table, &state, instant).await?;
         action = started_action.clone();
         if action == Action::ReplaceCommit {
             ensure_indexes_from_base_files_only(table, "replacecommits")?;
@@ -808,8 +972,17 @@ async fn list_partition_to_replace_file_ids(
 /// rollback instant. A rollback that a crash left pending on `instant` is
 /// resumed. Under the table lock, so a commit of the same instant on this
 /// process cannot interleave; the lock is in-process, so the writer that
-/// started the instant must have stopped.
+/// started the instant must have stopped. The heartbeat is not read, as in
+/// Java, except that an instant a write verb of this handle, or of a clone,
+/// is still writing is refused. The heartbeat this handle keeps open for
+/// `instant` is stopped first, and the rollback deletes the heartbeat file.
 pub(crate) async fn rollback(table: &Table, instant: &str) -> Result<bool> {
+    if table.heartbeats.runs_scoped(instant) {
+        return Err(CoreError::instant_lost(format!(
+            "cannot roll back {instant}: a write on this table handle is still writing it"
+        )));
+    }
+    table.heartbeats.stop(instant).await;
     let lock = super::lock::lock_provider_for(table);
     let _locked = lock.lock().await?;
     let files = timeline_files(table).await?;
@@ -866,7 +1039,8 @@ pub(crate) struct StagedCommit<'a> {
 /// resolution. A partition with no merge is checked through
 /// `committed_file_ids`. A replacecommit is also checked against the commits
 /// that completed since it was requested. On a refusal of an instant that has
-/// not completed, what this commit wrote to the metadata table is rolled back.
+/// not completed, what this commit wrote to the metadata table is rolled
+/// back.
 pub(crate) async fn ensure_committable(
     table: &Table,
     instant: &str,
@@ -875,7 +1049,7 @@ pub(crate) async fn ensure_committable(
     let storage = table.file_system_view.storage.as_ref();
     let files = timeline_files(table).await?;
     let state = commit_state(table, &files, instant);
-    let checked = match ensure_inflight(&state, instant) {
+    let checked = match ensure_open(table, &state, instant).await {
         Ok(_) => match ensure_not_rolling_back(table, &files, instant).await {
             Ok(()) => match ensure_no_conflict(table, &files, instant, staged.stats).await {
                 Ok(()) => match ensure_no_pending_clustering(
@@ -909,14 +1083,15 @@ pub(crate) async fn ensure_committable(
 
 /// Checked under the table lock right before a data write stores its
 /// completed instant, for a write verb as for a staged commit: the instant is
-/// still inflight and no pending rollback targets it. Another writer that
-/// judged its heartbeat expired may have rolled it back while it ran. On that
-/// refusal what it wrote to the metadata table is rolled back and
-/// `written_paths` are deleted, since a rollback planned from the markers
-/// before a file was stored does not delete it. A staged commit passes none
-/// and leaves its files to its caller's rollback. An instant another commit
-/// completed meanwhile is refused with its metadata table writes left as they
-/// are. An action that is not a data write of the table, as a compaction
+/// still inflight, no pending rollback targets it, and its heartbeat has not
+/// expired. Another writer that judged its heartbeat expired may have rolled
+/// it back while it ran, or may do so now. On any of those refusals what it
+/// wrote to the metadata table is rolled back and `written_paths` are
+/// deleted, since a rollback planned from the markers before a file was
+/// stored does not delete it. A staged commit passes none and leaves its
+/// files to its caller's rollback. An instant another commit completed
+/// meanwhile is refused with its metadata table writes left as they are.
+/// Every refusal stops the instant's heartbeat, which guards nothing then. An action that is not a data write of the table, as a compaction
 /// completing as a `commit`, is not checked.
 pub(crate) async fn ensure_not_rolled_back(
     table: &Table,
@@ -930,21 +1105,29 @@ pub(crate) async fn ensure_not_rolled_back(
     let files = timeline_files(table).await?;
     let refusal = match commit_state(table, &files, instant) {
         CommitState::Completed(_) => {
+            table.heartbeats.stop(instant).await;
             return Err(CoreError::instant_lost(format!(
                 "instant {instant} was not committed because another commit completed it"
             )));
         }
         CommitState::Other => "it is no longer inflight, so another writer rolled it back",
         CommitState::Inflight(..) => {
-            if !super::rollback::pending_rollback_targets(table, timeline_listing(&files))
+            if super::rollback::pending_rollback_targets(table, timeline_listing(&files))
                 .await?
                 .contains(instant)
             {
+                "a pending rollback of another writer targets it"
+            } else if table.heartbeats.ensure_not_expired(instant).is_err() {
+                // Checked again here, as close to the completed instant's put
+                // as the lock allows: the critical section may have outlasted
+                // it since the check before the lock.
+                "its heartbeat expired, so another writer may roll it back"
+            } else {
                 return Ok(());
             }
-            "a pending rollback of another writer targets it"
         }
     };
+    table.heartbeats.stop(instant).await;
     let storage = table.file_system_view.storage.as_ref();
     for path in written_paths {
         let _ = storage.delete_file(path).await;

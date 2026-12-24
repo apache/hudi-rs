@@ -26,8 +26,8 @@
 //! are committed with `start_commit`, which takes a [`WriteOperationType`] and starts a commit,
 //! a deltacommit on a merge-on-read table, or, for an overwrite, a replacecommit,
 //! `start_commit_with_options`, which also takes [`StartCommitOptions`] and starts a partition
-//! delete, `commit` and `recommit`, which take [`CommitOptions`], `rollback` and
-//! `pending_commits`. This module holds
+//! delete, `commit` and `recommit`, which take [`CommitOptions`], `rollback`, `pending_commits`
+//! and `has_live_heartbeat`. This module holds
 //! [`WriteResult`], [`UpsertOptions`], [`CompactionResult`], the [`TableCreateBuilder`] behind
 //! [`Table::create`](crate::table::Table::create), and the lock provider types. Every write
 //! returns a [`WriteResult`].
@@ -527,6 +527,11 @@ pub(crate) struct WriteFence {
     /// write on a merge-on-read table.
     commit_is_compaction: bool,
     fences_metadata_commit: bool,
+    /// For an instant of `Table::start_commit`, the pending writes its start
+    /// found failed. Those, and the open instants this handle keeps, are not
+    /// another writer, and nothing is planned yet, so only a write completed
+    /// at the start's own instant time is checked. `None` for a write verb.
+    staged_start: Option<std::collections::HashSet<String>>,
 }
 
 impl WriteFence {
@@ -548,6 +553,19 @@ impl WriteFence {
                 .collect(),
             commit_is_compaction: table.is_mor(),
             fences_metadata_commit,
+            staged_start: None,
+        })
+    }
+
+    /// The fence of an instant of `Table::start_commit` on `table`, whose
+    /// start found the pending writes `failed`.
+    pub(crate) fn for_staged_commit(
+        table: &crate::table::Table,
+        failed: std::collections::HashSet<String>,
+    ) -> Result<Self> {
+        Ok(Self {
+            staged_start: Some(failed),
+            ..Self::new(table, false)?
         })
     }
 
@@ -587,12 +605,11 @@ impl WriteFence {
         )
         .await
         {
-            if !is_fencing_file_taken(&failure.error) {
+            let Some(conflict) = same_instant_time_conflict(instant, &failure.error) else {
                 return Err(failure.error);
-            }
-            // Another writer minted the same instant time and stored a fencing
-            // file first. The heartbeat, named by the instant time alone, is
-            // its heartbeat too; only the files this write stored are its own.
+            };
+            // The heartbeat, named by the instant time alone, is the other
+            // writer's too; only the files this write stored are its own.
             if started {
                 self.heartbeats.release(instant);
             }
@@ -605,13 +622,23 @@ impl WriteFence {
                     "removing the fencing files of refused instant {instant} failed: {error}"
                 );
             }
-            return Err(CoreError::instant_lost(format!(
-                "instant {instant} was not committed because another writer started an \
-                 instant at the same time ({}); the table takes one writer at a time",
-                failure.error
-            )));
+            return Err(conflict);
         }
         drop(critical_section);
+        self.refuse_other_writer(instant, action, started).await
+    }
+
+    /// Refuse the write of `instant`, whose fencing files are stored, if the
+    /// timeline shows another writer, removing those fencing files again.
+    /// `started` says whether the write started the instant's heartbeat; it
+    /// is left to the other writer when that writer holds the same instant
+    /// time.
+    pub(crate) async fn refuse_other_writer(
+        &self,
+        instant: &str,
+        action: Action,
+        started: bool,
+    ) -> Result<()> {
         let Some(conflict) = self.find_other_writer(instant, &action).await? else {
             return Ok(());
         };
@@ -640,6 +667,11 @@ impl WriteFence {
     ) -> Result<Option<OtherWriter>> {
         let listing = rollback::list_timeline(self.storage.as_ref(), &self.timeline_dir).await?;
         let is_write = |action: &str| matches!(action, "commit" | "deltacommit" | "replacecommit");
+        let not_a_writer = |timestamp: &str| {
+            self.staged_start.as_ref().is_some_and(|failed| {
+                failed.contains(timestamp) || self.heartbeats.runs_unscoped(timestamp)
+            })
+        };
         // The timeline groups fencing files by instant time, so another
         // action's files at this instant time are told apart by name. Any
         // other action at this instant time collides with this write.
@@ -668,7 +700,7 @@ impl WriteFence {
         };
         for pending in &listing.pending {
             if pending.timestamp != instant {
-                if is_write(&pending.action) {
+                if is_write(&pending.action) && !not_a_writer(&pending.timestamp) {
                     return conflict(format!(
                         "{} {} of another writer is pending",
                         pending.action, pending.timestamp
@@ -682,7 +714,8 @@ impl WriteFence {
         }
         match listing.completed.iter().find(|(timestamp, action)| {
             timestamp == instant
-                || (is_write(action)
+                || (self.staged_start.is_none()
+                    && is_write(action)
                     && !(self.commit_is_compaction && action == "commit")
                     && !self.planned_from.contains(timestamp))
         }) {
@@ -700,6 +733,18 @@ impl WriteFence {
         }
         delete_fencing_files(self.storage.as_ref(), &self.timeline_dir, instant, action).await
     }
+}
+
+/// The refusal of a write that lost a fencing file of `instant` to another
+/// writer that minted the same instant time, as two processes can, or `None`
+/// when `error` is not that.
+pub(crate) fn same_instant_time_conflict(instant: &str, error: &CoreError) -> Option<CoreError> {
+    is_fencing_file_taken(error).then(|| {
+        CoreError::instant_lost(format!(
+            "instant {instant} was not committed because another writer started an instant \
+             at the same time ({error}); the table takes one writer at a time"
+        ))
+    })
 }
 
 /// Another writer [`WriteFence::find_other_writer`] found.

@@ -241,7 +241,7 @@ impl HeartbeatClient {
         let Some(heartbeat) = state.running.get(instant) else {
             return Ok(());
         };
-        let since = Instant::now().saturating_duration_since(*locked(&heartbeat.last_beat));
+        let since = heartbeat.since_last_beat();
         if since > heartbeat.expiry {
             return Err(CoreError::instant_lost(format!(
                 "Heartbeat for instant {instant} has expired, last heartbeat {} ms ago, \
@@ -251,6 +251,41 @@ impl HeartbeatClient {
             )));
         }
         Ok(())
+    }
+
+    /// Whether the heartbeat of `instant` is live by this handle's own
+    /// record, as Java's `isHeartbeatExpired` reads its in-memory map first:
+    /// for one it runs, whether its last refresh is within the expiry, and
+    /// `false` for one it abandoned, as its next write reads it while the
+    /// file is deleted. `None` for any other, which only its file tells.
+    pub(crate) fn is_live_here(&self, instant: &str) -> Option<bool> {
+        let state = locked(&self.state);
+        if state.abandoned.contains(instant) {
+            return Some(false);
+        }
+        state
+            .running
+            .get(instant)
+            .map(|heartbeat| heartbeat.since_last_beat() <= heartbeat.expiry)
+    }
+
+    /// Whether this handle runs the heartbeat of `instant` outside any write
+    /// verb, as for an instant started with `Table::start_commit`.
+    pub(crate) fn runs_unscoped(&self, instant: &str) -> bool {
+        self.runs(instant, false)
+    }
+
+    /// Whether a write verb running on this handle, or a clone of it, runs
+    /// the heartbeat of `instant`.
+    pub(crate) fn runs_scoped(&self, instant: &str) -> bool {
+        self.runs(instant, true)
+    }
+
+    fn runs(&self, instant: &str, scoped: bool) -> bool {
+        locked(&self.state)
+            .running
+            .get(instant)
+            .is_some_and(|heartbeat| heartbeat.scope.is_some() == scoped)
     }
 
     /// Stop refreshing the heartbeat of `instant` and delete it (Java `stop`).
@@ -282,7 +317,17 @@ impl HeartbeatClient {
     /// are gone this handle reads them as expired; without a runtime to
     /// delete them on, they expire on their own.
     pub(crate) fn abandon_started_in(&self, scope: &Weak<()>) {
-        let abandoned = self.take_started_in(scope);
+        self.abandon_all(self.take_started_in(scope));
+    }
+
+    /// [`Self::abandon_started_in`] for the heartbeat of `instant`, whose
+    /// start was dropped before it finished.
+    pub(crate) fn abandon(&self, instant: &str) {
+        let taken = locked(&self.state).running.remove_entry(instant);
+        self.abandon_all(taken.into_iter().collect());
+    }
+
+    fn abandon_all(&self, abandoned: Vec<(String, Heartbeat)>) {
         if abandoned.is_empty() {
             return;
         }
@@ -318,6 +363,11 @@ impl HeartbeatClient {
 }
 
 impl Heartbeat {
+    /// How long ago this heartbeat was last stored, on Tokio's clock.
+    fn since_last_beat(&self) -> Duration {
+        Instant::now().saturating_duration_since(*locked(&self.last_beat))
+    }
+
     async fn stop_and_delete(self, instant: String) {
         let _ = self.stop.send(true);
         let _ = self.refresher.await;
@@ -358,11 +408,19 @@ async fn refresh(
             );
             return;
         }
-        match storage.put_file(&path, Bytes::new()).await {
-            Ok(()) => *locked(&last_beat) = now,
-            Err(error) => log::warn!(
+        // Bounded by the refresh period, so a hung request costs one missed
+        // beat and the next tick tries again, rather than outlasting the expiry.
+        let bound = settings.refresh_period();
+        match tokio::time::timeout(bound, storage.put_file(&path, Bytes::new())).await {
+            Ok(Ok(())) => *locked(&last_beat) = now,
+            Ok(Err(error)) => log::warn!(
                 "Failed to update heartbeat for instant {instant}; will retry on next tick: \
                  {error}"
+            ),
+            Err(_) => log::warn!(
+                "Updating heartbeat for instant {instant} took longer than {} ms; will retry \
+                 on next tick",
+                bound.as_millis()
             ),
         }
     }
