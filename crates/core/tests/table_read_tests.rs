@@ -5604,3 +5604,36 @@ mod streams_polled_past_their_end {
         Ok(())
     }
 }
+
+/// File group reader version 1 must reconcile a base-only slice to the table
+/// schema, as version 2 does (#1302). The base file of
+/// `v6_simplekeygen_hivestyle_no_metafields` still carries the five `_hoodie_*`
+/// meta columns even though the table does not populate them, so an
+/// unreconciled read returns five columns too many.
+#[tokio::test]
+async fn v1_base_only_slice_reconciles_to_the_table_schema() -> Result<()> {
+    let path = SampleTable::V6SimplekeygenHivestyleNoMetafields.path(TableFormat::MorParquet);
+    let table = Table::new(&path).await?;
+
+    let schema_for = |version: &'static str| {
+        let table = &table;
+        async move {
+            let options = ReadOptions::new()
+                .with_hudi_option("hoodie.read.file.group.reader.version", version);
+            let batches = table.read(&options).await?;
+            let schema = batches.first().map(|batch| batch.schema()).ok_or_else(|| {
+                CoreError::InvalidValue(format!("reader version {version} returned no batch"))
+            })?;
+            Ok::<_, CoreError>(schema)
+        }
+    };
+
+    let v1 = schema_for("1").await?;
+    let v2 = schema_for("2").await?;
+
+    assert_eq!(
+        v1, v2,
+        "reader version 1 must return the same schema as version 2 for a base-only slice"
+    );
+    Ok(())
+}

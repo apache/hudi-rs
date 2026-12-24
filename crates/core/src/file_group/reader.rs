@@ -1228,7 +1228,25 @@ impl FileGroupReader {
             // Nothing to merge — a copy-on-write slice, or a read-optimized read
             // that ignores the log files. Served by the base file reader, not by
             // either file group reader, so the version above does not reach it.
-            self.read_base_file_eager(base_file_path).await?
+            let base_batch = self.read_base_file_eager(base_file_path).await?;
+            // Reader version 1 must reconcile a base-only slice to the table schema
+            // just as version 2 does (#1302): the base file can carry stale columns
+            // (meta fields when `hoodie.populate.meta.fields=false`, or a column
+            // type that a later writer promoted). Restore the table's declared
+            // layout so a base-only read returns the same columns and types as the
+            // merged path (which reconciles after the merge, below).
+            if let Some(target) = self.stream_target_schema(
+                Some(&base_batch.schema()),
+                &self.read_projection(&options)?,
+                None,
+            ) {
+                crate::schema::batch_evolution::project_batch_to_schema(
+                    &base_batch,
+                    &Arc::new(target),
+                )?
+            } else {
+                base_batch
+            }
         } else {
             // A slice with no base file has no footer to take the columns from.
             let log_only_schema = if base_file_path.is_empty() {
