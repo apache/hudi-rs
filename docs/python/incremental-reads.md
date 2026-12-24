@@ -70,7 +70,8 @@ The bounds accept the same formats as [time travel](time-travel.md#timestamp-for
   updated three times in the window comes back once.
 - Rows deleted in the window are not returned, and nothing marks them as deleted.
 - Rows whose last change is outside the window are not returned.
-- A compaction keeps each row's commit time, so it adds nothing to incremental reads.
+- A [compaction](maintenance.md#compact-a-merge-on-read-table) keeps each row's commit time, so
+  it adds nothing to incremental reads.
 
 Incremental reads support `filters` (partition filters prune partitions) and `projection`;
 `read_stream` does not take the incremental query type yet.
@@ -103,13 +104,12 @@ print(rows)
 []
 ```
 
-The end above is in local time, matching the `LOCAL` timeline time zone hudi-rs gives new
-tables, so the consumer must run in the writer's time zone. Take the time in UTC only when the
-table's `hoodie.table.timeline.timezone` property is `UTC`; read it with
-`table.hudi_options().get("hoodie.table.timeline.timezone")`. When the property is unset, as on
-tables Spark creates, the instants are in the writer's local time, though `HudiTable.timezone`
-reports `utc`. The first checkpoint can be the `completion_time` of the write the consumer
-starts after, or `"0"` to start from the beginning of the active timeline.
+The end above is in local time, matching the `LOCAL` timeline time zone hudi-rs gives new tables,
+so the consumer must run in the writer's time zone. Take the time in UTC only when the table's
+`hoodie.table.timeline.timezone` property is `UTC`, which `HudiTable.timezone` reports as `utc`. A
+table that does not set the property, as on tables Spark creates, is in the writer's local time,
+and `HudiTable.timezone` reports `local`. The first checkpoint can be the `completion_time` of the
+write the consumer starts after, or `"0"` to start from the beginning of the active timeline.
 
 The lag must exceed the time a writer takes to store its completed instant after minting the
 completion time, plus any amount by which the consumer's clock runs ahead of the writer's. A
@@ -131,6 +131,6 @@ later with an earlier completion time; use an end bound you choose, as above, or
 - The window covers commits on the active timeline only. Commits archived after the timeline
   passes `hoodie.keep.max.commits` (30 by default) are skipped even when they are inside the
   window, so a consumer must read at least once every `hoodie.keep.min.commits` (20) commits,
-  or raise both bounds.
+  or raise both bounds. See [timeline archival](maintenance.md#timeline-archival).
 - A table written without meta fields (`hoodie.populate.meta.fields=false`) refuses incremental
   reads, since its rows carry no commit time.

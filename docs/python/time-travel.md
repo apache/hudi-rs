@@ -61,12 +61,9 @@ Time travel also works with filters, projection and `read_stream`.
 
 Epoch and RFC 3339 values are converted to the table's timeline time zone
 (`hoodie.table.timeline.timezone`). hudi-rs creates tables with `LOCAL`, the writing machine's
-local time, like the Spark writer. Check the property itself with
-`table.hudi_options().get("hoodie.table.timeline.timezone")`: when it is unset, as on tables
-Spark creates, the instants are in the writer's local time, but `HudiTable.timezone` reports
-`utc` and epoch and RFC 3339 values are converted to UTC, so pass such a table a timeline-format
-time in the writer's local time. A date alone (`2026-12-13`) or a time without an offset
-(`2026-12-13T10:00:00`) is refused:
+local time, like the Spark writer. A table that does not set the property, as on tables Spark
+creates, is in local time too. `HudiTable.timezone` reports the time zone used, `utc` or `local`. A
+date alone (`2026-12-13`) or a time without an offset (`2026-12-13T10:00:00`) is refused:
 
 ```python
 from hudi import HudiCoreError
@@ -119,7 +116,7 @@ completion time, reading by a version number, and reading by a named tag or save
 - The timeline lists only active instants. Once the timeline grows past
   `hoodie.keep.max.commits` (30 by default), the oldest commits are archived and no longer
   appear in `get_timeline()`, although their timestamps still work for time travel as long as
-  their files are on storage.
+  their files are on storage. See [timeline archival](maintenance.md#timeline-archival).
 - hudi-rs does not clean old file versions, so on a table only hudi-rs writes, every past
   commit's files stay on storage. A table that Spark cleans loses the file versions the cleaner
   removed; since 0.7.0 a time-travel read to a timestamp older than the latest clean retains

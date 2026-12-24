@@ -50,3 +50,8 @@ ffi-test-hooks = []
 hudi = { path = "../hudi", version = "0.8.0-dev", default-features = false }
 arrow = { workspace = true, features = ["ffi"] }
 tokio = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+serial_test = { workspace = true }
+tempfile = { workspace = true }

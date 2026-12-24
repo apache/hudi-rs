@@ -31,7 +31,9 @@ use crate::Result;
 use crate::config::table::HudiTableConfig::{OrderingFields, RecordMergeStrategy};
 use crate::error::CoreError;
 use crate::expr::ExprOperator;
-use crate::expr::filter::{Filter, filters_to_row_mask, validate_fields_against_schemas};
+use crate::expr::filter::{
+    Filter, filters_to_row_mask, filters_to_row_mask_strict, validate_fields_against_schemas,
+};
 use crate::index::{HoodieIndex, HoodieKey, is_record_index_enabled};
 use crate::keygen::encodes_single_key_field_name;
 use crate::keygen::record_key::{
@@ -66,8 +68,8 @@ pub(crate) use compaction::{await_async_compaction, compact_table, maybe_compact
 use cow::*;
 use mor::*;
 use rows::*;
-pub(crate) use validate::ensure_writable_table_version;
 use validate::*;
+pub(crate) use validate::{ensure_parquet_base_file_format, ensure_writable_table_version};
 
 /// Options controlling an upsert.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -99,9 +101,10 @@ enum RewriteKind {
 type Fencing = futures::future::BoxFuture<'static, Result<()>>;
 
 /// Critical section 1: request the action. Mints the instant time under the
-/// table lock and returns it with the [`Fencing`] that stores its fencing
-/// files (requested + inflight) and releases the lock; the write's heavy work
-/// runs unlocked.
+/// table lock and returns it with the [`Fencing`] that starts its heartbeat,
+/// stores its fencing files (requested + inflight), releases the lock and
+/// refuses the write when the timeline shows another writer (see
+/// [`crate::write::WriteFence`]); the write's heavy work runs unlocked.
 ///
 /// A caller may read and plan while the instant is fenced, and awaits the
 /// fencing before it stores a marker or a data file. `kind` picks the
@@ -136,10 +139,10 @@ async fn begin_instant(
     requested_bytes: Vec<u8>,
 ) -> Result<(String, Fencing)> {
     let storage = table.file_system_view.storage.clone();
-    let timeline_dir = timeline_dir(table);
     let inflight_bytes =
         crate::write::inflight_commit_metadata_bytes(operation, is_layout_two(table))?;
     let fences_metadata_commit = crate::write::metadata::fences_metadata_commit_with_instant(table);
+    let fence = crate::write::WriteFence::new(table, fences_metadata_commit)?;
     let lock = crate::write::lock::lock_provider_for(table);
     let critical_section = lock.lock().await?;
     let instant = generate_instant_time(&crate::write::metadata::timeline_timezone(
@@ -148,23 +151,22 @@ async fn begin_instant(
     .await;
     let fenced = instant.clone();
     let fencing = Box::pin(async move {
-        let _critical_section = critical_section;
-        crate::write::fence_timeline_instant_and(
-            storage.as_ref(),
-            &timeline_dir,
-            &fenced,
-            action,
-            requested_bytes,
-            inflight_bytes,
-            async {
-                if fences_metadata_commit {
-                    crate::write::metadata::fence_metadata_commit(storage.as_ref(), &fenced)
-                        .await?;
-                }
-                Ok(())
-            },
-        )
-        .await
+        fence
+            .fence(
+                &fenced,
+                action,
+                requested_bytes,
+                inflight_bytes,
+                critical_section,
+                async {
+                    if fences_metadata_commit {
+                        crate::write::metadata::fence_metadata_commit(storage.as_ref(), &fenced)
+                            .await?;
+                    }
+                    Ok(())
+                },
+            )
+            .await
     });
     Ok((instant, fencing))
 }
@@ -676,7 +678,9 @@ pub async fn delete_filter(table: &mut Table, filter: Filter) -> Result<WriteRes
     // file group's worker evaluates the filter itself; groups without matches
     // write nothing, and a zero-match delete aborts the fenced instant.
     ensure_rewrite_supported(table)?;
-    let schema = table.get_schema_with_meta_fields().await?;
+    // The columns a read returns: a table that does not populate meta fields has
+    // no `_hoodie_*` column to match.
+    let schema = table.data_schema_for_read().await?;
     validate_fields_against_schemas(std::slice::from_ref(&filter), [&schema])?;
     let instant = request_rewrite_instant(table, "DELETE", RewriteKind::Commit).await?;
     let plans = merge_plans_for_slices(
@@ -727,8 +731,11 @@ pub async fn update_filter(
         return mor_update_filter(table, filter, updates).await;
     }
     ensure_rewrite_supported(table)?;
+    validate_fields_against_schemas(
+        std::slice::from_ref(&filter),
+        [&table.data_schema_for_read().await?],
+    )?;
     let schema = table.get_schema_with_meta_fields().await?;
-    validate_fields_against_schemas(std::slice::from_ref(&filter), [&schema])?;
     let meta: HashSet<&str> = MetaField::field_names_with_operation()
         .into_iter()
         .collect();
@@ -806,6 +813,7 @@ pub async fn delete_keys(table: &mut Table, delete_keys: &[HoodieKey]) -> Result
     if delete_keys.is_empty() {
         // Nothing to write, but a table a delete is refused on still refuses it.
         table.validate_configs_for_write()?;
+        ensure_parquet_base_file_format(table)?;
         if table.is_mor() {
             ensure_mor_merge_supported(table)?;
         } else {
@@ -946,6 +954,17 @@ async fn replaced_groups_from_listing(
     ))
 }
 
+/// The (partition, file id) of each latest file slice of the table that
+/// [`replaced_groups_from_listing`] lists: the file groups an overwrite of
+/// the whole table replaces.
+pub(crate) async fn latest_file_groups(table: &Table) -> Result<Vec<(String, String)>> {
+    let (.., slices, _) = replaced_groups_from_listing(table, None).await?;
+    Ok(slices
+        .into_iter()
+        .map(|slice| (slice.partition_path.clone(), slice.file_id().to_string()))
+        .collect())
+}
+
 /// RLI tombstones for keys that a replace commit drops.
 ///
 /// Java emits these at replacecommit time (BaseRecordIndexer's left-anti-join
@@ -977,16 +996,14 @@ async fn rli_deletes_for_replaced_groups(
     let millis = crate::write::metadata::instant_millis(&table.hudi_configs, instant)?;
     let mut entries = Vec::new();
     for slice in replaced {
-        let batch = reader.read_file_slice(slice, &options).await?;
-        if batch.num_rows() == 0 {
-            continue;
-        }
         // A table without populated meta fields has no record keys to index;
         // there is nothing to tombstone and nothing to fail over.
-        if batch.column_by_name(key_field).is_none() {
+        let Some(keys) =
+            crate::write::metadata::record_keys_of_slice(&reader, slice, &options).await?
+        else {
             continue;
-        }
-        for key in keys(&batch, key_field)? {
+        };
+        for key in keys {
             if surviving_keys.contains(&key) {
                 continue;
             }

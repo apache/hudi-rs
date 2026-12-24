@@ -46,11 +46,13 @@ design as implemented in `crates/core/src/write/`.
   locking.
 - Merge-on-read compaction (experimental), on demand or triggered after delta
   commits, and inline compaction of the metadata table (§5.1).
+- DataFusion `INSERT INTO` and `INSERT OVERWRITE` through the `hudi-datafusion`
+  table provider, which run `append` and `overwrite`.
 
 **Not yet implemented**
 
-- Write bindings for C++ / DataFusion (the read path covers those; Python has the
-  full write API).
+- Write bindings for C++ (the read path covers it; Python has the full write
+  API).
 - Clustering and cleaning as *drivers* (hudi-rs interoperates with Spark-run
   clustering and cleaning, but does not schedule or execute them natively);
   log compaction; compaction strategies other than "every file slice with log
@@ -145,11 +147,68 @@ registry). Two short critical sections per write:
 The data-writing work between the two sections runs outside any lock.
 
 A table supports one writer handle at a time, including across `Table`
-handles in the same process. The lock does not make concurrent writers safe:
-planning reads a snapshot taken before the request section, nothing detects
-conflicts at completion, and eager rollback (§3.4) treats every pending write
-instant as failed, so a second writer can roll back a write that is still
-running.
+handles in the same process. A write refuses `hoodie.write.concurrency.mode`
+other than `SINGLE_WRITER` and `hoodie.write.lock.provider` other than
+`InProcessLockProvider`, which it cannot honor. The lock does not make
+concurrent writers safe, since it spans one process and planning reads a
+snapshot taken before the request section; a second writer is refused instead:
+
+- **Heartbeat.** The request section stores an empty
+  `.hoodie/.heartbeat/{instant}` object before the requested file, as Java's
+  `HoodieHeartbeatClient` does, and a background task stores it again every
+  `hoodie.client.heartbeat.interval_in_ms` (default 60000), or every half
+  expiry when one tolerable miss makes the expiry a single interval. The write
+  deletes it once its instant completes, or when it fails. It expires once
+  older than the interval times `hoodie.client.heartbeat.tolerable.misses`
+  (default 10). A writer judges another writer's heartbeat by its own
+  settings, as Java does, so every writer of a table must use the same
+  interval and tolerable misses: a writer with a shorter expiry rolls back a
+  write that is still running.
+- **Start guard.** Eager rollback (§3.4) does not roll back a pending write
+  whose heartbeat is live; the write that found it fails with
+  `CoreError::WriteConflict`.
+- **Post-fence check.** Once its fencing files are stored, a write lists the
+  timeline again and fails with `WriteConflict` when it shows another pending
+  write, or a completed write the plan did not see (a compaction completing on
+  a merge-on-read table aside), removing its own fencing files. An instant of
+  another action at the write's own instant time is another write's. Of two
+  writes that overlap, at least one sees the other this way; both may fail.
+- **Same instant time.** Two processes can mint the same instant time, and
+  the heartbeat is named by the instant time alone. A write that loses a
+  fencing file to another write of the same instant time (the requested file
+  to one of its action, the metadata table's to one of another), or that the
+  post-fence check refuses for one, fails with `WriteConflict`, stops
+  refreshing the heartbeat without deleting it, and removes only the fencing
+  files it stored.
+- **Own expiry.** A write whose own heartbeat has not been stored within the
+  expiry fails before the complete section, since another writer may be
+  rolling it back.
+- **Completion check.** In the complete section, right before it stores its
+  completed instant, a write verb or staged commit lists the timeline and
+  fails with `WriteConflict` when its inflight file is gone or a pending
+  rollback targets it. It rolls back what it wrote to the metadata table, and
+  a write verb deletes the data files it stored, since a rollback planned from
+  the markers before a file was stored does not delete it; a staged commit
+  leaves its files to the caller's rollback. An instant another commit
+  completed meanwhile is refused too, with the metadata table left as that
+  commit wrote it. The check narrows the window rather than closing it:
+  completion and rollback in different processes are not mutually excluded.
+
+This covers the data writes of the verbs above on table version 8 and later.
+An instant started with `Table::start_commit` keeps a heartbeat the same way,
+from before its requested file until it is committed or rolled back, so the
+verbs refuse to roll it back while its heartbeat is live. `start_commit` applies
+the start guard, the post-fence check and the same-instant-time rule too, but
+rolls back no failed write: it passes over pending writes whose heartbeats it
+found missing or expired, and the other open instants of its own `Table`
+handle, and counts a completed write only at its own instant time
+(`writer-spec.md`, Commit).
+It does not cover table services: a compaction of the table, or of its
+metadata table, keeps no heartbeat and makes no post-fence check, so one run
+by another process can still race a write. A writer killed without cleanup
+leaves a heartbeat that blocks other writers until it expires. Writers that
+keep no heartbeat (Java in `EAGER` mode, older hudi-rs) are still rolled back
+by, and still roll back, the writers that do.
 
 ### 3.3 Ordering and fencing
 
@@ -183,8 +242,11 @@ deltacommit source already admits it.
   node): `.hoodie/.temp/{instant}/MARKERS{N}` files listing
   `{partition}/{file}.marker.{CREATE|MERGE}` entries, written before any data
   file.
-- Failed writes are rolled back **eagerly** on the next table load for write:
-  markers identify files to delete, orphan MDT deltacommits are removed, and a
+- Failed writes are rolled back **eagerly** on the next table load for write.
+  A pending write is failed when its heartbeat (§3.2) is missing or expired,
+  checked against a second listing, since a write that completed meanwhile has
+  deleted its heartbeat. Markers identify files to delete, orphan MDT
+  deltacommits are removed, the heartbeat is deleted, and a
   rollback plan + metadata (Avro OCF) are written like the Java writer's
   rollback action. The plan takes Java's table-version-8 marker-based shape
   (one request per file, absolute paths) and is persisted before any delete;
@@ -200,14 +262,17 @@ instants move into `.hoodie/timeline/history/` as `HoodieLSMTimelineInstant`
 parquet files tracked by `manifest_N` + `_version_` files. Archival keeps
 the last completed commit before the earliest pending write instant (including
 Spark-scheduled compaction and clustering), so the reader's archival boundary
-never passes a pending instant. Reads never open the history: an instant below
-the earliest active instant counts as committed (Java's
+never passes a pending instant. Commit visibility never opens the history: an
+instant below the earliest active instant counts as committed (Java's
 `isBeforeTimelineStarts`), since archival only moves completed instants, and
 the same rule admits MDT base files whose instant the MDT timeline has
-archived. The MDT's own timeline is *not* archived yet. Java's archiver also
-holds data archival behind the latest MDT compaction; this one does not, since
-an archived instant's MDT log blocks stay readable through its active MDT
-deltacommit (§3.3).
+archived. Slice planning on layout 2 reads it only to place the log file of an
+archived delta commit that a later base slice follows, when the plans of the
+active compactions after it cannot: it then reads the completion times of those
+instants from the history files whose range holds them. The MDT's own
+timeline is *not* archived yet. Java's archiver also holds data archival behind
+the latest MDT compaction; this one does not, since an archived instant's MDT
+log blocks stay readable through its active MDT deltacommit (§3.3).
 
 ## 4. Writing data
 
@@ -485,7 +550,8 @@ crates/core/src/write/
   markers.rs    marker files (timeline-server-based format)
   rollback.rs   eager rollback of failed writes
   archival.rs   LSM timeline archival
-  lock.rs       LockProvider + InProcessLockProvider
+  lock.rs       LockProvider + InProcessLockProvider, refused lock settings
+  heartbeat.rs  writer heartbeats (Java HoodieHeartbeatClient)
   keygen.rs     record keys and partition paths for write batches
                 (key encoding shared with readers: crates/core/src/keygen/)
 
