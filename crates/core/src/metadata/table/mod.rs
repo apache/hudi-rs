@@ -164,6 +164,13 @@ impl Table {
             .with_shared_storage(self.storage.clone())
             .build()
             .await
+            .map_err(|e| match e {
+                // The data table exists, so a missing metadata table is not a missing table.
+                CoreError::TableNotFound(msg) => {
+                    CoreError::MetadataTable(format!("metadata table is missing: {msg}"))
+                }
+                e => e,
+            })
     }
 
     /// Fetch records from the `files` partition of metadata table
@@ -340,6 +347,33 @@ impl Table {
 
         self.read_files_partition(&reader, &file_slices, &pruned)
             .await
+    }
+
+    /// The partition paths the `__all_partitions__` record of the `files`
+    /// partition lists, as of this data table's snapshot.
+    ///
+    /// # Note
+    /// Must be called on a DATA table, not a METADATA table.
+    pub(crate) async fn metadata_table_partition_paths(&self) -> Result<Vec<String>> {
+        let (mdt, valid) = self.metadata_table_as_of_snapshot().await?;
+        let Some((reader, file_slices)) = mdt.files_partition_reader(None).await? else {
+            return Ok(Vec::new());
+        };
+        let reader = reader.with_valid_instants(valid);
+        let key = FilesPartitionRecord::ALL_PARTITIONS_KEY;
+        let records = mdt
+            .read_files_partition(&reader, &file_slices, &[key])
+            .await?;
+        Ok(records
+            .get(key)
+            .map(|record| {
+                record
+                    .partition_names()
+                    .into_iter()
+                    .map(String::from)
+                    .collect()
+            })
+            .unwrap_or_default())
     }
 
     /// Read records from the `files` partition's `file_slices` with `reader`.
@@ -2035,6 +2069,7 @@ mod tests {
                 storage.as_ref(),
                 instant,
                 HashMap::from([(FilesPartitionRecord::PARTITION_NAME.to_string(), stats)]),
+                "local",
             )
             .await
             .unwrap();
@@ -2053,7 +2088,7 @@ mod tests {
         /// commit, then its completed instant on the data timeline. The file
         /// itself is left for the caller to delete or keep.
         async fn clean(table: &Table, partition: &str, file: &str) -> String {
-            let instant = crate::write::append::generate_instant_time().await;
+            let instant = crate::write::append::generate_instant_time("local").await;
             put_timeline_file(table, &format!("{instant}.clean.requested")).await;
             put_timeline_file(table, &format!("{instant}.clean.inflight")).await;
             metadata_delta(
@@ -2062,7 +2097,7 @@ mod tests {
                 &[(partition.to_string(), file.to_string(), 0, true)],
             )
             .await;
-            let completion = crate::write::append::generate_instant_time().await;
+            let completion = crate::write::append::generate_instant_time("local").await;
             put_timeline_file(table, &format!("{instant}_{completion}.clean")).await;
             instant
         }
@@ -2181,7 +2216,7 @@ mod tests {
         async fn a_handle_reads_a_metadata_table_compacted_before_an_unseen_commit_completed() {
             let dir = tempfile::tempdir().unwrap();
             table_at_c5(dir.path()).await;
-            let in_flight = crate::write::append::generate_instant_time().await;
+            let in_flight = crate::write::append::generate_instant_time("local").await;
             let mut writer =
                 Table::new_with_options(dir.path().to_str().unwrap(), [(MAX_DELTA_COMMITS, "1")])
                     .await
@@ -2322,7 +2357,7 @@ mod tests {
             for action in ["commit", "clean"] {
                 let dir = tempfile::tempdir().unwrap();
                 let writer = table_at_c5(dir.path()).await;
-                let pending = crate::write::append::generate_instant_time().await;
+                let pending = crate::write::append::generate_instant_time("local").await;
                 put_timeline_file(&writer, &format!("{pending}.{action}.requested")).await;
                 put_timeline_file(&writer, &format!("{pending}.{action}.inflight")).await;
 
@@ -2336,7 +2371,7 @@ mod tests {
                     &[(partition.clone(), unseen.to_string(), 1, false)],
                 )
                 .await;
-                let completion = crate::write::append::generate_instant_time().await;
+                let completion = crate::write::append::generate_instant_time("local").await;
                 put_timeline_file(&writer, &format!("{pending}_{completion}.{action}")).await;
 
                 let mdt = handle.get_or_init_metadata_table().await.unwrap();
@@ -2509,8 +2544,8 @@ mod tests {
             let handle = Table::new(path).await.unwrap();
             let at_c5 = planned(&Table::new(path).await.unwrap()).await;
 
-            let replace = crate::write::append::generate_instant_time().await;
-            let completion = crate::write::append::generate_instant_time().await;
+            let replace = crate::write::append::generate_instant_time("local").await;
+            let completion = crate::write::append::generate_instant_time("local").await;
             let mdt_timeline = dir.path().join(".hoodie/metadata/.hoodie/timeline");
             for name in [
                 format!("{replace}.replacecommit.requested"),
@@ -2546,7 +2581,7 @@ mod tests {
             ] {
                 let dir = tempfile::tempdir().unwrap();
                 let path = dir.path().to_str().unwrap();
-                let pending = crate::write::append::generate_instant_time().await;
+                let pending = crate::write::append::generate_instant_time("local").await;
                 table_at_c5(dir.path()).await;
                 let mut writer = Table::new_with_options(path, [(MAX_DELTA_COMMITS, "1")])
                     .await
@@ -2578,7 +2613,7 @@ mod tests {
                     );
                 }
 
-                let completion = crate::write::append::generate_instant_time().await;
+                let completion = crate::write::append::generate_instant_time("local").await;
                 put_timeline_file(
                     &writer,
                     &format!("{pending}_{completion}.{completed_action}"),
@@ -2730,8 +2765,8 @@ mod tests {
         async fn a_cached_plan_is_not_reused_once_a_pending_instant_completes() {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().to_str().unwrap();
-            let pending = crate::write::append::generate_instant_time().await;
-            let completion = crate::write::append::generate_instant_time().await;
+            let pending = crate::write::append::generate_instant_time("local").await;
+            let completion = crate::write::append::generate_instant_time("local").await;
             let writer = table_at_c5(dir.path()).await;
             put_timeline_file(&writer, &format!("{pending}.commit.requested")).await;
             put_timeline_file(&writer, &format!("{pending}.inflight")).await;
@@ -2808,7 +2843,7 @@ mod tests {
             let path = dir.path().to_str().unwrap();
             let mut writer = table_at_c5(dir.path()).await;
             // A crashed write, which the next write rolls back.
-            let crashed = crate::write::append::generate_instant_time().await;
+            let crashed = crate::write::append::generate_instant_time("local").await;
             put_timeline_file(&writer, &format!("{crashed}.commit.requested")).await;
             put_timeline_file(&writer, &format!("{crashed}.inflight")).await;
             writer.append([rows("ny", &[("c", 3)])]).await.unwrap();

@@ -155,7 +155,9 @@ impl FileGroupReader {
             if let Some(path) = &slice.base_file {
                 self.refuse_bootstrap_skeleton(path)?;
             }
-            let data_schema = self.v2_slice_schema(slice.base_path(), options).await?;
+            let data_schema = self
+                .v2_slice_schema(slice.base_path(), &slice.log_files, options)
+                .await?;
             let op_name = MetaField::Operation.as_ref();
             let synthetic_operation = data_schema
                 .as_ref()
@@ -258,6 +260,7 @@ impl FileGroupReader {
         Ok(scan.current_instant_log_blocks.into_iter().rev().collect())
     }
 
+    /// Fused, like a slice stream: a poll after the end returns `None`.
     fn finish_changelog(
         &self,
         changes: BoxStream<'static, Result<ChangelogBatch>>,
@@ -296,6 +299,7 @@ impl FileGroupReader {
                 Ok::<_, CoreError>(stream::iter(parts))
             })
             .try_flatten()
+            .fuse()
             .boxed())
     }
 

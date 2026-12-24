@@ -179,6 +179,21 @@ impl MarkersGate {
     }
 }
 
+/// Store one direct marker (Java `DirectWriteMarkers`), for a write that adds
+/// files to its instant over time. An existing marker is kept, as Java's
+/// `WriteMarkers#createIfNotExists` keeps it.
+pub(crate) async fn create_direct_marker(
+    storage: &Storage,
+    instant: &str,
+    marker: &Marker,
+) -> Result<()> {
+    let path = format!("{}/{}", marker_dir(instant), marker.name());
+    match storage.put_file_if_absent(&path, Vec::new()).await {
+        Ok(()) | Err(crate::storage::error::StorageError::AlreadyExists(..)) => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// Delete the files [`write_markers`] stored for an instant, after it commits.
 /// Best-effort like [`delete_marker_dir`], which lists the directory first
 /// and so also removes markers another writer laid out differently.

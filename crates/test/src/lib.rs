@@ -525,6 +525,12 @@ impl QuickstartTripsTable {
         path_buf.to_str().unwrap().to_string()
     }
 
+    pub fn path_fresh(&self, format: TableFormat) -> String {
+        let zip_path = self.zip_path_for(format);
+        let path_buf = extract_test_table_fresh(zip_path.as_ref()).join(self.as_ref());
+        path_buf.to_str().unwrap().to_string()
+    }
+
     /// Where this fixture's Spark snapshot lives.
     ///
     /// Beside the table directory, never inside it: a full-table read lists the
