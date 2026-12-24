@@ -57,6 +57,12 @@ pub(crate) const DEFAULT_COLUMN_STATS_NUM_FILE_GROUPS: usize = 2;
 /// Java `hoodie.metadata.index.partition.stats.file.group.count` default.
 pub(crate) const DEFAULT_PARTITION_STATS_NUM_FILE_GROUPS: usize = 1;
 
+/// Ceiling on the empty base files of one metadata partition put at once when
+/// the metadata table is bootstrapped. No bootstrapped partition has more
+/// shards than this (the record index's 10 are the most), so each puts its
+/// base files in one round of requests.
+const EMPTY_BASE_FILE_PUT_CONCURRENCY: usize = 16;
+
 /// Write option for the block compression of every metadata-table HFile: base
 /// files, HFile log blocks and compacted bases, under Java's HFile compression
 /// key, parsed as Java parses it: an absent or empty value means `GZ`, and a
@@ -376,19 +382,32 @@ async fn bootstrap_empty_hfile_partition(
         instant,
     )
     .await?;
-    let mut stats = Vec::with_capacity(num_file_groups);
-    for shard in 0..num_file_groups {
-        let file_id = file_id_fn(shard);
-        let base_name = format!("{file_id}_0-0-0_{instant}.hfile");
-        let empty = encode_metadata_hfile(&[], schema_json, codec)?;
-        let size = empty.len() as i64;
-        storage
-            .put_file(
-                &format!("{METADATA_BASE}/{partition_name}/{base_name}"),
-                empty,
-            )
-            .await?;
-        stats.push(HoodieWriteStat {
+    // Every shard's base file is the same empty HFile, so it is encoded once.
+    let empty = bytes::Bytes::from(encode_metadata_hfile(&[], schema_json, codec)?);
+    let size = empty.len() as i64;
+    let shards: Vec<usize> = (0..num_file_groups).collect();
+    let file_ids = crate::util::concurrency::bounded_in_order(
+        &shards,
+        EMPTY_BASE_FILE_PUT_CONCURRENCY,
+        |&shard| {
+            let empty = empty.clone();
+            async move {
+                let file_id = file_id_fn(shard);
+                let base_name = format!("{file_id}_0-0-0_{instant}.hfile");
+                storage
+                    .put_file(
+                        &format!("{METADATA_BASE}/{partition_name}/{base_name}"),
+                        empty,
+                    )
+                    .await?;
+                Ok((file_id, base_name))
+            }
+        },
+    )
+    .await?;
+    let stats = file_ids
+        .into_iter()
+        .map(|(file_id, base_name)| HoodieWriteStat {
             file_id: Some(file_id),
             path: Some(format!("{partition_name}/{base_name}")),
             base_file: Some(base_name),
@@ -398,8 +417,8 @@ async fn bootstrap_empty_hfile_partition(
             file_size_in_bytes: Some(size),
             partition_path: Some(partition_name.to_string()),
             ..Default::default()
-        });
-    }
+        })
+        .collect();
     write_metadata_commit(
         storage,
         instant,

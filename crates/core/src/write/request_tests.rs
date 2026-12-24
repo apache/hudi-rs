@@ -510,6 +510,63 @@ async fn test_merge_on_read_delete_puts_file_group_logs_together() {
     assert_eq!(serial_round_trips(&delete_logs), 1, "{delete_logs:?}");
 }
 
+/// Creating a table puts each metadata partition's empty base files together,
+/// after the partition's metadata file.
+#[tokio::test]
+async fn test_create_puts_metadata_partition_base_files_together() {
+    let recording = record_all_storage_requests(DELAY);
+    let _cores = fix_available_cores(16);
+    let dir = tempfile::tempdir().unwrap();
+    // See requests_on.
+    tokio::time::pause();
+    Table::create(dir.path().to_str().unwrap())
+        .with_table_name("t")
+        .with_record_key_fields(["id"])
+        .with_partition_fields(["city"])
+        .with_ordering_fields(["ts"])
+        .create()
+        .await
+        .unwrap();
+    tokio::time::resume();
+    let requests = recording.log.all_requests();
+    for (partition, shards) in [
+        ("column_stats", 2),
+        ("record_index", 10),
+        ("partition_stats", 1),
+    ] {
+        let puts_in = |suffix: &str| -> Vec<Request> {
+            requests
+                .iter()
+                .filter(|r| {
+                    r.kind == RequestKind::Put
+                        && target(&r.path) == format!("metadata {partition}")
+                        && r.path.ends_with(suffix)
+                })
+                .cloned()
+                .collect()
+        };
+        let base_files = puts_in(".hfile");
+        assert_eq!(base_files.len(), shards, "{partition}: {base_files:?}");
+        assert_eq!(
+            serial_round_trips(&base_files),
+            1,
+            "{partition}: {base_files:?}"
+        );
+        let partition_metadata = puts_in(crate::table::partition::PARTITION_METAFIELD_PREFIX);
+        assert_eq!(
+            partition_metadata.len(),
+            1,
+            "{partition}: {partition_metadata:?}"
+        );
+        assert!(
+            base_files
+                .iter()
+                .all(|file| file.start >= partition_metadata[0].end),
+            "{partition}: {partition_metadata:?} then {base_files:?}"
+        );
+    }
+}
+
 /// A write that finds a failed write rolls it back and then lists the
 /// timeline again, since the listing it searched no longer holds.
 #[tokio::test]
