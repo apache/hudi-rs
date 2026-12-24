@@ -416,6 +416,33 @@ impl TimelineLoader {
         &pending - &completed
     }
 
+    /// The `pending` instant times, from [`Self::pending_instant_times`], of
+    /// the actions that write metadata table index records; `{ts}.inflight`
+    /// is a commit's inflight file in both timeline layouts.
+    pub(crate) fn pending_write_instant_times(
+        files: &[FileMetadata],
+        pending: &HashSet<String>,
+    ) -> HashSet<String> {
+        const WRITES: [&str; 7] = [
+            "commit",
+            "deltacommit",
+            "replacecommit",
+            "compaction",
+            "clustering",
+            "logcompaction",
+            "inflight",
+        ];
+        files
+            .iter()
+            .filter_map(|file_info| {
+                let (timestamp, _, is_pending) = instant_file_times(&file_info.name)?;
+                let action = file_info.name.split('.').nth(1)?;
+                (is_pending && pending.contains(timestamp) && WRITES.contains(&action))
+                    .then(|| timestamp.to_string())
+            })
+            .collect()
+    }
+
     /// The greatest requested or completion time in a listing of the active
     /// timeline, across every action.
     pub(crate) fn latest_instant_time(files: &[FileMetadata]) -> Option<String> {

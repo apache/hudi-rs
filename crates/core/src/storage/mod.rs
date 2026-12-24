@@ -854,6 +854,17 @@ impl Storage {
         }
     }
 
+    /// The store's last-modified time of the object at the relative path, or
+    /// `None` when there is no object.
+    pub(crate) async fn last_modified(&self, relative_path: &str) -> Result<Option<DateTime<Utc>>> {
+        let obj_path = self.relative_obj_path(relative_path)?;
+        match self.object_store.head(&obj_path).await {
+            Ok(meta) => Ok(Some(meta.last_modified)),
+            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// Rename/move an object from `from_relative` to `to_relative`.
     pub async fn rename(&self, from_relative: &str, to_relative: &str) -> Result<()> {
         let from_path = self.relative_obj_path(from_relative)?;

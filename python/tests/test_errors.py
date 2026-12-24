@@ -130,8 +130,9 @@ def test_existing_instant_file_raises_write_conflict(tmp_path):
     timeline = tmp_path / "t" / ".hoodie" / "metadata" / ".hoodie" / "timeline"
     timeline.mkdir(parents=True)
     (timeline / "00000000000000000.deltacommit.requested").touch()
-    with pytest.raises(HudiWriteConflictError, match="already exists"):
+    with pytest.raises(HudiWriteConflictError, match="already exists") as conflict:
         HudiTable.create(str(tmp_path / "t"), record_key="id", ordering_fields="ts")
+    assert conflict.value.reason == "instant_lost"
 
 
 class _ObjectCreatedByAnotherWriter(BaseHTTPRequestHandler):
