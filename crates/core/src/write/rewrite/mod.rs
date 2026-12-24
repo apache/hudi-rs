@@ -101,9 +101,10 @@ enum RewriteKind {
 type Fencing = futures::future::BoxFuture<'static, Result<()>>;
 
 /// Critical section 1: request the action. Mints the instant time under the
-/// table lock and returns it with the [`Fencing`] that stores its fencing
-/// files (requested + inflight) and releases the lock; the write's heavy work
-/// runs unlocked.
+/// table lock and returns it with the [`Fencing`] that starts its heartbeat,
+/// stores its fencing files (requested + inflight), releases the lock and
+/// refuses the write when the timeline shows another writer (see
+/// [`crate::write::WriteFence`]); the write's heavy work runs unlocked.
 ///
 /// A caller may read and plan while the instant is fenced, and awaits the
 /// fencing before it stores a marker or a data file. `kind` picks the
@@ -138,10 +139,10 @@ async fn begin_instant(
     requested_bytes: Vec<u8>,
 ) -> Result<(String, Fencing)> {
     let storage = table.file_system_view.storage.clone();
-    let timeline_dir = timeline_dir(table);
     let inflight_bytes =
         crate::write::inflight_commit_metadata_bytes(operation, is_layout_two(table))?;
     let fences_metadata_commit = crate::write::metadata::fences_metadata_commit_with_instant(table);
+    let fence = crate::write::WriteFence::new(table, fences_metadata_commit)?;
     let lock = crate::write::lock::lock_provider_for(table);
     let critical_section = lock.lock().await?;
     let instant = generate_instant_time(&crate::write::metadata::timeline_timezone(
@@ -150,23 +151,22 @@ async fn begin_instant(
     .await;
     let fenced = instant.clone();
     let fencing = Box::pin(async move {
-        let _critical_section = critical_section;
-        crate::write::fence_timeline_instant_and(
-            storage.as_ref(),
-            &timeline_dir,
-            &fenced,
-            action,
-            requested_bytes,
-            inflight_bytes,
-            async {
-                if fences_metadata_commit {
-                    crate::write::metadata::fence_metadata_commit(storage.as_ref(), &fenced)
-                        .await?;
-                }
-                Ok(())
-            },
-        )
-        .await
+        fence
+            .fence(
+                &fenced,
+                action,
+                requested_bytes,
+                inflight_bytes,
+                critical_section,
+                async {
+                    if fences_metadata_commit {
+                        crate::write::metadata::fence_metadata_commit(storage.as_ref(), &fenced)
+                            .await?;
+                    }
+                    Ok(())
+                },
+            )
+            .await
     });
     Ok((instant, fencing))
 }
@@ -985,16 +985,14 @@ async fn rli_deletes_for_replaced_groups(
     let millis = crate::write::metadata::instant_millis(&table.hudi_configs, instant);
     let mut entries = Vec::new();
     for slice in replaced {
-        let batch = reader.read_file_slice(slice, &options).await?;
-        if batch.num_rows() == 0 {
-            continue;
-        }
         // A table without populated meta fields has no record keys to index;
         // there is nothing to tombstone and nothing to fail over.
-        if batch.column_by_name(key_field).is_none() {
+        let Some(keys) =
+            crate::write::metadata::record_keys_of_slice(&reader, slice, &options).await?
+        else {
             continue;
-        }
-        for key in keys(&batch, key_field)? {
+        };
+        for key in keys {
             if surviving_keys.contains(&key) {
                 continue;
             }
