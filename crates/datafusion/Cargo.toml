@@ -23,17 +23,19 @@ license.workspace = true
 rust-version.workspace = true
 keywords.workspace = true
 readme.workspace = true
-description.workspace = true
+description = "Apache DataFusion table provider that reads Apache Hudi tables, built on hudi-rs."
 homepage.workspace = true
 repository.workspace = true
 
 [features]
-default = ["spill-rocksdb"]
+default = ["spill-rocksdb", "lance"]
 # Forwarded so a consumer reaching hudi-core through this crate can still drop
 # the merge map's on-disk tier. Taking hudi-core with its defaults here would
 # re-enable that tier through feature unification whatever the umbrella crate
 # asked for.
 spill-rocksdb = ["hudi-core/spill-rocksdb"]
+# Forwarded for the same reason: the Lance base file reader.
+lance = ["hudi-core/lance"]
 
 [dependencies]
 hudi-core = { version = "0.8.0-dev", path = "../core", default-features = false, features = [
@@ -73,3 +75,7 @@ hudi-test = { path = "../test", features = ["datafusion"] }
 parquet = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
+
+[package.metadata.docs.rs]
+# Neither default feature gates a public item of this crate.
+no-default-features = true

@@ -29,13 +29,18 @@
 //! [`TimelineView`] implements [`CompletionTimeView`] trait and is the main
 //! type used for completion time lookups throughout the codebase.
 
+use crate::Result;
 use crate::config::HudiConfigs;
 use crate::config::table::HudiTableConfig::TimelineLayoutVersion;
 use crate::file_group::FileGroup;
+use crate::file_group::log_file::LogFile;
 use crate::timeline::completion_time::CompletionTimeView;
 use crate::timeline::instant::Instant;
+use crate::timeline::log_placement::{
+    LogPlacementReader, PlanEntry, PlanKey, PlanVerdict, slice_by_compaction_plans,
+};
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 /// Timeline view for filtering file slices.
@@ -80,6 +85,10 @@ pub struct TimelineView {
     /// Request timestamps of compactions that are scheduled and have not
     /// completed.
     pending_compactions: HashSet<String>,
+
+    /// What placing log files of archived delta commits reads, on timeline
+    /// layout 2.
+    log_placement: Option<LogPlacementReader>,
 }
 
 impl TimelineView {
@@ -139,11 +148,9 @@ impl TimelineView {
         let mut request_to_completion = HashMap::new();
         let mut completed_requests = HashSet::new();
         for instant in completed_commits {
-            completed_requests.insert(instant.timestamp.clone());
-            if is_timeline_layout_v2
-                && let Some(completion_ts) = instant.completion_timestamp.as_ref()
-            {
-                request_to_completion.insert(instant.timestamp.clone(), completion_ts.clone());
+            completed_requests.insert(instant.requested_time.clone());
+            if is_timeline_layout_v2 && let Some(completion_ts) = instant.completion_time.as_ref() {
+                request_to_completion.insert(instant.requested_time.clone(), completion_ts.clone());
             }
         }
 
@@ -155,6 +162,7 @@ impl TimelineView {
             completed_requests,
             earliest_active_instant,
             pending_compactions: HashSet::new(),
+            log_placement: None,
         }
     }
 
@@ -162,6 +170,107 @@ impl TimelineView {
     pub(crate) fn with_pending_compactions(mut self, pending_compactions: HashSet<String>) -> Self {
         self.pending_compactions = pending_compactions;
         self
+    }
+
+    /// Read what [`Self::place_archived_log_files`] needs through `reader`.
+    pub(crate) fn with_log_placement(mut self, reader: LogPlacementReader) -> Self {
+        self.log_placement = Some(reader);
+        self
+    }
+
+    /// Place, in the slice their delta commit's completion time falls in, the
+    /// log files of `file_groups` that requested time placed only because
+    /// their delta commit is archived.
+    ///
+    /// Archival orders instants by requested time, so a delta commit requested
+    /// before a compaction of its file group and completed after it can be
+    /// archived while the compaction stays active; placed by requested time,
+    /// its log file joins the slice before the compaction. Java places log
+    /// files by completion time (`HoodieFileGroup.getBaseInstantTime`), reading
+    /// archived ones from the LSM history (`CompletionTimeQueryViewV2`).
+    ///
+    /// Only a log file with no completion time, below the archival boundary,
+    /// and followed by a slice with a base file can move. The plans of the
+    /// compactions after it decide first, read in order until one does
+    /// ([`slice_by_compaction_plans`]). The LSM history is read only for the
+    /// completion times of the log files the plans cannot place, and only the
+    /// history files that hold those instants.
+    pub(crate) async fn place_archived_log_files<'a>(
+        &self,
+        file_groups: impl IntoIterator<Item = &'a mut FileGroup>,
+    ) -> Result<()> {
+        let (Some(reader), Some(boundary)) = (&self.log_placement, &self.earliest_active_instant)
+        else {
+            return Ok(());
+        };
+        let mut file_groups: Vec<&mut FileGroup> = file_groups
+            .into_iter()
+            .filter(|fg| fg.archived_log_files_to_place(boundary).next().is_some())
+            .collect();
+        if file_groups.is_empty() {
+            return Ok(());
+        }
+
+        // Plans are read in rounds, each compaction only once some log file
+        // needs it: one that the first later compaction lists, or proves
+        // moved past it, stops there.
+        let is_active_compaction = |instant: &str| reader.is_active_compaction(instant);
+        let mut plans: HashMap<PlanKey, PlanEntry> = HashMap::new();
+        let mut moves: Vec<(usize, LogFile, String)> = Vec::new();
+        let mut undecided: Vec<(usize, LogFile)> = Vec::new();
+        loop {
+            let mut needed = BTreeSet::new();
+            for fg in &file_groups {
+                for log_file in fg.archived_log_files_to_place(boundary) {
+                    if let PlanVerdict::Read(key) =
+                        slice_by_compaction_plans(fg, log_file, &plans, is_active_compaction)
+                    {
+                        needed.insert(key);
+                    }
+                }
+            }
+            if needed.is_empty() {
+                break;
+            }
+            plans.extend(reader.plan_entries(&needed).await?);
+        }
+        for (index, fg) in file_groups.iter().enumerate() {
+            for log_file in fg.archived_log_files_to_place(boundary) {
+                match slice_by_compaction_plans(fg, log_file, &plans, is_active_compaction) {
+                    PlanVerdict::Slice(Some(slice)) => moves.push((index, log_file.clone(), slice)),
+                    PlanVerdict::Slice(None) => {}
+                    PlanVerdict::History | PlanVerdict::Read(_) => {
+                        undecided.push((index, log_file.clone()))
+                    }
+                }
+            }
+        }
+        if !undecided.is_empty() {
+            let requested: BTreeSet<String> = undecided
+                .iter()
+                .map(|(_, log_file)| log_file.delta_commit_time.clone())
+                .collect();
+            let archived = reader.archived_completion_times(&requested).await?;
+            for (index, log_file) in undecided {
+                if let Some(slice) = archived
+                    .get(&log_file.delta_commit_time)
+                    .and_then(Option::as_deref)
+                    .and_then(|completion| file_groups[index].slice_starting_by(completion))
+                {
+                    let slice = slice.to_string();
+                    moves.push((index, log_file, slice));
+                }
+            }
+        }
+        for (index, log_file, slice) in moves {
+            file_groups[index].move_log_file(&log_file, &slice);
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn places_archived_log_files(&self) -> bool {
+        self.log_placement.is_some()
     }
 
     /// Get the "as of" timestamp for this view.
@@ -178,26 +287,26 @@ impl TimelineView {
 }
 
 impl CompletionTimeView for TimelineView {
-    fn get_completion_time(&self, request_timestamp: &str) -> Option<&str> {
+    fn get_completion_time(&self, requested_time: &str) -> Option<&str> {
         self.request_to_completion
-            .get(request_timestamp)
+            .get(requested_time)
             .map(|s| s.as_str())
     }
 
-    fn is_committed(&self, request_timestamp: &str) -> bool {
-        if self.completed_requests.contains(request_timestamp) {
+    fn is_committed(&self, requested_time: &str) -> bool {
+        if self.completed_requests.contains(requested_time) {
             return true;
         }
         // Below where the active timeline starts, so archived — and archival only
         // moves completed instants, and never past the oldest pending one.
         match &self.earliest_active_instant {
-            Some(boundary) => request_timestamp < boundary.as_str(),
+            Some(boundary) => requested_time < boundary.as_str(),
             None => false,
         }
     }
 
-    fn is_pending_compaction(&self, request_timestamp: &str) -> bool {
-        self.pending_compactions.contains(request_timestamp)
+    fn is_pending_compaction(&self, requested_time: &str) -> bool {
+        self.pending_compactions.contains(requested_time)
     }
 }
 
@@ -208,8 +317,8 @@ mod tests {
     use crate::timeline::instant::{Action, State};
     fn create_instant(request_ts: &str, completion_ts: Option<&str>) -> Instant {
         Instant {
-            timestamp: request_ts.to_string(),
-            completion_timestamp: completion_ts.map(|s| s.to_string()),
+            requested_time: request_ts.to_string(),
+            completion_time: completion_ts.map(|s| s.to_string()),
             action: Action::Commit,
             state: State::Completed,
             epoch_millis: 0,

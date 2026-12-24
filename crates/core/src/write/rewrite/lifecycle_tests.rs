@@ -22,7 +22,7 @@
 /// with log-only inserts produces, which rs verbs never create themselves.
 async fn fabricate_log_only_slice(table: &mut Table, partition: &str, rows: RecordBatch) {
     let storage = table.file_system_view.storage.clone();
-    let instant = crate::write::append::generate_instant_time().await;
+    let instant = crate::write::append::generate_instant_time("local").await;
     crate::write::fence_timeline_instant(
         storage.as_ref(),
         &super::timeline_dir(table),
@@ -130,6 +130,19 @@ async fn test_mdt_listing_reads_log_only_mor_groups() {
         .map(RecordBatch::num_rows)
         .sum();
     assert_eq!(eager, 1, "read-optimized read sees base files only");
+    use futures::TryStreamExt;
+    let slices = table
+        .get_file_slices_stream(&read_optimized)
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(slices.len(), 1);
+    assert_eq!(
+        slices,
+        table.get_file_slices(&read_optimized).await.unwrap()
+    );
     let mut stream = table.read_stream(&read_optimized).await.unwrap();
     let mut streamed = 0;
     while let Some(batch) = stream.next().await {
@@ -502,6 +515,68 @@ fn arm_completion_put_fault(
         storage.hudi_configs.clone(),
     );
     store
+}
+
+/// A write whose requested or inflight instant file already exists, as when
+/// another writer started the same instant, stops with a write conflict and
+/// leaves the table's rows as they were.
+#[tokio::test]
+async fn test_existing_instant_file_is_a_write_conflict() {
+    use crate::storage::fault::{FaultyPutStore, PutFault};
+    for (table_type, suffix) in [
+        (TableTypeValue::CopyOnWrite, ".inflight"),
+        (TableTypeValue::MergeOnRead, ".inflight"),
+        (TableTypeValue::CopyOnWrite, ".requested"),
+        (TableTypeValue::MergeOnRead, ".requested"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let mut table = Table::create(uri)
+            .with_table_name("t")
+            .with_table_type(table_type.clone())
+            .with_record_key_fields(["id"])
+            .with_partition_fields(["city"])
+            .with_ordering_fields(["ts"])
+            .create()
+            .await
+            .unwrap();
+        table
+            .append([batch(&[("a", "sf", 1, 10), ("b", "ny", 1, 20)])])
+            .await
+            .unwrap();
+
+        let storage = table.file_system_view.storage.clone();
+        let store = FaultyPutStore::new(
+            storage.object_store.clone(),
+            PutFault::LandedThenAlreadyExists,
+            move |path| {
+                let path = path.as_ref();
+                !path.contains(".hoodie/metadata/") && path.ends_with(suffix)
+            },
+        );
+        table.file_system_view.storage = crate::storage::Storage::new_with_object_store(
+            storage.base_url.as_ref().clone(),
+            store.clone(),
+            storage.hudi_configs.clone(),
+        );
+        let err = table
+            .upsert([batch(&[("a", "sf", 2, 11), ("c", "ny", 2, 30)])])
+            .await
+            .unwrap_err();
+        assert!(
+            !store.is_armed(),
+            "{table_type:?}: the {suffix} PUT was not hit"
+        );
+        assert!(
+            matches!(err, crate::error::CoreError::WriteConflict(_)),
+            "{table_type:?} {suffix}: {err}"
+        );
+        assert_eq!(
+            rows(&Table::new(uri).await.unwrap()).await,
+            2,
+            "{table_type:?} {suffix}"
+        );
+    }
 }
 
 /// A completion PUT that errors may still have stored the completed
@@ -1219,7 +1294,7 @@ async fn test_rollback_removes_a_lone_metadata_requested_file() {
         .await
         .unwrap();
 
-    let failed = crate::write::append::generate_instant_time().await;
+    let failed = crate::write::append::generate_instant_time("local").await;
     let storage = table.file_system_view.storage.clone();
     for name in [
         format!(".hoodie/timeline/{failed}.commit.requested"),

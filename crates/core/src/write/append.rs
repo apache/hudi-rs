@@ -61,6 +61,9 @@ pub async fn append_batches(
     batches: &[RecordBatch],
     options: super::AppendOptions,
 ) -> Result<WriteResult> {
+    // Ahead of the version dispatch: the version 6 path never reaches the
+    // checks every other write takes.
+    crate::write::ensure_parquet_base_file_format(table)?;
     let version = table_version(table);
     let batches = &crate::write::normalize_for_write(table, batches)?;
     if version < 9 && !options.variant_shredding.is_empty() {
@@ -102,7 +105,10 @@ pub async fn append_batches(
     let lock = crate::write::lock::lock_provider_for(table);
     // Critical section 1: mint the instant and fence it, then work unlocked.
     let cs1 = lock.lock().await?;
-    let request_instant = generate_instant_time().await;
+    let request_instant = generate_instant_time(&crate::write::metadata::timeline_timezone(
+        &table.hudi_configs,
+    ))
+    .await;
     crate::write::fence_timeline_instant(
         storage.as_ref(),
         &timeline_dir,
@@ -578,10 +584,10 @@ async fn append_version_6(table: &mut Table, batches: &[RecordBatch]) -> Result<
     // The commit records the write schema as Avro; refuse before any file is written.
     let schema_json = arrow_schema_to_avro_json(schema.as_ref())?;
 
-    set_commit_timezone(&crate::write::metadata::timeline_timezone(
+    let instant = generate_instant_time(&crate::write::metadata::timeline_timezone(
         &table.hudi_configs,
-    ));
-    let instant = generate_instant_time().await;
+    ))
+    .await;
     let file_id = format!("bulk-insert-{instant}");
     let base_file_path = format!("{file_id}_0-0-0_{instant}.parquet");
     let storage = table.file_system_view.storage.clone();
@@ -740,24 +746,13 @@ const MAX_EXPECTED_CLOCK_SKEW_MS: u64 = 1;
 /// clock skew, and return the captured time — retrying (never bumping +1) until
 /// it exceeds every previously minted instant. Used for both requested and
 /// completion timestamps, so completion times are strictly greater than the
-/// requested times minted before them. Format `yyyyMMddHHmmssSSS` (UTC).
-/// Whether instants are formatted in local time (Java's
-/// `HoodieTimelineTimeZone.LOCAL`, the Hudi default) or UTC. Process-wide,
-/// mirroring `HoodieInstantTimeGenerator.setCommitTimeZone`; set from the
-/// table's `hoodie.table.timeline.timezone` when a table is created or
-/// loaded for writes. Spark writers mint LOCAL-time instants by default, so
-/// matching the table's declared zone keeps mixed-writer timelines ordered.
-static COMMIT_TIME_IS_LOCAL: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(true);
-
-pub(crate) fn set_commit_timezone(timezone: &str) {
-    COMMIT_TIME_IS_LOCAL.store(
-        !timezone.eq_ignore_ascii_case("utc"),
-        std::sync::atomic::Ordering::Release,
-    );
-}
-
-pub(crate) async fn generate_instant_time() -> String {
+/// requested times minted before them. Format `yyyyMMddHHmmssSSS`, in
+/// `timezone`: the table's `hoodie.table.timeline.timezone` as
+/// [`crate::write::metadata::timeline_timezone`] resolves it, so each table's
+/// instants follow its own zone even when tables in other zones are written in
+/// the same process.
+pub(crate) async fn generate_instant_time(timezone: &str) -> String {
+    let local = !timezone.eq_ignore_ascii_case("utc");
     static TIME_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _guard = TIME_LOCK.lock().await;
     loop {
@@ -768,7 +763,7 @@ pub(crate) async fn generate_instant_time() -> String {
         if candidate_millis > LAST_EPOCH_MILLIS.load(Ordering::Acquire) {
             LAST_EPOCH_MILLIS.store(candidate_millis, Ordering::Release);
             let format = "%Y%m%d%H%M%S%3f";
-            return if COMMIT_TIME_IS_LOCAL.load(std::sync::atomic::Ordering::Acquire) {
+            return if local {
                 now.with_timezone(&chrono::Local).format(format).to_string()
             } else {
                 now.format(format).to_string()
@@ -985,7 +980,7 @@ fn ensure_batch_schema_matches(
     if schemas_equal_by_fields(table_schema, batch_data) {
         return Ok(());
     }
-    Err(CoreError::Write(format!(
+    Err(CoreError::Schema(format!(
         "append batch schema does not match table schema (table fields={:?}, batch fields={:?})",
         table_schema
             .fields()

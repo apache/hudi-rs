@@ -26,7 +26,7 @@ pub use builder::WriteHandleBuilder;
 
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use arrow_array::{
     Array, BooleanArray, RecordBatch, RecordBatchOptions, StringArray, new_null_array,
@@ -49,6 +49,7 @@ use crate::storage::Storage;
 use crate::table::ReadOptions;
 use crate::write::append::{arrow_schema_to_avro_json, with_meta_columns};
 use crate::write::file::{base_file_bloom_filter_config, parquet_writer_props};
+use crate::write::markers::{self, Marker, MarkerIoType};
 use crate::write::{ParquetFileWriter, align_batch_to_schema};
 
 const DELETE_FIELD: &str = "_hoodie_is_deleted";
@@ -58,8 +59,10 @@ const DELETE_FIELD: &str = "_hoodie_is_deleted";
 // stamp two versions of the same key with the same sequence number.
 static NEXT_SEQUENCE: AtomicUsize = AtomicUsize::new(0);
 
-/// The Java-compatible statistics for a single staged file.
-#[derive(Debug)]
+/// The Java-compatible statistics for a single staged file. It serializes so
+/// a caller can checkpoint it and pass it to [`Table::recommit`](crate::table::Table::recommit);
+/// its JSON form stays readable, and fields added later are `#[serde(default)]`.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct WriteStatus {
     stat: HoodieWriteStat,
 }
@@ -88,6 +91,9 @@ struct StagedWrite {
     base: Option<BaseFile>,
     first_file: bool,
     limit: usize,
+    marker_io_type: MarkerIoType,
+    /// Set once this handle's marker is stored, by `create_marker` or `put`.
+    marked: Arc<AtomicBool>,
 }
 
 impl StagedWrite {
@@ -115,6 +121,23 @@ impl StagedWrite {
             fields.push(Arc::new(Field::new(DELETE_FIELD, DataType::Boolean, true)));
         }
         Arc::new(Schema::new(fields))
+    }
+
+    // Owns its inputs: a handle holding a Parquet writer is not `Sync`.
+    fn create_marker(&self) -> impl Future<Output = Result<()>> + Send + 'static {
+        let storage = self.storage.clone();
+        let instant = self.instant.clone();
+        let marker = Marker {
+            partition_path: self.partition.clone(),
+            file_name: self.file_name.clone(),
+            io_type: self.marker_io_type,
+        };
+        let marked = self.marked.clone();
+        async move {
+            markers::create_direct_marker(&storage, &instant, &marker).await?;
+            marked.store(true, Ordering::SeqCst);
+            Ok(())
+        }
     }
 
     fn prepare(
@@ -286,6 +309,11 @@ impl StagedWrite {
     async fn put(&self, bytes: Vec<u8>) -> Result<HoodieWriteStat> {
         let size = i64::try_from(bytes.len())
             .map_err(|e| write_error(format!("invalid file size: {e}")))?;
+        // Rollback and commit delete only marked files, so the marker is
+        // stored before the file, as Java's handles store it before writing.
+        if !self.marked.load(Ordering::SeqCst) {
+            self.create_marker().await?;
+        }
         // Use create-only put, including on retry. A stale handle must never
         // overwrite output an earlier attempt or flush already staged.
         self.storage.put_file_if_absent(&self.path, bytes).await?;
@@ -311,8 +339,9 @@ fn invalid_handle() -> CoreError {
 
 /// Stages a Parquet base file for inserts into a caller-assigned file group.
 ///
-/// The caller creates the marker and any partition metadata before writing,
-/// then includes the returned status in its own commit.
+/// [`Self::close`] stores the file's marker before the file, unless
+/// [`Self::create_marker`] already did. Pass the returned status to
+/// [`Table::commit`](crate::table::Table::commit).
 ///
 /// # Example
 /// ```
@@ -347,7 +376,7 @@ fn invalid_handle() -> CoreError {
 ///     .with_write_token("0-1-0")
 ///     .with_task_partition_id(0)
 ///     .build()?;
-/// // The coordinator creates the CREATE marker for handle.path() here.
+/// handle.create_marker().await?;
 /// handle.write(&batch).await?;
 /// let status = handle.close().await?;
 /// assert_eq!(status.stat().num_inserts, Some(1));
@@ -378,6 +407,14 @@ impl CreateHandle {
     /// The output path relative to the table root, available before any writes.
     pub fn path(&self) -> &str {
         &self.staged.path
+    }
+
+    /// Create the CREATE marker for [`Self::path`], as Flink's handles do with
+    /// `WriteMarkers#createIfNotExists`. Optional: [`Self::close`] creates it
+    /// before storing the file unless this future completed first; await it
+    /// before the first [`Self::write`] to fail before any rows are encoded.
+    pub fn create_marker(&self) -> impl Future<Output = Result<()>> + Send + 'static {
+        self.staged.create_marker()
     }
 
     /// Whether the estimated size is below the base-file size limit.
@@ -493,7 +530,7 @@ impl CreateHandle {
 ///     .with_task_partition_id(0)
 ///     .with_file_slice(Some(&previous_path), &[])
 ///     .build()?;
-/// // The coordinator creates the MERGE marker for handle.path() here.
+/// handle.create_marker().await?;
 /// handle.write(&batch).await?;
 /// let status = handle.close().await?.expect("the key was updated");
 /// assert_eq!(status.stat().num_update_writes, Some(1));
@@ -521,6 +558,14 @@ impl MergeHandle {
     /// The output path relative to the table root, including any derived rollover token.
     pub fn path(&self) -> &str {
         &self.staged.path
+    }
+
+    /// Create the MERGE marker for [`Self::path`], as Flink's handles do with
+    /// `WriteMarkers#createIfNotExists`. Optional: [`Self::close`] creates it
+    /// before storing the file unless this future completed first; await it
+    /// before the first [`Self::write`] to fail before any rows are encoded.
+    pub fn create_marker(&self) -> impl Future<Output = Result<()>> + Send + 'static {
+        self.staged.create_marker()
     }
 
     /// Add a batch of upserts or deletes for this file group.
@@ -583,7 +628,7 @@ impl MergeHandle {
                     evict_keys: Arc::new(HashSet::new()),
                     by_event_time: !ordering.is_empty(),
                 },
-                prev_commit: base.commit_timestamp.clone(),
+                prev_commit: base.commit_time.clone(),
             };
             plan.merge(ctx, old)
         })
@@ -608,7 +653,7 @@ impl MergeHandle {
         let mut stat = staged.put(encoded.into_bytes()).await?;
         if let Some(base) = staged.base {
             stat.prev_base_file = Some(base.file_name());
-            stat.prev_commit = Some(base.commit_timestamp);
+            stat.prev_commit = Some(base.commit_time);
         }
         stat.base_file = Some(staged.file_name);
         stat.num_writes = Some(output.num_rows as i64);
@@ -656,7 +701,6 @@ impl MergeHandle {
 ///     .with_task_partition_id(0)
 ///     .with_log_version(1)
 ///     .build()?;
-/// // The coordinator creates the CREATE marker for handle.path() here.
 /// handle.write(&batch).await?;
 /// let status = handle.close().await?;
 /// assert_eq!(status.stat().total_log_blocks, Some(1));
@@ -688,6 +732,15 @@ impl AppendHandle {
     /// The log path relative to the table root, available before any writes.
     pub fn path(&self) -> &str {
         &self.staged.path
+    }
+
+    /// Create the CREATE marker for [`Self::path`], as Java's log writers do
+    /// with `WriteMarkers#createLogMarkerIfNotExists`. Optional:
+    /// [`Self::close`] creates it before storing the file unless this future
+    /// completed first; await it before the first [`Self::write`] to fail
+    /// before any rows are encoded.
+    pub fn create_marker(&self) -> impl Future<Output = Result<()>> + Send + 'static {
+        self.staged.create_marker()
     }
 
     /// Whether the buffered Arrow data is below the configured log size limit.
