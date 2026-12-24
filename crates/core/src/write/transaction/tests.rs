@@ -2462,12 +2462,16 @@ async fn test_commit_replace_with_concurrent_commit() {
                 "overwrite" => Some("group-1"),
                 _ => None,
             } {
-                let error = committed.unwrap_err().to_string();
+                let error = committed.unwrap_err();
                 assert!(
-                    error.contains(&format!("conflicts with commit {later}"))
-                        && error.contains(&format!(
-                            "wrote file group '{group}' in partition 'city=sf'"
-                        )),
+                    is_conflict(
+                        &error,
+                        WriteConflictReason::ConflictingWrite,
+                        &[
+                            &format!("conflicts with commit {later}"),
+                            &format!("wrote file group '{group}' in partition 'city=sf'"),
+                        ]
+                    ),
                     "{ctx}: {error}"
                 );
                 assert_eq!(table.pending_commits().await.unwrap(), [overwrite.as_str()]);
@@ -2550,13 +2554,18 @@ async fn test_commit_replace_conflicts_with_replacecommit_between_locks() {
         let error = table
             .commit(&overwrite, vec![staged], &schema(), &CommitOptions::new())
             .await
-            .unwrap_err()
-            .to_string();
+            .unwrap_err();
         assert!(!store.is_armed(), "{ctx}");
         let delete = delete_rx.await.unwrap();
         assert!(
-            error.contains(&format!("conflicts with commit {delete}"))
-                && error.contains("replaced file group 'group-0' in partition 'city=sf'"),
+            is_conflict(
+                &error,
+                WriteConflictReason::ConflictingWrite,
+                &[
+                    &format!("conflicts with commit {delete}"),
+                    "replaced file group 'group-0' in partition 'city=sf'",
+                ]
+            ),
             "{ctx}: {error}"
         );
         assert_eq!(table.pending_commits().await.unwrap(), [overwrite.as_str()]);
