@@ -622,7 +622,8 @@ pub(crate) async fn commit(
         })
         .collect();
     let result = write_result(instant, None, &stats);
-    // Not the listing a write starts with: archival lists the timeline itself.
+    // Not the listing a write starts with: metadata compaction lists the
+    // timeline itself.
     table.completed_writes_before_listing = None;
     if table.is_metadata_table_enabled() && super::metadata::is_partition_stats_enabled(table) {
         // Partition stats are recomputed over the latest file slices, which

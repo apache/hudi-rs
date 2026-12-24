@@ -645,8 +645,8 @@ async fn test_metadata_partition_is_listed_each_time_outside_a_write() {
 }
 
 /// A compaction may run beside this process's writes, so after its commit it
-/// lists both timelines to see whether archival or metadata compaction is
-/// due, where a write goes by what it listed when it began.
+/// lists the metadata timeline to see whether metadata compaction is due,
+/// where a write goes by what it listed when it began.
 #[tokio::test]
 async fn test_compaction_lists_both_timelines_after_its_commit() {
     let (compacted, requests) = requests_of(TableTypeValue::MergeOnRead, async |table| {
@@ -668,10 +668,11 @@ async fn test_compaction_lists_both_timelines_after_its_commit() {
         .map(|r| target(&r.path))
         .collect();
     lists_after_commit.sort_unstable();
-    // Archival, the metadata compaction check, and the handle's reload.
+    // The metadata compaction check and the handle's reload; archival waits
+    // for the next write.
     assert_eq!(
         lists_after_commit,
-        ["metadata timeline", "timeline", "timeline"],
+        ["metadata timeline", "timeline"],
         "{requests:?}"
     );
 }
@@ -1138,7 +1139,7 @@ async fn test_staged_commit_round_trips_do_not_grow_with_partitions() {
         }
         assert_eq!(
             serial_round_trips(&ten),
-            if metadata { 16 } else { 10 },
+            if metadata { 15 } else { 9 },
             "{ctx}\n{}",
             report("ten partitions", &ten)
         );
@@ -1192,6 +1193,145 @@ async fn test_staged_merge_commit_round_trips_do_not_grow_with_partitions() {
             report("ten partitions", &ten)
         );
     }
+}
+
+/// A write on a table due for archival archives before it writes, and its
+/// commit, from the completed instant on, makes the same requests as one on a
+/// table that is not due.
+#[tokio::test]
+async fn test_commit_does_not_wait_for_archival() {
+    let keep = [
+        ("hoodie.keep.min.commits", "1"),
+        ("hoodie.keep.max.commits", "2"),
+    ];
+    let (_, due) = requests_on(
+        async |dir| {
+            drop(written_table(dir, TableTypeValue::MergeOnRead).await);
+            Table::new_with_options(dir.to_str().unwrap(), keep)
+                .await
+                .unwrap()
+        },
+        async |table| upsert(table).await,
+    )
+    .await;
+    let (_, not_due) = requests_of(TableTypeValue::MergeOnRead, async |table| {
+        upsert(table).await
+    })
+    .await;
+    let after_commit = |requests: &[Request]| -> Vec<Request> {
+        let commit = requests
+            .iter()
+            .find(|r| {
+                r.kind == RequestKind::Put
+                    && target(&r.path) == "timeline"
+                    && r.path.ends_with(".deltacommit")
+            })
+            .expect("the completed instant")
+            .start;
+        requests
+            .iter()
+            .filter(|r| r.start >= commit)
+            .cloned()
+            .collect()
+    };
+    let archival: Vec<&Request> = due
+        .iter()
+        .filter(|r| {
+            target(&r.path) == "timeline history"
+                || (r.kind == RequestKind::Delete && target(&r.path) == "timeline")
+        })
+        .collect();
+    let first_data_put = due
+        .iter()
+        .filter(|r| r.kind == RequestKind::Put && target(&r.path) == "data file")
+        .map(|r| r.start)
+        .min()
+        .unwrap();
+    let ctx = format!("{}\n{}", report("due", &due), report("not due", &not_due));
+    assert!(!archival.is_empty(), "{ctx}");
+    assert!(archival.iter().all(|r| r.end <= first_data_put), "{ctx}");
+    assert_eq!(
+        profile(&after_commit(&due)),
+        profile(&after_commit(&not_due)),
+        "{ctx}"
+    );
+    assert_eq!(
+        serial_round_trips(&after_commit(&due)),
+        serial_round_trips(&after_commit(&not_due)),
+        "{ctx}"
+    );
+}
+
+/// The commit that makes archival due returns with every commit still active
+/// and readable. An archival that fails as a later write starts fails
+/// neither that write nor the next, and the first write after the fault
+/// archives.
+#[tokio::test]
+async fn test_failing_archival_fails_no_write() {
+    use crate::storage::fault::DeleteFails;
+    use crate::table::ReadOptions;
+    use crate::table::builder::TableBuilder;
+    let keep = [
+        ("hoodie.keep.min.commits", "1"),
+        ("hoodie.keep.max.commits", "2"),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let mut table = Table::create(uri)
+        .with_table_name("t")
+        .with_record_key_fields(["id"])
+        .with_ordering_fields(["ts"])
+        .with_option(keep[0].0, keep[0].1)
+        .with_option(keep[1].0, keep[1].1)
+        .create()
+        .await
+        .unwrap();
+    let timeline = dir.path().join(".hoodie/timeline");
+    let completed = || {
+        std::fs::read_dir(&timeline)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+            .filter(|name| name.contains('_') && name.ends_with(".commit"))
+            .count()
+    };
+    let rows = async |table: &Table| -> usize {
+        table
+            .read(&ReadOptions::new())
+            .await
+            .unwrap()
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum()
+    };
+    for i in 0..3 {
+        table.append([batch(&ids(i..i + 1), 1)]).await.unwrap();
+    }
+    assert_eq!(completed(), 3);
+    assert!(!timeline.join("history").exists());
+    assert_eq!(rows(&table).await, 3);
+
+    let failing = Arc::new(DeleteFails(
+        Arc::new(object_store::local::LocalFileSystem::new()),
+        |path| path.ends_with(".inflight"),
+    ));
+    let mut faulty = TableBuilder::from_base_uri(uri)
+        .with_hudi_options(keep)
+        .with_object_store(failing)
+        .build()
+        .await
+        .unwrap();
+    for i in 3..5 {
+        faulty.append([batch(&ids(i..i + 1), 1)]).await.unwrap();
+    }
+    // Archival ran and wrote its history before the fencing delete failed.
+    assert!(timeline.join("history").exists());
+    assert_eq!(completed(), 5);
+    assert_eq!(rows(&faulty).await, 5);
+
+    let mut table = Table::new_with_options(uri, keep).await.unwrap();
+    table.append([batch(&ids(5..6), 1)]).await.unwrap();
+    assert_eq!(completed(), 2);
+    assert_eq!(rows(&table).await, 6);
 }
 
 /// The requests of archiving `archived` completed commits, each with its

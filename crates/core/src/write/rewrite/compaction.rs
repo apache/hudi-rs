@@ -1783,12 +1783,15 @@ mod tests {
         let delta_commit_completion = plus_millis(&delta_commit, 4);
         complete_delta_commit_at(path, &delta_commit, &delta_commit_completion);
 
-        // The fifth commit archives the three oldest by requested time: the
-        // insert, the first upsert and D.
+        // Archival after the fifth commit takes the three oldest by requested
+        // time: the insert, the first upsert and D.
         let mut table = Table::new_with_options(path.to_str().unwrap(), ARCHIVING)
             .await
             .unwrap();
         table.append([batch(&[("c", "ny", 1, 30)])]).await.unwrap();
+        // Archival runs as the next write starts; run it as that write would.
+        crate::write::archive_before_write(&table).await;
+        table.timeline.reload_completed_commits().await.unwrap();
         let active = timeline_files(path);
         assert!(
             active.iter().all(|name| !name.starts_with(&delta_commit)),
@@ -1936,6 +1939,8 @@ mod tests {
         for (id, v) in [("d", 40), ("e", 50), ("f", 60)] {
             table.append([batch(&[(id, "ny", 1, v)])]).await.unwrap();
         }
+        // Archival runs as the next write starts; run it as that write would.
+        crate::write::archive_before_write(&table).await;
         assert!(
             timeline_files(path)
                 .iter()
@@ -2071,6 +2076,9 @@ mod tests {
             .unwrap();
         let second = table.compact().await.unwrap().requested_time.unwrap();
         table.append([batch(&[("c", "ny", 1, 30)])]).await.unwrap();
+        // Archival runs as the next write starts; run it as that write would.
+        crate::write::archive_before_write(&table).await;
+        table.timeline.reload_completed_commits().await.unwrap();
         let active = timeline_files(path);
         assert!(
             active
@@ -2193,11 +2201,15 @@ mod tests {
         complete_delta_commit_at(path, &delta_commit, &plus_millis(&delta_commit, 4));
         move_compaction(path, &first, &c1, &plus_millis(&delta_commit, 3));
 
-        // The sixth commit archives the insert, the first upsert and D.
+        // Archival after the sixth commit takes the insert, the first upsert
+        // and D.
         let mut table = Table::new_with_options(path.to_str().unwrap(), options)
             .await
             .unwrap();
         table.append([batch(&[("c", "ny", 1, 30)])]).await.unwrap();
+        // Archival runs as the next write starts; run it as that write would.
+        crate::write::archive_before_write(&table).await;
+        table.timeline.reload_completed_commits().await.unwrap();
         let active = timeline_files(path);
         assert!(active.iter().all(|name| !name.starts_with(&delta_commit)));
         assert!(active.iter().any(|name| name.starts_with(&c1)));
@@ -2307,6 +2319,9 @@ mod tests {
         for v in 11..15 {
             table.upsert([batch(&[("a", "sf", v, v)])]).await.unwrap();
         }
+        // Archival runs as the next write starts; run it as that write would.
+        crate::write::archive_before_write(&table).await;
+        table.timeline.reload_completed_commits().await.unwrap();
         assert!(
             dir.path()
                 .join(".hoodie/timeline/history/_version_")

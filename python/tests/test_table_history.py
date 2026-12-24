@@ -186,6 +186,8 @@ def test_bad_versions_raise(tmp_path):
 def test_archived_commits_leave_versions_uncounted(tmp_path):
     keep = {"hoodie.keep.min.commits": "1", "hoodie.keep.max.commits": "2"}
     table, results = written_table(tmp_path / "trips", "cow", keep)
+    # Archival runs as the next write starts; this delete matches nothing.
+    assert table.delete("id = 'none'").requested_time is None
     history = table.get_history()
 
     assert len(history) < 3

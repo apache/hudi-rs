@@ -1157,8 +1157,8 @@ async fn test_mor_delete_holds_at_most_parallelism_encoded_logs() {
 
 /// A compaction that completes while a merge-on-read write is under way is
 /// missing from the timelines the write listed as it began, so the write
-/// lists them again to decide whether archival and metadata compaction are
-/// due.
+/// lists them again to decide whether metadata compaction is due, and the
+/// next write on the handle archives with it counted.
 #[tokio::test]
 async fn test_compaction_beside_a_write_leaves_its_bookkeeping_due() {
     use crate::storage::fault::BeforeRequestStore;
@@ -1228,20 +1228,25 @@ async fn test_compaction_beside_a_write_leaves_its_bookkeeping_due() {
     writer.upsert([batch(&[("b", "ny", 3, 30)])]).await.unwrap();
     assert!(!store.is_armed(), "the compaction did not run");
 
-    let data_commits = [".commit", ".deltacommit"]
-        .iter()
-        .map(|suffix| completed(".hoodie/timeline", suffix).len())
-        .sum::<usize>();
-    assert!(
-        data_commits <= 3,
-        "{data_commits} active commits, keep.max=3"
-    );
+    let data_commits = || {
+        [".commit", ".deltacommit"]
+            .iter()
+            .map(|suffix| completed(".hoodie/timeline", suffix).len())
+            .sum::<usize>()
+    };
     assert_eq!(
         completed(MDT, ".commit").len(),
         mdt_compactions + 1,
         "the metadata table was not compacted at its threshold"
     );
     assert_eq!(rows(&Table::new(&uri).await.unwrap()).await, 2);
+    assert_eq!(data_commits(), 4, "archival waits for the next write");
+    writer.upsert([batch(&[("c", "ny", 4, 40)])]).await.unwrap();
+    assert!(
+        data_commits() <= 3,
+        "{} active commits, keep.max=3",
+        data_commits()
+    );
 }
 
 /// The completed write count read while a commit file is being put differs
@@ -1582,15 +1587,27 @@ async fn test_compaction_during_a_delete_lookup_keeps_the_row_deleted() {
         store.clone(),
         storage.hudi_configs.clone(),
     );
-    writer
+    let delete = writer
         .delete_keys([crate::index::HoodieKey {
             record_key: "a".to_string(),
             partition_path: "city=sf".to_string(),
         }])
         .await
+        .unwrap()
+        .requested_time
         .unwrap();
     assert!(!store.is_armed(), "the compaction did not run");
     writer.append([batch(&[("c", "ny", 3, 30)])]).await.unwrap();
+    // Archival runs as the next write starts; run it as that write would.
+    crate::write::archive_before_write(&writer).await;
+    let active: Vec<String> = std::fs::read_dir(dir.path().join(".hoodie/timeline"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+        .collect();
+    assert!(
+        active.iter().all(|name| !name.starts_with(&delete)),
+        "the delete must be archived: {active:?}"
+    );
 
     let mut ids = Vec::new();
     for batch in Table::new(&uri)

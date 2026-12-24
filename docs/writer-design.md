@@ -82,7 +82,7 @@ lock ─► generate instant time ─► request instant (fencing files) ─► 
       write markers ─► write data files (parallel task pool)
       update MDT partitions ─► commit MDT deltacommit
 lock ─► generate completion time ─► complete data instant
-      bookkeeping: marker cleanup, timeline archival ─► unlock
+      bookkeeping: marker cleanup ─► unlock
 ```
 
 On an object store a commit's time is mostly its requests, so a write makes
@@ -109,9 +109,10 @@ each one once and overlaps the ones that do not depend on each other:
   encoded, since the updates need only the files' sizes and column ranges.
   The index definitions file, which every instant shares and rollback does
   not restore, is stored only once the data files are. The completion section stores only the two completed instants.
-- Archival and metadata compaction list a timeline only on the commit that
-  makes one of them due, or when another instant, such as a compaction's
-  beside the write, completed after the write listed its timelines.
+- Metadata compaction lists a timeline only on the commit that makes it due,
+  or when another instant, such as a compaction's beside the write, completed
+  after the write listed its timelines. Archival lists nothing unless the
+  handle's timeline shows it is due.
 - On a cloud store, a file of 32 MiB or more is uploaded in parts, or in one
   put when the store refuses to start a multipart upload.
 
@@ -142,7 +143,7 @@ registry). Two short critical sections per write:
 
 1. **Request**: `lock → generate_instant_time → request_<action> → unlock`.
 2. **Complete**: `lock → generate_completion_time → complete_<action> →
-   marker cleanup + timeline archival → unlock`.
+   marker cleanup → unlock`.
 
 The data-writing work between the two sections runs outside any lock.
 
@@ -255,7 +256,8 @@ deltacommit source already admits it.
 
 ### 3.5 LSM timeline archival
 
-After each completed action (inside the second critical section), the data
+When the next write starts (a write verb, `start_commit` or a compaction),
+under the table lock and before that write lists the timeline, the data
 timeline is archived when completed commits exceed `hoodie.keep.max.commits`
 (default 30), retaining `hoodie.keep.min.commits` (default 20): the oldest
 instants move into `.hoodie/timeline/history/` as `HoodieLSMTimelineInstant`

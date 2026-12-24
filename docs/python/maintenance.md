@@ -114,7 +114,7 @@ None
 
 ## Timeline archival
 
-On table version 8 and later, every write ends by archiving the oldest completed instants once
+On table version 8 and later, every write starts by archiving the oldest completed instants once
 the active timeline holds more than `hoodie.keep.max.commits` (default 30) completed commits,
 down to the newest `hoodie.keep.min.commits` (default 20). Appends to a version 6 table do not
 archive. Archival stops earlier in three cases:

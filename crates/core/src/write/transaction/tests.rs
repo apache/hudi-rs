@@ -989,7 +989,7 @@ async fn test_commit_insert_only_lists_partition_once() {
 }
 
 /// An instant that is pending when a handle lists the partition, then
-/// completes and is archived before the next commit, still counts: a new file
+/// completes and is archived as the next commit starts, still counts: a new file
 /// group that reuses its file ID is refused instead of hiding its rows.
 #[tokio::test]
 async fn test_commit_reuse_of_file_id_archived_since_listing_refused() {
@@ -1032,12 +1032,11 @@ async fn test_commit_reuse_of_file_id_archived_since_listing_refused() {
             )
             .await
             .unwrap();
-        assert!(completed_files(dir.path(), &first).is_empty(), "{ctx}");
-
         let reuse = table
             .start_commit(WriteOperationType::Upsert)
             .await
             .unwrap();
+        assert!(completed_files(dir.path(), &first).is_empty(), "{ctx}");
         let status = stage(&table, &reuse, "sf", "group-f", &[("c", 3)]).await;
         let error = table
             .commit(&reuse, vec![status], &schema(), &CommitOptions::default())
@@ -1054,6 +1053,70 @@ async fn test_commit_reuse_of_file_id_archived_since_listing_refused() {
         assert_eq!(
             rows(dir.path()).await,
             expected(&[("a", 1), ("b", 2)]),
+            "{ctx}"
+        );
+    }
+}
+
+/// The staged commit that makes archival due returns with every commit
+/// active; the next `start_commit` archives down to keep.min before it mints
+/// its instant, and that instant, committed past the boundary, reads together
+/// with the commits archival moved to history.
+#[tokio::test]
+async fn test_staged_commit_at_archival_boundary() {
+    for metadata in [false, true] {
+        let ctx = format!("metadata table enabled: {metadata}");
+        let dir = tempfile::tempdir().unwrap();
+        drop(create_table(dir.path(), metadata).await);
+        let keep = [
+            ("hoodie.keep.min.commits", "2"),
+            ("hoodie.keep.max.commits", "3"),
+        ];
+        let mut table = Table::new_with_options(dir.path().to_str().unwrap(), keep)
+            .await
+            .unwrap();
+        let mut committed = Vec::new();
+        for (i, row) in [("a", 1), ("b", 2), ("c", 3), ("d", 4)]
+            .into_iter()
+            .enumerate()
+        {
+            let file_id = format!("group-{i}");
+            committed.push(commit_file(&mut table, "sf", &file_id, &[row]).await);
+        }
+        for instant in &committed {
+            assert_eq!(
+                completed_files(dir.path(), instant).len(),
+                1,
+                "{ctx}: {instant}"
+            );
+        }
+
+        let past = table
+            .start_commit(WriteOperationType::Upsert)
+            .await
+            .unwrap();
+        for instant in &committed[..2] {
+            assert!(
+                completed_files(dir.path(), instant).is_empty(),
+                "{ctx}: {instant}"
+            );
+        }
+        for instant in &committed[2..] {
+            assert_eq!(
+                completed_files(dir.path(), instant).len(),
+                1,
+                "{ctx}: {instant}"
+            );
+        }
+        let status = stage(&table, &past, "nyc", "group-x", &[("x", 9)]).await;
+        table
+            .commit(&past, vec![status], &schema(), &CommitOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(completed_files(dir.path(), &past).len(), 1, "{ctx}");
+        assert_eq!(
+            rows(dir.path()).await,
+            expected(&[("a", 1), ("b", 2), ("c", 3), ("d", 4), ("x", 9)]),
             "{ctx}"
         );
     }

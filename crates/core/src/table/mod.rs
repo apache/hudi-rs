@@ -683,6 +683,14 @@ impl Table {
 
     /// Reload the active timeline and drop the read caches before a write plans.
     pub(crate) async fn reload_timeline_for_write(&mut self) -> Result<()> {
+        // Archival goes before the listing, so the write lists what it left.
+        // A due archival changes the table, so a write this writer may not
+        // make is refused first.
+        self.validate_configs_for_write()?;
+        if crate::write::archival_due(self) {
+            self.validate_for_write(async { Ok(()) }).await?;
+        }
+        crate::write::archive_before_write(self).await;
         // Read before anything the write keeps is listed.
         self.completed_writes_before_listing = Some(
             crate::write::lock::completed_write_count(self)
@@ -777,6 +785,7 @@ impl Table {
     pub(crate) async fn reload_timeline_for_compaction(&mut self) -> Result<()> {
         self.clear_read_caches();
         self.validate_for_write(async { Ok(()) }).await?;
+        crate::write::archive_before_write(self).await;
         self.completed_writes_before_listing = None;
         crate::write::rollback::rollback_pending_compactions(self).await?;
         self.timeline.reload_completed_commits().await?;
@@ -3111,6 +3120,7 @@ impl Table {
         options: &StartCommitOptions,
     ) -> Result<String> {
         self.validate_for_write(async { Ok(()) }).await?;
+        crate::write::archive_before_write(self).await;
         crate::write::transaction::start_commit(self, operation, options).await
     }
 

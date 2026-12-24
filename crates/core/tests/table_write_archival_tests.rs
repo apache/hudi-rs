@@ -88,8 +88,8 @@ async fn test_archival_prunes_active_timeline_and_keeps_reads_working() {
         all_ids.push(id);
     }
 
-    // Active data timeline pruned: 8 commits written, archival at the 7th
-    // (7 > 6) keeps 4 + 1 more commit afterwards.
+    // Active data timeline pruned: 8 commits written; archival as the 8th
+    // write starts (7 > 6) keeps 4, and the 8th commit follows.
     let data_timeline = dir.path().join(".hoodie/timeline");
     let active = completed_commits(&data_timeline);
     assert_eq!(
@@ -223,7 +223,7 @@ async fn test_stale_write_handle_sees_archived_commits() {
         .await
         .unwrap();
 
-    // 8 appends on one handle: archival runs at the 7th commit (7 > max=6),
+    // 8 appends on one handle: archival runs as the 8th starts (7 > max=6),
     // pushing the first commits — and the rows only they wrote — into history.
     for i in 0..8 {
         let id = format!("k{i}");
@@ -689,6 +689,101 @@ async fn test_archived_deltacommit_log_sorts_and_merges_before_newer_log() {
                     "reader v{reader_version} must merge newer log after archived log (metadata_table_enabled={metadata_table_enabled})"
                 );
             }
+        }
+    }
+}
+
+/// Completed instant files of every action on the active timeline.
+fn completed_instants(timeline: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(timeline)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| {
+            n.contains('_')
+                && (n.ends_with(".commit")
+                    || n.ends_with(".deltacommit")
+                    || n.ends_with(".replacecommit"))
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+/// The commit that makes archival due archives nothing, and every write entry
+/// point (each write verb, a staged commit's `start_commit` and a compaction)
+/// archives as it starts, down to `hoodie.keep.min.commits`.
+#[tokio::test]
+async fn test_each_write_entry_point_archives_as_it_starts() {
+    use hudi_core::index::HoodieKey;
+    use hudi_core::write::WriteOperationType;
+    for verb in [
+        "append",
+        "upsert",
+        "overwrite",
+        "delete",
+        "delete_keys",
+        "delete_records",
+        "start_commit",
+        "compact",
+    ] {
+        let dir = tempdir().unwrap();
+        let table_type = if verb == "compact" {
+            TableTypeValue::MergeOnRead
+        } else {
+            TableTypeValue::CopyOnWrite
+        };
+        let mut table = Table::create(dir.path().to_str().unwrap())
+            .with_table_name("t")
+            .with_table_type(table_type)
+            .with_record_key_fields(["id"])
+            .with_partition_fields(["city"])
+            .with_option("hoodie.keep.min.commits", "2")
+            .with_option("hoodie.keep.max.commits", "3")
+            .create()
+            .await
+            .unwrap();
+        for (i, id) in ["k0", "k1", "k2", "k3"].into_iter().enumerate() {
+            table
+                .append([batch(vec![(id, "sf", i as i64)])])
+                .await
+                .unwrap();
+        }
+        let timeline = dir.path().join(".hoodie/timeline");
+        let before = completed_instants(&timeline);
+        assert_eq!(before.len(), 4, "{verb}: {before:?}");
+
+        let one = || batch(vec![("k1", "sf", 10)]);
+        match verb {
+            "append" => drop(table.append([batch(vec![("k4", "sf", 4)])]).await.unwrap()),
+            "upsert" => drop(table.upsert([one()]).await.unwrap()),
+            "overwrite" => drop(table.overwrite([one()]).await.unwrap()),
+            "delete" => drop(table.delete("id = 'k1'").await.unwrap()),
+            "delete_keys" => drop(
+                table
+                    .delete_keys([HoodieKey {
+                        record_key: "k1".to_string(),
+                        partition_path: "city=sf".to_string(),
+                    }])
+                    .await
+                    .unwrap(),
+            ),
+            "delete_records" => drop(table.delete_records([one()]).await.unwrap()),
+            "start_commit" => drop(
+                table
+                    .start_commit(WriteOperationType::Upsert)
+                    .await
+                    .unwrap(),
+            ),
+            "compact" => drop(table.compact().await.unwrap()),
+            _ => unreachable!(),
+        }
+        let after = completed_instants(&timeline);
+        for archived in &before[..2] {
+            assert!(!after.contains(archived), "{verb}: {archived} in {after:?}");
+        }
+        for kept in &before[2..] {
+            assert!(after.contains(kept), "{verb}: {kept} not in {after:?}");
         }
     }
 }

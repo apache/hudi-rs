@@ -1172,6 +1172,9 @@ mod tests {
         for v in 3..5 {
             table.upsert([batch("a", v)]).await.unwrap();
         }
+        // Archival runs as the next write starts; run it as that write would.
+        crate::write::archive_before_write(&table).await;
+        table.timeline.reload_completed_commits().await.unwrap();
         // The first upsert is archived below the compaction, whose plan the
         // read needs.
         table.read(&ReadOptions::new()).await.unwrap();
@@ -1183,6 +1186,7 @@ mod tests {
         for v in 5..7 {
             table.upsert([batch("a", v)]).await.unwrap();
         }
+        crate::write::archive_before_write(&table).await;
         table.timeline.reload_completed_commits().await.unwrap();
         assert!(!table.timeline.completed_compactions.contains(&compaction));
         assert!(

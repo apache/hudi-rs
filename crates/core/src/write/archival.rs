@@ -24,8 +24,8 @@
 //! written as one level-0 parquet of `HoodieLSMTimelineInstant` rows under
 //! `{timeline}/{hoodie.timeline.history.path}/`, registered in a new `manifest_{N}` (JSON) pointed at
 //! by `_version_`, then removed from the active timeline (pending fencing
-//! files first, completed files after — Java's ordering). Runs inside the
-//! completion critical section (user design; Java runs it post-commit).
+//! files first, completed files after, in Java's order). Runs under the
+//! table lock when the next write starts, not in the commit that made it due.
 //!
 //! LSM level compaction (merging L0 files into L1+) is not yet implemented —
 //! readers are unaffected since every file stays manifest-listed.
