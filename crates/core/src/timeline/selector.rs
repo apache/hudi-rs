@@ -249,6 +249,17 @@ impl TimelineSelector {
         &self.timezone
     }
 
+    /// The inclusive lower bound on an instant's requested time that
+    /// [`Self::try_create_instant`] applies.
+    pub(crate) fn start_datetime(&self) -> Option<DateTime<Utc>> {
+        self.start_datetime
+    }
+
+    /// The actions selected; empty selects every action.
+    pub(crate) fn actions(&self) -> &[Action] {
+        &self.actions
+    }
+
     fn get_timezone_from_configs(hudi_configs: &HudiConfigs) -> String {
         hudi_configs
             .get_or_default(HudiTableConfig::TimelineTimezone)

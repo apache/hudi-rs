@@ -49,6 +49,7 @@ use crate::timeline::loader::{PrelistedTimeline, TimelineLoader, sort_and_dedup}
 use crate::timeline::selector::TimelineSelector;
 use crate::timeline::view::TimelineView;
 use arrow_schema::{Schema, SchemaRef};
+use chrono::{DateTime, Utc};
 use futures::FutureExt;
 use instant::Instant;
 
@@ -118,6 +119,15 @@ pub(crate) struct ListedInstants {
     /// The latest completed clean, which bounds how far back time travel can
     /// read.
     pub latest_clean: Option<Instant>,
+    /// Request time of the earliest completed clean. Archival moves the
+    /// oldest completed cleans, so every archived clean sorts below it; see
+    /// `Timeline::archive_may_hold`.
+    pub earliest_clean: Option<String>,
+    /// Request time of the earliest completed rollback, which bounds the
+    /// archived rollbacks as [`Self::earliest_clean`] bounds the cleans.
+    pub earliest_rollback: Option<String>,
+    /// Whether the listing holds a savepoint, in any state.
+    pub has_savepoint: bool,
     /// [`Self::latest_clean`]'s earliest commit to retain, decoded once: a
     /// DataFusion scan plans more than once per query.
     pub retained_by_latest_clean: Arc<tokio::sync::OnceCell<Option<String>>>,
@@ -149,6 +159,30 @@ pub const EARLIEST_START_TIMESTAMP: &str = "19700101000000000";
 /// the gate's inputs.
 pub const DEFAULT_LOADING_ACTIONS: &[Action] =
     &[Action::Commit, Action::DeltaCommit, Action::ReplaceCommit];
+
+/// Whether a selector starting at `start` admits no instant time that sorts
+/// below `bound`.
+///
+/// A 17-digit time reads to the millisecond, and a 14-digit or 20-digit one
+/// (a metadata table's 17-digit time with an operation suffix) to the second.
+/// So a time sorting below the bound reads at most as the bound's first 17
+/// digits do, and exactly as they do only when it is those digits, or when it
+/// is the 14-digit time a 17-digit bound ending in 000 begins with.
+fn starts_above(start: DateTime<Utc>, bound: &str, timezone: &str) -> bool {
+    if !bound.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let (prefix, shared) = match bound.len() {
+        14 => (bound, false),
+        17 => (bound, bound.ends_with("000")),
+        20 => (&bound[..17], true),
+        _ => return false,
+    };
+    let Ok(at) = Instant::parse_datetime(prefix, timezone) else {
+        return false;
+    };
+    start > at || (start == at && !shared)
+}
 
 /// Selects the active timeline in every state: the instants of
 /// [`DEFAULT_LOADING_ACTIONS`] plus the pending compactions.
@@ -229,17 +263,20 @@ impl Timeline {
             None,
         )?;
         let admitted = TimelineLoader::instants_from_files(&files, selector, false);
+        let rollbacks_and_restores =
+            TimelineLoader::instants_from_files(&files, &rollbacks_and_restores, false);
+        let cleans = TimelineLoader::instants_from_files(&files, &cleans, false);
         self.listed = Arc::new(ListedInstants {
             pending: TimelineLoader::pending_instant_times(&files),
-            rollbacks_and_restores: TimelineLoader::instants_from_files(
-                &files,
-                &rollbacks_and_restores,
-                false,
-            ),
+            earliest_rollback: rollbacks_and_restores
+                .iter()
+                .find(|i| i.action == Action::Rollback)
+                .map(|i| i.requested_time.clone()),
+            rollbacks_and_restores,
             latest: TimelineLoader::latest_instant_time(&files),
-            latest_clean: TimelineLoader::instants_from_files(&files, &cleans, true)
-                .into_iter()
-                .next(),
+            earliest_clean: cleans.first().map(|i| i.requested_time.clone()),
+            latest_clean: cleans.last().cloned(),
+            has_savepoint: TimelineLoader::has_savepoint(&files),
             retained_by_latest_clean: Arc::default(),
             // The same instant `set_active_instants` ends `completed_commits` with.
             latest_commit: admitted
@@ -363,12 +400,16 @@ impl Timeline {
     ///
     /// # Archived Timeline Loading
     ///
-    /// Archived instants are loaded only when BOTH conditions are met:
+    /// Archived instants are loaded only when ALL conditions are met:
     /// 1. The selector has a time filter (start or end timestamp)
     /// 2. `TimelineArchivedReadEnabled` config is set to `true`
+    /// 3. The archive can hold an instant the selector admits: a window that
+    ///    starts above every instant archival can have moved reads only the
+    ///    active timeline (see `Timeline::archive_may_hold`)
     ///
-    /// This double-gate design ensures:
-    /// - Queries without time filters only read active timeline (optimization)
+    /// This gating ensures:
+    /// - Queries without time filters, or over recent instants only, read only
+    ///   the active timeline
     /// - Historical time-range queries can include archived data when explicitly enabled
     ///
     /// # Arguments
@@ -383,7 +424,9 @@ impl Timeline {
         // If a time filter is present and we have an archived loader, include archived as well.
         if selector.has_time_filter() {
             let mut instants = self.active_loader.load_instants(selector, desc).await?;
-            if let Some(archived_loader) = &self.archived_loader {
+            if let Some(archived_loader) = &self.archived_loader
+                && self.archive_may_hold(selector)
+            {
                 let mut archived = archived_loader
                     .load_archived_instants(selector, desc)
                     .await?;
@@ -406,6 +449,54 @@ impl Timeline {
         } else {
             self.active_loader.load_instants(selector, desc).await
         }
+    }
+
+    /// Whether the archived timeline can hold an instant `selector` admits.
+    ///
+    /// Java's `TimelineArchiverV1` moves the oldest completed instants of each
+    /// kind it archives, keeping the rest active: commits, delta commits and
+    /// replace commits (with their compactions) from below the earliest one
+    /// still active, as it never archives past a pending one; cleans and
+    /// rollbacks each from below the earliest completed one of their action,
+    /// apart from commits. So every archived instant of an action sorts below
+    /// that action's bound, and a window that starts at or above the bound of
+    /// every action it admits finds in the archive only copies the active
+    /// timeline holds. An action with no bound (a restore, or one with nothing
+    /// active), no start, or a savepoint, which archival can archive past
+    /// (`hoodie.archive.beyond.savepoint`), reads the archive.
+    fn archive_may_hold(&self, selector: &TimelineSelector) -> bool {
+        const EVERY_ACTION: &[Action] = &[
+            Action::Commit,
+            Action::DeltaCommit,
+            Action::ReplaceCommit,
+            Action::Rollback,
+            Action::Restore,
+            Action::Compaction,
+            Action::Clean,
+        ];
+        let Some(start) = selector.start_datetime() else {
+            return true;
+        };
+        if self.listed.has_savepoint {
+            return true;
+        }
+        let actions = match selector.actions() {
+            [] => EVERY_ACTION,
+            actions => actions,
+        };
+        let timezone = selector.timezone();
+        !actions.iter().all(|action| {
+            let bound = match action {
+                Action::Commit
+                | Action::DeltaCommit
+                | Action::ReplaceCommit
+                | Action::Compaction => self.earliest_active_instant.as_deref(),
+                Action::Clean => self.listed.earliest_clean.as_deref(),
+                Action::Rollback => self.listed.earliest_rollback.as_deref(),
+                Action::Restore => None,
+            };
+            bound.is_some_and(|bound| starts_above(start, bound, timezone))
+        })
     }
 
     async fn load_instants_inner(
@@ -961,6 +1052,37 @@ mod tests {
     use crate::config::table::HudiTableConfig;
     use crate::metadata::meta_field::MetaField;
     use crate::timeline::instant::{Action, State};
+
+    #[test]
+    fn test_starts_above_admits_no_time_below_the_bound() {
+        let at = |t: &str| Instant::parse_datetime(t, "UTC").unwrap();
+        for (start, bound, expected) in [
+            // A 14-digit bound: every time below it reads before its second.
+            ("20250101000000", "20250101000000", true),
+            ("20241231235959999", "20250101000000", false),
+            // A 17-digit bound: below it is earlier, unless it ends in 000,
+            // whose 14-digit prefix reads the same.
+            ("20250101000000123", "20250101000000123", true),
+            ("20250101000000122", "20250101000000123", false),
+            ("20250101000000000", "20250101000000000", false),
+            ("20250101000000001", "20250101000000000", true),
+            // A 20-digit bound reads to the second, but its 17-digit base, which
+            // sorts below it, reads to the millisecond.
+            ("20250101000000123", "20250101000000123001", false),
+            ("20250101000000050", "20250101000000123001", false),
+            ("20250101000000124", "20250101000000123001", true),
+            // Anything else bounds nothing.
+            ("20990101000000000", "2025010100000012", false),
+            ("20990101000000000", "2025010100000x123", false),
+        ] {
+            assert_eq!(
+                starts_above(at(start), bound, "UTC"),
+                expected,
+                "{start} above {bound}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn test_timeline_v8_nonpartitioned() {
         let base_url = SampleTable::V8Nonpartitioned.url_to_cow();
