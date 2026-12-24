@@ -195,19 +195,6 @@ fn completion_time(dir: &Path, instant: &str) -> String {
     completion.split('.').next().unwrap().to_string()
 }
 
-/// The instant that wrote the base file at `path`.
-fn instant_of(path: &str) -> String {
-    let (_, instant) = file_name(path).rsplit_once('_').unwrap();
-    instant.split('.').next().unwrap().to_string()
-}
-
-/// The completion time of the completed `instant`.
-fn completion_time(dir: &Path, instant: &str) -> String {
-    let name = &completed_files(dir, instant)[0];
-    let (_, completion) = name.split_once('_').unwrap();
-    completion.split('.').next().unwrap().to_string()
-}
-
 fn commit_metadata(dir: &Path, instant: &str) -> HoodieCommitMetadata {
     let completed = dir
         .join(".hoodie/timeline")
