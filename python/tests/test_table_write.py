@@ -639,6 +639,25 @@ def test_delete_keys(tmp_path, table_type):
     assert snapshot(table) == {}
 
 
+@pytest.mark.parametrize("table_type", ["cow", "mor"])
+def test_delete_with_no_keys_is_noop(tmp_path, table_type):
+    table = new_table(tmp_path, table_type)
+    commits = table.get_timeline().get_completed_commits()
+    deltacommits = table.get_timeline().get_completed_deltacommits()
+    for res in (
+        table.delete_keys([]),
+        table.delete_records(pa.table({"id": pa.array([], pa.string())})),
+    ):
+        assert (res.requested_time, res.completion_time, res.num_deletes) == (
+            None,
+            None,
+            0,
+        )
+    assert len(table.get_timeline().get_completed_commits()) == len(commits)
+    assert len(table.get_timeline().get_completed_deltacommits()) == len(deltacommits)
+    assert len(snapshot(table)) == 3
+
+
 def test_delete_keys_rejects_bad_input(tmp_path):
     table = new_table(tmp_path)
     with pytest.raises(TypeError, match="not a single str"):
@@ -673,8 +692,6 @@ def test_delete_records_rejects_bad_input(tmp_path):
     table = new_table(tmp_path)
     with pytest.raises(HudiCoreError, match="record key field 'id' is missing"):
         table.delete_records(pa.table({"city": ["sf"]}))
-    with pytest.raises(HudiCoreError, match="at least one record key"):
-        table.delete_records(pa.table({"id": pa.array([], pa.string())}))
     with pytest.raises(HudiCoreError, match="non-null"):
         table.delete_records(pa.table({"id": pa.array([None], pa.string())}))
     assert len(snapshot(table)) == 3

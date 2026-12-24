@@ -197,8 +197,9 @@ fn escape_in_value(v: &str) -> String {
 
 /// Parses `(field, operator, value)` tuples into filters, as `Filter::try_from` does.
 ///
-/// For `IN` / `NOT IN` the value is a comma-separated list; `\,` is a literal comma and `\\`
-/// a literal backslash.
+/// For `IN` / `NOT IN` the value is a comma-separated list whose items are trimmed of
+/// surrounding whitespace; `\,` is a literal comma and `\\` a literal backslash. To match
+/// values exactly, build the filter with [`Filter::new`] or [`col`] instead.
 pub fn from_str_tuples<I, S>(tuples: I) -> Result<Vec<Filter>>
 where
     I: IntoIterator<Item = (S, S, S)>,
@@ -237,6 +238,18 @@ pub fn filters_to_row_mask(
         });
     }
     Ok(mask.unwrap_or_else(|| BooleanArray::from(vec![true; num_rows])))
+}
+
+/// [`filters_to_row_mask`] that refuses a filter on a column `batch` does not have.
+///
+/// A write that deletes or updates the rows a filter matches uses this, so a column
+/// missing from the rows is an error rather than a filter that matches every row.
+pub(crate) fn filters_to_row_mask_strict(
+    filters: &[Filter],
+    batch: &arrow_array::RecordBatch,
+) -> Result<BooleanArray> {
+    validate_fields_against_schemas(filters, [batch.schema().as_ref()])?;
+    filters_to_row_mask(filters, batch)
 }
 
 /// Error if any [`Filter`] targets a column not present in any of the provided schemas.
@@ -781,6 +794,13 @@ mod tests {
             Filter::try_from(("string_col", "=", "a"))?,
         ];
         let mask = filters_to_row_mask(&filters, &batch)?;
+        assert_eq!(mask, BooleanArray::from(vec![true, false]));
+        let err = filters_to_row_mask_strict(&filters, &batch).unwrap_err();
+        assert!(
+            matches!(&err, CoreError::Schema(message) if message.contains("not_in_batch")),
+            "{err:?}"
+        );
+        let mask = filters_to_row_mask_strict(&filters[1..], &batch)?;
         assert_eq!(mask, BooleanArray::from(vec![true, false]));
         Ok(())
     }
