@@ -17,11 +17,15 @@
  * under the License.
  */
 
-//! Key generator implementations: record key encoding, and transforms of user
-//! filters to partition filters.
+//! Key generator implementations: record key and partition path encoding, and
+//! transforms of user filters to partition filters.
 
+pub(crate) mod partition_path;
 pub(crate) mod record_key;
 pub mod timestamp_based;
+
+pub use partition_path::partition_path_column;
+pub use record_key::record_key_column;
 
 use crate::Result;
 use crate::config::HudiConfigs;

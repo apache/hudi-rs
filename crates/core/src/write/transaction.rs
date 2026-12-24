@@ -287,10 +287,10 @@ fn commit_state(table: &Table, files: &[FileMetadata], instant: &str) -> CommitS
 fn ensure_inflight<'a>(state: &'a CommitState, instant: &str) -> Result<(&'a Action, &'a str)> {
     match state {
         CommitState::Inflight(action, inflight) => Ok((action, inflight)),
-        CommitState::Completed(_) => Err(CoreError::Write(format!(
+        CommitState::Completed(_) => Err(CoreError::instant_lost(format!(
             "cannot commit {instant}: it is already completed"
         ))),
-        CommitState::Other => Err(CoreError::Write(format!(
+        CommitState::Other => Err(CoreError::instant_lost(format!(
             "cannot commit {instant}: it is not an inflight commit"
         ))),
     }
@@ -308,7 +308,7 @@ async fn ensure_not_rolling_back(
         .await?
         .contains(instant)
     {
-        return Err(CoreError::Write(format!(
+        return Err(CoreError::instant_lost(format!(
             "cannot commit {instant}: a pending rollback targets it; complete it with rollback"
         )));
     }
@@ -834,7 +834,19 @@ async fn rollback_and_fence_metadata_commit(table: &Table, instant: &str) -> Res
     if super::metadata::has_metadata_commit(storage, instant).await? {
         super::rollback::rollback_orphan_mdt_writes(storage, instant).await?;
     }
-    super::metadata::fence_metadata_commit(storage, instant).await?;
+    // Only this writer fences the instant's metadata commit, under the lock
+    // with the instant inflight, so a fencing file already there is its own
+    // put that landed and reported a failure: the instant is still the
+    // caller's, and a recommit rolls that file back and fences again.
+    super::metadata::fence_metadata_commit(storage, instant)
+        .await
+        .map_err(|error| match error {
+            CoreError::WriteConflict { message, .. } => CoreError::Write(format!(
+                "cannot commit {instant}: its metadata table commit is already fenced, as a \
+                 retried request can leave it; complete the instant with recommit: {message}"
+            )),
+            error => error,
+        })?;
     Ok(true)
 }
 
@@ -918,7 +930,7 @@ pub(crate) async fn ensure_not_rolled_back(
     let files = timeline_files(table).await?;
     let refusal = match commit_state(table, &files, instant) {
         CommitState::Completed(_) => {
-            return Err(CoreError::WriteConflict(format!(
+            return Err(CoreError::instant_lost(format!(
                 "instant {instant} was not committed because another commit completed it"
             )));
         }
@@ -940,7 +952,7 @@ pub(crate) async fn ensure_not_rolled_back(
     if table.is_metadata_table_enabled() {
         super::rollback::rollback_orphan_mdt_writes(storage, instant).await?;
     }
-    Err(CoreError::WriteConflict(format!(
+    Err(CoreError::instant_lost(format!(
         "instant {instant} was not committed because {refusal}"
     )))
 }
@@ -979,14 +991,14 @@ async fn ensure_no_conflict(
         let partition = partition_of(stat);
         let file_id = stat.file_id.as_deref().unwrap_or_default();
         if replaced.contains(&FileGroup::new(file_id.to_string(), partition.to_string())) {
-            return Err(CoreError::Write(format!(
+            return Err(CoreError::conflicting_write(format!(
                 "cannot commit {instant}: it conflicts with a later commit: a replacecommit \
                  retired file group '{file_id}' in partition '{partition}'"
             )));
         }
         if !listed.contains(partition) {
             if let Some(other) = existing.get(&(partition, file_id)) {
-                return Err(CoreError::Write(format!(
+                return Err(CoreError::conflicting_write(format!(
                     "cannot commit {instant}: it conflicts with commit {other}, which also \
                      wrote file group '{file_id}' in partition '{partition}' that this commit \
                      creates"
@@ -996,7 +1008,7 @@ async fn ensure_no_conflict(
         }
         let latest = latest.get(&(partition, file_id));
         if latest != stat.prev_base_file.as_ref() {
-            return Err(CoreError::Write(format!(
+            return Err(CoreError::conflicting_write(format!(
                 "cannot commit {instant}: it conflicts with a later commit to file group \
                  '{file_id}' in partition '{partition}', whose latest base file is {latest:?}, \
                  not {:?}",
@@ -1086,7 +1098,7 @@ async fn ensure_no_replace_conflict(
             .iter()
             .find(|(partition, id, _)| replaced.contains(&(partition.as_str(), id.as_str())))
         {
-            return Err(CoreError::Write(format!(
+            return Err(CoreError::conflicting_write(format!(
                 "cannot commit {instant}: it conflicts with commit {}, which completed after it \
                  started and {how} file group '{file_id}' in partition '{partition}' that this \
                  commit replaces",
@@ -1374,7 +1386,7 @@ fn merge_statuses<'a>(instant: &str, statuses: &'a [WriteStatus]) -> Result<Vec<
         match base_file_instant(prev) {
             Some(base) if base.as_str() < instant => {}
             Some(base) if base.as_str() > instant => {
-                return Err(CoreError::Write(format!(
+                return Err(CoreError::conflicting_write(format!(
                     "cannot commit {instant}: it conflicts with a later commit: {path} was \
                      merged from {prev}, which {base} wrote"
                 )));

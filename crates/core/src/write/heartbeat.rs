@@ -243,7 +243,7 @@ impl HeartbeatClient {
         };
         let since = Instant::now().saturating_duration_since(*locked(&heartbeat.last_beat));
         if since > heartbeat.expiry {
-            return Err(CoreError::WriteConflict(format!(
+            return Err(CoreError::instant_lost(format!(
                 "Heartbeat for instant {instant} has expired, last heartbeat {} ms ago, \
                  more than the {} ms another writer waits before rolling the instant back",
                 since.as_millis(),

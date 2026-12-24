@@ -306,17 +306,7 @@ impl FileSystemView {
             return false;
         }
 
-        // (partition, file, column) -> metadata, keyed the way files are walked.
-        let mut by_file: std::collections::HashMap<(String, String), Vec<&_>> =
-            std::collections::HashMap::new();
-        for meta in stats.values() {
-            by_file
-                .entry((meta.file_name.clone(), meta.column_name.clone()))
-                .or_default()
-                .push(meta);
-        }
-
-        for (_, file_groups) in partitions.iter_mut() {
+        for (partition_path, file_groups) in partitions.iter_mut() {
             file_groups.retain_mut(|fg| {
                 let Some(fsl) = fg.get_file_slice_mut_as_of(as_of_timestamp) else {
                     return true;
@@ -331,10 +321,12 @@ impl FileSystemView {
                     columns: std::collections::HashMap::new(),
                 };
                 for column in &filter_columns {
-                    let Some(metas) = by_file.get(&(file_name.clone(), column.clone())) else {
-                        continue;
-                    };
-                    let Some(meta) = metas.iter().find(|m| !m.is_deleted) else {
+                    let key = crate::metadata::table::hash::column_stats_index_key(
+                        partition_path,
+                        &file_name,
+                        column,
+                    );
+                    let Some(meta) = stats.get(&key).filter(|m| !m.is_deleted) else {
                         continue;
                     };
                     let Ok(field) = table_schema.field_with_name(column) else {
@@ -514,6 +506,7 @@ impl FileSystemView {
     /// * `timeline_view` - The timeline view containing query context
     /// * `metadata_table` - Metadata table listing to load from, or [`None`] to
     ///   list from storage
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn get_file_slices(
         &self,
         partition_pruner: &PartitionPruner,
@@ -522,6 +515,7 @@ impl FileSystemView {
         timeline_view: &TimelineView,
         metadata_table: Option<MetadataListing<'_>>,
         estimator: Option<&FileStatsEstimator>,
+        base_file_only: bool,
     ) -> Result<Vec<FileSlice>> {
         let file_groups = self
             .load_file_groups(
@@ -534,11 +528,12 @@ impl FileSystemView {
                 estimator,
             )
             .await?;
-
-        Ok(Self::collect_file_slices(&file_groups, timeline_view))
+        Self::file_slices_of(file_groups, timeline_view, base_file_only).await
     }
 
-    /// Stream storage-backed file slices as each partition becomes available.
+    /// Stream storage-backed file slices as each partition becomes available,
+    /// with each partition's archived log files placed as
+    /// [`Self::get_file_slices`] places them.
     pub(crate) async fn get_file_slices_stream(
         &self,
         partition_pruner: PartitionPruner,
@@ -546,6 +541,7 @@ impl FileSystemView {
         table_schema: Schema,
         timeline_view: Arc<TimelineView>,
         estimator: Option<FileStatsEstimator>,
+        base_file_only: bool,
     ) -> Result<BoxStream<'static, Result<FileSlice>>> {
         let format = self.configured_base_file_format()?;
         let lister = FileLister::new(
@@ -574,7 +570,12 @@ impl FileSystemView {
                             format.as_ref(),
                         )
                         .await;
-                    let slices = Self::collect_file_slices(&[(partition, retained)], &timeline);
+                    let slices = Self::file_slices_of(
+                        vec![(partition, retained)],
+                        &timeline,
+                        base_file_only,
+                    )
+                    .await?;
                     Ok(stream::iter(slices.into_iter().map(Ok)))
                 }
             })
@@ -607,8 +608,33 @@ impl FileSystemView {
                     .await?
             }
         };
+        Self::file_slices_of(
+            vec![(partition_path.to_string(), file_groups)],
+            timeline_view,
+            false,
+        )
+        .await
+    }
+
+    /// Each listed file group's file slice as of the timeline view, after
+    /// placing the log files of archived delta commits, which a read of base
+    /// files alone does not need.
+    async fn file_slices_of(
+        mut partition_to_file_groups: Vec<(String, Vec<FileGroup>)>,
+        timeline_view: &TimelineView,
+        base_file_only: bool,
+    ) -> Result<Vec<FileSlice>> {
+        if !base_file_only {
+            timeline_view
+                .place_archived_log_files(
+                    partition_to_file_groups
+                        .iter_mut()
+                        .flat_map(|(_, file_groups)| file_groups),
+                )
+                .await?;
+        }
         Ok(Self::collect_file_slices(
-            &[(partition_path.to_string(), file_groups)],
+            &partition_to_file_groups,
             timeline_view,
         ))
     }
@@ -654,6 +680,7 @@ mod tests {
                 &timeline_view,
                 None,
                 None,
+                false,
             )
             .await
             .unwrap()
@@ -743,6 +770,7 @@ mod tests {
                 &timeline_view,
                 None,
                 None,
+                false,
             )
             .await
             .unwrap();
@@ -794,6 +822,7 @@ mod tests {
                 &timeline_view,
                 None,
                 estimator,
+                false,
             )
             .await
             .unwrap();
@@ -1018,6 +1047,7 @@ mod tests {
                 &timeline_view,
                 None,
                 None,
+                false,
             )
             .await
             .unwrap();
@@ -1065,6 +1095,7 @@ mod tests {
                 &timeline_view,
                 None,
                 None,
+                false,
             )
             .await
             .unwrap();
@@ -1358,6 +1389,7 @@ mod tests {
                     column_stats: None,
                 }),
                 None,
+                false,
             )
             .await
             .unwrap();
@@ -1441,6 +1473,170 @@ mod tests {
         assert!(counts.gets() > 0);
     }
 
+    /// Base files of the same name in two partitions, as caller-assigned file
+    /// ids produce, are each pruned by their own partition's column_stats.
+    #[tokio::test]
+    async fn fs_view_mdt_column_stats_pruning_matches_files_by_partition() {
+        use crate::config::read_options::ReadOptions;
+        use crate::metadata::commit::HoodieWriteStat;
+        use crate::timeline::instant::Action;
+        use arrow_array::{Array, Int64Array, RecordBatch, StringArray};
+        use arrow_schema::{DataType, Field};
+
+        let dir = tempdir().unwrap();
+        let mut table = Table::create(dir.path().to_str().unwrap())
+            .with_table_name("trips")
+            .with_record_key_fields(["id"])
+            .with_partition_fields(["city"])
+            .create()
+            .await
+            .unwrap();
+        assert!(
+            table
+                .get_metadata_table_partitions()
+                .contains(&"column_stats".to_string())
+        );
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Utf8, false),
+            Field::new("city", DataType::Utf8, false),
+            Field::new("value", DataType::Int64, false),
+        ]));
+
+        // One commit writes file group `group-0` to both partitions.
+        let storage = table.file_system_view.storage.clone();
+        let instant = crate::write::append::generate_instant_time(
+            &crate::write::metadata::timeline_timezone(&table.hudi_configs),
+        )
+        .await;
+        crate::write::fence_timeline_instant(
+            storage.as_ref(),
+            &crate::write::append::timeline_dir(&table),
+            &instant,
+            Action::Commit,
+            Vec::new(),
+            crate::write::inflight_commit_metadata_bytes("INSERT", true).unwrap(),
+        )
+        .await
+        .unwrap();
+        let file_name = format!("group-0_0-1-0_{instant}.parquet");
+        let mut updates = crate::write::MetadataTableUpdates::default();
+        let mut write_stats = Vec::new();
+        for (id, city, value) in [("a", "sf", 1), ("b", "nyc", 2)] {
+            let partition = format!("city={city}");
+            let rows = RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(StringArray::from(vec![id])),
+                    Arc::new(StringArray::from(vec![city])),
+                    Arc::new(Int64Array::from(vec![value])),
+                ],
+            )
+            .unwrap();
+            let prepared = crate::write::append::prepare_batches_for_write(
+                &table.hudi_configs,
+                &[rows],
+                &instant,
+                &file_name,
+            )
+            .unwrap();
+            crate::write::ensure_partition_metadata(storage.as_ref(), &partition, &instant)
+                .await
+                .unwrap();
+            let path = format!("{partition}/{file_name}");
+            let output = crate::write::parquet_file_task(
+                storage.clone(),
+                parquet::file::properties::WriterProperties::default(),
+                None,
+                move || Ok(prepared),
+                path.clone(),
+                true,
+                None,
+            )
+            .await
+            .unwrap();
+            updates
+                .column_stats
+                .push(crate::write::metadata::StatsFileUpdate {
+                    partition_path: partition.clone(),
+                    file_name: file_name.clone(),
+                    ranges: output.ranges.unwrap(),
+                });
+            updates
+                .files
+                .push((partition.clone(), file_name.clone(), output.size, false));
+            write_stats.push(HoodieWriteStat {
+                file_id: Some("group-0".to_string()),
+                path: Some(path),
+                base_file: Some(file_name.clone()),
+                prev_commit: Some("null".to_string()),
+                num_writes: Some(1),
+                num_inserts: Some(1),
+                total_write_bytes: Some(output.size),
+                file_size_in_bytes: Some(output.size),
+                partition_path: Some(partition),
+                ..Default::default()
+            });
+        }
+        let commit_bytes = crate::write::commit_metadata_bytes(
+            &table,
+            "INSERT",
+            crate::write::stats_by_partition(write_stats),
+            None,
+            schema.as_ref(),
+        )
+        .unwrap();
+        crate::write::complete_write(
+            &mut table,
+            &instant,
+            Action::Commit,
+            commit_bytes,
+            schema.as_ref(),
+            updates,
+            &[],
+        )
+        .await
+        .unwrap();
+
+        let ids = |batches: Vec<RecordBatch>| -> Vec<String> {
+            let mut ids: Vec<String> = batches
+                .iter()
+                .flat_map(|batch| {
+                    let column = batch.column_by_name("id").unwrap();
+                    let column = column.as_any().downcast_ref::<StringArray>().unwrap();
+                    (0..column.len())
+                        .map(|row| column.value(row).to_string())
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            ids.sort();
+            ids
+        };
+        let base_path = dir.path().to_str().unwrap();
+        assert_eq!(
+            ids(Table::new(base_path)
+                .await
+                .unwrap()
+                .read(&ReadOptions::new())
+                .await
+                .unwrap()),
+            ["a", "b"]
+        );
+        // Repeated with fresh handles, since hash map order varies per read.
+        for _ in 0..10 {
+            for (value, expected) in [("1", "a"), ("2", "b")] {
+                let table = Table::new(base_path).await.unwrap();
+                let options = ReadOptions::new()
+                    .with_filters([("value", "=", value)])
+                    .unwrap();
+                assert_eq!(
+                    ids(table.read(&options).await.unwrap()),
+                    [expected],
+                    "value = {value}"
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn fs_view_get_file_slices_without_metadata_table_lists_storage() {
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
@@ -1464,6 +1660,7 @@ mod tests {
                 &timeline_view,
                 None,
                 None,
+                false,
             )
             .await
             .unwrap();
@@ -1564,6 +1761,7 @@ mod tests {
                 &timeline_view,
                 None,
                 None,
+                false,
             )
             .await
             .unwrap();
@@ -1587,6 +1785,7 @@ mod tests {
                 &timeline_view,
                 None,
                 None,
+                false,
             )
             .await
             .unwrap();

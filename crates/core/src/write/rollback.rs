@@ -275,7 +275,7 @@ async fn failed_writes(
         .zip(&ages)
         .find_map(|(instant, age)| age.filter(|age| *age <= expiry).map(|age| (instant, age)))
     {
-        return Err(CoreError::WriteConflict(format!(
+        return Err(CoreError::instant_lost(format!(
             "{} {} is pending and its heartbeat is live, last stored {} ms ago (it expires \
              after {} ms): another writer is writing to the table",
             instant.action,
