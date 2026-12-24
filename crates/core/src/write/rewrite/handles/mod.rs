@@ -24,7 +24,7 @@ mod ordering;
 
 pub use builder::WriteHandleBuilder;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -613,7 +613,7 @@ impl MergeHandle {
                 op: GroupOp::Upsert {
                     incoming,
                     partial_columns: None,
-                    evict_keys: Arc::new(HashSet::new()),
+                    evictions: Arc::new(HashMap::new()),
                     by_event_time: !ordering.is_empty(),
                 },
                 prev_commit: base.commit_time.clone(),
