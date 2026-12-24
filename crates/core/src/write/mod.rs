@@ -57,7 +57,6 @@ pub(crate) use keygen::{
 };
 pub use lock::{InProcessLockProvider, LockLease, LockProvider};
 pub use operation::WriteOperationType;
-pub(crate) use rewrite::ensure_writable_table_version;
 pub use rewrite::handles::{
     AppendHandle, CreateHandle, MergeHandle, WriteHandleBuilder, WriteStatus,
 };
@@ -67,6 +66,7 @@ pub(crate) use rewrite::{
     dynamic_partition_overwrite_batches, maybe_compact_inline, overwrite_batches, update_filter,
     upsert_batches,
 };
+pub(crate) use rewrite::{ensure_parquet_base_file_format, ensure_writable_table_version};
 pub use transaction::CommitOptions;
 
 use std::collections::HashMap;
