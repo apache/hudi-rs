@@ -106,9 +106,9 @@ pub fn process_batch_for_max_orderings(
             Some(info) if !is_event_time_zero => {
                 if info.is_event_time_zero || event_time > info.event_time_ordering {
                     info.event_time_ordering = event_time;
+                    info.commit_time_ordering = commit_time;
                     info.is_event_time_zero = false;
-                }
-                if commit_time > info.commit_time_ordering {
+                } else if event_time == info.event_time_ordering {
                     info.commit_time_ordering = commit_time;
                 }
             }
@@ -586,6 +586,15 @@ mod tests {
             (
                 vec![("2", None), ("4", Some(10))],
                 vec![("1", 20, true), ("3", 20, false), ("3", 5, true)],
+            ),
+            // The commit time stays with the ordering value it came with.
+            (
+                vec![("2", Some(10)), ("4", Some(3))],
+                vec![("1", 10, true), ("3", 10, false), ("3", 2, true)],
+            ),
+            (
+                vec![("2", Some(10)), ("4", Some(10))],
+                vec![("3", 10, true), ("5", 10, false)],
             ),
             // A bigint 0 is a real ordering value.
             (
