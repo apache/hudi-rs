@@ -55,7 +55,7 @@ datafusion = [
 
 [dev-dependencies]
 arrow = { workspace = true }
-datafusion = { workspace = true }
+datafusion = { workspace = true, features = ["default"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 

@@ -22,27 +22,33 @@ on:
     branches:
       - main
       - release/**
-    paths-ignore:
-      - '**.md'
-      - '.github/ISSUE_TEMPLATE/**'
-      - '.github/PULL_REQUEST_TEMPLATE.md'
-      - '.asf.yaml'
-      - '.licenserc.yaml'
-      - '.commitlintrc.yaml'
-      - 'LICENSE'
-      - 'NOTICE'
+    # The Python guide's code blocks run in python-tests, so its Markdown is not skipped.
+    paths:
+      - '**'
+      - '!**.md'
+      - '!.github/ISSUE_TEMPLATE/**'
+      - '!.github/PULL_REQUEST_TEMPLATE.md'
+      - '!.asf.yaml'
+      - '!.licenserc.yaml'
+      - '!.commitlintrc.yaml'
+      - '!LICENSE'
+      - '!NOTICE'
+      - 'docs/python/**'
   pull_request:
     branches:
       - main
-    paths-ignore:
-      - '**.md'
-      - '.github/ISSUE_TEMPLATE/**'
-      - '.github/PULL_REQUEST_TEMPLATE.md'
-      - '.asf.yaml'
-      - '.licenserc.yaml'
-      - '.commitlintrc.yaml'
-      - 'LICENSE'
-      - 'NOTICE'
+    # The Python guide's code blocks run in python-tests, so its Markdown is not skipped.
+    paths:
+      - '**'
+      - '!**.md'
+      - '!.github/ISSUE_TEMPLATE/**'
+      - '!.github/PULL_REQUEST_TEMPLATE.md'
+      - '!.asf.yaml'
+      - '!.licenserc.yaml'
+      - '!.commitlintrc.yaml'
+      - '!LICENSE'
+      - '!NOTICE'
+      - 'docs/python/**'
 
 # A pull request keeps only its latest run. A push gets a group per commit, so every commit landed
 # on main or a release branch keeps its own result instead of showing as cancelled.
@@ -490,7 +496,7 @@ jobs:
         with:
           target: ${{ matrix.target }}
           command: build
-          args: --release -m python/Cargo.toml --out dist
+          args: --release --strip -m python/Cargo.toml --out dist
           # Pin the image rather than relying on the default, so this job and the
           # release steps are provably the same environment.
           manylinux: '2014'
@@ -502,6 +508,7 @@ jobs:
       # compile time. Each runner installs the wheel it just built.
       - name: Import the built wheel
         run: |
+          ls -l dist/*.whl
           python -m pip install --upgrade pip
           python -m pip install dist/*.whl
           python -c "import hudi; print(hudi.__file__)"

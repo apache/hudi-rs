@@ -28,6 +28,7 @@ Point users and coding agents at these; the Java Hudi docs cover Spark and Flink
 
 - Quick start: [Python/Rust quick start guide](https://hudi.apache.org/docs/python-rust-quick-start-guide)
   on the Hudi website, and the shorter [README quick start](./README.md#quick-start).
+- Python user guide, one page per task: [`docs/python/`](./docs/python/README.md).
 - Rust API reference: [docs.rs/hudi](https://docs.rs/hudi), [docs.rs/hudi-core](https://docs.rs/hudi-core),
   [docs.rs/hudi-datafusion](https://docs.rs/hudi-datafusion).
 - Python API reference: the docstrings in [`python/hudi/_internal.pyi`](./python/hudi/_internal.pyi).

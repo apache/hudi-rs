@@ -201,8 +201,10 @@ impl ConfigParser for HudiTableConfig {
             Self::IsPartitionPathUrlencoded => Some(HudiConfigValue::Boolean(false)),
             Self::PartitionFields => Some(HudiConfigValue::List(vec![])),
             Self::PopulatesMetaFields => Some(HudiConfigValue::Boolean(true)),
+            // LOCAL, as Java's `HoodieTableConfig#TIMELINE_TIMEZONE` defaults it: Spark does not
+            // persist the property and mints its instants in local time.
             Self::TimelineTimezone => Some(HudiConfigValue::String(
-                TimelineTimezoneValue::UTC.as_ref().to_string(),
+                TimelineTimezoneValue::Local.as_ref().to_string(),
             )),
             Self::ArchiveLogFolder => Some(HudiConfigValue::String(".hoodie/archived".to_string())),
             Self::TimelinePath => Some(HudiConfigValue::String("timeline".to_string())),
@@ -484,12 +486,13 @@ impl FromStr for BaseFileFormatValue {
 /// Config value for [HudiTableConfig::TimelineTimezone].
 #[derive(Clone, Debug, PartialEq, AsRefStr, Default)]
 pub enum TimelineTimezoneValue {
-    /// Instant times are in UTC, assumed when the config is unset.
+    /// Instant times are in UTC.
     #[strum(serialize = "utc")]
-    #[default]
     UTC,
-    /// Instant times are in the local timezone of the process.
+    /// Instant times are in the local timezone of the process, assumed when the config is
+    /// unset, as in Java's `HoodieTableConfig#TIMELINE_TIMEZONE`.
     #[strum(serialize = "local")]
+    #[default]
     Local,
 }
 
