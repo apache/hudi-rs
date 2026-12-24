@@ -29,7 +29,8 @@
 use crate::Result;
 use crate::error::CoreError;
 use crate::file_group::reader_v2::buffered_record::{BufferedRecord, RecordPayload};
-use arrow_array::{ArrayRef, RecordBatch};
+use crate::metadata::meta_field::MetaField;
+use arrow_array::{ArrayRef, RecordBatch, StringArray};
 use arrow_schema::{DataType, SchemaRef};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -57,9 +58,14 @@ pub fn records_to_batch(records: Vec<BufferedRecord>, schema: SchemaRef) -> Resu
     let mut slot_of_ptr: HashMap<*const RecordBatch, usize> = HashMap::new();
     let mut indices: Vec<(usize, usize)> = Vec::with_capacity(records.len());
 
+    let operation_column = schema
+        .index_of(MetaField::Operation.as_ref())
+        .ok()
+        .filter(|_| records.iter().any(|record| record.operation.is_some()));
+    let mut operations = operation_column.map(|_| Vec::with_capacity(records.len()));
     for record in records {
         match record.payload {
-            RecordPayload::Delete => continue,
+            RecordPayload::Delete | RecordPayload::DeleteWithImage(_) => continue,
             RecordPayload::BatchRef { batch, row_idx } => {
                 let ptr = Arc::as_ptr(&batch);
                 let slot = match slot_of_ptr.get(&ptr) {
@@ -86,6 +92,9 @@ pub fn records_to_batch(records: Vec<BufferedRecord>, schema: SchemaRef) -> Resu
                 indices.push((slot, 0));
             }
         }
+        if let Some(operations) = &mut operations {
+            operations.push(record.operation);
+        }
     }
 
     if indices.is_empty() {
@@ -93,9 +102,27 @@ pub fn records_to_batch(records: Vec<BufferedRecord>, schema: SchemaRef) -> Resu
     }
 
     let source_refs: Vec<&RecordBatch> = sources.iter().collect();
-    arrow::compute::interleave_record_batch(&source_refs, &indices).map_err(|e| {
-        CoreError::ReadFileSliceError(format!("Failed to interleave record batches: {e}"))
-    })
+    let mut batch =
+        arrow::compute::interleave_record_batch(&source_refs, &indices).map_err(|e| {
+            CoreError::ReadFileSliceError(format!("Failed to interleave record batches: {e}"))
+        })?;
+    if let (Some(index), Some(operations)) = (operation_column, operations) {
+        let stored = batch
+            .column(index)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or_else(|| CoreError::Schema("changelog operation column must be UTF-8".into()))?;
+        let column = StringArray::from_iter(
+            operations
+                .into_iter()
+                .zip(stored.iter())
+                .map(|(operation, value)| operation.map(|op| op.as_name()).or(value)),
+        );
+        let mut columns = batch.columns().to_vec();
+        columns[index] = Arc::new(column);
+        batch = RecordBatch::try_new(schema, columns)?;
+    }
+    Ok(batch)
 }
 
 /// Reconcile a source batch to the target schema if they differ (Avro vs Parquet

@@ -58,13 +58,20 @@ pub(crate) fn resolve_reader_context(
         .ok_or_else(|| ConfigError::NotFound(HudiReadConfig::EndTimestamp.as_ref().to_string()))?
         .into();
 
-    // A slice with no log files consults no merger, so an unsupported merge
+    // A slice with no log files or with skip_merge consults no merger, so an unsupported merge
     // mode (CUSTOM, or one inferred from a custom payload class) must not
     // refuse it: `version_two_unsupported_reason` deliberately serves such
     // reads. Commit-time ordering stands in as the mode nothing reads.
     let merge_mode = match resolve_merge_mode(hudi_configs) {
         Ok(mode) => mode,
-        Err(CoreError::Unsupported(_)) if !has_log_files => MergeMode::CommitTimeOrdering,
+        Err(CoreError::Unsupported(_))
+            if !has_log_files
+                || crate::file_group::reader_v2::reader_context::skips_merge(
+                    hudi_configs.get_raw(CONFIG_MERGE_TYPE),
+                ) =>
+        {
+            MergeMode::CommitTimeOrdering
+        }
         Err(e) => return Err(e),
     };
     let base_file_format = BaseFileFormatValue::resolve_from_configs(hudi_configs, base_file_path)?;
@@ -134,8 +141,7 @@ const CRATE_CONFIG_PREFIXES: [&str; 2] = ["hoodie.internal.", "hoodie.plan."];
 /// prefix rule alone would route them to the table properties instead and every
 /// one of them would read as unset — the merge budget silently back at its 1 GiB
 /// default, the spill directory back at `/tmp`, the hard memory cap off, and
-/// `skip_merge` undetected (so a read asking for unmerged output would quietly
-/// get merged output rather than the unsupported-mode error).
+/// `skip_merge` undetected (so a read asking for unmerged output would get merged rows).
 ///
 /// Listed by reference to the constants that consume them so a rename cannot
 /// leave this behind.

@@ -42,6 +42,7 @@
 
 use std::sync::Arc;
 
+use crate::metadata::meta_field::Operation;
 use arrow_array::RecordBatch;
 use arrow_buffer::i256;
 
@@ -79,6 +80,8 @@ pub enum RecordPayload {
     Owned(RecordBatch),
     /// Tombstone — the record represents a deletion and carries no payload.
     Delete,
+    /// Delete with an original row image, retained for changelog reads.
+    DeleteWithImage(RecordBatch),
 }
 
 impl RecordPayload {
@@ -91,13 +94,16 @@ impl RecordPayload {
         match self {
             RecordPayload::BatchRef { batch, row_idx } => Some(batch.slice(*row_idx, 1)),
             RecordPayload::Owned(batch) => Some(batch.clone()),
-            RecordPayload::Delete => None,
+            RecordPayload::Delete | RecordPayload::DeleteWithImage(_) => None,
         }
     }
 
     /// Returns true if this payload is a delete tombstone.
     pub fn is_delete(&self) -> bool {
-        matches!(self, RecordPayload::Delete)
+        matches!(
+            self,
+            RecordPayload::Delete | RecordPayload::DeleteWithImage(_)
+        )
     }
 }
 
@@ -116,6 +122,9 @@ pub struct BufferedRecord {
 
     /// The in-memory record payload (zero-copy batch ref, owned batch, or delete).
     pub payload: RecordPayload,
+
+    /// Output operation assigned by the update processor after merging.
+    pub(crate) operation: Option<Operation>,
 
     /// The ordering value used for merge conflict resolution.
     /// Higher ordering value wins during delta merge.
@@ -137,6 +146,7 @@ impl BufferedRecord {
         Self {
             record_key,
             payload: RecordPayload::BatchRef { batch, row_idx },
+            operation: None,
             ordering_value,
         }
     }
@@ -154,6 +164,7 @@ impl BufferedRecord {
         Self {
             record_key,
             payload: RecordPayload::Owned(data),
+            operation: None,
             ordering_value,
         }
     }
@@ -163,7 +174,20 @@ impl BufferedRecord {
         Self {
             record_key,
             payload: RecordPayload::Delete,
+            operation: None,
             ordering_value,
+        }
+    }
+
+    pub(crate) fn with_delete_image(mut self, image: RecordBatch) -> Self {
+        self.payload = RecordPayload::DeleteWithImage(image);
+        self
+    }
+
+    pub(crate) fn delete_image(&self) -> Option<&RecordBatch> {
+        match &self.payload {
+            RecordPayload::DeleteWithImage(image) => Some(image),
+            _ => None,
         }
     }
 
@@ -187,7 +211,7 @@ impl BufferedRecord {
         match &self.payload {
             RecordPayload::BatchRef { batch, .. } => Some(batch.schema()),
             RecordPayload::Owned(batch) => Some(batch.schema()),
-            RecordPayload::Delete => None,
+            RecordPayload::Delete | RecordPayload::DeleteWithImage(_) => None,
         }
     }
 }

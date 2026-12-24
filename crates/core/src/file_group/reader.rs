@@ -18,6 +18,8 @@
  */
 //! [`FileGroupReader`] reads and merges the records of one file slice.
 
+mod changelog;
+
 use crate::Result;
 use crate::config::HudiConfigs;
 use crate::config::internal::HudiInternalConfig;
@@ -34,13 +36,18 @@ use crate::file_group::base_file::reader::{
 };
 use crate::file_group::file_slice::FileSlice;
 use crate::file_group::incremental::{exact_instant_range, set_instants};
+use crate::file_group::log_file::reader::LogFileReader;
 use crate::file_group::log_file::scanner::{LogFileScanner, ScanResult};
 use crate::file_group::reader_v2::metadata_merger::resolve_custom_merger;
-use crate::file_group::reader_v2::reader_context::CompletionGateInputs;
+use crate::file_group::reader_v2::reader_context::{
+    CONFIG_MERGE_TYPE, CompletionGateInputs, skips_merge,
+};
 use crate::file_group::record_batches::RecordBatches;
 use crate::merge::record_merger::RecordMerger;
 use crate::metadata::meta_field::MetaField;
+use crate::schema::resolver::avro_json_to_arrow_schema;
 use crate::storage::Storage;
+use crate::storage::util::absolute_base_uri;
 
 use crate::file_group::base_file::BaseFile;
 use crate::table::builder::OptionResolver;
@@ -64,6 +71,7 @@ use url::Url;
 /// The reader that handles all read operations against a file group.
 #[derive(Clone)]
 pub struct FileGroupReader {
+    emit_delete: bool,
     variant_scan: VariantScan,
     hudi_configs: Arc<HudiConfigs>,
     storage: Arc<Storage>,
@@ -162,10 +170,11 @@ impl FileGroupReaderBuilder {
     ///
     /// Returns an error if the base URI or resolved options are invalid.
     pub fn build(self) -> Result<FileGroupReader> {
-        let configs = FileGroupReader::resolved_hudi_configs(&self.base_uri, self.hudi_options)?;
+        let base_uri = absolute_base_uri(&self.base_uri);
+        let configs = FileGroupReader::resolved_hudi_configs(&base_uri, self.hudi_options)?;
         let storage = if let Some(store) = self.object_store {
-            let base_url = Url::parse(&self.base_uri).map_err(|e| {
-                CoreError::InvalidValue(format!("invalid table base URI '{}': {e}", self.base_uri))
+            let base_url = Url::parse(&base_uri).map_err(|e| {
+                CoreError::InvalidValue(format!("invalid table base URI '{base_uri}': {e}"))
             })?;
             Storage::new_with_object_store(base_url, store, configs.clone())
         } else {
@@ -238,6 +247,7 @@ impl FileGroupReader {
         let base_file_reader = Self::create_optional_base_file_reader(&storage, &format)?;
 
         Ok(Self {
+            emit_delete: false,
             variant_scan: VariantScan::default(),
             hudi_configs,
             storage,
@@ -284,8 +294,9 @@ impl FileGroupReader {
     /// # Notes
     /// This API uses [`OptionResolver`] that loads table properties from storage to resolve options.
     ///
-    /// A reader built this way has no timeline, so it reads with the base file's schema and does
-    /// not check whether a log block's instant has committed. Prefer
+    /// A reader built this way has no timeline, so it reads with the base file's schema (a slice
+    /// with no base file, with its newest log data block's) and does not check whether a log
+    /// block's instant has committed. Prefer
     /// [`Table::create_file_group_reader_with_options`](crate::table::Table::create_file_group_reader_with_options)
     /// when a [`Table`](crate::table::Table) is at hand.
     ///
@@ -443,6 +454,15 @@ impl FileGroupReader {
         Ok(self)
     }
 
+    /// Emit deletes in merged [`Self::read_changelog_stream`] reads.
+    ///
+    /// A delete block without a row image yields its primary-key fields when
+    /// all of them are present in the output projection.
+    pub fn with_emit_delete(mut self, emit_delete: bool) -> Self {
+        self.emit_delete = emit_delete;
+        self
+    }
+
     fn resolve_read_options(&self, options: &ReadOptions) -> Result<ReadOptions> {
         options.with_defaults_from(&self.hudi_configs)
     }
@@ -558,14 +578,22 @@ impl FileGroupReader {
     /// with it forces the newer records back into the older shape: an i64 read as
     /// i32, an f64 as f32, an added column dropped. Wrong values, not an error.
     ///
-    /// Only a caller reading from paths with no schema at all (the cxx bridge, or
-    /// [`Self::new_with_resolved_options`] without [`Self::with_data_schema`])
-    /// falls back to the base file. Reading its footer costs one request; the
-    /// engine reads it again when it opens the file, and collapsing the two
-    /// into one request is not yet done.
-    async fn resolved_data_schema(&self, base_file_path: &str) -> Result<arrow_schema::SchemaRef> {
+    /// Only a caller reading from paths with no schema at all (the cxx bridge,
+    /// [`Self::new_with_options`], or [`Self::new_with_resolved_options`] without
+    /// [`Self::with_data_schema`]) falls back to the base file. Reading its footer
+    /// costs one request; the engine reads it again when it opens the file, and
+    /// collapsing the two into one request is not yet done. A slice with no base
+    /// file falls back to its newest log data block's schema instead.
+    async fn resolved_data_schema(
+        &self,
+        base_file_path: &str,
+        log_file_paths: &[String],
+    ) -> Result<arrow_schema::SchemaRef> {
         if let Some(schema) = &self.data_schema_override {
             return Ok(schema.clone());
+        }
+        if base_file_path.is_empty() {
+            return self.newest_log_block_schema(log_file_paths).await;
         }
         let stream = self
             .reader_for_path(base_file_path)?
@@ -577,6 +605,38 @@ impl FileGroupReader {
                 ))
             })?;
         Ok(stream.schema().clone())
+    }
+
+    /// The writer schema of the data block with the latest instant in
+    /// `log_file_paths`, which is what a slice with no base file has in place of
+    /// a footer. Walks every log file's block headers, without their content.
+    async fn newest_log_block_schema(
+        &self,
+        log_file_paths: &[String],
+    ) -> Result<arrow_schema::SchemaRef> {
+        let mut newest: Option<(String, String)> = None;
+        for path in log_file_paths {
+            let mut reader =
+                LogFileReader::new_streaming(self.hudi_configs.clone(), self.storage.clone(), path)
+                    .await?;
+            for block in reader.read_all_blocks_metadata_only(&mut 0).await? {
+                if !block.is_data_block() {
+                    continue;
+                }
+                let (instant, schema) = (block.instant_time()?, block.schema()?);
+                if newest.as_ref().is_none_or(|(at, _)| instant >= at.as_str()) {
+                    newest = Some((instant.to_string(), schema.to_string()));
+                }
+            }
+        }
+        let (_, schema) = newest.ok_or_else(|| {
+            ReadFileSliceError(format!(
+                "A file slice with no base file takes its schema from a log data block, \
+                 and none of {log_file_paths:?} has one. Supply the table schema with \
+                 with_data_schema."
+            ))
+        })?;
+        Ok(Arc::new(avro_json_to_arrow_schema(&schema)?))
     }
 
     /// The schema a streamed base-file batch must be reconciled to, or `None`
@@ -647,7 +707,22 @@ impl FileGroupReader {
                             || base.extension_type_name() == field.extension_type_name())
                 })
         });
-        if unchanged { None } else { Some(target) }
+        // An unprojected read returns every column the base file has, in the
+        // file's order, so it needs the pass too unless the file's columns are
+        // the table's in the table's order: a table with
+        // `hoodie.populate.meta.fields=false` can still have the meta fields in
+        // its base files.
+        let base_columns_differ = read_projection.is_none()
+            && !base_file_schema
+                .fields()
+                .iter()
+                .map(|f| f.name())
+                .eq(target.fields().iter().map(|f| f.name()));
+        if unchanged && !base_columns_differ {
+            None
+        } else {
+            Some(target)
+        }
     }
 
     /// The caller's filters, compiled for the parquet reader: all of them for
@@ -771,17 +846,44 @@ impl FileGroupReader {
     /// batch size reads it in the same batches for both, and the two return
     /// the rows in the same order.
     fn v2_reader_configs(&self, options: &ReadOptions) -> Result<Arc<HudiConfigs>> {
-        Ok(match options.batch_size()? {
-            Some(rows) => {
-                let mut configs = self.hudi_configs.as_options();
-                configs.insert(
-                    HudiReadConfig::StreamBatchSize.as_ref().to_string(),
-                    rows.to_string(),
-                );
-                Arc::new(HudiConfigs::new(configs))
-            }
-            None => self.hudi_configs.clone(),
-        })
+        let batch_size = options.batch_size()?;
+        let merge_type = options.hudi_options.get(CONFIG_MERGE_TYPE);
+        if batch_size.is_none() && merge_type.is_none() {
+            return Ok(self.hudi_configs.clone());
+        }
+        let mut configs = self.hudi_configs.as_options();
+        if let Some(rows) = batch_size {
+            configs.insert(
+                HudiReadConfig::StreamBatchSize.as_ref().into(),
+                rows.to_string(),
+            );
+        }
+        if let Some(merge_type) = merge_type {
+            configs.insert(CONFIG_MERGE_TYPE.into(), merge_type.clone());
+        }
+        Ok(Arc::new(HudiConfigs::new(configs)))
+    }
+
+    fn merge_type<'a>(&'a self, options: &'a ReadOptions) -> Option<&'a str> {
+        options
+            .hudi_options
+            .get(CONFIG_MERGE_TYPE)
+            .map(String::as_str)
+            .or_else(|| self.hudi_configs.get_raw(CONFIG_MERGE_TYPE))
+    }
+
+    async fn v2_slice_schema(
+        &self,
+        base_file_path: &str,
+        log_file_paths: &[String],
+        options: &ReadOptions,
+    ) -> Result<Option<arrow_schema::SchemaRef>> {
+        if base_file_path.is_empty() && skips_merge(self.merge_type(options)) {
+            return Ok(self.data_schema_override.clone());
+        }
+        self.resolved_data_schema(base_file_path, log_file_paths)
+            .await
+            .map(Some)
     }
 
     /// Read one slice through the merge-on-read reader.
@@ -797,10 +899,12 @@ impl FileGroupReader {
         log_file_paths: Vec<String>,
         options: &ReadOptions,
     ) -> Result<RecordBatch> {
-        let data_schema = self.resolved_data_schema(base_file_path).await?;
+        let data_schema = self
+            .v2_slice_schema(base_file_path, &log_file_paths, options)
+            .await?;
         if let Some(reason) = crate::file_group::reader_v2::adapter::refuse_reason(
             self.is_metadata_table(),
-            Some(&data_schema),
+            data_schema.as_ref(),
         ) {
             return Err(reason);
         }
@@ -815,8 +919,14 @@ impl FileGroupReader {
         // Per file slice, so debug: a wide read would repeat this once per
         // slice, and which reader served the table is not news N times over.
         log::debug!("reading '{base_file_path}' with file group reader version 2");
-        let pushdown = self.filter_pushdown(options, &data_schema, !log_file_paths.is_empty());
-        let requested_schema = self.v2_requested_schema(options, &data_schema)?;
+        let (pushdown, requested_schema) = if let Some(schema) = &data_schema {
+            (
+                self.filter_pushdown(options, schema, !log_file_paths.is_empty()),
+                self.v2_requested_schema(options, schema)?,
+            )
+        } else {
+            (None, None)
+        };
         let merged = crate::file_group::reader_v2::adapter::read_file_slice(
             self.v2_reader_configs(options)?,
             self.storage.clone(),
@@ -825,7 +935,7 @@ impl FileGroupReader {
             log_file_paths,
             partition_path,
             pushdown,
-            Some(data_schema),
+            data_schema,
             requested_schema,
             self.completion_gate_inputs.clone(),
         )
@@ -1042,6 +1152,16 @@ impl FileGroupReader {
     /// not split the result; it reaches the merge as it does for
     /// [`Self::read_file_slice_from_paths_stream`], so the rows come back in
     /// the order that read emits them.
+    ///
+    /// An empty `base_file_path` merges the log files alone. With file group
+    /// reader version 2 (the default), a reader without the table's schema
+    /// takes it from the newest log block. Not every read checks that the commit of
+    /// each log block completed. From table version 8, passing a file slice's
+    /// log files leaves out those of a commit that never completed. Below
+    /// version 8 the check is per block and needs the timeline, so it also
+    /// needs a reader from the table, and a read that file group reader version 2
+    /// serves, which a metadata table read or one of a table that drops its
+    /// partition fields is not.
     pub async fn read_file_slice_from_paths<I, S>(
         &self,
         base_file_path: &str,
@@ -1075,7 +1195,13 @@ impl FileGroupReader {
             .collect();
         let base_file_only = log_file_paths.is_empty() || options.is_read_optimized()?;
 
-        let use_v2 = self.serve_with_version_two(base_file_path, base_file_only)?;
+        let unmerged = skips_merge(self.merge_type(&options));
+        let use_v2 = self.serve_with_version_two(base_file_path, base_file_only || unmerged)?;
+        if unmerged && !base_file_only && !use_v2 {
+            return Err(CoreError::Unsupported(
+                "skip_merge requires file group reader version 2".into(),
+            ));
+        }
         let merged = if use_v2 {
             // Read-optimized means the log files are not read at all, so hand the
             // engine none rather than letting it merge them. A slice with no log
@@ -1302,7 +1428,31 @@ impl FileGroupReader {
         Ok(())
     }
 
+    /// Every slice stream is fused, so a poll after its end returns `None`
+    /// whichever base file or merge stream produced it.
     async fn read_file_slice_from_paths_stream_inner<I, S>(
+        &self,
+        base_file_path: &str,
+        log_file_paths: I,
+        options: &ReadOptions,
+        known_base_file_size: Option<u64>,
+    ) -> Result<BoxStream<'static, Result<RecordBatch>>>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let stream = self
+            .read_file_slice_from_paths_stream_unfused(
+                base_file_path,
+                log_file_paths,
+                options,
+                known_base_file_size,
+            )
+            .await?;
+        Ok(stream.fuse().boxed())
+    }
+
+    async fn read_file_slice_from_paths_stream_unfused<I, S>(
         &self,
         base_file_path: &str,
         log_file_paths: I,
@@ -1348,7 +1498,9 @@ impl FileGroupReader {
                         .await?,
                     false,
                 )
-            } else if self.serve_with_version_two(base_file_path, false)? {
+            } else if self
+                .serve_with_version_two(base_file_path, skips_merge(self.merge_type(&options)))?
+            {
                 reader
                     .stream_via_v2(
                         base_file_path,
@@ -1408,10 +1560,12 @@ impl FileGroupReader {
         log_file_paths: Vec<String>,
         options: &ReadOptions,
     ) -> Result<(BoxStream<'static, Result<RecordBatch>>, bool)> {
-        let data_schema = self.resolved_data_schema(base_file_path).await?;
+        let data_schema = self
+            .v2_slice_schema(base_file_path, &log_file_paths, options)
+            .await?;
         if let Some(reason) = crate::file_group::reader_v2::adapter::refuse_reason(
             self.is_metadata_table(),
-            Some(&data_schema),
+            data_schema.as_ref(),
         ) {
             return Err(reason);
         }
@@ -1423,8 +1577,14 @@ impl FileGroupReader {
 
         // Per file slice — see the eager sibling.
         log::debug!("streaming '{base_file_path}' with file group reader version 2");
-        let pushdown = self.filter_pushdown(options, &data_schema, !log_file_paths.is_empty());
-        let requested_schema = self.v2_requested_schema(options, &data_schema)?;
+        let (pushdown, requested_schema) = if let Some(schema) = &data_schema {
+            (
+                self.filter_pushdown(options, schema, !log_file_paths.is_empty()),
+                self.v2_requested_schema(options, schema)?,
+            )
+        } else {
+            (None, None)
+        };
         let (merged, projected) = crate::file_group::reader_v2::adapter::read_file_slice_stream(
             self.v2_reader_configs(options)?,
             self.storage.clone(),
@@ -1433,7 +1593,7 @@ impl FileGroupReader {
             log_file_paths,
             partition_path,
             pushdown,
-            Some(data_schema),
+            data_schema,
             requested_schema,
             self.completion_gate_inputs.clone(),
             self.variant_scan.scalar.clone().filter(|s| {
@@ -1451,6 +1611,7 @@ impl FileGroupReader {
                         .iter()
                         .any(|p| p.column() == s.column)
             }),
+            crate::file_group::reader_v2::reader_parameters::ReaderParameters::default(),
         )
         .await?;
 
@@ -1664,7 +1825,7 @@ fn commit_time_filter_applies(configs: &HudiConfigs) -> Result<bool> {
     )
 }
 
-fn commit_time_membership_mask(
+pub(crate) fn commit_time_membership_mask(
     admitted: &InstantRange,
     batch: &RecordBatch,
 ) -> Result<BooleanArray> {
@@ -2295,6 +2456,31 @@ mod tests {
     }
 
     #[test]
+    fn test_builder_resolves_a_relative_base_path_with_or_without_a_store() {
+        use object_store::memory::InMemory;
+
+        let props = table_properties_of(&get_base_uri_with_valid_props_minimum());
+        let expected = absolute_base_uri("lake/t");
+        assert!(expected.starts_with("file:///"), "{expected}");
+        for store in [
+            None,
+            Some(Arc::new(InMemory::new()) as Arc<dyn ObjectStore>),
+        ] {
+            let mut builder = FileGroupReader::builder("lake/t").with_resolved_options(&props);
+            if let Some(store) = store {
+                builder = builder.with_object_store(store);
+            }
+            let reader = builder.build().unwrap();
+            let base_path: String = reader
+                .hudi_configs
+                .get(HudiTableConfig::BasePath)
+                .unwrap()
+                .into();
+            assert_eq!(base_path, expected);
+        }
+    }
+
+    #[test]
     fn test_new_with_resolved_options_validates_the_given_properties() {
         let mut props = table_properties_of(&get_base_uri_with_valid_props_minimum());
         props.insert(
@@ -2400,6 +2586,176 @@ mod tests {
             err.to_string().contains("extra"),
             "the error must name the missing column, got: {err}"
         );
+        Ok(())
+    }
+
+    /// A base file whose columns are the table's in another order streams them
+    /// in the table's order, as the eager read returns them.
+    #[tokio::test]
+    async fn test_stream_returns_the_table_column_order_of_a_reordered_base_file() -> Result<()> {
+        use crate::table::Table;
+        use futures::TryStreamExt;
+
+        let base_uri = hudi_test::SampleTable::V6Nonpartitioned
+            .url_to_cow()
+            .to_string();
+        let table = Table::new(&base_uri).await?;
+        let slices = table.get_file_slices(&ReadOptions::new()).await?;
+        let base_file = slices[0].base_file_relative_path()?.unwrap();
+        let props = table_properties_of(&base_uri);
+        let no_logs: [&str; 0] = [];
+        // The file's own fields, so only their order differs from the schema.
+        let file_schema =
+            FileGroupReader::new_with_resolved_options(&base_uri, props.iter(), empty_options())?
+                .read_file_slice_from_paths(&base_file, no_logs, &ReadOptions::new())
+                .await?
+                .schema();
+        let mut reversed: Vec<_> = file_schema.fields().iter().cloned().collect();
+        reversed.reverse();
+        let reversed = Arc::new(Schema::new(reversed));
+
+        let reader =
+            FileGroupReader::new_with_resolved_options(&base_uri, props.iter(), empty_options())?
+                .with_data_schema(reversed.clone());
+        let streamed: Vec<RecordBatch> = reader
+            .read_file_slice_from_paths_stream(&base_file, no_logs, &ReadOptions::new())
+            .await?
+            .try_collect()
+            .await?;
+        let eager = reader
+            .read_file_slice_from_paths(&base_file, no_logs, &ReadOptions::new())
+            .await?;
+        assert!(eager.num_rows() > 0);
+        assert_eq!(eager.schema().fields(), reversed.fields());
+        for batch in &streamed {
+            assert_eq!(batch.schema().fields(), reversed.fields());
+        }
+        let streamed = arrow::compute::concat_batches(&reversed, &streamed)?;
+        assert_eq!(streamed, eager);
+        Ok(())
+    }
+
+    /// The string values of `column` per row of `batches`, keyed by `key`.
+    fn string_rows(batches: &[RecordBatch], column: &str) -> Vec<(String, Option<String>)> {
+        use arrow::array::Array as _;
+        let mut rows = Vec::new();
+        for batch in batches {
+            let string_column = |name| {
+                batch
+                    .column_by_name(name)
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .unwrap()
+                    .clone()
+            };
+            let (keys, values) = (string_column("key"), string_column(column));
+            for i in 0..batch.num_rows() {
+                let value = (!values.is_null(i)).then(|| values.value(i).to_string());
+                rows.push((keys.value(i).to_string(), value));
+            }
+        }
+        rows.sort();
+        rows
+    }
+
+    /// A reader with no timeline reads a slice with no base file the way a
+    /// table's reader does, taking the schema from the log blocks.
+    #[tokio::test]
+    async fn test_reader_without_table_schema_reads_a_slice_without_base_file() -> Result<()> {
+        use crate::table::Table;
+        use futures::TryStreamExt;
+        use hudi_test::QuickstartTripsTable;
+
+        let base_uri = QuickstartTripsTable::MorLayoutLogOnly
+            .url_to_mor_avro()
+            .to_string();
+        let table = Table::new(&base_uri).await?;
+        let [slice] = <[FileSlice; 1]>::try_from(table.get_file_slices(&ReadOptions::new()).await?)
+            .expect("the fixture holds one file slice");
+        assert!(slice.base_file.is_none());
+        let log_files = slice
+            .log_files
+            .iter()
+            .map(|log_file| slice.log_file_relative_path(log_file))
+            .collect::<Result<Vec<_>>>()?;
+        let options = ReadOptions::new();
+        let expected = table
+            .create_file_group_reader_with_options(None, empty_options())
+            .await?
+            .read_file_slice(&slice, &options)
+            .await?;
+
+        let reader = FileGroupReader::new_with_options(&base_uri, empty_options()).await?;
+        let reads = [
+            vec![reader.read_file_slice(&slice, &options).await?],
+            reader
+                .read_file_slice_stream(&slice, &options)
+                .await?
+                .try_collect()
+                .await?,
+            vec![
+                reader
+                    .read_file_slice_from_paths("", &log_files, &options)
+                    .await?,
+            ],
+        ];
+        // Nullability of the meta fields aside, which a file's schema leaves
+        // nullable and the table's does not.
+        let columns = |schema: arrow_schema::SchemaRef| {
+            schema
+                .fields()
+                .iter()
+                .map(|f| (f.name().clone(), f.data_type().clone()))
+                .collect::<Vec<_>>()
+        };
+        for batches in reads {
+            assert_eq!(columns(batches[0].schema()), columns(expected.schema()));
+            assert_eq!(
+                string_rows(&batches, "level"),
+                vec![
+                    ("k1".to_string(), Some("UPD".to_string())),
+                    ("k2".to_string(), Some("WARN".to_string())),
+                ]
+            );
+        }
+
+        // The last log file holds only a delete block, which carries no schema.
+        let delete_only = &log_files[2..];
+        let err = reader
+            .read_file_slice_from_paths("", delete_only, &options)
+            .await
+            .expect_err("no log block carries a schema");
+        assert!(
+            err.to_string().contains("with_data_schema"),
+            "the error must name the way out, got: {err}"
+        );
+        Ok(())
+    }
+
+    /// With no base file the newest data block's schema is used, whatever order
+    /// the log files are passed in: here only the later log file has the
+    /// column a writer added.
+    #[tokio::test]
+    async fn test_slice_without_base_file_takes_the_newest_log_block_schema() -> Result<()> {
+        use hudi_test::QuickstartTripsTable;
+
+        let base_uri = QuickstartTripsTable::MorEvoAddCol
+            .url_to_mor_avro()
+            .to_string();
+        let older = ".163429de-9ca5-47a4-858c-6f3884aec758-0_20260611035345811.log.1_0-30-51";
+        let newer = ".163429de-9ca5-47a4-858c-6f3884aec758-0_20260611035347744.log.1_0-50-89";
+        let reader = FileGroupReader::new_with_options(&base_uri, empty_options()).await?;
+        for log_files in [[older, newer], [newer, older]] {
+            let batch = reader
+                .read_file_slice_from_paths("", log_files, &ReadOptions::new())
+                .await?;
+            let extras = string_rows(&[batch], "extra");
+            assert!(
+                extras.contains(&("k2".to_string(), Some("x2".to_string()))),
+                "{log_files:?}: got {extras:?}"
+            );
+        }
         Ok(())
     }
 
@@ -2568,7 +2924,9 @@ mod tests {
     #[test]
     fn test_file_group_builder_rejects_invalid_object_store_uri() {
         let props = table_properties_of(&get_base_uri_with_valid_props_minimum());
-        let error = FileGroupReader::builder("missing-scheme")
+        // A relative path is a local directory, so only a URL that fails to
+        // parse is rejected.
+        let error = FileGroupReader::builder("s3://bucket:bad/t")
             .with_resolved_options(props)
             .with_object_store(Arc::new(object_store::memory::InMemory::new()))
             .build()
@@ -3132,7 +3490,8 @@ mod tests {
 
         // Real-fixture streaming read covers the full pipeline:
         //   read_file_slice_stream → read_file_slice_from_paths_stream_inner →
-        //   read_base_file_stream (no projection, no filters, no commit-time mask).
+        //   read_file_slice_from_paths_stream_unfused → read_base_file_stream (no
+        //   projection, no filters, no commit-time mask).
         // A batch_size of 1 forces lance/parquet to yield multiple batches and
         // verifies row totals match an eager read.
         let (base_uri, base_file_name) = v8np_base_uri_and_first_parquet();
@@ -3429,7 +3788,7 @@ mod tests {
 
         // Streaming read with log files falls back to the eager collect+merge
         // path and yields the merged result as a single-item stream — covers
-        // the `else` branch of `read_file_slice_from_paths_stream_inner`.
+        // the `else` branch of `read_file_slice_from_paths_stream_unfused`.
         let (base_uri, partition, base_file_name, log_file_name) = v8_trips_mor_first_slice();
         let reader = FileGroupReader::new_with_options(&base_uri, empty_options()).await?;
 
@@ -4471,6 +4830,7 @@ mod file_group_reader_version_tests {
     /// end-to-end Lance test, which only compares the two versions' rows, would
     /// still pass. Asserting `None` here with the fixture's configuration loaded
     /// is what pins that this fixture reaches version 2 at all.
+    #[cfg(feature = "lance")]
     #[tokio::test]
     async fn test_version_two_admits_the_lance_fixtures_own_base_file() -> Result<()> {
         use std::fs::canonicalize;
@@ -4500,6 +4860,55 @@ mod file_group_reader_version_tests {
                 "base_file_only={base_file_only}: '{base_file}' must reach version 2, \
                  not fall back"
             );
+        }
+        Ok(())
+    }
+
+    /// Without the `lance` feature a Lance base file is refused by name, whether
+    /// the table config or only the file's extension names the format.
+    #[cfg(not(feature = "lance"))]
+    #[tokio::test]
+    async fn test_lance_base_file_without_lance_feature_returns_unsupported() -> Result<()> {
+        use std::fs::canonicalize;
+        use url::Url;
+
+        let refused = |err: &CoreError| {
+            err.to_string().contains("Unsupported base file format: lance (hudi-core was built without its `lance` feature")
+        };
+        let table_path = SampleTable::V9LanceNonpartitioned.path_to_cow_fresh();
+        let url = Url::from_file_path(canonicalize(&table_path).unwrap()).unwrap();
+        let base_file = first_base_file_with_extension(&table_path, "lance")
+            .expect("the Lance fixture must ship a .lance base file");
+
+        let Err(err) =
+            FileGroupReader::new_with_options(url.as_ref(), Vec::<(&str, &str)>::new()).await
+        else {
+            panic!("a reader for a LANCE table must not open without the feature");
+        };
+        assert!(refused(&err), "{err}");
+
+        // Stripping the format config leaves only the extension to name it.
+        let props_path = std::path::Path::new(&table_path).join(".hoodie/hoodie.properties");
+        let props = std::fs::read_to_string(&props_path).unwrap();
+        assert!(props.contains("hoodie.table.base.file.format=LANCE"));
+        let props_without_format = props
+            .lines()
+            .filter(|line| !line.starts_with("hoodie.table.base.file.format="))
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&props_path, props_without_format).unwrap();
+
+        for version in ["1", "2"] {
+            let reader = FileGroupReader::new_with_options(
+                url.as_ref(),
+                [(HudiReadConfig::FileGroupReaderVersion.as_ref(), version)],
+            )
+            .await?;
+            let err = reader
+                .read_file_slice_from_paths(&base_file, Vec::<&str>::new(), &ReadOptions::new())
+                .await
+                .expect_err("a Lance base file must not be read without the feature");
+            assert!(refused(&err), "reader version {version}: {err}");
         }
         Ok(())
     }

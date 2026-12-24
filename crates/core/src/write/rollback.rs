@@ -37,7 +37,7 @@ use crate::metadata::rollback::{
 use crate::storage::Storage;
 use crate::storage::file_metadata::FileMetadata;
 use crate::table::Table;
-use crate::write::append::{generate_instant_time, is_layout_two, timeline_dir};
+use crate::write::append::{generate_instant_time, timeline_dir};
 use crate::write::markers::{delete_marker_dir, parse_marker_name, read_markers};
 
 const METADATA_BASE: &str = ".hoodie/metadata";
@@ -107,6 +107,24 @@ pub(crate) async fn rollback_failed_writes(
         table,
         PendingKind::DataWrite,
         timeline_listing(active_files),
+        None,
+    )
+    .await
+}
+
+/// [`rollback_failed_writes`] for the one pending data instant `instant`,
+/// with any rollback a crash left pending on it. Returns whether there was
+/// one to roll back.
+pub(crate) async fn rollback_pending_write(
+    table: &Table,
+    active_files: &[FileMetadata],
+    instant: &str,
+) -> Result<bool> {
+    rollback_pending_instants(
+        table,
+        PendingKind::DataWrite,
+        timeline_listing(active_files),
+        Some(instant),
     )
     .await
 }
@@ -139,24 +157,30 @@ pub(crate) async fn rollback_pending_compactions(table: &Table) -> Result<()> {
             )));
         }
     }
-    rollback_pending_instants(table, PendingKind::Compaction, listing).await?;
+    rollback_pending_instants(table, PendingKind::Compaction, listing, None).await?;
     Ok(())
 }
 
-/// Roll back the pending instants of `kind` in `listing`, and resume the
-/// pending rollbacks that target one. Returns whether there was any.
+/// Roll back the pending instants of `kind` in `listing`, or only the one
+/// at `only` when given, and resume the pending rollbacks that target one. Returns
+/// whether there was any.
 async fn rollback_pending_instants(
     table: &Table,
     kind: PendingKind,
     listing: TimelineListing,
+    only: Option<&str>,
 ) -> Result<bool> {
     let storage = table.file_system_view.storage.clone();
     let timeline = timeline_dir(table);
     let (mut pending, pending_rollbacks, completed) = find_pending_instants(listing);
-    pending.retain(|instant| kind.matches(&instant.action));
+    pending.retain(|instant| {
+        kind.matches(&instant.action) && only.is_none_or(|only| instant.timestamp == only)
+    });
     let mut resumable = HashMap::new();
     for rollback in pending_rollbacks {
-        let Some(rollback) = load_pending_rollback(storage.as_ref(), &timeline, rollback).await?
+        // A rollback of one instant leaves other rollbacks' plans alone.
+        let Some(rollback) =
+            load_pending_rollback(storage.as_ref(), &timeline, rollback, only.is_none()).await?
         else {
             continue;
         };
@@ -165,7 +189,7 @@ async fn rollback_pending_instants(
         };
         // A rollback follows its target: a data write's to the eager pass
         // every write runs, a compaction's to the compaction verb.
-        if !kind.matches(&target.action) {
+        if !kind.matches(&target.action) || only.is_some_and(|only| target.commit_time != only) {
             continue;
         }
         // Java reverts a completed target to inflight before deleting its
@@ -208,12 +232,13 @@ async fn rollback_pending_instants(
 }
 
 /// Reads a pending rollback's plan. An unreadable plan on a rollback that
-/// never reached inflight is deleted (nothing ran yet); one that did is
-/// skipped, as Java does.
+/// never reached inflight is deleted when `delete_unreadable` (nothing ran
+/// yet); one that did is skipped, as Java does.
 async fn load_pending_rollback(
     storage: &Storage,
     timeline_dir: &str,
     rollback: PendingInstant,
+    delete_unreadable: bool,
 ) -> Result<Option<PendingRollback>> {
     let requested = format!("{}.rollback.requested", rollback.timestamp);
     let inflight = rollback
@@ -234,7 +259,7 @@ async fn load_pending_rollback(
             inflight,
         })),
         None => {
-            if !inflight {
+            if !inflight && delete_unreadable {
                 storage
                     .delete_file(&format!("{timeline_dir}/{requested}"))
                     .await?;
@@ -242,6 +267,27 @@ async fn load_pending_rollback(
             Ok(None)
         }
     }
+}
+
+/// The instants that pending rollbacks in `listing` target, from their
+/// readable plans. Reads only; an unreadable plan is skipped.
+pub(crate) async fn pending_rollback_targets(
+    table: &Table,
+    listing: TimelineListing,
+) -> Result<std::collections::HashSet<String>> {
+    let storage = table.file_system_view.storage.clone();
+    let timeline = timeline_dir(table);
+    let (_, pending_rollbacks, _) = find_pending_instants(listing);
+    let mut targets = std::collections::HashSet::new();
+    for rollback in pending_rollbacks {
+        if let Some(rollback) =
+            load_pending_rollback(storage.as_ref(), &timeline, rollback, false).await?
+            && let Some(target) = rollback.plan.instant_to_rollback
+        {
+            targets.insert(target.commit_time);
+        }
+    }
+    Ok(targets)
 }
 
 /// The action infix of a fencing file name: `{ts}.{action}.requested|inflight`
@@ -488,7 +534,10 @@ async fn rollback_instant(
                 ),
                 version: Some(1),
             };
-            let rollback_ts = generate_instant_time().await;
+            let rollback_ts = generate_instant_time(&crate::write::metadata::timeline_timezone(
+                &table.hudi_configs,
+            ))
+            .await;
             storage
                 .put_file_if_absent(
                     &format!("{timeline_dir}/{rollback_ts}.rollback.requested"),
@@ -579,11 +628,13 @@ async fn rollback_instant(
         version: Some(1),
         instants_rollback: vec![target],
     };
-    let completion = if is_layout_two(table) {
-        generate_instant_time().await
-    } else {
-        rollback_ts.clone()
-    };
+    // Rollback runs only on timeline layout 2 (enforced by
+    // `ensure_writable_table_version`), so completed rollbacks always carry a
+    // distinct completion timestamp.
+    let completion = generate_instant_time(&crate::write::metadata::timeline_timezone(
+        &table.hudi_configs,
+    ))
+    .await;
     storage
         .put_file_if_absent(
             &format!("{timeline_dir}/{rollback_ts}_{completion}.rollback"),
@@ -602,7 +653,7 @@ async fn rollback_instant(
 /// (Java rolls the MDT deltacommit back via the MDT write client; deletion is
 /// the single-writer equivalent, since the log files are per-instant and never
 /// shared.)
-async fn rollback_orphan_mdt_writes(storage: &Storage, failed_ts: &str) -> Result<()> {
+pub(crate) async fn rollback_orphan_mdt_writes(storage: &Storage, failed_ts: &str) -> Result<()> {
     let mdt_timeline = format!("{METADATA_BASE}/.hoodie/timeline");
     let timeline_files = match storage.list_files(Some(&mdt_timeline)).await {
         Ok(files) => files,

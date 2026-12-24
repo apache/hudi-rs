@@ -397,7 +397,11 @@ mod tests {
         let mut buffer = FileGroupRecordBuffer::new(
             "COMMIT_TIME_ORDERING".to_string(),
             merger,
-            crate::file_group::reader_v2::update_processor::create_update_processor(false),
+            crate::file_group::reader_v2::update_processor::create_update_processor(
+                None,
+                Vec::new(),
+                false,
+            ),
             None,
             SpillableRecordMap::new(),
         );
@@ -420,7 +424,11 @@ mod tests {
         let mut buffer = FileGroupRecordBuffer::new(
             "COMMIT_TIME_ORDERING".to_string(),
             merger,
-            crate::file_group::reader_v2::update_processor::create_update_processor(false),
+            crate::file_group::reader_v2::update_processor::create_update_processor(
+                None,
+                Vec::new(),
+                false,
+            ),
             None,
             SpillableRecordMap::new(),
         );

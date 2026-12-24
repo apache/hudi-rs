@@ -22,27 +22,33 @@ on:
     branches:
       - main
       - release/**
-    paths-ignore:
-      - '**.md'
-      - '.github/ISSUE_TEMPLATE/**'
-      - '.github/PULL_REQUEST_TEMPLATE.md'
-      - '.asf.yaml'
-      - '.licenserc.yaml'
-      - '.commitlintrc.yaml'
-      - 'LICENSE'
-      - 'NOTICE'
+    # The Python guide's code blocks run in python-tests, so its Markdown is not skipped.
+    paths:
+      - '**'
+      - '!**.md'
+      - '!.github/ISSUE_TEMPLATE/**'
+      - '!.github/PULL_REQUEST_TEMPLATE.md'
+      - '!.asf.yaml'
+      - '!.licenserc.yaml'
+      - '!.commitlintrc.yaml'
+      - '!LICENSE'
+      - '!NOTICE'
+      - 'docs/python/**'
   pull_request:
     branches:
       - main
-    paths-ignore:
-      - '**.md'
-      - '.github/ISSUE_TEMPLATE/**'
-      - '.github/PULL_REQUEST_TEMPLATE.md'
-      - '.asf.yaml'
-      - '.licenserc.yaml'
-      - '.commitlintrc.yaml'
-      - 'LICENSE'
-      - 'NOTICE'
+    # The Python guide's code blocks run in python-tests, so its Markdown is not skipped.
+    paths:
+      - '**'
+      - '!**.md'
+      - '!.github/ISSUE_TEMPLATE/**'
+      - '!.github/PULL_REQUEST_TEMPLATE.md'
+      - '!.asf.yaml'
+      - '!.licenserc.yaml'
+      - '!.commitlintrc.yaml'
+      - '!LICENSE'
+      - '!NOTICE'
+      - 'docs/python/**'
 
 # A pull request keeps only its latest run. A push gets a group per commit, so every commit landed
 # on main or a release branch keeps its own result instead of showing as cancelled.
@@ -144,7 +150,7 @@ jobs:
       - name: Install system dependencies
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
       - name: Clippy without the spill backend
-        run: cargo clippy -p hudi-core --lib --no-default-features -- -D warnings
+        run: cargo clippy -p hudi-core --all-targets --no-default-features -- -D warnings
       - name: Unit tests without the spill backend
         run: cargo test -p hudi-core --lib --no-default-features --no-fail-fast
       # The umbrella crate is where a consumer actually opts out, and it reaches
@@ -160,6 +166,13 @@ jobs:
       # opt-out the same way.
       - name: Check the C ABI crate without the spill backend
         run: cargo check -p hudi-ffi --no-default-features
+      # The feature sets docs.rs documents hudi-core and hudi with, per their
+      # [package.metadata.docs.rs]: Lance on, the spill backend off. The
+      # hudi-datafusion set is the umbrella check with datafusion above.
+      - name: Check the docs.rs feature set of hudi-core
+        run: cargo check -p hudi-core --no-default-features --features lance
+      - name: Check the docs.rs feature set of the umbrella crate
+        run: cargo check -p hudi --no-default-features --features datafusion,lance
       # The steps above prove the opt-out COMPILES. This proves it actually drops
       # the dependency, and unlike them it does not rest on libclang being absent,
       # so it keeps working if this job ever gains a C++ toolchain.
@@ -196,6 +209,54 @@ jobs:
               exit 1
             elif ! printf '%s\n' "$out" | grep -q 'did not match any packages'; then
               echo "cargo tree failed for a reason other than rocksdb being absent: '$args'"
+              printf '%s\n' "$out"
+              exit 1
+            fi
+          done
+      # `lance` is off by default in hudi-core, so a plain dependency must not
+      # build the Lance stack or the object_store 0.14 shim.
+      # Two-sided like the rocksdb check: found with the feature, absent without.
+      - name: Assert a default hudi-core pulls no Lance stack
+        run: |
+          for pkg in lance-core lance-io object_store@0.14; do
+            if ! out=$(cargo tree -p hudi-core --features lance -e normal,build -i "$pkg" 2>&1) \
+               || ! printf '%s\n' "$out" | grep -q "^${pkg%@*} "; then
+              echo "cargo tree did not find $pkg with --features lance"
+              echo "so the absence check below cannot tell an opt-out from a broken command"
+              printf '%s\n' "$out"
+              exit 1
+            fi
+            if out=$(cargo tree -p hudi-core -e normal,build -i "$pkg" 2>&1); then
+              echo "$pkg is reachable from a default hudi-core"
+              printf '%s\n' "$out"
+              exit 1
+            elif ! printf '%s\n' "$out" | grep -q 'did not match any packages'; then
+              echo "cargo tree failed for a reason other than $pkg being absent"
+              printf '%s\n' "$out"
+              exit 1
+            fi
+          done
+          # Even with `lance` enabled, `lance-io`'s default cloud stores stay off:
+          # hudi-core wraps its own `object_store` rather than building Lance's.
+          for pkg in opendal aws-config reqsign-core; do
+            if out=$(cargo tree -p hudi-core --features lance -e normal,build -i "$pkg" 2>&1); then
+              echo "$pkg is reachable from hudi-core --features lance"
+              printf '%s\n' "$out"
+              exit 1
+            elif ! printf '%s\n' "$out" | grep -q 'did not match any packages'; then
+              echo "cargo tree failed for a reason other than $pkg being absent"
+              printf '%s\n' "$out"
+              exit 1
+            fi
+          done
+          # Crates that forward `lance` drop it when their defaults are off.
+          for args in "-p hudi --no-default-features" "-p hudi --no-default-features --features datafusion" "-p hudi-ffi --no-default-features"; do
+            if out=$(cargo tree $args -e normal,build -i lance-core 2>&1); then
+              echo "lance-core is reachable from '$args'"
+              printf '%s\n' "$out"
+              exit 1
+            elif ! printf '%s\n' "$out" | grep -q 'did not match any packages'; then
+              echo "cargo tree failed for a reason other than lance-core being absent: '$args'"
               printf '%s\n' "$out"
               exit 1
             fi

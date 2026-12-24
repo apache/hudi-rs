@@ -232,7 +232,7 @@ impl LogFileScanner {
         for blocks in &collected.all_blocks {
             for block in blocks {
                 match block.block_type {
-                    BlockType::AvroData | BlockType::ParquetData | BlockType::CdcData => {
+                    BlockType::AvroData | BlockType::ParquetData => {
                         has_record_blocks = true;
                     }
                     BlockType::HfileData => {
@@ -241,8 +241,8 @@ impl LogFileScanner {
                     BlockType::Delete => {
                         has_delete_blocks = true;
                     }
-                    BlockType::Command | BlockType::Corrupted => {
-                        // Command and corrupted blocks don't affect content type
+                    BlockType::Command | BlockType::Corrupted | BlockType::CdcData => {
+                        // Supplemental CDC is consumed by the changelog reader.
                     }
                 }
 
@@ -273,7 +273,7 @@ impl LogFileScanner {
         for blocks in &collected.all_blocks {
             for block in blocks {
                 match block.block_type {
-                    BlockType::AvroData | BlockType::ParquetData | BlockType::CdcData => {
+                    BlockType::AvroData | BlockType::ParquetData => {
                         if let Some(records) = block.content.as_records() {
                             num_data_batches += records.num_data_batches();
                         }
@@ -291,7 +291,9 @@ impl LogFileScanner {
         // Collect valid record batches
         let mut batches = RecordBatches::new_with_capacity(num_data_batches, num_delete_batches);
         for block in collected.iter_valid_blocks() {
-            if let LogBlockContent::Records(records) = block.content {
+            if block.block_type != BlockType::CdcData
+                && let LogBlockContent::Records(records) = block.content
+            {
                 batches.extend(records);
             }
         }
