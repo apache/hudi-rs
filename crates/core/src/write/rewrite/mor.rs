@@ -816,9 +816,13 @@ async fn mor_delete_copies(
         .iter()
         .map(|(location, _)| location.partition_path.as_str())
         .collect();
-    for partition_path in partitions {
-        crate::write::ensure_partition_metadata(storage.as_ref(), partition_path, &instant).await?;
-    }
+    crate::write::ensure_partition_metadata_bulk(
+        storage.as_ref(),
+        partitions,
+        &instant,
+        crate::write::write_task_parallelism(table),
+    )
+    .await?;
     for (location, keys) in grouped {
         let partition_path = location.partition_path.clone();
         let file_id = location.file_id.clone();
