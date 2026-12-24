@@ -228,6 +228,18 @@ async fn run_composite_key_lifecycle(table_type: TableTypeValue, record_index: b
     assert_eq!(table.delete(quoted).await.unwrap().num_deletes, 2);
     assert_eq!(order_rows(&table).await, vec![order_row(1, "b", 21)]);
 
+    table
+        .append([order_batch(&[(1, "a", 10), (4, "a", 50)])])
+        .await
+        .unwrap();
+    let not_in = "_hoodie_record_key NOT IN ('wr_order_number:1,wr_item_sk:b', \
+                  'wr_order_number:4,wr_item_sk:a')";
+    assert_eq!(table.delete(not_in).await.unwrap().num_deletes, 1);
+    assert_eq!(
+        order_rows(&table).await,
+        vec![order_row(1, "b", 21), order_row(4, "a", 50)]
+    );
+
     // The guard runs before the SET type check, so one Int64 column probes both fields.
     for field in KEY_FIELDS {
         let set =
