@@ -17,6 +17,8 @@
 
 """Tests for HudiTable accessor and stats APIs."""
 
+import json
+
 import pytest
 
 from hudi import (
@@ -203,3 +205,102 @@ def test_instant_time_getters_and_deprecated_aliases(v8_trips_table):
         assert instant.timestamp == instant.requested_time
     with pytest.deprecated_call():
         assert instant.epoch_mills == instant.epoch_millis
+
+
+@pytest.mark.parametrize(
+    "table_name, pending_clustering_action",
+    [("v6_table_services", "replacecommit"), ("v9_table_services", "clustering")],
+)
+def test_timeline_lists_and_reads_table_service_instants(
+    table_name, pending_clustering_action
+):
+    timeline = HudiTable(get_test_table_path(table_name, "mor_avro")).get_timeline()
+
+    everything = timeline.get_instants()
+    assert [i.requested_time for i in everything] == sorted(
+        i.requested_time for i in everything
+    )
+    assert [i.requested_time for i in timeline.get_instants(desc=True)] == [
+        i.requested_time for i in reversed(everything)
+    ]
+
+    (compaction,) = timeline.get_instants(actions=["compaction"])
+    assert compaction.state == "requested"
+    plan = json.loads(timeline.get_instant_metadata_in_json(compaction))
+    assert plan["operations"]
+
+    (clustering,) = timeline.get_instants(
+        actions=[pending_clustering_action], states=["requested", "inflight"]
+    )
+    plan = json.loads(timeline.get_instant_metadata_in_json(clustering))
+    assert plan["clusteringPlan"]["inputGroups"]
+
+    (restore,) = timeline.get_instants(actions=["restore"])
+    restored = json.loads(timeline.get_instant_metadata_in_json(restore))
+    assert restored["instantsToRollback"]
+    (rollback,) = timeline.get_instants(actions=["rollback"])
+    rolled_back = json.loads(timeline.get_instant_metadata_in_json(rollback))
+    assert rolled_back["commitsRollback"]
+    (clean,) = timeline.get_instants(actions=["clean"], states=["completed"])
+    cleaned = json.loads(timeline.get_instant_metadata_in_json(clean))
+    assert cleaned["earliestCommitToRetain"]
+
+
+def test_timeline_get_instants_rejects_unknown_names():
+    timeline = HudiTable(
+        get_test_table_path("v9_table_services", "mor_avro")
+    ).get_timeline()
+    with pytest.raises(HudiCoreError, match="Invalid action: indexing"):
+        timeline.get_instants(actions=["indexing"])
+    with pytest.raises(HudiCoreError, match="Invalid state suffix: pending"):
+        timeline.get_instants(states=["pending"])
+
+
+@pytest.mark.parametrize(
+    "table_name, table_type, write_action, metadata_instants",
+    [
+        ("v6_pending_writes", "cow", "commit", 5),
+        ("v9_pending_writes", "mor_avro", "deltacommit", 6),
+    ],
+)
+def test_timeline_get_instants_lists_pending_writes_in_latest_state(
+    table_name, table_type, write_action, metadata_instants
+):
+    table_path = get_test_table_path(table_name, table_type)
+    timeline = HudiTable(table_path).get_timeline()
+
+    pending = timeline.get_instants(
+        actions=["commit", "deltacommit", "replacecommit"],
+        states=["requested", "inflight"],
+    )
+    assert [(i.action, i.state) for i in pending] == [
+        (write_action, "inflight"),
+        ("replacecommit", "inflight"),
+        (write_action, "requested"),
+    ]
+    assert timeline.get_instant_metadata_in_json(pending[2]) == ""
+    inflight = json.loads(timeline.get_instant_metadata_in_json(pending[0]))
+    assert inflight["operationType"] == "UPSERT"
+    assert set(inflight["partitionToWriteStats"]) == {"p0", "p1"}
+    replace = json.loads(timeline.get_instant_metadata_in_json(pending[1]))
+    assert replace["operationType"] == "INSERT_OVERWRITE"
+    # Each of the three upserts that completed is listed once, not once per
+    # file its requested, inflight and completed states left.
+    completed = timeline.get_instants(actions=[write_action], states=["completed"])
+    assert [i.state for i in completed] == ["", "", ""]
+    assert all(i.requested_time < pending[0].requested_time for i in completed)
+    # Table version 6 records no completion times; a pending instant has none.
+    assert [i.completion_time for i in pending] == [None, None, None]
+    has_completion_time = table_name.startswith("v9")
+    assert all(
+        (i.completion_time is not None) == has_completion_time for i in completed
+    )
+    assert all(
+        i.completion_time is None or i.completion_time > i.requested_time
+        for i in completed
+    )
+
+    metadata_timeline = HudiTable(f"{table_path}/.hoodie/metadata").get_timeline()
+    assert metadata_timeline.get_instants(states=["requested", "inflight"]) == []
+    listed = metadata_timeline.get_instants(actions=["deltacommit"])
+    assert len(listed) == metadata_instants
