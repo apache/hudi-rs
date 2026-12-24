@@ -5178,6 +5178,56 @@ mod custom_keygen_partition_paths {
     }
 }
 
+/// A Lance 2.0 base file stores no struct nulls: a null struct reads back as one
+/// whose children are all null. In this Java-written table, whose BLOB fields are
+/// all nullable, the null `reference` of an inline BLOB row is such a struct; it
+/// must read as null.
+#[cfg(feature = "lance")]
+#[tokio::test]
+async fn test_lance_base_file_restores_null_structs() {
+    use arrow_array::Array;
+    use arrow_array::cast::AsArray;
+    use arrow_array::types::Int64Type;
+    let zip = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../test/data/lance_blob/lance_blob_vec_cow.zip");
+    let base = hudi_test::extract_test_table(&zip).join("lance_blob_vec_cow");
+    let table = Table::new(base.to_str().unwrap()).await.unwrap();
+    let batches = table
+        .read(&ReadOptions::new().with_projection(["id", "payload"]))
+        .await
+        .unwrap();
+    let batch = concat_batches(&batches[0].schema(), &batches).unwrap();
+    let order = arrow::compute::sort_to_indices(batch.column(0), None, None).unwrap();
+    let ids = arrow::compute::take(batch.column(0), &order, None).unwrap();
+    let payload = arrow::compute::take(batch.column(1), &order, None).unwrap();
+    let ids: Vec<_> = ids.as_string::<i32>().iter().map(Option::unwrap).collect();
+    assert_eq!(ids, ["k1", "k2", "k3", "k4", "k5", "k6", "k7"]);
+
+    let payload = payload.as_struct();
+    let data = payload.column(1).as_binary::<i32>();
+    let reference = payload.column(2).as_struct();
+    let offsets = reference.column(1).as_primitive::<Int64Type>();
+    let lengths = reference.column(2).as_primitive::<Int64Type>();
+    let inline = |row: usize| {
+        (!reference.is_valid(row) && data.is_valid(row)).then(|| data.value(row).to_vec())
+    };
+    let out_of_line = |row: usize| {
+        reference
+            .is_valid(row)
+            .then(|| (offsets.value(row), lengths.value(row)))
+    };
+    assert_eq!(inline(0), Some(b"hello".to_vec()));
+    assert_eq!(inline(1), Some(vec![]));
+    assert_eq!(out_of_line(2), Some((0, 10)));
+    assert_eq!(out_of_line(3), Some((10, 20)));
+    assert_eq!(
+        inline(4),
+        Some((0..2048).map(|i| (i % 256) as u8).collect())
+    );
+    assert_eq!(inline(5), Some((0..300).map(|i| (i % 7) as u8).collect()));
+    assert_eq!(out_of_line(6), Some((1000, 3000)));
+}
+
 /// An engine's Arrow stream reader can poll a slice's stream again after it
 /// ended, as one that pulls the first batch up front does for a slice whose
 /// merge yields no rows. The cases read each planned slice the way such an

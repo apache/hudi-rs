@@ -20,7 +20,7 @@
 use crate::Result;
 use crate::config::HudiConfigs;
 use crate::config::table::BaseFileFormatValue;
-use crate::config::table::HudiTableConfig::{ArchiveLogFolder, TimelineHistoryPath, TimelinePath};
+use crate::config::table::HudiTableConfig::{ArchiveLogFolder, TimelinePath};
 use crate::error::CoreError;
 use crate::metadata::HUDI_METADATA_DIR;
 use crate::metadata::commit::HoodieCommitMetadata;
@@ -201,14 +201,6 @@ fn is_lsm_history_file(name: &str) -> bool {
         || BaseFileFormatValue::Parquet.matches_extension(name)
 }
 
-/// The layout-2 LSM history directory, shared by the reader and the archiver
-/// so both resolve the same folder.
-pub(crate) fn lsm_history_dir(hudi_configs: &HudiConfigs) -> String {
-    let timeline_path: String = hudi_configs.get_or_default(TimelinePath).into();
-    let history_path: String = hudi_configs.get_or_default(TimelineHistoryPath).into();
-    format!("{HUDI_METADATA_DIR}/{timeline_path}/{history_path}")
-}
-
 /// `(requested time, completion time, pending)` of an active timeline file of
 /// any action, or `None` for a file that names no instant.
 ///
@@ -292,8 +284,7 @@ impl TimelineLoader {
         )
     }
 
-    /// Check if this is a Layout Two Active loader (for testing/assertions)
-    #[cfg(test)]
+    /// Check if this is a Layout Two Active loader
     pub(crate) fn is_layout_two_active(&self) -> bool {
         matches!(self.layout, TimelineLayout::V2Active)
     }
@@ -327,7 +318,7 @@ impl TimelineLoader {
                 layout_one_archive_dir(&self.hudi_configs)
             }
             TimelineLayout::V2Active | TimelineLayout::V2Archived => {
-                lsm_history_dir(&self.hudi_configs)
+                crate::timeline::lsm_tree::history_dir(&self.hudi_configs)
             }
         }
     }
