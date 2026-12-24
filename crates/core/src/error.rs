@@ -160,8 +160,11 @@ pub enum WriteConflictReason {
     /// instant, or a failed write left an instant file at its time; another
     /// writer completed it or rolled it back; or a pending rollback targets
     /// it. A commit of an instant that is not inflight, as one never started
-    /// or already committed, has this reason too. The caller does not roll
-    /// the instant back, and writes again under a new instant.
+    /// or already committed, has this reason too. The caller does not recommit
+    /// the instant: it finishes a pending rollback with `rollback`, and writes
+    /// again under a new instant. An instant the caller completed itself, whose
+    /// completion request landed but reported a failure, is done, and
+    /// `recommit` returns it.
     InstantLost,
     /// The instant is still the caller's and inflight, but another writer's
     /// completed commit conflicts with it: a file group it merges into has a

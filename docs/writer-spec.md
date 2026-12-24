@@ -228,7 +228,9 @@ reason says whether the instant is still the caller's, which the timeline
 cannot tell after a restart: `ConflictingWrite` for a file group conflict,
 where the instant is the caller's to roll back, and `InstantLost` when the
 instant is not inflight or a pending rollback targets it, where the caller
-leaves it alone and writes again under a new instant.
+does not recommit it, finishes a pending rollback with `rollback`, and
+writes again under a new instant; an instant the caller completed itself is
+done, and `recommit` returns it.
 This check is narrower than Java's OCC conflict resolution: it compares base
 files and replaced file groups only.
 

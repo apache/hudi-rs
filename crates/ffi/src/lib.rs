@@ -58,8 +58,8 @@ use hudi::table::{ReadOptions, Table};
 pub const HUDI_FFI_NO_WRITE_CONFLICT: c_int = 0;
 /// [`hudi_ffi_last_write_conflict`] when the write's instant is not the
 /// caller's: another writer started, completed or rolled it back, or a pending
-/// rollback targets it. The caller leaves it alone and writes again under a new
-/// instant.
+/// rollback targets it. The caller does not recommit it, finishes a pending
+/// rollback with a rollback, and writes again under a new instant.
 pub const HUDI_FFI_WRITE_CONFLICT_INSTANT_LOST: c_int = 1;
 /// [`hudi_ffi_last_write_conflict`] when the write's instant is still the
 /// caller's, but another writer's commit changed a file group it writes. The

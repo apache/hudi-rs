@@ -97,8 +97,9 @@ class HudiWriteConflictError(HudiCoreError):
 
     ``reason`` says whether the write's instant is still the caller's.
     ``"instant_lost"``: another writer started, completed or rolled back the instant,
-    or a pending rollback targets it, so leave it alone and write again under a new
-    instant. ``"conflicting_write"``: the instant is still the caller's, but another
+    or a pending rollback targets it, so do not recommit it: finish a pending rollback
+    with ``rollback`` and write again under a new instant.
+    ``"conflicting_write"``: the instant is still the caller's, but another
     writer's commit changed a file group it writes, so roll it back and write again
     against the table's current state, or give up.
     """

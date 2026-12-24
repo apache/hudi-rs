@@ -358,7 +358,19 @@ async fn rollback_and_fence_metadata_commit(table: &Table, instant: &str) -> Res
     if super::metadata::has_metadata_commit(storage, instant).await? {
         super::rollback::rollback_orphan_mdt_writes(storage, instant).await?;
     }
-    super::metadata::fence_metadata_commit(storage, instant).await?;
+    // Only this writer fences the instant's metadata commit, under the lock
+    // with the instant inflight, so a fencing file already there is its own
+    // put that landed and reported a failure: the instant is still the
+    // caller's, and a recommit rolls that file back and fences again.
+    super::metadata::fence_metadata_commit(storage, instant)
+        .await
+        .map_err(|error| match error {
+            CoreError::WriteConflict { message, .. } => CoreError::Write(format!(
+                "cannot commit {instant}: its metadata table commit is already fenced, as a \
+                 retried request can leave it; complete the instant with recommit: {message}"
+            )),
+            error => error,
+        })?;
     Ok(true)
 }
 

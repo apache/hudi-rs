@@ -2262,3 +2262,53 @@ async fn test_handle_marker_put_once_before_file() {
         assert_eq!(puts.len(), 4, "{ctx}: {puts:?}");
     }
 }
+
+/// A commit whose metadata table fencing put lands and then reports the file
+/// already exists, as a retried request can, fails without a write conflict:
+/// the instant is still the caller's, and a recommit completes it.
+#[tokio::test]
+async fn test_commit_metadata_fence_landed_then_already_exists_recommits() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut table = create_table(dir.path(), true).await;
+    commit_base(&mut table).await;
+    let instant = table
+        .start_commit(WriteOperationType::Upsert)
+        .await
+        .unwrap();
+    let statuses = vec![stage(&table, &instant, "nyc", "group-1", &[("c", 3)]).await];
+    let store = FaultyPutStore::new(
+        table.file_system_view.storage.object_store.clone(),
+        PutFault::LandedThenAlreadyExists,
+        |path| {
+            let path = path.as_ref();
+            path.contains(".hoodie/metadata/.hoodie/timeline/")
+                && path.ends_with(".deltacommit.inflight")
+        },
+    );
+    set_store(&mut table, store.clone());
+    let error = table
+        .commit(
+            &instant,
+            statuses.clone(),
+            &schema(),
+            &CommitOptions::default(),
+        )
+        .await
+        .unwrap_err();
+    assert!(!store.is_armed());
+    assert!(
+        matches!(&error, CoreError::Write(message) if message.contains("recommit")),
+        "{error:?}"
+    );
+    assert_eq!(table.pending_commits().await.unwrap(), [instant.as_str()]);
+
+    let mut table = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+    table
+        .recommit(&instant, statuses, &schema(), &CommitOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        rows(dir.path()).await,
+        expected(&[("a", 1), ("b", 2), ("c", 3)])
+    );
+}
