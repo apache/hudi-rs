@@ -17,6 +17,7 @@
 -- ============================================================================
 
 -- Written with Hudi 1.1.1 on Spark 3.5; `hoodie.write.table.version` = 8 makes it a version 8 table.
+-- gold_data/ in the zip is that Spark session's `SELECT *` of the finished table.
 
 CREATE TABLE v8_txns_simple_meta
 (
