@@ -544,7 +544,7 @@ class HudiInstant:
     def epoch_millis(self) -> int:
         """
         The requested time (:attr:`requested_time`) as milliseconds since the Unix epoch, reading
-        it in the table's timeline timezone (``hoodie.table.timeline.timezone``, UTC when unset).
+        it in the table's timeline timezone (``hoodie.table.timeline.timezone``, local when unset).
 
         Returns:
             int: Milliseconds since the Unix epoch.
@@ -652,7 +652,8 @@ class HudiTable:
         Get timezone.
 
         Returns:
-            str: The timezone of the table.
+            str: The timezone of the table's instant times (``hoodie.table.timeline.timezone``),
+                ``utc`` or ``local``; ``local`` when the table does not set it.
         """
         ...
     def get_schema_in_avro_str(self) -> str:

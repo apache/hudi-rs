@@ -1114,7 +1114,7 @@ impl HudiInstant {
     }
 
     /// The requested time (:attr:`requested_time`) as milliseconds since the Unix epoch, reading
-    /// it in the table's timeline timezone (``hoodie.table.timeline.timezone``, UTC when unset).
+    /// it in the table's timeline timezone (``hoodie.table.timeline.timezone``, local when unset).
     ///
     /// Returns:
     ///     int: Milliseconds since the Unix epoch.
@@ -1237,7 +1237,8 @@ impl HudiTable {
     /// Get timezone.
     ///
     /// Returns:
-    ///     str: The timezone of the table.
+    ///     str: The timezone of the table's instant times (``hoodie.table.timeline.timezone``),
+    ///         ``utc`` or ``local``; ``local`` when the table does not set it.
     #[getter]
     fn timezone(&self) -> String {
         self.inner.timezone()

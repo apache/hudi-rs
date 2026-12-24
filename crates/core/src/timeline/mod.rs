@@ -1219,8 +1219,10 @@ mod tests {
         assert_eq!(
             timeline.completed_commits,
             vec![
-                Instant::from_str("20240402123035233.commit").unwrap(),
-                Instant::from_str("20240402144910683.commit").unwrap(),
+                Instant::try_from_file_name_and_timezone("20240402123035233.commit", "local")
+                    .unwrap(),
+                Instant::try_from_file_name_and_timezone("20240402144910683.commit", "local")
+                    .unwrap(),
             ]
         )
     }
@@ -1578,7 +1580,7 @@ mod tests {
             let mut timeline = create_test_timeline(base_url).await;
             timeline.completed_commits = file_names
                 .iter()
-                .map(|name| Instant::from_str(name).unwrap())
+                .map(|name| Instant::try_from_file_name_and_timezone(name, "local").unwrap())
                 .collect();
 
             let as_of = timeline.as_of_completion_time("20240101000005000").unwrap();
@@ -1618,7 +1620,7 @@ mod tests {
             let mut timeline = create_test_timeline(base_url).await;
             timeline.completed_commits = file_names
                 .iter()
-                .map(|name| Instant::from_str(name).unwrap())
+                .map(|name| Instant::try_from_file_name_and_timezone(name, "local").unwrap())
                 .collect();
             assert_eq!(timeline.get_latest_completion_time().unwrap(), expected);
 
