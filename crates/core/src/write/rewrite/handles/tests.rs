@@ -31,7 +31,9 @@ use crate::file_group::log_file::BlockType;
 use crate::file_group::log_file::log_block::LogBlockContent;
 use crate::file_group::log_file::reader::LogFileReader;
 use crate::table::Table;
+use crate::timeline::instant::{Action, Instant};
 use crate::timeline::selector::InstantRange;
+use crate::write::append::{generate_instant_time, timeline_dir};
 
 const URI: &str = "memory://bucket/table";
 const FIRST: &str = "20261201000000001";
@@ -390,7 +392,7 @@ async fn test_append_coalesces_batches_and_preserves_ordered_tombstones() -> Res
     );
     let mut log = LogFileReader::new(configs, storage, &path).await?;
     let blocks = log
-        .read_all_blocks(&InstantRange::up_to(FIRST, "UTC"))
+        .read_all_blocks(&InstantRange::up_to(FIRST, "local"))
         .await?;
     assert_eq!(blocks[0].block_type, BlockType::ParquetData);
     assert_eq!(blocks[1].block_type, BlockType::Delete);
@@ -666,6 +668,372 @@ async fn test_invalid_input_cannot_publish_an_earlier_valid_batch() -> Result<()
             result,
             Err(CoreError::Unsupported(message)) if message.contains("custom delete marker")
         ));
+    }
+    Ok(())
+}
+
+/// A table on local storage without the metadata table, so the completed
+/// instant alone publishes the staged files.
+async fn local_table(dir: &std::path::Path, table_type: &str, ordering: bool) -> Result<Table> {
+    let mut builder = Table::create(dir.to_str().unwrap())
+        .with_table_name("test")
+        .with_table_type(table_type.parse()?)
+        .with_metadata_table_enabled(false)
+        .with_record_index_enabled(false);
+    if ordering {
+        builder = builder.with_ordering_fields(["time"]);
+    }
+    builder.create().await
+}
+
+/// Request and fence an instant the way an external coordinator does
+/// before its handles stage files.
+async fn begin(table: &Table, action: Action) -> Result<String> {
+    let instant = generate_instant_time("local").await;
+    crate::write::fence_timeline_instant(
+        &table.file_system_view.storage,
+        &timeline_dir(table),
+        &instant,
+        action,
+        Vec::new(),
+        crate::write::inflight_commit_metadata_bytes("UPSERT", true)?,
+    )
+    .await?;
+    Ok(instant)
+}
+
+/// Complete `instant` with the handles' statuses and return the snapshot as
+/// sorted `(record key, value)` pairs.
+async fn commit_and_read(
+    table: &Table,
+    instant: &str,
+    action: Action,
+    statuses: Vec<WriteStatus>,
+) -> Result<Vec<(String, i64)>> {
+    let bytes = crate::write::commit_metadata_bytes(
+        table,
+        "UPSERT",
+        crate::write::stats_by_partition(statuses.into_iter().map(|s| s.stat).collect()),
+        None,
+        schema().as_ref(),
+    )?;
+    let completed =
+        Instant::new_completed(instant, action, Some(generate_instant_time("local").await))?;
+    table
+        .file_system_view
+        .storage
+        .put_file_if_absent(
+            &completed.relative_path_with_base(&timeline_dir(table))?,
+            bytes,
+        )
+        .await?;
+    let table = Table::new(table.base_url().as_str()).await?;
+    let mut rows = Vec::new();
+    for batch in table.read(&ReadOptions::new()).await? {
+        let keys = string_column(&batch, "_hoodie_record_key")?;
+        let values = batch
+            .column_by_name("value")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        rows.extend(
+            keys.iter()
+                .zip(values.iter())
+                .map(|(key, value)| (key.unwrap().to_owned(), value.unwrap())),
+        );
+    }
+    rows.sort_unstable();
+    Ok(rows)
+}
+
+fn local<H>(builder: WriteHandleBuilder<H>, table: &Table, instant: &str) -> WriteHandleBuilder<H> {
+    builder
+        .with_resolved_options(table.hudi_configs.as_options())
+        .with_data_schema(schema())
+        .with_instant_time(instant)
+        .with_partition_path("")
+        .with_file_id("group-0")
+        .with_write_token("0-1-0")
+        .with_task_partition_id(5)
+}
+
+#[tokio::test]
+async fn test_merge_can_apply_mutations_to_a_new_cow_group() -> Result<()> {
+    let store = Arc::new(InMemory::new());
+    let options = OPTIONS.into_iter().chain([
+        ("hoodie.record.merge.mode", "EVENT_TIME_ORDERING"),
+        ("hoodie.table.ordering.fields", "time"),
+    ]);
+    let empty_group = || {
+        group(MergeHandle::builder(URI), &store)
+            .with_instant_time(FIRST)
+            .with_resolved_options(options.clone())
+            .with_empty_file_group()
+    };
+    let mut handle = empty_group().build()?;
+    let output = handle.path().to_owned();
+    assert_eq!(output, format!("p=1/group-0_0-1-0_{FIRST}.parquet"));
+    handle
+        .write(&batch(
+            &["a", "a", "b", "b", "absent"],
+            &[Some(13), Some(12), Some(25), None, None],
+            &[Some(3), Some(2), Some(5), Some(5), None],
+            &[false, false, false, true, true],
+        ))
+        .await?;
+    let stat = handle.close().await?.unwrap();
+    assert_eq!(stat.stat().num_writes, Some(1));
+    assert_eq!(stat.stat().num_inserts, Some(1));
+    assert_eq!(stat.stat().num_update_writes, Some(0));
+    assert_eq!(stat.stat().num_deletes, Some(2));
+    assert_eq!(stat.stat().prev_commit.as_deref(), Some("null"));
+    assert_eq!(stat.stat().prev_base_file, None);
+    let rows = read_base(&store, &output).await?;
+    assert_eq!(rows.num_rows(), 1);
+    assert_eq!(string_column(&rows, "_hoodie_record_key")?.value(0), "a");
+    assert_eq!(
+        string_column(&rows, "_hoodie_file_name")?.value(0),
+        output.rsplit('/').next().unwrap()
+    );
+    assert!(rows.column_by_name(DELETE_FIELD).is_none());
+    assert_eq!(
+        rows.column_by_name("value")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        13
+    );
+    assert_eq!(
+        merge(&store, &output)
+            .with_instant_time(FIRST)
+            .build()?
+            .path(),
+        format!("p=1/group-0_0-1-0-0_{FIRST}.parquet")
+    );
+
+    let mut deletes = empty_group().with_write_token("0-1-1").build()?;
+    let deleted_path = deletes.path().to_owned();
+    deletes
+        .write(&batch(
+            &["a", "a", "absent"],
+            &[Some(1), None, None],
+            &[Some(1), Some(2), None],
+            &[false, true, true],
+        ))
+        .await?;
+    assert!(deletes.close().await?.is_none());
+    assert!(
+        store
+            .get(&Path::from(format!("table/{deleted_path}")))
+            .await
+            .is_err()
+    );
+
+    let base_supplied = empty_group()
+        .with_write_token("0-1-2")
+        .with_file_slice(Some(&output), &[])
+        .build();
+    assert!(
+        matches!(base_supplied, Err(CoreError::Write(ref m)) if m.contains("takes no base file"))
+    );
+    assert!(matches!(
+        empty_group().with_resolved_options(MOR).build(),
+        Err(CoreError::Unsupported(ref m)) if m.contains("requires a COW base slice")
+    ));
+    Ok(())
+}
+
+/// An empty-group merge, committed, reads back one winner per key under
+/// event-time and commit-time ordering.
+#[tokio::test]
+async fn test_empty_group_merge_commits_and_reads_back() -> Result<()> {
+    for (event_time, expected) in [(true, vec![("a", 13), ("d", 40)]), (false, vec![("a", 12)])] {
+        let dir = tempfile::tempdir().unwrap();
+        let table = local_table(dir.path(), "COPY_ON_WRITE", event_time).await?;
+        let instant = begin(&table, Action::Commit).await?;
+        let mut handle = local(
+            MergeHandle::builder(table.base_url().as_str()),
+            &table,
+            &instant,
+        )
+        .with_empty_file_group()
+        .build()?;
+        handle
+            .write(&batch(
+                &["a", "a", "b", "b", "absent"],
+                &[Some(13), Some(12), Some(25), None, None],
+                &[Some(3), Some(2), Some(5), Some(5), None],
+                &[false, false, false, true, true],
+            ))
+            .await?;
+        handle
+            .write(&batch(
+                &["d", "d"],
+                &[Some(40), None],
+                &[Some(1), Some(0)],
+                &[false, true],
+            ))
+            .await?;
+        let status = handle.close().await?.unwrap();
+        let rows = commit_and_read(&table, &instant, Action::Commit, vec![status]).await?;
+        let expected: Vec<_> = expected
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v))
+            .collect();
+        assert_eq!(rows, expected, "event time: {event_time}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_append_can_keep_all_mutations_in_flushed_blocks() -> Result<()> {
+    let store = Arc::new(InMemory::new());
+    let mut handle = group(AppendHandle::builder(URI), &store)
+        .with_instant_time(FIRST)
+        .with_log_version(1)
+        .with_resolved_options(MOR)
+        .with_precombine(false)
+        .build()?;
+    let path = handle.path().to_owned();
+    handle
+        .write(&batch(
+            &["a", "a", "a"],
+            &[Some(13), None, Some(16)],
+            &[Some(3), Some(5), Some(6)],
+            &[false, true, false],
+        ))
+        .await?;
+    handle
+        .write(&batch(&["a"], &[None], &[Some(4)], &[true]))
+        .await?;
+    let stat = handle.close().await?;
+    assert_eq!(stat.stat().num_writes, Some(2));
+    assert_eq!(stat.stat().num_inserts, Some(2));
+    assert_eq!(stat.stat().num_deletes, Some(2));
+    assert_eq!(stat.stat().total_log_records, Some(4));
+    assert_eq!(stat.stat().total_log_blocks, Some(2));
+    let configs = Arc::new(HudiConfigs::new(MOR));
+    let storage = Storage::new_with_object_store(
+        url::Url::parse(URI).unwrap(),
+        store.clone(),
+        configs.clone(),
+    );
+    let mut log = LogFileReader::new(configs, storage, &path).await?;
+    let blocks = log
+        .read_all_blocks(&InstantRange::up_to(FIRST, "UTC"))
+        .await?;
+    assert_eq!(blocks.len(), 2);
+    assert_eq!(blocks[0].block_type, BlockType::ParquetData);
+    assert_eq!(blocks[1].block_type, BlockType::Delete);
+    let LogBlockContent::Records(data) = &blocks[0].content else {
+        panic!("expected Parquet records");
+    };
+    let rows = &data.data_batches[0];
+    let values = rows
+        .column_by_name("value")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+    assert_eq!(values.values().as_ref(), &[13, 16]);
+    let LogBlockContent::Records(deletes) = &blocks[1].content else {
+        panic!("expected delete records");
+    };
+    let deletes = &deletes.delete_batches[0].0;
+    assert_eq!(
+        string_column(deletes, "recordKey")?
+            .iter()
+            .flatten()
+            .collect::<Vec<_>>(),
+        ["a", "a"]
+    );
+    let ordering = deletes
+        .column(2)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+    assert_eq!(ordering.values().as_ref(), &[5, 4]);
+    Ok(())
+}
+
+/// A flush without precombine, committed, reads back with the reader's
+/// merge, which applies the delete block last: under commit time its deletes
+/// win, and under event time they win ties (`c`) and with no ordering value
+/// (`e`). The default still reduces before writing.
+#[tokio::test]
+async fn test_append_without_precombine_commits_and_reads_back() -> Result<()> {
+    for (event_time, precombine, writes, expected) in [
+        (true, false, 6, vec![("a", 16), ("b", 20)]),
+        (
+            true,
+            true,
+            4,
+            vec![("a", 16), ("b", 20), ("c", 31), ("e", 51)],
+        ),
+        (false, false, 6, vec![("b", 21)]),
+        (
+            false,
+            true,
+            4,
+            vec![("a", 16), ("b", 21), ("c", 31), ("e", 51)],
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let table = local_table(dir.path(), "MERGE_ON_READ", event_time).await?;
+        let instant = begin(&table, Action::DeltaCommit).await?;
+        let mut builder = local(
+            AppendHandle::builder(table.base_url().as_str()),
+            &table,
+            &instant,
+        )
+        .with_log_version(1);
+        if !precombine {
+            builder = builder.with_precombine(false);
+        }
+        let mut handle = builder.build()?;
+        handle
+            .write(&batch(
+                &["a", "a", "a", "b", "c", "c", "e", "e"],
+                &[
+                    Some(13),
+                    None,
+                    Some(16),
+                    Some(20),
+                    None,
+                    Some(31),
+                    None,
+                    Some(51),
+                ],
+                &[
+                    Some(3),
+                    Some(5),
+                    Some(6),
+                    Some(2),
+                    Some(4),
+                    Some(4),
+                    None,
+                    Some(9),
+                ],
+                &[false, true, false, false, true, false, true, false],
+            ))
+            .await?;
+        handle
+            .write(&batch(&["b"], &[Some(21)], &[Some(1)], &[false]))
+            .await?;
+        let status = handle.close().await?;
+        assert_eq!(status.stat().num_writes, Some(writes));
+        let rows = commit_and_read(&table, &instant, Action::DeltaCommit, vec![status]).await?;
+        let expected: Vec<_> = expected
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v))
+            .collect();
+        assert_eq!(
+            rows, expected,
+            "event time: {event_time}, precombine: {precombine}"
+        );
     }
     Ok(())
 }
