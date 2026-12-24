@@ -2327,6 +2327,8 @@ impl Table {
                     crate::file_group::incremental::require_commit_metadata(&self.hudi_configs)?;
                     return Ok(options);
                 };
+                self.refuse_window_predating_active_timeline(&options, &start)
+                    .await?;
                 self.resolve_incremental_window(options, &start, &end)
             }
         }
@@ -2568,38 +2570,65 @@ impl Table {
             .await
     }
 
-    /// Warn when an incremental window reaches below the active timeline.
+    /// Refuse an incremental window that reaches below the active timeline.
     ///
     /// Archived instants are not read (see
     /// [`TimelineLoader::load_archived_instants`](crate::timeline::loader::TimelineLoader::load_archived_instants)),
     /// so a window whose start predates the archival boundary can only ever
     /// report the commits still in the active timeline. Java's
-    /// `IncrementalQueryAnalyzer` falls back to the archived timeline for exactly
-    /// this case. Until that is implemented, say so — a range query silently
-    /// returning fewer commits than the range contains is the failure mode a
-    /// downstream consumer cannot detect for itself.
-    fn warn_if_window_predates_active_timeline(&self, start: &str) {
-        if let Some(message) = self.window_predates_active_timeline(start) {
-            log::warn!("{message}");
+    /// `IncrementalQueryAnalyzer` reads the archived timeline for this case, and
+    /// its Spark relations fall back to a full table scan. Until either is
+    /// implemented, a read of a table with archived commits fails rather than
+    /// return fewer commits than its window holds, which a downstream consumer
+    /// cannot detect for itself. The error names the ways out: a snapshot read
+    /// followed by incremental reads from the latest completion time, and on
+    /// timeline layout 2 a window that starts at the boundary, which reads the
+    /// active commits.
+    ///
+    /// The boundary is the earliest active instant's requested time, and the
+    /// completion times of archived commits are unknown, so a window that starts
+    /// at or after the last archived commit's completion is refused too, although
+    /// it misses nothing. So is any window starting before the active timeline of
+    /// a table version 6 table whose archive holds only clean or rollback
+    /// instants, which Java archives on their own schedule.
+    async fn refuse_window_predating_active_timeline(
+        &self,
+        options: &ReadOptions,
+        start: &str,
+    ) -> Result<()> {
+        let Some(boundary) = self.window_predates_active_timeline(start) else {
+            return Ok(());
+        };
+        // A start below the first active instant misses nothing on a table that
+        // never archived: an unbounded window starts below every instant.
+        if !self.timeline.has_archived_instants().await? {
+            return Ok(());
         }
+        let window = match options.start_timestamp() {
+            Some(_) => format!("incremental read starts at '{start}', before"),
+            None => "incremental read has no start, so it reaches before".to_string(),
+        };
+        // The start is exclusive. On layout 1 it bounds requested times, so a
+        // window starting at the boundary would leave out the commit there.
+        let active_only = if self.timeline.is_layout_two() {
+            format!("; to read only the active commits, start the window at '{boundary}'")
+        } else {
+            String::new()
+        };
+        Err(CoreError::Unsupported(format!(
+            "{window} the active timeline begins at '{boundary}', and archived commits are not \
+             read, so the window may be missing changes. To read the whole table, take a \
+             snapshot read and continue incrementally from the table's latest completion \
+             time{active_only}"
+        )))
     }
 
-    /// The warning [`Self::warn_if_window_predates_active_timeline`] emits, or
-    /// `None` when the window is wholly inside the active timeline.
-    ///
-    /// Split out from the logging so the condition can be asserted: a warning
-    /// that stops firing is indistinguishable from one that never did, and this
-    /// is the only thing telling a caller their range came back short.
-    fn window_predates_active_timeline(&self, start: &str) -> Option<String> {
+    /// The earliest active instant when a window starting at `start` reaches
+    /// below it, or `None` when the window is wholly inside the active timeline.
+    fn window_predates_active_timeline(&self, start: &str) -> Option<&str> {
         let boundary = self.timeline.earliest_active_instant.as_deref()?;
         // Instant times are compared as strings, the way Hudi compares them.
-        (start < boundary).then(|| {
-            format!(
-                "incremental read starts at '{start}', before the active timeline begins at \
-                 '{boundary}'; commits archived below that point are not read, so this window \
-                 reports fewer changes than it covers"
-            )
-        })
+        (start < boundary).then_some(boundary)
     }
 
     /// Read records, dispatching on `options.query_type`.
@@ -2616,7 +2645,8 @@ impl Table {
     /// # Errors
     ///
     /// Returns [`CoreError::Unsupported`] when the read reaches a file slice whose base file is
-    /// still a METADATA_ONLY bootstrap skeleton.
+    /// still a METADATA_ONLY bootstrap skeleton, or when an incremental window reaches
+    /// archived commits (see [`ReadOptions::with_start_timestamp`]).
     pub async fn read(&self, options: &ReadOptions) -> Result<Vec<RecordBatch>> {
         self.read_with_variant(options, VariantScan::default())
             .await
@@ -2670,7 +2700,6 @@ impl Table {
         else {
             return Ok(Vec::new());
         };
-        self.warn_if_window_predates_active_timeline(start);
         let base_file_only = self.is_base_file_only(prepared)?;
         let file_slices = self
             .get_file_slices_between_inner(
@@ -3749,16 +3778,14 @@ mod tests {
         Ok(())
     }
 
-    /// The only thing telling a caller their incremental range came back short.
+    /// The condition an incremental read is refused on.
     ///
     /// Archived commits are not enumerated unless
     /// `hoodie.internal.timeline.archived.enabled` is set, so a window reaching
-    /// below the active timeline reports fewer changes than it covers. That is
-    /// silent except for this warning — and a warning nothing asserts is one
-    /// that can stop firing without anyone noticing.
+    /// below the active timeline would report fewer changes than it covers.
     ///
     /// Both directions are asserted: a window inside the active timeline must
-    /// stay quiet, or the warning would be noise a caller learns to ignore.
+    /// pass, or every incremental read of an archived table would fail.
     #[tokio::test]
     async fn test_window_predating_the_active_timeline_is_reported() -> Result<()> {
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
@@ -3772,12 +3799,10 @@ mod tests {
 
         // A start below the boundary: the window covers commits that are no
         // longer enumerable.
-        let message = hudi_table
-            .window_predates_active_timeline("00000000000000")
-            .expect("a start below the active timeline must be reported");
-        assert!(
-            message.contains("00000000000000") && message.contains(&boundary),
-            "the warning must name both the requested start and the boundary, got: {message}"
+        assert_eq!(
+            hudi_table.window_predates_active_timeline("00000000000000"),
+            Some(boundary.as_str()),
+            "a start below the active timeline must be reported with the boundary"
         );
 
         // The boundary itself, and anything after it, is wholly inside the
@@ -3794,7 +3819,7 @@ mod tests {
         let after = format!("{boundary}9");
         assert!(
             hudi_table.window_predates_active_timeline(&after).is_none(),
-            "a window inside the active timeline must not warn"
+            "a window inside the active timeline must not be refused"
         );
         Ok(())
     }

@@ -493,7 +493,7 @@ impl TimelineSelector {
     /// is bounded by `hoodie.keep.min/max.commits`, so this is a short scan.
     ///
     /// Commits archived below the active timeline cannot be considered at all;
-    /// `Table::warn_if_window_predates_active_timeline` reports that shortfall.
+    /// `Table::refuse_window_predating_active_timeline` refuses such a window.
     fn select_by_completion_time(&self, timeline: &Timeline) -> Vec<Instant> {
         timeline
             .completed_commits

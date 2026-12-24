@@ -131,7 +131,8 @@ Archived instants move to the timeline history under
 which every handle lists when it opens, short, and it bounds two features:
 
 - `get_timeline()` lists active instants only.
-- [Incremental reads](incremental-reads.md#limits) see commits on the active timeline only.
+- [Incremental reads](incremental-reads.md#limits) cannot read archived commits, so a window
+  that reaches them fails.
 
 Set both configs in `hudi_options` to keep more or fewer commits active. The metadata table's
 own timeline is not archived yet.

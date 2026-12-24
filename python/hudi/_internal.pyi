@@ -93,7 +93,8 @@ class HudiSchemaMismatchError(HudiCoreError):
 class HudiUnsupportedError(HudiCoreError):
     """
     The table, config or operation is valid Hudi but not supported here, such as an
-    upsert with ``update_columns`` on a merge-on-read table.
+    upsert with ``update_columns`` on a merge-on-read table, or an incremental read whose
+    window reaches archived commits.
     """
 
 class HudiWriteConflictError(HudiCoreError):
@@ -250,6 +251,13 @@ class HudiReadOptions:
         :attr:`HudiWriteResult.completion_time` rather than its ``requested_time`` to read
         the commits after a given write. On earlier table versions it bounds the requested
         time. Accepts the same formats as :meth:`with_as_of_timestamp`.
+
+        Archived commits are not read, so on a table with archived commits a window that
+        starts before the active timeline, or has no start, raises
+        :class:`HudiUnsupportedError` naming where the active timeline begins. On table
+        version 8 and later, a window starting there reads the active commits. To read the
+        whole table, take a snapshot read and start the next incremental read at the
+        :meth:`HudiTimeline.get_latest_completion_time` of the same handle's timeline.
         """
         ...
     def with_end_timestamp(self, timestamp: str) -> "HudiReadOptions":

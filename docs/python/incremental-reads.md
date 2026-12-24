@@ -126,11 +126,65 @@ checkpoint taken from the latest of them can skip a commit that stores its compl
 later with an earlier completion time; use an end bound you choose, as above, or the
 `completion_time` of a write result.
 
+## Read the whole table, then follow changes
+
+An incremental read with no start returns every commit only while none is archived. Once the
+timeline passes `hoodie.keep.max.commits` (30 by default), that read raises
+`HudiUnsupportedError`, as does any window that starts before the active timeline. To read the
+whole table and then follow its changes, take a snapshot read and start the incremental reads at
+the latest completion time of the same handle:
+
+```python
+from hudi import HudiUnsupportedError
+
+events = HudiTable.create(f"{tempfile.mkdtemp()}/events", record_key="id", ordering_fields="v")
+for i in range(32):
+    events.upsert(pa.table({"id": [f"k{i}"], "v": [i]}))
+
+reader = HudiTable(events.base_url)
+try:
+    reader.read(HudiReadOptions().with_query_type(HudiQueryType.Incremental))
+except HudiUnsupportedError as e:
+    print("refused:", "has no start" in str(e))
+
+checkpoint = reader.get_timeline().get_latest_completion_time()  # the snapshot handle
+print(sum(batch.num_rows for batch in reader.read()))
+
+events.upsert(pa.table({"id": ["k0", "k99"], "v": [100, 99]}))
+print(changes(HudiTable(events.base_url), checkpoint))
+```
+
+```text
+refused: True
+32
+[{'id': 'k0', 'v': 100}, {'id': 'k99', 'v': 99}]
+```
+
+The snapshot reads the commits the handle saw when it opened, and the checkpoint is the latest
+completion time among them, so the next window starts where the snapshot ends: the commit made
+between the two reads comes back once, and nothing older comes back with it. A commit still
+running when the handle opened is not in the snapshot and completes after the checkpoint, so the
+next window reads it. Take the checkpoint from the handle that took the snapshot, not from a new
+one. With several writers, the caveat at the end of
+[Checkpoint a consumer](#checkpoint-a-consumer) applies: a commit that stores its completed
+instant after the handle opens, with an earlier completion time, is skipped.
+
 ## Limits
 
-- The window covers commits on the active timeline only. Commits archived after the timeline
-  passes `hoodie.keep.max.commits` (30 by default) are skipped even when they are inside the
-  window, so a consumer must read at least once every `hoodie.keep.min.commits` (20) commits,
-  or raise both bounds. See [timeline archival](maintenance.md#timeline-archival).
+- Archived commits are not read. Once the timeline passes `hoodie.keep.max.commits` (30 by
+  default), the oldest commits are archived, and a read whose window starts before the active
+  timeline, or has no start, raises `HudiUnsupportedError` naming the instant where the active
+  timeline begins. To read the whole table, take a
+  [snapshot read first](#read-the-whole-table-then-follow-changes). On table version 8 and
+  later, a window that starts at the named instant reads only the active commits, accepting that
+  archived changes are missing. Version 6 tables bound requested times, so there such a window
+  would leave out the commit at that instant, and the error names only the snapshot read. A
+  window that starts at the completion time of the last archived commit misses nothing but is
+  refused too, and so, on version 6 tables, is any read reaching before the active timeline once
+  only clean or rollback instants are archived. A consumer that reads after fewer than
+  `hoodie.keep.min.commits` (20) new commits stays inside the active timeline. Reading the archived timeline is tracked in
+  [#429](https://github.com/apache/hudi-rs/issues/429) and
+  [#1258](https://github.com/apache/hudi-rs/issues/1258). See
+  [timeline archival](maintenance.md#timeline-archival).
 - A table written without meta fields (`hoodie.populate.meta.fields=false`) refuses incremental
   reads, since its rows carry no commit time.

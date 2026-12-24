@@ -363,6 +363,33 @@ async fn v6_archived_commits_leave_versions_uncounted() -> Result<()> {
     Ok(())
 }
 
+/// A version-6 window bounds requested times and its start is exclusive, so a
+/// window starting at the earliest active instant would leave that commit out.
+/// The refusal of a window reaching archived commits names only the snapshot
+/// route there.
+#[tokio::test]
+async fn v6_incremental_refusal_gives_only_the_snapshot_route() -> Result<()> {
+    let path = SampleTable::V6Nonpartitioned.path_to_cow_fresh();
+    let archive = std::path::Path::new(&path).join(".hoodie/archived");
+    std::fs::create_dir_all(&archive).unwrap();
+    std::fs::write(archive.join(".commits_.archive.1_1-0-1"), b"").unwrap();
+
+    let table = Table::new(&path).await?;
+    let err = table
+        .read(&ReadOptions::new().with_query_type(QueryType::Incremental))
+        .await
+        .unwrap_err();
+    let message = err.to_string();
+    assert!(
+        matches!(err, CoreError::Unsupported(_))
+            && message.contains("has no start")
+            && message.contains("snapshot read")
+            && !message.contains("start the window at"),
+        "{message}"
+    );
+    Ok(())
+}
+
 /// Java creates a version-9 table's `.hoodie/timeline/history` with the table,
 /// and an object store can list the folder's marker object as a file named
 /// `history`. Only LSM timeline files mean commits were archived, so versions
