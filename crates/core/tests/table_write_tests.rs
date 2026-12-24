@@ -1747,13 +1747,111 @@ async fn test_write_operations_reject_empty_inputs() {
             .overwrite(Vec::<RecordBatch>::new())
             .await
             .unwrap_err(),
-        table
-            .delete_keys(Vec::<HoodieKey>::new())
-            .await
-            .unwrap_err(),
     ] {
         assert!(matches!(error, CoreError::Write(_)));
         assert!(error.to_string().contains("at least one"));
+    }
+}
+
+#[tokio::test]
+async fn test_delete_with_no_keys_is_noop() {
+    for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
+        let dir = tempdir().unwrap();
+        let mut table = Table::create(dir.path().to_str().unwrap())
+            .with_table_name("trips")
+            .with_table_type(table_type.clone())
+            .with_record_key_fields(["id"])
+            .create()
+            .await
+            .unwrap();
+        table.upsert([sample_batch()]).await.unwrap();
+
+        let before = timelines_and_markers(dir.path());
+        let by_keys = table.delete_keys(Vec::<HoodieKey>::new()).await.unwrap();
+        let by_records = table
+            .delete_records(Vec::<RecordBatch>::new())
+            .await
+            .unwrap();
+        for result in [by_keys, by_records] {
+            assert_eq!(result.num_deletes, 0, "{table_type:?}");
+            assert_eq!(result.requested_time, None, "{table_type:?}");
+            assert_eq!(result.completion_time, None, "{table_type:?}");
+        }
+        assert_eq!(timelines_and_markers(dir.path()), before, "{table_type:?}");
+        assert_eq!(
+            rows_by_id(&table.read(&ReadOptions::new()).await.unwrap()).len(),
+            sample_batch().num_rows(),
+            "{table_type:?}"
+        );
+
+        let keyless_dir = tempdir().unwrap();
+        let mut keyless = Table::create(keyless_dir.path().to_str().unwrap())
+            .with_table_name("trips")
+            .with_table_type(table_type.clone())
+            .create()
+            .await
+            .unwrap();
+        for error in [
+            keyless
+                .delete_keys(Vec::<HoodieKey>::new())
+                .await
+                .unwrap_err(),
+            keyless
+                .delete_records(Vec::<RecordBatch>::new())
+                .await
+                .unwrap_err(),
+        ] {
+            assert!(matches!(error, CoreError::Unsupported(_)), "{error}");
+        }
+    }
+}
+
+/// An empty delete is refused on a table that refuses a delete of a missing key, with the
+/// same error, and neither leaves anything on the timelines.
+#[tokio::test]
+async fn test_delete_with_no_keys_refuses_what_a_delete_refuses() {
+    for (table_type, key, value) in [
+        (TableTypeValue::CopyOnWrite, "hoodie.keep.min.commits", "0"),
+        (TableTypeValue::MergeOnRead, "hoodie.keep.min.commits", "0"),
+        (
+            TableTypeValue::CopyOnWrite,
+            "hoodie.record.merge.mode",
+            "CUSTOM",
+        ),
+        (
+            TableTypeValue::MergeOnRead,
+            "hoodie.populate.meta.fields",
+            "false",
+        ),
+    ] {
+        let dir = tempdir().unwrap();
+        let mut table = Table::create(dir.path().to_str().unwrap())
+            .with_table_name("trips")
+            .with_table_type(table_type.clone())
+            .with_record_key_fields(["id"])
+            .create()
+            .await
+            .unwrap();
+        table.upsert([sample_batch()]).await.unwrap();
+        rewrite_table_props(dir.path(), &[], &[(key, value)]);
+        let mut table = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+
+        let before = timelines_and_markers(dir.path());
+        let missing = table
+            .delete_keys([HoodieKey {
+                record_key: "missing".to_string(),
+                partition_path: String::new(),
+            }])
+            .await
+            .unwrap_err();
+        let empty = table
+            .delete_keys(Vec::<HoodieKey>::new())
+            .await
+            .unwrap_err();
+        let case = format!("{table_type:?} {key}={value}");
+        assert!(missing.to_string().contains(key), "{case}: {missing}");
+        assert_eq!(empty.to_string(), missing.to_string(), "{case}");
+        assert_eq!(timelines_and_markers(dir.path()), before, "{case}");
     }
 }
 
@@ -3036,7 +3134,8 @@ async fn test_append_of_interleaved_batches_stamps_each_row_with_its_own_keys() 
                 partition_path: partition.clone(),
             })
             .collect();
-        let located = hudi_core::index::for_table(&table)
+        let located = hudi_core::index::for_table_checked(&table)
+            .await
             .tag_location(&table, &keys)
             .await
             .unwrap();
@@ -3113,7 +3212,8 @@ async fn test_auto_keys_unique_across_overwrite_batches() {
                 partition_path: "city=sf".to_string(),
             })
             .collect();
-        let located = hudi_core::index::for_table(&table)
+        let located = hudi_core::index::for_table_checked(&table)
+            .await
             .tag_location(&table, &candidates)
             .await
             .unwrap();
@@ -3148,7 +3248,8 @@ async fn test_cow_delete_then_rli_lookup_misses_deleted_key() {
         .await
         .unwrap();
 
-    let tagged = hudi_core::index::for_table(&table)
+    let tagged = hudi_core::index::for_table_checked(&table)
+        .await
         .tag_location(
             &table,
             &[
@@ -4025,7 +4126,8 @@ async fn test_upsert_hoodie_is_deleted_removes_row_and_index_entry() {
             partition_path: format!("city={city}"),
         })
         .collect();
-        let located = hudi_core::index::for_table(&table)
+        let located = hudi_core::index::for_table_checked(&table)
+            .await
             .tag_location(&table, &keys)
             .await
             .unwrap();
@@ -4083,7 +4185,8 @@ async fn test_update_setting_hoodie_is_deleted_removes_row_and_index_entry() {
                 partition_path: "city=sf".to_string(),
             })
             .collect();
-        let located = hudi_core::index::for_table(&table)
+        let located = hudi_core::index::for_table_checked(&table)
+            .await
             .tag_location(&table, &keys)
             .await
             .unwrap();
@@ -4675,6 +4778,88 @@ async fn test_empty_record_key_rejected() {
         table.timeline.get_latest_commit_time().is_err(),
         "a rejected key must not leave a commit"
     );
+}
+
+/// The writer writes Parquet base files only, which a Lance table never lists,
+/// so every write verb is refused before it requests an instant, on COW and on
+/// MOR, and the table reads as it did. Reading the Lance fixtures needs the
+/// `lance` feature.
+#[cfg(feature = "lance")]
+#[tokio::test]
+async fn writes_to_a_lance_table_are_refused() {
+    use hudi_test::{QuickstartTripsTable, SampleTable, TableFormat};
+
+    let cow = SampleTable::V9LanceTxnsSimple.path_fresh(TableFormat::Cow);
+    let mor = QuickstartTripsTable::V9TripsLance.path_fresh(TableFormat::MorAvro);
+    for (path, is_mor) in [(cow, false), (mor, true)] {
+        let mut table = Table::new(&path).await.unwrap();
+        let batches = table.read(&ReadOptions::new()).await.unwrap();
+        let rows = arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap();
+        let meta_value = |name: &str| {
+            let column = rows.column_by_name(name).unwrap();
+            hudi_test::util::str_values(column.as_ref())[0].to_string()
+        };
+        let key = HoodieKey {
+            record_key: meta_value("_hoodie_record_key"),
+            partition_path: meta_value("_hoodie_partition_path"),
+        };
+        let listed = hoodie_listing(&path);
+        let refused = |verb: &str, result: hudi_core::error::Result<()>| {
+            let error = result.unwrap_err();
+            assert!(
+                matches!(&error, CoreError::Unsupported(message)
+                    if message.contains("base file format is lance")),
+                "{path} {verb}: {error}"
+            );
+            assert_eq!(hoodie_listing(&path), listed, "{path} {verb}");
+        };
+
+        refused("append", table.append([rows.clone()]).await.map(|_| ()));
+        refused(
+            "overwrite",
+            table.overwrite([rows.clone()]).await.map(|_| ()),
+        );
+        refused("upsert", table.upsert([rows.clone()]).await.map(|_| ()));
+        refused("delete_keys", table.delete_keys([key]).await.map(|_| ()));
+        refused(
+            "delete_keys of no keys",
+            table.delete_keys(Vec::<HoodieKey>::new()).await.map(|_| ()),
+        );
+        if is_mor {
+            refused("compact", table.compact().await.map(|_| ()));
+        }
+
+        let after = Table::new(&path)
+            .await
+            .unwrap()
+            .read(&ReadOptions::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            after.iter().map(RecordBatch::num_rows).sum::<usize>(),
+            rows.num_rows(),
+            "{path}"
+        );
+    }
+}
+
+/// Every path under the table's `.hoodie`, pending instants included.
+#[cfg(feature = "lance")]
+fn hoodie_listing(base_path: &str) -> Vec<String> {
+    let root = std::path::Path::new(base_path).join(".hoodie");
+    let mut dirs = vec![root.clone()];
+    let mut listed = Vec::new();
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path.clone());
+            }
+            listed.push(path.strip_prefix(&root).unwrap().display().to_string());
+        }
+    }
+    listed.sort();
+    listed
 }
 
 /// Spark writes its metadata table files with the `_hoodie_*` meta fields, and
@@ -5785,4 +5970,98 @@ async fn test_update_refuses_compound_filter_and_updates_nothing() {
             assert_five_rows(&table, &context).await;
         }
     }
+}
+
+/// On a table that does not populate meta fields, a delete or update filtering on a
+/// `_hoodie_*` column is refused rather than matching every row, as no file has the
+/// column.
+#[tokio::test]
+async fn test_cow_filter_on_meta_field_refused_without_meta_fields() {
+    let dir = tempdir().unwrap();
+    let mut table = Table::create(dir.path().to_str().unwrap())
+        .with_table_name("trips")
+        .with_record_key_fields(["id"])
+        .with_populates_meta_fields(false)
+        .create()
+        .await
+        .unwrap();
+    table
+        .append([batch(vec![("a", 1), ("b", 2)])])
+        .await
+        .unwrap();
+    let before = timelines_and_markers(dir.path());
+
+    for field in ["_hoodie_record_key", "_hoodie_commit_time"] {
+        let filter = format!("{field} = 'nope'");
+        let err = table.update(&filter, set_value(99)).await.unwrap_err();
+        assert!(
+            matches!(&err, CoreError::Schema(message) if message.contains(field)),
+            "update {filter}: {err:?}"
+        );
+    }
+    let err = table
+        .delete("_hoodie_commit_time = 'nope'")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, CoreError::Schema(message) if message.contains("_hoodie_commit_time")),
+        "{err:?}"
+    );
+
+    // Refused before an instant is requested.
+    assert_eq!(timelines_and_markers(dir.path()), before);
+    let rows = rows_by_id(&table.read(&ReadOptions::new()).await.unwrap());
+    assert_eq!(rows, vec![("a".to_string(), 1), ("b".to_string(), 2)]);
+}
+
+/// With meta fields populated, the same filters select only the rows they name.
+#[tokio::test]
+async fn test_cow_filter_on_meta_field_with_meta_fields() {
+    let dir = tempdir().unwrap();
+    let mut table = Table::create(dir.path().to_str().unwrap())
+        .with_table_name("trips")
+        .with_record_key_fields(["id"])
+        .with_populates_meta_fields(true)
+        .create()
+        .await
+        .unwrap();
+    table
+        .append([batch(vec![("a", 1), ("b", 2)])])
+        .await
+        .unwrap();
+
+    let updated = table
+        .update("_hoodie_record_key = 'a'", set_value(99))
+        .await
+        .unwrap();
+    assert_eq!(updated.num_updates, 1);
+    let batches = table.read(&ReadOptions::new()).await.unwrap();
+    assert_eq!(
+        rows_by_id(&batches),
+        vec![("a".to_string(), 99), ("b".to_string(), 2)]
+    );
+
+    let b_commit_time = batches
+        .iter()
+        .find_map(|batch| {
+            let ids = batch
+                .column_by_name("id")?
+                .as_any()
+                .downcast_ref::<StringArray>()?;
+            let times = batch
+                .column_by_name("_hoodie_commit_time")?
+                .as_any()
+                .downcast_ref::<StringArray>()?;
+            (0..batch.num_rows())
+                .find(|&row| ids.value(row) == "b")
+                .map(|row| times.value(row).to_string())
+        })
+        .unwrap();
+    let deleted = table
+        .delete(&format!("_hoodie_commit_time = '{b_commit_time}'"))
+        .await
+        .unwrap();
+    assert_eq!(deleted.num_deletes, 1);
+    let rows = rows_by_id(&table.read(&ReadOptions::new()).await.unwrap());
+    assert_eq!(rows, vec![("a".to_string(), 99)]);
 }

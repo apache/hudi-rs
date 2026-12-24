@@ -22,9 +22,12 @@
 //! `update`, `delete`, `delete_keys`, `overwrite`, and `dynamic_partition_overwrite`. A write that
 //! changes data is one commit, and updates the metadata table (when enabled) in the same
 //! transaction. Merge-on-read tables also compact (experimental) with `compact` and
-//! `await_compaction`. Files staged with [`CreateHandle`] and [`MergeHandle`] are committed
-//! with `start_commit`, which takes a [`WriteOperationType`], `commit` and `recommit`, which
-//! take [`CommitOptions`], `rollback` and `pending_commits`. This module holds
+//! `await_compaction`. Files staged with [`CreateHandle`], [`MergeHandle`] and [`AppendHandle`]
+//! are committed with `start_commit`, which takes a [`WriteOperationType`] and starts a commit,
+//! a deltacommit on a merge-on-read table, or, for an overwrite, a replacecommit,
+//! `start_commit_with_options`, which also takes [`StartCommitOptions`] and starts a partition
+//! delete, `commit` and `recommit`, which take [`CommitOptions`], `rollback`, `pending_commits`
+//! and `has_live_heartbeat`. This module holds
 //! [`WriteResult`], [`UpsertOptions`], [`CompactionResult`], the [`TableCreateBuilder`] behind
 //! [`Table::create`](crate::table::Table::create), and the lock provider types. Every write
 //! returns a [`WriteResult`].
@@ -33,6 +36,7 @@ pub(crate) mod append;
 pub(crate) mod archival;
 mod create;
 mod file;
+pub(crate) mod heartbeat;
 mod keygen;
 pub mod lock;
 pub(crate) mod markers;
@@ -57,7 +61,6 @@ pub(crate) use keygen::{
 };
 pub use lock::{InProcessLockProvider, LockLease, LockProvider};
 pub use operation::WriteOperationType;
-pub(crate) use rewrite::ensure_writable_table_version;
 pub use rewrite::handles::{
     AppendHandle, CreateHandle, MergeHandle, WriteHandleBuilder, WriteStatus,
 };
@@ -67,7 +70,8 @@ pub(crate) use rewrite::{
     dynamic_partition_overwrite_batches, maybe_compact_inline, overwrite_batches, update_filter,
     upsert_batches,
 };
-pub use transaction::CommitOptions;
+pub(crate) use rewrite::{ensure_parquet_base_file_format, ensure_writable_table_version};
+pub use transaction::{CommitOptions, StartCommitOptions};
 
 use std::collections::HashMap;
 use std::str::FromStr;
@@ -218,32 +222,32 @@ pub(crate) fn normalize_write_batch(
     batch: &arrow_array::RecordBatch,
     version: isize,
 ) -> Result<arrow_array::RecordBatch> {
-    use arrow_schema::Field;
     let batch = strip_meta_columns(batch)?;
     let source = batch.schema();
     for (field, column) in source.fields().iter().zip(batch.columns()) {
-        if version < 9 && crate::schema::variant::contains_variant(field) {
-            return Err(CoreError::Unsupported(
-                "Variant writes require table version 9".into(),
-            ));
-        }
+        check_variant_version(field, version)?;
         variant::validate(field, column)?;
     }
-    let read_back = crate::schema::resolver::avro_json_to_arrow_schema(
-        &append::arrow_schema_to_avro_json(&source)?,
-    )?;
+    let target = normalize_write_schema(&source, version)?;
+    cast_batch_to(&batch, &std::sync::Arc::new(target))
+}
+
+/// Casts each column of `batch` whose type differs from the same column of `target`.
+pub(crate) fn cast_batch_to(
+    batch: &arrow_array::RecordBatch,
+    target: &arrow_schema::SchemaRef,
+) -> Result<arrow_array::RecordBatch> {
     let mut changed = false;
-    let mut fields = Vec::with_capacity(batch.num_columns());
     let mut columns = Vec::with_capacity(batch.num_columns());
-    for ((field, column), read_back) in source
+    for ((field, column), to) in batch
+        .schema()
         .fields()
         .iter()
         .zip(batch.columns())
-        .zip(read_back.fields())
+        .zip(target.fields())
     {
-        let target = read_back.data_type();
-        if target == field.data_type() {
-            fields.push(field.clone());
+        let to = to.data_type();
+        if to == field.data_type() {
             columns.push(column.clone());
             continue;
         }
@@ -253,34 +257,109 @@ pub(crate) fn normalize_write_batch(
             safe: false,
             ..Default::default()
         };
-        let casted =
-            arrow::compute::cast_with_options(column.as_ref(), target, &options).map_err(|e| {
-                CoreError::Schema(format!(
-                    "cannot convert column '{}' from {} to {target} for writing: {e}",
-                    field.name(),
-                    field.data_type()
-                ))
-            })?;
-        fields.push(std::sync::Arc::new(
-            Field::new(field.name(), target.clone(), field.is_nullable())
-                .with_metadata(field.metadata().clone()),
-        ));
+        let casted = arrow::compute::cast_with_options(column.as_ref(), to, &options)
+            .map_err(|e| write_cast_error(field, to, e))?;
         columns.push(casted);
     }
     if !changed {
-        return Ok(batch);
+        return Ok(batch.clone());
     }
-    let schema = std::sync::Arc::new(arrow_schema::Schema::new_with_metadata(
-        fields,
-        source.metadata().clone(),
-    ));
-    arrow_array::RecordBatch::try_new(schema, columns)
-        .map_err(|e| CoreError::Schema(format!("cannot rebuild batch for writing: {e}")))
+    arrow_array::RecordBatch::try_new_with_options(
+        target.clone(),
+        columns,
+        &arrow_array::RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+    )
+    .map_err(|e| CoreError::Schema(format!("cannot rebuild batch for writing: {e}")))
 }
 
-/// Java-style data file id used by FSUtils.createNewFileId.
-pub(crate) fn new_file_id() -> String {
+pub(crate) fn write_cast_error(
+    field: &arrow_schema::Field,
+    to: &arrow_schema::DataType,
+    detail: impl std::fmt::Display,
+) -> CoreError {
+    CoreError::Schema(format!(
+        "cannot convert column '{}' from {} to {to} for writing: {detail}",
+        field.name(),
+        field.data_type()
+    ))
+}
+
+/// The schema [`normalize_write_batch`] gives a batch of `source` without meta columns.
+pub(crate) fn normalize_write_schema(
+    source: &arrow_schema::Schema,
+    version: isize,
+) -> Result<arrow_schema::Schema> {
+    use arrow_schema::Field;
+    for field in source.fields() {
+        check_variant_version(field, version)?;
+    }
+    let read_back = crate::schema::resolver::avro_json_to_arrow_schema(
+        &append::arrow_schema_to_avro_json(source)?,
+    )?;
+    let fields: Vec<_> = source
+        .fields()
+        .iter()
+        .zip(read_back.fields())
+        .map(|(field, read_back)| {
+            if read_back.data_type() == field.data_type() {
+                field.clone()
+            } else {
+                std::sync::Arc::new(
+                    Field::new(
+                        field.name(),
+                        read_back.data_type().clone(),
+                        field.is_nullable(),
+                    )
+                    .with_metadata(field.metadata().clone()),
+                )
+            }
+        })
+        .collect();
+    Ok(arrow_schema::Schema::new_with_metadata(
+        fields,
+        source.metadata().clone(),
+    ))
+}
+
+fn check_variant_version(field: &arrow_schema::Field, version: isize) -> Result<()> {
+    if version < 9 && crate::schema::variant::contains_variant(field) {
+        return Err(CoreError::Unsupported(
+            "Variant writes require table version 9".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// A file ID for a new file group, as Java's create handles name one: a random
+/// UUID prefix (`FSUtils.createNewFileIdPfx`) with the `-0` suffix
+/// `FSUtils.createNewFileId(prefix, 0)` appends for the first file written
+/// under it. Pass it to [`WriteHandleBuilder::with_file_id`].
+///
+/// # Example
+///
+/// ```
+/// let file_id = hudi_core::write::new_file_id();
+/// assert_eq!(file_id.len(), 38);
+/// assert!(file_id.ends_with("-0"));
+/// ```
+pub fn new_file_id() -> String {
     format!("{}-0", uuid::Uuid::new_v4())
+}
+
+/// The write token of one attempt at a handle, Java
+/// `FSUtils.makeWriteToken(taskPartitionId, stageId, taskAttemptId)`:
+/// `{task_partition_id}-{stage_id}-{task_attempt_id}`. It names the handle's
+/// output file, so a retried attempt takes a new token. Pass it to
+/// [`WriteHandleBuilder::with_write_token`], with the same task partition ID
+/// passed to [`WriteHandleBuilder::with_task_partition_id`].
+///
+/// # Example
+///
+/// ```
+/// assert_eq!(hudi_core::write::make_write_token(3, 1, 12), "3-1-12");
+/// ```
+pub fn make_write_token(task_partition_id: u32, stage_id: u32, task_attempt_id: u64) -> String {
+    format!("{task_partition_id}-{stage_id}-{task_attempt_id}")
 }
 
 /// Write `{ts}.{action}.requested` then inflight markers (Java ActiveTimeline fencing).
@@ -320,38 +399,365 @@ pub(crate) async fn fence_timeline_instant_and(
     inflight_bytes: Vec<u8>,
     beside: impl Future<Output = Result<()>>,
 ) -> Result<()> {
+    store_fencing_files(
+        storage,
+        timeline_dir,
+        timestamp,
+        action,
+        requested_bytes,
+        inflight_bytes,
+        beside,
+    )
+    .await
+    .map_err(|failure| match failure.error {
+        CoreError::Storage(error @ StorageError::AlreadyExists(..)) => instant_conflict(error),
+        error => error,
+    })
+}
+
+/// Why [`store_fencing_files`] failed, and whether it had stored the
+/// requested file.
+struct FencingFailure {
+    error: CoreError,
+    requested_stored: bool,
+}
+
+async fn store_fencing_files(
+    storage: &Storage,
+    timeline_dir: &str,
+    timestamp: &str,
+    action: Action,
+    requested_bytes: Vec<u8>,
+    inflight_bytes: Vec<u8>,
+    beside: impl Future<Output = Result<()>>,
+) -> std::result::Result<(), FencingFailure> {
+    let failed = |requested_stored| {
+        move |error: CoreError| FencingFailure {
+            error,
+            requested_stored,
+        }
+    };
     let requested = Instant::from_str(&format!("{}.{}.requested", timestamp, action.as_ref()))
-        .map_err(|e| CoreError::Write(format!("invalid fencing instant: {e}")))?;
+        .map_err(|e| CoreError::Write(format!("invalid fencing instant: {e}")))
+        .map_err(failed(false))?;
     let inflight = if action == Action::Commit {
         Instant::from_str(&format!("{timestamp}.inflight"))
     } else {
         Instant::from_str(&format!("{}.{}.inflight", timestamp, action.as_ref()))
     }
-    .map_err(|e| CoreError::Write(format!("invalid fencing instant: {e}")))?;
+    .map_err(|e| CoreError::Write(format!("invalid fencing instant: {e}")))
+    .map_err(failed(false))?;
+    let requested_path = requested
+        .relative_path_with_base(timeline_dir)
+        .map_err(failed(false))?;
+    let inflight_path = inflight
+        .relative_path_with_base(timeline_dir)
+        .map_err(failed(false))?;
 
     // Create-if-absent: a second writer minting the same instant must surface
     // as a conflict here, not silently share (and later clobber) the instant.
     storage
-        .put_file_if_absent(
-            &requested.relative_path_with_base(timeline_dir)?,
-            requested_bytes,
-        )
+        .put_file_if_absent(&requested_path, requested_bytes)
         .await
-        .map_err(instant_conflict)?;
-    let inflight_path = inflight.relative_path_with_base(timeline_dir)?;
+        .map_err(|e| failed(false)(e.into()))?;
     // Both are awaited before a failure is reported, so neither put is
     // dropped in flight to land behind a later rollback.
     let (inflight, beside) = futures::join!(
         storage.put_file_if_absent(&inflight_path, inflight_bytes),
         beside
     );
-    inflight.map_err(instant_conflict)?;
-    beside
+    // A metadata table fencing file another writer stored says it holds the
+    // instant time, whatever became of the inflight put.
+    match beside {
+        Err(error) if is_fencing_file_taken(&error) => Err(failed(true)(error)),
+        beside => {
+            inflight.map_err(|e| failed(true)(e.into()))?;
+            beside.map_err(failed(true))
+        }
+    }
+}
+
+/// Whether `error` says another writer stored a fencing file first: the
+/// storage error, or the write conflict [`fence_timeline_instant`] reports it
+/// as, which is the only write conflict it returns.
+fn is_fencing_file_taken(error: &CoreError) -> bool {
+    matches!(
+        error,
+        CoreError::Storage(StorageError::AlreadyExists(..)) | CoreError::WriteConflict { .. }
+    )
+}
+
+/// Delete the requested and inflight files [`fence_timeline_instant`] stored.
+pub(crate) async fn delete_fencing_files(
+    storage: &Storage,
+    timeline_dir: &str,
+    instant: &str,
+    action: Action,
+) -> Result<()> {
+    let requested = format!("{timeline_dir}/{instant}.{}.requested", action.as_ref());
+    let inflight = if action == Action::Commit {
+        format!("{timeline_dir}/{instant}.inflight")
+    } else {
+        format!("{timeline_dir}/{instant}.{}.inflight", action.as_ref())
+    };
+    storage.delete_file(&requested).await?;
+    storage.delete_file(&inflight).await?;
+    Ok(())
+}
+
+/// What a data write needs to fence its instant besides the fencing files:
+/// the heartbeat it starts before them and the snapshot it checks the
+/// timeline against after them.
+///
+/// Together these refuse a second writer without a cross-process lock. A
+/// write that finds another write's instant pending with a live heartbeat
+/// does not roll it back (see `rollback_failed_writes`), and each write lists
+/// the timeline again once its own fencing files are stored, so of two writes
+/// that overlap, at least one sees the other and fails before it writes a data
+/// file.
+pub(crate) struct WriteFence {
+    storage: std::sync::Arc<Storage>,
+    timeline_dir: String,
+    heartbeats: std::sync::Arc<heartbeat::HeartbeatClient>,
+    heartbeat_settings: heartbeat::HeartbeatSettings,
+    scope: Option<std::sync::Weak<()>>,
+    /// Requested times of the completed commits the write plans from.
+    planned_from: std::collections::HashSet<String>,
+    /// Whether a completed `commit` is a compaction, which completes beside a
+    /// write on a merge-on-read table.
+    commit_is_compaction: bool,
+    fences_metadata_commit: bool,
+    /// For an instant of `Table::start_commit`, the pending writes its start
+    /// found failed. Those, and the open instants this handle keeps, are not
+    /// another writer, and nothing is planned yet, so only a write completed
+    /// at the start's own instant time is checked. `None` for a write verb.
+    staged_start: Option<std::collections::HashSet<String>>,
+}
+
+impl WriteFence {
+    /// The fence of a write on `table`, whose timeline was listed for the
+    /// write. `fences_metadata_commit` says whether the fencing stores the
+    /// metadata delta commit's fencing files too.
+    pub(crate) fn new(table: &crate::table::Table, fences_metadata_commit: bool) -> Result<Self> {
+        Ok(Self {
+            storage: table.file_system_view.storage.clone(),
+            timeline_dir: append::timeline_dir(table),
+            heartbeats: table.heartbeats.clone(),
+            heartbeat_settings: heartbeat::HeartbeatSettings::from_configs(&table.hudi_configs)?,
+            scope: table.current_write_scope(),
+            planned_from: table
+                .timeline
+                .completed_commits
+                .iter()
+                .map(|instant| instant.requested_time.clone())
+                .collect(),
+            commit_is_compaction: table.is_mor(),
+            fences_metadata_commit,
+            staged_start: None,
+        })
+    }
+
+    /// The fence of an instant of `Table::start_commit` on `table`, whose
+    /// start found the pending writes `failed`.
+    pub(crate) fn for_staged_commit(
+        table: &crate::table::Table,
+        failed: std::collections::HashSet<String>,
+    ) -> Result<Self> {
+        Ok(Self {
+            staged_start: Some(failed),
+            ..Self::new(table, false)?
+        })
+    }
+
+    /// Start the heartbeat of `instant`, store its fencing files as
+    /// [`fence_timeline_instant_and`] does with `beside`, release
+    /// `critical_section`, then refuse the write if the timeline shows another
+    /// writer, removing the fencing files again.
+    ///
+    /// The heartbeat goes first, as in Java's `startCommit`, so a writer that
+    /// sees the pending instant also sees its heartbeat.
+    pub(crate) async fn fence(
+        self,
+        instant: &str,
+        action: Action,
+        requested_bytes: Vec<u8>,
+        inflight_bytes: Vec<u8>,
+        critical_section: lock::LockLease,
+        beside: impl Future<Output = Result<()>>,
+    ) -> Result<()> {
+        let started = self
+            .heartbeats
+            .start(
+                self.storage.clone(),
+                instant,
+                self.heartbeat_settings,
+                self.scope.clone(),
+            )
+            .await?;
+        if let Err(failure) = store_fencing_files(
+            self.storage.as_ref(),
+            &self.timeline_dir,
+            instant,
+            action.clone(),
+            requested_bytes,
+            inflight_bytes,
+            beside,
+        )
+        .await
+        {
+            let Some(conflict) = same_instant_time_conflict(instant, &failure.error) else {
+                return Err(failure.error);
+            };
+            // The heartbeat, named by the instant time alone, is the other
+            // writer's too; only the files this write stored are its own.
+            if started {
+                self.heartbeats.release(instant);
+            }
+            if failure.requested_stored
+                && let Err(error) =
+                    delete_fencing_files(self.storage.as_ref(), &self.timeline_dir, instant, action)
+                        .await
+            {
+                log::warn!(
+                    "removing the fencing files of refused instant {instant} failed: {error}"
+                );
+            }
+            return Err(conflict);
+        }
+        drop(critical_section);
+        self.refuse_other_writer(instant, action, started).await
+    }
+
+    /// Refuse the write of `instant`, whose fencing files are stored, if the
+    /// timeline shows another writer, removing those fencing files again.
+    /// `started` says whether the write started the instant's heartbeat; it
+    /// is left to the other writer when that writer holds the same instant
+    /// time.
+    pub(crate) async fn refuse_other_writer(
+        &self,
+        instant: &str,
+        action: Action,
+        started: bool,
+    ) -> Result<()> {
+        let Some(conflict) = self.find_other_writer(instant, &action).await? else {
+            return Ok(());
+        };
+        if conflict.same_instant_time && started {
+            self.heartbeats.release(instant);
+        }
+        if let Err(error) = self.unfence(instant, action).await {
+            log::warn!("removing the fencing files of refused instant {instant} failed: {error}");
+        }
+        Err(CoreError::instant_lost(format!(
+            "instant {instant} was not committed because {}; the table takes one writer at a \
+             time",
+            conflict.description
+        )))
+    }
+
+    /// Another writer's instant on the timeline as listed now: a pending data
+    /// write, which started while this one did, or a completed data write the
+    /// plan did not see. A compaction is a table service, not a writer. An
+    /// instant of another action at this write's own instant time is another
+    /// writer's too.
+    async fn find_other_writer(
+        &self,
+        instant: &str,
+        action: &Action,
+    ) -> Result<Option<OtherWriter>> {
+        let listing = rollback::list_timeline(self.storage.as_ref(), &self.timeline_dir).await?;
+        let is_write = |action: &str| matches!(action, "commit" | "deltacommit" | "replacecommit");
+        let not_a_writer = |timestamp: &str| {
+            self.staged_start.as_ref().is_some_and(|failed| {
+                failed.contains(timestamp) || self.heartbeats.runs_unscoped(timestamp)
+            })
+        };
+        // The timeline groups fencing files by instant time, so another
+        // action's files at this instant time are told apart by name. Any
+        // other action at this instant time collides with this write.
+        let other_action_at_instant_time = |pending: &rollback::PendingInstant| {
+            pending.fencing_files.iter().find_map(|name| {
+                let found = match rollback::action_from_fencing_name(name, instant) {
+                    found if found.is_empty() => "commit".to_string(),
+                    found => found,
+                };
+                (found != action.as_ref()).then_some(found)
+            })
+        };
+        // Whatever conflict is reported, another instant at this instant time
+        // holds the heartbeat too.
+        let same_instant_time = listing.pending.iter().any(|pending| {
+            pending.timestamp == instant && other_action_at_instant_time(pending).is_some()
+        }) || listing
+            .completed
+            .iter()
+            .any(|(timestamp, _)| timestamp == instant);
+        let conflict = |description: String| {
+            Ok(Some(OtherWriter {
+                description,
+                same_instant_time,
+            }))
+        };
+        for pending in &listing.pending {
+            if pending.timestamp != instant {
+                if is_write(&pending.action) && !not_a_writer(&pending.timestamp) {
+                    return conflict(format!(
+                        "{} {} of another writer is pending",
+                        pending.action, pending.timestamp
+                    ));
+                }
+            } else if let Some(other) = other_action_at_instant_time(pending) {
+                return conflict(format!(
+                    "{other} {instant} of another writer is pending at the same instant time"
+                ));
+            }
+        }
+        match listing.completed.iter().find(|(timestamp, action)| {
+            timestamp == instant
+                || (self.staged_start.is_none()
+                    && is_write(action)
+                    && !(self.commit_is_compaction && action == "commit")
+                    && !self.planned_from.contains(timestamp))
+        }) {
+            Some((timestamp, action)) => conflict(format!(
+                "{action} {timestamp} of another writer completed after this write listed the \
+                 timeline"
+            )),
+            None => Ok(None),
+        }
+    }
+
+    async fn unfence(&self, instant: &str, action: Action) -> Result<()> {
+        if self.fences_metadata_commit {
+            metadata::abort_metadata_commit(self.storage.as_ref(), instant).await?;
+        }
+        delete_fencing_files(self.storage.as_ref(), &self.timeline_dir, instant, action).await
+    }
+}
+
+/// The refusal of a write that lost a fencing file of `instant` to another
+/// writer that minted the same instant time, as two processes can, or `None`
+/// when `error` is not that.
+pub(crate) fn same_instant_time_conflict(instant: &str, error: &CoreError) -> Option<CoreError> {
+    is_fencing_file_taken(error).then(|| {
+        CoreError::instant_lost(format!(
+            "instant {instant} was not committed because another writer started an instant \
+             at the same time ({error}); the table takes one writer at a time"
+        ))
+    })
+}
+
+/// Another writer [`WriteFence::find_other_writer`] found.
+struct OtherWriter {
+    description: String,
+    /// Whether the timeline holds another instant at this write's instant
+    /// time, which then holds its heartbeat too.
+    same_instant_time: bool,
 }
 
 fn instant_conflict(error: StorageError) -> CoreError {
     match error {
-        StorageError::AlreadyExists(path, _) => CoreError::WriteConflict(format!(
+        StorageError::AlreadyExists(path, _) => CoreError::instant_lost(format!(
             "'{path}' already exists: another writer started the same instant or a failed write left it"
         )),
         error => error.into(),
@@ -515,7 +921,7 @@ pub(crate) async fn post_complete_bookkeeping(
     archival::archive_timeline_if_needed(
         storage,
         &crate::write::append::timeline_dir(table),
-        &crate::timeline::loader::lsm_history_dir(&table.hudi_configs),
+        &crate::timeline::lsm_tree::history_dir(&table.hudi_configs),
         min_keep,
         max_keep,
     )
@@ -940,12 +1346,23 @@ pub(crate) async fn update_metadata_table(
             if !metadata::is_column_stats_enabled(table) || updates.column_stats.is_empty() {
                 return Ok((HashMap::new(), None));
             }
+            // Readers order metadata table logs by requested instant. An
+            // instant requested earlier and pending in the listing these stats
+            // are computed from may complete later with its records read before
+            // these, so these widen the records before them instead.
+            let tight = !table
+                .timeline
+                .listed
+                .pending_writes
+                .iter()
+                .any(|pending| pending.as_str() < instant);
             metadata::update_column_stats_partitions(
                 table,
                 instant,
                 &updates.column_stats,
                 schema,
                 &updates.replaced_paths,
+                tight,
                 codec,
             )
             .await
@@ -987,7 +1404,7 @@ pub(crate) async fn update_metadata_table(
 /// The second half of [`complete_write`], after [`update_metadata_table`]:
 /// the index definitions, then under the lock the metadata delta commit, the
 /// completed data instant and post-commit bookkeeping, then a reload of this
-/// handle's timeline. `staged_stats` are a staged commit's, checked under the
+/// handle's timeline. `staged` is a staged commit's, checked under the
 /// lock before anything completes; its markers are direct.
 pub(crate) async fn complete_updated_write(
     table: &mut crate::table::Table,
@@ -996,7 +1413,7 @@ pub(crate) async fn complete_updated_write(
     commit_bytes: Vec<u8>,
     updated: UpdatedMetadataTable,
     written_paths: &[String],
-    staged_stats: Option<&[crate::metadata::commit::HoodieWriteStat]>,
+    staged: Option<transaction::StagedCommit<'_>>,
 ) -> Result<CompletedWrite> {
     let storage = table.file_system_view.storage.clone();
     let UpdatedMetadataTable {
@@ -1014,10 +1431,13 @@ pub(crate) async fn complete_updated_write(
         }
         return Err(error);
     }
+    // A write whose heartbeat expired may be rolled back by another writer
+    // already, so it must not complete.
+    table.heartbeats.ensure_not_expired(instant)?;
     let lock = lock::lock_provider_for(table);
     let critical_section = lock.lock().await?;
-    if let Some(stats) = staged_stats {
-        transaction::ensure_committable(table, instant, stats).await?;
+    if let Some(staged) = staged {
+        transaction::ensure_committable(table, instant, staged).await?;
     }
     let timezone = metadata::timeline_timezone(&table.hudi_configs);
     let metadata_commit = async {
@@ -1041,6 +1461,7 @@ pub(crate) async fn complete_updated_write(
     } else {
         None
     };
+    transaction::ensure_not_rolled_back(table, instant, &action, written_paths).await?;
     let completed = Instant::new_completed(instant.to_string(), action, completion.clone())?;
     let commit_relative_path = completed.relative_path_with_base(&append::timeline_dir(table))?;
     let commit_bytes = bytes::Bytes::from(commit_bytes);
@@ -1070,7 +1491,10 @@ pub(crate) async fn complete_updated_write(
     let listed_at_start = !(completed.action == Action::Commit && table.is_mor())
         && table.completed_writes_before_listing == Some(completed_before);
     // Bookkeeping retries on the next write. The write's markers, which
-    // nothing below reads, are deleted meanwhile.
+    // nothing below reads, are deleted meanwhile, and so is the heartbeat: it
+    // goes once the commit is durable, so a writer that finds it gone and
+    // lists the timeline after that finds the instant completed.
+    let heartbeats = table.heartbeats.clone();
     let bookkeeping = async {
         if let Err(error) =
             post_complete_bookkeeping(table, storage.as_ref(), listed_at_start).await
@@ -1090,13 +1514,13 @@ pub(crate) async fn complete_updated_write(
         let _ = table.timeline.reload_completed_commits().await;
     };
     let delete_markers = async {
-        if staged_stats.is_some() {
+        if staged.is_some() {
             markers::delete_marker_dir(storage.as_ref(), instant).await;
         } else {
             markers::delete_written_markers(storage.as_ref(), instant).await;
         }
     };
-    futures::join!(delete_markers, bookkeeping);
+    futures::join!(delete_markers, heartbeats.stop(instant), bookkeeping);
     table.clear_read_caches();
     Ok(CompletedWrite {
         completion_time: completion,
@@ -1143,6 +1567,7 @@ pub(crate) struct CompletedWrite {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::WriteConflictReason;
 
     #[test]
     fn test_delete_record_list_matches_generic_avro_encoding() -> Result<()> {
@@ -1167,6 +1592,137 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    /// The post-fence check of a write at `T`: an instant of another action
+    /// at `T`, a compaction included, and any instant completed at `T` are
+    /// another writer's. With one at `T`, the heartbeat is shared whichever
+    /// conflict is reported, as when an earlier pending write is reported.
+    #[tokio::test]
+    async fn test_find_other_writer_at_the_same_instant_time() {
+        use crate::config::table::TableTypeValue::{CopyOnWrite, MergeOnRead};
+        const T: &str = "20260101000000500";
+        const EARLIER: &str = "20260101000000100";
+        let earlier = [
+            "20260101000000100.commit.requested",
+            "20260101000000100.inflight",
+        ];
+        let cases: [(&[&str], _, Option<&str>, bool); 6] = [
+            (&[], CopyOnWrite, None, false),
+            (&earlier, CopyOnWrite, Some(EARLIER), false),
+            (
+                &[
+                    earlier[0],
+                    earlier[1],
+                    "20260101000000500.replacecommit.requested",
+                ],
+                CopyOnWrite,
+                Some(EARLIER),
+                true,
+            ),
+            (
+                &["20260101000000500.replacecommit.requested"],
+                CopyOnWrite,
+                Some("replacecommit"),
+                true,
+            ),
+            (
+                &["20260101000000500.compaction.requested"],
+                MergeOnRead,
+                Some("compaction"),
+                true,
+            ),
+            (
+                &["20260101000000500_20260101000000600.commit"],
+                MergeOnRead,
+                Some("completed"),
+                true,
+            ),
+        ];
+        for (others, table_type, conflict, same_instant_time) in cases {
+            let case = format!("{others:?} on {table_type:?}");
+            let dir = tempfile::tempdir().unwrap();
+            let table = crate::table::Table::create(dir.path().to_str().unwrap())
+                .with_table_name("t")
+                .with_table_type(table_type.clone())
+                .with_record_key_fields(["id"])
+                .with_metadata_table_enabled(false)
+                .create()
+                .await
+                .unwrap();
+            let action = if table_type == MergeOnRead {
+                Action::DeltaCommit
+            } else {
+                Action::Commit
+            };
+            let fence = WriteFence::new(&table, false).unwrap();
+            let own = match action {
+                Action::Commit => [format!("{T}.commit.requested"), format!("{T}.inflight")],
+                _ => [
+                    format!("{T}.deltacommit.requested"),
+                    format!("{T}.deltacommit.inflight"),
+                ],
+            };
+            let timeline = dir.path().join(".hoodie/timeline");
+            for name in own.iter().map(String::as_str).chain(others.iter().copied()) {
+                std::fs::write(timeline.join(name), b"").unwrap();
+            }
+            let found = fence.find_other_writer(T, &action).await.unwrap();
+            match conflict {
+                None => assert!(found.is_none(), "{case}"),
+                Some(expected) => {
+                    let found = found.unwrap_or_else(|| panic!("{case}: no conflict found"));
+                    assert!(
+                        found.description.contains(expected),
+                        "{case}: {}",
+                        found.description
+                    );
+                    assert_eq!(found.same_instant_time, same_instant_time, "{case}");
+                }
+            }
+        }
+    }
+
+    /// A metadata table fencing file another writer stored first is reported,
+    /// so the write knows it lost its instant time, even when its inflight put
+    /// failed too.
+    #[tokio::test]
+    async fn test_store_fencing_files_reports_a_lost_metadata_fencing_file() {
+        use crate::storage::error::StorageError;
+        use crate::storage::fault::{FaultyPutStore, PutFault};
+        let dir = tempfile::tempdir().unwrap();
+        let base_url = url::Url::from_directory_path(dir.path()).unwrap();
+        let local = Storage::new_with_base_url(base_url.clone()).unwrap();
+        let store = FaultyPutStore::new(local.object_store.clone(), PutFault::NotLanded, |path| {
+            path.as_ref().ends_with(".inflight")
+        });
+        let storage = Storage::new_with_object_store(base_url, store, local.hudi_configs.clone());
+        let failure = store_fencing_files(
+            &storage,
+            ".hoodie/timeline",
+            "20260101000000000",
+            Action::Commit,
+            Vec::new(),
+            Vec::new(),
+            async {
+                Err(CoreError::Storage(StorageError::AlreadyExists(
+                    "metadata requested file".to_string(),
+                    "stored by another writer".into(),
+                )))
+            },
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(
+            matches!(
+                failure.error,
+                CoreError::Storage(StorageError::AlreadyExists(..))
+            ),
+            "{}",
+            failure.error
+        );
+        assert!(failure.requested_stored);
     }
 
     /// Two writers fencing the same instant: the second must get a conflict,
@@ -1199,7 +1755,8 @@ mod tests {
         .await
         .unwrap_err();
         assert!(
-            err.to_string().contains("already exists"),
+            matches!(&err, CoreError::WriteConflict { reason: WriteConflictReason::InstantLost, message }
+                if message.contains("already exists")),
             "expected instant conflict, got: {err}"
         );
     }
@@ -1208,7 +1765,8 @@ mod tests {
     fn test_instant_conflict_keeps_other_storage_errors() {
         let err = instant_conflict(StorageError::AlreadyExists("p".to_string(), "e".into()));
         assert!(
-            matches!(&err, CoreError::WriteConflict(m) if m.starts_with("'p' already exists")),
+            matches!(&err, CoreError::WriteConflict { reason: WriteConflictReason::InstantLost, message }
+                if message.starts_with("'p' already exists")),
             "{err:?}"
         );
         let err = instant_conflict(StorageError::InvalidPath("p".to_string()));

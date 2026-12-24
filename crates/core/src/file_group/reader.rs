@@ -480,7 +480,7 @@ impl FileGroupReader {
 
     /// Returns the base-file reader for a path, reusing the cached reader when
     /// the path resolves to the same format selected at construction time.
-    fn reader_for_path(&self, relative_path: &str) -> Result<Arc<dyn BaseFileReader>> {
+    pub(crate) fn reader_for_path(&self, relative_path: &str) -> Result<Arc<dyn BaseFileReader>> {
         let format =
             BaseFileFormatValue::resolve_from_configs(&self.hudi_configs, Some(relative_path))?;
 
@@ -1152,6 +1152,16 @@ impl FileGroupReader {
     /// not split the result; it reaches the merge as it does for
     /// [`Self::read_file_slice_from_paths_stream`], so the rows come back in
     /// the order that read emits them.
+    ///
+    /// An empty `base_file_path` merges the log files alone. With file group
+    /// reader version 2 (the default), a reader without the table's schema
+    /// takes it from the newest log block. Not every read checks that the commit of
+    /// each log block completed. From table version 8, passing a file slice's
+    /// log files leaves out those of a commit that never completed. Below
+    /// version 8 the check is per block and needs the timeline, so it also
+    /// needs a reader from the table, and a read that file group reader version 2
+    /// serves, which a metadata table read or one of a table that drops its
+    /// partition fields is not.
     pub async fn read_file_slice_from_paths<I, S>(
         &self,
         base_file_path: &str,

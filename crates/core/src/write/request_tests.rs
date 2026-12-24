@@ -103,6 +103,7 @@ fn target(path: &str) -> &'static str {
         "timeline" if in_hoodie.contains("/history") => "timeline history",
         "timeline" => "timeline",
         ".temp" => "markers",
+        ".heartbeat" => "heartbeat",
         "hoodie.properties" => "hoodie.properties",
         ".index_defs" => "index definitions",
         ".schema" => "schema history",
@@ -280,11 +281,20 @@ async fn requests_on<T>(
     let start = tokio::time::Instant::now().into_std();
     let out = commit(&mut table).await;
     tokio::time::resume();
+    // Paused, the clock jumps to the heartbeat refresher's next tick whenever
+    // the write waits on something other than a timer, such as a CPU permit
+    // another test holds, so only the heartbeat's first put is counted.
+    let mut heartbeats = std::collections::HashSet::new();
     let requests = recording
         .log
         .all_requests()
         .into_iter()
         .filter(|request| request.start >= start)
+        .filter(|request| {
+            request.kind != RequestKind::Put
+                || target(&request.path) != "heartbeat"
+                || heartbeats.insert(request.path.clone())
+        })
         .collect();
     (out, requests)
 }
@@ -346,6 +356,7 @@ async fn test_merge_on_read_upsert_requests() {
     assert_eq!(
         profile(&requests),
         expected(&[
+            ("DELETE heartbeat", 1),
             ("DELETE markers", 2),
             ("GET index definitions", 1),
             ("GET metadata .hoodie", 1),
@@ -356,8 +367,9 @@ async fn test_merge_on_read_upsert_requests() {
             ("LIST metadata record_index", 1),
             ("LIST metadata timeline", 1),
             ("LIST schema history", 1),
-            ("LIST timeline", 2),
+            ("LIST timeline", 4),
             ("PUT data file", 2),
+            ("PUT heartbeat", 1),
             ("PUT markers", 2),
             ("PUT metadata column_stats", 2),
             ("PUT metadata files", 1),
@@ -367,7 +379,7 @@ async fn test_merge_on_read_upsert_requests() {
         ]),
         "{report}"
     );
-    assert_eq!(serial_round_trips(&requests), 9, "{report}");
+    assert_eq!(serial_round_trips(&requests), 12, "{report}");
     // Each shard holds a base file and two or three logs. With a lookup
     // concurrency of one per core, every shard reads all its logs at once.
     assert_eq!(record_index_shard_round_trips(&requests), 2, "{report}");
@@ -380,6 +392,7 @@ async fn test_merge_on_read_delete_requests() {
     assert_eq!(
         profile(&requests),
         expected(&[
+            ("DELETE heartbeat", 1),
             ("DELETE markers", 2),
             ("GET metadata .hoodie", 1),
             ("GET metadata files", 4),
@@ -389,8 +402,9 @@ async fn test_merge_on_read_delete_requests() {
             ("LIST metadata record_index", 1),
             ("LIST metadata timeline", 1),
             ("LIST schema history", 1),
-            ("LIST timeline", 2),
+            ("LIST timeline", 4),
             ("PUT data file", 1),
+            ("PUT heartbeat", 1),
             ("PUT markers", 2),
             ("PUT metadata files", 1),
             ("PUT metadata record_index", 10),
@@ -399,7 +413,7 @@ async fn test_merge_on_read_delete_requests() {
         ]),
         "{report}"
     );
-    assert_eq!(serial_round_trips(&requests), 11, "{report}");
+    assert_eq!(serial_round_trips(&requests), 14, "{report}");
 }
 
 #[tokio::test]
@@ -409,6 +423,7 @@ async fn test_copy_on_write_upsert_requests() {
     assert_eq!(
         profile(&requests),
         expected(&[
+            ("DELETE heartbeat", 1),
             ("DELETE markers", 2),
             ("GET data file", 3),
             ("GET index definitions", 1),
@@ -420,8 +435,9 @@ async fn test_copy_on_write_upsert_requests() {
             ("LIST metadata record_index", 1),
             ("LIST metadata timeline", 1),
             ("LIST schema history", 1),
-            ("LIST timeline", 2),
+            ("LIST timeline", 4),
             ("PUT data file", 1),
+            ("PUT heartbeat", 1),
             ("PUT markers", 2),
             ("PUT metadata column_stats", 2),
             ("PUT metadata files", 1),
@@ -431,7 +447,7 @@ async fn test_copy_on_write_upsert_requests() {
         ]),
         "{report}"
     );
-    assert_eq!(serial_round_trips(&requests), 12, "{report}");
+    assert_eq!(serial_round_trips(&requests), 15, "{report}");
 }
 
 #[tokio::test]
@@ -441,6 +457,7 @@ async fn test_copy_on_write_delete_requests() {
     assert_eq!(
         profile(&requests),
         expected(&[
+            ("DELETE heartbeat", 1),
             ("DELETE markers", 2),
             ("GET data file", 3),
             ("GET index definitions", 1),
@@ -452,8 +469,9 @@ async fn test_copy_on_write_delete_requests() {
             ("LIST metadata record_index", 1),
             ("LIST metadata timeline", 1),
             ("LIST schema history", 1),
-            ("LIST timeline", 2),
+            ("LIST timeline", 4),
             ("PUT data file", 1),
+            ("PUT heartbeat", 1),
             ("PUT markers", 2),
             ("PUT metadata column_stats", 2),
             ("PUT metadata files", 1),
@@ -463,7 +481,28 @@ async fn test_copy_on_write_delete_requests() {
         ]),
         "{report}"
     );
-    assert_eq!(serial_round_trips(&requests), 12, "{report}");
+    assert_eq!(serial_round_trips(&requests), 15, "{report}");
+}
+
+/// A delete of no keys returns before it touches storage: it neither rolls
+/// back failed writes nor requests an instant.
+async fn assert_empty_delete_makes_no_requests(table_type: TableTypeValue) {
+    let (result, requests) = requests_of(table_type, async |table| {
+        table.delete_keys([]).await.unwrap().num_deletes
+    })
+    .await;
+    assert_eq!(result, 0);
+    assert_eq!(profile(&requests), expected(&[]), "{requests:?}");
+}
+
+#[tokio::test]
+async fn test_merge_on_read_empty_delete_requests() {
+    assert_empty_delete_makes_no_requests(TableTypeValue::MergeOnRead).await;
+}
+
+#[tokio::test]
+async fn test_copy_on_write_empty_delete_requests() {
+    assert_empty_delete_makes_no_requests(TableTypeValue::CopyOnWrite).await;
 }
 
 /// A delete that reaches two file groups puts their delete logs together.
@@ -489,8 +528,10 @@ async fn test_merge_on_read_delete_puts_file_group_logs_together() {
     assert_eq!(serial_round_trips(&delete_logs), 1, "{delete_logs:?}");
 }
 
-/// A write that finds a failed write rolls it back and then lists the
-/// timeline again, since the listing it searched no longer holds.
+/// A write that finds a failed write lists the timeline again after it reads
+/// the failed write's heartbeat, since a write that completed meanwhile has
+/// deleted its heartbeat, and again once it has rolled the failed write back,
+/// since the listing it searched no longer holds.
 #[tokio::test]
 async fn test_write_after_failed_write_lists_the_timeline_again() {
     let timeline_lists = |requests: &[Request]| {
@@ -525,7 +566,7 @@ async fn test_write_after_failed_write_lists_the_timeline_again() {
             .any(|r| r.kind == RequestKind::Delete && r.path.contains(&failed)),
         "{after_failure:?}"
     );
-    assert_eq!(timeline_lists(&after_failure), timeline_lists(&clean) + 1);
+    assert_eq!(timeline_lists(&after_failure), timeline_lists(&clean) + 2);
 }
 
 /// After its commit a write lists the data timeline once, to reload its
@@ -794,6 +835,7 @@ async fn test_partitioned_append_requests() {
     assert_eq!(
         profile(&requests),
         expected(&[
+            ("DELETE heartbeat", 1),
             ("DELETE markers", 2),
             ("GET index definitions", 1),
             ("GET metadata .hoodie", 1),
@@ -806,8 +848,9 @@ async fn test_partitioned_append_requests() {
             ("LIST metadata record_index", 1),
             ("LIST metadata timeline", 1),
             ("LIST schema history", 1),
-            ("LIST timeline", 2),
+            ("LIST timeline", 4),
             ("PUT data file", 1),
+            ("PUT heartbeat", 1),
             ("PUT markers", 2),
             ("PUT metadata column_stats", 2),
             ("PUT metadata files", 1),
@@ -818,7 +861,7 @@ async fn test_partitioned_append_requests() {
         ]),
         "{report}"
     );
-    assert_eq!(serial_round_trips(&requests), 16, "{report}");
+    assert_eq!(serial_round_trips(&requests), 19, "{report}");
 }
 
 async fn partitioned_upsert(table: &mut Table) {
@@ -859,6 +902,7 @@ async fn test_partitioned_merge_on_read_upsert_requests() {
     assert_eq!(
         profile(&requests),
         expected(&[
+            ("DELETE heartbeat", 1),
             ("DELETE markers", 2),
             ("GET index definitions", 1),
             ("GET metadata .hoodie", 1),
@@ -872,8 +916,9 @@ async fn test_partitioned_merge_on_read_upsert_requests() {
             ("LIST metadata record_index", 1),
             ("LIST metadata timeline", 1),
             ("LIST schema history", 1),
-            ("LIST timeline", 2),
+            ("LIST timeline", 4),
             ("PUT data file", 4),
+            ("PUT heartbeat", 1),
             ("PUT markers", 2),
             ("PUT metadata column_stats", 2),
             ("PUT metadata files", 1),
@@ -884,7 +929,7 @@ async fn test_partitioned_merge_on_read_upsert_requests() {
         ]),
         "{report}"
     );
-    assert_eq!(serial_round_trips(&requests), 17, "{report}");
+    assert_eq!(serial_round_trips(&requests), 20, "{report}");
 }
 
 /// The copy-on-write counterpart of
@@ -905,6 +950,7 @@ async fn test_partitioned_copy_on_write_upsert_requests() {
     assert_eq!(
         profile(&requests),
         expected(&[
+            ("DELETE heartbeat", 1),
             ("DELETE markers", 2),
             ("GET data file", 6),
             ("GET index definitions", 1),
@@ -918,8 +964,9 @@ async fn test_partitioned_copy_on_write_upsert_requests() {
             ("LIST metadata record_index", 1),
             ("LIST metadata timeline", 1),
             ("LIST schema history", 1),
-            ("LIST timeline", 2),
+            ("LIST timeline", 4),
             ("PUT data file", 2),
+            ("PUT heartbeat", 1),
             ("PUT markers", 2),
             ("PUT metadata column_stats", 2),
             ("PUT metadata files", 1),
@@ -930,5 +977,5 @@ async fn test_partitioned_copy_on_write_upsert_requests() {
         ]),
         "{report}"
     );
-    assert_eq!(serial_round_trips(&requests), 15, "{report}");
+    assert_eq!(serial_round_trips(&requests), 18, "{report}");
 }
