@@ -55,7 +55,7 @@ parquet = { version = "59.2.0", features = ["async", "object_store", "variant_ex
 # avro
 # Decodes raw Avro records (log blocks, HFile values), never container files,
 # so arrow-avro's container codecs are left off.
-arrow-avro = { version = "59.2.0", default-features = false }
+arrow-avro = { version = "60.2.0", default-features = false }
 apache-avro = { version = "0.21", features = ["derive"] }
 apache-avro-derive = { version = "0.21" }
 
