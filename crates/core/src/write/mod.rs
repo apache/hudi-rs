@@ -984,11 +984,19 @@ pub(crate) async fn update_metadata_table(
     })
 }
 
+/// A staged commit's part in [`complete_updated_write`].
+pub(crate) struct StagedCommit<'a> {
+    /// Checked under the lock before anything completes.
+    pub(crate) stats: &'a [crate::metadata::commit::HoodieWriteStat],
+    /// The files its reconciliation listed in the instant's marker dir,
+    /// deleted once the instant completes.
+    pub(crate) marker_files: Vec<String>,
+}
+
 /// The second half of [`complete_write`], after [`update_metadata_table`]:
 /// the index definitions, then under the lock the metadata delta commit, the
 /// completed data instant and post-commit bookkeeping, then a reload of this
-/// handle's timeline. `staged_stats` are a staged commit's, checked under the
-/// lock before anything completes; its markers are direct.
+/// handle's timeline. `staged` is a staged commit's.
 pub(crate) async fn complete_updated_write(
     table: &mut crate::table::Table,
     instant: &str,
@@ -996,7 +1004,7 @@ pub(crate) async fn complete_updated_write(
     commit_bytes: Vec<u8>,
     updated: UpdatedMetadataTable,
     written_paths: &[String],
-    staged_stats: Option<&[crate::metadata::commit::HoodieWriteStat]>,
+    staged: Option<StagedCommit<'_>>,
 ) -> Result<CompletedWrite> {
     let storage = table.file_system_view.storage.clone();
     let UpdatedMetadataTable {
@@ -1016,9 +1024,16 @@ pub(crate) async fn complete_updated_write(
     }
     let lock = lock::lock_provider_for(table);
     let critical_section = lock.lock().await?;
-    if let Some(stats) = staged_stats {
-        transaction::ensure_committable(table, instant, stats).await?;
-    }
+    let marker_files = match staged {
+        Some(StagedCommit {
+            stats,
+            marker_files,
+        }) => {
+            transaction::ensure_committable(table, instant, stats).await?;
+            Some(marker_files)
+        }
+        None => None,
+    };
     let timezone = metadata::timeline_timezone(&table.hudi_configs);
     let metadata_commit = async {
         if fences_metadata_commit || fenced_with_instant {
@@ -1090,8 +1105,8 @@ pub(crate) async fn complete_updated_write(
         let _ = table.timeline.reload_completed_commits().await;
     };
     let delete_markers = async {
-        if staged_stats.is_some() {
-            markers::delete_marker_dir(storage.as_ref(), instant).await;
+        if let Some(marker_files) = marker_files {
+            markers::delete_markers(storage.as_ref(), instant, marker_files).await;
         } else {
             markers::delete_written_markers(storage.as_ref(), instant).await;
         }

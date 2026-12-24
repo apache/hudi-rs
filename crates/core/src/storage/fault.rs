@@ -308,6 +308,70 @@ impl ObjectStore for GetFails {
     }
 }
 
+/// Ends every recursive LIST with NotFound after its first object, as a
+/// listing does when another writer deletes the prefix while it pages.
+#[derive(Debug)]
+pub(crate) struct ListNotFoundAfterFirst(pub(crate) Arc<dyn ObjectStore>);
+
+impl std::fmt::Display for ListNotFoundAfterFirst {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ListNotFoundAfterFirst({})", self.0)
+    }
+}
+
+#[async_trait]
+impl ObjectStore for ListNotFoundAfterFirst {
+    async fn put_opts(
+        &self,
+        location: &Path,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> Result<PutResult> {
+        self.0.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &Path,
+        opts: PutMultipartOptions,
+    ) -> Result<Box<dyn MultipartUpload>> {
+        self.0.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
+        self.0.get_opts(location, options).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, Result<Path>>,
+    ) -> BoxStream<'static, Result<Path>> {
+        self.0.delete_stream(locations)
+    }
+
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
+        let path = prefix.map(Path::to_string).unwrap_or_default();
+        self.0
+            .list(prefix)
+            .take(1)
+            .chain(futures::stream::once(async move {
+                Err(object_store::Error::NotFound {
+                    path,
+                    source: "listed prefix deleted".into(),
+                })
+            }))
+            .boxed()
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
+        self.0.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> Result<()> {
+        self.0.copy_opts(from, to, options).await
+    }
+}
+
 /// Once armed, truncates a local file right after the next ranged read of it
 /// has opened, so the read's body runs out before the range it asked for.
 #[derive(Debug)]
@@ -535,13 +599,20 @@ impl BeforeRequestStore {
         self.task.lock().unwrap().is_some()
     }
 
-    async fn run_task_before(&self, list: bool, path: &Path) {
-        let task = if list == self.on_list && (self.matches)(path) {
+    fn take_task(
+        &self,
+        list: bool,
+        path: &Path,
+    ) -> Option<futures::future::BoxFuture<'static, ()>> {
+        if list == self.on_list && (self.matches)(path) {
             self.task.lock().unwrap().take()
         } else {
             None
-        };
-        if let Some(task) = task {
+        }
+    }
+
+    async fn run_task_before(&self, list: bool, path: &Path) {
+        if let Some(task) = self.take_task(list, path) {
             task.await;
         }
     }
@@ -591,7 +662,14 @@ impl ObjectStore for BeforeRequestStore {
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
-        self.inner.list(prefix)
+        let Some(task) = prefix.and_then(|prefix| self.take_task(true, prefix)) else {
+            return self.inner.list(prefix);
+        };
+        let inner = self.inner.clone();
+        let prefix = prefix.cloned();
+        futures::stream::once(task)
+            .flat_map(move |()| inner.list(prefix.as_ref()))
+            .boxed()
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {

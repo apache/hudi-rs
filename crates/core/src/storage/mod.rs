@@ -844,6 +844,38 @@ impl Storage {
         }
     }
 
+    /// Delete files at paths relative to the table base path, as the store's
+    /// bulk delete where it has one (S3, Azure), in one stream.
+    ///
+    /// Every path is attempted whatever another one does, and a missing object
+    /// counts as deleted. Returns the first failure.
+    pub(crate) async fn delete_files(&self, relative_paths: Vec<String>) -> Result<()> {
+        let mut first_error = None;
+        let mut locations = Vec::with_capacity(relative_paths.len());
+        for relative_path in &relative_paths {
+            match self.relative_obj_path(relative_path) {
+                Ok(location) => locations.push(Ok(location)),
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        if !locations.is_empty() {
+            let mut deleted = self
+                .object_store
+                .delete_stream(futures::stream::iter(locations).boxed());
+            while let Some(result) = deleted.next().await {
+                match result {
+                    Ok(_) | Err(object_store::Error::NotFound { .. }) => {}
+                    Err(error) => {
+                        first_error.get_or_insert(error.into());
+                    }
+                }
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
     /// Return true if an object exists at the relative path.
     pub async fn exists(&self, relative_path: &str) -> Result<bool> {
         let obj_path = self.relative_obj_path(relative_path)?;

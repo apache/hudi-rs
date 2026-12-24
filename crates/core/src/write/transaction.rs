@@ -264,14 +264,24 @@ pub(crate) async fn commit(
         drop(locked);
         fenced
     };
-    reconcile_against_markers(storage.as_ref(), instant, &paths, parallelism).await?;
     let partitions: BTreeSet<&str> = stats
         .iter()
         .filter_map(|stat| stat.partition_path.as_deref())
         .collect();
-    for partition in partitions {
-        ensure_partition_metadata(storage.as_ref(), partition, instant).await?;
-    }
+    let ensured: Vec<_> = partitions
+        .into_iter()
+        .map(|partition| ensure_partition_metadata(storage.as_ref(), partition, instant))
+        .collect();
+    // Independent: the partitions are those of the files the commit keeps.
+    // Both run to the end, and reconciliation's error is reported first.
+    let (reconciled, ensured) = futures::join!(
+        reconcile_against_markers(storage.as_ref(), instant, &paths, parallelism),
+        futures::stream::iter(ensured)
+            .buffer_unordered(parallelism)
+            .try_collect::<Vec<()>>(),
+    );
+    let marker_files = reconciled?;
+    ensured?;
     let files = stats
         .iter()
         .zip(&paths)
@@ -303,7 +313,10 @@ pub(crate) async fn commit(
         bytes,
         updated,
         &[],
-        Some(&stats),
+        Some(super::StagedCommit {
+            stats: &stats,
+            marker_files,
+        }),
     )
     .await?;
     Ok(WriteResult {
@@ -417,7 +430,13 @@ async fn ensure_no_conflict(
             .insert(stat.file_id.as_deref().unwrap_or_default());
     }
     let (latest, existing, replaced) = futures::try_join!(
-        latest_completed_base_files(storage, timeline, stats, &listed),
+        latest_completed_base_files(
+            storage,
+            timeline,
+            stats,
+            &listed,
+            write_task_parallelism(table)
+        ),
         committed_file_ids(table, timeline, &created),
         replaced_file_groups(table, timeline)
     )?;
@@ -545,12 +564,22 @@ async fn committed_file_ids<'a>(
     cache.seen = seen;
     let storage = table.file_system_view.storage.as_ref();
     let committed = super::metadata::CommittedInstants::from_files(timeline);
-    for &partition in created.keys() {
-        if cache.partitions.contains_key(partition) {
-            continue;
-        }
+    let unlisted: Vec<&str> = created
+        .keys()
+        .copied()
+        .filter(|partition| !cache.partitions.contains_key(*partition))
+        .collect();
+    let lists: Vec<_> = unlisted
+        .iter()
+        .map(|partition| storage.list_files(Some(partition)))
+        .collect();
+    let listings: Vec<_> = futures::stream::iter(lists)
+        .buffered(write_task_parallelism(table))
+        .try_collect()
+        .await?;
+    for (partition, files) in unlisted.into_iter().zip(listings) {
         let mut ids = HashMap::new();
-        for file in storage.list_files(Some(partition)).await? {
+        for file in files {
             if let Ok(base) = file.name.parse::<BaseFile>()
                 && !file.name.starts_with('.')
                 && committed.is_committed(&base.commit_time)
@@ -615,6 +644,7 @@ async fn latest_completed_base_files<'a>(
     timeline: &[FileMetadata],
     stats: &'a [HoodieWriteStat],
     listed: &BTreeSet<&str>,
+    parallelism: usize,
 ) -> Result<HashMap<(&'a str, &'a str), String>> {
     let committed = super::metadata::CommittedInstants::from_files(timeline);
     let mut groups: BTreeMap<&str, HashSet<&str>> = BTreeMap::new();
@@ -627,9 +657,17 @@ async fn latest_completed_base_files<'a>(
             .or_default()
             .insert(stat.file_id.as_deref().unwrap_or_default());
     }
+    let lists: Vec<_> = groups
+        .keys()
+        .map(|partition| storage.list_files(Some(partition)))
+        .collect();
+    let listings: Vec<_> = futures::stream::iter(lists)
+        .buffered(parallelism)
+        .try_collect()
+        .await?;
     let mut latest: HashMap<(&str, &str), BaseFile> = HashMap::new();
-    for (partition, file_ids) in groups {
-        for file in storage.list_files(Some(partition)).await? {
+    for ((partition, file_ids), files) in groups.into_iter().zip(listings) {
+        for file in files {
             if file.name.starts_with('.') {
                 continue;
             }
@@ -780,15 +818,17 @@ async fn ensure_files_exist(storage: &Storage, paths: &[&str], parallelism: usiz
 
 /// Java `HoodieTable#reconcileAgainstMarkers`: delete created or merged files
 /// the commit does not include, such as those of a failed or superseded flush.
+/// Returns every file the marker dir held, for the commit to delete once it
+/// completes.
 async fn reconcile_against_markers(
     storage: &Storage,
     instant: &str,
     paths: &[&str],
     parallelism: usize,
-) -> Result<()> {
+) -> Result<Vec<String>> {
     let valid: HashSet<&str> = paths.iter().copied().collect();
-    let invalid: Vec<String> = markers::read_markers(storage, instant)
-        .await?
+    let (markers, listed) = markers::list_markers(storage, instant).await?;
+    let invalid: Vec<String> = markers
         .iter()
         .filter_map(|marker| markers::parse_marker_name(marker))
         .filter(|(path, io_type)| {
@@ -801,7 +841,7 @@ async fn reconcile_against_markers(
         .buffer_unordered(parallelism)
         .try_collect::<Vec<()>>()
         .await?;
-    Ok(())
+    Ok(listed)
 }
 
 fn write_result(

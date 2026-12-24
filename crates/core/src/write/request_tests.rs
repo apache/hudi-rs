@@ -29,7 +29,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use arrow_array::{Int64Array, RecordBatch, StringArray};
+use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 
 use crate::config::table::TableTypeValue;
@@ -952,4 +952,212 @@ async fn test_partitioned_copy_on_write_upsert_requests() {
         "{report}"
     );
     assert_eq!(serial_round_trips(&requests), 15, "{report}");
+}
+
+/// The requests of a staged commit of `files` files, spread over
+/// `partitions` partitions of a table that has taken two staged commits: new
+/// base files, or with `merge` a rewrite of as many file groups the first of
+/// those commits created.
+async fn staged_commit_requests(
+    metadata: bool,
+    files: usize,
+    partitions: usize,
+    merge: bool,
+) -> Vec<Request> {
+    use crate::write::{CommitOptions, CreateHandle, MergeHandle, WriteOperationType};
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Utf8, false),
+        Field::new("city", DataType::Utf8, false),
+        Field::new("value", DataType::Int64, false),
+    ]));
+    let city = |n: usize| format!("c{}", n % partitions);
+    let rows = |key: String, city: String| {
+        let key = Arc::new(StringArray::from(vec![key])) as ArrayRef;
+        RecordBatch::try_from_iter([
+            ("_hoodie_record_key", key.clone()),
+            ("id", key),
+            ("city", Arc::new(StringArray::from(vec![city])) as _),
+            ("value", Arc::new(Int64Array::from(vec![0])) as _),
+        ])
+        .unwrap()
+    };
+    // New file group `group`, keyed by its name, in the partition of `n`.
+    let stage = async |table: &Table, instant: &str, n: usize, group: &str| {
+        let mut handle = CreateHandle::builder(table.base_url().as_str())
+            .with_resolved_options(table.hudi_options())
+            .with_data_schema(schema.clone())
+            .with_instant_time(instant)
+            .with_partition_path(format!("city={}", city(n)))
+            .with_file_id(group)
+            .with_write_token("0-1-0")
+            .with_task_partition_id(0)
+            .build()
+            .unwrap();
+        handle.create_marker().await.unwrap();
+        handle
+            .write(&rows(group.to_string(), city(n)))
+            .await
+            .unwrap();
+        handle.close().await.unwrap()
+    };
+    let rewrite = async |table: &Table, instant: &str, n: usize, base: &str| {
+        let mut handle = MergeHandle::builder(table.base_url().as_str())
+            .with_resolved_options(table.hudi_options())
+            .with_data_schema(schema.clone())
+            .with_instant_time(instant)
+            .with_partition_path(format!("city={}", city(n)))
+            .with_file_id(format!("group-{n}"))
+            .with_write_token("0-1-0")
+            .with_task_partition_id(0)
+            .with_file_slice(Some(base), &[])
+            .build()
+            .unwrap();
+        handle.create_marker().await.unwrap();
+        handle
+            .write(&rows(format!("group-{n}"), city(n)))
+            .await
+            .unwrap();
+        handle.close().await.unwrap().unwrap()
+    };
+    let recording = record_all_storage_requests(DELAY);
+    let _cores = fix_available_cores(16);
+    let dir = tempfile::tempdir().unwrap();
+    let mut table = Table::create(dir.path().to_str().unwrap())
+        .with_table_name("t")
+        .with_table_type(TableTypeValue::CopyOnWrite)
+        .with_record_key_fields(["id"])
+        .with_partition_fields(["city"])
+        .with_metadata_table_enabled(metadata)
+        .with_record_index_enabled(false)
+        .with_column_stats_enabled(false)
+        .create()
+        .await
+        .unwrap();
+    // See written_table.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let mut bases = Vec::new();
+    for setup in 0..2 {
+        let instant = table
+            .start_commit(WriteOperationType::Insert)
+            .await
+            .unwrap();
+        let mut statuses = Vec::new();
+        if setup == 0 && merge {
+            for n in 0..files {
+                statuses.push(stage(&table, &instant, n, &format!("group-{n}")).await);
+            }
+            bases = statuses
+                .iter()
+                .map(|status| status.stat().path.clone().unwrap())
+                .collect();
+        } else {
+            statuses.push(stage(&table, &instant, 0, &format!("setup-{setup}")).await);
+        }
+        table
+            .commit(&instant, statuses, &schema, &CommitOptions::default())
+            .await
+            .unwrap();
+    }
+    let operation = if merge {
+        WriteOperationType::Upsert
+    } else {
+        WriteOperationType::Insert
+    };
+    let instant = table.start_commit(operation).await.unwrap();
+    let mut statuses = Vec::new();
+    for n in 0..files {
+        statuses.push(match bases.get(n) {
+            Some(base) => rewrite(&table, &instant, n, base).await,
+            None => stage(&table, &instant, n, &format!("group-{n}")).await,
+        });
+    }
+    // See requests_on.
+    tokio::time::pause();
+    let start = tokio::time::Instant::now().into_std();
+    table
+        .commit(&instant, statuses, &schema, &CommitOptions::default())
+        .await
+        .unwrap();
+    tokio::time::resume();
+    recording
+        .log
+        .all_requests()
+        .into_iter()
+        .filter(|request| request.start >= start)
+        .collect()
+}
+
+/// A staged commit lists its markers once, to reconcile them, and takes as
+/// many round trips one after another however many partitions its files
+/// span; every partition's metadata file is stored before the completed
+/// commit.
+#[tokio::test]
+async fn test_staged_commit_round_trips_do_not_grow_with_partitions() {
+    for metadata in [false, true] {
+        let two = staged_commit_requests(metadata, 10, 2, false).await;
+        let ten = staged_commit_requests(metadata, 10, 10, false).await;
+        let ctx = format!("metadata table enabled: {metadata}");
+        for requests in [&two, &ten] {
+            let marker_lists = requests
+                .iter()
+                .filter(|r| r.kind == RequestKind::List && target(&r.path) == "markers")
+                .count();
+            assert_eq!(marker_lists, 1, "{ctx}\n{}", report("commit", requests));
+        }
+        assert_eq!(
+            serial_round_trips(&ten),
+            if metadata { 15 } else { 9 },
+            "{ctx}\n{}",
+            report("ten partitions", &ten)
+        );
+        assert_eq!(
+            serial_round_trips(&ten),
+            serial_round_trips(&two),
+            "{ctx}\n{}\n{}",
+            report("two partitions", &two),
+            report("ten partitions", &ten)
+        );
+        let commit_put = ten
+            .iter()
+            .find(|r| r.kind == RequestKind::Put && r.path.ends_with(".commit"))
+            .unwrap();
+        let partition_puts: Vec<&Request> = ten
+            .iter()
+            .filter(|r| {
+                r.kind == RequestKind::Put && r.path.ends_with(".hoodie_partition_metadata")
+            })
+            .collect();
+        assert_eq!(partition_puts.len(), 9, "{ctx}");
+        assert!(
+            partition_puts.iter().all(|r| r.end <= commit_put.start),
+            "{ctx}\n{}",
+            report("ten partitions", &ten)
+        );
+    }
+}
+
+/// A staged commit that rewrites file groups in ten partitions lists them for
+/// its conflict check together, so it takes as many round trips one after
+/// another as one that rewrites file groups in two.
+#[tokio::test]
+async fn test_staged_merge_commit_round_trips_do_not_grow_with_partitions() {
+    for metadata in [false, true] {
+        let two = staged_commit_requests(metadata, 10, 2, true).await;
+        let ten = staged_commit_requests(metadata, 10, 10, true).await;
+        let data_lists = |requests: &[Request]| {
+            requests
+                .iter()
+                .filter(|r| r.kind == RequestKind::List && target(&r.path) == "data file")
+                .count()
+        };
+        let ctx = format!("metadata table enabled: {metadata}");
+        assert_eq!((data_lists(&two), data_lists(&ten)), (2, 10), "{ctx}");
+        assert_eq!(
+            serial_round_trips(&ten),
+            serial_round_trips(&two),
+            "{ctx}\n{}\n{}",
+            report("two partitions", &two),
+            report("ten partitions", &ten)
+        );
+    }
 }
