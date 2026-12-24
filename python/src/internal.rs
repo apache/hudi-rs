@@ -55,7 +55,7 @@ use hudi::table::CompactionResult;
 use hudi::table::builder::TableBuilder;
 use hudi::table::{QueryType, ReadOptions, Table};
 use hudi::timeline::Timeline;
-use hudi::timeline::instant::Instant;
+use hudi::timeline::instant::{Action, Instant, State};
 use hudi::{HoodieKey, UpsertOptions, WriteResult};
 use pyo3::exceptions::PyException;
 use pyo3::exceptions::{PyAttributeError, PyNotImplementedError, PyTypeError, PyValueError};
@@ -1094,7 +1094,9 @@ impl HudiInstant {
     /// The timeline action of the instant.
     ///
     /// Returns:
-    ///     str: ``"commit"``, ``"deltacommit"`` or ``"replacecommit"``.
+    ///     str: ``"commit"``, ``"deltacommit"``, ``"replacecommit"``, ``"clean"``,
+    ///     ``"rollback"``, ``"restore"``, ``"compaction"``,
+    ///     ``"logcompaction"`` or ``"clustering"``.
     #[getter]
     pub fn action(&self) -> String {
         self.inner.action.as_ref().to_string()
@@ -1104,7 +1106,8 @@ impl HudiInstant {
     ///
     /// Returns:
     ///     str: ``"requested"``, ``"inflight"``, or an empty string for a completed instant.
-    ///         Instants returned by :class:`HudiTimeline` are all completed.
+    ///         Only :meth:`HudiTimeline.get_instants` returns instants that are not
+    ///         completed.
     #[getter]
     pub fn state(&self) -> String {
         self.inner.state.as_ref().to_string()
@@ -2637,13 +2640,75 @@ impl HudiTimeline {
         })
     }
 
-    /// Returns the commit metadata stored in the instant's timeline file, as JSON.
+    /// Returns the instants of the active timeline with the given actions and states.
+    ///
+    /// A table service that completes under another action is listed by its pending
+    /// action only: a compaction completes as ``commit``, a log compaction as
+    /// ``deltacommit`` and a clustering as ``replacecommit``. On table version 6 a
+    /// pending clustering is a pending ``replacecommit``. Timeline files of other
+    /// actions, such as savepoints and indexing, are not listed.
     ///
     /// Parameters:
-    ///     instant (HudiInstant): A completed instant from this timeline.
+    ///     actions (Optional[List[str]]): Actions to list, as :attr:`HudiInstant.action`
+    ///         names them; every action when omitted or empty.
+    ///     states (Optional[List[str]]): ``"requested"``, ``"inflight"`` or
+    ///         ``"completed"`` (or ``""``, as :attr:`HudiInstant.state` names it);
+    ///         every state when omitted or empty.
+    ///     desc (bool): Sort by instant time in descending order instead of ascending.
     ///
     /// Returns:
-    ///     str: The commit metadata as a JSON string.
+    ///     List[HudiInstant]: Each instant once, in the latest state it reached, as
+    ///     Hudi's Java timeline lists it.
+    ///
+    /// Raises:
+    ///     HudiCoreError: If an action or a state is not one of the names above.
+    #[pyo3(signature = (actions=None, states=None, desc=false))]
+    pub fn get_instants(
+        &self,
+        actions: Option<Vec<String>>,
+        states: Option<Vec<String>>,
+        desc: bool,
+        py: Python,
+    ) -> PyResult<Vec<HudiInstant>> {
+        let actions = actions
+            .unwrap_or_default()
+            .iter()
+            .map(|action| Action::from_str(action))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(PythonError::from)?;
+        // `State` parses a timeline file's suffix, where a completed instant
+        // has none; callers name it.
+        let states = states
+            .unwrap_or_default()
+            .iter()
+            .map(|state| match state.as_str() {
+                "completed" => Ok(State::Completed),
+                suffix => State::from_str(suffix),
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(PythonError::from)?;
+        py.detach(|| {
+            let instants = rt()
+                .block_on(self.inner.get_instants(&actions, &states, desc))
+                .map_err(PythonError::from)?;
+            Ok(instants.iter().map(HudiInstant::from).collect())
+        })
+    }
+
+    /// Returns the contents of the instant's timeline file, as JSON.
+    ///
+    /// An inflight or completed ``commit``, ``deltacommit`` or ``replacecommit``
+    /// gives its commit metadata. Any other instant gives the record its file holds,
+    /// with every field:
+    /// the clean, rollback or restore metadata of a completed instant, or
+    /// the plan of a requested compaction, clustering, clean or rollback.
+    ///
+    /// Parameters:
+    ///     instant (HudiInstant): An instant from this timeline.
+    ///
+    /// Returns:
+    ///     str: The contents as a JSON string, or an empty string when the file is
+    ///     empty, as it is for most requested and inflight instants.
     pub fn get_instant_metadata_in_json(
         &self,
         instant: &HudiInstant,

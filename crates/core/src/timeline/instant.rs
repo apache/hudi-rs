@@ -64,6 +64,15 @@ pub enum Action {
     /// A clean, which deletes file slices older than its earliest commit to
     /// retain. Not a commit, so it is loaded only by a caller that names it.
     Clean,
+    /// A clustering on timeline layout 2. Pending states carry this action;
+    /// the completed instant is a [`Action::ReplaceCommit`], as Java writes it.
+    /// Layout 1 has no such action: a pending clustering there is a pending
+    /// replace commit.
+    Clustering,
+    /// A log compaction of merge-on-read file groups. Pending states carry
+    /// this action; the completed instant is a [`Action::DeltaCommit`], as
+    /// Java writes it.
+    LogCompaction,
 }
 
 impl FromStr for Action {
@@ -78,6 +87,8 @@ impl FromStr for Action {
             "restore" => Ok(Action::Restore),
             "compaction" => Ok(Action::Compaction),
             "clean" => Ok(Action::Clean),
+            "clustering" => Ok(Action::Clustering),
+            "logcompaction" => Ok(Action::LogCompaction),
             _ => Err(CoreError::Timeline(format!("Invalid action: {s}"))),
         }
     }
@@ -93,6 +104,8 @@ impl AsRef<str> for Action {
             Action::Restore => "restore",
             Action::Compaction => "compaction",
             Action::Clean => "clean",
+            Action::Clustering => "clustering",
+            Action::LogCompaction => "logcompaction",
         }
     }
 }

@@ -17,6 +17,8 @@
 
 """Tests for HudiTable accessor and stats APIs."""
 
+import json
+
 import pytest
 
 from hudi import (
@@ -203,3 +205,52 @@ def test_instant_time_getters_and_deprecated_aliases(v8_trips_table):
         assert instant.timestamp == instant.requested_time
     with pytest.deprecated_call():
         assert instant.epoch_mills == instant.epoch_millis
+
+
+@pytest.mark.parametrize(
+    "table_name, pending_clustering_action",
+    [("v6_table_services", "replacecommit"), ("v9_table_services", "clustering")],
+)
+def test_timeline_lists_and_reads_table_service_instants(
+    table_name, pending_clustering_action
+):
+    timeline = HudiTable(get_test_table_path(table_name, "mor_avro")).get_timeline()
+
+    everything = timeline.get_instants()
+    assert [i.requested_time for i in everything] == sorted(
+        i.requested_time for i in everything
+    )
+    assert [i.requested_time for i in timeline.get_instants(desc=True)] == [
+        i.requested_time for i in reversed(everything)
+    ]
+
+    (compaction,) = timeline.get_instants(actions=["compaction"])
+    assert compaction.state == "requested"
+    plan = json.loads(timeline.get_instant_metadata_in_json(compaction))
+    assert plan["operations"]
+
+    (clustering,) = timeline.get_instants(
+        actions=[pending_clustering_action], states=["requested", "inflight"]
+    )
+    plan = json.loads(timeline.get_instant_metadata_in_json(clustering))
+    assert plan["clusteringPlan"]["inputGroups"]
+
+    (restore,) = timeline.get_instants(actions=["restore"])
+    restored = json.loads(timeline.get_instant_metadata_in_json(restore))
+    assert restored["instantsToRollback"]
+    (rollback,) = timeline.get_instants(actions=["rollback"])
+    rolled_back = json.loads(timeline.get_instant_metadata_in_json(rollback))
+    assert rolled_back["commitsRollback"]
+    (clean,) = timeline.get_instants(actions=["clean"], states=["completed"])
+    cleaned = json.loads(timeline.get_instant_metadata_in_json(clean))
+    assert cleaned["earliestCommitToRetain"]
+
+
+def test_timeline_get_instants_rejects_unknown_names():
+    timeline = HudiTable(
+        get_test_table_path("v9_table_services", "mor_avro")
+    ).get_timeline()
+    with pytest.raises(HudiCoreError, match="Invalid action: indexing"):
+        timeline.get_instants(actions=["indexing"])
+    with pytest.raises(HudiCoreError, match="Invalid state suffix: pending"):
+        timeline.get_instants(states=["pending"])
