@@ -663,6 +663,64 @@ async fn test_failed_completion_put_keeps_written_files() {
     }
 }
 
+/// A write that fails after putting several files cleans up with one bulk
+/// delete, so the DELETEs all overlap into a single round trip rather than
+/// waiting one after another (#1443). The counting store sits inside the
+/// faulting store, so it sees the cleanup's `delete_stream` calls.
+#[tokio::test]
+async fn test_failed_completion_deletes_written_files_in_one_round_trip() {
+    use crate::storage::counting::CountingObjectStore;
+    use crate::storage::fault::{FaultyPutStore, PutFault};
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let mut table = Table::create(uri)
+        .with_table_name("t")
+        .with_table_type(TableTypeValue::CopyOnWrite)
+        .with_record_key_fields(["id"])
+        .with_partition_fields(["city"])
+        .with_ordering_fields(["ts"])
+        .create()
+        .await
+        .unwrap();
+    table
+        .append([batch(&[("a", "sf", 1, 10), ("b", "sf", 1, 20)])])
+        .await
+        .unwrap();
+
+    // Record the cleanup's requests; the guard holds the recorder for its life.
+    let _recording =
+        crate::storage::recording::record_all_storage_requests(Duration::from_millis(1));
+
+    // Counting under the faulting store, so a bulk delete's one `delete_stream`
+    // reaches the counter through the fault store's forwarding.
+    let storage = table.file_system_view.storage.clone();
+    let (counting, counts) = CountingObjectStore::new(storage.object_store.clone());
+    let faulty = FaultyPutStore::new_for_any_put(counting, PutFault::NotLanded, |path| {
+        path.as_ref().ends_with(".commit") && !path.as_ref().contains(".hoodie/metadata/")
+    });
+    table.file_system_view.storage = crate::storage::Storage::new_with_object_store(
+        storage.base_url.as_ref().clone(),
+        faulty,
+        storage.hudi_configs.clone(),
+    );
+
+    // A second append into two new partitions writes a data file in each, then
+    // fails on the completion PUT; the cleanup removes both it wrote.
+    let result = table
+        .append([batch(&[("c", "ny", 2, 30), ("d", "la", 2, 40)])])
+        .await;
+    assert!(result.is_err(), "the faulted completion PUT must surface");
+
+    // The cleanup removed two data files with one bulk delete, not one per file.
+    assert_eq!(
+        counts.delete_streams(),
+        1,
+        "the failed write's cleanup must delete its files in a single bulk delete"
+    );
+}
+
 fn mdt_files(base: &std::path::Path) -> Vec<std::path::PathBuf> {
     fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
         for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
