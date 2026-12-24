@@ -23,8 +23,10 @@
 //! changes data is one commit, and updates the metadata table (when enabled) in the same
 //! transaction. Merge-on-read tables also compact (experimental) with `compact` and
 //! `await_compaction`. Files staged with [`CreateHandle`] and [`MergeHandle`] are committed
-//! with `start_commit`, which takes a [`WriteOperationType`], `commit` and `recommit`, which
-//! take [`CommitOptions`], `rollback` and `pending_commits`. This module holds
+//! with `start_commit`, which takes a [`WriteOperationType`] and starts a commit or, for an
+//! overwrite or partition delete, a replacecommit, `start_commit_with_options`, which also
+//! takes [`StartCommitOptions`], `commit` and `recommit`, which take [`CommitOptions`],
+//! `rollback` and `pending_commits`. This module holds
 //! [`WriteResult`], [`UpsertOptions`], [`CompactionResult`], the [`TableCreateBuilder`] behind
 //! [`Table::create`](crate::table::Table::create), and the lock provider types. Every write
 //! returns a [`WriteResult`].
@@ -57,7 +59,6 @@ pub(crate) use keygen::{
 };
 pub use lock::{InProcessLockProvider, LockLease, LockProvider};
 pub use operation::WriteOperationType;
-pub(crate) use rewrite::ensure_writable_table_version;
 pub use rewrite::handles::{
     AppendHandle, CreateHandle, MergeHandle, WriteHandleBuilder, WriteStatus,
 };
@@ -67,7 +68,8 @@ pub(crate) use rewrite::{
     dynamic_partition_overwrite_batches, maybe_compact_inline, overwrite_batches, update_filter,
     upsert_batches,
 };
-pub use transaction::CommitOptions;
+pub(crate) use rewrite::{ensure_parquet_base_file_format, ensure_writable_table_version};
+pub use transaction::{CommitOptions, StartCommitOptions};
 
 use std::collections::HashMap;
 use std::str::FromStr;
@@ -515,7 +517,7 @@ pub(crate) async fn post_complete_bookkeeping(
     archival::archive_timeline_if_needed(
         storage,
         &crate::write::append::timeline_dir(table),
-        &crate::timeline::loader::lsm_history_dir(&table.hudi_configs),
+        &crate::timeline::lsm_tree::history_dir(&table.hudi_configs),
         min_keep,
         max_keep,
     )
@@ -984,19 +986,11 @@ pub(crate) async fn update_metadata_table(
     })
 }
 
-/// A staged commit's part in [`complete_updated_write`].
-pub(crate) struct StagedCommit<'a> {
-    /// Checked under the lock before anything completes.
-    pub(crate) stats: &'a [crate::metadata::commit::HoodieWriteStat],
-    /// The files its reconciliation listed in the instant's marker dir,
-    /// deleted once the instant completes.
-    pub(crate) marker_files: Vec<String>,
-}
-
 /// The second half of [`complete_write`], after [`update_metadata_table`]:
 /// the index definitions, then under the lock the metadata delta commit, the
 /// completed data instant and post-commit bookkeeping, then a reload of this
-/// handle's timeline. `staged` is a staged commit's.
+/// handle's timeline. `staged` is a staged commit's, checked under the
+/// lock before anything completes; its markers are direct.
 pub(crate) async fn complete_updated_write(
     table: &mut crate::table::Table,
     instant: &str,
@@ -1004,7 +998,7 @@ pub(crate) async fn complete_updated_write(
     commit_bytes: Vec<u8>,
     updated: UpdatedMetadataTable,
     written_paths: &[String],
-    staged: Option<StagedCommit<'_>>,
+    staged: Option<transaction::StagedCommit<'_>>,
 ) -> Result<CompletedWrite> {
     let storage = table.file_system_view.storage.clone();
     let UpdatedMetadataTable {
@@ -1024,16 +1018,9 @@ pub(crate) async fn complete_updated_write(
     }
     let lock = lock::lock_provider_for(table);
     let critical_section = lock.lock().await?;
-    let marker_files = match staged {
-        Some(StagedCommit {
-            stats,
-            marker_files,
-        }) => {
-            transaction::ensure_committable(table, instant, stats).await?;
-            Some(marker_files)
-        }
-        None => None,
-    };
+    if let Some(staged) = staged {
+        transaction::ensure_committable(table, instant, staged).await?;
+    }
     let timezone = metadata::timeline_timezone(&table.hudi_configs);
     let metadata_commit = async {
         if fences_metadata_commit || fenced_with_instant {
@@ -1105,8 +1092,8 @@ pub(crate) async fn complete_updated_write(
         let _ = table.timeline.reload_completed_commits().await;
     };
     let delete_markers = async {
-        if let Some(marker_files) = marker_files {
-            markers::delete_markers(storage.as_ref(), instant, marker_files).await;
+        if let Some(staged) = staged {
+            markers::delete_markers(storage.as_ref(), instant, staged.marker_files).await;
         } else {
             markers::delete_written_markers(storage.as_ref(), instant).await;
         }

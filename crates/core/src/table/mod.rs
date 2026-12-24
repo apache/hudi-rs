@@ -80,7 +80,7 @@ use crate::timeline::view::TimelineView;
 use crate::timeline::{EARLIEST_START_TIMESTAMP, Timeline};
 use crate::util::arrow::project_batch_by_names;
 use crate::util::concurrency::{TIMELINE_READ_CONCURRENCY, bounded_in_order};
-use crate::write::{CommitOptions, WriteOperationType, WriteStatus};
+use crate::write::{CommitOptions, StartCommitOptions, WriteOperationType, WriteStatus};
 use arrow::record_batch::RecordBatch;
 use arrow_schema::{DataType, Field, Schema};
 use std::borrow::Borrow;
@@ -760,6 +760,16 @@ impl Table {
     /// metadata table's layout is read, and its output is returned when the
     /// table passes; a refusal is reported ahead of its error.
     async fn validate_for_write<T>(
+        &mut self,
+        beside: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        crate::write::ensure_parquet_base_file_format(self)?;
+        self.validate_for_write_any_format(beside).await
+    }
+
+    /// [`Self::validate_for_write`] for a write that adds no base file, such
+    /// as a rollback, which a table of any base file format takes.
+    async fn validate_for_write_any_format<T>(
         &mut self,
         beside: impl Future<Output = Result<T>>,
     ) -> Result<T> {
@@ -1647,6 +1657,7 @@ impl Table {
                 table_schema,
                 Arc::new(timeline_view),
                 estimator.cloned(),
+                base_file_only,
             )
             .await?;
         let configs = self.hudi_configs.clone();
@@ -1917,6 +1928,7 @@ impl Table {
                 timeline_view.borrow(),
                 metadata_listing,
                 estimator,
+                base_file_only,
             )
             .await?;
 
@@ -2952,8 +2964,12 @@ impl Table {
     /// recorded on the inflight instant, where [`Self::commit`] reads it.
     ///
     /// Supports COW tables at version 8 or 9 whose metadata table, if any,
-    /// indexes only `files`, and operations that complete as a commit
-    /// action: insert, upsert, bulk insert and delete. Earlier instants stay
+    /// indexes only `files`. The instant's action follows Java
+    /// `CommitUtils#getCommitActionType`: insert, upsert, bulk insert and
+    /// delete start a commit; insert overwrite and insert overwrite table
+    /// start a replacecommit, whose requested file names the operation. A
+    /// delete partition, which names its partitions, starts with
+    /// [`Self::start_commit_with_options`]. Earlier instants stay
     /// pending, so a caller may start the next commit before completing the
     /// last. Any other writer's
     /// eager rollback, such as that of [`Self::append`] and the other write
@@ -3020,8 +3036,25 @@ impl Table {
     /// # }
     /// ```
     pub async fn start_commit(&mut self, operation: WriteOperationType) -> Result<String> {
+        self.start_commit_with_options(operation, &StartCommitOptions::default())
+            .await
+    }
+
+    /// [`Self::start_commit`] with `options`: the partition paths an insert
+    /// overwrite or a partition delete replaces, recorded in the
+    /// replacecommit's requested file so [`Self::commit`] and
+    /// [`Self::recommit`] replace the same ones. Fails, before anything is
+    /// stored, on partition paths for any other operation, a partition
+    /// delete with none, and a partition path with an empty, `.` or `..`
+    /// segment, an empty one on a partitioned table, or a non-empty one on an
+    /// unpartitioned table.
+    pub async fn start_commit_with_options(
+        &mut self,
+        operation: WriteOperationType,
+        options: &StartCommitOptions,
+    ) -> Result<String> {
         self.validate_for_write(async { Ok(()) }).await?;
-        crate::write::transaction::start_commit(self, operation).await
+        crate::write::transaction::start_commit(self, operation, options).await
     }
 
     /// Complete the inflight `instant` with the status of every flush it
@@ -3041,6 +3074,19 @@ impl Table {
     /// latest completed one or was retired by a replacecommit, or if a new
     /// file group's ID already has a committed base file. A repeated status
     /// counts once.
+    ///
+    /// A replacecommit replaces, as Java does, the latest file groups of
+    /// the partition paths [`Self::start_commit_with_options`] recorded, or
+    /// without them of the partitions its statuses write (insert
+    /// overwrite), of every partition the table lists (insert overwrite
+    /// table), or of the partition paths (delete partition, which takes no
+    /// statuses), listed when it commits. It fails if a status was merged
+    /// from a base file, and if a commit that completed after the instant
+    /// started wrote or replaced a file group it replaces. A file group such
+    /// a commit, other than a replacecommit, created is not replaced and
+    /// survives. A replacecommit, or a
+    /// commit that merges into a base file, fails while any clustering is
+    /// pending.
     ///
     /// Call it once every handle of the instant has closed. A failure before
     /// the commit is stored keeps the staged files; complete the instant with
@@ -3090,7 +3136,7 @@ impl Table {
     /// not rolled back: that fails. The table lock is in-process, so the
     /// writer that started the instant must have stopped.
     pub async fn rollback(&mut self, instant: &str) -> Result<bool> {
-        self.validate_for_write(async { Ok(()) }).await?;
+        self.validate_for_write_any_format(async { Ok(()) }).await?;
         let _scope = self.begin_write_scope();
         let result = crate::write::transaction::rollback(self, instant).await;
         // Even a failed rollback may have deleted metadata table files.
@@ -3104,8 +3150,28 @@ impl Table {
         self.end_write(result)
     }
 
-    /// Inflight instants of the actions [`Self::start_commit`] creates, oldest
-    /// first. These include instants other writers left behind, so a caller recommits only the instants it
+    /// Every partition path of the table, as Java's
+    /// `FSUtils#getAllPartitionPaths` lists them: from the metadata table
+    /// when it is enabled, else from storage. An unpartitioned table has the
+    /// one partition `""`.
+    pub(crate) async fn all_partition_paths(&self) -> Result<Vec<String>> {
+        if !is_table_partitioned(&self.hudi_configs)? {
+            return Ok(vec![String::new()]);
+        }
+        if self.is_metadata_table_enabled() {
+            return self.metadata_table_partition_paths().await;
+        }
+        listing::FileLister::new(
+            self.hudi_configs.clone(),
+            self.file_system_view.storage.clone(),
+            PartitionPruner::empty(),
+        )
+        .list_relevant_partition_paths()
+        .await
+    }
+
+    /// Inflight commit and replacecommit instants, the actions
+    /// [`Self::start_commit`] creates, oldest first. These include instants other writers left behind, so a caller recommits only the instants it
     /// checkpointed, and rolls back with [`Self::rollback`] only instants
     /// whose writers have stopped.
     pub async fn pending_commits(&self) -> Result<Vec<String>> {
@@ -7794,6 +7860,7 @@ mod tests {
                         column_stats: None,
                     }),
                     None,
+                    false,
                 )
                 .await
         }

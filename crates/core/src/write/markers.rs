@@ -201,7 +201,7 @@ pub(crate) async fn delete_written_markers(storage: &Storage, instant: &str) {
     delete_markers(
         storage,
         instant,
-        vec![
+        &[
             MARKER_TYPE_FILENAME.to_string(),
             format!("{MARKERS_FILENAME_PREFIX}0"),
         ],
@@ -213,12 +213,9 @@ pub(crate) async fn delete_written_markers(storage: &Storage, instant: &str) {
 /// delete stream, which a store with a bulk delete sends in batches.
 /// Best-effort: a marker whose delete fails stays, which is harmless once the
 /// instant has completed or rolled back.
-pub(crate) async fn delete_markers(storage: &Storage, instant: &str, names: Vec<String>) {
+pub(crate) async fn delete_markers(storage: &Storage, instant: &str, names: &[String]) {
     let dir = marker_dir(instant);
-    let paths = names
-        .into_iter()
-        .map(|name| format!("{dir}/{name}"))
-        .collect();
+    let paths = names.iter().map(|name| format!("{dir}/{name}")).collect();
     if let Err(error) = storage.delete_files(paths).await {
         log::debug!("leaving markers of {instant}: {error}");
     }
@@ -305,7 +302,7 @@ async fn list_files_recursive(storage: &Storage, dir: &str) -> Result<Vec<String
 /// Best-effort: failures are ignored, as a stale empty dir is harmless.
 pub(crate) async fn delete_marker_dir(storage: &Storage, instant: &str) {
     if let Ok(names) = list_files_recursive(storage, &marker_dir(instant)).await {
-        delete_markers(storage, instant, names).await;
+        delete_markers(storage, instant, &names).await;
     }
 }
 
