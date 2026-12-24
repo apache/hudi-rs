@@ -390,7 +390,7 @@ async fn test_append_coalesces_batches_and_preserves_ordered_tombstones() -> Res
     );
     let mut log = LogFileReader::new(configs, storage, &path).await?;
     let blocks = log
-        .read_all_blocks(&InstantRange::up_to(FIRST, "UTC"))
+        .read_all_blocks(&InstantRange::up_to(FIRST, "local"))
         .await?;
     assert_eq!(blocks[0].block_type, BlockType::ParquetData);
     assert_eq!(blocks[1].block_type, BlockType::Delete);

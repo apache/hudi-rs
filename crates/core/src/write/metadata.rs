@@ -2302,15 +2302,12 @@ pub(crate) fn instant_to_epoch_millis_in(instant: &str, timezone: &str) -> i64 {
         })
 }
 
-/// The zone the table's instants are minted in: `hoodie.table.timeline.timezone`,
-/// or LOCAL when the table does not set it, as Java's `HoodieTableConfig`
-/// defaults it (Spark does not persist the property).
+/// The zone the table's instants are minted in: `hoodie.table.timeline.timezone`, LOCAL when
+/// unset.
 pub(crate) fn timeline_timezone(hudi_configs: &crate::config::HudiConfigs) -> String {
-    use crate::config::table::{HudiTableConfig::TimelineTimezone, TimelineTimezoneValue};
-    if !hudi_configs.contains(TimelineTimezone) {
-        return TimelineTimezoneValue::Local.as_ref().to_string();
-    }
-    hudi_configs.get_or_default(TimelineTimezone).into()
+    hudi_configs
+        .get_or_default(crate::config::table::HudiTableConfig::TimelineTimezone)
+        .into()
 }
 
 /// Epoch millis of `instant` in the zone the table mints instants in.
