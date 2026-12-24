@@ -847,11 +847,17 @@ impl Storage {
     /// Delete files at paths relative to the table base path, as the store's
     /// bulk delete where it has one (S3, Azure), in one stream.
     ///
-    /// Every path is attempted whatever another one does, and a missing object
-    /// counts as deleted. Returns the first failure.
+    /// Every path is attempted whatever another one does. Returns the first
+    /// failure. A missing object counts as deleted, except on S3: its
+    /// `DeleteObjects` reports a missing key as deleted, so a not-found error
+    /// there means the request as a whole failed (a missing bucket, or an
+    /// endpoint without bulk delete) and deleted nothing, even for one key. The
+    /// other stores delete one object at a time, or report a failed batch as
+    /// another error, so their not-found names an object that is already gone.
     pub(crate) async fn delete_files(&self, relative_paths: Vec<String>) -> Result<()> {
         let mut first_error = None;
         let mut locations = Vec::with_capacity(relative_paths.len());
+        let s3 = matches!(self.base_url.scheme(), "s3" | "s3a");
         for relative_path in &relative_paths {
             match self.relative_obj_path(relative_path) {
                 Ok(location) => locations.push(Ok(location)),
@@ -866,7 +872,8 @@ impl Storage {
                 .delete_stream(futures::stream::iter(locations).boxed());
             while let Some(result) = deleted.next().await {
                 match result {
-                    Ok(_) | Err(object_store::Error::NotFound { .. }) => {}
+                    Ok(_) => {}
+                    Err(object_store::Error::NotFound { .. }) if !s3 => {}
                     Err(error) => {
                         first_error.get_or_insert(error.into());
                     }
@@ -958,9 +965,63 @@ pub async fn get_leaf_dirs(storage: &Storage, subdir: Option<&str>) -> Result<Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use std::collections::HashSet;
     use std::fs::canonicalize;
     use std::path::Path;
+
+    /// A missing file counts as deleted, but on S3 a batch answered as not
+    /// found as a whole deleted nothing and fails, also for one key, since S3
+    /// reports a missing key as deleted.
+    #[tokio::test]
+    async fn delete_files_fails_when_the_whole_batch_is_not_found() {
+        let names = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let s3_url = Url::parse("s3://bucket/table/").unwrap();
+        let memory: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        for name in ["a", "b"] {
+            memory
+                .put(
+                    &ObjPath::from(format!("table/{name}")),
+                    b"x".to_vec().into(),
+                )
+                .await
+                .unwrap();
+        }
+        let s3 = Storage::new_with_object_store(
+            s3_url.clone(),
+            Arc::new(crate::storage::fault::BatchNotFound(memory.clone())),
+            Arc::new(HudiConfigs::new([(
+                HudiTableConfig::BasePath.as_ref(),
+                s3_url.as_str(),
+            )])),
+        );
+        for batch in [names(&["a", "b"]), names(&["a"])] {
+            let error = s3.delete_files(batch).await.unwrap_err();
+            assert!(error.to_string().contains("not found"), "{error}");
+        }
+        for name in ["a", "b"] {
+            assert!(
+                memory
+                    .head(&ObjPath::from(format!("table/{name}")))
+                    .await
+                    .is_ok()
+            );
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a"), b"x").unwrap();
+        let base_url = Url::from_directory_path(dir.path()).unwrap();
+        let local = Storage::new_with_object_store(
+            base_url.clone(),
+            Arc::new(object_store::local::LocalFileSystem::new()),
+            Arc::new(HudiConfigs::new([(
+                HudiTableConfig::BasePath.as_ref(),
+                base_url.as_str(),
+            )])),
+        );
+        local.delete_files(names(&["a", "missing"])).await.unwrap();
+        assert!(!dir.path().join("a").exists());
+    }
 
     /// Opening a file from its start costs one ranged GET and no HEAD, and the
     /// reader then holds the file's whole size and bytes; an empty file falls
