@@ -141,7 +141,16 @@ impl HFileBaseFileReader {
             options.known_file_size,
         )
         .await
-        .map_err(|e| StorageError::Creation(format!("Failed to read HFile {relative_path}: {e:?}")))
+        .map_err(|e| Self::map_hfile_error(relative_path, e))
+    }
+
+    fn map_hfile_error(relative_path: &str, err: crate::hfile::HFileError) -> StorageError {
+        match err {
+            crate::hfile::HFileError::Config(cfg) => StorageError::ConfigError(cfg),
+            other => {
+                StorageError::Creation(format!("Failed to read HFile {relative_path}: {other:?}"))
+            }
+        }
     }
 
     /// The read itself, once the file is open. Split out of [`Self::read_stream`]
@@ -288,9 +297,7 @@ impl BaseFileReader for HFileBaseFileReader {
             // buffering the file would be paid for nothing.
             let reader = HFileReader::open_ranged(&self.storage, relative_path)
                 .await
-                .map_err(|e| {
-                    StorageError::Creation(format!("Failed to read HFile {relative_path}: {e:?}"))
-                })?;
+                .map_err(|e| Self::map_hfile_error(relative_path, e))?;
             let size = reader.file_len();
 
             let name = std::path::Path::new(relative_path)

@@ -200,7 +200,9 @@ fn py_error_class(err: &CoreError) -> PyErrorClass {
         CoreError::Schema(_) => PyErrorClass::SchemaMismatch,
         CoreError::Unsupported(_) => PyErrorClass::Unsupported,
         CoreError::WriteConflict { reason, .. } => PyErrorClass::WriteConflict(*reason),
-        CoreError::Config(_) => PyErrorClass::InvalidConfig,
+        CoreError::Config(_) | CoreError::Storage(StorageError::ConfigError(_)) => {
+            PyErrorClass::InvalidConfig
+        }
         CoreError::Storage(
             StorageError::ObjectStoreError(_)
             | StorageError::ObjectStorePathError(_)

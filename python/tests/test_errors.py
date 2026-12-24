@@ -192,6 +192,19 @@ def test_bad_config_raises_invalid_config(tmp_path):
         table.read(bad_batch_size)
     with pytest.raises(HudiInvalidConfigError, match="Conflicting user options"):
         HudiTable(str(tmp_path / "cow"), {"hoodie.table.name": "other"})
+    for bad in ("abc", "0"):
+        with pytest.raises(
+            HudiInvalidConfigError, match="hoodie.memory.dfs.buffer.max.size"
+        ) as raised:
+            HudiTable(str(tmp_path / "cow"), {"hoodie.memory.dfs.buffer.max.size": bad})
+        assert not isinstance(raised.value, HudiStorageError)
+        with pytest.raises(
+            HudiInvalidConfigError, match="hoodie.memory.dfs.buffer.max.size"
+        ) as raised:
+            table.read(
+                HudiReadOptions(hudi_options={"hoodie.memory.dfs.buffer.max.size": bad})
+            )
+        assert not isinstance(raised.value, HudiStorageError)
 
 
 def test_unreachable_object_store_raises_storage_error():

@@ -100,7 +100,7 @@ pub enum CoreError {
 
     /// An object store operation failed.
     #[error("Storage error: {0}")]
-    Storage(#[from] StorageError),
+    Storage(#[source] StorageError),
 
     /// The timeline could not be loaded or holds an invalid instant.
     #[error("Timeline error: {0}")]
@@ -211,9 +211,19 @@ impl CoreError {
     }
 }
 
+impl From<StorageError> for CoreError {
+    fn from(err: StorageError) -> Self {
+        match err {
+            StorageError::ConfigError(e) => Self::Config(e),
+            other => Self::Storage(other),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::error::Error;
 
     #[test]
     fn test_write_conflict_displays_message_and_names_reason() {
@@ -227,5 +237,11 @@ mod tests {
             };
             assert_eq!(reason.as_str(), name);
         }
+    }
+
+    #[test]
+    fn test_from_storage_error_preserves_source_chain() {
+        let wrapped = CoreError::from(StorageError::Creation("boom".to_string()));
+        assert!(wrapped.source().is_some());
     }
 }

@@ -68,6 +68,16 @@ use std::str::FromStr;
 use std::sync::Arc;
 use url::Url;
 
+pub(crate) fn map_base_file_storage_error(
+    context: impl std::fmt::Display,
+    err: crate::storage::error::StorageError,
+) -> CoreError {
+    match err {
+        crate::storage::error::StorageError::ConfigError(cfg) => CoreError::Config(cfg),
+        other => CoreError::ReadFileSliceError(format!("{context}: {other:?}")),
+    }
+}
+
 /// The reader that handles all read operations against a file group.
 #[derive(Clone)]
 pub struct FileGroupReader {
@@ -243,6 +253,7 @@ impl FileGroupReader {
         hudi_configs: Arc<HudiConfigs>,
         storage: Arc<Storage>,
     ) -> Result<Self> {
+        crate::storage::reader::stream_window_size(&hudi_configs)?;
         let format = BaseFileFormatValue::resolve_from_configs(&hudi_configs, None)?;
         let base_file_reader = Self::create_optional_base_file_reader(&storage, &format)?;
 
@@ -506,7 +517,9 @@ impl FileGroupReader {
         let reader = self.reader_for_path(relative_path)?;
         let records: RecordBatch = reader
             .read_data(relative_path, BaseFileReadOptions::default())
-            .map_err(|e| ReadFileSliceError(format!("Failed to read path {relative_path}: {e:?}")))
+            .map_err(|e| {
+                map_base_file_storage_error(format_args!("Failed to read path {relative_path}"), e)
+            })
             .await?;
         apply_commit_time_filter(&self.hudi_configs, records)
     }
@@ -600,9 +613,10 @@ impl FileGroupReader {
             .read_stream(base_file_path, BaseFileReadOptions::default())
             .await
             .map_err(|e| {
-                ReadFileSliceError(format!(
-                    "Failed to read base file schema '{base_file_path}': {e:?}"
-                ))
+                map_base_file_storage_error(
+                    format_args!("Failed to read base file schema '{base_file_path}'"),
+                    e,
+                )
             })?;
         Ok(stream.schema().clone())
     }
@@ -1718,7 +1732,9 @@ impl FileGroupReader {
                         Ok(read_options)
                     }),
                 )
-                .map_err(|e| ReadFileSliceError(format!("Failed to read path {path}: {e:?}")))
+                .map_err(|e| {
+                    map_base_file_storage_error(format_args!("Failed to read path {path}"), e)
+                })
                 .await?
         } else {
             if let Some(cols) = &read_projection {
@@ -1729,7 +1745,9 @@ impl FileGroupReader {
                 .map(Arc::new);
             reader
                 .read_stream(&path, read_options)
-                .map_err(|e| ReadFileSliceError(format!("Failed to read path {path}: {e:?}")))
+                .map_err(|e| {
+                    map_base_file_storage_error(format_args!("Failed to read path {path}"), e)
+                })
                 .await?
         };
         let target_schema = Arc::new(target_slot.lock().unwrap_or_else(|p| p.into_inner()).take());
@@ -4445,6 +4463,33 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn test_new_with_overrides_invalid_dfs_buffer_max_size_returns_config_error() {
+        use crate::config::error::ConfigError;
+        use crate::storage::reader::CONFIG_DFS_BUFFER_MAX_SIZE;
+
+        let dir = tempfile::tempdir().unwrap();
+        let base_url = url::Url::from_directory_path(dir.path()).unwrap();
+        let base_configs = Arc::new(HudiConfigs::new([(
+            HudiTableConfig::BasePath.as_ref(),
+            base_url.as_str(),
+        )]));
+        let extra_hudi_opts =
+            HashMap::from([(CONFIG_DFS_BUFFER_MAX_SIZE.to_string(), "abc".to_string())]);
+
+        let err = FileGroupReader::new_with_overrides(
+            None,
+            base_configs,
+            extra_hudi_opts,
+            HashMap::new(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, CoreError::Config(ConfigError::InvalidValue(_))),
+            "expected CoreError::Config(InvalidValue), got: {err:?}"
+        );
     }
 }
 
