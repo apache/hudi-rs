@@ -742,6 +742,13 @@ impl Table {
         }
     }
 
+    /// Reload the completed commits for a staged commit, rolling back
+    /// nothing: the caller may keep other instants open.
+    pub(crate) async fn reload_timeline_for_staged_commit(&mut self) -> Result<()> {
+        self.clear_read_caches_for_write();
+        self.timeline.reload_completed_commits().await
+    }
+
     /// [`Self::reload_timeline_for_write`] for a compaction, which rolls back
     /// only a compaction a crash left pending. A compaction may run alongside
     /// a write of this process, whose pending instant is live rather than
@@ -2964,14 +2971,15 @@ impl Table {
     /// time (Java `BaseHoodieWriteClient#startCommit`). The operation is
     /// recorded on the inflight instant, where [`Self::commit`] reads it.
     ///
-    /// Supports tables at version 8 or 9 whose metadata table, if any,
-    /// indexes only `files`. The instant's action follows Java
+    /// Supports tables at version 8 or 9. The instant's action follows Java
     /// `CommitUtils#getCommitActionType`: insert, upsert, bulk insert and
     /// delete start a commit on a COW table and a deltacommit on a MOR
     /// table; insert overwrite and insert overwrite table start a
     /// replacecommit, whose requested file names the operation. A delete
     /// partition, which names its partitions, starts with
-    /// [`Self::start_commit_with_options`]. Earlier instants stay
+    /// [`Self::start_commit_with_options`]. A metadata table that indexes
+    /// `record_index`, `column_stats` or `partition_stats` is refused on a
+    /// MOR table and for a replacecommit. Earlier instants stay
     /// pending, so a caller may start the next commit before completing the
     /// last. Any other writer's
     /// eager rollback, such as that of [`Self::append`] and the other write
@@ -3073,9 +3081,14 @@ impl Table {
     /// rollback targets it; and fails if a status belongs to another instant,
     /// if a file group's statuses do not chain in flush order, if two different statuses name
     /// one file, if a file group was merged from a base file other than its
-    /// latest completed one or was retired by a replacecommit, or if a new
-    /// file group's ID already has a committed base or log file. A repeated status
-    /// counts once.
+    /// latest completed one or was retired by a replacecommit, if a new
+    /// file group's ID already has a committed base or log file, or, with a
+    /// record index, if a record key is inserted into two file groups. A
+    /// repeated status counts once. A commit on a COW table updates the
+    /// metadata table's `record_index`, `column_stats` and `partition_stats`
+    /// partitions as the write verbs update them; a replacecommit, or any
+    /// commit on a MOR table, fails before any side effect when the metadata
+    /// table holds one of them.
     ///
     /// On a MOR table the statuses are those of create and append handles; a
     /// merged base file is refused, as is a log file on a COW table. Each log

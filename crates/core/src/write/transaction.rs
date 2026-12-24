@@ -40,6 +40,7 @@ use crate::file_group::builder::replaced_file_groups_from_replace_commit;
 use crate::file_group::log_file::LogFile;
 use crate::metadata::commit::{HoodieCommitMetadata, HoodieWriteStat};
 use crate::metadata::replace_commit::HoodieRequestedReplaceMetadata;
+use crate::metadata::table::column_stats::ColumnRangeStats;
 use crate::storage::Storage;
 use crate::storage::file_metadata::FileMetadata;
 use crate::table::Table;
@@ -113,33 +114,59 @@ impl StartCommitOptions {
 /// [`StartCommitOptions::partition_paths`], as a JSON array.
 const PARTITION_PATHS_KEY: &str = "partitionPaths";
 
-/// Refused before any side effect: the commit derives no record keys or
-/// column ranges, so a table whose metadata table indexes them would go stale.
+/// Refused before any side effect.
 fn ensure_supported(table: &Table) -> Result<()> {
     if table_version(table) < 8 {
         return Err(CoreError::Unsupported(
             "staged commits support tables at version 8 or 9".into(),
         ));
     }
-    if table.is_metadata_table_enabled() {
-        let indexes = [
-            (crate::index::is_record_index_enabled(table), "record_index"),
-            (
-                super::metadata::is_column_stats_enabled(table),
-                "column_stats",
-            ),
-            (
-                super::metadata::is_partition_stats_enabled(table),
-                "partition_stats",
-            ),
-        ];
-        if let Some((_, name)) = indexes.iter().find(|(enabled, _)| *enabled) {
-            return Err(CoreError::Unsupported(format!(
-                "staged commits do not update the metadata table's '{name}' partition"
-            )));
-        }
+    // The record index is updated from the staged files' record key column.
+    let populates_meta_fields: bool = table
+        .hudi_configs
+        .get_or_default(crate::config::table::HudiTableConfig::PopulatesMetaFields)
+        .into();
+    if !populates_meta_fields
+        && table.is_metadata_table_enabled()
+        && crate::index::is_record_index_enabled(table)
+    {
+        return Err(CoreError::Unsupported(
+            "staged commits do not support a record index on a table with \
+             hoodie.populate.meta.fields=false"
+                .into(),
+        ));
+    }
+    if table.is_mor() {
+        ensure_indexes_from_base_files_only(table, "commits on MERGE_ON_READ tables")?;
     }
     Ok(())
+}
+
+/// Refused before any side effect: the `record_index`, `column_stats` and
+/// `partition_stats` updates read only the base files a commit writes, so a
+/// deltacommit's log files and the file groups a replacecommit replaces
+/// would leave them stale.
+fn ensure_indexes_from_base_files_only(table: &Table, commits: &str) -> Result<()> {
+    if !table.is_metadata_table_enabled() {
+        return Ok(());
+    }
+    let indexes = [
+        (crate::index::is_record_index_enabled(table), "record_index"),
+        (
+            super::metadata::is_column_stats_enabled(table),
+            "column_stats",
+        ),
+        (
+            super::metadata::is_partition_stats_enabled(table),
+            "partition_stats",
+        ),
+    ];
+    match indexes.iter().find(|(enabled, _)| *enabled) {
+        Some((_, name)) => Err(CoreError::Unsupported(format!(
+            "staged {commits} do not update the metadata table's '{name}' partition"
+        ))),
+        None => Ok(()),
+    }
 }
 
 /// Java `BaseHoodieWriteClient#startCommit` without its eager rollback: the
@@ -155,6 +182,7 @@ pub(crate) async fn start_commit(
     ensure_partition_paths(table, operation, &options.partition_paths)?;
     let action = operation.commit_action_type(table.is_mor());
     let requested_bytes = if action == Action::ReplaceCommit {
+        ensure_indexes_from_base_files_only(table, "replacecommits")?;
         let mut requested = HoodieRequestedReplaceMetadata::for_operation(operation.as_ref());
         if !options.partition_paths.is_empty() {
             let paths = serde_json::to_string(&options.partition_paths)
@@ -310,12 +338,28 @@ pub(crate) async fn commit(
 ) -> Result<WriteResult> {
     ensure_supported(table)?;
     let storage = table.file_system_view.storage.clone();
-    let stats = merge_statuses(instant, &statuses)?;
+    let merged = merge_statuses(instant, &statuses)?;
+    let stats: Vec<HoodieWriteStat> = merged.iter().map(|status| status.stat.clone()).collect();
     let paths: Vec<&str> = stats
         .iter()
         .filter_map(|stat| stat.path.as_deref())
         .collect();
     let parallelism = write_task_parallelism(table);
+    // Only reads, before any side effect, so a refused key leaves the instant
+    // as it was.
+    let record_index = if table.is_metadata_table_enabled()
+        && crate::index::is_record_index_enabled(table)
+        && matches!(
+            commit_state(table, &timeline_files(table).await?, instant),
+            CommitState::Inflight(action, _) if action != Action::ReplaceCommit
+        ) {
+        if recommit {
+            ensure_files_exist(storage.as_ref(), &paths, parallelism).await?;
+        }
+        Some(super::metadata::record_index_updates_from_base_files(table, instant, &stats).await?)
+    } else {
+        None
+    };
     let bytes;
     let action;
     let partition_to_replace_file_ids;
@@ -333,6 +377,18 @@ pub(crate) async fn commit(
         }
         let (started_action, inflight) = ensure_inflight(&state, instant)?;
         action = started_action.clone();
+        if action == Action::ReplaceCommit {
+            ensure_indexes_from_base_files_only(table, "replacecommits")?;
+        }
+        if record_index.is_none()
+            && table.is_metadata_table_enabled()
+            && crate::index::is_record_index_enabled(table)
+        {
+            return Err(CoreError::Write(format!(
+                "cannot commit {instant}: it became inflight while its record keys were not \
+                 read; commit it again"
+            )));
+        }
         ensure_not_rolling_back(table, &files, instant).await?;
         let operation = started_operation(table, instant, inflight).await?;
         let partition_paths = if action == Action::ReplaceCommit {
@@ -363,7 +419,7 @@ pub(crate) async fn commit(
             schema,
             &options.extra_metadata,
         )?;
-        if recommit {
+        if recommit && record_index.is_none() {
             ensure_files_exist(storage.as_ref(), &paths, parallelism).await?;
         }
         let fenced = rollback_and_fence_metadata_commit(table, instant).await?;
@@ -394,9 +450,37 @@ pub(crate) async fn commit(
     let result = write_result(instant, None, &stats);
     // Not the listing a write starts with: archival lists the timeline itself.
     table.completed_writes_before_listing = None;
+    if table.is_metadata_table_enabled() && super::metadata::is_partition_stats_enabled(table) {
+        // Partition stats are recomputed over the latest file slices, which
+        // commits completed since this handle loaded its timeline may change.
+        table.reload_timeline_for_staged_commit().await?;
+    }
+    let column_stats = super::metadata::column_stats_updates_from_base_files(
+        table,
+        merged
+            .iter()
+            .map(|status| (&status.stat, status.column_ranges)),
+        schema,
+    )
+    .await?;
+    let (record_index_inserts, record_index) = record_index.unwrap_or_default();
+    let replaced_paths = stats
+        .iter()
+        .filter_map(|stat| {
+            let prev = stat.prev_base_file.as_deref()?;
+            Some(crate::write::keygen::relative_data_path(
+                partition_of(stat),
+                prev,
+            ))
+        })
+        .collect();
     let updates = MetadataTableUpdates {
         files,
+        record_index,
+        record_index_inserts,
+        column_stats,
         metadata_commit_fenced,
+        replaced_paths,
         ..Default::default()
     };
     let updated = update_metadata_table(table, instant, schema, updates).await?;
@@ -1199,8 +1283,8 @@ async fn latest_completed_base_files<'a>(
 /// another instant, two different statuses of one file, statuses of a group
 /// that do not chain, and a merge from a base file that is not older than
 /// `instant`.
-fn merge_statuses(instant: &str, statuses: &[WriteStatus]) -> Result<Vec<HoodieWriteStat>> {
-    let mut merged: Vec<HoodieWriteStat> = Vec::with_capacity(statuses.len());
+fn merge_statuses<'a>(instant: &str, statuses: &'a [WriteStatus]) -> Result<Vec<MergedStatus<'a>>> {
+    let mut merged: Vec<MergedStatus<'a>> = Vec::with_capacity(statuses.len());
     let mut groups: HashMap<(Option<String>, String, Option<String>), usize> = HashMap::new();
     let mut seen: HashMap<&str, &HoodieWriteStat> = HashMap::new();
     for status in statuses {
@@ -1232,15 +1316,19 @@ fn merge_statuses(instant: &str, statuses: &[WriteStatus]) -> Result<Vec<HoodieW
         match groups.entry((stat.partition_path.clone(), file_id, log)) {
             std::collections::hash_map::Entry::Occupied(group) => {
                 let earlier = &mut merged[*group.get()];
-                *earlier = merge_stat(earlier, stat)?;
+                earlier.stat = merge_stat(&earlier.stat, stat)?;
+                earlier.column_ranges = status.column_ranges();
             }
             std::collections::hash_map::Entry::Vacant(group) => {
                 group.insert(merged.len());
-                merged.push(stat);
+                merged.push(MergedStatus {
+                    stat,
+                    column_ranges: status.column_ranges(),
+                });
             }
         }
     }
-    for stat in &merged {
+    for MergedStatus { stat, .. } in &merged {
         let Some(prev) = stat.prev_base_file.as_deref() else {
             continue;
         };
@@ -1262,6 +1350,13 @@ fn merge_statuses(instant: &str, statuses: &[WriteStatus]) -> Result<Vec<HoodieW
         }
     }
     Ok(merged)
+}
+
+/// One file group's statuses of a commit, merged: the stat, and the column
+/// ranges of the file the group ends with, if its last status carries them.
+struct MergedStatus<'a> {
+    stat: HoodieWriteStat,
+    column_ranges: Option<&'a [ColumnRangeStats]>,
 }
 
 /// The instant a base or log file path carries.

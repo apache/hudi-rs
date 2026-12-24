@@ -161,10 +161,24 @@ async fn merge_with_token(
     token: &str,
     rows: &[(&str, i64)],
 ) -> WriteStatus {
+    merge_batch(table, instant, city, base, token, &batch(city, rows))
+        .await
+        .unwrap()
+}
+
+/// [`merge_with_token`] of any batch; `None` for a no-op.
+async fn merge_batch(
+    table: &Table,
+    instant: &str,
+    city: &str,
+    base: &str,
+    token: &str,
+    rows: &RecordBatch,
+) -> Option<WriteStatus> {
     let mut handle = merge_handle(table, instant, city, base, token);
     handle.create_marker().await.unwrap();
-    handle.write(&batch(city, rows)).await.unwrap();
-    handle.close().await.unwrap().unwrap()
+    handle.write(rows).await.unwrap();
+    handle.close().await.unwrap()
 }
 
 fn merge_handle(table: &Table, instant: &str, city: &str, base: &str, token: &str) -> MergeHandle {
@@ -1624,21 +1638,43 @@ async fn test_recommit_after_metadata_commit_completes_once() {
     .await;
 }
 
+/// Tables with a metadata table: `files` only, every default partition at
+/// table versions 9 and 8, the record index only, and column stats only.
+async fn metadata_table_layout(dir: &Path, layout: &str) -> Table {
+    let builder = Table::create(dir.to_str().unwrap())
+        .with_table_name("t")
+        .with_table_type(TableTypeValue::CopyOnWrite)
+        .with_record_key_fields(["id"])
+        .with_partition_fields(["city"]);
+    let builder = match layout {
+        "files" => builder
+            .with_record_index_enabled(false)
+            .with_column_stats_enabled(false),
+        "record_index" => builder.with_column_stats_enabled(false),
+        "column_stats" => builder.with_record_index_enabled(false),
+        "all_v8" => builder.with_table_version(8),
+        _ => builder,
+    };
+    builder.create().await.unwrap()
+}
+
 /// Fails the first put `fails` matches, given the path and the instant's
-/// action, during a commit of an upsert and of an insert overwrite, which
-/// replaces `city=sf`'s file group; then, from a reopened table, recommits
-/// the instant, abandons it with no statuses, or rolls it back.
+/// action, during a commit, then, from a reopened table, recommits the
+/// instant, abandons it with no statuses, or rolls it back: an upsert on each
+/// [`metadata_table_layout`], and an insert overwrite, which replaces
+/// `city=sf`'s file group, on the `files` layout, since a replacecommit
+/// refuses the indexes.
 async fn recommit_after_failed_put(fails: fn(&str, &str) -> bool) {
-    let operations = [
-        WriteOperationType::Upsert,
-        WriteOperationType::InsertOverwrite,
-    ];
-    for (operation, mode) in operations
+    let layouts = ["files", "all", "all_v8", "record_index", "column_stats"];
+    let cases = layouts
         .into_iter()
-        .flat_map(|operation| ["recommit", "abandon", "rollback"].map(|mode| (operation, mode)))
-    {
+        .map(|layout| (layout, WriteOperationType::Upsert))
+        .chain([("files", WriteOperationType::InsertOverwrite)]);
+    for (layout, operation, mode) in cases.flat_map(|(layout, operation)| {
+        ["recommit", "abandon", "rollback"].map(|mode| (layout, operation, mode))
+    }) {
         let dir = tempfile::tempdir().unwrap();
-        let mut table = create_table(dir.path(), true).await;
+        let mut table = metadata_table_layout(dir.path(), layout).await;
         commit_base(&mut table).await;
         let instant = table.start_commit(operation).await.unwrap();
         let action = operation.commit_action_type(false);
@@ -1661,7 +1697,7 @@ async fn recommit_after_failed_put(fails: fn(&str, &str) -> bool) {
             )
             .await
             .unwrap_err();
-        let ctx = format!("{operation:?}, mode: {mode}");
+        let ctx = format!("layout: {layout}, {operation:?}, mode: {mode}");
         assert!(!store.is_armed(), "{ctx}");
         assert_eq!(table.pending_commits().await.unwrap(), [instant.as_str()]);
         assert_eq!(
@@ -1718,6 +1754,7 @@ async fn recommit_after_failed_put(fails: fn(&str, &str) -> bool) {
             "{ctx}"
         );
         assert_eq!(rows(dir.path()).await, expected_rows, "{ctx}");
+        index::check_against_rows(dir.path()).await;
     }
 }
 
@@ -1877,56 +1914,30 @@ async fn test_commit_completed_instant_fails() {
     assert_eq!(completed_files(dir.path(), &instant).len(), 1);
 }
 
-async fn column_stats_table(dir: &Path) -> Table {
-    Table::create(dir.to_str().unwrap())
+/// A record index on a table that does not populate meta fields has no
+/// record key column to read, so no instant is started.
+#[tokio::test]
+async fn test_start_commit_record_index_without_meta_fields_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut table = Table::create(dir.path().to_str().unwrap())
         .with_table_name("t")
+        .with_table_type(TableTypeValue::CopyOnWrite)
         .with_record_key_fields(["id"])
-        .with_record_index_enabled(false)
+        .with_populates_meta_fields(false)
         .create()
         .await
-        .unwrap()
-}
-
-#[tokio::test]
-async fn test_start_commit_column_stats_table_refused() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut table = column_stats_table(dir.path()).await;
+        .unwrap();
     let error = table
-        .start_commit(WriteOperationType::Upsert)
+        .start_commit(WriteOperationType::Insert)
         .await
         .unwrap_err();
-    assert!(error.to_string().contains("column_stats"), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("hoodie.populate.meta.fields=false"),
+        "{error}"
+    );
     assert!(table.pending_commits().await.unwrap().is_empty());
-}
-
-/// The refusal runs before the instant's state is read.
-#[tokio::test]
-async fn test_commit_column_stats_table_refused() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut table = column_stats_table(dir.path()).await;
-    for recommit in [false, true] {
-        let commit = if recommit {
-            table
-                .recommit(
-                    "20260101000000000",
-                    Vec::new(),
-                    &schema(),
-                    &CommitOptions::default(),
-                )
-                .await
-        } else {
-            table
-                .commit(
-                    "20260101000000000",
-                    Vec::new(),
-                    &schema(),
-                    &CommitOptions::default(),
-                )
-                .await
-        };
-        let error = commit.unwrap_err();
-        assert!(error.to_string().contains("column_stats"), "{error}");
-    }
 }
 
 /// A second `create_marker` for the same file keeps the one marker.
@@ -2292,6 +2303,1059 @@ async fn test_rollback_pending_rollback_scoped_and_resumed() {
     assert_eq!(rollback_plans(), 0);
     assert!(table.pending_commits().await.unwrap().is_empty());
     assert_eq!(rows(dir.path()).await, expected(&[("a", 1), ("b", 2)]));
+}
+
+/// Staged commits on a table with the default metadata table partitions,
+/// whose `record_index`, `column_stats` and `partition_stats` are compared
+/// with what the write verbs produce for the same rows and with the rows read
+/// back.
+mod index {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use arrow::util::display::{ArrayFormatter, FormatOptions};
+    use arrow_array::{BooleanArray, StructArray};
+
+    use super::*;
+    use crate::file_group::base_file::BaseFile;
+
+    /// Indexed columns whose stats do not depend on the instant or the file name.
+    const COLUMNS: [&str; 5] = [
+        "_hoodie_record_key",
+        "_hoodie_partition_path",
+        "id",
+        "city",
+        "value",
+    ];
+
+    async fn index_table(dir: &Path) -> Table {
+        Table::create(dir.to_str().unwrap())
+            .with_table_name("t")
+            .with_table_type(TableTypeValue::CopyOnWrite)
+            .with_record_key_fields(["id"])
+            .with_partition_fields(["city"])
+            .create()
+            .await
+            .unwrap()
+    }
+
+    /// Rows for a handle: `(id, value, deleted)`.
+    fn mutations(city: &str, rows: &[(&str, i64, bool)]) -> RecordBatch {
+        let ids = Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.0))) as ArrayRef;
+        RecordBatch::try_from_iter([
+            ("_hoodie_record_key", ids.clone()),
+            ("id", ids),
+            ("city", Arc::new(StringArray::from(vec![city; rows.len()]))),
+            (
+                "value",
+                Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.1))),
+            ),
+            (
+                "_hoodie_is_deleted",
+                Arc::new(BooleanArray::from_iter(rows.iter().map(|r| Some(r.2)))),
+            ),
+        ])
+        .unwrap()
+    }
+
+    /// Rows for a write verb: `(id, city, value)`.
+    fn verb_rows(rows: &[(&str, &str, i64)]) -> RecordBatch {
+        let column = |values: Vec<&str>| Arc::new(StringArray::from(values)) as ArrayRef;
+        RecordBatch::try_from_iter([
+            ("id", column(rows.iter().map(|r| r.0).collect())),
+            ("city", column(rows.iter().map(|r| r.1).collect())),
+            (
+                "value",
+                Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.2))) as ArrayRef,
+            ),
+        ])
+        .unwrap()
+    }
+
+    /// `upsert` of `rows`, then `delete_keys` of `deleted` as `(id, city)`.
+    async fn verb_upsert(table: &mut Table, rows: &[(&str, &str, i64)], deleted: &[(&str, &str)]) {
+        if !rows.is_empty() {
+            table.upsert([verb_rows(rows)]).await.unwrap();
+        }
+        if !deleted.is_empty() {
+            let keys = deleted.iter().map(|(id, city)| crate::index::HoodieKey {
+                record_key: id.to_string(),
+                partition_path: format!("city={city}"),
+            });
+            table.delete_keys(keys).await.unwrap();
+        }
+    }
+
+    async fn stage_create(
+        table: &Table,
+        instant: &str,
+        city: &str,
+        file_id: &str,
+        rows: &[(&str, i64, bool)],
+    ) -> WriteStatus {
+        let mut handle = create_handle(table, instant, city, file_id);
+        handle.create_marker().await.unwrap();
+        handle.write(&mutations(city, rows)).await.unwrap();
+        handle.close().await.unwrap()
+    }
+
+    async fn stage_merge(
+        table: &Table,
+        instant: &str,
+        city: &str,
+        base: &str,
+        rows: &[(&str, i64, bool)],
+    ) -> WriteStatus {
+        merge_batch(table, instant, city, base, "0-1-0", &mutations(city, rows))
+            .await
+            .unwrap()
+    }
+
+    async fn commit_staged(table: &mut Table, instant: &str, statuses: Vec<WriteStatus>) {
+        table
+            .commit(instant, statuses, &schema(), &CommitOptions::default())
+            .await
+            .unwrap();
+    }
+
+    fn cell(array: &ArrayRef, row: usize) -> String {
+        ArrayFormatter::try_new(array.as_ref(), &FormatOptions::default())
+            .unwrap()
+            .value(row)
+            .to_string()
+    }
+
+    fn struct_column<'a>(batch: &'a RecordBatch, name: &str) -> &'a StructArray {
+        batch
+            .column_by_name(name)
+            .unwrap()
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .unwrap()
+    }
+
+    /// `(fileName, columnName, "min|max|valueCount|nullCount|isDeleted")` of
+    /// every record of a stats partition, for the columns in [`COLUMNS`].
+    async fn stats_records(table: &Table, partition: &str) -> Vec<(String, String, String)> {
+        if !table
+            .get_metadata_table_partitions()
+            .iter()
+            .any(|p| p == partition)
+        {
+            return Vec::new();
+        }
+        let batch = table
+            .read_metadata_table_partition_arrow(partition, &[])
+            .await
+            .unwrap();
+        if batch.num_rows() == 0 {
+            return Vec::new();
+        }
+        let stats = struct_column(&batch, "ColumnStatsMetadata");
+        (0..batch.num_rows())
+            .map(|row| {
+                let field = |name: &str| cell(stats.column_by_name(name).unwrap(), row);
+                let values = [
+                    "minValue",
+                    "maxValue",
+                    "valueCount",
+                    "nullCount",
+                    "isDeleted",
+                ];
+                (
+                    field("fileName"),
+                    field("columnName"),
+                    values.map(field).join("|"),
+                )
+            })
+            .filter(|(_, column, _)| COLUMNS.contains(&column.as_str()))
+            .collect()
+    }
+
+    /// The integer a formatted stats wrapper such as `{LongWrapper={value: 5}}` holds.
+    fn wrapped_value(formatted: &str) -> i64 {
+        let start = formatted.rfind("value: ").unwrap() + "value: ".len();
+        formatted[start..].trim_end_matches('}').parse().unwrap()
+    }
+
+    struct Row {
+        key: String,
+        partition: String,
+        file_name: String,
+        value: i64,
+    }
+
+    async fn snapshot(table: &Table) -> Vec<Row> {
+        let mut rows = Vec::new();
+        for batch in table.read(&ReadOptions::new()).await.unwrap() {
+            let text = |name: &str| {
+                let column = batch.column_by_name(name).unwrap();
+                let column = arrow_cast::cast(column, &DataType::Utf8).unwrap();
+                let column = column.as_any().downcast_ref::<StringArray>().unwrap();
+                column
+                    .iter()
+                    .map(|v| v.unwrap().to_string())
+                    .collect::<Vec<_>>()
+            };
+            let (keys, partitions, files) = (
+                text("_hoodie_record_key"),
+                text("_hoodie_partition_path"),
+                text("_hoodie_file_name"),
+            );
+            let values = batch.column_by_name("value").unwrap();
+            let values = values.as_any().downcast_ref::<Int64Array>().unwrap();
+            for row in 0..batch.num_rows() {
+                rows.push(Row {
+                    key: keys[row].clone(),
+                    partition: partitions[row].clone(),
+                    file_name: files[row].clone(),
+                    value: values.value(row),
+                });
+            }
+        }
+        rows
+    }
+
+    /// The three index partitions with file names replaced by the rows their
+    /// file holds, so tables written with different file IDs compare equal.
+    /// Column stats are those of the live base files.
+    #[derive(Debug, PartialEq)]
+    struct IndexView {
+        record_index: BTreeMap<String, String>,
+        column_stats: BTreeSet<String>,
+        partition_stats: BTreeSet<String>,
+    }
+
+    async fn index_view(dir: &Path) -> IndexView {
+        let table = Table::new(dir.to_str().unwrap()).await.unwrap();
+        let mut files: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for row in snapshot(&table).await {
+            files
+                .entry(row.file_name)
+                .or_default()
+                .push(format!("{}/{}={}", row.partition, row.key, row.value));
+        }
+        let labels: BTreeMap<String, String> = files
+            .into_iter()
+            .map(|(file, mut rows)| {
+                rows.sort();
+                (file, rows.join(","))
+            })
+            .collect();
+
+        let batch = table
+            .read_metadata_table_partition_arrow("record_index", &[])
+            .await
+            .unwrap();
+        let keys = batch.column_by_name("key").unwrap();
+        let locations = struct_column(&batch, "recordIndexMetadata");
+        let partitions = locations.column_by_name("partitionName").unwrap();
+        let record_index = (0..batch.num_rows())
+            .map(|row| (cell(keys, row), cell(partitions, row)))
+            .collect();
+
+        let column_stats = stats_records(&table, "column_stats")
+            .await
+            .into_iter()
+            .filter_map(|(file, column, stats)| {
+                Some(format!("{}|{column}|{stats}", labels.get(&file)?))
+            })
+            .collect();
+        let partition_stats = stats_records(&table, "partition_stats")
+            .await
+            .into_iter()
+            .map(|(partition, column, stats)| format!("{partition}|{column}|{stats}"))
+            .collect();
+        IndexView {
+            record_index,
+            column_stats,
+            partition_stats,
+        }
+    }
+
+    /// Checks the index partitions against the rows a snapshot reads: the
+    /// record index holds exactly the live keys, and a key lookup plans only
+    /// the file group holding the key; `value` bounds of each live file's
+    /// column stats and of each partition's stats are the rows' bounds, and a
+    /// range filter skips the files outside it.
+    pub(super) async fn check_against_rows(dir: &Path) {
+        let table = Table::new(dir.to_str().unwrap()).await.unwrap();
+        let rows = snapshot(&table).await;
+        let partitions = table.get_metadata_table_partitions();
+        if partitions.iter().any(|p| p == "record_index") {
+            check_record_index(&table, &rows, dir).await;
+        }
+        if partitions.iter().any(|p| p == "column_stats") {
+            check_stats(
+                &table,
+                &rows,
+                partitions.iter().any(|p| p == "partition_stats"),
+            )
+            .await;
+        }
+    }
+
+    async fn check_record_index(table: &Table, rows: &[Row], dir: &Path) {
+        let view = index_view(dir).await;
+        let live: BTreeMap<String, String> = rows
+            .iter()
+            .map(|row| (row.key.clone(), row.partition.clone()))
+            .collect();
+        assert_eq!(view.record_index, live, "record index keys");
+        for row in rows {
+            let options = ReadOptions::new()
+                .with_filters([("id", "=", row.key.as_str())])
+                .unwrap();
+            let slices = table.get_file_slices(&options).await.unwrap();
+            let file_id = row.file_name.parse::<BaseFile>().unwrap().file_id;
+            let planned: Vec<&str> = slices.iter().map(|slice| slice.file_id()).collect();
+            assert_eq!(planned, [file_id.as_str()], "lookup of {}", row.key);
+        }
+    }
+
+    async fn check_stats(table: &Table, rows: &[Row], partition_stats: bool) {
+        let mut file_bounds: BTreeMap<&str, (i64, i64)> = BTreeMap::new();
+        let mut partition_bounds: BTreeMap<&str, (i64, i64)> = BTreeMap::new();
+        for row in rows {
+            for (key, bounds) in [
+                (row.file_name.as_str(), &mut file_bounds),
+                (row.partition.as_str(), &mut partition_bounds),
+            ] {
+                let entry = bounds.entry(key).or_insert((row.value, row.value));
+                *entry = (entry.0.min(row.value), entry.1.max(row.value));
+            }
+        }
+        let value_bounds =
+            |records: Vec<(String, String, String)>| -> BTreeMap<String, (i64, i64)> {
+                records
+                    .into_iter()
+                    .filter(|(_, column, _)| column == "value")
+                    .map(|(name, _, stats)| {
+                        let mut parts = stats.split('|');
+                        let min = wrapped_value(parts.next().unwrap());
+                        let max = wrapped_value(parts.next().unwrap());
+                        (name, (min, max))
+                    })
+                    .collect()
+            };
+        let column_stats = value_bounds(stats_records(table, "column_stats").await);
+        for (file, bounds) in &file_bounds {
+            assert_eq!(
+                column_stats.get(*file),
+                Some(bounds),
+                "column stats of {file}"
+            );
+        }
+        if partition_stats {
+            let partition_stats = value_bounds(stats_records(table, "partition_stats").await);
+            let expected: BTreeMap<String, (i64, i64)> = partition_bounds
+                .iter()
+                .map(|(partition, bounds)| (partition.to_string(), *bounds))
+                .collect();
+            assert_eq!(partition_stats, expected, "partition stats");
+        }
+        for (_, max) in file_bounds.values() {
+            let threshold = max.to_string();
+            let options = ReadOptions::new()
+                .with_filters([("value", ">=", threshold.as_str())])
+                .unwrap();
+            let planned = table.get_file_slices(&options).await.unwrap().len();
+            let expected = file_bounds.values().filter(|(_, m)| m >= max).count();
+            assert_eq!(planned, expected, "files with a value >= {max}");
+        }
+    }
+
+    /// A staged insert into two partitions indexes like `append`.
+    #[tokio::test]
+    async fn test_index_staged_insert_matches_append() {
+        let staged = tempfile::tempdir().unwrap();
+        let mut table = index_table(staged.path()).await;
+        let instant = table
+            .start_commit(WriteOperationType::Insert)
+            .await
+            .unwrap();
+        let statuses = vec![
+            stage_create(
+                &table,
+                &instant,
+                "sf",
+                "group-0",
+                &[("a", 1, false), ("b", 2, false)],
+            )
+            .await,
+            stage_create(&table, &instant, "nyc", "group-1", &[("c", 3, false)]).await,
+        ];
+        assert!(
+            statuses
+                .iter()
+                .all(|status| status.column_ranges().is_some())
+        );
+        commit_staged(&mut table, &instant, statuses).await;
+
+        let verb = tempfile::tempdir().unwrap();
+        let mut oracle = index_table(verb.path()).await;
+        let rows = [("a", "sf", 1), ("b", "sf", 2), ("c", "nyc", 3)];
+        oracle.append([verb_rows(&rows)]).await.unwrap();
+
+        assert_eq!(
+            index_view(staged.path()).await,
+            index_view(verb.path()).await
+        );
+        check_against_rows(staged.path()).await;
+    }
+
+    /// One merge flush that updates, deletes and inserts keys indexes like the
+    /// upsert of the same rows: the deleted key leaves the record index.
+    #[tokio::test]
+    async fn test_index_staged_merge_matches_upsert() {
+        let (staged, verb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (mut table, base) = staged_base(staged.path()).await;
+        let mut oracle = verb_base(verb.path()).await;
+
+        let instant = table
+            .start_commit(WriteOperationType::Upsert)
+            .await
+            .unwrap();
+        let rows = [("a", 10, false), ("b", 2, true), ("d", 4, false)];
+        let status = stage_merge(&table, &instant, "sf", &base, &rows).await;
+        commit_staged(&mut table, &instant, vec![status]).await;
+        verb_upsert(
+            &mut oracle,
+            &[("a", "sf", 10), ("d", "sf", 4)],
+            &[("b", "sf")],
+        )
+        .await;
+
+        let view = index_view(staged.path()).await;
+        assert!(!view.record_index.contains_key("b"));
+        assert_eq!(view, index_view(verb.path()).await);
+        // Java's index records: the insert of `d` and the delete of `b`, not
+        // the update of `a`.
+        assert_eq!(record_index_writes(staged.path(), &instant), 2);
+        check_against_rows(staged.path()).await;
+    }
+
+    /// Records the metadata table deltacommit of `instant` wrote to `record_index`.
+    fn record_index_writes(dir: &Path, instant: &str) -> i64 {
+        let timeline = dir.join(".hoodie/metadata/.hoodie/timeline");
+        let name = metadata_instant_files(dir, instant)
+            .into_iter()
+            .find(|name| name.contains('_') && name.ends_with(".deltacommit"))
+            .unwrap();
+        let bytes = std::fs::read(timeline.join(name)).unwrap();
+        let metadata = HoodieCommitMetadata::from_avro_bytes(&bytes).unwrap();
+        metadata
+            .iter_write_stats()
+            .filter(|(partition, _)| *partition == "record_index")
+            .map(|(_, stat)| stat.num_writes.unwrap_or_default())
+            .sum()
+    }
+
+    /// `sf` holds `a=1, b=2, c=3` in one staged file group; returns its path.
+    async fn staged_base(dir: &Path) -> (Table, String) {
+        let mut table = index_table(dir).await;
+        let instant = table
+            .start_commit(WriteOperationType::Insert)
+            .await
+            .unwrap();
+        let rows = [("a", 1, false), ("b", 2, false), ("c", 3, false)];
+        let status = stage_create(&table, &instant, "sf", "group-0", &rows).await;
+        let base = path(&status);
+        commit_staged(&mut table, &instant, vec![status]).await;
+        (table, base)
+    }
+
+    async fn verb_base(dir: &Path) -> Table {
+        let mut table = index_table(dir).await;
+        let rows = [("a", "sf", 1), ("b", "sf", 2), ("c", "sf", 3)];
+        table.append([verb_rows(&rows)]).await.unwrap();
+        table
+    }
+
+    /// Two flushes into one file group, a create and then a merge of its
+    /// output, and two chained merges of a committed base file, each index
+    /// like one write verb of the flushes' net rows.
+    #[tokio::test]
+    async fn test_index_two_flushes_into_one_file_group() {
+        let (staged, verb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let mut table = index_table(staged.path()).await;
+        let instant = table
+            .start_commit(WriteOperationType::Upsert)
+            .await
+            .unwrap();
+        let first = stage_create(
+            &table,
+            &instant,
+            "sf",
+            "group-0",
+            &[("a", 1, false), ("b", 2, false)],
+        )
+        .await;
+        let second = stage_merge(
+            &table,
+            &instant,
+            "sf",
+            &path(&first),
+            &[("a", 10, false), ("c", 3, false)],
+        )
+        .await;
+        let base = path(&second);
+        commit_staged(&mut table, &instant, vec![first, second]).await;
+        let mut oracle = index_table(verb.path()).await;
+        let rows = [("a", "sf", 10), ("b", "sf", 2), ("c", "sf", 3)];
+        oracle.append([verb_rows(&rows)]).await.unwrap();
+        assert_eq!(
+            index_view(staged.path()).await,
+            index_view(verb.path()).await
+        );
+
+        let instant = table
+            .start_commit(WriteOperationType::Upsert)
+            .await
+            .unwrap();
+        let first = stage_merge(&table, &instant, "sf", &base, &[("d", 4, false)]).await;
+        let second = merge_batch(
+            &table,
+            &instant,
+            "sf",
+            &path(&first),
+            "0-1-0",
+            &mutations("sf", &[("b", 2, true)]),
+        )
+        .await
+        .unwrap();
+        commit_staged(&mut table, &instant, vec![first, second]).await;
+        verb_upsert(&mut oracle, &[("d", "sf", 4)], &[("b", "sf")]).await;
+        assert_eq!(
+            index_view(staged.path()).await,
+            index_view(verb.path()).await
+        );
+        check_against_rows(staged.path()).await;
+    }
+
+    /// A recommit from checkpointed JSON statuses indexes like the upsert,
+    /// with column ranges in the JSON, and with ranges the commit replaces by
+    /// the file's footer: none, as in a status written before they were added,
+    /// ranges in a form this release does not read or missing a count or
+    /// `rangeKnown`, ranges that leave out indexed columns, and known ranges
+    /// of columns with values that lack a bound.
+    #[tokio::test]
+    async fn test_index_recommit_from_json_with_and_without_ranges() {
+        let verb = tempfile::tempdir().unwrap();
+        let mut oracle = verb_base(verb.path()).await;
+        verb_upsert(
+            &mut oracle,
+            &[("a", "sf", 10), ("e", "nyc", 5)],
+            &[("b", "sf")],
+        )
+        .await;
+        let expected = index_view(verb.path()).await;
+
+        let variants = [
+            "kept",
+            "removed",
+            "unreadable",
+            "no_counts",
+            "no_range_known",
+            "empty",
+            "subset",
+            "no_min",
+        ];
+        for ranges in variants {
+            let parsed = matches!(ranges, "kept" | "empty" | "subset" | "no_min");
+            let staged = tempfile::tempdir().unwrap();
+            let (table, base) = staged_base(staged.path()).await;
+            let mut table = table;
+            let instant = table
+                .start_commit(WriteOperationType::Upsert)
+                .await
+                .unwrap();
+            let statuses = [
+                stage_merge(
+                    &table,
+                    &instant,
+                    "sf",
+                    &base,
+                    &[("a", 10, false), ("b", 2, true)],
+                )
+                .await,
+                stage_create(&table, &instant, "nyc", "group-1", &[("e", 5, false)]).await,
+            ];
+            let checkpointed: Vec<String> = statuses
+                .iter()
+                .map(|status| {
+                    let mut json = serde_json::to_value(status).unwrap();
+                    let object = json.as_object_mut().unwrap();
+                    assert!(object.contains_key("columnRanges"));
+                    let items = object["columnRanges"].as_array_mut().unwrap();
+                    match ranges {
+                        "unreadable" => items[0]["minValue"] = serde_json::json!({"uuid": "x"}),
+                        "no_counts" => items.iter_mut().for_each(|item| {
+                            item.as_object_mut().unwrap().remove("valueCount");
+                        }),
+                        "no_range_known" => items.iter_mut().for_each(|item| {
+                            item.as_object_mut().unwrap().remove("rangeKnown");
+                        }),
+                        "empty" => items.clear(),
+                        "subset" => items.truncate(1),
+                        "no_min" => items.iter_mut().for_each(|item| {
+                            item["minValue"] = serde_json::Value::Null;
+                        }),
+                        _ => {}
+                    }
+                    if ranges == "removed" {
+                        object.remove("columnRanges");
+                    }
+                    json.to_string()
+                })
+                .collect();
+            drop(table);
+
+            let mut restarted = Table::new(staged.path().to_str().unwrap()).await.unwrap();
+            let statuses: Vec<WriteStatus> = checkpointed
+                .iter()
+                .map(|json| serde_json::from_str(json).unwrap())
+                .collect();
+            assert!(
+                statuses
+                    .iter()
+                    .all(|status| status.column_ranges().is_some() == parsed),
+                "ranges: {ranges}"
+            );
+            restarted
+                .recommit(&instant, statuses, &schema(), &CommitOptions::default())
+                .await
+                .unwrap();
+            assert_eq!(
+                index_view(staged.path()).await,
+                expected,
+                "ranges: {ranges}"
+            );
+            check_against_rows(staged.path()).await;
+        }
+    }
+
+    /// A double bound survives the checkpoint's JSON exactly, so an equality
+    /// filter on the file's only value still plans it after a recommit. A
+    /// bound written as a JSON number does not parse exactly, so the commit
+    /// reads the file's footer instead.
+    #[tokio::test]
+    async fn test_index_recommit_keeps_exact_double_bounds() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Utf8, false),
+            Field::new("city", DataType::Utf8, false),
+            Field::new("value", DataType::Float64, false),
+        ]));
+        let value = 1.1234567890123461_f64;
+        for numeric in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut table = index_table(dir.path()).await;
+            let instant = table
+                .start_commit(WriteOperationType::Insert)
+                .await
+                .unwrap();
+            let mut handle = CreateHandle::builder(table.base_url().as_str())
+                .with_resolved_options(table.hudi_options())
+                .with_data_schema(schema.clone())
+                .with_instant_time(&instant)
+                .with_partition_path(partition("sf"))
+                .with_file_id("group-0")
+                .with_write_token("0-1-0")
+                .with_task_partition_id(0)
+                .build()
+                .unwrap();
+            handle.create_marker().await.unwrap();
+            let ids = Arc::new(StringArray::from(vec!["a"])) as ArrayRef;
+            let rows = RecordBatch::try_from_iter([
+                ("_hoodie_record_key", ids.clone()),
+                ("id", ids),
+                ("city", Arc::new(StringArray::from(vec!["sf"])) as ArrayRef),
+                (
+                    "value",
+                    Arc::new(arrow_array::Float64Array::from(vec![value])),
+                ),
+            ])
+            .unwrap();
+            handle.write(&rows).await.unwrap();
+            let status = handle.close().await.unwrap();
+            let mut json = serde_json::to_value(&status).unwrap();
+            if numeric {
+                let items = json["columnRanges"].as_array_mut().unwrap();
+                let item = items
+                    .iter_mut()
+                    .find(|item| item["columnName"] == "value")
+                    .unwrap();
+                for bound in ["minValue", "maxValue"] {
+                    item[bound] = serde_json::json!({ "double": value });
+                }
+            }
+            let checkpoint = json.to_string();
+            drop(table);
+
+            let mut restarted = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+            let status: WriteStatus = serde_json::from_str(&checkpoint).unwrap();
+            assert_eq!(status.column_ranges().is_some(), !numeric, "{checkpoint}");
+            restarted
+                .recommit(&instant, vec![status], &schema, &CommitOptions::default())
+                .await
+                .unwrap();
+            let options = ReadOptions::new()
+                .with_filters([("value", "=", "1.1234567890123461")])
+                .unwrap();
+            let rows: usize = restarted
+                .read(&options)
+                .await
+                .unwrap()
+                .iter()
+                .map(RecordBatch::num_rows)
+                .sum();
+            assert_eq!(rows, 1, "numeric: {numeric}");
+        }
+    }
+
+    /// A commit refused for a conflict after its metadata table updates, then
+    /// rolled back, leaves the index partitions as the other commit left them.
+    #[tokio::test]
+    async fn test_index_rollback_after_conflict_restores_indexes() {
+        let (staged, verb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (mut table, base) = staged_base(staged.path()).await;
+        let first = table
+            .start_commit(WriteOperationType::Upsert)
+            .await
+            .unwrap();
+        let second = table
+            .start_commit(WriteOperationType::Upsert)
+            .await
+            .unwrap();
+        let winner = stage_merge(&table, &first, "sf", &base, &[("a", 10, false)]).await;
+        let loser = merge_batch(
+            &table,
+            &second,
+            "sf",
+            &base,
+            "0-2-0",
+            &mutations("sf", &[("b", 2, true), ("f", 6, false)]),
+        )
+        .await
+        .unwrap();
+        commit_staged(&mut table, &first, vec![winner]).await;
+        let error = table
+            .commit(&second, vec![loser], &schema(), &CommitOptions::default())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("conflicts"), "{error}");
+        assert!(table.rollback(&second).await.unwrap());
+
+        let mut oracle = verb_base(verb.path()).await;
+        verb_upsert(&mut oracle, &[("a", "sf", 10)], &[]).await;
+        assert_eq!(
+            index_view(staged.path()).await,
+            index_view(verb.path()).await
+        );
+        check_against_rows(staged.path()).await;
+    }
+
+    /// Partition stats count a file another handle committed after the
+    /// committing handle loaded its timeline.
+    #[tokio::test]
+    async fn test_index_partition_stats_include_commits_since_the_handle_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut table = index_table(dir.path()).await;
+        let mut other = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+        other
+            .append([verb_rows(&[("z", "sf", 1000)])])
+            .await
+            .unwrap();
+
+        let instant = table
+            .start_commit(WriteOperationType::Insert)
+            .await
+            .unwrap();
+        let status = stage_create(&table, &instant, "sf", "group-0", &[("a", 5, false)]).await;
+        commit_staged(&mut table, &instant, vec![status]).await;
+        check_against_rows(dir.path()).await;
+    }
+
+    /// Two open instants insert into one partition and complete out of order:
+    /// the partition stats of the later-completing, earlier-requested commit,
+    /// which count both files, are the ones a reader sees.
+    #[tokio::test]
+    async fn test_index_partition_stats_of_commits_completed_out_of_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut table = index_table(dir.path()).await;
+        let first = table
+            .start_commit(WriteOperationType::Insert)
+            .await
+            .unwrap();
+        let second = table
+            .start_commit(WriteOperationType::Insert)
+            .await
+            .unwrap();
+        let early = stage_create(&table, &first, "sf", "group-0", &[("a", 1, false)]).await;
+        let late = stage_create(&table, &second, "sf", "group-1", &[("b", 100, false)]).await;
+        commit_staged(&mut table, &second, vec![late]).await;
+        commit_staged(&mut table, &first, vec![early]).await;
+        check_against_rows(dir.path()).await;
+    }
+
+    /// A key a create flush holds twice is one record index insert, as Java
+    /// reads a base file's keys into a set.
+    #[tokio::test]
+    async fn test_index_key_twice_in_one_file_inserted_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut table = index_table(dir.path()).await;
+        let instant = table
+            .start_commit(WriteOperationType::Insert)
+            .await
+            .unwrap();
+        let rows = [("a", 1, false), ("a", 2, false)];
+        let status = stage_create(&table, &instant, "sf", "group-0", &rows).await;
+        commit_staged(&mut table, &instant, vec![status]).await;
+        let view = index_view(dir.path()).await;
+        assert_eq!(
+            view.record_index,
+            BTreeMap::from([("a".to_string(), "city=sf".to_string())])
+        );
+        assert_eq!(record_index_writes(dir.path(), &instant), 1);
+    }
+
+    /// Whether the `partition_stats` record of `value` in `partition` is a
+    /// tight bound.
+    async fn tight_partition_stats(dir: &Path, partition: &str) -> bool {
+        let table = Table::new(dir.to_str().unwrap()).await.unwrap();
+        let batch = table
+            .read_metadata_table_partition_arrow("partition_stats", &[])
+            .await
+            .unwrap();
+        let stats = struct_column(&batch, "ColumnStatsMetadata");
+        let (files, columns, tight) = (
+            stats.column_by_name("fileName").unwrap(),
+            stats.column_by_name("columnName").unwrap(),
+            stats.column_by_name("isTightBound").unwrap(),
+        );
+        let row = (0..batch.num_rows())
+            .find(|&row| cell(files, row) == partition && cell(columns, row) == "value")
+            .unwrap();
+        cell(tight, row) == "true"
+    }
+
+    /// Partition stats stay tight bounds when the only pending instants are
+    /// requested after the commit's, or do not write index records, such as
+    /// an earlier pending clean.
+    #[tokio::test]
+    async fn test_index_partition_stats_stay_tight_without_earlier_pending_writes() {
+        for pending in ["later commit", "earlier clean"] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut table = index_table(dir.path()).await;
+            let instant = table
+                .start_commit(WriteOperationType::Insert)
+                .await
+                .unwrap();
+            if pending == "later commit" {
+                table
+                    .start_commit(WriteOperationType::Insert)
+                    .await
+                    .unwrap();
+            } else {
+                let earlier = instant.parse::<u64>().unwrap() - 1;
+                let clean = dir
+                    .path()
+                    .join(format!(".hoodie/timeline/{earlier:017}.clean.requested"));
+                std::fs::write(clean, b"").unwrap();
+            }
+            let status = stage_create(&table, &instant, "sf", "group-0", &[("a", 1, false)]).await;
+            commit_staged(&mut table, &instant, vec![status]).await;
+            assert!(
+                tight_partition_stats(dir.path(), "city=sf").await,
+                "{pending}"
+            );
+            check_against_rows(dir.path()).await;
+        }
+    }
+
+    /// A merge-on-read compaction that completes while a delta commit
+    /// requested before it is pending keeps that delta commit's values in the
+    /// partition stats, which readers merge in requested-instant order.
+    #[tokio::test]
+    async fn test_index_compaction_beside_a_pending_delta_commit_keeps_its_partition_stats() {
+        use crate::storage::fault::BeforeRequestStore;
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap().to_string();
+        let mut table = Table::create(&uri)
+            .with_table_name("t")
+            .with_table_type(TableTypeValue::MergeOnRead)
+            .with_record_key_fields(["id"])
+            .with_partition_fields(["city"])
+            .create()
+            .await
+            .unwrap();
+        table.append([verb_rows(&[("a", "sf", 1)])]).await.unwrap();
+        table.upsert([verb_rows(&[("a", "sf", 2)])]).await.unwrap();
+        let compaction_uri = uri.clone();
+        let compaction = Box::pin(async move {
+            let mut compactor = Table::new(&compaction_uri).await.unwrap();
+            assert!(compactor.compact().await.unwrap().requested_time.is_some());
+        });
+        let mut writer = Table::new(&uri).await.unwrap();
+        let store = BeforeRequestStore::before_put(
+            writer.file_system_view.storage.object_store.clone(),
+            |path| !path.as_ref().contains("/.hoodie/"),
+            compaction,
+        );
+        set_store(&mut writer, store.clone());
+        writer
+            .upsert([verb_rows(&[("b", "sf", 1000)])])
+            .await
+            .unwrap();
+        assert!(!store.is_armed(), "the compaction did not run");
+
+        let table = Table::new(&uri).await.unwrap();
+        let bounds = stats_records(&table, "partition_stats")
+            .await
+            .into_iter()
+            .find(|(partition, column, _)| partition == "city=sf" && column == "value")
+            .map(|(_, _, stats)| {
+                let mut parts = stats.split('|');
+                (
+                    wrapped_value(parts.next().unwrap()),
+                    wrapped_value(parts.next().unwrap()),
+                )
+            });
+        let max = snapshot(&table).await.iter().map(|row| row.value).max();
+        assert_eq!(max, Some(1000));
+        assert!(bounds.is_some_and(|(_, high)| high >= 1000), "{bounds:?}");
+    }
+
+    /// A key deleted from one partition and inserted into another is indexed
+    /// at its new file group only.
+    #[tokio::test]
+    async fn test_index_key_moved_across_partitions() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut table, base) = staged_base(dir.path()).await;
+        let instant = table
+            .start_commit(WriteOperationType::Upsert)
+            .await
+            .unwrap();
+        let statuses = vec![
+            stage_merge(&table, &instant, "sf", &base, &[("a", 1, true)]).await,
+            stage_create(&table, &instant, "nyc", "group-1", &[("a", 7, false)]).await,
+        ];
+        commit_staged(&mut table, &instant, statuses).await;
+        let view = index_view(dir.path()).await;
+        assert_eq!(
+            view.record_index.get("a").map(String::as_str),
+            Some("city=nyc")
+        );
+        check_against_rows(dir.path()).await;
+    }
+
+    /// A key inserted into two file groups fails the commit, as Java's
+    /// `reduceByKeys` fails it, before any side effect: the instant can then be
+    /// recommitted with one of the files, or rolled back.
+    #[tokio::test]
+    async fn test_index_key_inserted_into_two_file_groups_refused() {
+        for then in ["recommit", "rollback"] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut table = index_table(dir.path()).await;
+            let instant = table
+                .start_commit(WriteOperationType::Insert)
+                .await
+                .unwrap();
+            let statuses = vec![
+                stage_create(&table, &instant, "sf", "group-0", &[("a", 1, false)]).await,
+                stage_create(&table, &instant, "nyc", "group-1", &[("a", 2, false)]).await,
+            ];
+            let error = table
+                .commit(
+                    &instant,
+                    statuses.clone(),
+                    &schema(),
+                    &CommitOptions::default(),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("'a' is inserted into two file groups"),
+                "{error}"
+            );
+            assert_eq!(table.pending_commits().await.unwrap(), [instant.as_str()]);
+            assert_eq!(metadata_writes(dir.path(), &instant), Vec::<String>::new());
+            assert_eq!(markers(&table, &instant).await.len(), 2);
+
+            if then == "recommit" {
+                table
+                    .recommit(
+                        &instant,
+                        statuses[..1].to_vec(),
+                        &schema(),
+                        &CommitOptions::default(),
+                    )
+                    .await
+                    .unwrap();
+                assert!(!dir.path().join(path(&statuses[1])).exists());
+                assert_eq!(completed_metadata_commits(dir.path(), &instant), 1);
+            } else {
+                assert!(table.rollback(&instant).await.unwrap());
+                assert!(table.pending_commits().await.unwrap().is_empty());
+                assert_eq!(metadata_writes(dir.path(), &instant), Vec::<String>::new());
+            }
+            check_against_rows(dir.path()).await;
+        }
+    }
+
+    /// A merge that only updates keys reads neither its new nor its previous
+    /// base file for the record index.
+    #[tokio::test]
+    async fn test_index_update_only_merge_reads_no_base_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut table, base) = staged_base(dir.path()).await;
+        let instant = table
+            .start_commit(WriteOperationType::Upsert)
+            .await
+            .unwrap();
+        let status = stage_merge(&table, &instant, "sf", &base, &[("a", 10, false)]).await;
+        let store = Arc::new(crate::storage::fault::GetFails(
+            table.file_system_view.storage.object_store.clone(),
+            |path| path.contains("/group-0_") && path.ends_with(".parquet"),
+        ));
+        set_store(&mut table, store);
+        commit_staged(&mut table, &instant, vec![status]).await;
+        check_against_rows(dir.path()).await;
+    }
+
+    /// Statuses carry column ranges only when the handle's options list the
+    /// `column_stats` partition.
+    #[tokio::test]
+    async fn test_status_column_ranges_follow_column_stats() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut table = create_table(dir.path(), true).await;
+        let instant = table
+            .start_commit(WriteOperationType::Insert)
+            .await
+            .unwrap();
+        let status = stage(&table, &instant, "sf", "group-0", &[("a", 1)]).await;
+        assert!(status.column_ranges().is_none());
+        let json = serde_json::to_value(&status).unwrap();
+        assert!(json.get("columnRanges").is_none(), "{json}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut table = index_table(dir.path()).await;
+        let instant = table
+            .start_commit(WriteOperationType::Insert)
+            .await
+            .unwrap();
+        let status = stage(&table, &instant, "sf", "group-0", &[("a", 1), ("b", 7)]).await;
+        let ranges = status.column_ranges().unwrap();
+        let value = ranges.iter().find(|r| r.column_name == "value").unwrap();
+        assert_eq!(
+            (value.min_value.clone(), value.max_value.clone()),
+            (
+                Some(crate::metadata::table::encode::ColumnStatValue::Long(1)),
+                Some(crate::metadata::table::encode::ColumnStatValue::Long(7))
+            )
+        );
+    }
 }
 
 /// A file to stage: its city, file ID and rows.
@@ -3747,6 +4811,114 @@ async fn test_commit_log_refused_while_clustering_pending() {
     std::fs::remove_file(&clustering).unwrap();
     commit_all(&mut table, &instant, vec![log]).await;
     assert_eq!(rows(dir.path()).await, expected(&[("a", 3)]));
+}
+
+/// A table whose metadata table indexes only `index`, of the record index
+/// and column stats.
+async fn indexed_table(dir: &Path, table_type: TableTypeValue, index: &str) -> Table {
+    Table::create(dir.to_str().unwrap())
+        .with_table_name("t")
+        .with_table_type(table_type)
+        .with_record_key_fields(["id"])
+        .with_partition_fields(["city"])
+        .with_record_index_enabled(index == "record_index")
+        .with_column_stats_enabled(index == "column_stats")
+        .with_partition_stats_enabled(false)
+        .create()
+        .await
+        .unwrap()
+}
+
+/// The index updates read only the base files a commit writes, so a
+/// merge-on-read table whose metadata table holds an index is refused
+/// before an instant is created, and its commit before the instant's state
+/// is read.
+#[tokio::test]
+async fn test_merge_on_read_table_with_indexes_refused() {
+    for index in ["record_index", "column_stats"] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut table = indexed_table(dir.path(), TableTypeValue::MergeOnRead, index).await;
+        let error = table
+            .start_commit(WriteOperationType::Upsert)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("MERGE_ON_READ"), "{error}");
+        assert!(error.contains(&format!("'{index}'")), "{error}");
+        assert!(table.pending_commits().await.unwrap().is_empty());
+        for recommit in [false, true] {
+            let options = CommitOptions::default();
+            let commit = if recommit {
+                table
+                    .recommit("20260101000000000", Vec::new(), &schema(), &options)
+                    .await
+            } else {
+                table
+                    .commit("20260101000000000", Vec::new(), &schema(), &options)
+                    .await
+            };
+            let error = commit.unwrap_err().to_string();
+            assert!(error.contains(&format!("'{index}'")), "{error}");
+        }
+    }
+}
+
+/// The index updates do not drop the record keys of the file groups a
+/// replacecommit replaces, so a replace operation on a table whose metadata
+/// table holds an index is refused before an instant is created, and the
+/// commit of a replacecommit another writer started is refused before any
+/// side effect, leaving the instant to roll back.
+#[tokio::test]
+async fn test_replace_operations_with_indexes_refused() {
+    use WriteOperationType::*;
+    for index in ["record_index", "column_stats"] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut table = indexed_table(dir.path(), TableTypeValue::CopyOnWrite, index).await;
+        for operation in [InsertOverwrite, InsertOverwriteTable, DeletePartition] {
+            // A partition delete names its partitions, or it is refused first.
+            let options = match operation {
+                DeletePartition => StartCommitOptions::new().with_partition_paths(["city=sf"]),
+                _ => StartCommitOptions::new(),
+            };
+            let error = table
+                .start_commit_with_options(operation, &options)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("replacecommits"), "{operation:?}: {error}");
+            assert!(error.contains(&format!("'{index}'")), "{error}");
+        }
+        assert!(table.pending_commits().await.unwrap().is_empty());
+
+        let other = tempfile::tempdir().unwrap();
+        let mut unindexed = create_table(other.path(), true).await;
+        let instant = unindexed.start_commit(InsertOverwrite).await.unwrap();
+        for name in instant_files(&other.path().join(".hoodie/timeline"), &instant) {
+            std::fs::copy(
+                other.path().join(".hoodie/timeline").join(&name),
+                dir.path().join(".hoodie/timeline").join(&name),
+            )
+            .unwrap();
+        }
+        let staged = stage(&table, &instant, "sf", "group-0", &[("a", 1)]).await;
+        let error = table
+            .commit(
+                &instant,
+                vec![staged.clone()],
+                &schema(),
+                &CommitOptions::new(),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("replacecommits"), "{error}");
+        assert!(error.contains(&format!("'{index}'")), "{error}");
+        assert!(dir.path().join(path(&staged)).exists());
+        assert!(metadata_writes(dir.path(), &instant).is_empty());
+        assert_eq!(table.pending_commits().await.unwrap(), [instant.as_str()]);
+        assert!(table.rollback(&instant).await.unwrap());
+        assert!(!dir.path().join(path(&staged)).exists());
+    }
 }
 
 /// The partition paths a static overwrite starts with are the ones a

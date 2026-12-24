@@ -103,17 +103,20 @@ and append uses the existing log block framing. Runnable examples are in
   size estimate before the next batch. The caller opens a new handle
   when rolling over. `close().await` finalizes the file and returns
   a `WriteStatus` that wraps the existing Java-compatible `HoodieWriteStat`
-  and exposes it through `stat()`. The wrapper leaves room to add per-record
-  index changes later. A write failure invalidates the handle and fails the
-  flush.
+  and exposes it through `stat()`. When the handle's options list the
+  `column_stats` metadata table partition, create and merge statuses also
+  carry the file's footer column ranges through `column_ranges()`, as Java's
+  `HoodieWriteStat#getColumnStats`. A write failure invalidates the handle and
+  fails the flush.
 - The caller owns checkpoint recovery, index updates, and commit publication.
   A COW caller can publish through the `Table` commit API below, which
   reconciles abandoned files against markers; a caller that commits on its
   own reconciles them itself. A retried flush uses a new write token.
   For overwrite it sends the replacement scope to the coordinator separately
   from the stats, so a replace commit can retire file groups with zero new
-  files. If the coordinator needs per-record index updates from the handle,
-  those require a separate result contract.
+  files. A status carries no record keys; a coordinator that updates a
+  record index itself reads them from the staged files, as `Table::commit`
+  does.
 
 ## Create
 
@@ -237,8 +240,9 @@ following Java's write client:
    the metadata table for the instant, fenced or completed, and fences its
    deltacommit anew. It then deletes marked files that no merged status
    names (`HoodieTable#reconcileAgainstMarkers`), writes partition metafiles,
-   and updates the metadata table `files` partition, log files included.
-   Under the lock again it
+   and updates the metadata table `files` partition, log files included,
+   and the other partitions the table keeps, as described below. Under the
+   lock again it
    checks that the instant is still inflight, that no pending rollback
    targets it, that no completed replacecommit retired a file group it
    writes, and that each file group's
@@ -348,9 +352,38 @@ the caller completed itself is done, and `recommit` returns it.
 This check is narrower than Java's OCC conflict resolution: it compares base
 files, file IDs and replaced file groups only.
 
-Tables whose metadata table holds `record_index`, `column_stats`, or
-`partition_stats` are refused, since the commit does not derive keys or
-column ranges. Any other writer's eager rollback deletes the staged files of
+Besides `files`, a commit on a COW table updates `record_index`,
+`column_stats` and `partition_stats` through the metadata table writer the
+write verbs use, with records derived from the staged files as Java's
+`BaseRecordIndexer#convertMetadataToRecordIndexRecords` derives them from
+commit metadata. These records come from base files only, so a MOR table, and
+a replacecommit, are refused before any side effect when the metadata table
+holds any of the three partitions: a deltacommit's log files, and the file
+groups a replacecommit replaces, would leave them stale. A new file group's
+record keys are inserts. A merged file group's inserts and deletes are the
+keys only its new or only its previous base file holds, read from the files'
+`_hoodie_record_key` columns before any side effect; a merge that reports no
+inserts and no deletes is not read. An
+updated key writes no `record_index` record, as in Java, where the write verbs
+write one at its unchanged location. A key deleted from one file group and
+inserted into another keeps the insert, and a key inserted into two file
+groups fails the commit. A key's delete and its insert elsewhere belong in one
+commit: split over two instants that complete out of order, the delete wins.
+Each file's column ranges come from its status, or from its footer for a
+status whose ranges are missing, do not parse, or leave out an indexed column.
+Partition stats are recomputed over the latest file slices once the commit
+has reloaded its timeline, leaving out the base files the merges replaced.
+Readers order metadata table records by requested instant, so a write that
+completes while an earlier-requested commit, delta commit, replace commit,
+compaction, clustering or log compaction is pending writes partition stats
+that widen the records before them instead of replacing them. A staged commit
+decides from the timeline it lists after fencing its metadata table
+deltacommit; the write verbs and compaction decide from the timeline they list
+as they start, before minting their instant, so an instant another writer
+mints in between is not seen. Concurrent writers on one table are outside the
+single-writer model (#1294).
+
+Any other writer's eager rollback deletes the staged files of
 every open instant: the Rust write verbs such as `append` roll back every
 pending instant, and so does a Java writer with the EAGER failed-writes
 cleaning policy. Metadata table compaction is skipped while any instant is
