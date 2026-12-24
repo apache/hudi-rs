@@ -789,9 +789,10 @@ impl SampleTable {
 
     /// Where a table-services fixture keeps Hudi's view of its timeline:
     /// `instants.tsv`, the instant time, action and state of each instant
-    /// Java's active timeline lists, and `files.jsonl`, each timeline file's
-    /// name, whether Java reads it as Avro, text or empty, and its contents
-    /// (the first Avro record as `GenericData.toString` renders it).
+    /// Java's active timeline lists (the pending-writes fixtures add Java's
+    /// completion time as a fourth column), and `files.jsonl`, each timeline
+    /// file's name, whether Java reads it as Avro, text or empty, and its
+    /// contents (the first Avro record as `GenericData.toString` renders it).
     pub fn gold_timeline_dir(&self, format: TableFormat) -> String {
         let zip_path = self.zip_path_for(format);
         extract_test_table(zip_path.as_ref())
