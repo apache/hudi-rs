@@ -466,6 +466,27 @@ async fn test_copy_on_write_delete_requests() {
     assert_eq!(serial_round_trips(&requests), 12, "{report}");
 }
 
+/// A delete of no keys returns before it touches storage: it neither rolls
+/// back failed writes nor requests an instant.
+async fn assert_empty_delete_makes_no_requests(table_type: TableTypeValue) {
+    let (result, requests) = requests_of(table_type, async |table| {
+        table.delete_keys([]).await.unwrap().num_deletes
+    })
+    .await;
+    assert_eq!(result, 0);
+    assert_eq!(profile(&requests), expected(&[]), "{requests:?}");
+}
+
+#[tokio::test]
+async fn test_merge_on_read_empty_delete_requests() {
+    assert_empty_delete_makes_no_requests(TableTypeValue::MergeOnRead).await;
+}
+
+#[tokio::test]
+async fn test_copy_on_write_empty_delete_requests() {
+    assert_empty_delete_makes_no_requests(TableTypeValue::CopyOnWrite).await;
+}
+
 /// A delete that reaches two file groups puts their delete logs together.
 #[tokio::test]
 async fn test_merge_on_read_delete_puts_file_group_logs_together() {
@@ -502,7 +523,7 @@ async fn test_write_after_failed_write_lists_the_timeline_again() {
     let ((), clean) = requests_of(TableTypeValue::MergeOnRead, upsert).await;
 
     let (failed, after_failure) = requests_of(TableTypeValue::MergeOnRead, async |table| {
-        let failed = crate::write::append::generate_instant_time().await;
+        let failed = crate::write::append::generate_instant_time("local").await;
         let storage = table.file_system_view.storage.clone();
         for state in ["requested", "inflight"] {
             storage
