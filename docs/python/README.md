@@ -90,6 +90,10 @@ print(sorted(snapshot.column("doc_id").to_pylist()))  # ['doc1', 'doc2', 'doc4']
 | Add rows, replace the table, replace some partitions | [Write](write.md) | `append`, `overwrite`, `dynamic_partition_overwrite` |
 | Merge (upsert) rows by key, update some columns, keep the latest version | [Merge by key](merge-by-key.md) | `upsert`, `update_columns` |
 | Update or delete rows by a predicate or by key | [Update and delete](update-and-delete.md) | `update`, `delete`, `delete_keys`, `delete_records` |
+| Read to Arrow, pandas or Polars; select columns; filter; stream batches | [Read](read.md) | `read`, `read_stream`, `HudiReadOptions` |
+| Read the table as it was at a point in time | [Time travel](time-travel.md) | `with_as_of_timestamp` |
+| Read only what changed since a commit, checkpoint a consumer | [Incremental reads](incremental-reads.md) | `HudiQueryType.Incremental` |
+| Query with DuckDB, Polars, pandas, DataFusion SQL, Ray, Daft | [Integrations](integrations.md) | |
 
 ## More resources
 

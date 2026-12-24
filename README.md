@@ -199,7 +199,8 @@ under [Documentation](#documentation).
 
 - Quick start: the [Python and Rust quick start guide](https://hudi.apache.org/docs/python-rust-quick-start-guide)
   on the Hudi website, and the shorter [quick start above](https://github.com/apache/hudi-rs#quick-start).
-- Python user guide, one page per task (create, write, merge by key, update and delete): [`docs/python`](https://github.com/apache/hudi-rs/blob/main/docs/python/README.md).
+- Python user guide, one page per task (create, write, merge by key, update and delete, read,
+  time travel, incremental reads): [`docs/python`](https://github.com/apache/hudi-rs/blob/main/docs/python/README.md).
 - Rust API reference: [docs.rs/hudi](https://docs.rs/hudi) (the `hudi` crate re-exports
   [`hudi-core`](https://docs.rs/hudi-core) and, with the `datafusion` feature,
   [`hudi-datafusion`](https://docs.rs/hudi-datafusion)).

@@ -130,7 +130,7 @@ upserts (`update_columns`) work on copy-on-write tables only.
 
 New tables are written at table version 9 (Hudi 1.1). `table_version=8` writes version 8
 (Hudi 1.0) for readers that do not read version 9 yet. Both have completion times on their
-timeline, which incremental reads use. hudi-rs reads tables at
+timeline, which [incremental reads](incremental-reads.md) use. hudi-rs reads tables at
 versions 6, 8 and 9.
 
 ```python
