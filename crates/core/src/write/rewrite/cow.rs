@@ -446,7 +446,7 @@ pub(super) fn restamp_file_name(batch: &RecordBatch, out_name: &str) -> Result<R
 /// The record key of each of `batch`'s rows. A table that does not populate
 /// meta fields stores no usable `_hoodie_record_key`, so its keys are rendered
 /// from the record key fields, as the index renders them to locate the rows.
-fn row_record_keys(
+pub(super) fn row_record_keys(
     hudi_configs: &crate::config::HudiConfigs,
     batch: &RecordBatch,
 ) -> Result<StringArray> {
@@ -470,7 +470,7 @@ fn row_partition_paths(
     crate::write::append::repeated_strings(partition, batch.num_rows())
 }
 
-fn populates_meta_fields(hudi_configs: &crate::config::HudiConfigs) -> bool {
+pub(super) fn populates_meta_fields(hudi_configs: &crate::config::HudiConfigs) -> bool {
     hudi_configs
         .get_or_default(crate::config::table::HudiTableConfig::PopulatesMetaFields)
         .into()

@@ -5158,7 +5158,66 @@ async fn test_cow_upsert_and_delete_without_meta_fields() {
             vec![("a".to_string(), 10), ("e".to_string(), 5)],
             "record_index={record_index}"
         );
+        if record_index {
+            let keys: Vec<HoodieKey> = [("a", "sf"), ("b", "sf"), ("c", "nyc"), ("d", "nyc")]
+                .iter()
+                .map(|(key, city)| HoodieKey {
+                    record_key: key.to_string(),
+                    partition_path: format!("city={city}"),
+                })
+                .collect();
+            let located = hudi_core::index::for_table_checked(&table)
+                .await
+                .tag_location(&table, &keys)
+                .await
+                .unwrap();
+            assert!(located[&keys[0]].is_some(), "a is still indexed");
+            for key in &keys[1..] {
+                assert!(
+                    located[key].is_none(),
+                    "{} was deleted but is still indexed",
+                    key.record_key
+                );
+            }
+        }
     }
+}
+
+/// An upsert on an EVENT_TIME_ORDERING table without meta fields is refused
+/// before an instant is requested: the merge would resolve to append-only and
+/// let an older row replace a newer one.
+#[tokio::test]
+async fn test_cow_upsert_without_meta_fields_refuses_event_time_ordering() {
+    let dir = tempdir().unwrap();
+    let mut table = Table::create(dir.path().to_str().unwrap())
+        .with_table_name("trips")
+        .with_record_key_fields(["id"])
+        .with_partition_fields(["city"])
+        .with_ordering_fields(["value"])
+        .with_option("hoodie.record.merge.mode", "EVENT_TIME_ORDERING")
+        .with_populates_meta_fields(false)
+        .create()
+        .await
+        .unwrap();
+    table
+        .append([partitioned_batch(vec![("a", "sf", 10)])])
+        .await
+        .unwrap();
+    let before = timelines_and_markers(dir.path());
+
+    let err = table
+        .upsert([partitioned_batch(vec![("a", "sf", 1)])])
+        .await
+        .expect_err("an event-time upsert without meta fields must be refused");
+    assert!(
+        matches!(err, CoreError::Unsupported(ref msg) if msg.contains("EVENT_TIME_ORDERING")),
+        "{err:?}"
+    );
+    assert_eq!(timelines_and_markers(dir.path()), before);
+    assert_eq!(
+        rows_by_id(&table.read(&ReadOptions::new()).await.unwrap()),
+        vec![("a".to_string(), 10)]
+    );
 }
 
 /// An append whose batch declares a column non-nullable keeps the table's
@@ -6135,4 +6194,60 @@ async fn test_cow_filter_on_meta_field_with_meta_fields() {
     assert_eq!(deleted.num_deletes, 1);
     let rows = rows_by_id(&table.read(&ReadOptions::new()).await.unwrap());
     assert_eq!(rows, vec![("a".to_string(), 99)]);
+}
+
+/// Overwrites on a table without meta fields keep the record index in step:
+/// the rows they write stay indexed and the rows they replace are dropped.
+#[tokio::test]
+async fn test_overwrites_without_meta_fields_keep_record_index_in_step() {
+    for dynamic in [false, true] {
+        let dir = tempdir().unwrap();
+        let mut table = Table::create(dir.path().to_str().unwrap())
+            .with_table_name("trips")
+            .with_record_key_fields(["id"])
+            .with_partition_fields(["city"])
+            .with_populates_meta_fields(false)
+            .with_record_index_enabled(true)
+            .create()
+            .await
+            .unwrap();
+        table
+            .append([partitioned_batch(vec![("a", "sf", 1), ("b", "sf", 2)])])
+            .await
+            .unwrap();
+        let replacement = [partitioned_batch(vec![("a", "sf", 10), ("x", "sf", 11)])];
+        if dynamic {
+            table
+                .dynamic_partition_overwrite(replacement)
+                .await
+                .unwrap();
+        } else {
+            table.overwrite(replacement).await.unwrap();
+        }
+
+        let keys: Vec<HoodieKey> = ["a", "b", "x"]
+            .iter()
+            .map(|key| HoodieKey {
+                record_key: key.to_string(),
+                partition_path: "city=sf".to_string(),
+            })
+            .collect();
+        let located = hudi_core::index::for_table_checked(&table)
+            .await
+            .tag_location(&table, &keys)
+            .await
+            .unwrap();
+        assert!(
+            located[&keys[0]].is_some(),
+            "dynamic={dynamic}: a was rewritten"
+        );
+        assert!(
+            located[&keys[1]].is_none(),
+            "dynamic={dynamic}: b was replaced"
+        );
+        assert!(
+            located[&keys[2]].is_some(),
+            "dynamic={dynamic}: x was written"
+        );
+    }
 }
