@@ -21,7 +21,10 @@ use crate::error::Result;
 use crate::metadata::meta_field::MetaField;
 use apache_avro::schema::Schema as AvroSchema;
 use apache_avro::types::Value as AvroValue;
-use arrow_array::{RecordBatch, StringArray};
+use arrow::compute::nullif;
+use arrow_array::cast::AsArray;
+use arrow_array::types::Int32Type;
+use arrow_array::{BooleanArray, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use once_cell::sync::Lazy;
 use serde_json::Value as JsonValue;
@@ -219,7 +222,16 @@ pub fn transform_delete_record_batch(
     // column, so a long ordering column can carry an int for a small value.
     let ordering_val_array = match target_ordering_type {
         Some(target) if target != batch.schema().field(2).data_type() => {
-            arrow::compute::cast(batch.column(2), target).map_err(CoreError::ArrowError)?
+            // An int 0 means the delete has no ordering value. Once cast it is
+            // an ordinary value ("0", 0.0, the epoch), so it becomes null first.
+            let values = match batch.column(2).as_primitive_opt::<Int32Type>() {
+                Some(ints) => {
+                    let is_zero = BooleanArray::from_unary(ints, |v| v == 0);
+                    nullif(ints, &is_zero).map_err(CoreError::ArrowError)?
+                }
+                None => batch.column(2).clone(),
+            };
+            arrow::compute::cast(&values, target).map_err(CoreError::ArrowError)?
         }
         _ => batch.column(2).clone(),
     };
@@ -249,11 +261,7 @@ pub fn transform_delete_record_batch(
             DataType::Utf8,
             true,
         )),
-        Arc::new(Field::new(
-            ordering_field,
-            ordering_val_type,
-            batch.schema().field(2).is_nullable(),
-        )),
+        Arc::new(Field::new(ordering_field, ordering_val_type, true)),
     ];
     let new_schema = SchemaRef::from(Schema::new(new_fields));
     RecordBatch::try_new(new_schema, new_columns).map_err(CoreError::ArrowError)

@@ -35,11 +35,22 @@ use std::sync::Arc;
 pub struct MaxOrderingInfo {
     event_time_ordering: OwnedRow,
     commit_time_ordering: OwnedRow,
+    /// Whether no processed record had an ordering value.
     is_event_time_zero: bool,
+    /// Latest commit time among the records without an ordering value. A delete
+    /// without one applies to every earlier version, whatever the others carry.
+    natural_order_commit_time: Option<OwnedRow>,
 }
 
 impl MaxOrderingInfo {
     pub fn is_greater_than(&self, event_time: Row, commit_time: Row) -> bool {
+        if self
+            .natural_order_commit_time
+            .as_ref()
+            .is_some_and(|natural| natural.row() > commit_time)
+        {
+            return true;
+        }
         if self.is_event_time_zero {
             self.commit_time_ordering.row() > commit_time
         } else {
@@ -50,6 +61,9 @@ impl MaxOrderingInfo {
     }
 }
 
+/// Collects the max orderings of each key in `batch`.
+///
+/// Without an ordering field configured, only commit time orders the records.
 pub fn process_batch_for_max_orderings(
     batch: &RecordBatch,
     max_ordering: &mut HashMap<OwnedRow, MaxOrderingInfo>,
@@ -62,28 +76,39 @@ pub fn process_batch_for_max_orderings(
         return Ok(());
     }
 
-    let ordering_fields: Vec<String> = hudi_configs.get(HudiTableConfig::OrderingFields)?.into();
-    let ordering_field = ordering_fields.first().ok_or_else(|| {
-        crate::error::CoreError::Config(crate::config::error::ConfigError::NotFound(
-            HudiTableConfig::OrderingFields.as_ref().to_string(),
-        ))
-    })?;
+    let ordering_fields: Vec<String> = hudi_configs
+        .try_get(HudiTableConfig::OrderingFields)?
+        .map(Into::into)
+        .unwrap_or_default();
 
     let keys = extract_record_keys(key_converter, batch)?;
-    let event_times =
-        extract_event_time_ordering_values(event_time_converter, batch, ordering_field)?;
+    let event_times = ordering_fields
+        .first()
+        .map(|field| extract_event_time_ordering_values(event_time_converter, batch, field))
+        .transpose()?;
     let commit_times = extract_commit_time_ordering_values(commit_time_converter, batch)?;
     for i in 0..batch.num_rows() {
         let key = keys.row(i).owned();
-        let event_time = event_times.row(i).owned();
         let commit_time = commit_times.row(i).owned();
-        let is_event_time_zero = is_event_time_zero(event_time.row(), event_time_converter)?;
+        let (event_time, is_event_time_zero) = match &event_times {
+            Some(rows) => (
+                rows.row(i).owned(),
+                is_event_time_zero(rows.row(i), event_time_converter)?,
+            ),
+            None => (commit_time.clone(), true),
+        };
+        let natural_order_commit_time = is_event_time_zero.then(|| commit_time.clone());
 
         match max_ordering.get_mut(&key) {
             Some(info) => {
-                if event_time > info.event_time_ordering {
+                if !is_event_time_zero
+                    && (info.is_event_time_zero || event_time > info.event_time_ordering)
+                {
                     info.event_time_ordering = event_time;
-                    info.is_event_time_zero = is_event_time_zero;
+                    info.is_event_time_zero = false;
+                }
+                if natural_order_commit_time > info.natural_order_commit_time {
+                    info.natural_order_commit_time = natural_order_commit_time;
                 }
                 if commit_time > info.commit_time_ordering {
                     info.commit_time_ordering = commit_time;
@@ -96,6 +121,7 @@ pub fn process_batch_for_max_orderings(
                         event_time_ordering: event_time,
                         commit_time_ordering: commit_time,
                         is_event_time_zero,
+                        natural_order_commit_time,
                     },
                 );
             }
@@ -105,6 +131,7 @@ pub fn process_batch_for_max_orderings(
     Ok(())
 }
 
+/// Whether an ordering value means "no ordering value": null, or an integer 0.
 pub fn is_event_time_zero(
     event_time_row: Row,
     event_time_converter: &RowConverter,
@@ -116,6 +143,9 @@ pub fn is_event_time_zero(
         "Expected exactly one row for event time conversion"
     );
     let event_time = &event_times[0];
+    if event_time.is_null(0) {
+        return Ok(true);
+    }
 
     let is_zero = match event_time.data_type() {
         DataType::Int8 => {
@@ -371,6 +401,7 @@ mod tests {
             event_time_ordering: event_times.row(1).owned(), // 200
             commit_time_ordering: commit_times.row(1).owned(), // "20240102000000"
             is_event_time_zero: false,
+            natural_order_commit_time: None,
         };
 
         // Test: the info's event time is larger
@@ -405,6 +436,7 @@ mod tests {
             event_time_ordering: event_times.row(0).owned(), // 0
             commit_time_ordering: commit_times.row(1).owned(), // "20240102000000"
             is_event_time_zero: true,
+            natural_order_commit_time: None,
         };
 
         // When event time is zero, only commit time matters
@@ -569,46 +601,83 @@ mod tests {
     }
 
     #[test]
-    fn test_process_batch_for_max_orderings_missing_config() {
-        let batch = create_test_delete_batch();
-        let schema = batch.schema();
-        let (key_converter, event_time_converter, commit_time_converter) =
-            create_test_converters(schema);
-
-        // Create configs without OrderingFields
-        let hudi_configs = Arc::new(HudiConfigs::empty());
-
-        let mut max_ordering = HashMap::new();
-
-        let result = process_batch_for_max_orderings(
-            &batch,
-            &mut max_ordering,
-            &key_converter,
-            &event_time_converter,
-            &commit_time_converter,
-            hudi_configs,
-        );
-
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_process_batch_for_max_orderings_empty_ordering_config() {
+    fn test_process_batch_for_max_orderings_without_ordering_field_uses_commit_time() {
         let batch = create_test_delete_batch();
         let (key_converter, event_time_converter, commit_time_converter) =
             create_test_converters(batch.schema());
-        let hudi_configs = Arc::new(HudiConfigs::new([(HudiTableConfig::OrderingFields, "")]));
 
-        let result = process_batch_for_max_orderings(
-            &batch,
-            &mut HashMap::new(),
-            &key_converter,
-            &event_time_converter,
-            &commit_time_converter,
-            hudi_configs,
-        );
+        for hudi_configs in [
+            HudiConfigs::empty(),
+            HudiConfigs::new([(HudiTableConfig::OrderingFields, "")]),
+        ] {
+            let mut max_ordering = HashMap::new();
+            process_batch_for_max_orderings(
+                &batch,
+                &mut max_ordering,
+                &key_converter,
+                &event_time_converter,
+                &commit_time_converter,
+                Arc::new(hudi_configs),
+            )
+            .unwrap();
 
-        assert!(result.is_err());
+            let event_times = event_time_converter
+                .convert_columns(&[batch.column(3).clone()])
+                .unwrap();
+            let commit_times = commit_time_converter
+                .convert_columns(&[Arc::new(StringArray::from(vec!["0", "9"]))])
+                .unwrap();
+            assert_eq!(max_ordering.len(), 3);
+            for info in max_ordering.values() {
+                assert!(info.is_greater_than(event_times.row(0), commit_times.row(0)));
+                assert!(!info.is_greater_than(event_times.row(0), commit_times.row(1)));
+            }
+        }
+    }
+
+    /// A delete without an ordering value applies to every earlier version even
+    /// when the same key also has a delete with one, in either order.
+    #[test]
+    fn test_process_batch_for_max_orderings_mixes_deletes_with_and_without_ordering() {
+        let schema = create_test_delete_schema();
+        let (key_converter, event_time_converter, commit_time_converter) =
+            create_test_converters(schema.clone());
+        let event_times = event_time_converter
+            .convert_columns(&[Arc::new(UInt32Array::from(vec![5, 20]))])
+            .unwrap();
+        let commit_times = commit_time_converter
+            .convert_columns(&[Arc::new(StringArray::from(vec!["1", "2", "3", "4", "5"]))])
+            .unwrap();
+
+        for (commits, orderings) in [(["2", "4"], [10, 0]), (["4", "2"], [0, 10])] {
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(StringArray::from(commits.to_vec())),
+                    Arc::new(StringArray::from(vec!["key1", "key1"])),
+                    Arc::new(StringArray::from(vec!["part1", "part1"])),
+                    Arc::new(UInt32Array::from(orderings.to_vec())),
+                ],
+            )
+            .unwrap();
+            let mut max_ordering = HashMap::new();
+            process_batch_for_max_orderings(
+                &batch,
+                &mut max_ordering,
+                &key_converter,
+                &event_time_converter,
+                &commit_time_converter,
+                create_test_hudi_configs(),
+            )
+            .unwrap();
+            let info = max_ordering.values().next().unwrap();
+
+            // Ordering 20 beats the delete ordered 10, not the one at commit 4.
+            assert!(info.is_greater_than(event_times.row(1), commit_times.row(2)));
+            assert!(!info.is_greater_than(event_times.row(1), commit_times.row(4)));
+            // Ordering 5 loses to the delete ordered 10 at any commit.
+            assert!(info.is_greater_than(event_times.row(0), commit_times.row(4)));
+        }
     }
 
     #[test]
@@ -692,6 +761,7 @@ mod tests {
             event_time_ordering: event_times.row(0).owned(),
             commit_time_ordering: commit_times.row(0).owned(),
             is_event_time_zero: false,
+            natural_order_commit_time: None,
         };
 
         let cloned = original.clone();
