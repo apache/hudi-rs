@@ -97,7 +97,7 @@ empty commit.
 ## Overwrite the table
 
 `overwrite` replaces every row in the table with the input, as one replace commit. The
-replaced files stay on storage, so time travel to a commit before the
+replaced files stay on storage, so [time travel](time-travel.md) to a commit before the
 overwrite still reads them.
 
 ```python

@@ -42,6 +42,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::fmt::Formatter;
 use std::hash::{Hash, Hasher};
+use std::ops::Bound;
 use std::str::FromStr;
 
 /// A [FileGroup] contains multiple [FileSlice]s within a partition,
@@ -298,6 +299,73 @@ impl FileGroup {
         Ok(self)
     }
 
+    /// The log files with no completion time, written by an instant below
+    /// `archival_boundary`, that a slice with a base file starts after: placed
+    /// by requested time, though their completion time could put them in a
+    /// later slice.
+    pub(crate) fn archived_log_files_to_place<'a>(
+        &'a self,
+        archival_boundary: &'a str,
+    ) -> impl Iterator<Item = &'a LogFile> + 'a {
+        self.file_slices
+            .values()
+            .flat_map(|file_slice| &file_slice.log_files)
+            .filter(move |log_file| {
+                log_file.completion_time.is_none()
+                    && log_file.delta_commit_time.as_str() < archival_boundary
+                    && self
+                        .base_instants_after(&log_file.delta_commit_time)
+                        .next()
+                        .is_some()
+            })
+    }
+
+    /// The instants of the slices with a base file that start after `instant`,
+    /// in order.
+    pub(crate) fn base_instants_after<'a>(
+        &'a self,
+        instant: &str,
+    ) -> impl Iterator<Item = &'a str> + 'a {
+        self.file_slices
+            .range::<str, _>((Bound::Excluded(instant), Bound::Unbounded))
+            .filter(|(_, file_slice)| file_slice.base_file.is_some())
+            .map(|(instant, _)| instant.as_str())
+    }
+
+    /// The instant of the latest slice that starts at or before
+    /// `completion_time`, where a log file completed then belongs.
+    pub(crate) fn slice_starting_by(&self, completion_time: &str) -> Option<&str> {
+        self.file_slices
+            .range::<str, _>((Bound::Unbounded, Bound::Included(completion_time)))
+            .next_back()
+            .map(|(instant, _)| instant.as_str())
+    }
+
+    /// Move `log_file` into the slice starting at `slice`, dropping a slice
+    /// without a base file that it leaves empty.
+    pub(crate) fn move_log_file(&mut self, log_file: &LogFile, slice: &str) {
+        let Some(from) = self
+            .file_slices
+            .iter()
+            .find(|(_, file_slice)| file_slice.log_files.contains(log_file))
+            .map(|(instant, _)| instant.clone())
+        else {
+            return;
+        };
+        if from == slice || !self.file_slices.contains_key(slice) {
+            return;
+        }
+        if let Some(file_slice) = self.file_slices.get_mut(&from) {
+            file_slice.log_files.remove(log_file);
+            if file_slice.base_file.is_none() && file_slice.log_files.is_empty() {
+                self.file_slices.remove(&from);
+            }
+        }
+        if let Some(file_slice) = self.file_slices.get_mut(slice) {
+            file_slice.log_files.insert(log_file.clone());
+        }
+    }
+
     /// Retrieves a reference to the closest [FileSlice] that was created on or before the given
     /// `timestamp`.
     ///
@@ -403,6 +471,122 @@ mod tests {
             "add_log_files_from_names must order its input too, got slices keyed {:?}",
             by_name.file_slices.keys().collect::<Vec<_>>()
         );
+    }
+
+    const ARCHIVED_FILE_ID: &str = "7483a08a-02f1-4510-bc1d-1317924f4189-0";
+
+    fn archived_test_log_file(requested: &str, completion: Option<&str>) -> LogFile {
+        let mut lf =
+            LogFile::from_str(&format!(".{ARCHIVED_FILE_ID}_{requested}.log.1_0-16-23")).unwrap();
+        lf.completion_time = completion.map(str::to_string);
+        lf
+    }
+
+    /// Only a log file with no completion time, below the archival boundary,
+    /// and followed by a slice with a base file may belong to a later slice;
+    /// moved there, it leaves the slice it was in.
+    #[test]
+    fn test_archived_log_files_to_place_and_move() {
+        let file_group = |log_files: Vec<LogFile>| {
+            let mut fg = FileGroup::new(
+                ARCHIVED_FILE_ID.to_string(),
+                EMPTY_PARTITION_PATH.to_string(),
+            );
+            for instant in ["20260101000000100", "20260101000000300"] {
+                fg.add_base_file_from_name(&format!("{ARCHIVED_FILE_ID}_0-7-24_{instant}.parquet"))
+                    .unwrap();
+            }
+            fg.add_log_files(log_files).unwrap();
+            fg
+        };
+        let boundary = "20260101000000400";
+        let to_place = |fg: &FileGroup, boundary: &str| {
+            fg.archived_log_files_to_place(boundary)
+                .map(|lf| lf.delta_commit_time.clone())
+                .collect::<Vec<_>>()
+        };
+
+        let completed = file_group(vec![archived_test_log_file(
+            "20260101000000200",
+            Some("20260101000000250"),
+        )]);
+        assert!(to_place(&completed, boundary).is_empty());
+        let active = file_group(vec![archived_test_log_file("20260101000000200", None)]);
+        assert!(
+            to_place(&active, "20260101000000200").is_empty(),
+            "an instant at the boundary is not archived"
+        );
+        let in_latest_slice = file_group(vec![archived_test_log_file("20260101000000350", None)]);
+        assert!(to_place(&in_latest_slice, boundary).is_empty());
+
+        let mut archived = file_group(vec![
+            archived_test_log_file("20260101000000150", None),
+            archived_test_log_file("20260101000000200", None),
+        ]);
+        assert_eq!(
+            to_place(&archived, boundary),
+            ["20260101000000150", "20260101000000200"]
+        );
+        assert_eq!(
+            archived.slice_starting_by("20260101000000310"),
+            Some("20260101000000300")
+        );
+        archived.move_log_file(
+            &archived_test_log_file("20260101000000200", None),
+            "20260101000000300",
+        );
+        let instants = |slice: &str| {
+            archived.file_slices[slice]
+                .log_files
+                .iter()
+                .map(|lf| lf.delta_commit_time.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(instants("20260101000000100"), ["20260101000000150"]);
+        assert_eq!(instants("20260101000000300"), ["20260101000000200"]);
+    }
+
+    /// A log-only file group with an archived delta commit's log file, which
+    /// has no completion time, and an active one's forms one slice starting at
+    /// the archived instant, rather than the archived one starting a slice of
+    /// its own that the active one's hides.
+    #[test]
+    fn test_add_log_files_with_an_archived_log_forms_one_slice() {
+        let mut fg = FileGroup::new(
+            ARCHIVED_FILE_ID.to_string(),
+            EMPTY_PARTITION_PATH.to_string(),
+        );
+        fg.add_log_files([
+            archived_test_log_file("20260101000000200", Some("20260101000000250")),
+            archived_test_log_file("20260101000000100", None),
+        ])
+        .unwrap();
+        assert_eq!(
+            fg.file_slices.keys().collect::<Vec<_>>(),
+            ["20260101000000100"]
+        );
+        assert_eq!(fg.file_slices["20260101000000100"].log_files.len(), 2);
+    }
+
+    /// Log files completed in another order than requested form one slice
+    /// starting at the earliest requested instant, as Java's
+    /// `HoodieFileGroup.addLogFiles` starts it.
+    #[test]
+    fn test_add_log_files_starts_a_log_only_slice_at_the_earliest_instant() {
+        let mut fg = FileGroup::new(
+            ARCHIVED_FILE_ID.to_string(),
+            EMPTY_PARTITION_PATH.to_string(),
+        );
+        fg.add_log_files([
+            archived_test_log_file("20260101000000100", Some("20260101000000400")),
+            archived_test_log_file("20260101000000200", Some("20260101000000300")),
+        ])
+        .unwrap();
+        assert_eq!(
+            fg.file_slices.keys().collect::<Vec<_>>(),
+            ["20260101000000100"]
+        );
+        assert_eq!(fg.file_slices["20260101000000100"].log_files.len(), 2);
     }
 
     // ============================================================================
