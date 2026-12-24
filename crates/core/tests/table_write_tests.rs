@@ -5090,6 +5090,77 @@ async fn test_base_file_footer_omits_bloom_filter_without_meta_fields() {
     );
 }
 
+/// Without populated meta fields, copy-on-write upserts and deletes key the
+/// stored rows by their record key fields, with either index.
+#[tokio::test]
+async fn test_cow_upsert_and_delete_without_meta_fields() {
+    for record_index in [true, false] {
+        let dir = tempdir().unwrap();
+        let mut table = Table::create(dir.path().to_str().unwrap())
+            .with_table_name("trips")
+            .with_record_key_fields(["id"])
+            .with_partition_fields(["city"])
+            .with_populates_meta_fields(false)
+            .with_record_index_enabled(record_index)
+            .create()
+            .await
+            .unwrap();
+        table
+            .append([partitioned_batch(vec![
+                ("a", "sf", 1),
+                ("b", "sf", 2),
+                ("c", "nyc", 3),
+                ("e", "nyc", 5),
+            ])])
+            .await
+            .unwrap();
+
+        let upsert = table
+            .upsert([partitioned_batch(vec![("a", "sf", 10), ("d", "nyc", 4)])])
+            .await
+            .unwrap();
+        assert_eq!(
+            (upsert.num_updates, upsert.num_inserts),
+            (1, 1),
+            "record_index={record_index}"
+        );
+        assert_eq!(
+            rows_by_id(&table.read(&ReadOptions::new()).await.unwrap()),
+            vec![
+                ("a".to_string(), 10),
+                ("b".to_string(), 2),
+                ("c".to_string(), 3),
+                ("d".to_string(), 4),
+                ("e".to_string(), 5),
+            ],
+            "record_index={record_index}"
+        );
+
+        let deleted = table
+            .delete_keys([
+                HoodieKey {
+                    record_key: "b".to_string(),
+                    partition_path: "city=sf".to_string(),
+                },
+                HoodieKey {
+                    record_key: "c".to_string(),
+                    partition_path: String::new(),
+                },
+            ])
+            .await
+            .unwrap();
+        assert_eq!(deleted.num_deletes, 2, "record_index={record_index}");
+
+        let deleted = table.delete("value = 4").await.unwrap();
+        assert_eq!(deleted.num_deletes, 1, "record_index={record_index}");
+        assert_eq!(
+            rows_by_id(&table.read(&ReadOptions::new()).await.unwrap()),
+            vec![("a".to_string(), 10), ("e".to_string(), 5)],
+            "record_index={record_index}"
+        );
+    }
+}
+
 /// An append whose batch declares a column non-nullable keeps the table's
 /// nullable declaration, so the file holding nulls stays readable.
 #[tokio::test]
