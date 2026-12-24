@@ -568,7 +568,13 @@ async fn test_existing_instant_file_is_a_write_conflict() {
             "{table_type:?}: the {suffix} PUT was not hit"
         );
         assert!(
-            matches!(err, crate::error::CoreError::WriteConflict(_)),
+            matches!(
+                err,
+                crate::error::CoreError::WriteConflict {
+                    reason: crate::error::WriteConflictReason::InstantLost,
+                    ..
+                }
+            ),
             "{table_type:?} {suffix}: {err}"
         );
         assert_eq!(

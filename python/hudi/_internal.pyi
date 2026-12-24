@@ -33,7 +33,7 @@ Resources:
 """
 
 from dataclasses import dataclass
-from typing import Any, ClassVar, Dict, List, Optional, Protocol, Tuple, Union
+from typing import Any, ClassVar, Dict, List, Literal, Optional, Protocol, Tuple, Union
 
 import pyarrow  # type: ignore[import-untyped]
 
@@ -94,7 +94,16 @@ class HudiWriteConflictError(HudiCoreError):
     creation writes the metadata table's first instants under fixed names, so a conflict
     there comes from files a failed creation left behind, and every retry fails the same
     way until they are removed.
+
+    ``reason`` says whether the write's instant is still the caller's.
+    ``"instant_lost"``: another writer started, completed or rolled back the instant,
+    or a pending rollback targets it, so leave it alone and write again under a new
+    instant. ``"conflicting_write"``: the instant is still the caller's, but another
+    writer's commit changed a file group it writes, so roll it back and write again
+    against the table's current state, or give up.
     """
+
+    reason: Literal["instant_lost", "conflicting_write"]
 
 class HudiInvalidConfigError(HudiCoreError):
     """

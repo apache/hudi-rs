@@ -25,11 +25,18 @@ use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use futures::FutureExt;
 
 use crate::config::table::TableTypeValue;
-use crate::error::CoreError;
+use crate::error::{CoreError, WriteConflictReason};
 use crate::metadata::commit::HoodieCommitMetadata;
 use crate::storage::fault::{BeforeRequestStore, DeleteFails, FaultyPutStore, PutFault};
 use crate::table::{ReadOptions, Table};
 use crate::write::{CommitOptions, CreateHandle, MergeHandle, WriteOperationType, WriteStatus};
+
+/// Whether `error` is a write conflict for `reason` whose message holds each
+/// of `parts`.
+fn is_conflict(error: &CoreError, reason: WriteConflictReason, parts: &[&str]) -> bool {
+    matches!(error, CoreError::WriteConflict { reason: r, message }
+        if *r == reason && parts.iter().all(|part| message.contains(part)))
+}
 
 fn schema() -> SchemaRef {
     Arc::new(Schema::new(vec![
@@ -585,7 +592,11 @@ async fn test_commit_overlapping_merge_conflicts_stays_inflight() {
                 .await
                 .unwrap_err();
             assert!(
-                matches!(&error, CoreError::WriteConflict(message) if message.contains(refusal.as_str())),
+                is_conflict(
+                    &error,
+                    WriteConflictReason::ConflictingWrite,
+                    &[refusal.as_str()]
+                ),
                 "{ctx}: {error}"
             );
             assert_eq!(
@@ -646,9 +657,14 @@ async fn test_commit_insert_only_lists_partition_once() {
         };
         let refused = |error: crate::error::CoreError, file_id: &str| {
             assert!(
-                matches!(&error, CoreError::WriteConflict(message)
-                    if message.contains(&format!("file group '{file_id}'"))
-                        && message.contains("that this commit creates")),
+                is_conflict(
+                    &error,
+                    WriteConflictReason::ConflictingWrite,
+                    &[
+                        &format!("file group '{file_id}'"),
+                        "that this commit creates"
+                    ]
+                ),
                 "{ctx}: {error}"
             );
         };
@@ -812,9 +828,11 @@ async fn test_commit_reuse_of_file_id_archived_since_listing_refused() {
             .await
             .unwrap_err();
         assert!(
-            matches!(&error, CoreError::WriteConflict(message)
-                if message.contains("file group 'group-f'")
-                    && message.contains("that this commit creates")),
+            is_conflict(
+                &error,
+                WriteConflictReason::ConflictingWrite,
+                &["file group 'group-f'", "that this commit creates"]
+            ),
             "{ctx}: {error}"
         );
         assert_eq!(
@@ -921,7 +939,11 @@ async fn test_commit_unreadable_commit_metadata_lists_again() {
             .await
             .unwrap_err();
         assert!(
-            matches!(&error, CoreError::WriteConflict(message) if message.contains("which also wrote file group 'group-x'")),
+            is_conflict(
+                &error,
+                WriteConflictReason::ConflictingWrite,
+                &["which also wrote file group 'group-x'"]
+            ),
             "{ctx}: {error}"
         );
     }
@@ -960,7 +982,11 @@ async fn test_commit_merge_into_replaced_file_group_conflicts() {
             .await
             .unwrap_err();
         assert!(
-            matches!(&error, CoreError::WriteConflict(message) if message.contains("conflicts with a later commit")),
+            is_conflict(
+                &error,
+                WriteConflictReason::ConflictingWrite,
+                &["conflicts with a later commit"]
+            ),
             "{ctx}: {error}"
         );
         assert_eq!(
@@ -1133,7 +1159,7 @@ async fn test_commit_instant_finished_concurrently_fails() {
             "not an inflight commit"
         };
         assert!(
-            matches!(&error, CoreError::WriteConflict(message) if message.contains(expected_error)),
+            is_conflict(&error, WriteConflictReason::InstantLost, &[expected_error]),
             "{ctx}: {error}"
         );
         let completed = usize::from(finisher == "commit");
@@ -1211,7 +1237,11 @@ async fn test_commit_rollback_started_after_first_check_refused() {
             .unwrap_err();
         assert!(!store.is_armed(), "{ctx}");
         assert!(
-            matches!(&error, CoreError::WriteConflict(message) if message.contains("pending rollback")),
+            is_conflict(
+                &error,
+                WriteConflictReason::InstantLost,
+                &["pending rollback"]
+            ),
             "{ctx}: {error}"
         );
         assert!(!dir.path().join(&staged).exists(), "{ctx}");
@@ -1598,7 +1628,11 @@ async fn test_commit_unknown_instant_fails() {
         .await
         .unwrap_err();
     assert!(
-        matches!(&error, CoreError::WriteConflict(message) if message.contains("not an inflight commit")),
+        is_conflict(
+            &error,
+            WriteConflictReason::InstantLost,
+            &["not an inflight commit"]
+        ),
         "{error}"
     );
 }
@@ -1626,7 +1660,11 @@ async fn test_commit_completed_instant_fails() {
         .await
         .unwrap_err();
     assert!(
-        matches!(&error, CoreError::WriteConflict(message) if message.contains("already completed")),
+        is_conflict(
+            &error,
+            WriteConflictReason::InstantLost,
+            &["already completed"]
+        ),
         "{error}"
     );
     assert_eq!(completed_files(dir.path(), &instant).len(), 1);
@@ -2023,7 +2061,11 @@ async fn test_rollback_pending_rollback_scoped_and_resumed() {
         .await
         .unwrap_err();
     assert!(
-        matches!(&error, CoreError::WriteConflict(message) if message.contains("pending rollback")),
+        is_conflict(
+            &error,
+            WriteConflictReason::InstantLost,
+            &["pending rollback"]
+        ),
         "{error}"
     );
 
@@ -2078,7 +2120,11 @@ async fn test_rollback_failed_data_file_delete_resumed() {
             .await
             .unwrap_err();
         assert!(
-            matches!(&error, CoreError::WriteConflict(message) if message.contains("pending rollback")),
+            is_conflict(
+                &error,
+                WriteConflictReason::InstantLost,
+                &["pending rollback"]
+            ),
             "{ctx}: {error}"
         );
         assert!(completed_files(dir.path(), &instant).is_empty(), "{ctx}");

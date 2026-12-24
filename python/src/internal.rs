@@ -43,8 +43,8 @@ use datafusion::error::DataFusionError;
 use hudi::config::plan::HudiPlanConfig;
 use hudi::config::read::HudiReadConfig;
 use hudi::config::table::{HudiTableConfig, TableTypeValue};
-use hudi::error::CoreError;
 use hudi::error::Result as HudiResult;
+use hudi::error::{CoreError, WriteConflictReason};
 use hudi::file_group::file_slice::FileSlice;
 use hudi::file_group::reader::FileGroupReader;
 use hudi::storage::error::StorageError;
@@ -108,7 +108,14 @@ create_exception!(
      depends on. Make sure no other writer is running on the table before retrying. Table\n\
      creation writes the metadata table's first instants under fixed names, so a conflict\n\
      there comes from files a failed creation left behind, and every retry fails the same\n\
-     way until they are removed."
+     way until they are removed.\n\
+     \n\
+     ``reason`` says whether the write's instant is still the caller's.\n\
+     ``\"instant_lost\"``: another writer started, completed or rolled back the instant,\n\
+     or a pending rollback targets it, so leave it alone and write again under a new\n\
+     instant. ``\"conflicting_write\"``: the instant is still the caller's, but another\n\
+     writer's commit changed a file group it writes, so roll it back and write again\n\
+     against the table's current state, or give up."
 );
 create_exception!(
     hudi._internal,
@@ -146,11 +153,26 @@ fn core_error_to_py_err(err: CoreError) -> PyErr {
         PyErrorClass::TableNotFound => HudiTableNotFoundError::new_err(message),
         PyErrorClass::SchemaMismatch => HudiSchemaMismatchError::new_err(message),
         PyErrorClass::Unsupported => HudiUnsupportedError::new_err(message),
-        PyErrorClass::WriteConflict => HudiWriteConflictError::new_err(message),
+        PyErrorClass::WriteConflict(reason) => write_conflict_error(message, reason),
         PyErrorClass::InvalidConfig => HudiInvalidConfigError::new_err(message),
         PyErrorClass::Storage => HudiStorageError::new_err(message),
         PyErrorClass::Core => HudiCoreError::new_err(message),
     }
+}
+
+/// A [`HudiWriteConflictError`] whose `reason` attribute names `reason`.
+#[cfg(not(tarpaulin_include))]
+fn write_conflict_error(message: String, reason: WriteConflictReason) -> PyErr {
+    let err = HudiWriteConflictError::new_err(message);
+    Python::attach(|py| {
+        match err
+            .value(py)
+            .setattr(intern!(py, "reason"), reason.as_str())
+        {
+            Ok(()) => err,
+            Err(failed) => failed,
+        }
+    })
 }
 
 /// The Python exception class for a [`CoreError`], one variant per class.
@@ -159,7 +181,7 @@ enum PyErrorClass {
     TableNotFound,
     SchemaMismatch,
     Unsupported,
-    WriteConflict,
+    WriteConflict(WriteConflictReason),
     InvalidConfig,
     Storage,
     Core,
@@ -170,7 +192,7 @@ fn py_error_class(err: &CoreError) -> PyErrorClass {
         CoreError::TableNotFound(_) => PyErrorClass::TableNotFound,
         CoreError::Schema(_) => PyErrorClass::SchemaMismatch,
         CoreError::Unsupported(_) => PyErrorClass::Unsupported,
-        CoreError::WriteConflict(_) => PyErrorClass::WriteConflict,
+        CoreError::WriteConflict { reason, .. } => PyErrorClass::WriteConflict(*reason),
         CoreError::Config(_) => PyErrorClass::InvalidConfig,
         CoreError::Storage(
             StorageError::ObjectStoreError(_)
@@ -2725,7 +2747,7 @@ mod tests {
     use arrow::record_batch::{RecordBatch, RecordBatchReader};
     use hudi::WriteResult;
     use hudi::config::error::ConfigError;
-    use hudi::error::{CoreError, Result as HudiResult};
+    use hudi::error::{CoreError, Result as HudiResult, WriteConflictReason};
     use hudi::object_store;
     use hudi::storage::error::StorageError;
     use std::collections::HashMap;
@@ -3158,7 +3180,20 @@ mod tests {
             (CoreError::TableNotFound(msg()), PyErrorClass::TableNotFound),
             (CoreError::Schema(msg()), PyErrorClass::SchemaMismatch),
             (CoreError::Unsupported(msg()), PyErrorClass::Unsupported),
-            (CoreError::WriteConflict(msg()), PyErrorClass::WriteConflict),
+            (
+                CoreError::WriteConflict {
+                    reason: WriteConflictReason::InstantLost,
+                    message: msg(),
+                },
+                PyErrorClass::WriteConflict(WriteConflictReason::InstantLost),
+            ),
+            (
+                CoreError::WriteConflict {
+                    reason: WriteConflictReason::ConflictingWrite,
+                    message: msg(),
+                },
+                PyErrorClass::WriteConflict(WriteConflictReason::ConflictingWrite),
+            ),
             (
                 CoreError::Config(ConfigError::ParseLine(msg())),
                 PyErrorClass::InvalidConfig,

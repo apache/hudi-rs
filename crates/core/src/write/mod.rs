@@ -352,7 +352,7 @@ pub(crate) async fn fence_timeline_instant_and(
 
 fn instant_conflict(error: StorageError) -> CoreError {
     match error {
-        StorageError::AlreadyExists(path, _) => CoreError::WriteConflict(format!(
+        StorageError::AlreadyExists(path, _) => CoreError::instant_lost(format!(
             "'{path}' already exists: another writer started the same instant or a failed write left it"
         )),
         error => error.into(),
@@ -1135,6 +1135,7 @@ pub(crate) struct CompletedWrite {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::WriteConflictReason;
 
     #[test]
     fn test_delete_record_list_matches_generic_avro_encoding() -> Result<()> {
@@ -1191,7 +1192,8 @@ mod tests {
         .await
         .unwrap_err();
         assert!(
-            err.to_string().contains("already exists"),
+            matches!(&err, CoreError::WriteConflict { reason: WriteConflictReason::InstantLost, message }
+                if message.contains("already exists")),
             "expected instant conflict, got: {err}"
         );
     }
@@ -1200,7 +1202,8 @@ mod tests {
     fn test_instant_conflict_keeps_other_storage_errors() {
         let err = instant_conflict(StorageError::AlreadyExists("p".to_string(), "e".into()));
         assert!(
-            matches!(&err, CoreError::WriteConflict(m) if m.starts_with("'p' already exists")),
+            matches!(&err, CoreError::WriteConflict { reason: WriteConflictReason::InstantLost, message }
+                if message.starts_with("'p' already exists")),
             "{err:?}"
         );
         let err = instant_conflict(StorageError::InvalidPath("p".to_string()));

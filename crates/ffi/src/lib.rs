@@ -35,21 +35,75 @@
 //! # Errors and panics
 //!
 //! A failing call returns null and leaves a message retrievable with
-//! [`hudi_ffi_last_error`] until the next call on the same thread. Panics are
-//! caught at every boundary and turned into that same null-plus-message, because
-//! a panic unwinding into the caller aborts the process.
+//! [`hudi_ffi_last_error`] until the next call on the same thread. A call that
+//! failed because another writer conflicts with it also leaves a code from
+//! [`hudi_ffi_last_write_conflict`] saying whether the write's instant is still
+//! the caller's. Panics are caught at every boundary and turned into that same
+//! null-plus-message, because a panic unwinding into the caller aborts the
+//! process.
 
-use std::cell::RefCell;
-use std::ffi::{CStr, CString, c_char};
+use std::cell::{Cell, RefCell};
+use std::ffi::{CStr, CString, c_char, c_int};
+use std::fmt::Display;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use arrow::array::RecordBatchIterator;
 use arrow::ffi_stream::FFI_ArrowArrayStream;
+use hudi::error::{CoreError, WriteConflictReason};
 use hudi::file_group::reader::FileGroupReader;
 use hudi::table::{ReadOptions, Table};
 
+/// [`hudi_ffi_last_write_conflict`] when the last call did not fail with a
+/// write conflict.
+pub const HUDI_FFI_NO_WRITE_CONFLICT: c_int = 0;
+/// [`hudi_ffi_last_write_conflict`] when the write's instant is not the
+/// caller's: another writer started, completed or rolled it back, or a pending
+/// rollback targets it. The caller leaves it alone and writes again under a new
+/// instant.
+pub const HUDI_FFI_WRITE_CONFLICT_INSTANT_LOST: c_int = 1;
+/// [`hudi_ffi_last_write_conflict`] when the write's instant is still the
+/// caller's, but another writer's commit changed a file group it writes. The
+/// caller rolls the instant back and writes again, or gives up.
+pub const HUDI_FFI_WRITE_CONFLICT_CONFLICTING_WRITE: c_int = 2;
+
 thread_local! {
     static LAST_ERROR: RefCell<Option<CString>> = const { RefCell::new(None) };
+    static LAST_WRITE_CONFLICT: Cell<c_int> = const { Cell::new(HUDI_FFI_NO_WRITE_CONFLICT) };
+}
+
+/// Why a guarded call failed: its message and its write conflict code.
+struct Failure {
+    message: String,
+    write_conflict: c_int,
+}
+
+impl From<String> for Failure {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            write_conflict: HUDI_FFI_NO_WRITE_CONFLICT,
+        }
+    }
+}
+
+impl Failure {
+    /// `error` after `context`, keeping its write conflict reason as a code.
+    fn core(context: impl Display, error: CoreError) -> Self {
+        let write_conflict = match &error {
+            CoreError::WriteConflict {
+                reason: WriteConflictReason::ConflictingWrite,
+                ..
+            } => HUDI_FFI_WRITE_CONFLICT_CONFLICTING_WRITE,
+            // A reason added later reads as lost, so a caller leaves the
+            // instant alone rather than rolling back one that may not be its own.
+            CoreError::WriteConflict { .. } => HUDI_FFI_WRITE_CONFLICT_INSTANT_LOST,
+            _ => HUDI_FFI_NO_WRITE_CONFLICT,
+        };
+        Self {
+            message: format!("{context}: {error}"),
+            write_conflict,
+        }
+    }
 }
 
 fn set_error(message: impl Into<String>) {
@@ -66,15 +120,17 @@ fn set_error(message: impl Into<String>) {
 /// Every exported function goes through this. A panic that unwinds across the C
 /// ABI aborts the process, so catching it here is what keeps a Rust bug from
 /// killing the process that called us.
-fn guard<T>(what: &str, body: impl FnOnce() -> Result<*mut T, String>) -> *mut T {
+fn guard<T>(what: &str, body: impl FnOnce() -> Result<*mut T, Failure>) -> *mut T {
     // The previous call's message dies here, so `hudi_ffi_last_error` means
     // "the last call failed", not "some call once failed" — a binding that
     // checks the message rather than the return value must not see a stale one.
     LAST_ERROR.with(|slot| *slot.borrow_mut() = None);
+    LAST_WRITE_CONFLICT.set(HUDI_FFI_NO_WRITE_CONFLICT);
     match catch_unwind(AssertUnwindSafe(body)) {
         Ok(Ok(ptr)) => ptr,
-        Ok(Err(message)) => {
-            set_error(format!("{what}: {message}"));
+        Ok(Err(failure)) => {
+            set_error(format!("{what}: {}", failure.message));
+            LAST_WRITE_CONFLICT.set(failure.write_conflict);
             std::ptr::null_mut()
         }
         Err(payload) => {
@@ -162,7 +218,7 @@ pub unsafe extern "C" fn hudi_ffi_table_open(
             .map_err(|e| format!("failed to build a tokio runtime: {e}"))?;
         let inner = runtime
             .block_on(Table::new_with_options(base_uri, options))
-            .map_err(|e| format!("failed to open {base_uri}: {e}"))?;
+            .map_err(|e| Failure::core(format_args!("failed to open {base_uri}"), e))?;
         Ok(Box::into_raw(Box::new(HudiFfiTable { inner, runtime })))
     })
 }
@@ -185,7 +241,7 @@ pub unsafe extern "C" fn hudi_ffi_read_metadata_files_partition(
 ) -> *mut FFI_ArrowArrayStream {
     guard("hudi_ffi_read_metadata_files_partition", || {
         if table.is_null() {
-            return Err("table is null".to_string());
+            return Err("table is null".to_string().into());
         }
         let table = unsafe { &*table };
         let keys = unsafe { as_strs(keys, key_count, "keys") }?;
@@ -193,7 +249,7 @@ pub unsafe extern "C" fn hudi_ffi_read_metadata_files_partition(
         let batch = table
             .runtime
             .block_on(table.inner.read_metadata_table_files_partition_arrow(&keys))
-            .map_err(|e| format!("failed to read the metadata table: {e}"))?;
+            .map_err(|e| Failure::core("failed to read the metadata table", e))?;
 
         let schema = batch.schema();
         let iterator = RecordBatchIterator::new(vec![Ok(batch)].into_iter(), schema);
@@ -241,7 +297,7 @@ pub unsafe extern "C" fn hudi_ffi_reader_open(
             .map_err(|e| format!("failed to build a tokio runtime: {e}"))?;
         let inner = runtime
             .block_on(FileGroupReader::new_with_options(base_uri, options))
-            .map_err(|e| format!("failed to open {base_uri}: {e}"))?;
+            .map_err(|e| Failure::core(format_args!("failed to open {base_uri}"), e))?;
         Ok(Box::into_raw(Box::new(HudiFfiReader { inner, runtime })))
     })
 }
@@ -264,7 +320,7 @@ pub unsafe extern "C" fn hudi_ffi_read_slice(
 ) -> *mut FFI_ArrowArrayStream {
     guard("hudi_ffi_read_slice", || {
         if reader.is_null() {
-            return Err("reader is null".to_string());
+            return Err("reader is null".to_string().into());
         }
         let reader = unsafe { &*reader };
         let base_file_path = unsafe { as_str(base_file_path, "base_file_path") }?;
@@ -277,7 +333,7 @@ pub unsafe extern "C" fn hudi_ffi_read_slice(
                 logs,
                 &ReadOptions::new(),
             ))
-            .map_err(|e| format!("failed to read {base_file_path}: {e}"))?;
+            .map_err(|e| Failure::core(format_args!("failed to read {base_file_path}"), e))?;
 
         // Eager, matching what the cxx bridge does today: one batch wrapped as a
         // stream. `read_file_slice_from_paths_stream` exists and would avoid
@@ -326,6 +382,17 @@ pub extern "C" fn hudi_ffi_last_error() -> *const c_char {
     })
 }
 
+/// Whether the last call on this thread failed because another writer
+/// conflicts with it, and if so whether the write's instant is still the
+/// caller's: [`HUDI_FFI_NO_WRITE_CONFLICT`],
+/// [`HUDI_FFI_WRITE_CONFLICT_INSTANT_LOST`] or
+/// [`HUDI_FFI_WRITE_CONFLICT_CONFLICTING_WRITE`]. The instant's state on the
+/// timeline cannot tell the two apart after a restart.
+#[unsafe(no_mangle)]
+pub extern "C" fn hudi_ffi_last_write_conflict() -> c_int {
+    LAST_WRITE_CONFLICT.get()
+}
+
 /// Panic on purpose, so a caller can prove a panic does not cross the boundary.
 ///
 /// Behind a feature that is off by default, so it is absent from a shipped
@@ -366,12 +433,50 @@ mod tests {
     /// An error becomes null plus a message that names the call.
     #[test]
     fn an_error_becomes_a_null_and_a_message() {
-        let ptr = guard::<u8>("open", || Err("no such table".to_string()));
+        let ptr = guard::<u8>("open", || Err("no such table".to_string().into()));
         assert!(ptr.is_null());
         let message = unsafe { CStr::from_ptr(hudi_ffi_last_error()) }
             .to_str()
             .unwrap();
         assert_eq!(message, "open: no such table");
+    }
+
+    /// A failed call reports a write conflict's reason as its code, the
+    /// message keeps the error's text, and the next call clears the code.
+    #[test]
+    fn a_write_conflict_reports_its_reason() {
+        for (error, code) in [
+            (
+                CoreError::WriteConflict {
+                    reason: WriteConflictReason::InstantLost,
+                    message: "lost".to_string(),
+                },
+                HUDI_FFI_WRITE_CONFLICT_INSTANT_LOST,
+            ),
+            (
+                CoreError::WriteConflict {
+                    reason: WriteConflictReason::ConflictingWrite,
+                    message: "conflicting".to_string(),
+                },
+                HUDI_FFI_WRITE_CONFLICT_CONFLICTING_WRITE,
+            ),
+            (
+                CoreError::Write("failed".to_string()),
+                HUDI_FFI_NO_WRITE_CONFLICT,
+            ),
+        ] {
+            let text = error.to_string();
+            let ptr = guard::<u8>("commit", || Err(Failure::core("failed to commit", error)));
+            assert!(ptr.is_null());
+            assert_eq!(hudi_ffi_last_write_conflict(), code, "{text}");
+            let message = unsafe { CStr::from_ptr(hudi_ffi_last_error()) }
+                .to_str()
+                .unwrap();
+            assert_eq!(message, format!("commit: failed to commit: {text}"));
+
+            let _ = guard::<u8>("next", || Err("other failure".to_string().into()));
+            assert_eq!(hudi_ffi_last_write_conflict(), HUDI_FFI_NO_WRITE_CONFLICT);
+        }
     }
 
     /// A successful call clears the previous failure's message.
@@ -382,7 +487,7 @@ mod tests {
     /// like that same failure.
     #[test]
     fn a_success_clears_the_previous_failure() {
-        let _ = guard::<u8>("first", || Err("first failed".to_string()));
+        let _ = guard::<u8>("first", || Err("first failed".to_string().into()));
         assert!(
             !hudi_ffi_last_error().is_null(),
             "the failure must set a message, or the clearing below is unproven"
@@ -447,7 +552,7 @@ mod tests {
     /// The error slot is per thread, so one thread's failure is not another's.
     #[test]
     fn the_error_slot_is_per_thread() {
-        let _ = guard::<u8>("outer", || Err("outer failed".to_string()));
+        let _ = guard::<u8>("outer", || Err("outer failed".to_string().into()));
         std::thread::spawn(|| {
             assert!(
                 hudi_ffi_last_error().is_null(),

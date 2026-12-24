@@ -135,10 +135,89 @@ pub enum CoreError {
     /// also creates. A commit of an instant that is not inflight, as one never
     /// started or already committed, fails the same way. The caller reads the
     /// table's current state before writing again.
-    #[error("Write conflict: {0}")]
-    WriteConflict(String),
+    ///
+    /// `reason` tells the caller whether the instant is still its own, which
+    /// the instant's state on the timeline cannot tell after a restart.
+    #[error("Write conflict: {message}")]
+    WriteConflict {
+        /// Whether the instant this write started is still the caller's.
+        reason: WriteConflictReason,
+        /// What conflicted.
+        message: String,
+    },
 
     /// Bytes expected to be UTF-8 were not.
     #[error(transparent)]
     Utf8Error(#[from] std::str::Utf8Error),
+}
+
+/// Why a [`CoreError::WriteConflict`] stopped a write, which tells the caller
+/// whether the instant it started is still its own.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteConflictReason {
+    /// The instant is not the caller's: another writer started the same
+    /// instant, or a failed write left an instant file at its time; another
+    /// writer completed it or rolled it back; or a pending rollback targets
+    /// it. A commit of an instant that is not inflight, as one never started
+    /// or already committed, has this reason too. The caller does not roll
+    /// the instant back, and writes again under a new instant.
+    InstantLost,
+    /// The instant is still the caller's and inflight, but another writer's
+    /// completed commit conflicts with it: a file group it merges into has a
+    /// latest base file other than the one it merged from, or a replacecommit
+    /// retired it; another commit wrote a file group it creates; or a file
+    /// was merged from a base file a later instant wrote. The caller decides
+    /// whether to roll the instant back and write again from the table's
+    /// current state.
+    ConflictingWrite,
+}
+
+impl WriteConflictReason {
+    /// The reason's snake_case name, as the language bindings report it:
+    /// `instant_lost` or `conflicting_write`.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::InstantLost => "instant_lost",
+            Self::ConflictingWrite => "conflicting_write",
+        }
+    }
+}
+
+impl CoreError {
+    /// A [`CoreError::WriteConflict`] for an instant that is not the caller's.
+    pub(crate) fn instant_lost(message: impl Into<String>) -> Self {
+        Self::WriteConflict {
+            reason: WriteConflictReason::InstantLost,
+            message: message.into(),
+        }
+    }
+
+    /// A [`CoreError::WriteConflict`] for an instant that is still the
+    /// caller's but conflicts with another writer's commit.
+    pub(crate) fn conflicting_write(message: impl Into<String>) -> Self {
+        Self::WriteConflict {
+            reason: WriteConflictReason::ConflictingWrite,
+            message: message.into(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_write_conflict_displays_message_and_names_reason() {
+        for (error, name) in [
+            (CoreError::instant_lost("m"), "instant_lost"),
+            (CoreError::conflicting_write("m"), "conflicting_write"),
+        ] {
+            assert_eq!(error.to_string(), "Write conflict: m");
+            let CoreError::WriteConflict { reason, .. } = error else {
+                panic!("not a write conflict: {error}");
+            };
+            assert_eq!(reason.as_str(), name);
+        }
+    }
 }
