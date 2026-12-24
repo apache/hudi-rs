@@ -56,6 +56,16 @@ and append uses the existing log block framing. Runnable examples are in
   The caller also supplies the requested instant, partition path, file ID,
   attempt-specific write token, and task partition ID. The task partition ID
   feeds `_hoodie_commit_seqno`.
+- The caller plans these with public helpers.
+  `hudi_core::keygen::partition_path_column` renders each row's partition
+  path with the code the table's own writes use.
+  `hudi_core::index::for_table_checked(&table)` with `tag_location` is the
+  lookup the table's writes run for the file group holding each key (Java
+  `HoodieIndex#tagLocation`), and `Table::get_file_slices` gives that file
+  group's latest slice. `hudi_core::write::new_file_id` mints the ID of a new
+  file group as the table's writes do. `hudi_core::write::make_write_token`
+  builds Java's `FSUtils.makeWriteToken` token; the table's own writes use
+  the fixed token `0-0-0` instead.
 - `build()` validates the inputs and derives the table-relative `path()` using
   Java Hudi naming rules. It does not create the output. `close` stores the
   handle's marker before the file, unless `create_marker()`, which any
@@ -75,7 +85,10 @@ and append uses the existing log block framing. Runnable examples are in
   `hoodie.metadata.streaming.write.enabled=true`,
   `hoodie.schema.on.read.enable=true`, and supplemental CDC.
 - `write(&RecordBatch).await` accepts rows already routed to the file group.
-  The caller supplies a UTF-8 `_hoodie_record_key` column. The handle fills
+  The caller supplies a UTF-8 `_hoodie_record_key` column, built with
+  `hudi_core::keygen::record_key_column` from the table's configs
+  (`table.hudi_configs`, or the handle builder's resolved options) so keys
+  match the table's key generator. The handle fills
   `_hoodie_partition_path` from `with_partition_path` and rejects a supplied
   partition column if any value disagrees. The handles populate the remaining
   Hudi metadata fields. For a COW merge, untouched rows keep their original
@@ -156,9 +169,18 @@ through `Table`, following Java's write client:
 1. `start_commit(operation)` mints an instant under the table lock and fences
    it as requested, then inflight (`BaseHoodieWriteClient#startCommit`),
    recording the `WriteOperationType` in the inflight commit metadata. The
-   action follows `CommitUtils#getCommitActionType`; operations that complete
-   as a replacecommit (`INSERT_OVERWRITE`, `INSERT_OVERWRITE_TABLE`,
-   `DELETE_PARTITION`) are refused before the instant is created. It does
+   action follows `CommitUtils#getCommitActionType`: `INSERT_OVERWRITE`,
+   `INSERT_OVERWRITE_TABLE` and `DELETE_PARTITION` start a replacecommit
+   whose requested file is a `HoodieRequestedReplaceMetadata` naming the
+   operation, as the overwrite verbs write it, and the other operations a
+   commit. `start_commit_with_options` also takes the partition paths an
+   `INSERT_OVERWRITE` or a `DELETE_PARTITION` replaces, recorded as a JSON
+   array under the requested file's `extraMetadata` entry `partitionPaths`,
+   so every commit and recommit of the instant replaces the same ones. Before
+   anything is stored it refuses partition paths for any other operation, a
+   `DELETE_PARTITION` with none, and a partition path with an empty, `.` or
+   `..` segment, an empty one on a partitioned table, or a non-empty one on
+   an unpartitioned table. It does
    not roll back other pending instants, so the caller can start the next
    instant before it commits the current one. If the inflight file cannot be
    stored, the requested file is deleted.
@@ -197,16 +219,59 @@ through `Table`, following Java's write client:
    inflight file, and `options.extra_metadata` under its `schema` entry, as
    `CommitUtils#buildMetadata` orders them. An inflight instant with no
    recorded operation is refused, and so is one a pending rollback targets.
-4. `pending_commits()` lists inflight commit instants, including those other
-   writers left behind.
-5. `recommit(instant, statuses, schema, options)` completes an inflight instant from
+4. A replacecommit records `partitionToReplaceFileIds`, read under the
+   first table lock before the metadata table is touched, from the timeline
+   as it is then: for `INSERT_OVERWRITE` the latest file groups of the
+   recorded partition paths when given (Java's static overwrite,
+   `SparkInsertOverwriteCommitActionExecutor#getPartitionToReplacedFileIds`),
+   so an overwrite with no statuses still replaces them and a status in
+   another partition stays a plain insert, and otherwise of the partitions
+   the statuses write; for `INSERT_OVERWRITE_TABLE` those of every
+   partition the table lists, from the metadata table when it is enabled
+   and from storage otherwise (`FSUtils#getAllPartitionPaths`); and for
+   `DELETE_PARTITION` those of the recorded partition paths
+   (`SparkDeletePartitionCommitActionExecutor`). Only the named partitions
+   are listed, except for `INSERT_OVERWRITE_TABLE`. Every such partition
+   keeps an entry when it has no file group, as in Java. On a copy-on-write
+   table, a file group that a commit completed after the instant was
+   requested created (its write stat's `prevCommit` is `null`, or that
+   commit itself with no `prevBaseFile` when it merged into the group again)
+   is left out:
+   the overwrite did not read it, and it survives, as when Java lists the
+   partition before that commit completes. A replacecommit's new file
+   groups, the output of another overwrite or a clustering, stay in and
+   conflict. Before any side effect it
+   refuses a status merged from a base file (an overwrite writes only new
+   file groups), any status of a `DELETE_PARTITION`, and a
+   `DELETE_PARTITION` whose requested file records no partition paths,
+   including an empty or unreadable one another writer stored.
+   Under the second lock it refuses the commit when a commit, deltacommit or
+   replacecommit that completed after the instant was requested wrote or
+   replaced a file group it replaces
+   (`SimpleConcurrentFileWritesConflictResolutionStrategy`, with compactions
+   left out on a merge-on-read table), whether that commit was requested
+   before or after it. A file group created between the two locks is not
+   among the replaced ones either, and survives. Replaced
+   files stay listed in the metadata table's `files` partition until clean,
+   as with the overwrite verbs.
+
+   Under both locks, a replacecommit, or a commit with a status merged from
+   a base file, is refused while any clustering is pending: Java refuses to
+   replace or write a file group a pending clustering plan reads
+   (`DeletePartitionUtils#checkForPendingTableServiceActions` and the
+   pending clustering candidates of its conflict resolution), and this
+   crate does not read clustering plans. A pending clustering is a
+   `.clustering.*` instant.
+5. `pending_commits()` lists inflight commit and replacecommit instants,
+   including those other writers left behind.
+6. `recommit(instant, statuses, schema, options)` completes an inflight instant from
    the statuses the caller checkpointed (`WriteStatus` serializes), as
    Flink's coordinator recommits an instant on restore. It fails if a
    status's file is missing, before it touches the metadata table. On a
    completed instant, it only deletes the markers. The table lock is
    in-process, so `recommit` requires the writer that started the instant to
    have stopped.
-6. `rollback(instant)` rolls back one pending write instant
+7. `rollback(instant)` rolls back one pending write instant
    (`BaseHoodieWriteClient#rollback`): it deletes the files its markers name
    and its metadata table writes, removes the instant, and completes a
    rollback instant. Like Java, it returns `false` when no write is pending
