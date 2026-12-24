@@ -197,8 +197,9 @@ fn escape_in_value(v: &str) -> String {
 
 /// Parses `(field, operator, value)` tuples into filters, as `Filter::try_from` does.
 ///
-/// For `IN` / `NOT IN` the value is a comma-separated list; `\,` is a literal comma and `\\`
-/// a literal backslash.
+/// For `IN` / `NOT IN` the value is a comma-separated list whose items are trimmed of
+/// surrounding whitespace; `\,` is a literal comma and `\\` a literal backslash. To match
+/// values exactly, build the filter with [`Filter::new`] or [`col`] instead.
 pub fn from_str_tuples<I, S>(tuples: I) -> Result<Vec<Filter>>
 where
     I: IntoIterator<Item = (S, S, S)>,
