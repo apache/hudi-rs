@@ -232,6 +232,9 @@ pub trait KeyGeneratorFilterTransformer {
     fn source_field(&self) -> &str;
 
     /// Transforms a filter on the source field to one or more filters on partition fields.
+    ///
+    /// A filter that cannot exclude any partition is returned unchanged, so the caller can
+    /// report that it prunes nothing.
     fn transform_filter(&self, filter: &Filter) -> Result<Vec<Filter>>;
 }
 

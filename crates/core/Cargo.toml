@@ -32,7 +32,8 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(tarpaulin_include)'] }
 
 [dependencies]
 # arrow
-arrow = { workspace = true }
+# chrono-tz: casting a filter literal to a timestamp column in a named zone, such as Spark's UTC
+arrow = { workspace = true, features = ["chrono-tz"] }
 arrow-arith = { workspace = true }
 arrow-array = { workspace = true }
 arrow-buffer = { workspace = true }

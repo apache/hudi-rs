@@ -280,8 +280,58 @@ impl TimestampBasedKeyGenerator {
         options.get(&key).or_else(|| options.get(&alt_key)).cloned()
     }
 
-    /// Parses a timestamp value into a DateTime<Utc>.
-    fn parse_timestamp(&self, value: &str) -> Result<DateTime<Utc>> {
+    /// Parses a filter literal into the instant it names.
+    ///
+    /// The configured `timestamp.type` describes how the *source column* stores its value;
+    /// a *literal* is spelled by whoever wrote the query, and the two need not agree. The
+    /// configured encoding is tried first, so every input that works today keeps working:
+    /// an epoch integer for the epoch types, `input.dateformat` for `DATE_STRING`/`MIXED`.
+    /// That is also what a DataFusion timestamp literal arrives as, because `ScalarValue`'s
+    /// `Display` prints the raw epoch integer in the column's unit.
+    ///
+    /// Under `EPOCHMICROSECONDS` a datetime spelled as text — `2024-03-01T08:00:00Z`,
+    /// `2024-03-01 08:00:00`, `2024-03-01` — is parsed by its own spelling. That is how the
+    /// string filter API (Python, C++, `ReadOptions::with_filters`) hands one over, and
+    /// microseconds are what Spark hands the key generator for a `TIMESTAMP` column, so
+    /// the instant names the partition the writer produced. The spellings accepted are
+    /// exactly those of Arrow's string-to-timestamp cast, which the row filter applies to
+    /// the same literal.
+    ///
+    /// The other epoch types keep the source error for such a literal. The reader cannot
+    /// see whether the declared unit is the one the column holds: Hudi 0.15 formats a
+    /// `TIMESTAMP` column's microseconds as milliseconds under `EPOCHMILLISECONDS`, so
+    /// the literal's real instant would name a partition the writer never produced and
+    /// prune the ones that hold the matching rows.
+    ///
+    /// For `DATE_STRING`/`MIXED` the column holds a string that the row filter compares
+    /// lexically, so no instant read from another spelling can stand in for that
+    /// comparison; such a literal keeps its source error and prunes nothing.
+    fn parse_filter_literal(&self, value: &str) -> Result<DateTime<Utc>> {
+        let source_err = match self.parse_source_encoded(value) {
+            Ok(dt) => return Ok(dt),
+            Err(e) => e,
+        };
+        if self.timestamp_type != TimestampType::EpochMicroseconds {
+            return Err(source_err);
+        }
+        Self::parse_datetime_literal(value).ok_or_else(|| {
+            CoreError::TimestampParsingError(format!(
+                "Failed to parse filter literal '{value}' either as the source column's \
+                 EPOCHMICROSECONDS encoding ({source_err}) or as a datetime or date"
+            ))
+        })
+    }
+
+    /// Parses a datetime literal the way Arrow's string-to-timestamp cast does, taking a
+    /// spelling without an offset as UTC.
+    fn parse_datetime_literal(value: &str) -> Option<DateTime<Utc>> {
+        arrow_cast::parse::string_to_datetime(&Utc, value)
+            .ok()
+            .map(|dt| dt.with_timezone(&Utc))
+    }
+
+    /// Parses a value in the source column's configured encoding.
+    fn parse_source_encoded(&self, value: &str) -> Result<DateTime<Utc>> {
         match self.timestamp_type {
             TimestampType::UnixTimestamp => {
                 let secs: i64 = value.parse().map_err(|e| {
@@ -668,18 +718,18 @@ impl KeyGeneratorFilterTransformer for TimestampBasedKeyGenerator {
 
         let Some(tokens) = self.output_format.as_deref() else {
             // No partition path can be computed, so the filter cannot exclude one.
-            return Ok(vec![]);
+            return Ok(vec![filter.clone()]);
         };
 
         let field = MetaField::PartitionPath.as_ref().to_string();
         let path_for = |value: &str| -> Result<String> {
-            let dt = self.parse_timestamp(value)?;
+            let dt = self.parse_filter_literal(value)?;
             Ok(self.render_partition_path(tokens, &dt))
         };
 
         match filter.operator {
             // Many timestamps share one partition, so excluding a timestamp cannot exclude it.
-            ExprOperator::Ne | ExprOperator::NotIn => Ok(vec![]),
+            ExprOperator::Ne | ExprOperator::NotIn => Ok(vec![filter.clone()]),
             ExprOperator::Eq => {
                 let path = path_for(filter.single_value()?)?;
                 Ok(vec![Filter {
@@ -700,7 +750,7 @@ impl KeyGeneratorFilterTransformer for TimestampBasedKeyGenerator {
             ExprOperator::Gt | ExprOperator::Gte | ExprOperator::Lt | ExprOperator::Lte => {
                 if !self.is_lex_sortable_format() {
                     // Not safe for string comparison; skip pruning
-                    return Ok(vec![]);
+                    return Ok(vec![filter.clone()]);
                 }
                 let path = path_for(filter.single_value()?)?;
                 // Widen Gt→Gte and Lt→Lte for safe partition boundary approximation
@@ -817,7 +867,7 @@ mod tests {
         let unix = TimestampBasedKeyGenerator::from_configs(&create_test_configs_unix_timestamp())
             .unwrap();
         for bad in [i64::MAX.to_string(), (-i64::MAX).to_string()] {
-            let err = unix.parse_timestamp(&bad).unwrap_err();
+            let err = unix.parse_filter_literal(&bad).unwrap_err();
             assert!(err.to_string().contains("Invalid unix timestamp"), "{bad}");
         }
 
@@ -830,7 +880,9 @@ mod tests {
             ("hoodie.keygen.timebased.output.dateformat", "yyyy-MM-dd"),
         ]);
         let millis = TimestampBasedKeyGenerator::from_configs(&millis_configs).unwrap();
-        let err = millis.parse_timestamp(&i64::MAX.to_string()).unwrap_err();
+        let err = millis
+            .parse_filter_literal(&i64::MAX.to_string())
+            .unwrap_err();
         assert!(err.to_string().contains("Invalid epoch milliseconds"));
 
         let micros_configs = HudiConfigs::new([
@@ -842,7 +894,9 @@ mod tests {
             ("hoodie.keygen.timebased.output.dateformat", "yyyy-MM-dd"),
         ]);
         let micros = TimestampBasedKeyGenerator::from_configs(&micros_configs).unwrap();
-        let err = micros.parse_timestamp(&i64::MAX.to_string()).unwrap_err();
+        let err = micros
+            .parse_filter_literal(&i64::MAX.to_string())
+            .unwrap_err();
         assert!(err.to_string().contains("Invalid epoch microseconds"));
     }
 
@@ -857,11 +911,11 @@ mod tests {
         let keygen = TimestampBasedKeyGenerator::from_configs(&configs).unwrap();
 
         // A literal that is not an integer cannot be a scalar.
-        let err = keygen.parse_timestamp("not-a-date").unwrap_err();
+        let err = keygen.parse_filter_literal("not-a-date").unwrap_err();
         assert!(err.to_string().contains("Failed to parse scalar timestamp"));
 
         // A scalar within i64 but beyond the datetime range overflows.
-        let err = keygen.parse_timestamp("200000000").unwrap_err();
+        let err = keygen.parse_filter_literal("200000000").unwrap_err();
         assert!(err.to_string().contains("Invalid scalar timestamp"));
     }
 
@@ -873,7 +927,7 @@ mod tests {
             TimestampBasedKeyGenerator::from_configs(&create_test_configs_date_string()).unwrap();
         missing_dateformat.input_format = None;
         let err = missing_dateformat
-            .parse_timestamp("not-a-date")
+            .parse_filter_literal("not-a-date")
             .unwrap_err();
         assert!(err.to_string().contains("Input date format is required"));
 
@@ -885,7 +939,7 @@ mod tests {
         let mut missing_scalar_unit =
             TimestampBasedKeyGenerator::from_configs(&scalar_configs).unwrap();
         missing_scalar_unit.scalar_time_unit = None;
-        let err = missing_scalar_unit.parse_timestamp("1").unwrap_err();
+        let err = missing_scalar_unit.parse_filter_literal("1").unwrap_err();
         assert!(err.to_string().contains("Scalar time unit not configured"));
     }
 
@@ -904,11 +958,15 @@ mod tests {
         let keygen = TimestampBasedKeyGenerator::from_configs(&configs).unwrap();
 
         // Spring forward: 02:30 does not exist on 2024-03-10 in New York.
-        let err = keygen.parse_timestamp("2024-03-10 02:30:00").unwrap_err();
+        let err = keygen
+            .parse_filter_literal("2024-03-10 02:30:00")
+            .unwrap_err();
         assert!(err.to_string().contains("Ambiguous or invalid datetime"));
 
         // Fall back: 01:30 occurs twice on 2024-11-03, so it is equally ambiguous.
-        let err = keygen.parse_timestamp("2024-11-03 01:30:00").unwrap_err();
+        let err = keygen
+            .parse_filter_literal("2024-11-03 01:30:00")
+            .unwrap_err();
         assert!(err.to_string().contains("Ambiguous or invalid datetime"));
     }
 
@@ -920,7 +978,9 @@ mod tests {
         assert_eq!(keygen.source_field, "ts_str");
         assert_eq!(keygen.timestamp_type, TimestampType::DateString);
         assert!(keygen.is_hive_style);
-        let dt = keygen.parse_timestamp("2023-04-01T12:01:00.123Z").unwrap();
+        let dt = keygen
+            .parse_filter_literal("2023-04-01T12:01:00.123Z")
+            .unwrap();
         assert_eq!(
             (dt.year(), dt.month(), dt.day(), dt.hour()),
             (2023, 4, 1, 12)
@@ -938,7 +998,7 @@ mod tests {
             ("hoodie.datasource.write.hive_style_partitioning", "true"),
         ]);
         let keygen = TimestampBasedKeyGenerator::from_configs(&configs).unwrap();
-        let dt = keygen.parse_timestamp("2023-04-15 18:30:00").unwrap();
+        let dt = keygen.parse_filter_literal("2023-04-15 18:30:00").unwrap();
         assert_eq!(
             (dt.year(), dt.month(), dt.day(), dt.hour()),
             (2023, 4, 15, 18)
@@ -958,7 +1018,7 @@ mod tests {
         ]);
         let keygen = TimestampBasedKeyGenerator::from_configs(&configs).unwrap();
         // 2023-04-15 18:30:00 JST = 2023-04-15 09:30:00 UTC
-        let dt = keygen.parse_timestamp("2023-04-15 18:30:00").unwrap();
+        let dt = keygen.parse_filter_literal("2023-04-15 18:30:00").unwrap();
         assert_eq!(
             (dt.year(), dt.month(), dt.day(), dt.hour()),
             (2023, 4, 15, 9)
@@ -971,7 +1031,7 @@ mod tests {
         assert_eq!(keygen.timestamp_type, TimestampType::UnixTimestamp);
         assert!(!keygen.is_hive_style);
         // 2024-01-25 00:00:00 UTC = 1706140800 seconds
-        let dt = keygen.parse_timestamp("1706140800").unwrap();
+        let dt = keygen.parse_filter_literal("1706140800").unwrap();
         assert_eq!((dt.year(), dt.month(), dt.day()), (2024, 1, 25));
 
         // EPOCHMILLISECONDS
@@ -987,7 +1047,7 @@ mod tests {
         let keygen = TimestampBasedKeyGenerator::from_configs(&configs).unwrap();
         assert_eq!(keygen.timestamp_type, TimestampType::EpochMilliseconds);
         // 2024-01-25 00:00:00 UTC = 1706140800000 milliseconds
-        let dt = keygen.parse_timestamp("1706140800000").unwrap();
+        let dt = keygen.parse_filter_literal("1706140800000").unwrap();
         assert_eq!((dt.year(), dt.month(), dt.day()), (2024, 1, 25));
 
         // EPOCHMICROSECONDS
@@ -1003,7 +1063,7 @@ mod tests {
         let keygen = TimestampBasedKeyGenerator::from_configs(&configs).unwrap();
         assert_eq!(keygen.timestamp_type, TimestampType::EpochMicroseconds);
         // 2024-01-25 00:00:00 UTC = 1706140800000000 microseconds
-        let dt = keygen.parse_timestamp("1706140800000000").unwrap();
+        let dt = keygen.parse_filter_literal("1706140800000000").unwrap();
         assert_eq!((dt.year(), dt.month(), dt.day()), (2024, 1, 25));
 
         // MIXED: treated like DATE_STRING
@@ -1019,7 +1079,9 @@ mod tests {
         ]);
         let keygen = TimestampBasedKeyGenerator::from_configs(&configs).unwrap();
         assert_eq!(keygen.timestamp_type, TimestampType::Mixed);
-        let dt = keygen.parse_timestamp("2023-04-01T12:01:00.123Z").unwrap();
+        let dt = keygen
+            .parse_filter_literal("2023-04-01T12:01:00.123Z")
+            .unwrap();
         assert_eq!((dt.year(), dt.month(), dt.day()), (2023, 4, 1));
 
         // SCALAR: default time unit is SECONDS
@@ -1032,7 +1094,7 @@ mod tests {
         let keygen = TimestampBasedKeyGenerator::from_configs(&configs).unwrap();
         assert_eq!(keygen.timestamp_type, TimestampType::Scalar);
         // 1706140800 seconds = 2024-01-25 00:00:00 UTC
-        let dt = keygen.parse_timestamp("1706140800").unwrap();
+        let dt = keygen.parse_filter_literal("1706140800").unwrap();
         assert_eq!((dt.year(), dt.month(), dt.day()), (2024, 1, 25));
 
         // SCALAR: explicit MILLISECONDS time unit
@@ -1047,7 +1109,7 @@ mod tests {
             ("hoodie.datasource.write.hive_style_partitioning", "false"),
         ]);
         let keygen = TimestampBasedKeyGenerator::from_configs(&configs).unwrap();
-        let dt = keygen.parse_timestamp("1706140800000").unwrap();
+        let dt = keygen.parse_filter_literal("1706140800000").unwrap();
         assert_eq!((dt.year(), dt.month(), dt.day()), (2024, 1, 25));
 
         // Legacy deltastreamer prefix
@@ -1146,7 +1208,7 @@ mod tests {
         let keygen = TimestampBasedKeyGenerator::from_configs(&configs).unwrap();
 
         // 2024-01-25 03:00:00 UTC = 2024-01-24 22:00:00 EST
-        let dt = keygen.parse_timestamp("1706151600").unwrap();
+        let dt = keygen.parse_filter_literal("1706151600").unwrap();
         assert_eq!(
             keygen.render_partition_path(keygen.output_format.as_deref().unwrap(), &dt),
             "ts=2024/01/24"
@@ -1164,7 +1226,7 @@ mod tests {
         assert_eq!(keygen.output_timezone, chrono_tz::Asia::Tokyo);
 
         // 2024-01-25 20:00:00 UTC = 2024-01-26 05:00:00 JST
-        let dt = keygen.parse_timestamp("1706212800").unwrap();
+        let dt = keygen.parse_filter_literal("1706212800").unwrap();
         assert_eq!(
             keygen.render_partition_path(keygen.output_format.as_deref().unwrap(), &dt),
             "ts=2024/01/26"
@@ -1184,6 +1246,11 @@ mod tests {
         ]);
         let keygen = TimestampBasedKeyGenerator::from_configs(&configs).unwrap();
         assert_eq!(keygen.output_timezone, chrono_tz::Asia::Tokyo);
+    }
+
+    fn assert_kept_unchanged(keygen: &TimestampBasedKeyGenerator, filter: &Filter) {
+        let transformed = keygen.transform_filter(filter).unwrap();
+        assert_eq!(format!("{transformed:?}"), format!("[{filter:?}]"));
     }
 
     #[test]
@@ -1225,8 +1292,7 @@ mod tests {
             operator: ExprOperator::Ne,
             values: vec!["2023-04-01T12:01:00.123Z".to_string()],
         };
-        let transformed = keygen.transform_filter(&filter).unwrap();
-        assert!(transformed.is_empty());
+        assert_kept_unchanged(&keygen, &filter);
 
         // Range operators: Gt/Gte → Gte, Lt/Lte → Lte (safe widening)
         let keygen =
@@ -1325,13 +1391,12 @@ mod tests {
             vec!["2023-04-01T12:00:00.000Z".to_string()],
         )
         .unwrap();
-        let transformed = keygen.transform_filter(&filter).unwrap();
-        assert!(transformed.is_empty());
+        assert_kept_unchanged(&keygen, &filter);
     }
 
     #[test]
     fn test_transform_filter_non_lex_sortable_skips_range() {
-        // Format MM/dd/yyyy is not lex-sortable → range ops return empty
+        // Format MM/dd/yyyy is not lex-sortable → range ops are kept unchanged
         let configs = HudiConfigs::new([
             ("hoodie.table.partition.fields", "ts"),
             ("hoodie.keygen.timebased.timestamp.type", "UNIX_TIMESTAMP"),
@@ -1340,13 +1405,13 @@ mod tests {
         ]);
         let keygen = TimestampBasedKeyGenerator::from_configs(&configs).unwrap();
 
-        // Range ops should return empty (skip pruning)
+        // Range ops still name the source field (skip pruning)
         let filter = Filter {
             field: "ts".to_string(),
             operator: ExprOperator::Gte,
             values: vec!["1706140800".to_string()],
         };
-        assert!(keygen.transform_filter(&filter).unwrap().is_empty());
+        assert_kept_unchanged(&keygen, &filter);
 
         // But Eq still works
         let filter = Filter {
@@ -1474,7 +1539,7 @@ mod tests {
         ] {
             let dt = keygen_for(input_dateformat)
                 .unwrap()
-                .parse_timestamp(value)
+                .parse_filter_literal(value)
                 .unwrap_or_else(|e| panic!("{input_dateformat} / {value}: {e}"));
             assert_eq!(
                 (dt.year(), dt.month(), dt.day(), dt.hour()),
@@ -1540,7 +1605,7 @@ mod tests {
                 "2024-02-29T15:00:00Z",
             ),
         ] {
-            match keygen_for(input_dateformat, input_timezone).parse_timestamp(value) {
+            match keygen_for(input_dateformat, input_timezone).parse_filter_literal(value) {
                 Ok(dt) if dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true) == expected => {}
                 other => failures.push(format!("{input_dateformat} / {value}: {other:?}")),
             }
@@ -1549,7 +1614,7 @@ mod tests {
     }
 
     #[test]
-    fn test_unsupported_output_format_transforms_to_no_filter() {
+    fn test_unsupported_output_format_keeps_filter_unchanged() {
         let configs = HudiConfigs::new([
             ("hoodie.table.partition.fields", "ts"),
             ("hoodie.keygen.timebased.timestamp.type", "UNIX_TIMESTAMP"),
@@ -1571,10 +1636,204 @@ mod tests {
                 operator,
                 values: vec!["1706151600".to_string()],
             };
-            assert!(
-                keygen.transform_filter(&filter).unwrap().is_empty(),
-                "{operator:?}"
+            assert_kept_unchanged(&keygen, &filter);
+        }
+    }
+
+    fn epoch_keygen(timestamp_type: &str) -> TimestampBasedKeyGenerator {
+        TimestampBasedKeyGenerator::from_configs(&HudiConfigs::new([
+            ("hoodie.table.partition.fields", "ts"),
+            (
+                "hoodie.table.keygenerator.class",
+                "org.apache.hudi.keygen.TimestampBasedKeyGenerator",
+            ),
+            ("hoodie.keygen.timebased.timestamp.type", timestamp_type),
+            ("hoodie.keygen.timebased.output.dateformat", "yyyy-MM-dd"),
+            ("hoodie.keygen.timebased.timezone", "UTC"),
+            ("hoodie.datasource.write.hive_style_partitioning", "true"),
+        ]))
+        .unwrap()
+    }
+
+    fn partition_path_for(keygen: &TimestampBasedKeyGenerator, literal: &str) -> String {
+        let filter = Filter {
+            field: keygen.source_field.clone(),
+            operator: ExprOperator::Eq,
+            values: vec![literal.to_string()],
+        };
+        let transformed = keygen.transform_filter(&filter).unwrap();
+        assert_eq!(transformed.len(), 1, "{literal}");
+        transformed[0].values[0].clone()
+    }
+
+    /// A table whose partition column is a real timestamp can only declare an epoch type
+    /// honestly, but a query never spells a timestamp as an epoch integer. The literal is
+    /// parsed by its own spelling when the configured encoding rejects it.
+    #[test]
+    fn test_parse_filter_literal_epoch_micros_accepts_datetime_literals() {
+        let timestamp_type = "EPOCHMICROSECONDS";
+        let keygen = epoch_keygen(timestamp_type);
+        for literal in [
+            "2024-03-01T08:00:00Z",
+            "2024-03-01T08:00:00.123Z",
+            "2024-03-01T09:00:00+01:00",
+            "2024-03-01 09:00:00+01:00",
+            "2024-03-01T09:00:00.000+0100",
+            "2024-03-01T08:00:00",
+            "2024-03-01 08:00:00",
+            "2024-03-01 08:00:00.5",
+            "2024-03-01",
+        ] {
+            assert_eq!(
+                partition_path_for(&keygen, literal),
+                "ts=2024-03-01",
+                "{timestamp_type} with literal {literal}"
             );
         }
+        // An offset moves the instant across the day boundary in UTC.
+        assert_eq!(
+            partition_path_for(&keygen, "2024-03-01T00:30:00+01:00"),
+            "ts=2024-02-29",
+            "{timestamp_type}"
+        );
+    }
+
+    /// Only `EPOCHMICROSECONDS` is known to be the unit a `TIMESTAMP` column hands the key
+    /// generator; under the other epoch types the declared unit may not be the column's,
+    /// so a datetime literal keeps its source error and the pruner leaves it unapplied.
+    #[test]
+    fn test_parse_filter_literal_other_epoch_types_reject_datetime_literals() {
+        for timestamp_type in ["UNIX_TIMESTAMP", "EPOCHMILLISECONDS"] {
+            let keygen = epoch_keygen(timestamp_type);
+            for literal in ["2024-03-01T08:00:00Z", "2024-03-01 08:00:00", "2024-03-01"] {
+                let filter = Filter {
+                    field: keygen.source_field.clone(),
+                    operator: ExprOperator::Gte,
+                    values: vec![literal.to_string()],
+                };
+                assert!(
+                    keygen.transform_filter(&filter).is_err(),
+                    "{timestamp_type} with literal {literal}"
+                );
+            }
+        }
+    }
+
+    /// The configured encoding is tried first, so an epoch integer means exactly what it
+    /// meant before the fallback existed, in the declared unit.
+    #[test]
+    fn test_parse_filter_literal_epoch_integers_keep_their_configured_unit() {
+        // 2024-03-01T08:00:00Z
+        for (timestamp_type, literal) in [
+            ("UNIX_TIMESTAMP", "1709280000"),
+            ("EPOCHMILLISECONDS", "1709280000000"),
+            ("EPOCHMICROSECONDS", "1709280000000000"),
+        ] {
+            assert_eq!(
+                partition_path_for(&epoch_keygen(timestamp_type), literal),
+                "ts=2024-03-01",
+                "{timestamp_type}"
+            );
+        }
+    }
+
+    /// The two spellings are disjoint, so the fallback cannot reinterpret an input the
+    /// configured type already accepts: no epoch integer parses as a datetime, and no
+    /// datetime parses as an integer.
+    #[test]
+    fn test_parse_filter_literal_literal_families_are_disjoint() {
+        for epoch in [
+            "0",
+            "1709280000",
+            "1709280000000",
+            "1709280000000000",
+            "-86400",
+        ] {
+            assert!(
+                TimestampBasedKeyGenerator::parse_datetime_literal(epoch).is_none(),
+                "{epoch} must not read as a datetime"
+            );
+        }
+        for datetime in ["2024-03-01T08:00:00Z", "2024-03-01 08:00:00", "2024-03-01"] {
+            assert!(
+                datetime.parse::<i64>().is_err(),
+                "{datetime} must not read as an integer"
+            );
+        }
+    }
+
+    /// For `DATE_STRING` the source column is a string that the row filter compares
+    /// lexically, so only a literal in `input.dateformat` can name a partition; any other
+    /// spelling keeps its source error, and the pruner then leaves the filter to row-level
+    /// evaluation.
+    #[test]
+    fn test_parse_filter_literal_date_string_takes_only_its_input_format() {
+        let keygen =
+            TimestampBasedKeyGenerator::from_configs(&create_test_configs_date_string()).unwrap();
+        assert_eq!(
+            partition_path_for(&keygen, "2023-04-01T12:01:00.123Z"),
+            "ts_str=2023/04/01/12",
+            "the configured input format still applies"
+        );
+        for literal in [
+            "2023-04-01 12:30:00",
+            "2023-04-01",
+            "2023-04-01 12:30:00+00:00",
+            "1680350400",
+        ] {
+            let filter = Filter {
+                field: keygen.source_field.clone(),
+                operator: ExprOperator::Gt,
+                values: vec![literal.to_string()],
+            };
+            assert!(keygen.transform_filter(&filter).is_err(), "{literal}");
+        }
+    }
+
+    /// With `input.timezone` set the column holds local time as a string; a literal with
+    /// its own offset in another spelling still sorts against that string lexically, so it
+    /// must not be read as an instant either.
+    #[test]
+    fn test_parse_filter_literal_date_string_with_input_timezone_rejects_other_spellings() {
+        let mut configs = create_test_configs_date_string().as_options();
+        configs.insert(
+            "hoodie.keygen.timebased.timezone".into(),
+            "Asia/Tokyo".into(),
+        );
+        let keygen = TimestampBasedKeyGenerator::from_configs(&HudiConfigs::new(configs)).unwrap();
+        for literal in [
+            "2023-04-01T12:30:00",
+            "2023-04-01 12:30:00",
+            "2023-04-01",
+            "2023-04-01 12:30:00+00:00",
+        ] {
+            let filter = Filter {
+                field: keygen.source_field.clone(),
+                operator: ExprOperator::Gt,
+                values: vec![literal.to_string()],
+            };
+            assert!(keygen.transform_filter(&filter).is_err(), "{literal}");
+        }
+        // A literal in input.dateformat still prunes.
+        assert_eq!(
+            partition_path_for(&keygen, "2023-04-01T12:01:00.123+0900"),
+            "ts_str=2023/04/01/12"
+        );
+    }
+
+    /// A literal that is neither an epoch integer nor a datetime still errors, and the
+    /// error names both attempts so the reader knows what was tried.
+    #[test]
+    fn test_parse_filter_literal_rejects_unparseable_literal_with_both_attempts_named() {
+        let keygen = epoch_keygen("EPOCHMICROSECONDS");
+        let filter = Filter {
+            field: "ts".to_string(),
+            operator: ExprOperator::Eq,
+            values: vec!["yesterday".to_string()],
+        };
+        let err = keygen.transform_filter(&filter).unwrap_err().to_string();
+        assert!(err.contains("'yesterday'"), "{err}");
+        assert!(err.contains("EPOCHMICROSECONDS"), "{err}");
+        assert!(err.contains("datetime or date"), "{err}");
     }
 }
