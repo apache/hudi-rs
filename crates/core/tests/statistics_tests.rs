@@ -956,3 +956,89 @@ mod edge_cases {
         assert!(col_stats.max_value.is_none());
     }
 }
+
+mod type_changed_columns {
+    use super::*;
+    use arrow_array::Decimal128Array;
+    use hudi_core::expr::filter::Filter;
+    use hudi_core::table::file_pruner::FilePruner;
+    use parquet::basic::Type as PhysicalType;
+    use parquet::data_type::{ByteArray, ByteArrayType};
+    use parquet::file::writer::SerializedFileWriter;
+    use parquet::schema::parser::parse_message_type;
+
+    /// Writes `values` as the only column, a BYTE_ARRAY, of `message_type`.
+    fn write_byte_array_file(path: &std::path::Path, message_type: &str, values: &[&[u8]]) {
+        let schema = Arc::new(parse_message_type(message_type).unwrap());
+        let mut writer =
+            SerializedFileWriter::new(File::create(path).unwrap(), schema, Default::default())
+                .unwrap();
+        let mut row_group = writer.next_row_group().unwrap();
+        let mut column = row_group.next_column().unwrap().unwrap();
+        let values: Vec<ByteArray> = values.iter().map(|v| ByteArray::from(v.to_vec())).collect();
+        column
+            .typed::<ByteArrayType>()
+            .write_batch(&values, None, None)
+            .unwrap();
+        column.close().unwrap();
+        row_group.close().unwrap();
+        writer.close().unwrap();
+    }
+
+    /// Whether the footer of `path` keeps the file for `d = literal`, with `d` now a string.
+    fn keeps_file_for_text_filter(path: &std::path::Path, literal: &str) -> bool {
+        let schema = Schema::new(vec![Field::new("d", DataType::Utf8, false)]);
+        let stats =
+            StatisticsContainer::from_parquet_metadata(&read_parquet_metadata(path), &schema);
+        let filters = [Filter::try_from(("d", "=", literal)).unwrap()];
+        FilePruner::new(&filters, &schema, &Schema::empty())
+            .unwrap()
+            .should_include(&stats)
+    }
+
+    /// The bytes of 1.00 and 1.20 at scale 2 (unscaled 100 and 120) are valid UTF-8,
+    /// and read as text they sort below "1.20", which the file holds.
+    #[test]
+    fn test_decimal_footer_bounds_do_not_prune_a_column_changed_to_string() {
+        let temp_dir = tempdir().unwrap();
+
+        let fixed = temp_dir.path().join("fixed_decimal.parquet");
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "d",
+            DataType::Decimal128(20, 2),
+            false,
+        )]));
+        let values = Decimal128Array::from(vec![100, 120])
+            .with_precision_and_scale(20, 2)
+            .unwrap();
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(values) as ArrayRef]).unwrap();
+        write_parquet_file(&batch, &fixed);
+        assert_eq!(
+            read_parquet_metadata(&fixed)
+                .file_metadata()
+                .schema_descr()
+                .column(0)
+                .physical_type(),
+            PhysicalType::FIXED_LEN_BYTE_ARRAY
+        );
+        assert!(keeps_file_for_text_filter(&fixed, "1.20"));
+
+        let bytes = temp_dir.path().join("byte_array_decimal.parquet");
+        write_byte_array_file(
+            &bytes,
+            "message schema { required binary d (DECIMAL(10,2)); }",
+            &[&[100], &[120]],
+        );
+        assert!(keeps_file_for_text_filter(&bytes, "1.20"));
+
+        // A BYTE_ARRAY column without a logical type holds its text's bytes and still prunes.
+        let plain = temp_dir.path().join("byte_array_text.parquet");
+        write_byte_array_file(
+            &plain,
+            "message schema { required binary d; }",
+            &[b"a", b"b"],
+        );
+        assert!(keeps_file_for_text_filter(&plain, "b"));
+        assert!(!keeps_file_for_text_filter(&plain, "c"));
+    }
+}
