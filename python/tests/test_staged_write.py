@@ -33,6 +33,7 @@ from hudi import (
     HudiCreateHandle,
     HudiMergeHandle,
     HudiTable,
+    HudiWriteConflictError,
     HudiWriteStatus,
 )
 
@@ -214,6 +215,21 @@ def test_rollback_deletes_staged_files_and_the_instant(tmp_path):
     assert not os.path.exists(staged)
     assert table.pending_commits() == []
     assert table.rollback(instant) is False
+    assert snapshot(table) == {"seed": 0}
+
+
+def test_commit_of_rolled_back_instant_raises_instant_lost(tmp_path):
+    table = new_table(tmp_path)
+    instant = table.start_commit("insert")
+    status = stage_file(
+        table.base_url, handle_args(table, instant, "group-0"), rows(("a", 1))
+    )
+    assert table.rollback(instant) is True
+
+    with pytest.raises(HudiWriteConflictError) as conflict:
+        table.commit(instant, [status], SCHEMA)
+    assert conflict.value.reason == "instant_lost"
+    assert table.pending_commits() == []
     assert snapshot(table) == {"seed": 0}
 
 

@@ -59,7 +59,8 @@ use hudi::write::{
 };
 
 use crate::{
-    HudiFfiTable, as_pairs, as_str, as_strs, guard, guard_status, release, release_box, runtime,
+    Failure, HudiFfiTable, as_pairs, as_str, as_strs, guard, guard_status, release, release_box,
+    runtime,
 };
 
 /// Strings owned by this library: `len` null-terminated UTF-8 strings at
@@ -298,8 +299,8 @@ pub unsafe extern "C" fn hudi_ffi_table_start_commit(
         let options = unsafe { options.as_ref() }.map_or(&default, |options| &options.inner);
         let instant = runtime()?
             .block_on(table.inner.start_commit_with_options(operation, options))
-            .map_err(|e| format!("failed to start a commit: {e}"))?;
-        into_c_string(instant)
+            .map_err(|e| Failure::core("failed to start a commit", e))?;
+        Ok(into_c_string(instant)?)
     })
 }
 
@@ -415,7 +416,7 @@ unsafe fn commit(
     options: *const HudiFfiCommitOptions,
     result_json: *mut *mut c_char,
     recommit: bool,
-) -> Result<(), String> {
+) -> Result<(), Failure> {
     if !result_json.is_null() {
         unsafe { *result_json = std::ptr::null_mut() };
     }
@@ -438,7 +439,7 @@ unsafe fn commit(
     } else {
         runtime.block_on(table.inner.commit(instant, statuses, &schema, options))
     }
-    .map_err(|e| format!("failed to commit {instant}: {e}"))?;
+    .map_err(|e| Failure::core(format_args!("failed to commit {instant}"), e))?;
     if !result_json.is_null() {
         let json = serde_json::json!({
             "requested_time": result.requested_time,
@@ -551,14 +552,14 @@ pub unsafe extern "C" fn hudi_ffi_table_rollback(
 ) -> c_int {
     guard_status("hudi_ffi_table_rollback", || {
         if rolled_back.is_null() {
-            return Err("rolled_back is null".to_string());
+            return Err("rolled_back is null".to_string().into());
         }
         unsafe { *rolled_back = false };
         let table = unsafe { as_table(table) }?;
         let instant = unsafe { as_str(instant, "instant") }?;
         let pending = runtime()?
             .block_on(table.inner.rollback(instant))
-            .map_err(|e| format!("failed to roll back {instant}: {e}"))?;
+            .map_err(|e| Failure::core(format_args!("failed to roll back {instant}"), e))?;
         unsafe { *rolled_back = pending };
         Ok(())
     })
@@ -613,7 +614,7 @@ pub unsafe extern "C" fn hudi_ffi_table_hudi_options(
             Ok(values) => values,
             Err(e) => {
                 unsafe { free_c_strings(keys, len) };
-                return Err(e);
+                return Err(e.into());
             }
         };
         Ok(Box::into_raw(Box::new(HudiFfiOptions {
@@ -673,7 +674,13 @@ pub unsafe extern "C" fn hudi_ffi_write_context_new(
             .into_iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
-        new_context(base_uri, options, storage_options, data_schema, instant)
+        Ok(new_context(
+            base_uri,
+            options,
+            storage_options,
+            data_schema,
+            instant,
+        )?)
     })
 }
 
@@ -699,13 +706,13 @@ pub unsafe extern "C" fn hudi_ffi_write_context_new_from_table(
 ) -> *mut HudiFfiWriteContext {
     guard("hudi_ffi_write_context_new_from_table", || {
         let table = &unsafe { as_table_ref(table) }?.inner;
-        new_context(
+        Ok(new_context(
             table.base_url().as_str(),
             table.hudi_options(),
             table.storage_options(),
             data_schema,
             instant,
-        )
+        )?)
     })
 }
 
@@ -920,7 +927,7 @@ pub unsafe extern "C" fn hudi_ffi_write_handle_path(
             Staged::Merge(handle) => handle.path(),
             Staged::Append(handle) => handle.path(),
         };
-        into_c_string(path.to_string())
+        Ok(into_c_string(path.to_string())?)
     })
 }
 
@@ -942,7 +949,7 @@ pub unsafe extern "C" fn hudi_ffi_write_handle_create_marker(
             Staged::Merge(staged) => runtime()?.block_on(staged.create_marker()),
             Staged::Append(staged) => runtime()?.block_on(staged.create_marker()),
         };
-        marker.map_err(|e| format!("failed to create the marker: {e}"))
+        marker.map_err(|e| Failure::core("failed to create the marker", e))
     })
 }
 
@@ -961,13 +968,13 @@ pub unsafe extern "C" fn hudi_ffi_write_handle_can_write(
 ) -> c_int {
     guard_status("hudi_ffi_write_handle_can_write", || {
         if can_write.is_null() {
-            return Err("can_write is null".to_string());
+            return Err("can_write is null".to_string().into());
         }
         unsafe { *can_write = false };
         let below_limit = match unsafe { as_handle(handle) }?.staged()? {
             Staged::Create(handle) => handle.can_write(),
             Staged::Append(handle) => handle.can_write(),
-            Staged::Merge(_) => return Err("a merge handle has no size limit".to_string()),
+            Staged::Merge(_) => return Err("a merge handle has no size limit".to_string().into()),
         };
         unsafe { *can_write = below_limit };
         Ok(())
@@ -1008,7 +1015,7 @@ pub unsafe extern "C" fn hudi_ffi_write_handle_write(
             Staged::Merge(staged) => runtime()?.block_on(staged.write(&batch)),
             Staged::Append(staged) => runtime()?.block_on(staged.write(&batch)),
         };
-        result.map_err(|e| format!("failed to write: {e}"))
+        result.map_err(|e| Failure::core("failed to write", e))
     })
 }
 
@@ -1033,7 +1040,7 @@ pub unsafe extern "C" fn hudi_ffi_write_handle_close(
 ) -> c_int {
     guard_status("hudi_ffi_write_handle_close", || {
         if status_json.is_null() {
-            return Err("status_json is null".to_string());
+            return Err("status_json is null".to_string().into());
         }
         unsafe { *status_json = std::ptr::null_mut() };
         let staged = unsafe { as_handle(handle) }?

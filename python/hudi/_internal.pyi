@@ -40,6 +40,7 @@ from typing import (
     ClassVar,
     Dict,
     List,
+    Literal,
     Optional,
     Protocol,
     Sequence,
@@ -97,15 +98,26 @@ class HudiUnsupportedError(HudiCoreError):
 
 class HudiWriteConflictError(HudiCoreError):
     """
-    An instant file this write needs already exists, so the write stopped before
-    committing. It changed no rows; a pending instant may remain for rollback.
+    Another writer's action conflicts with this write, so it stopped before committing.
+    It changed no rows; a pending instant may remain for rollback.
 
-    Another writer may have started the same instant, or a failed write left the file
-    behind, so make sure no other writer is running on the table before retrying. Table
+    Another writer may have started the same instant, or a failed write left an instant
+    file behind; or another writer completed, rolled back or changed what this write
+    depends on. Make sure no other writer is running on the table before retrying. Table
     creation writes the metadata table's first instants under fixed names, so a conflict
     there comes from files a failed creation left behind, and every retry fails the same
     way until they are removed.
+
+    ``reason`` says whether the write's instant is still the caller's.
+    ``"instant_lost"``: another writer started, completed or rolled back the instant,
+    or a pending rollback targets it, so do not recommit it: finish a pending rollback
+    with ``rollback`` and write again under a new instant.
+    ``"conflicting_write"``: the instant is still the caller's, but another
+    writer's commit changed a file group it writes, so roll it back and write again
+    against the table's current state, or give up.
     """
+
+    reason: Literal["instant_lost", "conflicting_write"]
 
 class HudiInvalidConfigError(HudiCoreError):
     """
