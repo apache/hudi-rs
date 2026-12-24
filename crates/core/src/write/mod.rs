@@ -23,8 +23,10 @@
 //! changes data is one commit, and updates the metadata table (when enabled) in the same
 //! transaction. Merge-on-read tables also compact (experimental) with `compact` and
 //! `await_compaction`. Files staged with [`CreateHandle`] and [`MergeHandle`] are committed
-//! with `start_commit`, which takes a [`WriteOperationType`], `commit` and `recommit`, which
-//! take [`CommitOptions`], `rollback` and `pending_commits`. This module holds
+//! with `start_commit`, which takes a [`WriteOperationType`] and starts a commit or, for an
+//! overwrite or partition delete, a replacecommit, `start_commit_with_options`, which also
+//! takes [`StartCommitOptions`], `commit` and `recommit`, which take [`CommitOptions`],
+//! `rollback` and `pending_commits`. This module holds
 //! [`WriteResult`], [`UpsertOptions`], [`CompactionResult`], the [`TableCreateBuilder`] behind
 //! [`Table::create`](crate::table::Table::create), and the lock provider types. Every write
 //! returns a [`WriteResult`].
@@ -49,7 +51,6 @@ pub(crate) mod sizing;
 pub(crate) mod transaction;
 
 pub(crate) use append::append_batches;
-pub(crate) use append::set_commit_timezone;
 pub use create::TableCreateBuilder;
 pub use file::{EncodedFile, ParquetFileWriter, ParquetFileWriterBuilder};
 pub(crate) use keygen::{
@@ -58,7 +59,6 @@ pub(crate) use keygen::{
 };
 pub use lock::{InProcessLockProvider, LockLease, LockProvider};
 pub use operation::WriteOperationType;
-pub(crate) use rewrite::ensure_writable_table_version;
 pub use rewrite::handles::{
     AppendHandle, CreateHandle, MergeHandle, WriteHandleBuilder, WriteStatus,
 };
@@ -68,7 +68,8 @@ pub(crate) use rewrite::{
     dynamic_partition_overwrite_batches, maybe_compact_inline, overwrite_batches, update_filter,
     upsert_batches,
 };
-pub use transaction::CommitOptions;
+pub(crate) use rewrite::{ensure_parquet_base_file_format, ensure_writable_table_version};
+pub use transaction::{CommitOptions, StartCommitOptions};
 
 use std::collections::HashMap;
 use std::str::FromStr;
@@ -516,7 +517,7 @@ pub(crate) async fn post_complete_bookkeeping(
     archival::archive_timeline_if_needed(
         storage,
         &crate::write::append::timeline_dir(table),
-        &crate::timeline::loader::lsm_history_dir(&table.hudi_configs),
+        &crate::timeline::lsm_tree::history_dir(&table.hudi_configs),
         min_keep,
         max_keep,
     )
@@ -988,8 +989,8 @@ pub(crate) async fn update_metadata_table(
 /// The second half of [`complete_write`], after [`update_metadata_table`]:
 /// the index definitions, then under the lock the metadata delta commit, the
 /// completed data instant and post-commit bookkeeping, then a reload of this
-/// handle's timeline. `staged` is a staged commit's, checked under the lock
-/// before anything completes; its markers are direct.
+/// handle's timeline. `staged` is a staged commit's, checked under the
+/// lock before anything completes; its markers are direct.
 pub(crate) async fn complete_updated_write(
     table: &mut crate::table::Table,
     instant: &str,
@@ -1020,11 +1021,13 @@ pub(crate) async fn complete_updated_write(
     if let Some(staged) = staged {
         transaction::ensure_committable(table, instant, staged).await?;
     }
+    let timezone = metadata::timeline_timezone(&table.hudi_configs);
     let metadata_commit = async {
         if fences_metadata_commit || fenced_with_instant {
-            metadata::complete_metadata_commit(storage.as_ref(), instant, mdt_stats).await
+            metadata::complete_metadata_commit(storage.as_ref(), instant, mdt_stats, &timezone)
+                .await
         } else if table.is_metadata_table_enabled() {
-            metadata::write_metadata_commit(storage.as_ref(), instant, mdt_stats).await
+            metadata::write_metadata_commit(storage.as_ref(), instant, mdt_stats, &timezone).await
         } else {
             Ok(())
         }
@@ -1036,7 +1039,7 @@ pub(crate) async fn complete_updated_write(
         return Err(error);
     }
     let completion = if append::is_layout_two(table) {
-        Some(append::generate_instant_time().await)
+        Some(append::generate_instant_time(&timezone).await)
     } else {
         None
     };
@@ -1121,7 +1124,14 @@ pub struct WriteResult {
     /// Number of input keys not previously present. An append looks up no
     /// keys and counts every row.
     pub num_inserts: usize,
-    /// Number of rows deleted.
+    /// Rows removed by this write. Delete operations count the rows they
+    /// remove: copy-on-write rewrites its file groups and counts the removed
+    /// rows, plus any incoming `_hoodie_is_deleted` marker that evicts a stored
+    /// row; merge-on-read writes one tombstone per record key the index locates
+    /// and counts those keys, so the count matches the rows a later scan removes
+    /// while the index is accurate. A filter or key list matching no row makes
+    /// no commit and reports zero. Upserts count their `_hoodie_is_deleted`
+    /// markers on copy-on-write; on merge-on-read they report zero until #1027.
     pub num_deletes: usize,
 }
 
