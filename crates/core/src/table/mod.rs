@@ -791,6 +791,16 @@ impl Table {
         &mut self,
         beside: impl Future<Output = Result<T>>,
     ) -> Result<T> {
+        crate::write::ensure_parquet_base_file_format(self)?;
+        self.validate_for_write_any_format(beside).await
+    }
+
+    /// [`Self::validate_for_write`] for a write that adds no base file, such
+    /// as a rollback, which a table of any base file format takes.
+    async fn validate_for_write_any_format<T>(
+        &mut self,
+        beside: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
         self.validate_configs_for_write()?;
         let (layout, beside) = futures::join!(
             crate::write::metadata::ensure_supported_metadata_layout(self),
@@ -1262,8 +1272,8 @@ impl Table {
     }
 
     /// The timezone of the timeline's instant times (`hoodie.table.timeline.timezone`): `utc` or
-    /// `local`, and `utc` when the config is unset. [`Table::create`] records `local` unless that
-    /// config is passed with [`TableCreateBuilder::with_option`].
+    /// `local`, and `local` when the config is unset, as in Java. [`Table::create`] records
+    /// `local` unless that config is passed with [`TableCreateBuilder::with_option`].
     pub fn timezone(&self) -> String {
         self.hudi_configs
             .get_or_default(HudiTableConfig::TimelineTimezone)
@@ -1679,6 +1689,7 @@ impl Table {
                 table_schema,
                 Arc::new(timeline_view),
                 estimator.cloned(),
+                base_file_only,
             )
             .await?;
         let configs = self.hudi_configs.clone();
@@ -1949,6 +1960,7 @@ impl Table {
                 timeline_view.borrow(),
                 metadata_listing,
                 estimator,
+                base_file_only,
             )
             .await?;
 
@@ -3145,6 +3157,18 @@ impl Table {
     /// into a base file or appends a log, fails while any clustering is
     /// pending.
     ///
+    /// A refusal caused by another writer is a
+    /// [`CoreError::WriteConflict`](crate::error::CoreError::WriteConflict),
+    /// whose reason says whether the instant is still the caller's:
+    /// [`InstantLost`](crate::error::WriteConflictReason::InstantLost) when it
+    /// is not inflight or a pending rollback targets it, so the caller does not
+    /// recommit it, finishes a pending rollback with [`Self::rollback`], and
+    /// writes again under a new instant (an instant the caller completed
+    /// itself is done, and [`Self::recommit`] returns it), and
+    /// [`ConflictingWrite`](crate::error::WriteConflictReason::ConflictingWrite)
+    /// when a file group conflicts with another commit, so the caller rolls the
+    /// instant back and writes again, or gives up.
+    ///
     /// Call it once every handle of the instant has closed. A failure before
     /// the commit is stored keeps the staged files and the heartbeat;
     /// complete the instant with [`Self::recommit`]. To abandon an instant,
@@ -3220,7 +3244,7 @@ impl Table {
     /// [`Self::recommit`]. An instant that a write verb on this handle, or a
     /// clone of it, is still writing fails with [`CoreError::WriteConflict`].
     pub async fn rollback(&mut self, instant: &str) -> Result<bool> {
-        self.validate_for_write(async { Ok(()) }).await?;
+        self.validate_for_write_any_format(async { Ok(()) }).await?;
         let _scope = self.begin_write_scope();
         let result = crate::write::transaction::rollback(self, instant).await;
         // Even a failed rollback may have deleted metadata table files.
@@ -4551,7 +4575,7 @@ mod tests {
         assert!(panic::catch_unwind(|| configs.get_or_default(TableVersion)).is_err());
         assert!(panic::catch_unwind(|| configs.get_or_default(TimelineLayoutVersion)).is_err());
         let actual: String = configs.get_or_default(TimelineTimezone).into();
-        assert_eq!(actual, "utc");
+        assert_eq!(actual, "local");
     }
 
     #[tokio::test]
@@ -7985,6 +8009,7 @@ mod tests {
                         column_stats: None,
                     }),
                     None,
+                    false,
                 )
                 .await
         }

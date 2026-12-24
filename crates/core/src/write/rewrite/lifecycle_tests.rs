@@ -188,7 +188,8 @@ async fn test_replace_emits_rli_deletes_for_mor_slices() {
             partition_path: "city=sf".to_string(),
         })
         .collect();
-    let located = crate::index::for_table(&table)
+    let located = crate::index::for_table_checked(&table)
+        .await
         .tag_location(&table, &dropped)
         .await
         .unwrap();
@@ -240,7 +241,8 @@ async fn test_replace_verbs_emit_rli_deletes_for_dropped_keys() {
             record_key: "a".to_string(),
             partition_path: "city=sf".to_string(),
         };
-        let located = crate::index::for_table(&table)
+        let located = crate::index::for_table_checked(&table)
+            .await
             .tag_location(&table, &[dropped.clone(), kept.clone()])
             .await
             .unwrap();
@@ -280,7 +282,8 @@ async fn test_rejected_move_keeps_rli_partition() {
         partition_path: "city=nyc".to_string(),
     };
     use crate::index::HoodieIndex;
-    let locations = crate::index::for_table(&table)
+    let locations = crate::index::for_table_checked(&table)
+        .await
         .tag_location(&table, std::slice::from_ref(&key))
         .await
         .unwrap();
@@ -569,7 +572,13 @@ async fn test_existing_instant_file_is_a_write_conflict() {
             "{table_type:?}: the {suffix} PUT was not hit"
         );
         assert!(
-            matches!(err, crate::error::CoreError::WriteConflict(_)),
+            matches!(
+                err,
+                crate::error::CoreError::WriteConflict {
+                    reason: crate::error::WriteConflictReason::InstantLost,
+                    ..
+                }
+            ),
             "{table_type:?} {suffix}: {err}"
         );
         assert_eq!(
@@ -790,7 +799,8 @@ async fn test_tag_location_on_a_handle_that_is_not_writing_reads_the_index_in_st
         })
         .collect();
     async fn located(table: &Table, keys: &[HoodieKey]) -> Vec<String> {
-        let found = crate::index::for_table(table)
+        let found = crate::index::for_table_checked(table)
+            .await
             .tag_location(table, keys)
             .await
             .unwrap();
@@ -1752,7 +1762,7 @@ async fn test_single_writer_refuses_a_writer_that_would_roll_back_a_running_one(
         let first_instant = first_result.unwrap().requested_time.unwrap();
         let error = second_result.unwrap_err();
         assert!(
-            matches!(&error, CoreError::WriteConflict(message) if message.contains(&first_instant)),
+            matches!(&error, CoreError::WriteConflict { reason: crate::error::WriteConflictReason::InstantLost, message } if message.contains(&first_instant)),
             "{table_type:?}: {error}"
         );
         assert_eq!(
@@ -1824,7 +1834,7 @@ async fn test_single_writer_refuses_a_writer_whose_plan_predates_a_pending_insta
         );
         let error = late_result.unwrap_err();
         assert!(
-            matches!(&error, CoreError::WriteConflict(message) if message.contains("pending")),
+            matches!(&error, CoreError::WriteConflict { reason: crate::error::WriteConflictReason::InstantLost, message } if message.contains("pending")),
             "{table_type:?}: {error}"
         );
         early_result.unwrap();
@@ -1864,7 +1874,7 @@ async fn test_single_writer_refuses_a_writer_whose_plan_predates_a_commit() {
         let result = late.upsert([writer_rows("a")]).await;
         let error = result.unwrap_err();
         assert!(
-            matches!(&error, CoreError::WriteConflict(message) if message.contains("completed")),
+            matches!(&error, CoreError::WriteConflict { reason: crate::error::WriteConflictReason::InstantLost, message } if message.contains("completed")),
             "{table_type:?}: {error}"
         );
         assert!(data_timeline(dir.path()).await.pending.is_empty());
@@ -1978,7 +1988,7 @@ async fn test_single_writer_same_instant_time_keeps_the_running_writers_heartbea
             "{case}: the writer that started meanwhile rolled the running write back"
         ));
         assert!(
-            matches!(&error, CoreError::WriteConflict(message) if message.contains(&instant)),
+            matches!(&error, CoreError::WriteConflict { reason: crate::error::WriteConflictReason::InstantLost, message } if message.contains(&instant)),
             "{case}: the writer that started meanwhile: {error}"
         );
         assert_eq!(
@@ -1988,7 +1998,7 @@ async fn test_single_writer_same_instant_time_keeps_the_running_writers_heartbea
         );
         let error = lost.unwrap_err();
         assert!(
-            matches!(&error, CoreError::WriteConflict(message) if message.contains("same")),
+            matches!(&error, CoreError::WriteConflict { reason: crate::error::WriteConflictReason::InstantLost, message } if message.contains("same")),
             "{case}: the loser: {error}"
         );
         assert_eq!(
@@ -2061,7 +2071,7 @@ async fn test_single_writer_rolled_back_write_does_not_complete() {
             "{pause}: the write another writer rolled back completed"
         ));
         assert!(
-            matches!(&error, CoreError::WriteConflict(message) if message.contains("rolled it back")),
+            matches!(&error, CoreError::WriteConflict { reason: crate::error::WriteConflictReason::InstantLost, message } if message.contains("rolled it back")),
             "{pause}: {error}"
         );
         assert_eq!(
@@ -2174,7 +2184,7 @@ async fn test_single_writer_heartbeat_age_decides_rollback() {
         } else {
             let error = result.unwrap_err();
             assert!(
-                matches!(&error, CoreError::WriteConflict(message) if message.contains(&pending)),
+                matches!(&error, CoreError::WriteConflict { reason: crate::error::WriteConflictReason::InstantLost, message } if message.contains(&pending)),
                 "{options:?} {age:?}: {error}"
             );
             assert!(still_pending, "{options:?} {age:?}");
@@ -2365,7 +2375,7 @@ async fn test_single_writer_expired_own_heartbeat_fails_the_commit() {
         if expired {
             let error = result.unwrap_err();
             assert!(
-                matches!(&error, CoreError::WriteConflict(message) if message.contains("expired")),
+                matches!(&error, CoreError::WriteConflict { reason: crate::error::WriteConflictReason::InstantLost, message } if message.contains("expired")),
                 "{options:?} {stall:?}: {error}"
             );
             assert_eq!(heartbeat_files(dir.path()), Vec::<String>::new());

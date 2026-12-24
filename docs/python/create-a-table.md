@@ -44,8 +44,8 @@ trips COPY_ON_WRITE
 ```
 
 `base_uri` is an absolute local path, a `file://` URI, or a cloud URI (`s3://`, `gs://`,
-`az://`). A relative path such as `"trips"` is not accepted and fails with `relative URL
-without a base`.
+`az://`; see [Storage and credentials](storage-and-credentials.md)). A relative path such as
+`"trips"` is not accepted and fails with `relative URL without a base`.
 
 ## Record key
 
@@ -116,10 +116,11 @@ with or without ordering fields.
 |---|---|---|
 | Update or delete | rewrites the affected Parquet files | appends the changes to log files beside them |
 | Read | reads Parquet files as they are | merges each file's log files on read |
-| Maintenance | cleaning old file versions | compaction folds log files back into Parquet; cleaning old file versions |
+| Maintenance | cleaning old file versions | [compaction](maintenance.md#compact-a-merge-on-read-table) folds log files back into Parquet; cleaning old file versions |
 
 hudi-rs does not clean yet: on either table type, each rewrite leaves the previous file versions
-on storage until Hudi's cleaner runs on the table from Spark.
+on storage until Hudi's cleaner runs on the table from Spark (see
+[Maintenance](maintenance.md#cleaning-old-file-versions-not-yet)).
 
 Choose merge-on-read when updates and deletes are frequent and each touches a small part of
 large files, so rewriting those files on every write costs more than merging logs on read.
@@ -130,7 +131,7 @@ upserts (`update_columns`) work on copy-on-write tables only.
 
 New tables are written at table version 9 (Hudi 1.1). `table_version=8` writes version 8
 (Hudi 1.0) for readers that do not read version 9 yet. Both have completion times on their
-timeline, which incremental reads use. hudi-rs reads tables at
+timeline, which [incremental reads](incremental-reads.md) use. hudi-rs reads tables at
 versions 6, 8 and 9.
 
 ```python
@@ -158,8 +159,10 @@ the latest file slices.
 ## Other table settings
 
 `hudi_options` takes `hoodie.*` table configs, which are written into
-`.hoodie/hoodie.properties` and apply whenever the table is opened, for example the compaction
-triggers or the archival bounds. `storage_options` takes cloud settings and credentials.
+`.hoodie/hoodie.properties` and apply whenever the table is opened, for example the
+[compaction triggers](maintenance.md#compact-automatically) or the
+[archival bounds](maintenance.md#timeline-archival). `storage_options` takes cloud settings and
+credentials; see [Storage and credentials](storage-and-credentials.md).
 
 ## Open an existing table
 

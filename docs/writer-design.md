@@ -46,11 +46,13 @@ design as implemented in `crates/core/src/write/`.
   locking.
 - Merge-on-read compaction (experimental), on demand or triggered after delta
   commits, and inline compaction of the metadata table (§5.1).
+- DataFusion `INSERT INTO` and `INSERT OVERWRITE` through the `hudi-datafusion`
+  table provider, which run `append` and `overwrite`.
 
 **Not yet implemented**
 
-- Write bindings for C++ / DataFusion (the read path covers those; Python has the
-  full write API).
+- Write bindings for C++ (the read path covers it; Python has the full write
+  API).
 - Clustering and cleaning as *drivers* (hudi-rs interoperates with Spark-run
   clustering and cleaning, but does not schedule or execute them natively);
   log compaction; compaction strategies other than "every file slice with log
@@ -260,14 +262,17 @@ instants move into `.hoodie/timeline/history/` as `HoodieLSMTimelineInstant`
 parquet files tracked by `manifest_N` + `_version_` files. Archival keeps
 the last completed commit before the earliest pending write instant (including
 Spark-scheduled compaction and clustering), so the reader's archival boundary
-never passes a pending instant. Reads never open the history: an instant below
-the earliest active instant counts as committed (Java's
+never passes a pending instant. Commit visibility never opens the history: an
+instant below the earliest active instant counts as committed (Java's
 `isBeforeTimelineStarts`), since archival only moves completed instants, and
 the same rule admits MDT base files whose instant the MDT timeline has
-archived. The MDT's own timeline is *not* archived yet. Java's archiver also
-holds data archival behind the latest MDT compaction; this one does not, since
-an archived instant's MDT log blocks stay readable through its active MDT
-deltacommit (§3.3).
+archived. Slice planning on layout 2 reads it only to place the log file of an
+archived delta commit that a later base slice follows, when the plans of the
+active compactions after it cannot: it then reads the completion times of those
+instants from the history files whose range holds them. The MDT's own
+timeline is *not* archived yet. Java's archiver also holds data archival behind
+the latest MDT compaction; this one does not, since an archived instant's MDT
+log blocks stay readable through its active MDT deltacommit (§3.3).
 
 ## 4. Writing data
 

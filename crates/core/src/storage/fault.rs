@@ -18,7 +18,7 @@
  */
 
 //! Object stores that fail chosen puts, deletes or multipart uploads, act
-//! before a put or LIST, or truncate a file under a read.
+//! before a put, GET or LIST, or truncate a file under a read.
 //!
 //! Test-only. It models the ambiguous outcomes of a cloud PUT: the request
 //! times out after the object landed, or a retried `If-None-Match` request
@@ -486,22 +486,24 @@ impl ObjectStore for LateLandingPutStore {
     }
 }
 
-/// Wraps a store and, before the first put, LIST or HEAD the predicate
-/// matches goes out, runs a task to completion: another handle acting while a
-/// write is under way.
-pub(crate) struct BeforeRequestStore {
-    inner: Arc<dyn ObjectStore>,
-    /// The request whose location, or LIST prefix, the predicate sees.
-    request: Request,
-    matches: Box<dyn Fn(&Path) -> bool + Send + Sync>,
-    task: std::sync::Mutex<Option<futures::future::BoxFuture<'static, ()>>>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// The request a [`BeforeRequestStore`] waits for.
+#[derive(Clone, Copy, PartialEq)]
 enum Request {
     Put,
     List,
     Head,
+    Get,
+}
+
+/// Wraps a store and, before the first put, LIST, HEAD or GET the predicate
+/// matches goes out, runs a task to completion: another handle acting while
+/// a write or read is under way.
+pub(crate) struct BeforeRequestStore {
+    inner: Arc<dyn ObjectStore>,
+    /// The request whose location or prefix the predicate sees.
+    on: Request,
+    matches: Box<dyn Fn(&Path) -> bool + Send + Sync>,
+    task: std::sync::Mutex<Option<futures::future::BoxFuture<'static, ()>>>,
 }
 
 impl BeforeRequestStore {
@@ -532,15 +534,24 @@ impl BeforeRequestStore {
         Self::build(inner, Request::Head, matches, task)
     }
 
+    /// Runs `task` before the first GET whose location `matches`.
+    pub(crate) fn before_get(
+        inner: Arc<dyn ObjectStore>,
+        matches: impl Fn(&Path) -> bool + Send + Sync + 'static,
+        task: futures::future::BoxFuture<'static, ()>,
+    ) -> Arc<Self> {
+        Self::build(inner, Request::Get, matches, task)
+    }
+
     fn build(
         inner: Arc<dyn ObjectStore>,
-        request: Request,
+        on: Request,
         matches: impl Fn(&Path) -> bool + Send + Sync + 'static,
         task: futures::future::BoxFuture<'static, ()>,
     ) -> Arc<Self> {
         Arc::new(Self {
             inner,
-            request,
+            on,
             matches: Box::new(matches),
             task: std::sync::Mutex::new(Some(task)),
         })
@@ -552,7 +563,7 @@ impl BeforeRequestStore {
     }
 
     async fn run_task_before(&self, request: Request, path: &Path) {
-        let task = if request == self.request && (self.matches)(path) {
+        let task = if request == self.on && (self.matches)(path) {
             self.task.lock().unwrap().take()
         } else {
             None
@@ -599,6 +610,7 @@ impl ObjectStore for BeforeRequestStore {
         if options.head {
             self.run_task_before(Request::Head, location).await;
         }
+        self.run_task_before(Request::Get, location).await;
         self.inner.get_opts(location, options).await
     }
 

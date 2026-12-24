@@ -268,13 +268,13 @@ async fn ensure_no_live_heartbeat(
         return Ok(());
     };
     if table.heartbeats.runs_unscoped(&instant.timestamp) {
-        return Err(CoreError::WriteConflict(format!(
+        return Err(CoreError::instant_lost(format!(
             "{} {} is open on this table handle, started with start_commit; commit or \
              roll it back before another write",
             instant.action, instant.timestamp
         )));
     }
-    Err(CoreError::WriteConflict(format!(
+    Err(CoreError::instant_lost(format!(
         "{} {} is pending and its heartbeat is live, last stored {} ms ago (it expires \
          after {} ms): another writer is writing to the table",
         instant.action,
