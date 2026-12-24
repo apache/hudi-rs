@@ -1234,11 +1234,12 @@ async fn archival_requests(
 /// Archival deletes the fencing files of every instant it archives in one
 /// delete stream, all of them before the first completed file, and then the
 /// completed files one at a time in instant order. Besides those, its round
-/// trips one after another are the listing, the history's version, a read per
-/// eight instants, and the three history writes.
+/// trips one after another are the listing, the history's version (a GET, then
+/// a LIST of the history since none is published yet), a read per eight
+/// instants, and the three history writes.
 #[tokio::test]
 async fn test_archival_deletes_fencing_files_in_one_stream() {
-    for (archived, round_trips) in [(5, 12), (20, 29)] {
+    for (archived, round_trips) in [(5, 13), (20, 30)] {
         let (requests, counts) = archival_requests(archived).await;
         let ctx = format!(
             "{archived} instants archived\n{}",
