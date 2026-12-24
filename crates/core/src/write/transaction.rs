@@ -37,6 +37,7 @@ use crate::error::CoreError;
 use crate::file_group::FileGroup;
 use crate::file_group::base_file::BaseFile;
 use crate::file_group::builder::replaced_file_groups_from_replace_commit;
+use crate::file_group::log_file::LogFile;
 use crate::metadata::commit::{HoodieCommitMetadata, HoodieWriteStat};
 use crate::metadata::replace_commit::HoodieRequestedReplaceMetadata;
 use crate::storage::Storage;
@@ -115,9 +116,9 @@ const PARTITION_PATHS_KEY: &str = "partitionPaths";
 /// Refused before any side effect: the commit derives no record keys or
 /// column ranges, so a table whose metadata table indexes them would go stale.
 fn ensure_supported(table: &Table) -> Result<()> {
-    if table_version(table) < 8 || table.is_mor() {
+    if table_version(table) < 8 {
         return Err(CoreError::Unsupported(
-            "staged commits support COPY_ON_WRITE tables at version 8 or 9".into(),
+            "staged commits support tables at version 8 or 9".into(),
         ));
     }
     if table.is_metadata_table_enabled() {
@@ -339,7 +340,7 @@ pub(crate) async fn commit(
         } else {
             Vec::new()
         };
-        ensure_operation_input(instant, operation, &stats, &partition_paths)?;
+        ensure_operation_input(table, instant, operation, &stats, &partition_paths)?;
         ensure_no_pending_clustering(&files, instant, action == Action::ReplaceCommit, &stats)?;
         partition_to_replace_file_ids = if action == Action::ReplaceCommit {
             let replaced = partition_to_replace_file_ids_at_commit(
@@ -508,8 +509,11 @@ fn ensure_partition_paths(
 /// partitioner assigns its records only to new ones, and a partition delete
 /// (Java `SparkDeletePartitionCommitActionExecutor`) writes no files and
 /// names its partitions, which an instant another writer started may not
-/// record.
+/// record. A merge-on-read commit takes no merged base file: the merge handle
+/// rewrites only copy-on-write base files; a copy-on-write commit takes no log
+/// file.
 fn ensure_operation_input(
+    table: &Table,
     instant: &str,
     operation: WriteOperationType,
     stats: &[HoodieWriteStat],
@@ -529,11 +533,31 @@ fn ensure_operation_input(
         )));
     }
     if operation.is_replace()
+        && let Some(stat) = stats
+            .iter()
+            .find(|stat| stat.prev_base_file.is_some() || is_log(stat))
+    {
+        return Err(CoreError::Write(format!(
+            "cannot commit {instant}: {name} writes only new file groups, and {} is not a new \
+             base file",
+            stat.path.as_deref().unwrap_or_default()
+        )));
+    }
+    if !table.is_mor()
+        && let Some(stat) = stats.iter().find(|stat| is_log(stat))
+    {
+        return Err(CoreError::Write(format!(
+            "cannot commit {instant}: a copy-on-write commit takes no log file, and a status \
+             names {}",
+            stat.path.as_deref().unwrap_or_default()
+        )));
+    }
+    if table.is_mor()
         && let Some(stat) = stats.iter().find(|stat| stat.prev_base_file.is_some())
     {
         return Err(CoreError::Write(format!(
-            "cannot commit {instant}: {name} writes only new file groups, and {} was merged \
-             from {}",
+            "cannot commit {instant}: a merge-on-read commit takes no merged base file, and {} \
+             was merged from {}",
             stat.path.as_deref().unwrap_or_default(),
             stat.prev_base_file.as_deref().unwrap_or_default()
         )));
@@ -541,10 +565,10 @@ fn ensure_operation_input(
     Ok(())
 }
 
-/// Whether a status writes a file group that already has files, which a
-/// pending clustering plan may read.
+/// Whether a status writes a file group that may already have files, which
+/// a pending clustering plan may read: a merge, or a log.
 fn touches_existing_file_group(stat: &HoodieWriteStat) -> bool {
-    stat.prev_base_file.is_some()
+    stat.prev_base_file.is_some() || is_log(stat)
 }
 
 /// Java refuses to replace or write a file group a pending clustering plan
@@ -596,8 +620,9 @@ fn ensure_no_pending_clustering(
 /// the partition before that commit completes. Counting it would make that
 /// commit conflict with every attempt to commit the instant. A replacecommit's
 /// new file groups, the output of another overwrite or of a clustering, stay
-/// in, so it conflicts; so do those of a merge-on-read deltacommit, whose
-/// log-file stats do not mark a new file group.
+/// in, so it conflicts. On a merge-on-read table every such group stays in
+/// and conflicts: a log's stat records its own commit as the previous one, so
+/// stats do not tell which commit created a group.
 async fn partition_to_replace_file_ids_at_commit(
     table: &mut Table,
     timeline: &[FileMetadata],
@@ -798,8 +823,14 @@ async fn ensure_no_conflict(
         .filter(|stat| stat.prev_base_file.is_some())
         .map(partition_of)
         .collect();
+    // A log attaches to the file slice its completion time falls in on the
+    // version 8 timeline, so it is checked only against replacecommits: like
+    // Java's NBCC, narrower than its OCC, which conflicts two logs of a group.
     let mut created: BTreeMap<&str, HashSet<&str>> = BTreeMap::new();
-    for stat in stats.iter().filter(|s| !listed.contains(partition_of(s))) {
+    for stat in stats
+        .iter()
+        .filter(|s| !listed.contains(partition_of(s)) && !is_log(s))
+    {
         created
             .entry(partition_of(stat))
             .or_default()
@@ -936,7 +967,7 @@ fn partition_of(stat: &HoodieWriteStat) -> &str {
     stat.partition_path.as_deref().unwrap_or_default()
 }
 
-/// The file IDs of committed base files in the partitions where the last
+/// The file IDs of committed base and log files in the partitions where the last
 /// staged commit only created file groups, with the latest instant that wrote
 /// each, as of a timeline listing: `seen` holds its instants in any state and
 /// `known` its completed ones. Shared by a table handle's clones.
@@ -948,7 +979,7 @@ pub(crate) struct CommittedFileIds {
 }
 
 /// Which of the file groups `created` names already have a committed base
-/// file, with the latest instant that wrote it. A partition is listed once
+/// or log file, with the latest instant that wrote it. A partition is listed once
 /// per table handle; later calls read only the commits completed since. Any
 /// other completed action, or any instant leaving the timeline, can remove
 /// files or take an unread commit out of reach, so the next call lists again.
@@ -978,7 +1009,10 @@ async fn committed_file_ids<'a>(
         .filter_map(|file| file.name.parse::<Instant>().ok())
         .filter(|i| {
             i.state == State::Completed
-                && matches!(i.action, Action::Commit | Action::ReplaceCommit)
+                && matches!(
+                    i.action,
+                    Action::Commit | Action::DeltaCommit | Action::ReplaceCommit
+                )
         })
         .collect();
     let new: Vec<&Instant> = commits
@@ -1030,11 +1064,21 @@ async fn committed_file_ids<'a>(
         }
         let mut ids = HashMap::new();
         for file in storage.list_files(Some(partition)).await? {
-            if let Ok(base) = file.name.parse::<BaseFile>()
+            // A log-only file group has no base file, and its ID is as taken.
+            let (file_id, instant) = if LogFile::is_log_file_name(&file.name) {
+                match file.name.parse::<LogFile>() {
+                    Ok(log) => (log.file_id, log.delta_commit_time),
+                    Err(_) => continue,
+                }
+            } else if let Ok(base) = file.name.parse::<BaseFile>()
                 && !file.name.starts_with('.')
-                && committed.is_committed(&base.commit_time)
             {
-                keep_latest(&mut ids, base.file_id, &base.commit_time);
+                (base.file_id, base.commit_time)
+            } else {
+                continue;
+            };
+            if committed.is_committed(&instant) {
+                keep_latest(&mut ids, file_id, &instant);
             }
         }
         cache.partitions.insert(partition.to_string(), ids);
@@ -1137,14 +1181,15 @@ async fn latest_completed_base_files<'a>(
 /// One stat per file group, merging a group's statuses in flush order as
 /// Flink's `WriteStatMerger` does: the last flush's file and `prev_commit`,
 /// the first flush's `prev_base_file`, and summed counts. The file size stays
-/// the last file's, which the metadata table's `files` partition records. A
+/// the last file's, which the metadata table's `files` partition records.
+/// Each log file keeps its own stat, as in Java's delta commit metadata. A
 /// repeated status is dropped. Refused before any side effect: a status of
 /// another instant, two different statuses of one file, statuses of a group
 /// that do not chain, and a merge from a base file that is not older than
 /// `instant`.
 fn merge_statuses(instant: &str, statuses: &[WriteStatus]) -> Result<Vec<HoodieWriteStat>> {
     let mut merged: Vec<HoodieWriteStat> = Vec::with_capacity(statuses.len());
-    let mut groups: HashMap<(Option<String>, String), usize> = HashMap::new();
+    let mut groups: HashMap<(Option<String>, String, Option<String>), usize> = HashMap::new();
     let mut seen: HashMap<&str, &HoodieWriteStat> = HashMap::new();
     for status in statuses {
         let path = status
@@ -1163,7 +1208,7 @@ fn merge_statuses(instant: &str, statuses: &[WriteStatus]) -> Result<Vec<HoodieW
         }
         let stat = status.stat().clone();
         let path = stat.path.as_deref().unwrap_or_default();
-        if base_file_instant(path).as_deref() != Some(instant) {
+        if written_instant(path).as_deref() != Some(instant) {
             return Err(CoreError::Write(format!(
                 "cannot commit {instant}: the write status of {path} is of another instant"
             )));
@@ -1171,7 +1216,8 @@ fn merge_statuses(instant: &str, statuses: &[WriteStatus]) -> Result<Vec<HoodieW
         let file_id = stat.file_id.clone().ok_or_else(|| {
             CoreError::Write(format!("the write status of {path} has no file id"))
         })?;
-        match groups.entry((stat.partition_path.clone(), file_id)) {
+        let log = is_log(&stat).then(|| path.to_string());
+        match groups.entry((stat.partition_path.clone(), file_id, log)) {
             std::collections::hash_map::Entry::Occupied(group) => {
                 let earlier = &mut merged[*group.get()];
                 *earlier = merge_stat(earlier, stat)?;
@@ -1204,6 +1250,24 @@ fn merge_statuses(instant: &str, statuses: &[WriteStatus]) -> Result<Vec<HoodieW
         }
     }
     Ok(merged)
+}
+
+/// The instant a base or log file path carries.
+fn written_instant(path: &str) -> Option<String> {
+    let name = path.rsplit_once('/').map_or(path, |(_, name)| name);
+    if LogFile::is_log_file_name(name) {
+        name.parse::<LogFile>()
+            .ok()
+            .map(|log| log.delta_commit_time)
+    } else {
+        base_file_instant(path)
+    }
+}
+
+/// Whether a status names a log file, as an append handle's does.
+fn is_log(stat: &HoodieWriteStat) -> bool {
+    let path = stat.path.as_deref().unwrap_or_default();
+    LogFile::is_log_file_name(path.rsplit_once('/').map_or(path, |(_, name)| name))
 }
 
 /// The instant a base file path or name carries.

@@ -2958,17 +2958,19 @@ impl Table {
     }
 
     /// Start a commit of `operation` for files staged with
-    /// [`CreateHandle`](crate::write::CreateHandle) and
-    /// [`MergeHandle`](crate::write::MergeHandle), and return its instant
+    /// [`CreateHandle`](crate::write::CreateHandle),
+    /// [`MergeHandle`](crate::write::MergeHandle) and
+    /// [`AppendHandle`](crate::write::AppendHandle), and return its instant
     /// time (Java `BaseHoodieWriteClient#startCommit`). The operation is
     /// recorded on the inflight instant, where [`Self::commit`] reads it.
     ///
-    /// Supports COW tables at version 8 or 9 whose metadata table, if any,
+    /// Supports tables at version 8 or 9 whose metadata table, if any,
     /// indexes only `files`. The instant's action follows Java
     /// `CommitUtils#getCommitActionType`: insert, upsert, bulk insert and
-    /// delete start a commit; insert overwrite and insert overwrite table
-    /// start a replacecommit, whose requested file names the operation. A
-    /// delete partition, which names its partitions, starts with
+    /// delete start a commit on a COW table and a deltacommit on a MOR
+    /// table; insert overwrite and insert overwrite table start a
+    /// replacecommit, whose requested file names the operation. A delete
+    /// partition, which names its partitions, starts with
     /// [`Self::start_commit_with_options`]. Earlier instants stay
     /// pending, so a caller may start the next commit before completing the
     /// last. Any other writer's
@@ -3072,8 +3074,14 @@ impl Table {
     /// if a file group's statuses do not chain in flush order, if two different statuses name
     /// one file, if a file group was merged from a base file other than its
     /// latest completed one or was retired by a replacecommit, or if a new
-    /// file group's ID already has a committed base file. A repeated status
+    /// file group's ID already has a committed base or log file. A repeated status
     /// counts once.
+    ///
+    /// On a MOR table the statuses are those of create and append handles; a
+    /// merged base file is refused, as is a log file on a COW table. Each log
+    /// keeps its own delta write stat, and is checked only against
+    /// replacecommits, since it attaches to the file slice its completion
+    /// time falls in: narrower than Java's OCC, as under its NBCC.
     ///
     /// A replacecommit replaces, as Java does, the latest file groups of
     /// the partition paths [`Self::start_commit_with_options`] recorded, or
@@ -3081,11 +3089,12 @@ impl Table {
     /// overwrite), of every partition the table lists (insert overwrite
     /// table), or of the partition paths (delete partition, which takes no
     /// statuses), listed when it commits. It fails if a status was merged
-    /// from a base file, and if a commit that completed after the instant
-    /// started wrote or replaced a file group it replaces. A file group such
-    /// a commit, other than a replacecommit, created is not replaced and
-    /// survives. A replacecommit, or a
-    /// commit that merges into a base file, fails while any clustering is
+    /// from a base file or is a log, and if a commit that completed after the
+    /// instant started wrote or replaced a file group it replaces. On a COW
+    /// table, a file group such a commit, other than a replacecommit, created
+    /// is not replaced and survives; on a MOR table it conflicts, so roll the
+    /// instant back and start again. A replacecommit, or a commit that merges
+    /// into a base file or appends a log, fails while any clustering is
     /// pending.
     ///
     /// Call it once every handle of the instant has closed. A failure before
@@ -3170,8 +3179,8 @@ impl Table {
         .await
     }
 
-    /// Inflight commit and replacecommit instants, the actions
-    /// [`Self::start_commit`] creates, oldest first. These include instants other writers left behind, so a caller recommits only the instants it
+    /// Inflight commit (deltacommit on a MOR table) and replacecommit
+    /// instants, the actions [`Self::start_commit`] creates, oldest first. These include instants other writers left behind, so a caller recommits only the instants it
     /// checkpointed, and rolls back with [`Self::rollback`] only instants
     /// whose writers have stopped.
     pub async fn pending_commits(&self) -> Result<Vec<String>> {
