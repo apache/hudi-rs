@@ -1161,3 +1161,161 @@ async fn test_staged_merge_commit_round_trips_do_not_grow_with_partitions() {
         );
     }
 }
+
+/// The requests of archiving `archived` completed commits, each with its
+/// requested and inflight files, from a timeline that keeps one, and the
+/// counts of the store they went through.
+async fn archival_requests(
+    archived: usize,
+) -> (Vec<Request>, Arc<crate::storage::counting::RequestCounts>) {
+    use crate::config::HudiConfigs;
+    use crate::config::table::HudiTableConfig;
+    use crate::storage::Storage;
+    use crate::storage::counting::CountingObjectStore;
+    use crate::write::archival::archive_timeline_if_needed;
+
+    let timeline_with_instants = || {
+        let dir = tempfile::tempdir().unwrap();
+        let timeline = dir.path().join(".hoodie/timeline");
+        std::fs::create_dir_all(&timeline).unwrap();
+        for i in 0..=archived {
+            let ts = format!("20260101{i:09}");
+            std::fs::write(timeline.join(format!("{ts}.commit.requested")), b"").unwrap();
+            std::fs::write(timeline.join(format!("{ts}.inflight")), b"").unwrap();
+            std::fs::write(timeline.join(format!("{ts}_{ts}.commit")), b"{}").unwrap();
+        }
+        dir
+    };
+    let archive = async |storage: &Storage| {
+        archive_timeline_if_needed(
+            storage,
+            ".hoodie/timeline",
+            ".hoodie/timeline/history",
+            1,
+            archived,
+        )
+        .await
+        .unwrap();
+    };
+
+    let dir = timeline_with_instants();
+    let (store, counts) =
+        CountingObjectStore::new(Arc::new(object_store::local::LocalFileSystem::new()));
+    let storage = Storage::new_with_object_store(
+        url::Url::from_directory_path(dir.path()).unwrap(),
+        store,
+        Arc::new(HudiConfigs::empty()),
+    );
+    archive(storage.as_ref()).await;
+
+    let dir = timeline_with_instants();
+    let recording = record_all_storage_requests(DELAY);
+    let storage = Storage::new(
+        Arc::default(),
+        Arc::new(HudiConfigs::new([(
+            HudiTableConfig::BasePath,
+            dir.path().to_str().unwrap(),
+        )])),
+    )
+    .unwrap();
+    // See requests_on.
+    tokio::time::pause();
+    archive(storage.as_ref()).await;
+    tokio::time::resume();
+    let timeline = dir.path().join(".hoodie/timeline");
+    assert_eq!(
+        std::fs::read_dir(&timeline).unwrap().count(),
+        4,
+        "the kept instant's three files and the history directory"
+    );
+    (recording.log.all_requests(), counts)
+}
+
+/// Archival deletes the fencing files of every instant it archives in one
+/// delete stream, all of them before the first completed file, and then the
+/// completed files one at a time in instant order. Besides those, its round
+/// trips one after another are the listing, the history's version, a read per
+/// eight instants, and the three history writes.
+#[tokio::test]
+async fn test_archival_deletes_fencing_files_in_one_stream() {
+    for (archived, round_trips) in [(5, 12), (20, 29)] {
+        let (requests, counts) = archival_requests(archived).await;
+        let ctx = format!(
+            "{archived} instants archived\n{}",
+            report("archival", &requests)
+        );
+        assert_eq!(counts.deletes(), 3 * archived, "{ctx}");
+        assert_eq!(counts.delete_streams(), 1 + archived, "{ctx}");
+
+        let deletes: Vec<Request> = requests
+            .iter()
+            .filter(|r| r.kind == RequestKind::Delete)
+            .cloned()
+            .collect();
+        let (completed, fencing): (Vec<&Request>, Vec<&Request>) =
+            deletes.iter().partition(|r| r.path.ends_with(".commit"));
+        assert_eq!((fencing.len(), completed.len()), (2 * archived, archived));
+        let fencing_done = fencing.iter().map(|r| r.end).max().unwrap();
+        assert!(completed.iter().all(|r| r.start >= fencing_done), "{ctx}");
+        let mut in_order = completed.clone();
+        in_order.sort_by_key(|r| r.start);
+        assert!(in_order.is_sorted_by_key(|r| r.path.clone()), "{ctx}");
+        assert_eq!(serial_round_trips(&deletes), 1 + archived, "{ctx}");
+        assert_eq!(serial_round_trips(&requests), round_trips, "{ctx}");
+    }
+}
+
+/// The write that makes the metadata table due for compaction checks its base
+/// files' schemas up to eight at a time, before the compaction is fenced.
+#[tokio::test]
+async fn test_metadata_compaction_checks_base_schemas_together() {
+    let ((), requests) = requests_on(
+        async |dir| {
+            drop(written_table(dir, TableTypeValue::MergeOnRead).await);
+            let delta_commits = std::fs::read_dir(dir.join(".hoodie/metadata/.hoodie/timeline"))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+                .filter(|name| name.contains('_') && name.ends_with(".deltacommit"))
+                .count();
+            let threshold = (delta_commits + 1).to_string();
+            Table::new_with_options(
+                dir.to_str().unwrap(),
+                [(
+                    "hoodie.metadata.compact.max.delta.commits",
+                    threshold.as_str(),
+                )],
+            )
+            .await
+            .unwrap()
+        },
+        async |table| upsert(table).await,
+    )
+    .await;
+    let fenced = requests
+        .iter()
+        .find(|r| r.kind == RequestKind::Put && r.path.ends_with(".compaction.requested"))
+        .expect("the metadata compaction")
+        .start;
+    let commit = requests
+        .iter()
+        .find(|r| {
+            r.kind == RequestKind::Put
+                && target(&r.path) == "timeline"
+                && r.path.ends_with(".deltacommit")
+        })
+        .expect("the completed instant")
+        .end;
+    let opens: Vec<Request> = requests
+        .iter()
+        .filter(|r| r.head && r.path.ends_with(".hfile") && r.start >= commit && r.end <= fenced)
+        .cloned()
+        .collect();
+    let ctx = report("upsert", &requests);
+    assert!(opens.len() > 8, "{ctx}");
+    assert_eq!(
+        opens.iter().map(|r| &r.path).collect::<BTreeSet<_>>().len(),
+        opens.len(),
+        "{ctx}"
+    );
+    assert_eq!(serial_round_trips(&opens), opens.len().div_ceil(8), "{ctx}");
+}

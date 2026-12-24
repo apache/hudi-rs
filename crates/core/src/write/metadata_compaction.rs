@@ -65,6 +65,9 @@ const HFILE_BLOCK_SIZE: usize = 1024 * 1024;
 /// memory, so this keeps the peak near two record index shards however many
 /// cores the writer has.
 const MAX_CONCURRENT_SLICES: usize = 2;
+/// Base files whose schema is checked at once, each opened for its trailer
+/// and load-on-open section only.
+const BASE_SCHEMA_CHECK_CONCURRENCY: usize = 8;
 /// Java `HoodieAvroHFileWriter` records a base file's key range in its file info.
 const MIN_RECORD_KEY: &str = "minRecordKey";
 const MAX_RECORD_KEY: &str = "maxRecordKey";
@@ -345,15 +348,31 @@ async fn slices_to_compact(storage: &Storage) -> Result<Vec<SliceToCompact>> {
 async fn base_schemas_match(storage: &Storage, slices: &[SliceToCompact]) -> Result<bool> {
     let hfile_error = |e: crate::hfile::HFileError| CoreError::HFile(e.to_string());
     let output = metadata_schema()?.canonical_form();
-    for path in slices.iter().filter_map(|slice| slice.base_path.as_deref()) {
-        let reader = HFileReader::open_ranged(storage, path)
-            .await
-            .map_err(hfile_error)?;
-        if let Some(schema) = reader.get_avro_schema().map_err(hfile_error)?
-            && schema.canonical_form() != output
-        {
-            log::debug!("metadata table compaction skipped: {path} has another schema");
-            return Ok(false);
+    let paths: Vec<&str> = slices
+        .iter()
+        .filter_map(|slice| slice.base_path.as_deref())
+        .collect();
+    // A chunk's checks run together and keep only the schema each read; their
+    // results are taken in slice order, so the first mismatch or error decides
+    // as it would one file at a time, and stops before the next chunk.
+    for chunk in paths.chunks(BASE_SCHEMA_CHECK_CONCURRENCY) {
+        let schemas = futures::future::join_all(chunk.iter().map(|&path| async move {
+            let reader = HFileReader::open_ranged(storage, path)
+                .await
+                .map_err(hfile_error)?;
+            Ok::<_, CoreError>(
+                reader
+                    .get_avro_schema()
+                    .map_err(hfile_error)?
+                    .map(AvroSchema::canonical_form),
+            )
+        }))
+        .await;
+        for (path, schema) in chunk.iter().zip(schemas) {
+            if schema?.is_some_and(|schema| schema != output) {
+                log::debug!("metadata table compaction skipped: {path} has another schema");
+                return Ok(false);
+            }
         }
     }
     Ok(true)
