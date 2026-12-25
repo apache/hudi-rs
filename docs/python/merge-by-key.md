@@ -50,7 +50,8 @@ show(table)
 
 The input must have the table's full schema (see [Write](write.md#append)). On a copy-on-write
 table an upsert rewrites each Parquet file that holds a matched key; on a merge-on-read table
-it appends the changes to log files.
+it appends the changes to log files. A copy-on-write table with `hoodie.table.cdc.enabled=true`
+refuses it, as [Update and delete](update-and-delete.md) describes.
 
 If an upsert changes a row's partition field, the row moves: it is deleted from its old
 partition and inserted into the new one.

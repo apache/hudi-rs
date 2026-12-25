@@ -20,7 +20,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow::array::{Array, BooleanArray, Int64Array, StringArray, StructArray};
+use arrow::array::{Array, ArrayRef, AsArray, BooleanArray, Int64Array, StringArray, StructArray};
 use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use arrow::record_batch::RecordBatch;
 use hudi_core::config::error::ConfigError;
@@ -2012,6 +2012,117 @@ async fn test_delete_with_no_keys_refuses_what_a_delete_refuses() {
         assert!(missing.to_string().contains(key), "{case}: {missing}");
         assert_eq!(empty.to_string(), missing.to_string(), "{case}");
         assert_eq!(timelines_and_markers(dir.path()), before, "{case}");
+    }
+}
+
+/// A copy-on-write rewrite logs no changes, so on a table with CDC enabled it is
+/// refused before its instant is requested. Appends, overwrites and merge-on-read
+/// writes are still accepted.
+#[tokio::test]
+async fn test_cdc_enabled_table_refuses_only_copy_on_write_rewrites() {
+    let rows = |rows: &[(&str, &str, i64)]| {
+        RecordBatch::try_from_iter([
+            (
+                "id",
+                Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.0))) as ArrayRef,
+            ),
+            (
+                "city",
+                Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.1))),
+            ),
+            (
+                "fare",
+                Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.2))),
+            ),
+        ])
+        .unwrap()
+    };
+    let fare = |fare: i64| {
+        let fare = Arc::new(Int64Array::from(vec![fare])) as ArrayRef;
+        RecordBatch::try_from_iter([("fare", fare)]).unwrap()
+    };
+    for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
+        let dir = tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let mut table = Table::create(uri)
+            .with_table_name("trips")
+            .with_table_type(table_type.clone())
+            .with_record_key_fields(["id"])
+            .with_partition_fields(["city"])
+            .create()
+            .await
+            .unwrap();
+        let seed = rows(&[
+            ("a", "sf", 1),
+            ("b", "sf", 1),
+            ("c", "la", 1),
+            ("d", "la", 1),
+        ]);
+        table.append([seed]).await.unwrap();
+        let cdc = "hoodie.table.cdc.enabled";
+        rewrite_table_props(dir.path(), &[cdc], &[(cdc, "true")]);
+        let mut table = Table::new(uri).await.unwrap();
+
+        let before = timelines_and_markers(dir.path());
+        let key = |id: &str| HoodieKey {
+            record_key: id.to_string(),
+            partition_path: "city=sf".to_string(),
+        };
+        let keys = rows(&[("d", "la", 0)]);
+        let results = [
+            ("upsert", table.upsert([rows(&[("a", "sf", 2)])]).await),
+            ("update", table.update("fare = 2", fare(3)).await),
+            ("delete by key", table.delete("id = 'a'").await),
+            ("delete by value", table.delete("fare = 9").await),
+            ("delete_keys", table.delete_keys([key("b")]).await),
+            (
+                "no delete_keys",
+                table.delete_keys(Vec::<HoodieKey>::new()).await,
+            ),
+            ("delete_records", table.delete_records([keys]).await),
+        ];
+        for (verb, result) in results {
+            if table_type == TableTypeValue::MergeOnRead {
+                let result = result.unwrap_or_else(|e| panic!("{verb}: {e}"));
+                let no_op = ["delete by value", "no delete_keys"].contains(&verb);
+                assert_eq!(result.requested_time.is_none(), no_op, "{verb}");
+                continue;
+            }
+            let err = result
+                .err()
+                .unwrap_or_else(|| panic!("{table_type:?} {verb} was not refused"));
+            assert!(
+                matches!(&err, CoreError::Unsupported(m) if m.contains("hoodie.table.cdc.enabled")),
+                "{table_type:?} {verb}: {err}"
+            );
+        }
+        if table_type == TableTypeValue::CopyOnWrite {
+            assert_eq!(timelines_and_markers(dir.path()), before);
+        } else {
+            assert!(table.compact().await.unwrap().num_log_files > 0);
+        }
+
+        let ids = async |table: &Table| {
+            let read = table.read(&ReadOptions::new()).await.unwrap();
+            let mut ids: Vec<String> = Vec::new();
+            for batch in &read {
+                let column = batch.column_by_name("id").unwrap().as_string::<i32>();
+                ids.extend(column.iter().flatten().map(str::to_string));
+            }
+            ids.sort();
+            ids.concat()
+        };
+        let is_cow = table_type == TableTypeValue::CopyOnWrite;
+        table.append([rows(&[("e", "sf", 1)])]).await.unwrap();
+        assert_eq!(ids(&table).await, if is_cow { "abcde" } else { "ce" });
+        let replacement = rows(&[("f", "sf", 1)]);
+        table
+            .dynamic_partition_overwrite([replacement])
+            .await
+            .unwrap();
+        assert_eq!(ids(&table).await, if is_cow { "cdf" } else { "cf" });
+        table.overwrite([rows(&[("g", "la", 1)])]).await.unwrap();
+        assert_eq!(ids(&table).await, "g");
     }
 }
 
