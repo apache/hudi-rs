@@ -7263,7 +7263,8 @@ mod tests {
     /// must still take `b` from the loser, so a read projected to `b` sees
     /// `b-low`, not the base file's `b-init`. `k2` folds the other way round.
     /// With the spill tier, a 1 KiB merge budget spills every record, so the
-    /// partial mark has to survive the round trip.
+    /// partial mark has to survive the round trip. In the second table the record
+    /// that loses to `k1`'s partial update is a full row.
     #[tokio::test]
     async fn test_v2_projected_read_folds_a_partial_update_covering_the_projection() {
         use crate::config::read::HudiReadConfig;
@@ -7273,21 +7274,34 @@ mod tests {
         if cfg!(feature = "spill-rocksdb") {
             budgets.push(vec![("hoodie.memory.merge.max.size", "1024")]);
         }
-        for budget in budgets {
-            let table = Table::new_with_options(
-                &QuickstartTripsTable::MorPartialUpdateEventTime.path_to_mor_avro(),
-                budget.clone(),
-            )
-            .await
-            .unwrap();
+        let tables = [
+            (
+                QuickstartTripsTable::MorPartialUpdateEventTime.path_to_mor_avro(),
+                vec!["k1|a-high|b-low", "k2|a-low|b-high"],
+            ),
+            (
+                QuickstartTripsTable::MorPartialUpdateOlderFullRow.path_to_mor_avro(),
+                vec![
+                    "k1|a-part|b-full",
+                    "k2|a-part|b-full",
+                    "k3|a-part|b-full",
+                    "k5|a-full|b-full",
+                ],
+            ),
+        ];
+        for ((path, rows), budget) in tables
+            .iter()
+            .flat_map(|table| budgets.iter().map(move |budget| (table, budget)))
+        {
+            let table = Table::new_with_options(path, budget.clone()).await.unwrap();
             let options = ReadOptions::new()
                 .with_hudi_option(HudiReadConfig::FileGroupReaderVersion.as_ref(), "2");
             let full = table.read(&options).await.unwrap();
             let key = MetaField::RecordKey.as_ref().to_string();
             assert_eq!(
                 sorted_rows(&full, &[key.clone(), "a".to_string(), "b".to_string()]),
-                vec!["k1|a-high|b-low", "k2|a-low|b-high"],
-                "{budget:?}"
+                *rows,
+                "{path} {budget:?}"
             );
             for projection in [
                 vec!["b".to_string()],
