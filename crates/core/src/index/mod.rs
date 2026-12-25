@@ -23,7 +23,7 @@ mod secondary;
 mod simple;
 
 pub use record::{RecordIndex, is_record_index_enabled};
-pub(crate) use record::{locate_file_groups, record_index_lookup_concurrency};
+pub(crate) use record::{indexed_file_groups, locate_file_groups, record_index_lookup_concurrency};
 pub(crate) use secondary::{locate_file_groups_by_value, secondary_indexes};
 pub use simple::SimpleIndex;
 

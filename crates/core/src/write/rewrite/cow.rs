@@ -791,6 +791,12 @@ impl MergePlan {
                 if matched == 0 {
                     return Ok((MergeOutput::unchanged(), None));
                 }
+                if let Some((stored_keys, _)) = &old_keys {
+                    retain_removed_keys(
+                        &mut rli_deletes,
+                        selected.iter().map(|&row| stored_keys.value(row as usize)),
+                    );
+                }
                 (vec![take_batch(&old, &selected)?], matched)
             }
             GroupOp::UpdateWhere { filter, set } => {
@@ -817,6 +823,12 @@ impl MergePlan {
                             survivors.push(row as u32);
                         }
                     }
+                    retain_removed_keys(
+                        &mut rli_deletes,
+                        survivors
+                            .iter()
+                            .map(|&row| updated_keys[row as usize].as_str()),
+                    );
                     take_batch(&updated, &survivors)?
                 } else {
                     updated
@@ -847,6 +859,22 @@ impl MergePlan {
     }
 }
 
+/// Drops from `removed`, the (record key, partition path) of the rows a statement removed from a
+/// file group, each key that one of the `kept` rows of the group still stores.
+fn retain_removed_keys<'a>(
+    removed: &mut Vec<(String, String)>,
+    kept: impl Iterator<Item = &'a str>,
+) {
+    if removed.is_empty() {
+        return;
+    }
+    let removed_keys: HashSet<&str> = removed.iter().map(|(key, _)| key.as_str()).collect();
+    let still_stored: HashSet<&str> = kept.filter(|key| removed_keys.contains(key)).collect();
+    if !still_stored.is_empty() {
+        removed.retain(|(key, _)| !still_stored.contains(key.as_str()));
+    }
+}
+
 /// Abort a fenced-but-empty instant: delete the fencing files and marker dir
 /// so a zero-match op leaves no timeline trace.
 pub(super) async fn abort_requested_instant(
@@ -869,10 +897,24 @@ pub(super) enum MatchedSlot {
     Deletes,
 }
 
+/// How a commit knows which file groups the record index names for the keys of the rows it
+/// removes. An entry goes only with the copy of the key that it names.
+#[derive(Default)]
+pub(super) enum IndexedCopies {
+    /// Every removed row was located through the index.
+    #[default]
+    Removed,
+    /// The rows were selected by their values, so the index is read for their keys.
+    Lookup,
+    /// The index was read already, for all keys that rows may be removed of.
+    Located(IndexedFileGroups),
+}
+
 #[derive(Default)]
 pub(super) struct MergeCommitOptions {
     pub(super) matched_slot: MatchedSlot,
     pub(super) abort_on_noop: bool,
+    pub(super) indexed_copies: IndexedCopies,
     pub(super) variant_shredding: std::collections::BTreeMap<String, arrow_schema::DataType>,
 }
 
@@ -904,6 +946,7 @@ pub(super) async fn commit_merge_plans(
     let MergeCommitOptions {
         matched_slot,
         abort_on_noop,
+        indexed_copies,
         variant_shredding,
     } = options;
     let storage = table.file_system_view.storage.clone();
@@ -1107,6 +1150,32 @@ pub(super) async fn commit_merge_plans(
                     first_error = Some(error);
                 }
             }
+        }
+    }
+    // A key stored in several file groups has one index entry, which names one of them: removing
+    // another copy leaves the entry.
+    if rli_enabled && first_error.is_none() {
+        let indexed = match indexed_copies {
+            IndexedCopies::Removed => Ok(None),
+            IndexedCopies::Located(groups) => Ok(Some(groups)),
+            IndexedCopies::Lookup => {
+                let removed_keys: Vec<&str> = outputs
+                    .iter()
+                    .flat_map(|output| output.rli_deletes.iter().map(|(key, _)| key.as_str()))
+                    .collect();
+                crate::index::indexed_file_groups(table, &removed_keys).await
+            }
+        };
+        match indexed {
+            Ok(Some(indexed)) => {
+                for (output, (partition, file_id, ..)) in outputs.iter_mut().zip(&group_info) {
+                    output
+                        .rli_deletes
+                        .retain(|(key, _)| names_file_group(&indexed, key, partition, file_id));
+                }
+            }
+            Ok(None) => {}
+            Err(error) => first_error = Some(error),
         }
     }
     if let Some(error) = first_error {

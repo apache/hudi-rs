@@ -114,6 +114,28 @@ pub(super) async fn stored_copy_groups(
     Ok(grouper.finish())
 }
 
+/// The (partition path, file id) of the file group that the record index names for each of
+/// `record_keys`, or `None` for a table that has no populated record index.
+pub(crate) async fn indexed_file_groups(
+    table: &Table,
+    record_keys: &[&str],
+) -> Result<Option<HashMap<String, (String, String)>>> {
+    if !record_index_has_file_groups(table).await {
+        return Ok(None);
+    }
+    if record_keys.is_empty() {
+        return Ok(Some(HashMap::new()));
+    }
+    let storage = table.file_system_view.storage.clone();
+    Ok(Some(
+        lookup_record_index(table, storage, record_keys)
+            .await?
+            .into_iter()
+            .map(|(key, location)| (key, (location.partition_path, location.file_id)))
+            .collect(),
+    ))
+}
+
 /// Located record keys; the maps hold every key of a lookup, so they hash with foldhash.
 type Located = HashMap<String, LoadedLocation, foldhash::fast::RandomState>;
 
