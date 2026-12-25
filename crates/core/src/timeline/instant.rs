@@ -358,7 +358,13 @@ impl Instant {
             .map_err(|e| CoreError::Timeline(format!("Failed to parse timestamp: {e}")))?;
 
         if timestamp.len() >= 17 {
-            let millis: u32 = timestamp[14..17]
+            let millis: u32 = timestamp
+                .get(14..17)
+                .ok_or_else(|| {
+                    CoreError::Timeline(format!(
+                        "Cannot parse timestamp '{timestamp}': milliseconds do not end at a character boundary"
+                    ))
+                })?
                 .parse()
                 .map_err(|e| CoreError::Timeline(format!("Failed to parse milliseconds: {e}")))?;
             naive_dt
@@ -687,6 +693,11 @@ mod tests {
         assert_eq!(dt.timestamp_millis(), 1_704_067_200_123);
 
         Ok(())
+    }
+
+    #[test]
+    fn test_parse_datetime_longer_value_with_multibyte_char_errors() {
+        assert!(Instant::parse_datetime("2024010100000012\u{e9}", "UTC").is_err());
     }
 
     #[test]
