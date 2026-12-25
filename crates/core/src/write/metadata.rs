@@ -2199,7 +2199,7 @@ pub(crate) async fn mdt_slices_to_compact(
 ) -> Result<(Vec<PartitionSlices>, HashSet<String>)> {
     let listed = bounded_in_order(partitions, MAX_CONCURRENT_LISTS, |partition| async move {
         let dir = format!("{METADATA_BASE}/{partition}");
-        Ok::<_, CoreError>(list_mdt_partition(storage, &dir).await?.unwrap_or_default())
+        Ok(list_mdt_partition(storage, &dir).await?.unwrap_or_default())
     })
     .await?;
     // After the partitions: a log file listed there whose delta commit this
