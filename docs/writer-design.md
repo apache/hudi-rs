@@ -259,20 +259,21 @@ After each completed action (inside the second critical section), the data
 timeline is archived when completed commits exceed `hoodie.keep.max.commits`
 (default 30), retaining `hoodie.keep.min.commits` (default 20): the oldest
 instants move into `.hoodie/timeline/history/` as `HoodieLSMTimelineInstant`
-parquet files tracked by `manifest_N` + `_version_` files. Archival keeps
-the last completed commit before the earliest pending write instant (including
+parquet files tracked by `manifest_N` + `_version_` files. Archival keeps the
+last completed commit before the earliest pending write instant (including
 Spark-scheduled compaction and clustering), so the reader's archival boundary
-never passes a pending instant. Commit visibility never opens the history: an
-instant below the earliest active instant counts as committed (Java's
-`isBeforeTimelineStarts`), since archival only moves completed instants, and
-the same rule admits MDT base files whose instant the MDT timeline has
-archived. Slice planning on layout 2 reads it only to place the log file of an
-archived delta commit that a later base slice follows, when the plans of the
-active compactions after it cannot: it then reads the completion times of those
-instants from the history files whose range holds them. The MDT's own
-timeline is *not* archived yet. Java's archiver also holds data archival behind
-the latest MDT compaction; this one does not, since an archived instant's MDT
-log blocks stay readable through its active MDT deltacommit (§3.3).
+never passes a pending instant. It stops at the first completed savepoint.
+Commit visibility never opens the history: an instant below the earliest active
+instant counts as committed (Java's `isBeforeTimelineStarts`), since archival
+only moves completed instants, and the same rule admits MDT base files whose
+instant the MDT timeline has archived. Slice planning on layout 2 reads it only
+to place the log file of an archived delta commit that a later base slice
+follows, when the plans of the active compactions after it cannot: it then reads
+the completion times of those instants from the history files whose range holds
+them. The MDT's own timeline is *not* archived yet. Java's archiver also holds
+data archival behind the latest MDT compaction; this one does not, since an
+archived instant's MDT log blocks stay readable through its active MDT
+deltacommit (§3.3).
 
 ## 4. Writing data
 
@@ -287,6 +288,7 @@ log blocks stay readable through its active MDT deltacommit (§3.3).
 | `overwrite` | `INSERT_OVERWRITE_TABLE`: replaces all file groups via a replacecommit. |
 | `dynamic_partition_overwrite` | `INSERT_OVERWRITE`: replaces only the partitions present in the input. |
 | `compact` | MOR only: every latest file slice with log files gets a new base file of its merged rows under one compaction instant (§4.6). |
+| `create_savepoint` / `delete_savepoint` | Savepoint the latest completed commit, or delete a savepoint (§4.7). |
 
 ### 4.2 Indexing
 
@@ -368,6 +370,36 @@ instead. Only plans marked `compactor=hudi-rs` in their `extraMetadata` are
 rolled back, and a pending plan another engine scheduled fails the compaction.
 Each write's eager rollback leaves pending compactions alone, so a background
 compaction is never rolled back by a concurrent write of the same process.
+
+### 4.7 Savepoints
+
+A savepoint of commit `T` (Java `SavepointActionExecutor`) is
+`{T}.savepoint.inflight`, empty, then `{T}_{completion}.savepoint` holding
+`HoodieSavepointMetadata`: per partition, the base and log file names of the
+latest file slice at or before `T`, planned as a snapshot read as of `T`.
+`T` is the latest completed commit and must not have a savepoint. A pending
+write requested before `T`, other than a compaction, refuses it too, which Java
+does not do: once complete, a read as of `T` uses the files it wrote, which the
+savepoint does not pin. So does a commit requested before `T` that completed
+after it, unless the earlier one is a merge-on-read compaction: the savepoint
+pins its files, but Java's restore goes by completion time and would delete
+them. So does a pending rollback or restore that undoes `T` or a commit before
+it. Java rolls back no commit that has a savepoint, so one of `T` could not
+finish, and by default Spark retries a rollback before each write. One of an
+earlier commit can delete files the savepoint lists. Java's cleaner does not
+spare a savepointed file in a partition with no live file group left, such as a
+dropped one, since it deletes that directory.
+
+The plan runs unlocked. Under the table lock the timeline is listed again, the
+create starts over if any clean, rollback or restore, or any instant at or
+before `T`, changed, and both files are put create-if-absent. An inflight file
+left by a crash pins nothing and is replaced by the next create or removed by
+the next delete. Delete removes the completed file, then the inflight one.
+Neither writes to the metadata table, as in Java. Savepoints are written on
+table versions 8 and 9
+only, and not on a table with several base file formats or with commits archived
+after one that is still active, since files of either are missing from the
+listing.
 
 ## 5. Metadata table
 
@@ -484,6 +516,7 @@ Colocated unit tests plus dedicated integration suites under
 | `table_write_timeline_tests.rs` | Instant naming, completion times, fencing files, inflight/requested metadata, MDT fencing by the data timeline. |
 | `table_write_rollback_tests.rs` | Marker writing, eager rollback of failed writes, orphan MDT cleanup, rollback plan/metadata files. |
 | `table_write_archival_tests.rs` | LSM archival trigger/layout (`manifest_N`, `_version_`, level-0 parquet), reads spanning archived instants, MDT archival skip. |
+| `table_write_savepoint_tests.rs` | Savepoint file lists (COW, MOR, after a compaction, with and without a metadata table), refusals, delete and recreate, crash leftovers, archival stopping at a savepoint. |
 | `table_write_tv9_tests.rs` | Table-version 9 specifics: property keys, ordering fields, V2 stats encoding; tv8 byte-stability. |
 | `table_write_sizing_tests.rs` | Small-file packing, insert bucket assignment, parallel/sequential write equivalence. |
 | `table_read_tests.rs` | Read semantics against checked-in fixture tables, including completion-time incremental queries and manual-reader/table-read agreement. |
@@ -528,7 +561,9 @@ The acceptance gate for interop lives in
   upserts on the new base files, and rs then compacts Spark's log files. A
   pending rs compaction plan is read through by both engines and rolled back
   by the next rs compaction.
-- **L — savepoints**: rs lists a Spark savepoint and stops archival at it.
+- **L — savepoints**: Spark lists an rs savepoint, keeps its files through
+  cleaning and archival, and restores the table to it (COW and MOR); rs lists
+  a Spark savepoint, stops archival at it, and deletes it.
 
 ## 8. Module map
 
@@ -551,6 +586,7 @@ crates/core/src/write/
   markers.rs    marker files (timeline-server-based format)
   rollback.rs   eager rollback of failed writes
   archival.rs   LSM timeline archival
+  savepoint.rs  create and delete savepoints
   lock.rs       LockProvider + InProcessLockProvider, refused lock settings
   heartbeat.rs  writer heartbeats (Java HoodieHeartbeatClient)
   keygen.rs     record keys and partition paths for write batches

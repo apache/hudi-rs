@@ -72,7 +72,7 @@ pub(crate) use rewrite::{
     upsert_batches,
 };
 pub(crate) use rewrite::{ensure_parquet_base_file_format, ensure_writable_table_version};
-pub use savepoint::Savepoint;
+pub use savepoint::{Savepoint, SavepointOptions};
 pub use transaction::{CommitOptions, StartCommitOptions};
 
 use std::collections::HashMap;

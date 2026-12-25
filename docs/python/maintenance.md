@@ -154,4 +154,4 @@ Parquet and log files on storage, so storage grows with every rewrite and every 
 stays readable with [time travel](time-travel.md). To reclaim the space, run Hudi's
 cleaner from Spark on the table.
 
-Savepoints, which pin a commit against cleaning, are not yet available in hudi-rs either.
+Savepoints, which pin a commit against cleaning, are not yet available from Python either.

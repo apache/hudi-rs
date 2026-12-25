@@ -39,7 +39,9 @@ pub(crate) mod validation;
 pub use crate::config::read_options::{QueryType, ReadOptions};
 pub use crate::index::{HoodieKey, SimpleIndex};
 pub use crate::write::TableCreateBuilder;
-pub use crate::write::{AppendOptions, CompactionResult, Savepoint, UpsertOptions, WriteResult};
+pub use crate::write::{
+    AppendOptions, CompactionResult, Savepoint, SavepointOptions, UpsertOptions, WriteResult,
+};
 pub use history::HistoryEntry;
 
 use crate::Result;
@@ -1208,10 +1210,67 @@ impl Table {
         Ok(result)
     }
 
+    /// Savepoint the latest completed commit, so that Java's cleaner keeps its
+    /// file slices, archival stops at it, and Spark can restore the table to
+    /// it. Under `hoodie.archive.beyond.savepoint=true`, Java archives past it
+    /// and refuses to restore.
+    ///
+    /// The savepoint lists, per partition, every file of the latest file slices
+    /// and is written as Java writes it, so Spark's `show_savepoints`,
+    /// `rollback_to_savepoint` and cleaner honour it.
+    ///
+    /// Java's cleaner has one exception: it deletes the directory of a
+    /// partition with no live file group left, such as a dropped one, along
+    /// with the savepointed files in it.
+    ///
+    /// # Errors
+    ///
+    /// [`CoreError::TimelineNoCommit`] on a table without a commit;
+    /// [`CoreError::InvalidValue`] when the commit already has a savepoint,
+    /// while a rollback or restore that undoes it or an earlier commit, or a
+    /// write requested before it other than a compaction, is pending, or when
+    /// such a write completed after it, which Spark's restore would roll back;
+    /// [`CoreError::Unsupported`] on a table version this writer does not write,
+    /// on a table set up for concurrent writers or with several base file
+    /// formats, or when instants after a still active commit are archived;
+    /// [`CoreError::WriteConflict`] when the timeline keeps changing while the
+    /// savepoint is planned.
+    ///
+    /// Dropping the future once the savepoint is being written does not stop the
+    /// write: a task on the same runtime finishes it, and holds the table's lock
+    /// until then.
+    pub async fn create_savepoint(&mut self, options: SavepointOptions) -> Result<Savepoint> {
+        crate::write::savepoint::create_savepoint(self, options).await
+    }
+
     /// The completed savepoints on the timeline this handle listed, oldest
     /// commit first, whichever engine wrote them.
     pub async fn savepoints(&self) -> Result<Vec<Savepoint>> {
         crate::write::savepoint::list_savepoints(self).await
+    }
+
+    /// Delete the savepoint of the commit requested at `instant_time`.
+    ///
+    /// # Errors
+    ///
+    /// [`CoreError::InvalidValue`] when that commit has no savepoint, nor a
+    /// leftover file of one from a create or delete that crashed.
+    pub async fn delete_savepoint(&mut self, instant_time: &str) -> Result<()> {
+        crate::write::savepoint::delete_savepoint(self, instant_time).await
+    }
+
+    /// The latest file slice of every file group at or before `timestamp`: what
+    /// a savepoint of that commit pins (Java `SavepointActionExecutor`).
+    pub(crate) async fn savepoint_slices(&self, timestamp: &str) -> Result<Vec<FileSlice>> {
+        Box::pin(self.get_file_slices_inner(
+            &self.timeline,
+            KeyLookup::Skip,
+            timestamp,
+            &[],
+            false,
+            FileStats::Skip,
+        ))
+        .await
     }
 
     /// UPDATE: set columns from a single-row batch on rows matching `filter`.

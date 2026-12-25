@@ -16,10 +16,12 @@
 #  under the License.
 """Run Hudi savepoint procedures via Spark SQL CALL (parity harness).
 
---op create fails the run when the procedure returns false.
+--op show writes the completed savepoint times as a JSON array to --out;
+create, rollback and delete fail the run when the procedure returns false.
 """
 
 import argparse
+import json
 import sys
 
 from pyspark.sql import SparkSession
@@ -28,10 +30,13 @@ from pyspark.sql import SparkSession
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--path", required=True)
-    parser.add_argument("--op", required=True, choices=["create"])
+    parser.add_argument(
+        "--op", required=True, choices=["show", "create", "rollback", "delete"]
+    )
     parser.add_argument("--instant", default="")
     parser.add_argument("--user", default="")
     parser.add_argument("--comments", default="")
+    parser.add_argument("--out")
     args = parser.parse_args()
 
     spark = (
@@ -48,10 +53,24 @@ def main() -> int:
         .getOrCreate()
     )
     path = args.path
-    result = spark.sql(
-        f"CALL create_savepoint(path => '{path}', commit_time => '{args.instant}', "
-        f"user => '{args.user}', comments => '{args.comments}')"
-    ).collect()[0][0]
+    if args.op == "show":
+        rows = spark.sql(f"CALL show_savepoints(path => '{path}')").collect()
+        with open(args.out, "w") as f:
+            json.dump(sorted(row[0] for row in rows), f)
+        result = True
+    elif args.op == "create":
+        result = spark.sql(
+            f"CALL create_savepoint(path => '{path}', commit_time => '{args.instant}', "
+            f"user => '{args.user}', comments => '{args.comments}')"
+        ).collect()[0][0]
+    elif args.op == "rollback":
+        result = spark.sql(
+            f"CALL rollback_to_savepoint(path => '{path}', instant_time => '{args.instant}')"
+        ).collect()[0][0]
+    else:
+        result = spark.sql(
+            f"CALL delete_savepoint(path => '{path}', instant_time => '{args.instant}')"
+        ).collect()[0][0]
     spark.stop()
     if not result:
         print(f"savepoint {args.op} returned false", file=sys.stderr)
