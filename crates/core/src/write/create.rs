@@ -330,6 +330,15 @@ impl TableCreateBuilder {
                     .to_string(),
             ));
         }
+        // Without populated meta fields the merge strategy resolves to
+        // append-only, so ordering fields would never be compared; they are not
+        // stored either, so accepting them would drop them silently.
+        if !self.populates_meta_fields && !self.ordering_fields.is_empty() {
+            return Err(CoreError::Unsupported(
+                "ordering fields require populated meta fields; remove the ordering fields or set populates_meta_fields to true"
+                    .to_string(),
+            ));
+        }
         // Java HoodieBackedTableMetadataWriter removes PARTITION_STATS for
         // non-partitioned tables; mirror that instead of erroring.
         let partition_stats_enabled =
