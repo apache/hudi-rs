@@ -244,23 +244,17 @@ pub(crate) async fn read_archived_completion_times(
 
 /// The archived instant requested before `boundary` that completed last inside
 /// the window (`after`, `up_to`], as `(requested, completion)`; `None` when the
-/// history holds none. Retried as [`read_current_history`] says.
-///
-/// Like Java's `CompletionTimeQueryViewV2`, this assumes no instant runs for
-/// more than a day, so only history files whose name range reaches into the day
-/// before `after` are read, two time columns each. An archived instant
-/// requested more than a day before `after` that completed inside the window is
-/// therefore not found, and the read it guards misses it without an error.
+/// history holds none. Only history files whose name range reaches from
+/// `earliest` (see [`archive_lookup_start`]) to `boundary` are read, two time
+/// columns each. Retried as [`read_current_history`] says.
 pub(crate) async fn archived_instant_completed_in(
     storage: &Storage,
     history_dir: &str,
+    earliest: &str,
     after: &str,
     up_to: &str,
     boundary: &str,
 ) -> Result<Option<(String, String)>> {
-    // An unparsable start reads every file below the boundary.
-    let earliest = one_day_before(after).unwrap_or_default();
-    let earliest = earliest.as_str();
     read_current_history(storage, history_dir, |manifest| async move {
         let files: Vec<&LsmFileEntry> = manifest
             .files
@@ -283,16 +277,27 @@ pub(crate) async fn archived_instant_completed_in(
     .await
 }
 
-/// The instant time one day before `instant`, in the 17-digit form.
-fn one_day_before(instant: &str) -> Option<String> {
-    let format = if instant.len() == 14 {
+/// The earliest requested time an archived instant completing after `after`
+/// is looked for at, in the 17-digit form, or `""` (every instant) when `after`
+/// does not parse.
+///
+/// Like Java's `CompletionTimeQueryViewV2`, which "assumes any
+/// instant/transaction lasts at most 1 day", an archived instant requested more
+/// than a day before `after` is not looked for, so one that ran longer and
+/// completed inside a window is missed without an error. The day is measured
+/// on the instant times themselves, without the timeline's time zone, so two
+/// hours are added for a clock change on a local-time timeline.
+pub(crate) fn archive_lookup_start(after: &str) -> String {
+    let format = if after.len() == 14 {
         "%Y%m%d%H%M%S"
     } else {
         "%Y%m%d%H%M%S%3f"
     };
-    let time = chrono::NaiveDateTime::parse_from_str(instant, format).ok()?;
-    let earlier = time.checked_sub_signed(chrono::TimeDelta::days(1))?;
-    Some(earlier.format("%Y%m%d%H%M%S%3f").to_string())
+    chrono::NaiveDateTime::parse_from_str(after, format)
+        .ok()
+        .and_then(|time| time.checked_sub_signed(chrono::TimeDelta::hours(26)))
+        .map(|earlier| earlier.format("%Y%m%d%H%M%S%3f").to_string())
+        .unwrap_or_default()
 }
 
 /// Run `read` over the manifest `_version_` names. A manifest or file that the
@@ -467,6 +472,16 @@ pub(crate) mod tests {
     use std::path::Path;
 
     const HISTORY: &str = "history";
+
+    /// A day of elapsed time on a local-time timeline can span 25 hours of
+    /// instant time across a clock change; the lookup reaches past both.
+    #[test]
+    fn archive_lookup_start_covers_a_day_across_a_clock_change() {
+        // 2026-03-08 03:30 PDT is 24 elapsed hours after 2026-03-07 02:30 PST.
+        assert!(archive_lookup_start("20260308033000000").as_str() <= "20260307023000000");
+        assert_eq!(archive_lookup_start("20260308033000"), "20260307013000000");
+        assert_eq!(archive_lookup_start("not an instant"), "");
+    }
 
     pub(crate) fn history_file(rows: &[(&str, Option<&str>)]) -> Vec<u8> {
         let schema = lsm_instant_schema();

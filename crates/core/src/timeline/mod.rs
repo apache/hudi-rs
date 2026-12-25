@@ -319,22 +319,28 @@ impl Timeline {
     /// alongside instants the active timeline still holds. Layout 1 records no
     /// completion times, so there is none.
     ///
-    /// Costs one listing of the archive folder, and when it holds a history,
-    /// the `_version_` and manifest reads plus the two time columns of each
-    /// history file whose name range reaches into the day before `after`
-    /// (see [`lsm_tree::archived_instant_completed_in`]).
+    /// Only archived instants requested from [`lsm_tree::archive_lookup_start`]
+    /// on are looked for. When that is at or after `boundary`, or the window is
+    /// empty, nothing is read. Otherwise it costs one listing of the archive
+    /// folder, and when it holds a history, the `_version_` and manifest reads
+    /// plus the two time columns of each history file in that range.
     pub(crate) async fn archived_instant_completed_in(
         &self,
         after: &str,
         up_to: &str,
         boundary: &str,
     ) -> Result<Option<(String, String)>> {
-        if !self.is_layout_two() || !self.has_archived_instants().await? {
+        if !self.is_layout_two() || after >= up_to {
+            return Ok(None);
+        }
+        let earliest = lsm_tree::archive_lookup_start(after);
+        if earliest.as_str() >= boundary || !self.has_archived_instants().await? {
             return Ok(None);
         }
         lsm_tree::archived_instant_completed_in(
             &self.storage,
             &lsm_tree::history_dir(&self.hudi_configs),
+            &earliest,
             after,
             up_to,
             boundary,

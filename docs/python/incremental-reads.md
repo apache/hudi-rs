@@ -180,7 +180,10 @@ instant after the handle opens, with an earlier completion time, is skipped.
   archived changes are missing. Version 6 tables bound requested times, so there such a window
   would leave out the commit at that instant, and the error names only the snapshot read. On
   version 8 and later, a window starting at or after that instant is also refused when an
-  archived instant completed inside it, and the error names the archived instant. A
+  archived instant completed inside it, and the error names the archived instant. As in Java,
+  only archived instants requested within about a day before the start are looked for, so a
+  commit that ran for longer than a day and completed inside the window is missed without an
+  error. A
   window that starts at the completion time of the last archived commit misses nothing but is
   refused too, and so, on version 6 tables, is any read reaching before the active timeline once
   only clean or rollback instants are archived. A consumer that reads after fewer than

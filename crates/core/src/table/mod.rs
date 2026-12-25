@@ -4094,6 +4094,28 @@ mod tests {
         assert_eq!(rows(read_from(&completed[1]).await.unwrap()), 1);
         // The other completed after the window ends, at the latest completion.
         assert_eq!(rows(read_from(&completed[2]).await.unwrap()), 0);
+
+        // With an unreadable manifest, a lookup that reads the history fails,
+        // which shows the two that pass read nothing: an empty window, and one
+        // starting over a day after the boundary.
+        std::fs::write(history.join("manifest_1"), "not a manifest").unwrap();
+        let lookup = |after: &str, up_to: &str| {
+            let (after, up_to) = (after.to_string(), up_to.to_string());
+            let (timeline, boundary) = (&table.timeline, &boundary);
+            async move {
+                timeline
+                    .archived_instant_completed_in(&after, &up_to, boundary)
+                    .await
+            }
+        };
+        assert!(lookup(&completed[0], &completed[2]).await.is_err());
+        assert_eq!(lookup(&completed[2], &completed[2]).await.unwrap(), None);
+        assert_eq!(
+            lookup("20991231000000000", "20991231000000001")
+                .await
+                .unwrap(),
+            None
+        );
     }
 
     mod test_parse_write_filter {
