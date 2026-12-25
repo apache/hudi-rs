@@ -3721,6 +3721,9 @@ fn ensure_record_key_list_parsable(hudi_configs: &HudiConfigs, filter: &Filter) 
 }
 
 #[cfg(test)]
+mod read_bench;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

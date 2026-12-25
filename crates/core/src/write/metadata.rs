@@ -19,6 +19,7 @@
 //! Metadata table bootstrap and files / record_index / stats partition updates.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use crate::Result;
 use crate::config::properties::escape_property;
@@ -2339,12 +2340,12 @@ fn sorted_keys(wanted: &HashMap<String, (String, String)>) -> Vec<&str> {
 async fn open_column_stats_base(
     storage: &Storage,
     base: &str,
-) -> Result<(HFileReader, Option<apache_avro::Schema>)> {
+) -> Result<(HFileReader, Option<Arc<apache_avro::Schema>>)> {
     let reader = HFileReader::open(storage, base)
         .await
         .map_err(|e| crate::error::CoreError::HFile(format!("failed to open {base}: {e:?}")))?;
     let schema = reader
-        .get_avro_schema()
+        .shared_avro_schema()
         .map_err(|e| crate::error::CoreError::HFile(format!("failed to read {base}: {e:?}")))?
         .cloned();
     Ok((reader, schema))
@@ -2356,14 +2357,14 @@ fn merge_column_stats_base(
     sorted_keys: &[&str],
     base: &str,
     mut reader: HFileReader,
-    schema: Option<apache_avro::Schema>,
+    schema: Option<Arc<apache_avro::Schema>>,
 ) -> Result<()> {
     let records = reader
         .lookup_records(sorted_keys)
         .map_err(|e| crate::error::CoreError::HFile(format!("failed to read {base}: {e:?}")))?;
     for (_, record) in records {
         let Some(record) = record else { continue };
-        apply_column_stats_record(merged, wanted, &record, schema.as_ref())?;
+        apply_column_stats_record(merged, wanted, &record, schema.as_deref())?;
     }
     Ok(())
 }
@@ -2413,7 +2414,7 @@ pub(crate) struct ColumnStatsSource {
 
 struct ReadColumnStats {
     /// Each base with its path and schema, in slice order.
-    bases: Vec<(String, HFileReader, Option<apache_avro::Schema>)>,
+    bases: Vec<(String, HFileReader, Option<Arc<apache_avro::Schema>>)>,
     logs: Vec<HFileRecordGroup>,
 }
 

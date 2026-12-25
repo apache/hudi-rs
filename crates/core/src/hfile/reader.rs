@@ -35,7 +35,7 @@ use crate::storage::Storage;
 use crate::storage::reader::LogBlockFetcher;
 use apache_avro::Schema as AvroSchema;
 use prost::Message;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 /// The most data index levels a file may declare.
 const MAX_INDEX_LEVELS: u32 = 16;
@@ -185,7 +185,7 @@ pub struct HFileReader {
     /// Last key in the file
     last_key: Option<Key>,
     /// Cached Avro schema (parsed lazily from file info)
-    cached_schema: OnceLock<AvroSchema>,
+    cached_schema: OnceLock<Arc<AvroSchema>>,
     /// Current cursor position
     cursor: Cursor,
     /// Currently loaded data block
@@ -1184,28 +1184,21 @@ impl HFileReader {
     }
 
     pub fn get_avro_schema(&self) -> Result<Option<&AvroSchema>> {
-        // Check if schema exists in file info
-        let schema_bytes = match self.file_info.get(FILE_INFO_SCHEMA) {
-            Some(bytes) => bytes,
-            None => return Ok(None),
-        };
+        Ok(self.shared_avro_schema()?.map(Arc::as_ref))
+    }
 
-        // Try to get from cache, or parse and cache
+    /// [`Self::get_avro_schema`], as the parse every reader of the same schema
+    /// text shares.
+    pub(crate) fn shared_avro_schema(&self) -> Result<Option<&Arc<AvroSchema>>> {
         if let Some(schema) = self.cached_schema.get() {
             return Ok(Some(schema));
         }
-
-        // Parse schema from JSON
-        let schema_str = std::str::from_utf8(schema_bytes)
-            .map_err(|e| HFileError::InvalidFormat(format!("Invalid UTF-8 in schema: {e}")))?;
-
-        let schema = AvroSchema::parse_str(schema_str)
+        let Some(schema_str) = self.avro_schema_json()? else {
+            return Ok(None);
+        };
+        let schema = crate::schema::parse_cache::parse_avro_schema(schema_str)
             .map_err(|e| HFileError::InvalidFormat(format!("Invalid Avro schema: {e}")))?;
-
-        // Cache the schema (ignore if already set by another thread)
-        let _ = self.cached_schema.set(schema);
-
-        Ok(self.cached_schema.get())
+        Ok(Some(self.cached_schema.get_or_init(|| schema)))
     }
 
     /// Get the min and max record keys from file info.
@@ -3478,6 +3471,11 @@ mod tests {
             matches!(avro_schema, AvroSchema::Record(_)),
             "Schema should be a record type"
         );
+
+        // Another reader of the same schema text shares the one parse.
+        let other = HFileReader::new(read_metadata_table_hfile()).expect("Failed to create reader");
+        let other_schema = other.get_avro_schema().unwrap().unwrap();
+        assert!(std::ptr::eq(avro_schema, other_schema));
     }
 
     #[test]
