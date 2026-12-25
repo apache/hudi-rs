@@ -28,7 +28,7 @@ homepage.workspace = true
 repository.workspace = true
 # The integration tests and the fixtures the tests read; building the library
 # reads neither.
-exclude = ["tests/"]
+exclude = ["/tests/"]
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(tarpaulin_include)'] }

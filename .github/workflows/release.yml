@@ -66,7 +66,7 @@ jobs:
         with:
           target: ${{ matrix.target }}
           command: build
-          args: --release --strip -m python/Cargo.toml --out dist
+          args: --profile dist --strip -m python/Cargo.toml --out dist
       - uses: actions/upload-artifact@v7
         with:
           name: wheels-mac-${{ matrix.target }}
@@ -90,7 +90,7 @@ jobs:
         with:
           target: x86_64-pc-windows-msvc
           command: build
-          args: --release --strip -m python/Cargo.toml --out dist
+          args: --profile dist --strip -m python/Cargo.toml --out dist
       - uses: actions/upload-artifact@v7
         with:
           name: wheels-windows
@@ -126,7 +126,7 @@ jobs:
         with:
           target: ${{ matrix.target }}
           command: build
-          args: --release --strip -m python/Cargo.toml --out dist
+          args: --profile dist --strip -m python/Cargo.toml --out dist
           manylinux: '2014'
           before-script-linux: |
             source .github/scripts/manylinux-build-deps.sh

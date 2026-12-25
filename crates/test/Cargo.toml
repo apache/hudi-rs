@@ -29,7 +29,7 @@ homepage.workspace = true
 repository.workspace = true
 # Fixtures read from the checkout at test time; the Python sdist would otherwise
 # carry them through its path dependencies on this crate.
-exclude = ["data/"]
+exclude = ["/data/"]
 
 [dependencies]
 # arrow
