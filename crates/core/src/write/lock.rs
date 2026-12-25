@@ -75,11 +75,18 @@ pub(crate) fn table_base_path(table: &Table) -> String {
 /// URL are the same key. A URL keeps an escape it doesn't need, as in `%74` for `t`,
 /// and is then another key. A path that doesn't resolve has no storage, and stays as given.
 ///
+/// `s3a://` becomes `s3://`, as in Java `FSUtils.normalizeBasePathForLocking`: both
+/// open the same table.
+///
 /// Some keys are resolved twice, and `parse_uri` removes one trailing slash per
 /// call, so all of them are removed here.
 fn resolved_base_path(base_path: String) -> String {
     parse_uri(&base_path).map_or(base_path, |url| {
-        url.as_str().trim_end_matches('/').to_string()
+        let path = url.as_str().trim_end_matches('/');
+        match path.strip_prefix("s3a://") {
+            Some(rest) => format!("s3://{rest}"),
+            None => path.to_string(),
+        }
     })
 }
 
@@ -104,7 +111,8 @@ pub struct InProcessLockProvider {
 
 impl InProcessLockProvider {
     /// A provider for the table at `base_path`. Providers for the same path share one lock,
-    /// also where one spells it as a local path and another as a `file://` URL.
+    /// also where one spells it as a local path and another as a `file://` URL, or one as
+    /// `s3://` and another as `s3a://`.
     pub fn new(base_path: impl Into<String>) -> Self {
         Self {
             base_path: resolved_base_path(base_path.into()),
@@ -199,7 +207,13 @@ mod tests {
 
     #[test]
     fn test_resolving_a_base_path_again_changes_nothing() {
-        for base_path in ["/tmp/t//", "file:///tmp/t///", "file:///", "s3://bucket/"] {
+        for base_path in [
+            "/tmp/t//",
+            "file:///tmp/t///",
+            "file:///",
+            "s3://bucket/",
+            "s3a://bucket/t/",
+        ] {
             let resolved = resolved_base_path(base_path.to_string());
             assert_eq!(
                 resolved_base_path(resolved.clone()),
@@ -236,5 +250,18 @@ mod tests {
         }
         drop(lease);
         assert!(futures::FutureExt::now_or_never(held.lock()).is_some());
+
+        for (one, other) in [
+            ("s3://lock-test/a table", "s3a://lock-test/a table"),
+            ("s3a://lock-test/t", "s3://lock-test/t/"),
+        ] {
+            let held = InProcessLockProvider::new(one);
+            let _lease = held.lock().await.unwrap();
+            let other_provider = InProcessLockProvider::new(other);
+            assert!(
+                futures::FutureExt::now_or_never(other_provider.lock()).is_none(),
+                "{other} takes another lock than {one}"
+            );
+        }
     }
 }
