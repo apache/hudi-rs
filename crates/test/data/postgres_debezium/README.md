@@ -17,16 +17,17 @@
  under the License.
 
 -->
-# Postgres Debezium fixture
+# Postgres Debezium fixtures
 
-`postgres_debezium_mor.zip` is a version 9 merge-on-read table with `PostgresDebeziumAvroPayload`,
-written by [generate.scala](generate.scala) with Spark 3.5.9 and the `hudi-spark3.5-bundle_2.12`
-1.1.1 jar.
-
-| Commit | Operation | Rows (`id`, `n`, `big`) |
-| --- | --- | --- |
-| 1 | insert | (`a`, 1, `x`), (`b`, 2, `y`) |
-| 2 | upsert | (`b`, 20, `__debezium_unavailable_value`) |
+Version 9 merge-on-read tables with `PostgresDebeziumAvroPayload`, written by
+[generate.scala](generate.scala) with Spark 3.5.9 and the `hudi-spark3.5-bundle_2.12` 1.1.1 jar.
 
 Debezium sends `__debezium_unavailable_value` for a large (TOAST) column that an update did not
-change, so the stored value is kept. Spark reads the table as (`a`, 1, `x`) and (`b`, 20, `y`).
+change, so the stored value is kept. Each table starts with an insert of (`a`, 1, `x`) and
+(`b`, 2, `y`), as (`id`, `n`, `big`). Each upsert below is one commit.
+
+| Table | Upserts | Spark reads |
+| --- | --- | --- |
+| `postgres_debezium_mor` | (`b`, 20, placeholder) | (`a`, 1, `x`), (`b`, 20, `y`) |
+| `postgres_debezium_two_updates` | (`b`, 20, `y2`), then (`b`, 30, placeholder) | (`a`, 1, `x`), (`b`, 30, `y2`) |
+| `postgres_debezium_added_column` | (`b`, 20, placeholder), then (`a`, 10, `x2`) with a new column `extra` | (`a`, 10, `x2`), (`b`, 20, `y`) |

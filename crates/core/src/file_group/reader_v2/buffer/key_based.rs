@@ -825,8 +825,6 @@ impl KeyBasedFileGroupRecordBuffer {
                             // that carries only a subset of columns overlays its present
                             // columns onto this base row, keeping the base value for every
                             // column it omits. Detected by the record's narrow schema.
-                            // Falls through to FILL_UNAVAILABLE (below) for full-schema
-                            // records carrying the toasted/unavailable sentinel.
                             //
                             // Partiality is a property of the record's source batch,
                             // shared by every record from that block, so it is read
@@ -844,6 +842,22 @@ impl KeyBasedFileGroupRecordBuffer {
                                         .1
                                 }
                                 None => false,
+                            };
+                            // FILL_UNAVAILABLE: a column equal to the toasted/unavailable
+                            // sentinel keeps the prior base value (Postgres-Debezium). A
+                            // partial record can carry it too, so fill before the overlay.
+                            let log_rec = match unavailable_value.as_deref() {
+                                Some(sentinel) => {
+                                    fill_unavailable_from_base(
+                                        log_rec,
+                                        base,
+                                        idx,
+                                        sentinel,
+                                        &key_field_names,
+                                    )?
+                                    .0
+                                }
+                                None => log_rec,
                             };
                             // Only a partial record is read as a row here; slicing a
                             // full one out of its block batch would cost one `Arc`
@@ -866,14 +880,10 @@ impl KeyBasedFileGroupRecordBuffer {
                                         log_rec.ordering_value,
                                     )
                                 }
-                                // Full-schema winning log record — apply the table's
-                                // partial-update blend against the base row, if any. A
-                                // table configures at most one mode, so these are mutually
-                                // exclusive; IGNORE_DEFAULTS is checked first.
-                                //
-                                // IGNORE_DEFAULTS: a column whose value is the field default
-                                // (null for the common nullable columns) keeps the prior base
-                                // value (PartialUpdateAvroPayload).
+                                // IGNORE_DEFAULTS, on a full-schema record: a column whose
+                                // value is the field default (null for the common nullable
+                                // columns) keeps the prior base value
+                                // (PartialUpdateAvroPayload).
                                 _ if ignore_defaults => {
                                     reconcile_defaults_from_prior(
                                         log_rec,
@@ -884,21 +894,7 @@ impl KeyBasedFileGroupRecordBuffer {
                                     )?
                                     .0
                                 }
-                                // FILL_UNAVAILABLE: a column equal to the toasted/unavailable
-                                // sentinel keeps the prior base value (Postgres-Debezium).
-                                _ => match unavailable_value.as_deref() {
-                                    Some(sentinel) => {
-                                        fill_unavailable_from_base(
-                                            log_rec,
-                                            base,
-                                            idx,
-                                            sentinel,
-                                            &key_field_names,
-                                        )?
-                                        .0
-                                    }
-                                    None => log_rec,
-                                },
+                                _ => log_rec,
                             };
                             if self.emit_delete {
                                 // A log winner replaces the base row.
@@ -1002,10 +998,9 @@ impl KeyBasedFileGroupRecordBuffer {
     ) -> Result<()> {
         self.base.total_log_records += 1;
 
-        // Two mutually-exclusive log-vs-log fix-ups can rewrite the incoming record
-        // before the merge — a record is either a narrow KEEP_VALUES record or a
-        // full-schema FILL_UNAVAILABLE one, so partial is checked first and toasted
-        // is the `else`:
+        // Two log-vs-log fix-ups can rewrite the incoming record before the merge.
+        // Partial is checked first; it also fills a toasted column, which a narrow
+        // record can carry (a projected read, or a block older than an added column):
         //
         // Partial-update (IS_PARTIAL / KEEP_VALUES): the incoming record carries only
         // a subset of columns; fold it together with the prior buffered record for
@@ -1027,6 +1022,8 @@ impl KeyBasedFileGroupRecordBuffer {
             // deferred to spill only).
             let merger = &self.base.buffered_record_merger;
             let commit_time_ordering = self.base.record_merge_mode == "COMMIT_TIME_ORDERING";
+            let sentinel = self.unavailable_value.as_deref();
+            let key_field_names = &self.record_context.record_key_fields;
             self.base.records.merge_in_place_owned(key, |existing| {
                 // Folding needs columns on both sides. With no prior, or a prior that
                 // is a delete tombstone, the ordering comparison alone decides.
@@ -1042,11 +1039,19 @@ impl KeyBasedFileGroupRecordBuffer {
                 } else {
                     (&prior_batch, &ib, prior.ordering_value.clone())
                 };
-                Ok(Some(BufferedRecord::new_data(
+                let merged = BufferedRecord::new_data(
                     record.record_key.clone(),
                     overlay_partial_over_prior(winner, loser, &union)?,
                     ordering_value,
-                )))
+                );
+                // FILL_UNAVAILABLE: a sentinel here came from the winner, unless the
+                // loser holds it too, so filling from the loser fills the winner.
+                Ok(Some(match sentinel {
+                    Some(sentinel) => {
+                        fill_unavailable_from_base(merged, loser, 0, sentinel, key_field_names)?.0
+                    }
+                    None => merged,
+                }))
             })?;
         } else if self.ignore_defaults || self.unavailable_value.is_some() {
             // Full-schema partial-update (IGNORE_DEFAULTS or FILL_UNAVAILABLE),
