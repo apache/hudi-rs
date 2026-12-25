@@ -732,7 +732,8 @@ println!("{} {} {}", result.num_file_groups, result.num_log_files, result.num_wr
 - Every write runs as a full Hudi transaction: instants are requested and
   completed with completion times, marker files enable automatic rollback of
   crashed writes, and the timeline is archived into the LSM history once it
-  grows past `hoodie.keep.max.commits`.
+  grows past `hoodie.keep.max.commits` and, with a metadata table, a compaction
+  of that table covers the oldest commits.
 - Writes update all metadata table partitions in the same transaction, so
   Spark readers with `hoodie.metadata.enable=true` see consistent listings
   and stats.

@@ -770,18 +770,21 @@ const MAX_EXPECTED_CLOCK_SKEW_MS: u64 = 1;
 /// time string in its zone. Java compares the strings: after clocks go back, a
 /// local time string falls below the ones minted before the change, and the
 /// mint waits until local time passes them again, up to the hour the clocks
-/// repeat. Used for both requested and
-/// completion timestamps, so completion times are strictly greater than the
-/// requested times minted before them. Format `yyyyMMddHHmmssSSS`, in
-/// `timezone`: the table's `hoodie.table.timeline.timezone` as
+/// repeat. The lock is released between attempts, so a mint waiting for its
+/// zone's clock does not hold up mints in the other zone. Used for both
+/// requested and completion timestamps, so completion times are strictly
+/// greater than the requested times minted before them. Format
+/// `yyyyMMddHHmmssSSS`, in `timezone`: the table's `hoodie.table.timeline.timezone` as
 /// [`crate::write::metadata::timeline_timezone`] resolves it, so each table's
 /// instants follow its own zone even when tables in other zones are written in
 /// the same process.
 pub(crate) async fn generate_instant_time(timezone: &str) -> String {
     let local = !timezone.eq_ignore_ascii_case("utc");
     static TIME_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let _guard = TIME_LOCK.lock().await;
     loop {
+        // Tokio's mutex is fair, so a mint queued behind a rejected attempt
+        // runs before that attempt's retry.
+        let _guard = TIME_LOCK.lock().await;
         let now = Utc::now();
         tokio::time::sleep(std::time::Duration::from_millis(MAX_EXPECTED_CLOCK_SKEW_MS)).await;
         let candidate_millis = now.timestamp_millis();
@@ -1781,6 +1784,41 @@ mod tests {
         )
         .unwrap();
         assert!(table.append([id_batch(1), other]).await.is_err());
+    }
+
+    /// A local-time mint that waits for local time to pass its last instant,
+    /// as after clocks go back, must not hold up mints in UTC.
+    #[tokio::test]
+    async fn test_generate_instant_time_local_wait_does_not_block_utc() {
+        // Seconds ahead only: other tests in this binary mint local times too,
+        // and they wait out the seed as well.
+        let ahead = (Utc::now() + chrono::Duration::seconds(3))
+            .with_timezone(&chrono::Local)
+            .format("%Y%m%d%H%M%S%3f")
+            .to_string();
+        {
+            let mut last = LAST_MINTED.lock().unwrap_or_else(|e| e.into_inner());
+            if last[1] < ahead {
+                last[1] = ahead.clone();
+            }
+        }
+        let local = tokio::spawn(generate_instant_time("local"));
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!local.is_finished(), "the local mint must wait for {ahead}");
+
+        let utc = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            generate_instant_time("UTC"),
+        )
+        .await
+        .expect("a UTC mint must not wait for a local-time mint");
+        assert_eq!(utc.len(), 17);
+
+        let local = tokio::time::timeout(std::time::Duration::from_secs(30), local)
+            .await
+            .expect("the local mint must finish once local time passes the seed")
+            .unwrap();
+        assert!(local > ahead, "{local} must follow {ahead}");
     }
 }
 

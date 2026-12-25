@@ -130,11 +130,11 @@ later with an earlier completion time; use an end bound you choose, as above, or
 
 ## Read the whole table, then follow changes
 
-An incremental read with no start returns every commit only while none is archived. Once the
-timeline passes `hoodie.keep.max.commits` (30 by default), that read raises
-`HudiUnsupportedError`, as does any window that starts before the active timeline. To read the
-whole table and then follow its changes, take a snapshot read and start the incremental reads at
-the latest completion time of the same handle:
+An incremental read with no start returns every commit only while none is
+[archived](maintenance.md#timeline-archival), which by default starts once the table has more than
+30 commits. After that, the read raises `HudiUnsupportedError`, as does any window that starts
+before the active timeline. To read the whole table and then follow its changes, take a snapshot
+read and start the incremental reads at the latest completion time of the same handle:
 
 ```python
 from hudi import HudiUnsupportedError
@@ -173,8 +173,9 @@ instant after the handle opens, with an earlier completion time, is skipped.
 
 ## Limits
 
-- Archived commits are not read. Once the timeline passes `hoodie.keep.max.commits` (30 by
-  default), the oldest commits are archived, and a read whose window starts before the active
+- Archived commits are not read. The oldest commits are archived once the timeline passes
+  `hoodie.keep.max.commits` (30 by default) and, on a table with a metadata table, a compaction
+  of that table covers them. From then on, a read whose window starts before the active
   timeline, or has no start, raises `HudiUnsupportedError` naming the instant where the active
   timeline begins. To read the whole table, take a
   [snapshot read first](#read-the-whole-table-then-follow-changes). On table version 8 and
@@ -184,7 +185,9 @@ instant after the handle opens, with an earlier completion time, is skipped.
   version 8 and later, a window starting at or after that instant is also refused when an
   archived instant completed inside it, and the error names the archived instant. As in Java,
   the lookup assumes that no commit runs for more than about a day, so one that ran for longer
-  and completed inside the window may be missed without an error. A
+  and completed inside the window may be missed without an error. On a table without a metadata
+  table, a read with no end can also miss a commit that was archived as soon as it completed, until
+  the next commit completes ([#1559](https://github.com/apache/hudi-rs/issues/1559)). A
   window that starts at the completion time of the last archived commit misses nothing but is
   refused too when that time is before the active timeline, and so, on version 6 tables, is any
   read reaching before the active timeline once only clean or rollback instants are archived. A consumer that reads after fewer than
