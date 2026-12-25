@@ -110,10 +110,10 @@ The `field` may be any column. Filters drive these:
 - **Secondary-index file-group selection (experimental)** applies when `hoodie.read.use.secondary.index` is `true` (default `false`) and an `=` / `IN` filter names a string column with a secondary index. Like record-index selection, it applies only to a latest-snapshot read—not time travel or read-optimized—and only when no record-key filter was looked up. The secondary index supplies the record keys for matching values, and the record index supplies their file groups.
   - The lookup is skipped for values that match more rows than are worth looking up, and for an index that is still building or was built after the snapshot.
   - It has no effect on copy-on-write Parquet tables read through DataFusion; that scan plans its files from partition filters alone, without consulting the record index.
-  - Like Spark's data skipping, the read trusts the index to identify file groups and misses rows the index does not lead to. The table does not show whether it has a secondary index, so turn this on only where none of these risks apply:
-  - Hudi 1.1 to 1.2.1 leaves out of the index what the write that creates it through write options and a row-writer `bulk_insert` write ([apache/hudi#21122](https://github.com/apache/hudi/issues/21122)).
-  - Hudi 1.2.1 updates only one of several secondary indexes with the log files of a merge-on-read table. The others stay stale even if that one is dropped.
-  - The record index keeps one location per record key, so of the rows of a key that was inserted more than once only those of one file group are found.
+  - Like Spark's data skipping, the read trusts the index to identify file groups and misses rows the index does not lead to. The table does not show whether an index misses rows, so turn this on only where none of these risks apply:
+    - Hudi 1.1 to 1.2.1 leaves out of the index what the write that creates it through write options and a row-writer `bulk_insert` write ([apache/hudi#21122](https://github.com/apache/hudi/issues/21122)).
+    - Hudi 1.2.1 updates only one of several secondary indexes with the log files of a merge-on-read table. The others stay stale even if that one is dropped.
+    - The record index keeps one location per record key, so of the rows of a key that was inserted more than once only those of one file group are found.
 - **Parquet pushdown** inside a base file: row groups that cannot match are skipped using the footer's statistics, and a row filter decodes the filter columns first and the rest only for rows that pass. A slice without log files pushes every filter; one that merges log files pushes only the record-key filters. Conservative: a row group or row that might match is kept.
 - **Row-level mask** applied to every returned batch. This is the authoritative filter; pruning is best-effort.
 
