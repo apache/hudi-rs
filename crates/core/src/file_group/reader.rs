@@ -1153,10 +1153,9 @@ impl FileGroupReader {
     /// [`Self::read_file_slice_from_paths_stream`], so the rows come back in
     /// the order that read emits them.
     ///
-    /// An empty `base_file_path` merges the log files alone. With file group
-    /// reader version 2 (the default), a reader without the table's schema
-    /// takes it from the newest log block. Not every read checks that the commit of
-    /// each log block completed. From table version 8, passing a file slice's
+    /// An empty `base_file_path` merges the log files alone. A reader without
+    /// the table's schema then takes it from the newest log block. Not every
+    /// read checks that the commit of each log block completed. From table version 8, passing a file slice's
     /// log files leaves out those of a commit that never completed. Below
     /// version 8 the check is per block and needs the timeline, so it also
     /// needs a reader from the table, and a read that file group reader version 2
@@ -1224,12 +1223,21 @@ impl FileGroupReader {
             // either file group reader, so the version above does not reach it.
             self.read_base_file_eager(base_file_path).await?
         } else {
+            // A slice with no base file has no footer to take the columns from.
+            let log_only_schema = if base_file_path.is_empty() {
+                Some(
+                    self.resolved_data_schema(base_file_path, &log_file_paths)
+                        .await?,
+                )
+            } else {
+                None
+            };
             let instant_range = self.create_instant_range_for_log_file_scan()?;
             let scan_result = LogFileScanner::new(self.hudi_configs.clone(), self.storage.clone())
                 .scan(log_file_paths, &instant_range)
                 .await?;
 
-            let log_batches = match scan_result {
+            let mut log_batches = match scan_result {
                 ScanResult::RecordBatches(batches) => batches,
                 ScanResult::Empty => RecordBatches::new(),
                 ScanResult::HFileRecords(_) => {
@@ -1239,7 +1247,17 @@ impl FileGroupReader {
                 }
             };
 
-            let base_batch = self.read_base_file_eager(base_file_path).await?;
+            let base_batch = match log_only_schema {
+                Some(schema) => {
+                    for batch in &mut log_batches.data_batches {
+                        *batch = crate::schema::batch_evolution::project_batch_to_schema(
+                            batch, &schema,
+                        )?;
+                    }
+                    RecordBatch::new_empty(schema)
+                }
+                None => self.read_base_file_eager(base_file_path).await?,
+            };
             let schema = base_batch.schema();
             let num_data_batches = log_batches.num_data_batches() + 1;
             let num_delete_batches = log_batches.num_delete_batches();

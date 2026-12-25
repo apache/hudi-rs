@@ -21,7 +21,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow::array::{Array, BooleanArray, Int64Array, StringArray, StructArray};
-use arrow::datatypes::{DataType, Field, Schema};
+use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use arrow::record_batch::RecordBatch;
 use hudi_core::config::read::HudiReadConfig;
 use hudi_core::config::table::{HudiTableConfig, TableTypeValue};
@@ -1712,6 +1712,75 @@ async fn test_merge_on_read_writes_parquet_logs_and_merges_snapshot() {
             ("d".to_string(), 40),
         ]
     );
+}
+
+/// A delete by key carries no ordering value, so it applies whatever the type of
+/// the ordering field, under both file group reader versions.
+#[tokio::test]
+async fn test_delete_keys_applies_for_every_ordering_type_and_reader_version() {
+    let rows = |rows: Vec<(&str, i64, i64)>, ordering_type: &DataType| {
+        let batch = ordered_batch(rows);
+        let ordering = arrow::compute::cast(batch.column(2), ordering_type).unwrap();
+        RecordBatch::try_from_iter([
+            ("id", batch.column(0).clone()),
+            ("value", batch.column(1).clone()),
+            ("event_time", ordering),
+        ])
+        .unwrap()
+    };
+
+    for (ordering_type, ordering_field) in [
+        (DataType::Utf8, Some("event_time")),
+        (DataType::Float64, Some("event_time")),
+        (DataType::Decimal128(20, 2), Some("event_time")),
+        (
+            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            Some("event_time"),
+        ),
+        (DataType::Int64, Some("event_time")),
+        (DataType::Int64, None),
+    ] {
+        let dir = tempdir().unwrap();
+        let mut table = Table::create(dir.path().to_str().unwrap())
+            .with_table_name("trips")
+            .with_table_type(TableTypeValue::MergeOnRead)
+            .with_record_key_fields(["id"])
+            .with_ordering_fields(ordering_field)
+            .create()
+            .await
+            .unwrap();
+        table
+            .upsert([rows(
+                vec![("a", 1, 5), ("b", 1, 5), ("c", 1, 5)],
+                &ordering_type,
+            )])
+            .await
+            .unwrap();
+        table
+            .delete_keys(["a", "b"].map(|key| HoodieKey {
+                record_key: key.to_string(),
+                partition_path: String::new(),
+            }))
+            .await
+            .unwrap();
+        // Written after the delete, so it is kept despite its lower ordering.
+        table
+            .upsert([rows(vec![("b", 2, 3)], &ordering_type)])
+            .await
+            .unwrap();
+
+        for reader_version in ["1", "2"] {
+            let options = ReadOptions::new().with_hudi_option(
+                HudiReadConfig::FileGroupReaderVersion.as_ref(),
+                reader_version,
+            );
+            assert_eq!(
+                rows_by_id(&table.read(&options).await.unwrap()),
+                vec![("b".to_string(), 2), ("c".to_string(), 1)],
+                "{ordering_type}, ordering field {ordering_field:?}, reader version {reader_version}"
+            );
+        }
+    }
 }
 
 #[tokio::test]
