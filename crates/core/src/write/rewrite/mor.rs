@@ -30,6 +30,26 @@ pub(super) struct MorFileLocation {
     /// appended logs before any base file existed).
     pub(super) base_file_path: Option<String>,
     pub(super) base_instant: String,
+    /// See [`cdc_slice_logs`].
+    log_files: Vec<String>,
+}
+
+/// The log files `slice` already has, when the table has CDC enabled. Each
+/// delta write stat then lists them before its own log file, as Java's
+/// `HoodieAppendHandle` does: a change data capture query reads the previous
+/// image of a changed row from the files the stat names. Empty otherwise.
+fn cdc_slice_logs(
+    cdc_enabled: bool,
+    slice: &crate::file_group::file_slice::FileSlice,
+) -> Vec<String> {
+    if !cdc_enabled {
+        return Vec::new();
+    }
+    slice.log_files.iter().map(|log| log.file_name()).collect()
+}
+
+fn stat_log_files(slice_logs: &[String], log_name: String) -> Option<Vec<String>> {
+    Some(slice_logs.iter().cloned().chain([log_name]).collect())
 }
 
 /// Locations by record key, for callers whose keys are unique per batch.
@@ -49,12 +69,14 @@ type SliceFiles = HashMap<String, HashMap<String, Arc<MorFileLocation>>>;
 
 async fn latest_slice_files(table: &Table) -> Result<SliceFiles> {
     let mut slices_by_file_id = SliceFiles::new();
+    let cdc_enabled = is_cdc_enabled(table.hudi_configs.raw_options());
     for slice in table.plan_file_slices(&ReadOptions::new()).await? {
         let location = MorFileLocation {
             file_id: slice.file_id().to_string(),
             partition_path: slice.partition_path.clone(),
             base_file_path: slice.base_file_relative_path()?,
             base_instant: slice.base_instant_time().to_string(),
+            log_files: cdc_slice_logs(cdc_enabled, &slice),
         };
         slices_by_file_id
             .entry(slice.partition_path.clone())
@@ -311,8 +333,11 @@ async fn mor_upsert_rows(
     }
     // Log-append targets: tagged updates, per file group.
     let log_tasks: HashMap<(String, String), Vec<u32>> = update_indices;
-    // (partition, file_id) -> (base file name, base instant) from latest slices.
-    let mut base_by_group: HashMap<(String, String), (String, String)> = HashMap::new();
+    // (partition, file_id) -> (base file name, base instant, `cdc_slice_logs`)
+    // from latest slices.
+    let cdc_enabled = is_cdc_enabled(table.hudi_configs.raw_options());
+    let mut base_by_group: HashMap<(String, String), (String, String, Vec<String>)> =
+        HashMap::new();
     for (partition, slices) in &slices_by_partition {
         for slice in slices {
             base_by_group.insert(
@@ -326,6 +351,7 @@ async fn mor_upsert_rows(
                         .map(|base_file| base_file.file_name())
                         .unwrap_or_default(),
                     slice.base_instant_time().to_string(),
+                    cdc_slice_logs(cdc_enabled, slice),
                 ),
             );
         }
@@ -400,15 +426,26 @@ async fn mor_upsert_rows(
         // evicted row may carry a higher ordering value than the mover.
         let content = crate::write::build_delete_log_block(&instant, &pairs, 0)?;
         let size = content.len() as i64;
+        // Only a table with CDC enabled needs the slice the tombstones are for.
+        let mut slice = base_by_group
+            .get_mut(&(partition_path.clone(), file_id.clone()))
+            .filter(|_| cdc_enabled);
         markers.stored().await?;
         storage.put_file(&log_file, content).await?;
         written_paths.push(log_file.clone());
         files_mdt.push((partition_path.clone(), log_name.clone(), size, false));
+        let mut log_files = vec![log_name];
+        if let Some((.., logs)) = &mut slice {
+            // The group's data log of this commit, if any, comes after this one.
+            logs.append(&mut log_files);
+            log_files.clone_from(logs);
+        }
         stats.push(HoodieWriteStat {
             file_id: Some(file_id.clone()),
             path: Some(log_file),
-            base_file: Some(String::new()),
-            log_files: Some(vec![log_name]),
+            base_file: Some(slice.as_ref().map(|s| s.0.clone()).unwrap_or_default()),
+            log_files: Some(log_files),
+            prev_commit: slice.map(|s| s.1.clone()),
             num_writes: Some(moved.len() as i64),
             num_deletes: Some(moved.len() as i64),
             total_write_bytes: Some(size),
@@ -485,12 +522,13 @@ async fn mor_upsert_rows(
         log_file: String,
         base_basename: String,
         base_instant: String,
+        slice_logs: Vec<String>,
         update_count: usize,
         prepared: Vec<RecordBatch>,
     }
     let mut log_plans: Vec<LogTaskPlan> = Vec::new();
     for ((partition_path, file_id), update_rows) in log_tasks {
-        let (base_basename, base_instant) = base_by_group
+        let (base_basename, base_instant, slice_logs) = base_by_group
             .get(&(partition_path.clone(), file_id.clone()))
             .cloned()
             .ok_or_else(|| {
@@ -527,6 +565,7 @@ async fn mor_upsert_rows(
             log_file,
             base_basename,
             base_instant,
+            slice_logs,
             update_count: update_rows.len(),
             prepared,
         });
@@ -667,7 +706,7 @@ async fn mor_upsert_rows(
                     file_id: Some(plan.file_id.clone()),
                     path: Some(plan.log_file.clone()),
                     base_file: Some(plan.base_basename.clone()),
-                    log_files: Some(vec![plan.log_name.clone()]),
+                    log_files: stat_log_files(&plan.slice_logs, plan.log_name.clone()),
                     prev_commit: Some(plan.base_instant.clone()),
                     num_writes: Some(total),
                     num_update_writes: Some(plan.update_count as i64),
@@ -992,7 +1031,7 @@ async fn mor_delete_copies(
                 file_id: Some(file_id),
                 path: Some(log_file),
                 base_file: Some(base_basename),
-                log_files: Some(vec![log_name]),
+                log_files: stat_log_files(&location.log_files, log_name),
                 prev_commit: Some(location.base_instant.clone()),
                 num_writes: Some(keys.len() as i64),
                 num_deletes: Some(keys.len() as i64),

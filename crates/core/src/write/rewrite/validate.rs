@@ -145,6 +145,14 @@ pub(super) fn ensure_rewrite_supported(table: &Table) -> Result<()> {
     ensure_supported_merge_configs(table)
 }
 
+/// Whether readers can query the table's changes, which needs each write to
+/// record what it changed.
+pub(super) fn is_cdc_enabled(options: &HashMap<String, String>) -> bool {
+    options
+        .get("hoodie.table.cdc.enabled")
+        .is_some_and(|value| value.eq_ignore_ascii_case("true"))
+}
+
 pub(super) fn ensure_mor_merge_supported(table: &Table) -> Result<()> {
     ensure_supported_merge_configs(table)?;
     let populates_meta_fields: bool = table
