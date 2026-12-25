@@ -118,30 +118,34 @@ impl RecordBatches {
     /// value, so a table whose ordering column is a long can still carry an
     /// `IntWrapper` for a small value. The merger builds its row converter from
     /// the data batch, so the two have to agree before they meet.
+    ///
+    /// Without an ordering field configured the result has no ordering column.
     pub fn concat_delete_batches_transformed(
         &self,
         hudi_configs: Arc<HudiConfigs>,
         data_schema: &Schema,
     ) -> Result<RecordBatch> {
-        let ordering_fields: Vec<String> =
-            hudi_configs.get(HudiTableConfig::OrderingFields)?.into();
-        let ordering_field = &ordering_fields[0];
+        let ordering_fields: Vec<String> = hudi_configs
+            .try_get(HudiTableConfig::OrderingFields)?
+            .map(Into::into)
+            .unwrap_or_default();
 
         if self.num_delete_rows == 0 {
             return Ok(RecordBatch::new_empty(SchemaRef::from(Schema::empty())));
         }
 
-        let target_ordering_type =
-            nested_field(data_schema.fields(), ordering_field).map(|f| f.data_type().clone());
-
         let mut delete_batches = Vec::with_capacity(self.delete_batches.len());
         for (batch, instant_time) in &self.delete_batches {
-            let batch = transform_delete_record_batch(
-                batch,
-                instant_time,
-                ordering_field,
-                target_ordering_type.as_ref(),
-            )?;
+            let batch = match ordering_fields.first() {
+                Some(ordering_field) => transform_delete_record_batch(
+                    batch,
+                    instant_time,
+                    ordering_field,
+                    nested_field(data_schema.fields(), ordering_field).map(|f| f.data_type()),
+                )?,
+                None => transform_delete_record_batch(batch, instant_time, "orderingVal", None)?
+                    .project(&[0, 1, 2])?,
+            };
             delete_batches.push(batch);
         }
 
@@ -152,7 +156,6 @@ impl RecordBatches {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::error::ConfigError;
     use crate::metadata::meta_field::MetaField;
     use arrow_array::{Float64Array, StringArray};
     use arrow_schema::{DataType, Field};
@@ -648,7 +651,7 @@ mod tests {
     }
 
     #[test]
-    fn test_concat_delete_batches_transformed_missing_config() {
+    fn test_concat_delete_batches_transformed_without_ordering_field() {
         let mut record_batches = RecordBatches::new();
         record_batches.push_data_batch(create_test_data_batch(1));
         record_batches.push_delete_batch(create_test_delete_batch(1), "20240101000000".to_string());
@@ -656,17 +659,19 @@ mod tests {
         // Create config without OrderingFields
         let hudi_configs = Arc::new(HudiConfigs::empty());
 
-        // This should return an error
-        let result =
-            record_batches.concat_delete_batches_transformed(hudi_configs, &Schema::empty());
-        match result {
-            Err(CoreError::Config(ConfigError::NotFound(s))) => {
-                assert_eq!(s, HudiTableConfig::OrderingFields.as_ref());
-            }
-            _ => panic!(
-                "Expected ConfigError::NotFound, got {:?}",
-                result.unwrap_err()
-            ),
-        }
+        let batch = record_batches
+            .concat_delete_batches_transformed(hudi_configs, &Schema::empty())
+            .unwrap();
+        assert_eq!(batch.num_rows(), 1);
+        let schema = batch.schema();
+        let names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                MetaField::CommitTime.as_ref(),
+                MetaField::RecordKey.as_ref(),
+                MetaField::PartitionPath.as_ref(),
+            ]
+        );
     }
 }
