@@ -9,8 +9,8 @@
 #   http://www.apache.org/licenses/LICENSE-2.0
 #
 # Unless required by applicable law or agreed to in writing,
-# software distributed under the License is distributed on an
-# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# software distributed under the License is distributed on
+# an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
@@ -30,6 +30,7 @@ jar, out = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
 # Name of each table: its type and its indexed columns, in order of creation.
 TABLES = {
     "cow": ("cow", ["city", "note"]),
+    "no_meta_fields": ("cow", []),
     "mor": ("mor", ["city"]),
     "mor_two_indexes": ("mor", ["city", "note"]),
     "v8_cow": ("cow", ["city", "note"]),
@@ -61,6 +62,7 @@ spark = (
     .config("spark.sql.shuffle.partitions", "1")
     .getOrCreate()
 )
+
 for conf in (
     "hoodie.write.lock.provider=org.apache.hudi.client.transaction.lock.InProcessLockProvider",
     "hoodie.write.concurrency.mode=optimistic_concurrency_control",
@@ -75,6 +77,8 @@ for conf in (
 for name in sys.argv[3:]:
     kind, indexed = TABLES[name]
     table, path = f"secondary_index_{name}", f"{out}/{name}"
+    meta_fields = "false" if name == "no_meta_fields" else "true"
+
     spark.sql(
         f"""create table {table} (id string, city string, note string, ts bigint, p string)
         using hudi partitioned by (p) location '{path}'
@@ -82,10 +86,12 @@ for name in sys.argv[3:]:
         'hoodie.metadata.enable' = 'true',
         'hoodie.metadata.record.index.enable' = 'true',
         'hoodie.metadata.global.record.level.index.enable' = 'true',
+        'hoodie.populate.meta.fields' = '{meta_fields}',
         'hoodie.metadata.compact.max.delta.commits' = '3',
         'hoodie.parquet.small.file.limit' = '0',
         'hoodie.compact.inline' = 'false')"""
     )
+
     for file, (partition, rows) in FILES.items():
         rows = [("!", "!"), *rows, ("~", "~")]
         spark.createDataFrame(
@@ -96,26 +102,36 @@ for name in sys.argv[3:]:
             "id string, city string, note string, ts bigint, p string",
         ).coalesce(1).createOrReplaceTempView("batch")
         spark.sql(f"insert into {table} select * from batch")
+
     for column in indexed:
         spark.sql(f"create index idx_{column} on {table} ({column})")
-    spark.sql(f"update {table} set city = 'new', ts = 2 where id = 'b1'")
-    if name == "cow_rebuilt":
-        spark.sql(f"drop index idx_city on {table}")
-        spark.sql(f"create index idx_city on {table} (city)")
-    elif name == "cow_rebuilt_async":
-        spark.sql(f"delete from {table} where id = 'c1'")
-        spark.sql("set hoodie.metadata.index.async=true")
-        for index, column in (("record_index", "id"), ("idx_city", "city")):
-            spark.sql(f"drop index {index} on {table}")
-            spark.sql(f"create index {index} on {table} ({column})")
-        spark.sql("set hoodie.metadata.index.async=false")
-    else:
-        spark.sql(f"delete from {table} where id = 'c1'")
-        spark.sql(f"insert into {table} values ('d0', 'shared', 'n5', 3, 'y')")
-        spark.sql(f"update {table} set note = 'n6', ts = 4 where id = 'a1'")
+
+    # Keep this fixture as Spark's initial write with meta fields disabled.
+    # Subsequent updates/deletes could themselves depend on the unavailable
+    # Record Index, which is the behaviour this fixture is intended to test.
+    if name != "no_meta_fields":
+        spark.sql(f"update {table} set city = 'new', ts = 2 where id = 'b1'")
+
+        if name == "cow_rebuilt":
+            spark.sql(f"drop index idx_city on {table}")
+            spark.sql(f"create index idx_city on {table} (city)")
+        elif name == "cow_rebuilt_async":
+            spark.sql(f"delete from {table} where id = 'c1'")
+            spark.sql("set hoodie.metadata.index.async=true")
+            for index, column in (("record_index", "id"), ("idx_city", "city")):
+                spark.sql(f"drop index {index} on {table}")
+                spark.sql(f"create index {index} on {table} ({column})")
+            spark.sql("set hoodie.metadata.index.async=false")
+        else:
+            spark.sql(f"delete from {table} where id = 'c1'")
+            spark.sql(f"insert into {table} values ('d0', 'shared', 'n5', 3, 'y')")
+            spark.sql(f"update {table} set note = 'n6', ts = 4 where id = 'a1'")
+
     for root, _, files in os.walk(path):
         for file in files:
             if file.endswith(".crc"):
                 os.remove(os.path.join(root, file))
+
     subprocess.run(["zip", "-qrX", f"{path}.zip", name], cwd=out, check=True)
+
 spark.stop()

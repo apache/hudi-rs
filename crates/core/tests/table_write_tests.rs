@@ -6584,3 +6584,33 @@ async fn test_overwrites_without_meta_fields_keep_record_index_in_step() {
         );
     }
 }
+
+#[tokio::test]
+async fn test_delete_by_record_key_without_meta_fields_uses_fallback_index() {
+    let zip = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../test/data/secondary_index/no_meta_fields.zip");
+    let path = hudi_test::extract_test_table_fresh(&zip).join("no_meta_fields");
+    let mut table = Table::new(path.to_str().unwrap()).await.unwrap();
+
+    let deleted = table.delete("id = 'b1'").await.unwrap();
+    assert_eq!(deleted.num_deletes, 1);
+
+    let batches = table.read(&ReadOptions::new()).await.unwrap();
+    let ids: Vec<String> = batches
+        .iter()
+        .flat_map(|batch| {
+            let array = batch
+                .column_by_name("id")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            (0..batch.num_rows())
+                .map(|i| array.value(i).to_string())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+
+    assert!(!ids.iter().any(|id| id == "b1"));
+    assert!(ids.iter().any(|id| id == "a1"));
+}

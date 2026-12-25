@@ -656,7 +656,14 @@ pub(crate) async fn record_index_has_file_groups(table: &Table) -> bool {
         MetadataPartitionType::RecordIndex.partition_name(),
     )
     .await
-    .map(|(slices, _)| !slices.is_empty())
+    .map(|(slices, sizes)| {
+        slices.iter().any(|(_, base, logs)| {
+            base.is_some()
+                || logs
+                    .iter()
+                    .any(|log| sizes.get(log).is_some_and(|size| *size > EMPTY_LOG_SIZE))
+        })
+    })
     .unwrap_or(false)
 }
 

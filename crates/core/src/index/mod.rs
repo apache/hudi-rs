@@ -313,6 +313,7 @@ pub fn for_table(table: &Table) -> TableIndex {
 /// # Ok(())
 /// # }
 /// ```
+
 pub async fn for_table_checked(table: &Table) -> TableIndex {
     if record::record_index_has_file_groups(table).await {
         TableIndex::Record(RecordIndex)

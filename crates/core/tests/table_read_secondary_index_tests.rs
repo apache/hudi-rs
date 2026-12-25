@@ -362,3 +362,23 @@ async fn test_read_optimized_does_not_use_the_index() {
     let (_, new) = slices_and_ids(&table, &read("new")).await;
     assert!(new.is_empty());
 }
+
+#[tokio::test]
+async fn test_record_index_is_not_used_without_meta_fields() {
+    let table = open("no_meta_fields").await;
+    let options = filters(&[("id", "=", "b1")]);
+
+    let indexed = slices_and_ids(&table, &options).await;
+
+    let scanned = Table::new_with_options(
+        path("no_meta_fields").to_str().unwrap(),
+        [("hoodie.metadata.enable", "false")],
+    )
+    .await
+    .unwrap();
+
+    let expected = slices_and_ids(&scanned, &options).await;
+
+    assert_eq!(indexed, expected);
+    assert_eq!(indexed.1, ["b1"]);
+}
