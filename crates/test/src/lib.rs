@@ -136,6 +136,18 @@ pub fn pending_clustering_table_fresh(mor: bool) -> PathBuf {
     extract_test_table_fresh(&zip_path).join(table)
 }
 
+/// A merge-on-read table Spark wrote at table version 6 with Hudi 0.15.0,
+/// upgraded by Hudi 1.1.1, then written nine more times. The upgrade left a
+/// history file named by its first and last rows, newer first. See
+/// `data/v6_upgraded_history/README.md`.
+pub fn v6_upgraded_history_table() -> PathBuf {
+    let zip_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("data")
+        .join("v6_upgraded_history")
+        .join("mor.zip");
+    extract_test_table(&zip_path).join("v6_upgraded_mor")
+}
+
 fn cached_extract_dir(zip_path: &Path) -> PathBuf {
     let zip_path = zip_path
         .canonicalize()
