@@ -708,6 +708,7 @@ pub async fn delete_filter(table: &mut Table, filter: Filter) -> Result<WriteRes
 
     if table.is_mor() {
         ensure_mor_merge_supported(table)?;
+        ensure_merging_reader_version(table, "predicate delete")?;
         let Some((old, _, _, row_file_ids)) = data_for_filter_matches(table, &filter).await? else {
             return Ok(WriteResult::default());
         };

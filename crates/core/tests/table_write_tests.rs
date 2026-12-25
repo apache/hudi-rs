@@ -1612,6 +1612,96 @@ async fn test_cow_upsert_natural_delete_applies_and_stale_upsert_skips_rewrite()
     );
 }
 
+/// File group reader version 1 returns rows marked deleted, so merge-on-read
+/// writes that persist what the reader merged refuse it before they touch the
+/// timeline. Keyed writes, which only append to the logs, still run.
+#[tokio::test]
+async fn test_mor_writes_of_merged_rows_refuse_reader_version_one() {
+    let dir = tempdir().unwrap();
+    let base_uri = dir.path().to_str().unwrap();
+    let mut table = Table::create(base_uri)
+        .with_table_name("t")
+        .with_table_type(TableTypeValue::MergeOnRead)
+        .with_record_key_fields(["id"])
+        .with_ordering_fields(["event_time"])
+        .create()
+        .await
+        .unwrap();
+    table
+        .append([ordered_flagged_batch(vec![
+            ("a", 1, 1, false),
+            ("b", 2, 1, false),
+        ])])
+        .await
+        .unwrap();
+    table
+        .upsert([ordered_flagged_batch(vec![("b", 2, 2, true)])])
+        .await
+        .unwrap();
+
+    let open = async |version: &str| {
+        let options = [(HudiReadConfig::FileGroupReaderVersion.as_ref(), version)];
+        Table::new_with_options(base_uri, options).await.unwrap()
+    };
+    let timeline = || {
+        let mut names: Vec<_> = std::fs::read_dir(dir.path().join(".hoodie/timeline"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    };
+    let set_value = RecordBatch::try_from_iter([(
+        "value",
+        Arc::new(Int64Array::from(vec![9])) as arrow::array::ArrayRef,
+    )])
+    .unwrap();
+
+    let before = timeline();
+    let mut version_one = open("1").await;
+    for (operation, error) in [
+        ("compaction", version_one.compact().await.unwrap_err()),
+        (
+            "predicate delete",
+            version_one.delete("value = 2").await.unwrap_err(),
+        ),
+        (
+            "predicate update",
+            version_one
+                .update("value = 2", set_value)
+                .await
+                .unwrap_err(),
+        ),
+    ] {
+        assert!(
+            matches!(&error, CoreError::Unsupported(message)
+                if message.starts_with(operation)
+                    && message.contains("hoodie.read.file.group.reader.version=1")),
+            "{operation}: {error}"
+        );
+    }
+    assert_eq!(timeline(), before);
+
+    version_one
+        .upsert([ordered_flagged_batch(vec![("a", 5, 1, false)])])
+        .await
+        .unwrap();
+    let mut version_two = open("2").await;
+    assert!(
+        version_two
+            .compact()
+            .await
+            .unwrap()
+            .requested_time
+            .is_some()
+    );
+    let rows = version_two.read(&ReadOptions::new()).await.unwrap();
+    assert_eq!(
+        ordered_flagged_rows(&rows),
+        [("a".to_string(), 5, 1, false)]
+    );
+}
+
 #[tokio::test]
 async fn test_merge_on_read_writes_parquet_logs_and_merges_snapshot() {
     let dir = tempdir().unwrap();

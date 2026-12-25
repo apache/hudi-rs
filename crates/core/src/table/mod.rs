@@ -1195,7 +1195,8 @@ impl Table {
     /// # Errors
     ///
     /// Returns [`CoreError::Unsupported`] on a copy-on-write table, which has no log files to
-    /// compact, and while the table still holds a METADATA_ONLY bootstrap skeleton.
+    /// compact, while the table still holds a METADATA_ONLY bootstrap skeleton, and when
+    /// `hoodie.read.file.group.reader.version` is `1`, which would persist wrong rows.
     pub async fn compact(&mut self) -> Result<CompactionResult> {
         let _scope = self.begin_write_scope();
         let result = boxed(crate::write::compact_table(self)).await;
