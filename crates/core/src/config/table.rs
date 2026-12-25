@@ -121,7 +121,9 @@ pub enum HudiTableConfig {
     /// - [`TimelineTimezoneValue`] - Possible values for this configuration.
     TimelineTimezone,
 
-    /// Folder for archived timeline files for layout v1 (default: .hoodie/archived)
+    /// Folder for archived timeline files for layout v1, relative to .hoodie/ as Java writes it
+    /// (`archived`). A value that already starts with `.hoodie/` is taken as is, so the default
+    /// `.hoodie/archived` and `archived` name the same folder.
     ArchiveLogFolder,
 
     /// Path for timeline directory for layout v2 (v8+), relative to .hoodie/ (default: timeline)
@@ -199,8 +201,10 @@ impl ConfigParser for HudiTableConfig {
             Self::IsPartitionPathUrlencoded => Some(HudiConfigValue::Boolean(false)),
             Self::PartitionFields => Some(HudiConfigValue::List(vec![])),
             Self::PopulatesMetaFields => Some(HudiConfigValue::Boolean(true)),
+            // LOCAL, as Java's `HoodieTableConfig#TIMELINE_TIMEZONE` defaults it: Spark does not
+            // persist the property and mints its instants in local time.
             Self::TimelineTimezone => Some(HudiConfigValue::String(
-                TimelineTimezoneValue::UTC.as_ref().to_string(),
+                TimelineTimezoneValue::Local.as_ref().to_string(),
             )),
             Self::ArchiveLogFolder => Some(HudiConfigValue::String(".hoodie/archived".to_string())),
             Self::TimelinePath => Some(HudiConfigValue::String("timeline".to_string())),
@@ -482,12 +486,13 @@ impl FromStr for BaseFileFormatValue {
 /// Config value for [HudiTableConfig::TimelineTimezone].
 #[derive(Clone, Debug, PartialEq, AsRefStr, Default)]
 pub enum TimelineTimezoneValue {
-    /// Instant times are in UTC, assumed when the config is unset.
+    /// Instant times are in UTC.
     #[strum(serialize = "utc")]
-    #[default]
     UTC,
-    /// Instant times are in the local timezone of the process.
+    /// Instant times are in the local timezone of the process, assumed when the config is
+    /// unset, as in Java's `HoodieTableConfig#TIMELINE_TIMEZONE`.
     #[strum(serialize = "local")]
+    #[default]
     Local,
 }
 

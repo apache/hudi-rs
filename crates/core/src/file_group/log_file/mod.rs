@@ -30,34 +30,42 @@ pub mod log_block;
 pub mod log_format;
 pub mod reader;
 pub mod scanner;
+pub mod summary;
 pub mod writer;
 
 pub use log_block::{BlockMetadataKey, BlockType};
 
 /// Represents a Hudi log file (delta log).
 ///
-/// The `timestamp` field is the timestamp embedded in the log file name:
-/// - For v6 tables: base commit timestamp (matches the base file's commit timestamp).
-/// - For v8+ tables: request instant timestamp of the deltacommit.
+/// The `delta_commit_time` field is the instant time embedded in the log file name:
+/// - For v6 tables: base commit time (matches the base file's `commit_time`).
+/// - For v8+ tables: requested time of the deltacommit.
 ///
-/// The `completion_timestamp` field is used to determine the correct ordering and
-/// file slice association:
-/// - For v6 tables: This is always `None` (v6 does not track completion timestamps).
-/// - For v8+ tables: Set from the timeline when the commit is completed.
-///   If `None`, the commit is still pending and the file should not be included in queries.
+/// The name follows Java's `HoodieLogFile#getDeltaCommitTime`, which uses it on both versions.
 ///
-/// Ordering is based on `completion_timestamp` (if available), falling back to `timestamp`
-/// for uncommitted files. Completed files are ordered before uncommitted ones.
+/// The `completion_time` field is used for file slice association on v8+ tables:
+/// - For v6 tables: This is always `None` (v6 does not track completion time).
+/// - For v8+ tables: Set from the active timeline when the commit has completed. `None` means
+///   the active timeline has no completion time for the commit: it is pending, or it has been
+///   archived. Files from archived commits are readable; see [`LogFile::completion_time`].
+///
+/// Ordering uses `delta_commit_time`, then `version`, then `write_token` (with `extension`
+/// and `file_id` as tie-breakers), ignoring `completion_time` so archived deltacommit logs
+/// sort in instant order alongside active ones.
 #[derive(Clone, Debug)]
 pub struct LogFile {
     pub file_id: String,
-    /// The timestamp embedded in the log file name.
-    pub timestamp: String,
-    /// The completion timestamp of the commit that wrote this log file.
+    /// The instant time embedded in the log file name.
+    pub delta_commit_time: String,
+    /// The completion time of the commit that wrote this log file.
     ///
-    /// For v6 tables: This is always `None` (v6 does not track completion timestamps).
-    /// For v8+ tables: Set from the timeline; `None` if commit is pending.
-    pub completion_timestamp: Option<String>,
+    /// For v6 tables: This is always `None` (v6 does not track completion time).
+    /// For v8+ tables: Set from the active timeline when the commit has completed.
+    ///   `None` means the active timeline has no completion time for the commit: it is
+    ///   pending, or it has been archived. Files from archived commits are readable, so
+    ///   whether this file may be read is decided by [`CompletionTimeView::is_committed`],
+    ///   not by this field.
+    pub completion_time: Option<String>,
     pub extension: String,
     /// Log file version number. Starts at 1 and increments when the log file rolls over
     /// (e.g., reaches size limit) within the same delta commit by the same writer.
@@ -85,7 +93,7 @@ impl LogFile {
     /// File name format:
     ///
     /// ```text
-    /// .[File Id]_[Base commit or deltacommit's timestamp].[Log File Extension].[Log File Version]_[File Write Token]
+    /// .[File Id]_[Delta Commit Time].[Log File Extension].[Log File Version]_[File Write Token]
     /// ```
     /// TODO support `.cdc` suffix
     fn parse_file_name(file_name: &str) -> Result<(String, String, String, u32, String)> {
@@ -110,12 +118,12 @@ impl LogFile {
             return Err(CoreError::FileGroup(err_msg.clone()));
         }
 
-        let timestamp = parts[0];
+        let delta_commit_time = parts[0];
         let log_file_extension = parts[1];
         let log_file_version_str = parts[2];
 
         if file_id.is_empty()
-            || timestamp.is_empty()
+            || delta_commit_time.is_empty()
             || log_file_extension.is_empty()
             || log_file_version_str.is_empty()
             || file_write_token.is_empty()
@@ -129,7 +137,7 @@ impl LogFile {
 
         Ok((
             file_id.to_string(),
-            timestamp.to_string(),
+            delta_commit_time.to_string(),
             log_file_extension.to_string(),
             log_file_version,
             file_write_token.to_string(),
@@ -139,32 +147,26 @@ impl LogFile {
     #[inline]
     pub fn file_name(&self) -> String {
         format!(
-            "{prefix}{file_id}_{timestamp}.{extension}.{version}_{write_token}",
+            "{prefix}{file_id}_{delta_commit_time}.{extension}.{version}_{write_token}",
             prefix = LOG_FILE_PREFIX,
             file_id = self.file_id,
-            timestamp = self.timestamp,
+            delta_commit_time = self.delta_commit_time,
             extension = self.extension,
             version = self.version,
             write_token = self.write_token
         )
     }
 
-    /// Returns true if this log file has a completion timestamp (i.e., the commit is completed).
-    #[inline]
-    pub fn is_completed(&self) -> bool {
-        self.completion_timestamp.is_some()
-    }
-
-    /// Set the completion timestamp from a completion time view.
+    /// Set the completion time from a completion time view.
     ///
-    /// Looks up the completion timestamp using this file's `timestamp`
-    /// (request time) and sets `completion_timestamp` if found.
+    /// Looks up the completion time using this file's `delta_commit_time`
+    /// (requested time on v8+) and sets `completion_time` if found.
     ///
     /// For v6 tables, the view returns `None` and this is a no-op.
-    /// For v8+ tables, this sets the completion timestamp for completed commits.
+    /// For v8+ tables, this sets the completion time for completed commits on the active timeline.
     pub fn set_completion_time<V: CompletionTimeView>(&mut self, view: &V) {
-        self.completion_timestamp = view
-            .get_completion_time(&self.timestamp)
+        self.completion_time = view
+            .get_completion_time(&self.delta_commit_time)
             .map(|s| s.to_string());
     }
 
@@ -181,7 +183,8 @@ impl LogFile {
     ///
     /// [`FileGroup::add_log_file`]: crate::file_group::FileGroup::add_log_file
     pub(crate) fn is_readable<V: CompletionTimeView>(&self, view: &V) -> bool {
-        view.is_committed(&self.timestamp) || view.is_pending_compaction(&self.timestamp)
+        view.is_committed(&self.delta_commit_time)
+            || view.is_pending_compaction(&self.delta_commit_time)
     }
 }
 
@@ -190,16 +193,16 @@ impl FromStr for LogFile {
 
     /// Parse a log file name into a [LogFile].
     ///
-    /// Note: `completion_timestamp` is set to `None` by default. For v6 tables,
+    /// Note: `completion_time` is set to `None` by default. For v6 tables,
     /// it should remain `None` (v6 does not track completion times). For v8+ tables,
     /// the caller should set it from the timeline.
     fn from_str(file_name: &str) -> Result<Self, Self::Err> {
-        let (file_id, timestamp, extension, version, write_token) =
+        let (file_id, delta_commit_time, extension, version, write_token) =
             Self::parse_file_name(file_name)?;
         Ok(LogFile {
             file_id,
-            timestamp,
-            completion_timestamp: None,
+            delta_commit_time,
+            completion_time: None,
             extension,
             version,
             write_token,
@@ -213,12 +216,12 @@ impl TryFrom<FileMetadata> for LogFile {
 
     fn try_from(metadata: FileMetadata) -> Result<Self> {
         let file_name = metadata.name.as_str();
-        let (file_id, timestamp, extension, version, write_token) =
+        let (file_id, delta_commit_time, extension, version, write_token) =
             Self::parse_file_name(file_name)?;
         Ok(LogFile {
             file_id,
-            timestamp,
-            completion_timestamp: None,
+            delta_commit_time,
+            completion_time: None,
             extension,
             version,
             write_token,
@@ -235,7 +238,7 @@ impl Display for LogFile {
 
 impl PartialEq for LogFile {
     fn eq(&self, other: &Self) -> bool {
-        self.file_name() == other.file_name()
+        self.cmp(other) == Ordering::Equal
     }
 }
 
@@ -249,35 +252,13 @@ impl PartialOrd for LogFile {
 
 impl Ord for LogFile {
     fn cmp(&self, other: &Self) -> Ordering {
-        // For ordering, use completion_timestamp when available.
-        // Files with completion_timestamp are considered earlier than those without.
-        // If both have completion_timestamp, compare by completion_timestamp.
-        // If both lack completion_timestamp, compare by request timestamp.
         // TODO support `.cdc` suffix
-        match (&self.completion_timestamp, &other.completion_timestamp) {
-            (Some(ct1), Some(ct2)) => {
-                // Both completed: compare by completion timestamp, then version, then write_token
-                ct1.cmp(ct2)
-                    .then(self.version.cmp(&other.version))
-                    .then(self.write_token.cmp(&other.write_token))
-            }
-            (Some(_), None) => {
-                // Self is completed, other is pending: self comes first
-                Ordering::Less
-            }
-            (None, Some(_)) => {
-                // Self is pending, other is completed: other comes first
-                Ordering::Greater
-            }
-            (None, None) => {
-                // Both pending or both v6 (no completion_timestamp set yet):
-                // compare by request timestamp for deterministic ordering
-                self.timestamp
-                    .cmp(&other.timestamp)
-                    .then(self.version.cmp(&other.version))
-                    .then(self.write_token.cmp(&other.write_token))
-            }
-        }
+        self.delta_commit_time
+            .cmp(&other.delta_commit_time)
+            .then_with(|| self.version.cmp(&other.version))
+            .then_with(|| self.write_token.cmp(&other.write_token))
+            .then_with(|| self.extension.cmp(&other.extension))
+            .then_with(|| self.file_id.cmp(&other.file_id))
     }
 }
 
@@ -298,13 +279,12 @@ mod tests {
         let log_file = LogFile::from_str(filename).unwrap();
 
         assert_eq!(log_file.file_id, "54e9a5e9-ee5d-4ed2-acee-720b5810d380-0");
-        assert_eq!(log_file.timestamp, "20250109233025121");
+        assert_eq!(log_file.delta_commit_time, "20250109233025121");
         assert_eq!(log_file.extension, "log");
         assert_eq!(log_file.version, 1);
         assert_eq!(log_file.write_token, "0-51-115");
-        // Completion timestamp is None after parsing (set separately from timeline)
-        assert_eq!(log_file.completion_timestamp, None);
-        assert!(!log_file.is_completed());
+        // Completion time is None after parsing (set separately from timeline)
+        assert_eq!(log_file.completion_time, None);
     }
 
     #[test]
@@ -369,13 +349,12 @@ mod tests {
     }
 
     #[test]
-    fn test_log_file_ordering_no_completion_timestamp() {
-        // When no completion_timestamp is set, ordering falls back to request timestamp
-        // This simulates v6 table behavior or uncommitted files in v8+ tables
+    fn test_log_file_ordering_no_completion_time() {
+        // Verify delta_commit_time -> version -> write_token ordering and integer version comparison.
         let log1 = LogFile {
             file_id: "ee2ace10-7667-40f5-9848-0a144b5ea064-0".to_string(),
-            timestamp: "20250113230302428".to_string(),
-            completion_timestamp: None,
+            delta_commit_time: "20250113230302428".to_string(),
+            completion_time: None,
             extension: "log".to_string(),
             version: 1,
             write_token: "0-188-387".to_string(),
@@ -384,8 +363,8 @@ mod tests {
 
         let log2 = LogFile {
             file_id: "ee2ace10-7667-40f5-9848-0a144b5ea064-0".to_string(),
-            timestamp: "20250113230302428".to_string(),
-            completion_timestamp: None,
+            delta_commit_time: "20250113230302428".to_string(),
+            completion_time: None,
             extension: "log".to_string(),
             version: 2,
             write_token: "0-188-387".to_string(),
@@ -395,8 +374,8 @@ mod tests {
         // Different timestamp
         let log3 = LogFile {
             file_id: "ee2ace10-7667-40f5-9848-0a144b5ea064-0".to_string(),
-            timestamp: "20250113230424191".to_string(),
-            completion_timestamp: None,
+            delta_commit_time: "20250113230424191".to_string(),
+            completion_time: None,
             extension: "log".to_string(),
             version: 1,
             write_token: "0-188-387".to_string(),
@@ -406,8 +385,8 @@ mod tests {
         // Same timestamp and version, different write token
         let log4 = LogFile {
             file_id: "ee2ace10-7667-40f5-9848-0a144b5ea064-0".to_string(),
-            timestamp: "20250113230302428".to_string(),
-            completion_timestamp: None,
+            delta_commit_time: "20250113230302428".to_string(),
+            completion_time: None,
             extension: "log".to_string(),
             version: 1,
             write_token: "1-188-387".to_string(),
@@ -428,8 +407,8 @@ mod tests {
         // Test version 10 > version 2 (integer ordering, not string ordering)
         let log_v2 = LogFile {
             file_id: "file-0".to_string(),
-            timestamp: "20250113230302428".to_string(),
-            completion_timestamp: None,
+            delta_commit_time: "20250113230302428".to_string(),
+            completion_time: None,
             extension: "log".to_string(),
             version: 2,
             write_token: "0-188-387".to_string(),
@@ -438,8 +417,8 @@ mod tests {
 
         let log_v10 = LogFile {
             file_id: "file-0".to_string(),
-            timestamp: "20250113230302428".to_string(),
-            completion_timestamp: None,
+            delta_commit_time: "20250113230302428".to_string(),
+            completion_time: None,
             extension: "log".to_string(),
             version: 10,
             write_token: "0-188-387".to_string(),
@@ -453,58 +432,142 @@ mod tests {
     }
 
     #[test]
-    fn test_log_file_ordering_by_completion_time() {
-        // Log file with earlier completion timestamp
-        let log1 = LogFile {
+    fn test_log_file_ordering_ignores_completion_time() {
+        // Archived deltacommit log (no completion time on active timeline,
+        // earliest requested time)
+        let archived = LogFile {
             file_id: "file-0".to_string(),
-            timestamp: "20250113230302428".to_string(),
-            completion_timestamp: Some("20250113230310000".to_string()),
+            delta_commit_time: "20250113230300000".to_string(),
+            completion_time: None,
             extension: "log".to_string(),
             version: 1,
             write_token: "0-188-387".to_string(),
             file_metadata: None,
         };
 
-        // Log file with later completion timestamp (but earlier request timestamp)
-        let log2 = LogFile {
+        // Active log with earlier requested time but later completion time
+        let active_earlier_request = LogFile {
             file_id: "file-0".to_string(),
-            timestamp: "20250113230300000".to_string(), // Earlier request time
-            completion_timestamp: Some("20250113230320000".to_string()), // Later completion time
+            delta_commit_time: "20250113230301000".to_string(),
+            completion_time: Some("20250113230320000".to_string()),
             extension: "log".to_string(),
             version: 1,
             write_token: "0-188-387".to_string(),
             file_metadata: None,
         };
 
-        // Uncommitted log file (no completion timestamp)
-        let log3 = LogFile {
+        // Active log with later requested time but earlier completion time
+        let active_later_request = LogFile {
             file_id: "file-0".to_string(),
-            timestamp: "20250113230305000".to_string(),
-            completion_timestamp: None,
+            delta_commit_time: "20250113230302428".to_string(),
+            completion_time: Some("20250113230310000".to_string()),
             extension: "log".to_string(),
             version: 1,
             write_token: "0-188-387".to_string(),
             file_metadata: None,
         };
 
-        // Test ordering: completed files come before uncommitted, ordered by completion time
-        assert!(
-            log1 < log2,
-            "log1 should be before log2 (earlier completion)"
-        );
-        assert!(
-            log1 < log3,
-            "completed log1 should be before uncommitted log3"
-        );
-        assert!(
-            log2 < log3,
-            "completed log2 should be before uncommitted log3"
-        );
+        assert!(archived < active_earlier_request);
+        assert!(archived < active_later_request);
+        assert!(active_earlier_request < active_later_request);
 
-        // Test sorting
-        let mut logs = vec![log3.clone(), log1.clone(), log2.clone()];
+        let mut logs = vec![
+            active_later_request.clone(),
+            archived.clone(),
+            active_earlier_request.clone(),
+        ];
         logs.sort();
-        assert_eq!(logs, vec![log1, log2, log3]);
+        assert_eq!(
+            logs,
+            vec![
+                archived.clone(),
+                active_earlier_request.clone(),
+                active_later_request.clone(),
+            ]
+        );
+
+        let set: std::collections::BTreeSet<LogFile> =
+            [active_later_request, archived, active_earlier_request]
+                .into_iter()
+                .collect();
+        assert_eq!(set.into_iter().collect::<Vec<_>>(), logs);
+    }
+
+    #[test]
+    fn test_log_file_ord_eq_consistency_and_total_order() {
+        let base = LogFile {
+            file_id: "file-0".to_string(),
+            delta_commit_time: "20250113230300000".to_string(),
+            completion_time: None,
+            extension: "log".to_string(),
+            version: 1,
+            write_token: "0-188-387".to_string(),
+            file_metadata: None,
+        };
+        let same_with_completion = LogFile {
+            completion_time: Some("20250113230310000".to_string()),
+            ..base.clone()
+        };
+        assert_eq!(base, same_with_completion);
+        assert_eq!(base.cmp(&same_with_completion), Ordering::Equal);
+        let mut set = std::collections::BTreeSet::from([base.clone()]);
+        assert!(set.contains(&same_with_completion));
+        assert!(!set.insert(same_with_completion.clone()));
+
+        let diff_file_id = LogFile {
+            file_id: "file-1".to_string(),
+            ..base.clone()
+        };
+        let diff_extension = LogFile {
+            extension: "log2".to_string(),
+            ..base.clone()
+        };
+        let diff_token = LogFile {
+            write_token: "1-188-387".to_string(),
+            ..base.clone()
+        };
+        let diff_version = LogFile {
+            version: 2,
+            ..base.clone()
+        };
+        let diff_delta_commit_time = LogFile {
+            delta_commit_time: "20250113230301000".to_string(),
+            completion_time: Some("20250113230305000".to_string()),
+            ..base.clone()
+        };
+
+        assert!(base < diff_file_id);
+        assert!(base < diff_extension);
+        assert!(diff_file_id < diff_extension);
+        assert!(diff_extension < diff_token);
+        assert!(diff_token < diff_version);
+        assert!(diff_version < diff_delta_commit_time);
+
+        let samples = [
+            base,
+            same_with_completion,
+            diff_file_id,
+            diff_extension,
+            diff_token,
+            diff_version,
+            diff_delta_commit_time,
+        ];
+        let deduped: std::collections::BTreeSet<LogFile> = samples.iter().cloned().collect();
+        assert_eq!(deduped.len(), 6);
+
+        for a in &samples {
+            assert_eq!(a.cmp(a), Ordering::Equal);
+            for b in &samples {
+                assert_eq!(a == b, a.file_name() == b.file_name());
+                assert_eq!(a == b, a.cmp(b) == Ordering::Equal);
+                assert_eq!(a.cmp(b), b.cmp(a).reverse());
+                for c in &samples {
+                    if a <= b && b <= c {
+                        assert!(a <= c);
+                    }
+                }
+            }
+        }
     }
 }
 

@@ -219,6 +219,7 @@ fn bootstrap_instant(offset: usize) -> String {
 /// Each MDT partition is initialized in its own deltacommit with a unique
 /// instant (`00000000000000000`, `...001`, ...) in Java's enum order:
 /// files, column_stats, record_index, partition_stats.
+#[allow(clippy::too_many_arguments)]
 pub async fn bootstrap_metadata_table(
     data_table_storage: &Storage,
     table_name: &str,
@@ -227,6 +228,7 @@ pub async fn bootstrap_metadata_table(
     column_stats_enabled: bool,
     partition_stats_enabled: bool,
     codec: CompressionCodec,
+    timezone: &str,
 ) -> Result<()> {
     let mdt_name = format!("{table_name}_metadata");
     let checksum = crate::write::create::table_checksum("", &mdt_name);
@@ -306,6 +308,7 @@ pub async fn bootstrap_metadata_table(
                 ..Default::default()
             }],
         )]),
+        timezone,
     )
     .await?;
 
@@ -321,6 +324,7 @@ pub async fn bootstrap_metadata_table(
             &column_stats_file_id,
             hoodie_metadata_schema_json()?,
             codec,
+            timezone,
         )
         .await?;
         next_offset += 1;
@@ -334,6 +338,7 @@ pub async fn bootstrap_metadata_table(
             &record_index_file_id,
             record_index_metadata_avro_schema_json()?,
             codec,
+            timezone,
         )
         .await?;
         next_offset += 1;
@@ -347,12 +352,14 @@ pub async fn bootstrap_metadata_table(
             &partition_stats_file_id,
             hoodie_metadata_schema_json()?,
             codec,
+            timezone,
         )
         .await?;
     }
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn bootstrap_empty_hfile_partition(
     storage: &Storage,
     instant: &str,
@@ -361,6 +368,7 @@ async fn bootstrap_empty_hfile_partition(
     file_id_fn: &(dyn Fn(usize) -> String + Sync),
     schema_json: &str,
     codec: CompressionCodec,
+    timezone: &str,
 ) -> Result<()> {
     crate::write::ensure_partition_metadata(
         storage,
@@ -368,34 +376,43 @@ async fn bootstrap_empty_hfile_partition(
         instant,
     )
     .await?;
-    let mut stats = Vec::with_capacity(num_file_groups);
-    for shard in 0..num_file_groups {
-        let file_id = file_id_fn(shard);
-        let base_name = format!("{file_id}_0-0-0_{instant}.hfile");
-        let empty = encode_metadata_hfile(&[], schema_json, codec)?;
-        let size = empty.len() as i64;
-        storage
-            .put_file(
-                &format!("{METADATA_BASE}/{partition_name}/{base_name}"),
-                empty,
-            )
-            .await?;
-        stats.push(HoodieWriteStat {
-            file_id: Some(file_id),
-            path: Some(format!("{partition_name}/{base_name}")),
-            base_file: Some(base_name),
-            prev_commit: Some("null".to_string()),
-            num_writes: Some(0),
-            total_write_bytes: Some(size),
-            file_size_in_bytes: Some(size),
-            partition_path: Some(partition_name.to_string()),
-            ..Default::default()
-        });
-    }
+    // Every shard's base file is the same empty HFile, so it is encoded once.
+    let empty = bytes::Bytes::from(encode_metadata_hfile(&[], schema_json, codec)?);
+    let size = empty.len() as i64;
+    // Every put is awaited before a failure is reported, so none of them lands
+    // after the caller has removed the partial metadata table.
+    let stats = futures::future::join_all((0..num_file_groups).map(|shard| {
+        let empty = empty.clone();
+        async move {
+            let file_id = file_id_fn(shard);
+            let base_name = format!("{file_id}_0-0-0_{instant}.hfile");
+            storage
+                .put_file(
+                    &format!("{METADATA_BASE}/{partition_name}/{base_name}"),
+                    empty,
+                )
+                .await?;
+            Ok(HoodieWriteStat {
+                file_id: Some(file_id),
+                path: Some(format!("{partition_name}/{base_name}")),
+                base_file: Some(base_name),
+                prev_commit: Some("null".to_string()),
+                num_writes: Some(0),
+                total_write_bytes: Some(size),
+                file_size_in_bytes: Some(size),
+                partition_path: Some(partition_name.to_string()),
+                ..Default::default()
+            })
+        }
+    }))
+    .await
+    .into_iter()
+    .collect::<Result<Vec<_>>>()?;
     write_metadata_commit(
         storage,
         instant,
         HashMap::from([(partition_name.to_string(), stats)]),
+        timezone,
     )
     .await
 }
@@ -934,12 +951,21 @@ pub fn is_partition_stats_enabled(table: &Table) -> bool {
     mdt_partition_enabled(table, MetadataPartitionType::PartitionStats)
 }
 
+/// [`is_column_stats_enabled`] from a table's resolved options.
+pub(crate) fn is_column_stats_listed(configs: &crate::config::HudiConfigs) -> bool {
+    mdt_partition_listed(configs, MetadataPartitionType::ColumnStats)
+}
+
 fn mdt_partition_enabled(table: &Table, partition: MetadataPartitionType) -> bool {
+    mdt_partition_listed(&table.hudi_configs, partition)
+}
+
+fn mdt_partition_listed(
+    configs: &crate::config::HudiConfigs,
+    partition: MetadataPartitionType,
+) -> bool {
     use crate::config::table::HudiTableConfig::MetadataTablePartitions;
-    let partitions: Vec<String> = table
-        .hudi_configs
-        .get_or_default(MetadataTablePartitions)
-        .into();
+    let partitions: Vec<String> = configs.get_or_default(MetadataTablePartitions).into();
     partitions
         .iter()
         .any(|p| p.trim() == partition.partition_name())
@@ -1184,6 +1210,399 @@ fn column_stats_index_definition_update(
     }))
 }
 
+/// The record keys of `slice`, read through its `_hoodie_record_key` column
+/// alone, or `None` when its files carry no such column, as on a table that
+/// does not populate meta fields. A slice without log files is read straight
+/// from its base file, projected to that column and at the size the slice
+/// knows, whichever file group reader version is configured.
+pub(crate) async fn record_keys_of_slice(
+    reader: &crate::file_group::reader::FileGroupReader,
+    slice: &crate::file_group::file_slice::FileSlice,
+    options: &ReadOptions,
+) -> Result<Option<Vec<String>>> {
+    use crate::file_group::base_file::reader::{BaseFileReadOptions, FooterSchemas};
+    use futures::TryStreamExt;
+    let key_field = crate::metadata::meta_field::MetaField::RecordKey.as_ref();
+    let columns: Vec<arrow_array::ArrayRef> = match slice.base_file_relative_path()? {
+        Some(path) if !slice.has_log_file() => {
+            let mut open = BaseFileReadOptions::new();
+            if let Some(metadata) = slice
+                .base_file
+                .as_ref()
+                .and_then(|base| base.file_metadata.as_ref())
+            {
+                open = open.with_known_file_size(metadata.size);
+            }
+            let choose = Box::new(move |schemas: &FooterSchemas| {
+                let present = schemas.file.field_with_name(key_field).is_ok();
+                Ok(BaseFileReadOptions::new().with_projection(present.then_some(key_field)))
+            });
+            let stream = reader
+                .reader_for_path(&path)?
+                .read_stream_with_schema(&path, open, choose)
+                .await?;
+            if stream.schema().column_with_name(key_field).is_none() {
+                return Ok(None);
+            }
+            let batches: Vec<arrow_array::RecordBatch> = stream.into_stream().try_collect().await?;
+            batches
+                .iter()
+                .map(|batch| {
+                    batch.column_by_name(key_field).cloned().ok_or_else(|| {
+                        crate::error::CoreError::Write(format!(
+                            "base file {path} has no '{key_field}' column"
+                        ))
+                    })
+                })
+                .collect::<Result<_>>()?
+        }
+        _ => {
+            let batch = reader.read_file_slice(slice, options).await?;
+            if batch.num_rows() == 0 {
+                return Ok(Some(Vec::new()));
+            }
+            let Some(column) = batch.column_by_name(key_field) else {
+                return Ok(None);
+            };
+            vec![column.clone()]
+        }
+    };
+    let mut keys = Vec::with_capacity(columns.iter().map(|column| column.len()).sum());
+    for column in columns {
+        let column = arrow_cast::cast(&column, &arrow_schema::DataType::Utf8)?;
+        let column = column
+            .as_any()
+            .downcast_ref::<arrow_array::StringArray>()
+            .ok_or_else(|| {
+                crate::error::CoreError::Write(format!("field '{key_field}' must be a string"))
+            })?;
+        if arrow_array::Array::null_count(column) > 0 {
+            return Err(crate::error::CoreError::Write(format!(
+                "field '{key_field}' cannot be null"
+            )));
+        }
+        keys.extend(column.iter().flatten().map(str::to_string));
+    }
+    Ok(Some(keys))
+}
+
+/// Record index puts and deletes for the base files a commit's `stats` name,
+/// read from those files and the base files they replaced: Java
+/// `BaseRecordIndexer#convertMetadataToRecordIndexRecords`. A new file
+/// group's keys are inserts; a merge's inserts and deletes are the keys only
+/// its new or only its previous base file holds
+/// (`BaseFileRecordParsingUtils#getRecordKeyStatuses`), so an updated key
+/// writes no record. Then `HoodieTableMetadataUtil#reduceByKeys`: a key
+/// deleted from one file group and inserted into another keeps the insert,
+/// and a key inserted into two fails. A merge that reports no inserts and no
+/// deletes kept its keys, so neither of its files is read.
+pub(crate) async fn record_index_updates_from_base_files(
+    table: &Table,
+    instant: &str,
+    stats: &[HoodieWriteStat],
+) -> Result<(Vec<RecordIndexInserts>, Vec<RecordIndexEntry>)> {
+    use futures::{StreamExt, TryStreamExt};
+    if !table.is_metadata_table_enabled() || !crate::index::is_record_index_enabled(table) {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let changed: Vec<&HoodieWriteStat> = stats
+        .iter()
+        .filter(|stat| {
+            stat.prev_base_file.is_none()
+                || stat.num_inserts != Some(0)
+                || stat.num_deletes != Some(0)
+        })
+        .collect();
+    if changed.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let storage = table.file_system_view.storage.clone();
+    let parallelism = crate::write::write_task_parallelism(table);
+    // One listing per partition with a merge gives the sizes of the base
+    // files the merges replaced, so their reads need no size lookup each.
+    let merged_partitions: std::collections::BTreeSet<&str> = changed
+        .iter()
+        .filter(|stat| stat.prev_base_file.is_some())
+        .map(|stat| stat.partition_path.as_deref().unwrap_or_default())
+        .collect();
+    let listings: Vec<_> = merged_partitions
+        .into_iter()
+        .map(|partition| {
+            let storage = storage.clone();
+            async move {
+                let files = storage.list_files(Some(partition)).await?;
+                Ok::<_, crate::error::CoreError>((partition, files))
+            }
+        })
+        .collect();
+    let listed: Vec<_> = futures::stream::iter(listings)
+        .buffer_unordered(parallelism)
+        .try_collect()
+        .await?;
+    let previous_sizes: HashMap<(&str, String), u64> = listed
+        .into_iter()
+        .flat_map(|(partition, files)| {
+            files
+                .into_iter()
+                .map(move |file| ((partition, file.name), file.size))
+        })
+        .collect();
+    let key_field = crate::metadata::meta_field::MetaField::RecordKey.as_ref();
+    let options = ReadOptions::new().with_projection([key_field]);
+    let reader = crate::file_group::reader::FileGroupReader::from_storage(
+        table.hudi_configs.clone(),
+        storage,
+    )?;
+    let slice = |partition: &str, name: &str, size: Option<u64>| -> Result<_> {
+        let mut base: crate::file_group::base_file::BaseFile = name.parse()?;
+        base.file_metadata =
+            size.map(|size| crate::storage::file_metadata::FileMetadata::new(name, size));
+        Ok(crate::file_group::file_slice::FileSlice::new(
+            base,
+            partition.to_string(),
+        ))
+    };
+    let (reader, options, previous_sizes) = (&reader, &options, &previous_sizes);
+    let reads: Vec<_> = changed
+        .iter()
+        .enumerate()
+        .map(|(group, stat)| async move {
+            let partition = stat.partition_path.as_deref().unwrap_or_default();
+            let path = stat.path.as_deref().unwrap_or_default();
+            let name = path.rsplit_once('/').map_or(path, |(_, name)| name);
+            let size = stat
+                .file_size_in_bytes
+                .and_then(|size| u64::try_from(size).ok());
+            let keys = |name: &str, size: Option<u64>| {
+                let slice = slice(partition, name, size);
+                let name = name.to_string();
+                async move {
+                    record_keys_of_slice(reader, &slice?, options)
+                        .await?
+                        .ok_or_else(|| {
+                            crate::error::CoreError::Write(format!(
+                                "base file {name} in partition '{partition}' has no \
+                                 '{key_field}' column to index"
+                            ))
+                        })
+                }
+            };
+            let latest = keys(name, size).await?;
+            let previous = match stat.prev_base_file.as_deref() {
+                Some(prev) => {
+                    let size = previous_sizes.get(&(partition, prev.to_string())).copied();
+                    Some(keys(prev, size).await?)
+                }
+                None => None,
+            };
+            let (inserts, deletes) =
+                tokio::task::spawn_blocking(move || diff_record_keys(latest, previous))
+                    .await
+                    .map_err(|e| {
+                        crate::error::CoreError::Write(format!("record key diff task failed: {e}"))
+                    })?;
+            Ok::<_, crate::error::CoreError>((group, inserts, deletes))
+        })
+        .collect();
+    let diffs: Vec<(usize, Vec<String>, Vec<String>)> = futures::stream::iter(reads)
+        .buffer_unordered(parallelism)
+        .try_collect()
+        .await?;
+    let millis = instant_millis(&table.hudi_configs, instant);
+    let groups: Vec<(String, String)> = changed
+        .iter()
+        .map(|stat| {
+            (
+                stat.partition_path.clone().unwrap_or_default(),
+                stat.file_id.clone().unwrap_or_default(),
+            )
+        })
+        .collect();
+    let instant = instant.to_string();
+    tokio::task::spawn_blocking(move || reduce_record_keys(&instant, millis, &groups, diffs))
+        .await
+        .map_err(|e| {
+            crate::error::CoreError::Write(format!("record key reduce task failed: {e}"))
+        })?
+}
+
+/// The keys only `latest` holds and the keys only `previous` holds, each
+/// once, as Java reads a base file's keys into a set; with no previous base
+/// file, every key is an insert.
+fn diff_record_keys(
+    mut latest: Vec<String>,
+    previous: Option<Vec<String>>,
+) -> (Vec<String>, Vec<String>) {
+    latest.sort_unstable();
+    latest.dedup();
+    let Some(mut previous) = previous else {
+        return (latest, Vec::new());
+    };
+    previous.sort_unstable();
+    previous.dedup();
+    let (mut inserts, mut deletes) = (Vec::new(), Vec::new());
+    let mut previous = previous.into_iter().peekable();
+    for key in latest {
+        while let Some(old) = previous.next_if(|old| *old < key) {
+            deletes.push(old);
+        }
+        if previous.next_if(|old| *old == key).is_none() {
+            inserts.push(key);
+        }
+    }
+    deletes.extend(previous);
+    (inserts, deletes)
+}
+
+/// [`record_index_updates_from_base_files`]'s reduce over each file group's
+/// inserts and deletes, holding every key once.
+fn reduce_record_keys(
+    instant: &str,
+    millis: i64,
+    groups: &[(String, String)],
+    diffs: Vec<(usize, Vec<String>, Vec<String>)>,
+) -> Result<(Vec<RecordIndexInserts>, Vec<RecordIndexEntry>)> {
+    let mut inserted: Vec<(String, usize)> = Vec::new();
+    let mut deleted: Vec<(String, usize)> = Vec::new();
+    for (group, inserts, deletes) in diffs {
+        inserted.extend(inserts.into_iter().map(|key| (key, group)));
+        deleted.extend(deletes.into_iter().map(|key| (key, group)));
+    }
+    inserted.sort_unstable();
+    if let Some(pair) = inserted.windows(2).find(|pair| pair[0].0 == pair[1].0) {
+        let (first, second) = (&groups[pair[0].1], &groups[pair[1].1]);
+        return Err(crate::error::CoreError::Write(format!(
+            "cannot commit {instant}: record key '{}' is inserted into two file groups, \
+             '{}' in partition '{}' and '{}' in partition '{}'",
+            pair[0].0, first.1, first.0, second.1, second.0
+        )));
+    }
+    deleted.sort_unstable();
+    deleted.dedup_by(|a, b| a.0 == b.0);
+    let deletes = deleted
+        .into_iter()
+        .filter(|(key, _)| {
+            inserted
+                .binary_search_by(|(inserted, _)| inserted.as_str().cmp(key))
+                .is_err()
+        })
+        .map(|(key, group)| RecordIndexEntry {
+            record_key: key,
+            partition_path: groups[group].0.clone(),
+            file_id: String::new(),
+            instant_time_millis: millis,
+            is_deleted: true,
+        })
+        .collect();
+    let mut by_group: Vec<Vec<String>> = vec![Vec::new(); groups.len()];
+    for (key, group) in inserted {
+        by_group[group].push(key);
+    }
+    let inserts = groups
+        .iter()
+        .zip(by_group)
+        .filter(|(_, keys)| !keys.is_empty())
+        .map(|((partition, file_id), record_keys)| RecordIndexInserts {
+            partition_path: partition.clone(),
+            file_id: file_id.clone(),
+            instant_time_millis: millis,
+            record_keys,
+        })
+        .collect();
+    Ok((inserts, deletes))
+}
+
+/// Column stats updates for the base files `files` name, each with the
+/// ranges its write status carries or else read from its footer: Java
+/// `ColumnStatsIndexer#translateWriteStatToColumnStats`. Ranges that leave
+/// out a column the table indexes in `schema` count as none.
+pub(crate) async fn column_stats_updates_from_base_files<'a>(
+    table: &Table,
+    files: impl IntoIterator<Item = (&'a HoodieWriteStat, Option<&'a [ColumnRangeStats]>)>,
+    schema: &Schema,
+) -> Result<Vec<StatsFileUpdate>> {
+    use futures::{StreamExt, TryStreamExt};
+    if !table.is_metadata_table_enabled() || !is_column_stats_enabled(table) {
+        return Ok(Vec::new());
+    }
+    let full_schema = crate::write::append::schema_with_meta_fields(schema);
+    let definitions = table.index_definitions_for_write().await?;
+    let (_, indexed) = indexed_columns_for_write(table, definitions.as_ref(), &full_schema)?;
+    let indexed = &indexed;
+    let reader = crate::file_group::base_file::parquet::ParquetBaseFileReader::new(
+        table.file_system_view.storage.clone(),
+    );
+    let reader = &reader;
+    let reads: Vec<_> = files
+        .into_iter()
+        .map(|(stat, ranges)| async move {
+            let path = stat.path.as_deref().unwrap_or_default();
+            // A known range of a column with values needs both bounds; one
+            // without them would publish the file as all nulls.
+            let ranges = ranges.filter(|ranges| {
+                indexed.iter().all(|column| {
+                    ranges.iter().any(|range| {
+                        range.column_name == *column
+                            && !(range.range_known
+                                && range.value_count > range.null_count
+                                && (range.min_value.is_none() || range.max_value.is_none()))
+                    })
+                })
+            });
+            let ranges = match ranges {
+                Some(ranges) => ranges.to_vec(),
+                None => {
+                    let size = stat
+                        .file_size_in_bytes
+                        .and_then(|size| u64::try_from(size).ok());
+                    let (footer, _) = reader.fetch_metadata(path, size).await?;
+                    let file_metadata = footer.file_metadata();
+                    let schema = parquet::arrow::parquet_to_arrow_schema(
+                        file_metadata.schema_descr(),
+                        file_metadata.key_value_metadata(),
+                    )?;
+                    crate::metadata::table::column_stats::column_ranges_from_parquet_metadata(
+                        &footer, &schema,
+                    )
+                }
+            };
+            let file_name = path.rsplit_once('/').map_or(path, |(_, name)| name);
+            Ok::<_, crate::error::CoreError>(StatsFileUpdate {
+                partition_path: stat.partition_path.clone().unwrap_or_default(),
+                file_name: file_name.to_string(),
+                ranges,
+            })
+        })
+        .collect();
+    futures::stream::iter(reads)
+        .buffered(crate::write::write_task_parallelism(table))
+        .try_collect()
+        .await
+}
+
+/// The stats index version and the columns `column_stats` and
+/// `partition_stats` index in `full_schema`, a schema with the meta fields,
+/// given the table's index `definitions`.
+fn indexed_columns_for_write(
+    table: &Table,
+    definitions: Option<&(String, Option<bytes::Bytes>)>,
+    full_schema: &Schema,
+) -> Result<(StatsIndexVersion, Vec<String>)> {
+    let parsed_definitions: Option<serde_json::Value> = definitions
+        .and_then(|(_, existing)| existing.as_deref())
+        .filter(|bytes| !bytes.is_empty())
+        .map(serde_json::from_slice)
+        .transpose()
+        .map_err(|e| {
+            crate::error::CoreError::MetadataTable(format!("invalid index definitions: {e}"))
+        })?;
+    let stats_version = stats_index_version(table, parsed_definitions.as_ref())?;
+    Ok((
+        stats_version,
+        table_columns_to_index(table, full_schema, stats_version),
+    ))
+}
+
 /// Update MDT `column_stats` and `partition_stats` for written files.
 ///
 /// Partition stats follow Java `convertMetadataToPartitionStatRecords`: for each
@@ -1201,6 +1620,7 @@ pub async fn update_column_stats_partitions(
     updates: &[StatsFileUpdate],
     schema: &Schema,
     replaced_files: &[String],
+    tight_partition_stats: bool,
     codec: CompressionCodec,
 ) -> Result<(
     HashMap<String, Vec<HoodieWriteStat>>,
@@ -1226,17 +1646,8 @@ pub async fn update_column_stats_partitions(
         }
     });
     let index_definitions = index_definitions?;
-    let parsed_definitions: Option<serde_json::Value> = index_definitions
-        .as_ref()
-        .and_then(|(_, existing)| existing.as_deref())
-        .filter(|bytes| !bytes.is_empty())
-        .map(serde_json::from_slice)
-        .transpose()
-        .map_err(|e| {
-            crate::error::CoreError::MetadataTable(format!("invalid index definitions: {e}"))
-        })?;
-    let stats_version = stats_index_version(table, parsed_definitions.as_ref())?;
-    let indexed_columns = table_columns_to_index(table, &full_schema, stats_version);
+    let (stats_version, indexed_columns) =
+        indexed_columns_for_write(table, index_definitions.as_ref(), &full_schema)?;
     let index_definitions_update = column_stats_index_definition_update(
         index_definitions.as_ref(),
         &indexed_columns,
@@ -1299,6 +1710,7 @@ pub async fn update_column_stats_partitions(
             &full_schema,
             &indexed_columns,
             replaced_files,
+            tight_partition_stats,
         )
         .await?;
         if partition_records.is_empty() {
@@ -1358,6 +1770,7 @@ async fn compute_partition_stats_records(
     schema: &Schema,
     indexed_columns: &[String],
     replaced_files: &[String],
+    tight: bool,
 ) -> Result<Vec<(String, ColumnStatsMetadata)>> {
     let touched: std::collections::BTreeSet<String> =
         updates.iter().map(|u| u.partition_path.clone()).collect();
@@ -1495,7 +1908,7 @@ async fn compute_partition_stats_records(
             range.min_value = coerce(range.min_value.take(), &range.column_name)?;
             range.max_value = coerce(range.max_value.take(), &range.column_name)?;
         }
-        for payload in aggregate_partition_stats(&partition, &file_ranges, true)? {
+        for payload in aggregate_partition_stats(&partition, &file_ranges, tight)? {
             let key = partition_stats_index_key(&partition, &payload.column_name);
             out.push((key, payload));
         }
@@ -1629,22 +2042,29 @@ pub(crate) async fn list_mdt_partition(
     }
 }
 
-/// MDT instants a base HFile may be admitted on: completed on the active MDT
+/// Instants a base file may be admitted on: completed on the active
 /// timeline, or below its earliest instant, which archival only moves past
 /// completed ones.
-struct CommittedMdtInstants {
-    completed: std::collections::HashSet<String>,
+pub(crate) struct CommittedInstants {
+    /// Completed instants, each with its completion time when the timeline
+    /// records one.
+    completed: HashMap<String, Option<String>>,
     earliest_active: Option<String>,
 }
 
-impl CommittedMdtInstants {
+impl CommittedInstants {
     /// From the metadata table's loaded timeline, which holds both halves.
     fn from_timeline(mdt_timeline: &crate::timeline::Timeline) -> Self {
         Self {
             completed: mdt_timeline
                 .completed_commits
                 .iter()
-                .map(|instant| instant.timestamp.clone())
+                .map(|instant| {
+                    (
+                        instant.requested_time.clone(),
+                        instant.completion_time.clone(),
+                    )
+                })
                 .collect(),
             earliest_active: mdt_timeline.earliest_active_instant.clone(),
         }
@@ -1652,44 +2072,59 @@ impl CommittedMdtInstants {
 
     /// By listing the MDT timeline, for a caller without a metadata table handle.
     async fn list(storage: &Storage) -> Result<Self> {
-        use std::str::FromStr;
         let mdt_timeline_dir = format!("{METADATA_BASE}/.hoodie/timeline");
-        let mut completed: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut earliest_active: Option<String> = None;
         match storage.list_files(Some(&mdt_timeline_dir)).await {
-            Ok(files) => {
-                for file in files {
-                    let name = file.name;
-                    if let Ok(instant) = Instant::from_str(&name)
-                        && crate::timeline::DEFAULT_LOADING_ACTIONS.contains(&instant.action)
-                        && earliest_active
-                            .as_ref()
-                            .is_none_or(|earliest| instant.timestamp < *earliest)
-                    {
-                        earliest_active = Some(instant.timestamp);
-                    }
-                    if !name.chars().next().is_some_and(|c| c.is_ascii_digit())
-                        || name.ends_with(".requested")
-                        || name.ends_with(".inflight")
-                    {
-                        continue;
-                    }
-                    completed.insert(name.chars().take_while(char::is_ascii_digit).collect());
-                }
-            }
+            Ok(files) => Ok(Self::from_files(&files)),
             Err(crate::storage::error::StorageError::ObjectStoreError(
                 object_store::Error::NotFound { .. },
-            )) => {}
-            Err(error) => return Err(error.into()),
+            )) => Ok(Self::from_files(&[])),
+            Err(error) => Err(error.into()),
         }
-        Ok(Self {
-            completed,
-            earliest_active,
-        })
     }
 
-    fn is_committed(&self, timestamp: &str) -> bool {
-        self.completed.contains(timestamp)
+    /// From one listing of a timeline directory.
+    pub(crate) fn from_files(files: &[crate::storage::file_metadata::FileMetadata]) -> Self {
+        use std::str::FromStr;
+        let mut completed: HashMap<String, Option<String>> = HashMap::new();
+        let mut earliest_active: Option<String> = None;
+        for file in files {
+            let name = &file.name;
+            if let Ok(instant) = Instant::from_str(name)
+                && crate::timeline::DEFAULT_LOADING_ACTIONS.contains(&instant.action)
+                && earliest_active
+                    .as_ref()
+                    .is_none_or(|earliest| instant.requested_time < *earliest)
+            {
+                earliest_active = Some(instant.requested_time);
+            }
+            if !name.chars().next().is_some_and(|c| c.is_ascii_digit())
+                || name.ends_with(".requested")
+                || name.ends_with(".inflight")
+            {
+                continue;
+            }
+            // `{requested}.{action}`, or `{requested}_{completion}.{action}`
+            // from timeline layout 2.
+            let times = name.split('.').next().unwrap_or_default();
+            let (requested, completion) = match times.split_once('_') {
+                Some((requested, completion)) => (requested, Some(completion.to_string())),
+                None => (times, None),
+            };
+            completed.insert(requested.to_string(), completion);
+        }
+        Self {
+            completed,
+            earliest_active,
+        }
+    }
+
+    /// When `timestamp` completed, or `None` when the timeline does not say.
+    fn completion_time(&self, timestamp: &str) -> Option<&str> {
+        self.completed.get(timestamp)?.as_deref()
+    }
+
+    pub(crate) fn is_committed(&self, timestamp: &str) -> bool {
+        self.completed.contains_key(timestamp)
             || self
                 .earliest_active
                 .as_deref()
@@ -1722,8 +2157,8 @@ async fn mdt_partition_latest_slices_fenced(
     // callers: on the read path with the plan's snapshot valid-instant set, on
     // the write path via valid_metadata_instants.
     let committed = match mdt_timeline {
-        Some(mdt_timeline) => CommittedMdtInstants::from_timeline(mdt_timeline),
-        None => CommittedMdtInstants::list(storage).await?,
+        Some(mdt_timeline) => CommittedInstants::from_timeline(mdt_timeline),
+        None => CommittedInstants::list(storage).await?,
     };
 
     // Two passes: log-to-slice association requires the base files to be in
@@ -1734,7 +2169,7 @@ async fn mdt_partition_latest_slices_fenced(
         let name = file.name;
         if name.ends_with(".hfile") && !name.starts_with('.') {
             let base = crate::file_group::base_file::BaseFile::from_str(&name)?;
-            if !committed.is_committed(&base.commit_timestamp) {
+            if !committed.is_committed(&base.commit_time) {
                 continue;
             }
             bases.push(base);
@@ -1743,10 +2178,18 @@ async fn mdt_partition_latest_slices_fenced(
             && crate::file_group::log_file::LogFile::is_log_file_name(&name)
         {
             let mut log = crate::file_group::log_file::LogFile::from_str(&name)?;
-            // MDT logs are named by their deltacommit instant; using it as the
-            // completion time gives v8 completion-based slice attachment (and
-            // correctly excludes pre-compaction logs from a newer base slice).
-            log.completion_timestamp = Some(log.timestamp.clone());
+            // A log belongs to the slice of the last base file compacted before
+            // its deltacommit *completed*. Its request time cannot stand in for
+            // that: Java compacts the metadata table inside a data commit, so
+            // the compaction sorts above that commit's instant without holding
+            // its changes. One the timeline has no completion time for has been
+            // archived, below every active compaction, or is not committed.
+            log.completion_time = Some(
+                committed
+                    .completion_time(&log.delta_commit_time)
+                    .unwrap_or(&log.delta_commit_time)
+                    .to_string(),
+            );
             logs.push(log);
         }
     }
@@ -2156,12 +2599,13 @@ pub(crate) async fn write_metadata_commit(
     storage: &Storage,
     instant: &str,
     partition_to_write_stats: HashMap<String, Vec<HoodieWriteStat>>,
+    timezone: &str,
 ) -> Result<()> {
     if partition_to_write_stats.values().all(|s| s.is_empty()) {
         return Ok(());
     }
     fence_metadata_commit(storage, instant).await?;
-    complete_metadata_commit(storage, instant, partition_to_write_stats).await
+    complete_metadata_commit(storage, instant, partition_to_write_stats, timezone).await
 }
 
 /// Whether a write fences its metadata delta commit with its data instant,
@@ -2187,6 +2631,24 @@ pub(crate) async fn fence_metadata_commit(storage: &Storage, instant: &str) -> R
     .await
 }
 
+/// Whether the MDT timeline holds a file of `instant`'s deltacommit, in any
+/// state.
+pub(crate) async fn has_metadata_commit(storage: &Storage, instant: &str) -> Result<bool> {
+    match storage
+        .list_files(Some(&format!("{METADATA_BASE}/.hoodie/timeline")))
+        .await
+    {
+        Ok(files) => Ok(files.iter().any(|file| {
+            file.name.starts_with(&format!("{instant}_"))
+                || file.name.starts_with(&format!("{instant}."))
+        })),
+        Err(crate::storage::error::StorageError::ObjectStoreError(
+            object_store::Error::NotFound { .. },
+        )) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// Delete the fencing files [`fence_metadata_commit`] stored for an instant
 /// that completes nothing, the inflight file first.
 pub(crate) async fn abort_metadata_commit(storage: &Storage, instant: &str) -> Result<()> {
@@ -2201,10 +2663,12 @@ pub(crate) async fn abort_metadata_commit(storage: &Storage, instant: &str) -> R
 
 /// The second half of [`write_metadata_commit`]: the completed MDT
 /// deltacommit of an instant [`fence_metadata_commit`] fenced.
+/// `timezone` is the data table's timeline timezone, which its metadata table's instants share.
 pub(crate) async fn complete_metadata_commit(
     storage: &Storage,
     instant: &str,
     partition_to_write_stats: HashMap<String, Vec<HoodieWriteStat>>,
+    timezone: &str,
 ) -> Result<()> {
     let timeline = format!("{METADATA_BASE}/.hoodie/timeline");
     let metadata = HoodieCommitMetadata {
@@ -2217,7 +2681,7 @@ pub(crate) async fn complete_metadata_commit(
     };
     // Completion time is minted at completion, after the requested time (Java
     // generates it through the same monotonic skew-adjusting time generator).
-    let completion = crate::write::append::generate_instant_time().await;
+    let completion = crate::write::append::generate_instant_time(timezone).await;
     let completed_path = format!("{timeline}/{instant}_{completion}.deltacommit");
     storage
         .put_file_if_absent(&completed_path, metadata.to_avro_bytes()?)
@@ -2242,15 +2706,12 @@ pub(crate) fn instant_to_epoch_millis_in(instant: &str, timezone: &str) -> i64 {
         })
 }
 
-/// The zone the table's instants are minted in: `hoodie.table.timeline.timezone`,
-/// or LOCAL when the table does not set it, as Java's `HoodieTableConfig`
-/// defaults it (Spark does not persist the property).
+/// The zone the table's instants are minted in: `hoodie.table.timeline.timezone`, LOCAL when
+/// unset.
 pub(crate) fn timeline_timezone(hudi_configs: &crate::config::HudiConfigs) -> String {
-    use crate::config::table::{HudiTableConfig::TimelineTimezone, TimelineTimezoneValue};
-    if !hudi_configs.contains(TimelineTimezone) {
-        return TimelineTimezoneValue::Local.as_ref().to_string();
-    }
-    hudi_configs.get_or_default(TimelineTimezone).into()
+    hudi_configs
+        .get_or_default(crate::config::table::HudiTableConfig::TimelineTimezone)
+        .into()
 }
 
 /// Epoch millis of `instant` in the zone the table mints instants in.
@@ -3043,7 +3504,7 @@ mod tests {
         // Compact the record index the way a Spark MDT compaction does: every
         // shard gets a committed base holding its entries, so the delete below
         // is the only live log in the partition.
-        let compaction_instant = crate::write::append::generate_instant_time().await;
+        let compaction_instant = crate::write::append::generate_instant_time("local").await;
         let mdt = dir.path().join(METADATA_BASE);
         let schema_json = record_index_metadata_avro_schema_json()
             .unwrap()
@@ -3500,5 +3961,43 @@ mod tests {
             .map(|tasks| tasks.into_iter().flatten().collect())
             .collect();
         assert_eq!(by_shard, expected);
+    }
+
+    /// A failed put of one empty base file is reported only once the others
+    /// have ended, so none lands after `create` has removed the partial table.
+    #[tokio::test]
+    async fn test_bootstrap_awaits_every_base_file_put_before_a_failure() {
+        use crate::storage::fault::{FaultyPutStore, PutFault};
+        use crate::storage::recording::{RequestKind, record_all_storage_requests};
+        // The failed put ends at once and the others only after the delay.
+        let recording = record_all_storage_requests(std::time::Duration::from_millis(10));
+        let dir = tempfile::tempdir().unwrap();
+        let url = url::Url::from_directory_path(dir.path()).unwrap();
+        let storage = Storage::new_with_base_url(url.clone()).unwrap();
+        let failing = record_index_file_id(0);
+        let faulty = FaultyPutStore::new_for_any_put(
+            storage.object_store.clone(),
+            PutFault::NotLanded,
+            move |path| path.as_ref().contains(&failing),
+        );
+        let storage = Storage::new_with_object_store(url, faulty, storage.hudi_configs.clone());
+
+        let result = bootstrap_empty_hfile_partition(
+            &storage,
+            &bootstrap_instant(0),
+            MetadataPartitionType::RecordIndex.partition_name(),
+            DEFAULT_RLI_NUM_FILE_GROUPS,
+            &record_index_file_id,
+            record_index_metadata_avro_schema_json().unwrap(),
+            DEFAULT_METADATA_HFILE_CODEC,
+            "UTC",
+        )
+        .await;
+
+        assert!(result.is_err());
+        assert_eq!(
+            recording.log.matching(RequestKind::Put, ".hfile").len(),
+            DEFAULT_RLI_NUM_FILE_GROUPS - 1
+        );
     }
 }

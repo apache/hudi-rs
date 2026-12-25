@@ -20,6 +20,7 @@ pub mod builder;
 pub mod completion_time;
 pub mod instant;
 pub mod loader;
+pub(crate) mod log_placement;
 pub mod lsm_tree;
 pub(crate) mod selector;
 pub(crate) mod util;
@@ -44,6 +45,7 @@ use crate::storage::Storage;
 use crate::timeline::builder::TimelineBuilder;
 use crate::timeline::instant::{Action, State};
 use crate::timeline::loader::{PrelistedTimeline, TimelineLoader};
+use crate::timeline::log_placement::{LogPlacementCache, LogPlacementReader};
 use crate::timeline::selector::TimelineSelector;
 use crate::timeline::view::TimelineView;
 use arrow_schema::{Schema, SchemaRef};
@@ -92,6 +94,12 @@ pub struct Timeline {
     /// `BaseHoodieLogRecordReader` builds from `getCommitsTimeline()`, and a
     /// pending compaction is not on that timeline.
     pub(crate) pending_compactions: HashSet<String>,
+    /// Request timestamps of the compactions completed on the active timeline,
+    /// whose plans say which log files each compacted.
+    completed_compactions: Arc<HashSet<String>>,
+    /// What placing log files of archived delta commits has read; kept across
+    /// reloads, since none of it changes once written.
+    log_placement_cache: Arc<LogPlacementCache>,
     /// The listing [`Self::completed_commits`] came from, as the metadata
     /// table's valid-instant set needs it: pending instants of every action,
     /// completed rollbacks and restores, and the latest instant time listed.
@@ -108,6 +116,10 @@ pub(crate) struct ListedInstants {
     /// [`Timeline::pending_instants`], which covers only
     /// [`DEFAULT_LOADING_ACTIONS`].
     pub pending: HashSet<String>,
+    /// Request times of [`Self::pending`] instants of the actions that write
+    /// metadata table index records: commits, delta commits, replace commits,
+    /// compactions, clusterings and log compactions.
+    pub pending_writes: HashSet<String>,
     /// Completed rollback and restore instants.
     pub rollbacks_and_restores: Vec<Instant>,
     /// The greatest requested or completion time listed, across every action.
@@ -182,6 +194,8 @@ impl Timeline {
             pending_instants: HashSet::new(),
             listed: Arc::default(),
             pending_compactions: HashSet::new(),
+            completed_compactions: Arc::default(),
+            log_placement_cache: Arc::default(),
         }
     }
 
@@ -227,8 +241,10 @@ impl Timeline {
             None,
         )?;
         let admitted = TimelineLoader::instants_from_files(&files, selector, false);
+        let pending = TimelineLoader::pending_instant_times(&files);
         self.listed = Arc::new(ListedInstants {
-            pending: TimelineLoader::pending_instant_times(&files),
+            pending_writes: TimelineLoader::pending_write_instant_times(&files, &pending),
+            pending,
             rollbacks_and_restores: TimelineLoader::instants_from_files(
                 &files,
                 &rollbacks_and_restores,
@@ -259,7 +275,7 @@ impl Timeline {
             .partition(|instant| instant.action == Action::Compaction);
         self.earliest_active_instant = all_active
             .iter()
-            .map(|instant| instant.timestamp.clone())
+            .map(|instant| instant.requested_time.clone())
             .min();
         let (completed, pending): (Vec<Instant>, Vec<Instant>) = all_active
             .into_iter()
@@ -271,21 +287,46 @@ impl Timeline {
         // rejects the whole timeline.
         let completed_times: HashSet<String> = completed
             .iter()
-            .map(|instant| instant.timestamp.clone())
+            .map(|instant| instant.requested_time.clone())
             .collect();
         self.pending_instants = pending
             .into_iter()
-            .map(|instant| instant.timestamp)
+            .map(|instant| instant.requested_time)
             .filter(|timestamp| !completed_times.contains(timestamp))
             .collect();
         // A completed compaction is listed as a `commit` and also keeps its
         // `compaction` requested and inflight files.
-        self.pending_compactions = compactions
-            .into_iter()
-            .map(|instant| instant.timestamp)
-            .filter(|timestamp| !completed_times.contains(timestamp))
-            .collect();
+        let (completed_compactions, pending_compactions): (HashSet<String>, HashSet<String>) =
+            compactions
+                .into_iter()
+                .map(|instant| instant.requested_time)
+                .partition(|timestamp| completed_times.contains(timestamp));
+        self.pending_compactions = pending_compactions;
+        self.log_placement_cache
+            .retain_plans(&completed_compactions);
+        self.completed_compactions = Arc::new(completed_compactions);
         self.completed_commits = completed;
+    }
+
+    /// Whether instants have been archived out of the active timeline, so the
+    /// completed commits it holds do not start at the table's first.
+    pub(crate) async fn has_archived_instants(&self) -> Result<bool> {
+        self.active_loader.has_archived_instants().await
+    }
+
+    /// Whether this timeline is on layout 2, which records completion times.
+    pub(crate) fn is_layout_two(&self) -> bool {
+        self.active_loader.is_layout_two()
+    }
+
+    /// The earliest requested time of an active commit or compaction that has
+    /// not completed.
+    pub(crate) fn earliest_pending_instant(&self) -> Option<&str> {
+        self.pending_instants
+            .iter()
+            .chain(&self.pending_compactions)
+            .map(String::as_str)
+            .min()
     }
 
     /// The inputs the log-block scan needs to tell a committed instant from one
@@ -301,7 +342,7 @@ impl Timeline {
             completed_instants: self
                 .completed_commits
                 .iter()
-                .map(|instant| instant.timestamp.clone())
+                .map(|instant| instant.requested_time.clone())
                 .collect(),
             inflight_instants: self.pending_instants.clone(),
             archived_boundary: self.earliest_active_instant.clone(),
@@ -479,7 +520,8 @@ impl Timeline {
                 .ok_or_else(|| {
                     CoreError::CommitMetadata("Failed to get operation type".to_string())
                 })?;
-            if op_type == "cluster" {
+            // Java writes the `WriteOperationType` enum name, not its lower-case value.
+            if op_type == "CLUSTER" {
                 clustering_instants.push(instant);
             }
         }
@@ -544,40 +586,70 @@ impl Timeline {
         }
     }
 
-    pub(crate) fn get_latest_commit_timestamp_as_option(&self) -> Option<&str> {
+    pub(crate) fn get_latest_commit_time_as_option(&self) -> Option<&str> {
         self.completed_commits
             .iter()
             .next_back()
-            .map(|instant| instant.timestamp.as_str())
+            .map(|instant| instant.requested_time.as_str())
     }
 
-    /// The greatest completion timestamp across completed commits — "everything
+    /// The greatest completion time across completed commits — "everything
     /// committed so far", expressed the way an incremental window is bounded.
     ///
     /// Not the completion time of the latest-*requested* commit: completion order
     /// need not follow requested order, so the maximum has to be taken over the
-    /// completion timestamps themselves. Falls back to the latest requested time
+    /// completion times themselves. Falls back to the latest requested time
     /// on timeline layout v1, which records no completion times.
-    pub(crate) fn get_latest_completion_timestamp_as_option(&self) -> Option<&str> {
+    pub(crate) fn get_latest_completion_time_as_option(&self) -> Option<&str> {
         self.completed_commits
             .iter()
-            .filter_map(|instant| instant.completion_timestamp.as_deref())
+            .filter_map(|instant| instant.completion_time.as_deref())
             .max()
-            .or_else(|| self.get_latest_commit_timestamp_as_option())
+            .or_else(|| self.get_latest_commit_time_as_option())
     }
 
-    /// Get the latest commit timestamp from the [Timeline].
+    /// Get the requested time of the latest completed commit on the [Timeline].
     ///
-    /// Only completed commits are considered.
+    /// Only completed commits are considered, and the latest is the one with the
+    /// greatest requested time. On table version 8 and above, commits can complete
+    /// out of requested order, so this can differ from the latest completion time.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::TimelineNoCommit`] if the timeline has no completed commit.
+    pub fn get_latest_commit_time(&self) -> Result<String> {
+        self.get_latest_commit_time_as_option()
+            .map_or_else(|| Err(CoreError::TimelineNoCommit), |t| Ok(t.to_string()))
+    }
+
+    /// Get the requested time of the latest completed commit on the [Timeline].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::TimelineNoCommit`] if the timeline has no completed commit.
+    #[deprecated(since = "0.8.0", note = "use `get_latest_commit_time` instead")]
     pub fn get_latest_commit_timestamp(&self) -> Result<String> {
-        self.get_latest_commit_timestamp_as_option()
+        self.get_latest_commit_time()
+    }
+
+    /// Get the greatest completion time across the completed commits of the [Timeline].
+    ///
+    /// Used as the exclusive start of an incremental read, it admits only commits that
+    /// complete later. On timeline layout v1, which records no completion times, returns
+    /// the latest requested time, which is what incremental reads bound there.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::TimelineNoCommit`] when the timeline has no completed commit.
+    pub fn get_latest_completion_time(&self) -> Result<String> {
+        self.get_latest_completion_time_as_option()
             .map_or_else(|| Err(CoreError::TimelineNoCommit), |t| Ok(t.to_string()))
     }
 
     /// Create a [TimelineView] as of the given timestamp.
     pub async fn create_view_as_of(&self, timestamp: &str) -> Result<TimelineView> {
         let excludes = self.get_replaced_file_groups_as_of(timestamp).await?;
-        Ok(TimelineView::new_with_archival_boundary(
+        let view = TimelineView::new_with_archival_boundary(
             timestamp.to_string(),
             None,
             &self.completed_commits,
@@ -585,7 +657,18 @@ impl Timeline {
             &self.hudi_configs,
             self.earliest_active_instant.clone(),
         )
-        .with_pending_compactions(self.pending_compactions.clone()))
+        .with_pending_compactions(self.pending_compactions.clone());
+        // Timeline layout 1 records no completion times, archived or active.
+        if !self.active_loader.is_layout_two_active() {
+            return Ok(view);
+        }
+        Ok(view.with_log_placement(LogPlacementReader::new(
+            self.storage.clone(),
+            self.active_loader.clone(),
+            lsm_tree::history_dir(&self.hudi_configs),
+            self.completed_compactions.clone(),
+            self.log_placement_cache.clone(),
+        )))
     }
 
     /// Refuse a time-travel timestamp the latest completed clean may have
@@ -597,9 +680,18 @@ impl Timeline {
     /// cleaned instant skips every file group the clean emptied and returns the
     /// rest as if it were the whole table.
     ///
+    /// A read as of a version passes `left_out`, the earliest commit it leaves
+    /// out, and is held to more under such a clean: it is refused when that
+    /// commit was requested before the clean, which kept only the newest file
+    /// versions it saw and so may have removed the ones the read needs.
+    ///
     /// The clean comes from the listing the handle opened on, so the check and
     /// the plan it guards see the same timeline.
-    pub(crate) async fn validate_timestamp_as_of(&self, timestamp: &str) -> Result<()> {
+    pub(crate) async fn validate_timestamp_as_of(
+        &self,
+        timestamp: &str,
+        left_out: Option<&str>,
+    ) -> Result<()> {
         let Some(clean) = &self.listed.latest_clean else {
             return Ok(());
         };
@@ -614,7 +706,7 @@ impl Timeline {
                     .map_err(|e| {
                         CoreError::Timeline(format!(
                             "Failed to read clean instant {}: {e}",
-                            clean.timestamp
+                            clean.requested_time
                         ))
                     })
             })
@@ -625,16 +717,25 @@ impl Timeline {
                  '{retained}', the earliest commit retained by clean {}. Please ensure \
                  sufficient commits are retained with the cleaner for a time travel query \
                  to work.",
-                clean.timestamp
+                clean.requested_time
             ))),
             Some(_) => Ok(()),
+            None if left_out.is_some_and(|commit| commit < clean.requested_time.as_str()) => {
+                Err(CoreError::InvalidValue(format!(
+                    "Cleaner may have cleaned up the file versions of interest: clean {} \
+                     records no earliest commit to retain, and the read leaves out commit \
+                     '{}', which was requested before it.",
+                    clean.requested_time,
+                    left_out.unwrap_or_default()
+                )))
+            }
             None => match self.completed_commits.first() {
-                Some(first) if timestamp < first.timestamp.as_str() => {
+                Some(first) if timestamp < first.requested_time.as_str() => {
                     Err(CoreError::InvalidValue(format!(
                         "Please ensure sufficient commits are retained (uncleaned and \
                          un-archived) for a time travel query to work: '{timestamp}' is \
                          earlier than the first active commit '{}'.",
-                        first.timestamp
+                        first.requested_time
                     )))
                 }
                 _ => Ok(()),
@@ -759,17 +860,43 @@ impl Timeline {
     /// the log-block gate and the metadata table's valid instants must keep
     /// reading the untruncated timeline.
     pub(crate) fn as_of_completion_time(&self, completion_time: &str) -> Result<Self> {
-        Ok(Self {
+        Ok(self.with_completed_commits(
+            self.get_completed_commits_in_range(None, Some(completion_time))?,
+        ))
+    }
+
+    /// This timeline with only `completed_commits`, a subset of its own, counted
+    /// as completed; see [`Self::as_of_completion_time`] for what stays the
+    /// handle's.
+    pub(crate) fn with_completed_commits(&self, completed_commits: Vec<Instant>) -> Self {
+        Self {
             hudi_configs: self.hudi_configs.clone(),
             storage: self.storage.clone(),
             active_loader: self.active_loader.clone(),
             archived_loader: self.archived_loader.clone(),
-            completed_commits: self.get_completed_commits_in_range(None, Some(completion_time))?,
+            completed_commits,
             earliest_active_instant: self.earliest_active_instant.clone(),
             pending_instants: self.pending_instants.clone(),
             pending_compactions: self.pending_compactions.clone(),
+            completed_compactions: self.completed_compactions.clone(),
+            log_placement_cache: self.log_placement_cache.clone(),
             listed: self.listed.clone(),
-        })
+        }
+    }
+
+    /// The requested time of the earliest commit this timeline holds completed
+    /// that `narrowed`, a timeline derived from it, does not.
+    pub(crate) fn earliest_commit_left_out_of(&self, narrowed: &Self) -> Option<&str> {
+        let kept: HashSet<&str> = narrowed
+            .completed_commits
+            .iter()
+            .map(|commit| commit.requested_time.as_str())
+            .collect();
+        self.completed_commits
+            .iter()
+            .map(|commit| commit.requested_time.as_str())
+            .filter(|timestamp| !kept.contains(timestamp))
+            .min()
     }
 
     pub(crate) async fn get_file_groups_between(
@@ -802,8 +929,8 @@ impl Timeline {
 
         // Build completion time view from selected commits only.
         let completion_time_view = TimelineView::new(
-            commits.last().unwrap().timestamp.clone(),
-            Some(commits.first().unwrap().timestamp.clone()),
+            commits.last().unwrap().requested_time.clone(),
+            Some(commits.first().unwrap().requested_time.clone()),
             &commits,
             HashSet::new(),
             &self.hudi_configs,
@@ -873,11 +1000,54 @@ mod tests {
 
     #[tokio::test]
     async fn test_timeline_v8_with_archived_enabled() {
+        let timeline =
+            create_test_timeline_with_archived_reads(SampleTable::V8Nonpartitioned.url_to_cow())
+                .await;
+
+        // When TimelineArchivedReadEnabled is true, archived loader should be created
+        assert!(timeline.active_loader.is_layout_two_active());
+        assert!(
+            timeline
+                .archived_loader
+                .as_ref()
+                .map(|l| l.is_layout_two_archived())
+                .unwrap_or(false)
+        );
+    }
+
+    /// An empty `hoodie.archivelog.folder` puts Java's archive logs in `.hoodie`
+    /// itself, next to the active timeline's instant files.
+    #[tokio::test]
+    async fn test_v6_archive_folder_at_meta_folder_returns_active_commits_once() {
+        let path = SampleTable::V6Nonpartitioned.path_to_cow_fresh();
+        let props_path = Path::new(&path).join(".hoodie/hoodie.properties");
+        let props = std::fs::read_to_string(&props_path).unwrap();
+        assert!(props.contains("hoodie.archivelog.folder=archived\n"));
+        std::fs::write(
+            &props_path,
+            props.replace(
+                "hoodie.archivelog.folder=archived\n",
+                "hoodie.archivelog.folder=\n",
+            ),
+        )
+        .unwrap();
+
+        let timeline =
+            create_test_timeline_with_archived_reads(Url::from_file_path(&path).unwrap()).await;
+        let selector = TimelineSelector::completed_commits_in_range(
+            timeline.hudi_configs.clone(),
+            Some("20240101000000000"),
+            Some("20250101000000000"),
+        )
+        .unwrap();
+        let instants = timeline.load_instants(&selector, false).await.unwrap();
+        let times: Vec<&str> = instants.iter().map(|i| i.requested_time.as_str()).collect();
+        assert_eq!(times, vec!["20240418173550988", "20240418173551906"]);
+    }
+
+    async fn create_test_timeline_with_archived_reads(base_url: Url) -> Timeline {
         use crate::config::internal::HudiInternalConfig::TimelineArchivedReadEnabled;
 
-        let base_url = SampleTable::V8Nonpartitioned.url_to_cow();
-
-        // Build initial configs with base path and archived read enabled
         let mut options_map = HashMap::new();
         options_map.insert(
             HudiTableConfig::BasePath.as_ref().to_string(),
@@ -904,20 +1074,10 @@ mod tests {
         options_map.extend(table_properties);
         let hudi_configs = Arc::new(HudiConfigs::new(options_map));
 
-        let timeline = TimelineBuilder::new(hudi_configs, storage)
+        TimelineBuilder::new(hudi_configs, storage)
             .build()
             .await
-            .unwrap();
-
-        // When TimelineArchivedReadEnabled is true, archived loader should be created
-        assert!(timeline.active_loader.is_layout_two_active());
-        assert!(
-            timeline
-                .archived_loader
-                .as_ref()
-                .map(|l| l.is_layout_two_archived())
-                .unwrap_or(false)
-        );
+            .unwrap()
     }
 
     async fn create_test_timeline(base_url: Url) -> Timeline {
@@ -958,6 +1118,83 @@ mod tests {
         timeline
     }
 
+    /// Only timeline layout 2 records completion times, so only its views
+    /// read archived ones.
+    #[tokio::test]
+    async fn test_create_view_as_of_places_archived_log_files_only_on_layout_two() {
+        for (table, layout_two) in [
+            (SampleTable::V6Nonpartitioned, false),
+            (SampleTable::V8Nonpartitioned, true),
+        ] {
+            let timeline = create_test_timeline(table.url_to_cow()).await;
+            let latest = timeline.get_latest_commit_time().unwrap();
+            let view = timeline.create_view_as_of(&latest).await.unwrap();
+            assert_eq!(view.places_archived_log_files(), layout_two, "{table:?}");
+        }
+    }
+
+    /// A reload keeps only the compaction plans of compactions still on the
+    /// active timeline.
+    #[tokio::test]
+    async fn test_reload_drops_plans_of_archived_compactions() {
+        use crate::config::table::TableTypeValue;
+        use crate::table::{ReadOptions, Table};
+        use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
+        use arrow_schema::{DataType, Field, Schema as ArrowSchema};
+
+        let batch = |id: &str, v: i64| {
+            let schema = Arc::new(ArrowSchema::new(vec![
+                Field::new("id", DataType::Utf8, false),
+                Field::new("v", DataType::Int64, false),
+            ]));
+            RecordBatch::try_new(
+                schema,
+                vec![
+                    Arc::new(StringArray::from(vec![id])) as ArrayRef,
+                    Arc::new(Int64Array::from(vec![v])),
+                ],
+            )
+            .unwrap()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut table = Table::create(dir.path().to_str().unwrap())
+            .with_table_name("t")
+            .with_table_type(TableTypeValue::MergeOnRead)
+            .with_record_key_fields(["id"])
+            .with_metadata_table_enabled(false)
+            .with_option("hoodie.keep.min.commits", "3")
+            .with_option("hoodie.keep.max.commits", "4")
+            .create()
+            .await
+            .unwrap();
+        table.append([batch("a", 1)]).await.unwrap();
+        table.upsert([batch("a", 2)]).await.unwrap();
+        let compaction = table.compact().await.unwrap().requested_time.unwrap();
+        for v in 3..5 {
+            table.upsert([batch("a", v)]).await.unwrap();
+        }
+        // The first upsert is archived below the compaction, whose plan the
+        // read needs.
+        table.read(&ReadOptions::new()).await.unwrap();
+        assert_eq!(
+            table.timeline.log_placement_cache.plan_instants(),
+            vec![compaction.clone()]
+        );
+
+        for v in 5..7 {
+            table.upsert([batch("a", v)]).await.unwrap();
+        }
+        table.timeline.reload_completed_commits().await.unwrap();
+        assert!(!table.timeline.completed_compactions.contains(&compaction));
+        assert!(
+            table
+                .timeline
+                .log_placement_cache
+                .plan_instants()
+                .is_empty()
+        );
+    }
+
     #[tokio::test]
     async fn timeline_read_latest_schema() {
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
@@ -989,8 +1226,10 @@ mod tests {
         assert_eq!(
             timeline.completed_commits,
             vec![
-                Instant::from_str("20240402123035233.commit").unwrap(),
-                Instant::from_str("20240402144910683.commit").unwrap(),
+                Instant::try_from_file_name_and_timezone("20240402123035233.commit", "local")
+                    .unwrap(),
+                Instant::try_from_file_name_and_timezone("20240402144910683.commit", "local")
+                    .unwrap(),
             ]
         )
     }
@@ -1006,7 +1245,7 @@ mod tests {
         assert!(commits.len() > 1);
         let previous = &commits[commits.len() - 2];
         let narrowed =
-            timeline.as_of_completion_time(previous.completion_timestamp.as_deref().unwrap())?;
+            timeline.as_of_completion_time(previous.completion_time.as_deref().unwrap())?;
         assert_eq!(narrowed.completed_commits.last(), Some(previous));
 
         let expected = timeline
@@ -1237,6 +1476,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_get_completed_clustering_commits_v9() {
+        let base_url = SampleTable::V9TxnsSimpleNometa.url_to_mor_avro();
+        let timeline = create_test_timeline(base_url).await;
+        let clustering = timeline
+            .get_completed_clustering_commits(false)
+            .await
+            .unwrap();
+        let timestamps: Vec<_> = clustering
+            .iter()
+            .map(|i| i.requested_time.as_str())
+            .collect();
+        assert_eq!(timestamps, ["20260307135840454"]);
+
+        // An insert-overwrite replacecommit is not a clustering.
+        let base_url = SampleTable::V9TxnsSimpleOverwrite.url_to_cow();
+        let timeline = create_test_timeline(base_url).await;
+        assert_eq!(
+            timeline
+                .get_completed_replacecommits(false)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            timeline
+                .get_completed_clustering_commits(false)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
     async fn test_get_completed_deltacommits_v9_nonpartitioned_rollback() {
         let base_url = SampleTable::V9NonpartitionedRollback.url_to_mor_avro();
         let timeline = create_test_timeline(base_url).await;
@@ -1288,24 +1561,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_get_latest_commit_timestamp() {
+    async fn test_get_latest_commit_time() {
         let base_url = SampleTable::V8Nonpartitioned.url_to_cow();
         let timeline = create_test_timeline(base_url).await;
 
-        let timestamp = timeline.get_latest_commit_timestamp().unwrap();
+        let timestamp = timeline.get_latest_commit_time().unwrap();
         assert!(!timestamp.is_empty());
         // Should be in timeline timestamp format
         assert!(timestamp.len() >= 14);
     }
 
     #[tokio::test]
-    async fn test_get_latest_commit_timestamp_as_option() {
+    async fn test_get_latest_commit_time_as_option() {
         let base_url = SampleTable::V8Nonpartitioned.url_to_cow();
         let timeline = create_test_timeline(base_url).await;
 
-        let timestamp = timeline.get_latest_commit_timestamp_as_option();
+        let timestamp = timeline.get_latest_commit_time_as_option();
         assert!(timestamp.is_some());
         assert!(!timestamp.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    #[expect(deprecated)]
+    async fn test_get_latest_commit_timestamp_deprecated_alias_returns_latest_commit_time() {
+        let base_url = SampleTable::V8Nonpartitioned.url_to_cow();
+        let timeline = create_test_timeline(base_url).await;
+
+        assert_eq!(
+            timeline.get_latest_commit_timestamp().unwrap(),
+            timeline.get_latest_commit_time().unwrap()
+        );
     }
 
     /// On layout v2 a commit requested before the bound but completed after it
@@ -1336,16 +1621,55 @@ mod tests {
             let mut timeline = create_test_timeline(base_url).await;
             timeline.completed_commits = file_names
                 .iter()
-                .map(|name| Instant::from_str(name).unwrap())
+                .map(|name| Instant::try_from_file_name_and_timezone(name, "local").unwrap())
                 .collect();
 
             let as_of = timeline.as_of_completion_time("20240101000005000").unwrap();
             let requested: Vec<&str> = as_of
                 .completed_commits
                 .iter()
-                .map(|instant| instant.timestamp.as_str())
+                .map(|instant| instant.requested_time.as_str())
                 .collect();
             assert_eq!(requested, kept);
+        }
+    }
+
+    /// The latest completion time is the maximum over completion times, not the completion
+    /// time of the latest-requested commit; layout v1 falls back to the requested time.
+    #[tokio::test]
+    async fn test_get_latest_completion_time_takes_max_completion() {
+        for (base_url, file_names, expected) in [
+            (
+                SampleTable::V8Nonpartitioned.url_to_cow(),
+                [
+                    "20240101000001000_20240101000002000.commit",
+                    "20240101000003000_20240101000009000.commit",
+                    "20240101000004000_20240101000005000.commit",
+                ],
+                "20240101000009000",
+            ),
+            (
+                SampleTable::V6Nonpartitioned.url_to_cow(),
+                [
+                    "20240101000001000.commit",
+                    "20240101000003000.commit",
+                    "20240101000006000.commit",
+                ],
+                "20240101000006000",
+            ),
+        ] {
+            let mut timeline = create_test_timeline(base_url).await;
+            timeline.completed_commits = file_names
+                .iter()
+                .map(|name| Instant::try_from_file_name_and_timezone(name, "local").unwrap())
+                .collect();
+            assert_eq!(timeline.get_latest_completion_time().unwrap(), expected);
+
+            timeline.completed_commits.clear();
+            assert!(matches!(
+                timeline.get_latest_completion_time(),
+                Err(CoreError::TimelineNoCommit)
+            ));
         }
     }
 
@@ -1392,8 +1716,8 @@ mod tests {
         let base_url = SampleTable::V6Nonpartitioned.url_to_mor_parquet();
         let mut timeline = create_test_timeline(base_url).await;
         let instant = |timestamp: &str, action: Action, state: State| Instant {
-            timestamp: timestamp.to_string(),
-            completion_timestamp: None,
+            requested_time: timestamp.to_string(),
+            completion_time: None,
             action,
             state,
             epoch_millis: 0,
@@ -1426,7 +1750,7 @@ mod tests {
         let completed: Vec<&str> = timeline
             .completed_commits
             .iter()
-            .map(|i| i.timestamp.as_str())
+            .map(|i| i.requested_time.as_str())
             .collect();
         assert_eq!(completed, vec!["20240102000000000", "20240103000000000"]);
     }

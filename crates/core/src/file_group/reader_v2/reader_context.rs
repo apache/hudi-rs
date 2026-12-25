@@ -66,10 +66,13 @@ pub struct CompletionGateInputs {
 }
 
 /// Config key selecting how a slice's base and log records are combined.
-/// `skip_merge` asks for them unmerged, which this reader does not implement and
-/// refuses in the buffer loader. Hudi's own spelling, so it is looked up by name
+/// `skip_merge` reads them unmerged. Hudi's own spelling is looked up by name
 /// rather than modelled as a [`HudiReadConfig`](crate::config::read::HudiReadConfig).
 pub const CONFIG_MERGE_TYPE: &str = "hoodie.datasource.merge.type";
+
+pub(crate) fn skips_merge(merge_type: Option<&str>) -> bool {
+    merge_type.is_some_and(|value| value.eq_ignore_ascii_case("skip_merge"))
+}
 
 /// Reader context that flows through the file group reader call stack.
 ///
@@ -352,12 +355,24 @@ impl ReaderContext {
         &self.record_context.ordering_field_names
     }
 
-    /// Get the timeline timezone from table config, defaulting to "utc".
+    pub(crate) fn skips_merge(&self) -> bool {
+        skips_merge(
+            self.hoodie_reader_config
+                .get(CONFIG_MERGE_TYPE)
+                .map(String::as_str),
+        )
+    }
+
+    /// Get the timeline timezone from table config, with the config's default when unset.
     pub fn timezone(&self) -> String {
         self.table_config
             .get(HudiTableConfig::TimelineTimezone.as_ref())
             .cloned()
-            .unwrap_or_else(|| "utc".to_string())
+            .unwrap_or_else(|| {
+                crate::config::table::TimelineTimezoneValue::default()
+                    .as_ref()
+                    .to_string()
+            })
     }
 
     /// Rebuild the stored `record_context` from the current `table_config`

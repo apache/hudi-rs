@@ -30,7 +30,7 @@ use crate::expr::filter::{Filter, filters_to_row_mask};
 use crate::metadata::meta_field::MetaField;
 use crate::statistics::{ColumnStatistics, StatisticsContainer, StatsGranularity};
 use crate::storage::{PageSelector, RowFilterBuilder, RowGroupSelector};
-use crate::table::file_pruner::FilePruner;
+use crate::table::file_pruner::{FilePruner, stats_omit_nan};
 
 /// The caller's filters compiled for the parquet reader: a row-group selector
 /// over the footer statistics, a page selector over the page index of the row
@@ -129,12 +129,9 @@ pub(crate) fn filter_pushdown(
     let for_groups: Vec<Filter> = filters
         .iter()
         .filter(|filter| {
-            !matches!(
-                table_schema
-                    .field_with_name(&filter.field)
-                    .map(|f| f.data_type()),
-                Ok(DataType::Float16 | DataType::Float32 | DataType::Float64)
-            )
+            !table_schema
+                .field_with_name(&filter.field)
+                .is_ok_and(|f| stats_omit_nan(f.data_type()))
         })
         .cloned()
         .collect();

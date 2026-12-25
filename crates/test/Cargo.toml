@@ -42,8 +42,10 @@ arrow-select = { workspace = true }
 parquet = { workspace = true }
 
 # datafusion (optional, for verification helpers)
-datafusion = { workspace = true, optional = true }
-hudi-datafusion = { path = "../datafusion", optional = true }
+datafusion = { workspace = true, optional = true, features = ["default"] }
+# Without its defaults, so a test of `hudi-datafusion --no-default-features`
+# does not get Lance or the spill tier back through this crate.
+hudi-datafusion = { path = "../datafusion", optional = true, default-features = false }
 
 # serde (reading the gold_options manifests shipped inside fixtures)
 serde = { workspace = true }

@@ -40,7 +40,7 @@ use bytes::Bytes;
 use parquet::arrow::arrow_reader::{
     ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder,
 };
-use parquet::file::metadata::ParquetMetaDataReader;
+use parquet::file::metadata::{ParquetMetaData, ParquetMetaDataReader};
 use std::collections::HashMap;
 use std::io::{Read, Seek};
 use std::sync::Arc;
@@ -88,6 +88,85 @@ fn mark_partial_update(
             .map_err(CoreError::ArrowError)?;
     }
     Ok(batches)
+}
+
+/// A frame up to this size is given its memory at once. The length of a longer
+/// one is not trusted, so its buffer grows with the bytes that are there.
+const MAX_PREALLOCATED_FRAME: usize = 1024 * 1024;
+
+/// Replace the contents of `frame` with the next `len` bytes of `reader`.
+fn read_frame(reader: &mut impl Read, len: usize, frame: &mut Vec<u8>) -> Result<()> {
+    frame.clear();
+    if len <= MAX_PREALLOCATED_FRAME {
+        frame.resize(len, 0);
+        reader.read_exact(frame)?;
+        return Ok(());
+    }
+    let read = reader.by_ref().take(len as u64).read_to_end(frame)?;
+    if read != len {
+        return Err(CoreError::LogBlockError(format!(
+            "A log record declares {len} bytes but its block has only {read} left"
+        )));
+    }
+    Ok(())
+}
+
+/// Check that a block's content has been read to its end, as nothing follows the
+/// records it declares.
+fn check_content_ends(reader: &mut impl Read) -> Result<()> {
+    if reader.read(&mut [0u8; 1])? != 0 {
+        return Err(CoreError::LogBlockError(
+            "Log block has content after the records it declares".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Check that a block gave as many records as it says it holds.
+///
+/// Records can be missing without an error before this: the Avro decoder takes a
+/// record with an empty body without producing a row, and an HFile index can
+/// leave out a block.
+fn check_decoded_rows(decoded: usize, stored: usize) -> Result<()> {
+    if decoded != stored {
+        return Err(CoreError::LogBlockError(format!(
+            "Log block holds {stored} records but {decoded} could be decoded"
+        )));
+    }
+    Ok(())
+}
+
+/// The rows a parquet footer declares, once for the file and once per row group.
+/// The reader returns no rows at all when only the file's count is zero.
+pub(crate) fn parquet_row_count(metadata: &ParquetMetaData) -> Result<u64> {
+    let rows = metadata.file_metadata().num_rows();
+    let in_groups = metadata
+        .row_groups()
+        .iter()
+        .try_fold(0i64, |sum, group| sum.checked_add(group.num_rows()));
+    match u64::try_from(rows) {
+        Ok(count) if in_groups == Some(rows) => Ok(count),
+        _ => Err(CoreError::LogBlockError(format!(
+            "Parquet block declares {rows} rows but its row groups hold {in_groups:?}"
+        ))),
+    }
+}
+
+/// Run a call into the parquet crate, turning a panic into an error. It panics on
+/// some damaged pages, footers and Variant values that it does not check. Reading
+/// a batch also runs a pushed row filter, so a panic there is reported the same
+/// way.
+fn panic_as_error<T>(decode: impl FnOnce() -> Result<T>) -> Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(decode)).unwrap_or_else(|panic| {
+        let reason = panic
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| panic.downcast_ref::<&str>().copied())
+            .unwrap_or("unknown reason");
+        Err(CoreError::LogBlockError(format!(
+            "Parquet block could not be decoded: {reason}"
+        )))
+    })
 }
 
 /// Turn the wrapped ordering values into a plain column.
@@ -249,7 +328,8 @@ pub struct Decoder {
     /// it is safe to evaluate before the merge. See
     /// [`Decoder::with_row_filter`].
     row_filter: Option<RowFilterBuilder>,
-    /// Table schema for logical Variant reconstruction and row-filter safety. See [`Decoder::with_repair_table_schema`].
+    /// Table schema for logical Variant reconstruction, promoted columns and
+    /// row-filter safety. See [`Decoder::with_repair_table_schema`].
     table_schema: Option<arrow_schema::SchemaRef>,
     /// Schema an Avro block is resolved up to, as Avro JSON. See
     /// [`Decoder::with_reader_schema`].
@@ -279,7 +359,8 @@ impl Decoder {
     }
 
     /// The schema a parquet block is read as, for deciding whether the row filter
-    /// may be pushed into it and restoring logical Variant columns before merging.
+    /// may be pushed into it, and for restoring logical Variant columns and
+    /// converting promoted columns to the table's types before merging.
     ///
     /// A pushed predicate sees the block's physical values. A block whose footer
     /// needs the logical timestamp repair against this schema stores values its
@@ -350,7 +431,8 @@ impl Decoder {
     /// ignoring ASCII case) when no reader schema is set: the block's own
     /// schema, narrowed to them, becomes the reader schema, so Avro resolution
     /// skips the other fields instead of building arrays for them. A partial
-    /// block and an HFile block are still decoded whole.
+    /// block and an HFile block are still decoded whole. A parquet block is also
+    /// decoded whole, but only these columns are promoted to the table's types.
     pub fn with_projection(mut self, projection: Option<Arc<Vec<String>>>) -> Self {
         self.projection = projection;
         self
@@ -389,6 +471,9 @@ impl Decoder {
             BlockType::AvroData => self
                 .decode_avro_record_content(reader, header)
                 .and_then(|batches| mark_partial_update(batches, header))
+                .map(LogBlockContent::Records),
+            BlockType::CdcData => self
+                .decode_avro_record_content(reader, header)
                 .map(LogBlockContent::Records),
             BlockType::ParquetData => self
                 .decode_parquet_record_content(reader)
@@ -614,6 +699,7 @@ impl Decoder {
             );
             offset += rows;
         }
+        check_decoded_rows(offset, records.len())?;
         mark_partial_update(batches, header).map(LogBlockContent::Records)
     }
 
@@ -656,9 +742,7 @@ impl Decoder {
             let mut len_buf = [0u8; 4];
             reader.read_exact(&mut len_buf)?;
             let len = u32::from_be_bytes(len_buf) as usize;
-            body.clear();
-            body.resize(len, 0);
-            reader.read_exact(&mut body)?;
+            read_frame(&mut reader, len, &mut body)?;
             if let Some(batch) = decoder.decode(&body)? {
                 batches.push_data_batch(batch);
             }
@@ -668,21 +752,33 @@ impl Decoder {
         {
             batches.push_data_batch(batch);
         }
+        check_decoded_rows(batches.num_data_rows(), record_count as usize)?;
+        check_content_ends(&mut reader)?;
         Ok(batches)
     }
 
     fn decode_parquet_record_content(&self, mut reader: impl Read) -> Result<RecordBatches> {
         let mut content_bytes = Vec::new();
         reader.read_to_end(&mut content_bytes)?;
-        let content_bytes = Bytes::from(content_bytes);
+        self.decode_parquet_bytes(Bytes::from(content_bytes))
+    }
 
+    fn decode_parquet_bytes(&self, content_bytes: Bytes) -> Result<RecordBatches> {
         // Same legacy `array<map>` encoding the base file path has to handle:
         // parse the footer, rewrite the 2-level list, then build the reader from
         // that metadata. The Arrow build is what rejects the original, so the
         // rewrite has to land between the two.
-        let raw = Arc::new(ParquetMetaDataReader::new().parse_and_finish(&content_bytes)?);
-        let normalized = normalize_parquet_metadata(raw);
-        let arrow_metadata = ArrowReaderMetadata::try_new(normalized, ArrowReaderOptions::new())?;
+        let raw =
+            panic_as_error(|| Ok(ParquetMetaDataReader::new().parse_and_finish(&content_bytes)?))?;
+        let raw = Arc::new(raw);
+        let row_count = parquet_row_count(&raw)?;
+        let normalized = panic_as_error(|| Ok(normalize_parquet_metadata(raw)))?;
+        let arrow_metadata = panic_as_error(|| {
+            Ok(ArrowReaderMetadata::try_new(
+                normalized,
+                ArrowReaderOptions::new(),
+            )?)
+        })?;
         let mut builder =
             ParquetRecordBatchReaderBuilder::new_with_metadata(content_bytes, arrow_metadata)
                 .with_batch_size(self.batch_size);
@@ -715,19 +811,36 @@ impl Decoder {
             }
             (None, _) => None,
         };
+        let filtered = row_filter.is_some();
         if let Some(row_filter) = row_filter {
             builder = builder.with_row_filter(row_filter);
         }
         // The merge compares log and base columns when retaining a prior value.
-        // Align Variant layouts while preserving columns omitted by partial updates.
+        // Align Variant layouts, and columns the read needs that the table reads
+        // through promotions (an Avro enum the parquet reader returns as Binary,
+        // possibly nested), while preserving columns omitted by partial updates.
         let source = builder.schema();
+        let needed = |name: &str| {
+            self.projection
+                .as_ref()
+                .is_none_or(|columns| columns.iter().any(|c| c.eq_ignore_ascii_case(name)))
+        };
+        let mut promoted = Vec::new();
         let logical = self.table_schema.as_ref().and_then(|table| {
             let mut fields = None;
             for (i, field) in source.fields().iter().enumerate() {
                 if let Ok(target) = table.field_with_name(field.name())
-                    && target.has_valid_extension_type::<parquet::variant::VariantType>()
                     && target.data_type() != field.data_type()
+                    && (target.has_valid_extension_type::<parquet::variant::VariantType>()
+                        || (needed(field.name())
+                            && crate::schema::batch_evolution::promotion_only(
+                                field.data_type(),
+                                target.data_type(),
+                            ) == Some(true)))
                 {
+                    if !target.has_valid_extension_type::<parquet::variant::VariantType>() {
+                        promoted.push(i);
+                    }
                     fields.get_or_insert_with(|| source.fields().to_vec())[i] =
                         Arc::new(target.clone().with_nullable(field.is_nullable()));
                 }
@@ -739,25 +852,30 @@ impl Decoder {
                 ))
             })
         });
-        let parquet_reader = builder.build()?;
+        let mut parquet_reader = panic_as_error(|| Ok(builder.build()?))?;
         let mut batches = RecordBatches::new();
-        for item in parquet_reader {
+        while let Some(item) = panic_as_error(|| Ok(parquet_reader.next()))? {
             let batch = item.map_err(CoreError::ArrowError)?;
             batches.push_data_batch(match &logical {
                 Some(target) => {
-                    crate::schema::batch_evolution::project_batch_to_schema(&batch, target)?
+                    // Unshredding a Variant column calls into the parquet crate.
+                    let projected = panic_as_error(|| {
+                        crate::schema::batch_evolution::project_batch_to_schema(&batch, target)
+                    })?;
+                    ensure_promotions_kept_values(&batch, &projected, &promoted)?;
+                    projected
                 }
                 None => batch,
             });
         }
+        if !filtered {
+            check_decoded_rows(batches.num_data_rows(), row_count as usize)?;
+        }
         Ok(batches)
     }
 
-    fn decode_delete_record_content(
-        &self,
-        mut reader: impl Read,
-        header: &HashMap<BlockMetadataKey, String>,
-    ) -> Result<RecordBatches> {
+    /// The delete records of a delete block's content, one struct per deleted key.
+    pub(crate) fn decode_delete_list(mut reader: impl Read) -> Result<StructArray> {
         // A V2 delete block holds Kryo-serialized DeleteRecord objects rather than
         // the Avro HoodieDeleteRecordList of V3, which this reader cannot decode.
         Decoder::validate_log_block_version(&mut reader, &[LogBlockVersion::V3], "delete")?;
@@ -765,15 +883,18 @@ impl Decoder {
         let mut datum_len = [0u8; 4];
         reader.read_exact(&mut datum_len)?;
         let datum_len = u32::from_be_bytes(datum_len) as usize;
-        let mut datum = vec![0u8; datum_len];
-        reader.read_exact(&mut datum)?;
+        let mut datum = Vec::new();
+        read_frame(&mut reader, datum_len, &mut datum)?;
+        check_content_ends(&mut reader)?;
 
         // The whole list is a single Avro datum, so one record decodes the lot:
         // a one-row batch whose only column holds the delete records.
         let mut decoder =
             AvroBlockDecoder::try_new_with_reader(delete_record_list_schema_json(), None, 1)?;
         let Some(batch) = decoder.decode(&datum)?.or(decoder.flush()?) else {
-            return Ok(RecordBatches::new());
+            return Err(CoreError::LogBlockError(
+                "Delete block has an empty record list".to_string(),
+            ));
         };
 
         let records = batch
@@ -791,6 +912,15 @@ impl Decoder {
             .ok_or_else(|| {
                 CoreError::LogBlockError("Delete records are not structs".to_string())
             })?;
+        Ok(records.clone())
+    }
+
+    fn decode_delete_record_content(
+        &self,
+        reader: impl Read,
+        header: &HashMap<BlockMetadataKey, String>,
+    ) -> Result<RecordBatches> {
+        let records = Self::decode_delete_list(reader)?;
         if records.len() == 0 {
             return Ok(RecordBatches::new());
         }
@@ -845,8 +975,6 @@ impl Decoder {
         let mut hfile_reader =
             HFileReader::new(hfile_bytes).map_err(|e| CoreError::HFile(e.to_string()))?;
 
-        let mut records = Vec::new();
-
         // With a predicate, walk only the blocks its keys can be in. The whole
         // block index is in hand, so this costs an index lookup and saves parsing
         // and decompressing every other block.
@@ -873,19 +1001,9 @@ impl Decoder {
             };
         }
 
-        let iter = hfile_reader
-            .iter()
-            .map_err(|e| CoreError::HFile(e.to_string()))?;
-
-        for kv_result in iter {
-            let kv = kv_result.map_err(|e| CoreError::HFile(e.to_string()))?;
-            records.push(HFileRecord::new(
-                kv.key().content().to_vec(),
-                kv.value().to_vec(),
-            ));
-        }
-
-        Ok(records)
+        hfile_reader
+            .collect_records()
+            .map_err(|e| CoreError::HFile(e.to_string()))
     }
 }
 
@@ -1177,6 +1295,29 @@ fn hoist_avro_definitions(
         }
         _ => {}
     }
+}
+
+/// A promotion keeps every value, so a null it adds at any depth is a value the
+/// table type cannot represent, such as bytes that are not UTF-8 read as text.
+fn ensure_promotions_kept_values(
+    file: &RecordBatch,
+    table: &RecordBatch,
+    columns: &[usize],
+) -> Result<()> {
+    fn nulls(data: &arrow::array::ArrayData) -> usize {
+        data.null_count() + data.child_data().iter().map(nulls).sum::<usize>()
+    }
+    for &i in columns {
+        if nulls(&file.column(i).to_data()) != nulls(&table.column(i).to_data()) {
+            let field = table.schema_ref().field(i).clone();
+            return Err(CoreError::Schema(format!(
+                "parquet log block column '{}' holds a value its table type {} cannot represent",
+                field.name(),
+                field.data_type()
+            )));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2510,6 +2651,190 @@ mod tests {
         assert!(err.to_string().contains("mixes"), "got: {err}");
     }
 
+    /// A record cannot be longer than what is left of its block, and the length
+    /// is checked without first setting that much memory aside.
+    #[test]
+    fn test_read_frame_rejects_a_length_past_the_content() -> Result<()> {
+        let mut frame = Vec::new();
+        for len in [4, MAX_PREALLOCATED_FRAME + 1, u32::MAX as usize] {
+            assert!(read_frame(&mut Cursor::new([1u8, 2, 3]), len, &mut frame).is_err());
+            assert!(frame.capacity() <= MAX_PREALLOCATED_FRAME);
+        }
+        let large = vec![7u8; MAX_PREALLOCATED_FRAME + 1];
+        read_frame(&mut Cursor::new(&large), large.len(), &mut frame)?;
+        assert_eq!(frame, large);
+        read_frame(&mut Cursor::new([1u8, 2, 3]), 2, &mut frame)?;
+        assert_eq!(frame, [1, 2]);
+        Ok(())
+    }
+
+    /// The Avro decoder skips an empty body, which must not lose the record.
+    #[test]
+    fn test_avro_block_with_an_empty_record_body_is_an_error() {
+        let schema = r#"{"type":"record","name":"r","fields":[{"name":"id","type":"long"}]}"#;
+        let header = HashMap::from([(BlockMetadataKey::Schema, schema.to_string())]);
+        let decoder = Decoder::new(Arc::new(HudiConfigs::empty()));
+        let decode = |content: &[u32], body: &[u8]| {
+            let mut bytes: Vec<u8> = content.iter().flat_map(|v| v.to_be_bytes()).collect();
+            bytes.extend_from_slice(body);
+            decoder.decode_avro_record_content(Cursor::new(bytes), &header)
+        };
+        assert_eq!(decode(&[3, 1, 1], &[2]).unwrap().num_data_rows(), 1);
+        let err = decode(&[3, 1, 0], &[]).unwrap_err();
+        assert!(err.to_string().contains("holds 1 records"), "got: {err}");
+        // Two records, of which the block declares one.
+        let err = decode(&[3, 1, 1], &[2, 0, 0, 0, 1, 4]).unwrap_err();
+        assert!(err.to_string().contains("after the records"), "got: {err}");
+    }
+
+    /// An HFile block that declares more entries than it has lost some.
+    #[test]
+    fn test_hfile_block_with_missing_records_is_an_error() {
+        let mut writer = crate::hfile::HFileBuilder::new(1024);
+        writer.append(b"key", b"value").unwrap();
+        let good = writer.finish(Default::default()).unwrap();
+        let decoder = Decoder::new(Arc::new(HudiConfigs::empty()));
+        let records = decoder
+            .decode_hfile_record_content(good.as_slice())
+            .unwrap();
+        assert_eq!(records.len(), 1);
+
+        // The trailer's entry count is protobuf field 7, a varint.
+        let mut bad = good.clone();
+        let trailer_at = bad.len() - crate::hfile::trailer::TRAILER_SIZE;
+        let field = bad[trailer_at..].windows(2).position(|w| w == [7 << 3, 1]);
+        bad[trailer_at + field.unwrap() + 1] = 2;
+        let err = decoder
+            .decode_hfile_record_content(bad.as_slice())
+            .unwrap_err();
+        assert!(err.to_string().contains("declares 2 entries"), "got: {err}");
+    }
+
+    /// An empty list still encodes its length, so a list of no bytes is damage
+    /// and not a block that deletes nothing.
+    #[test]
+    fn test_delete_block_without_a_list_is_an_error() -> Result<()> {
+        let empty_list = delete_block_bytes(vec![])?;
+        assert_eq!(
+            Decoder::decode_delete_list(Cursor::new(empty_list))?.len(),
+            0
+        );
+        let no_list = [3u32.to_be_bytes(), 0u32.to_be_bytes()].concat();
+        let err = Decoder::decode_delete_list(Cursor::new(no_list)).unwrap_err();
+        assert!(err.to_string().contains("empty record list"), "got: {err}");
+        let mut trailing = delete_block_bytes(vec![])?;
+        trailing.push(0);
+        let err = Decoder::decode_delete_list(Cursor::new(trailing)).unwrap_err();
+        assert!(err.to_string().contains("after the records"), "got: {err}");
+        Ok(())
+    }
+
+    /// The parquet reader returns nothing when the file's own row count is zero,
+    /// whatever its row groups hold.
+    #[test]
+    fn test_parquet_row_count_must_match_the_row_groups() -> Result<()> {
+        use parquet::file::metadata::FileMetaData;
+        let block = one_ts_row_parquet_block(DataType::Int64, 1);
+        let good = ParquetMetaDataReader::new().parse_and_finish(&block)?;
+        assert_eq!(parquet_row_count(&good)?, 1);
+        let file = good.file_metadata();
+        for rows in [0, 2, -1] {
+            let file = FileMetaData::new(
+                file.version(),
+                rows,
+                None,
+                None,
+                file.schema_descr_ptr(),
+                None,
+            );
+            let damaged = ParquetMetaData::new(file, good.row_groups().to_vec());
+            assert!(parquet_row_count(&damaged).is_err(), "{rows} rows");
+        }
+        Ok(())
+    }
+
+    /// A panic in a call into the parquet reader is an error, with its reason.
+    #[test]
+    fn test_a_panic_of_the_parquet_reader_is_an_error() {
+        let err = panic_as_error::<()>(|| panic!("bad page")).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Parquet block could not be decoded: bad page"),
+            "got: {err}"
+        );
+        let reason = String::from("bad footer");
+        let err = panic_as_error::<()>(|| panic!("{reason}")).unwrap_err();
+        assert!(err.to_string().contains("bad footer"), "got: {err}");
+        assert_eq!(panic_as_error(|| Ok(1)).unwrap(), 1);
+    }
+
+    /// Damage to any byte of a parquet block returns, as data or an error, and
+    /// never lets a panic out. Which damage reaches a panic is not checked.
+    #[test]
+    fn test_decoding_a_damaged_parquet_block_returns() {
+        let good = one_ts_row_parquet_block(DataType::Int64, 1);
+        let decoder = Decoder::new(Arc::new(HudiConfigs::empty()));
+        for at in 0..good.len() {
+            for value in [0, 4, 0xFF] {
+                let mut bytes = good.to_vec();
+                bytes[at] = value;
+                let _ = decoder.decode_parquet_record_content(bytes.as_slice());
+            }
+        }
+    }
+
+    /// Pages that hold fewer rows than the whole footer declares have lost some.
+    #[test]
+    fn test_parquet_block_with_missing_rows_is_an_error() -> Result<()> {
+        use parquet::file::metadata::{FileMetaData, ParquetMetaDataWriter};
+        let block = one_ts_row_parquet_block(DataType::Int64, 1);
+        let good = ParquetMetaDataReader::new().parse_and_finish(&block)?;
+        let file = good.file_metadata();
+        let file = FileMetaData::new(file.version(), 2, None, None, file.schema_descr_ptr(), None);
+        let group = good.row_group(0).clone().into_builder().set_num_rows(2);
+        let damaged = ParquetMetaData::new(file, vec![group.build()?]);
+        let mut bytes = block.to_vec();
+        ParquetMetaDataWriter::new(&mut bytes, &damaged).finish()?;
+
+        let decoder = Decoder::new(Arc::new(HudiConfigs::empty()));
+        let err = decoder
+            .decode_parquet_record_content(bytes.as_slice())
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("holds 2 records but 1"),
+            "got: {err}"
+        );
+
+        // A pushed filter drops rows on purpose, so the count is not checked, even
+        // for a filter that keeps every row: a filtered read of a block missing
+        // rows returns what it can read.
+        let filtered = Decoder::new(Arc::new(HudiConfigs::empty()))
+            .with_row_filter(Some(ts_at_least(i64::MIN)))
+            .with_repair_table_schema(Some(table_with_ts(DataType::Int64)))
+            .decode_parquet_record_content(bytes.as_slice())?;
+        assert_eq!(filtered.num_data_rows(), 1);
+        Ok(())
+    }
+
+    /// Listing deleted keys does not depend on how their ordering values compare.
+    #[test]
+    fn test_decode_delete_list_allows_mixed_ordering_types() -> Result<()> {
+        let int_wrapper = AvroValue::Union(
+            2,
+            Box::new(AvroValue::Record(vec![(
+                "value".to_string(),
+                AvroValue::Int(1),
+            )])),
+        );
+        let bytes = delete_block_bytes(vec![
+            delete_record_with_ordering("k0", int_wrapper),
+            delete_record_with_ordering("k1", long_wrapper(2)),
+        ])?;
+        let records = Decoder::decode_delete_list(Cursor::new(bytes))?;
+        assert_eq!(records.len(), 2);
+        Ok(())
+    }
+
     /// A parquet log block holding one row: `key` = "k" and `ts` of `file_type`
     /// storing `stored`.
     fn one_ts_row_parquet_block(file_type: DataType, stored: i64) -> Bytes {
@@ -2577,6 +2902,136 @@ mod tests {
             Field::new("key", DataType::Utf8, false),
             Field::new("ts", ts_type, false),
         ]))
+    }
+
+    fn one_row_parquet_block(column: ArrayRef) -> Bytes {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("key", DataType::Utf8, false),
+            Field::new("c", column.data_type().clone(), true),
+        ]));
+        let key: ArrayRef = Arc::new(StringArray::from(vec!["k"]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![key, column]).unwrap();
+        let mut buf = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut buf, schema, None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        Bytes::from(buf)
+    }
+
+    /// The parquet reader returns an ENUM-annotated column as Binary where the table
+    /// reads the Avro enum as Utf8. At the top level and inside a struct that
+    /// promotion must bring the block to the table's type, while a difference that
+    /// is not a promotion is left for the merge to refuse rather than cast here.
+    #[test]
+    fn parquet_log_block_promotes_a_nested_column_to_the_table_type() {
+        use arrow_array::cast::AsArray;
+        use arrow_array::{BinaryArray, StructArray};
+        let child = |name: &str, data_type| Arc::new(Field::new(name, data_type, true));
+        let decode = |column: ArrayRef, table_type: DataType| {
+            let table = Arc::new(Schema::new(vec![
+                Field::new("key", DataType::Utf8, false),
+                Field::new("c", table_type, true),
+            ]));
+            Decoder::new(Arc::new(HudiConfigs::empty()))
+                .with_repair_table_schema(Some(table))
+                .decode_parquet_record_content(one_row_parquet_block(column).as_ref())
+                .map(|batches| batches.data_batches[0].column(1).clone())
+        };
+        let table_struct = |children: Vec<Arc<Field>>| DataType::Struct(children.into());
+
+        let top_level = |value: &[u8]| -> ArrayRef { Arc::new(BinaryArray::from(vec![value])) };
+        let text = decode(top_level(b"INLINE"), DataType::Utf8).unwrap();
+        assert_eq!(text.as_string::<i32>().value(0), "INLINE");
+        let err = decode(top_level(&[0xFF]), DataType::Utf8).unwrap_err();
+        assert!(err.to_string().contains("cannot represent"), "{err}");
+
+        // The sibling ahead of the enum checks children are matched by name.
+        let enum_struct: ArrayRef = Arc::new(StructArray::from(vec![
+            (
+                child("n", DataType::Int64),
+                Arc::new(Int64Array::from(vec![7])) as ArrayRef,
+            ),
+            (
+                child("type", DataType::Binary),
+                Arc::new(BinaryArray::from(vec![b"INLINE".as_ref()])) as ArrayRef,
+            ),
+        ]));
+        let promoted = decode(
+            enum_struct,
+            table_struct(vec![
+                child("n", DataType::Int64),
+                child("type", DataType::Utf8),
+            ]),
+        )
+        .unwrap();
+        let promoted = promoted.as_struct();
+        assert_eq!(
+            promoted
+                .column(0)
+                .as_primitive::<arrow_array::types::Int64Type>()
+                .value(0),
+            7
+        );
+        assert_eq!(promoted.column(1).as_string::<i32>().value(0), "INLINE");
+
+        let wide_struct: ArrayRef = Arc::new(StructArray::from(vec![(
+            child("n", DataType::Int64),
+            Arc::new(Int64Array::from(vec![5_000_000_000])) as ArrayRef,
+        )]));
+        let narrowed =
+            decode(wide_struct, table_struct(vec![child("n", DataType::Int32)])).unwrap();
+        assert_eq!(
+            narrowed.as_struct().column(0).data_type(),
+            &DataType::Int64,
+            "a narrowing is not converted at decode time"
+        );
+
+        // Bytes that are not UTF-8 are refused rather than read as a null string,
+        // and a null stays null.
+        let types = |value: Option<&[u8]>| -> ArrayRef {
+            Arc::new(StructArray::from(vec![(
+                child("type", DataType::Binary),
+                Arc::new(BinaryArray::from(vec![value])) as ArrayRef,
+            )]))
+        };
+        let text_struct = || table_struct(vec![child("type", DataType::Utf8)]);
+        let err = decode(types(Some(&[0xFF])), text_struct()).unwrap_err();
+        assert!(err.to_string().contains("cannot represent"), "{err}");
+        let null = decode(types(None), text_struct()).unwrap();
+        let null = null.as_struct().column(0);
+        assert_eq!(null.data_type(), &DataType::Utf8);
+        assert!(null.is_null(0));
+    }
+
+    /// A column the read does not need keeps its file type: bytes it could not
+    /// promote do not fail the read, and it is not cast. One it needs is promoted,
+    /// matched to the projection ignoring case.
+    #[test]
+    fn parquet_log_block_promotes_only_the_projected_columns() {
+        use arrow_array::BinaryArray;
+        use arrow_array::cast::AsArray;
+        let table = Arc::new(Schema::new(vec![
+            Field::new("key", DataType::Utf8, false),
+            Field::new("c", DataType::Utf8, true),
+        ]));
+        let decode = |value: &[u8], projection: &[&str]| {
+            let column: ArrayRef = Arc::new(BinaryArray::from(vec![value]));
+            Decoder::new(Arc::new(HudiConfigs::empty()))
+                .with_repair_table_schema(Some(table.clone()))
+                .with_projection(Some(Arc::new(
+                    projection.iter().map(|c| c.to_string()).collect(),
+                )))
+                .decode_parquet_record_content(one_row_parquet_block(column).as_ref())
+                .map(|batches| batches.data_batches[0].clone())
+        };
+
+        let unneeded = decode(&[0xFF], &["key"]).unwrap();
+        assert_eq!(unneeded.column(0).as_string::<i32>().value(0), "k");
+        assert_eq!(unneeded.column(1).as_binary::<i32>().value(0), [0xFF]);
+
+        let needed = decode(b"INLINE", &["KEY", "C"]).unwrap();
+        assert_eq!(needed.column(1).as_string::<i32>().value(0), "INLINE");
+        assert!(decode(&[0xFF], &["key", "c"]).is_err());
     }
 
     /// A predicate pushed into a parquet log block that needs the logical

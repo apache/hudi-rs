@@ -20,6 +20,7 @@ use crate::avro_to_arrow::to_arrow_schema;
 use crate::config::table::BaseFileFormatValue;
 use crate::config::table::HudiTableConfig;
 use crate::error::{CoreError, Result};
+#[cfg(feature = "lance")]
 use crate::file_group::base_file::lance::LanceBaseFileReader;
 use crate::file_group::base_file::parquet::ParquetBaseFileReader;
 use crate::metadata::commit::HoodieCommitMetadata;
@@ -42,7 +43,7 @@ pub async fn resolve_data_schema(table: &Table) -> Result<Schema> {
     match table.get_timeline().get_latest_schema().await {
         Ok(schema) => Ok(schema),
         Err(CoreError::TimelineNoCommit) => resolve_data_schema_from_create_schema(table),
-        Err(e) => Err(e),
+        Err(e) => Err(name_metadata_table(table, e)),
     }
 }
 
@@ -66,7 +67,7 @@ pub async fn resolve_avro_schema(table: &Table) -> Result<String> {
     match table.get_timeline().get_latest_avro_schema().await {
         Ok(schema) => Ok(schema),
         Err(CoreError::TimelineNoCommit) => resolve_avro_schema_from_create_schema(table),
-        Err(e) => Err(e),
+        Err(e) => Err(name_metadata_table(table, e)),
     }
 }
 
@@ -74,6 +75,25 @@ pub async fn resolve_avro_schema(table: &Table) -> Result<String> {
 pub async fn resolve_avro_schema_with_meta_fields(table: &Table) -> Result<String> {
     let avro_schema_str = resolve_avro_schema(table).await?;
     prepend_meta_fields_to_avro_schema_str(&avro_schema_str)
+}
+
+/// Adds the data table to open to the error for a schema that cannot be resolved, when `table` is
+/// a metadata table. Other errors are returned as they are.
+fn name_metadata_table(table: &Table, err: CoreError) -> CoreError {
+    if !table.is_metadata_table()
+        || !matches!(
+            err,
+            CoreError::SchemaNotFound(_) | CoreError::CommitMetadata(_)
+        )
+    {
+        return err;
+    }
+    let base_url = table.base_url();
+    let path = base_url.as_str().trim_end_matches('/');
+    let parent = path.strip_suffix("/.hoodie/metadata").unwrap_or(path);
+    CoreError::MetadataTable(format!(
+        "{err}; {path} is the metadata table of the table at {parent}; open {parent} to read the table"
+    ))
 }
 
 fn resolve_data_schema_from_create_schema(table: &Table) -> Result<Schema> {
@@ -173,11 +193,16 @@ async fn read_schema_by_extension(path: &str, storage: &Arc<Storage>) -> Result<
                 .get_schema(path)
                 .await?,
         )),
+        #[cfg(feature = "lance")]
         Some(BaseFileFormatValue::Lance) => Ok(Some(
             LanceBaseFileReader::new(storage.clone())
                 .get_schema(path)
                 .await?,
         )),
+        #[cfg(not(feature = "lance"))]
+        Some(BaseFileFormatValue::Lance) => {
+            Err(crate::file_group::base_file::reader::lance_feature_disabled().into())
+        }
         _ => Ok(None),
     }
 }
@@ -302,8 +327,9 @@ mod tests {
         assert_eq!(schema, Some("test_schema".to_string()));
     }
 
-    #[tokio::test]
-    async fn test_resolve_schema_from_base_file_lance_path() {
+    /// Commit metadata whose only write stat names the Lance fixture's base file
+    /// and carries no schema, so resolution falls back to reading that file.
+    fn lance_base_file_commit_metadata() -> (Arc<Storage>, Map<String, Value>) {
         use hudi_test::SampleTable;
         use url::Url;
 
@@ -320,9 +346,6 @@ mod tests {
             .into_string()
             .unwrap();
 
-        // Construct commit metadata with a Lance base-file `path` and no
-        // schema in `extraMetadata`, forcing the resolver onto the base-file
-        // fallback path.
         let metadata = json!({
             "partitionToWriteStats": {
                 "": [{
@@ -334,13 +357,32 @@ mod tests {
         .as_object()
         .unwrap()
         .clone();
+        (storage, metadata)
+    }
 
+    #[cfg(feature = "lance")]
+    #[tokio::test]
+    async fn test_resolve_schema_from_base_file_lance_path() {
+        let (storage, metadata) = lance_base_file_commit_metadata();
         let schema = resolve_schema_from_base_file(&metadata, storage)
             .await
             .expect("Lance schema should resolve from base file");
         let names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
         assert!(names.contains(&"id"));
         assert!(names.contains(&"name"));
+    }
+
+    #[cfg(not(feature = "lance"))]
+    #[tokio::test]
+    async fn test_resolve_schema_from_lance_base_file_without_lance_feature_errors() {
+        let (storage, metadata) = lance_base_file_commit_metadata();
+        let err = resolve_data_schema_from_commit_metadata(&metadata, storage)
+            .await
+            .expect_err("a Lance base file must not resolve a schema without the feature");
+        assert!(
+            err.to_string().contains("Unsupported base file format: lance (hudi-core was built without its `lance` feature"),
+            "{err}"
+        );
     }
 
     #[test]

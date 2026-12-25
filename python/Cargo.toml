@@ -33,7 +33,7 @@ crate-type = ["cdylib"]
 doc = false
 
 [dependencies]
-hudi = { path = "../crates/hudi"}
+hudi = { path = "../crates/hudi", features = ["lance"] }
 hudi-test = { path = "../crates/test", optional = true }
 strum = { workspace = true }
 # arrow
@@ -43,6 +43,7 @@ datafusion = { workspace = true, optional = true}
 datafusion-ffi = { workspace = true, optional = true}
 
 # "stdlib"
+serde_json = { workspace = true }
 thiserror = { workspace = true }
 
 # runtime / async

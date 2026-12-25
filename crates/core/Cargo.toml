@@ -94,19 +94,21 @@ prost = { workspace = true }
 # compression
 flate2 = { workspace = true }
 
-# lance
+# lance, behind the `lance` feature
 # lance-encoding and lance-file generate Rust code from .proto files via
-# prost-build at compile time, which shells out to `protoc`. Any build of
-# hudi-core (CI, Docker, local dev, downstream consumers) must therefore
-# have `protoc` available on PATH — there is no opt-out.
-lance-core = { version = "15.0.0" }
-lance-encoding = { version = "15.0.0" }
-lance-file = { version = "15.0.0" }
-lance-io = { version = "15.0.0" }
+# prost-build at compile time, which shells out to `protoc`. A build with the
+# `lance` feature (CI, Docker, local dev, downstream consumers) must therefore
+# have `protoc` available on PATH.
+lance-core = { version = "15.0.0", optional = true }
+lance-encoding = { version = "15.0.0", optional = true }
+lance-file = { version = "15.0.0", optional = true }
+# Default features build Lance's own S3/Azure/GCS stores (AWS SDK, OpenDAL,
+# reqsign); hudi-core passes its own `object_store` to Lance, so keep them off.
+lance-io = { version = "15.0.0", default-features = false, optional = true }
 # Lance is built on object_store 0.14 while the workspace is on 0.13; the
 # Lance reader wraps the workspace's store in Lance's `ObjectStore` trait; see
 # `file_group::base_file::lance_object_store`. Drop it once the majors line up.
-object_store-lance = { package = "object_store", version = "0.14.2", default-features = false }
+object_store-lance = { package = "object_store", version = "0.14.2", default-features = false, optional = true }
 
 # datafusion
 datafusion = { workspace = true, optional = true }
@@ -116,6 +118,8 @@ datafusion-physical-expr = { workspace = true, optional = true }
 percent-encoding = { workspace = true }
 
 [dev-dependencies]
+# `ffi` for a test of the C Data Interface; Lance used to enable it for every build.
+arrow = { workspace = true, features = ["ffi"] }
 hudi-test = { path = "../test" }
 serial_test = { workspace = true }
 # Also a regular dependency, but only an optional one behind `spill-rocksdb`.
@@ -127,6 +131,12 @@ tokio = { workspace = true, features = ["test-util"] }
 
 [lints.clippy]
 result_large_err = "allow"
+
+[package.metadata.docs.rs]
+# Documented without `spill-rocksdb`, which gates no public item; building the
+# bundled RocksDB alongside Lance runs docs.rs out of memory.
+no-default-features = true
+features = ["lance"]
 
 [features]
 default = ["spill-rocksdb"]
@@ -145,6 +155,17 @@ default = ["spill-rocksdb"]
 # that would spill fails with a message naming this feature rather than growing
 # unbounded.
 spill-rocksdb = ["dep:rocksdb", "dep:tempfile"]
+
+# The Lance base file reader. Off by default, so a Parquet-only consumer builds
+# neither the Lance stack nor `protoc`; a read of a Lance base file then fails
+# with an error naming this feature.
+lance = [
+    "dep:lance-core",
+    "dep:lance-encoding",
+    "dep:lance-file",
+    "dep:lance-io",
+    "dep:object_store-lance",
+]
 
 datafusion = [
     "dep:datafusion",

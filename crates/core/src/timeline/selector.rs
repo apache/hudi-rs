@@ -20,8 +20,8 @@ use crate::Result;
 use crate::config::HudiConfigs;
 use crate::config::table::HudiTableConfig;
 use crate::error::CoreError;
-use crate::timeline::Timeline;
-use crate::timeline::instant::{Action, Instant, State};
+use crate::timeline::instant::{Action, Instant, State, instant_time_sort_key};
+use crate::timeline::{EARLIEST_START_TIMESTAMP, Timeline};
 use chrono::{DateTime, Utc};
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -132,7 +132,7 @@ impl InstantRange {
         if let Some(allowed) = &self.explicit_instants {
             return allowed.contains(timestamp);
         }
-        if let Some(start) = self.start_timestamp.as_deref() {
+        if let Some(start) = lower_bound(self.start_timestamp.as_deref()) {
             if self.start_inclusive {
                 if timestamp < start {
                     return false;
@@ -188,8 +188,15 @@ impl InstantRange {
         if let Some(allowed) = &self.explicit_instants {
             return Ok(allowed.contains(timestamp));
         }
-        let t = Instant::parse_datetime(timestamp, timezone)?;
-        if let Some(start) = self.start_timestamp()? {
+        // Parsed only to refuse malformed input: instants compare by their time strings,
+        // the order the timeline sorts them in, since a local time a clock change skips
+        // maps past the moments just after the gap.
+        Instant::parse_datetime(timestamp, timezone)?;
+        let t = instant_time_sort_key(timestamp);
+        if self.start_timestamp()?.is_some()
+            && let Some(start) =
+                lower_bound(self.start_timestamp.as_deref()).map(instant_time_sort_key)
+        {
             if self.start_inclusive {
                 if t < start {
                     return Ok(false);
@@ -199,7 +206,9 @@ impl InstantRange {
             }
         }
 
-        if let Some(end) = self.end_timestamp()? {
+        if self.end_timestamp()?.is_some()
+            && let Some(end) = self.end_timestamp.as_deref().map(instant_time_sort_key)
+        {
             if self.end_inclusive {
                 if t > end {
                     return Ok(false);
@@ -391,7 +400,7 @@ impl TimelineSelector {
 
         // Handle v8+ completed instant format: {requestedTimestamp}_{completionTimestamp}.{action}
         // Validate format based on timeline layout version and instant state
-        let (timestamp, completion_timestamp) = if let Some((requested_ts, completed_ts)) =
+        let (requested_time, completion_time) = if let Some((requested_ts, completed_ts)) =
             timestamp_part.split_once('_')
         {
             // Found underscore format - this should be a v8+ (layout 2) completed instant
@@ -423,17 +432,19 @@ impl TimelineSelector {
             (timestamp_part, None)
         };
 
-        let dt = Instant::parse_datetime(timestamp, &self.timezone)?;
-        if let Some(start) = self.start_datetime
-            && dt < start
+        let dt = Instant::parse_datetime(requested_time, &self.timezone)?;
+        // Bounds compare instant time strings, the order the timeline is sorted in.
+        let key = instant_time_sort_key(requested_time);
+        if let Some(start) = lower_bound(self.start_timestamp.as_deref())
+            && key < instant_time_sort_key(start)
         {
             return Err(CoreError::Timeline(format!(
                 "Instant not created for due to timestamp before start datetime: {file_name}"
             )));
         }
 
-        if let Some(end) = self.end_datetime
-            && dt >= end
+        if let Some(end) = self.end_timestamp.as_deref()
+            && key >= instant_time_sort_key(end)
         {
             return Err(CoreError::Timeline(format!(
                 "Instant not created for due to timestamp after or at end datetime: {file_name}"
@@ -441,8 +452,8 @@ impl TimelineSelector {
         }
 
         Ok(Instant {
-            timestamp: timestamp.to_string(),
-            completion_timestamp,
+            requested_time: requested_time.to_string(),
+            completion_time,
             epoch_millis: dt.timestamp_millis(),
             action,
             state,
@@ -493,10 +504,10 @@ impl TimelineSelector {
                 // requested time keeps a malformed one in range-by-requested-time
                 // rather than dropping it silently.
                 let effective = instant
-                    .completion_timestamp
+                    .completion_time
                     .as_deref()
-                    .unwrap_or(instant.timestamp.as_str());
-                if let Some(start) = self.start_timestamp.as_deref()
+                    .unwrap_or(instant.requested_time.as_str());
+                if let Some(start) = lower_bound(self.start_timestamp.as_deref())
                     && effective <= start
                 {
                     return false;
@@ -518,25 +529,31 @@ impl TimelineSelector {
     /// Correct for layout v1, which records no completion timestamps at all —
     /// Hudi's own `CompletionTimeQueryViewV1` is in the same position.
     fn select_by_requested_time(&self, timeline: &Timeline) -> Result<Vec<Instant>> {
-        let time_pruned_instants = if let Some(start) = self.start_datetime {
+        // Binary search by instant time string, the order `completed_commits` is sorted in.
+        fn at_or_before(bound: &str) -> impl Fn(&Instant) -> bool + '_ {
+            let bound = instant_time_sort_key(bound);
+            move |instant| instant_time_sort_key(&instant.requested_time) <= bound
+        }
+        let time_pruned_instants = if let Some(start) = lower_bound(self.start_timestamp.as_deref())
+        {
             // Find first instant > start using binary search
             let start_pos = timeline
                 .completed_commits
-                .partition_point(|instant| instant.epoch_millis <= start.timestamp_millis());
+                .partition_point(at_or_before(start));
 
-            if let Some(end) = self.end_datetime {
+            if let Some(end) = self.end_timestamp.as_deref() {
                 // Find first instant > end using binary search
-                let end_pos = timeline.completed_commits[start_pos..]
-                    .partition_point(|instant| instant.epoch_millis <= end.timestamp_millis());
+                let end_pos =
+                    timeline.completed_commits[start_pos..].partition_point(at_or_before(end));
                 &timeline.completed_commits[start_pos..start_pos + end_pos]
             } else {
                 &timeline.completed_commits[start_pos..]
             }
-        } else if let Some(end) = self.end_datetime {
+        } else if let Some(end) = self.end_timestamp.as_deref() {
             // Find first instant > end using binary search
             let end_pos = timeline
                 .completed_commits
-                .partition_point(|instant| instant.epoch_millis <= end.timestamp_millis());
+                .partition_point(at_or_before(end));
             &timeline.completed_commits[..end_pos]
         } else {
             &timeline.completed_commits[..]
@@ -556,6 +573,18 @@ impl TimelineSelector {
             .cloned()
             .collect())
     }
+}
+
+/// `start`, unless it is a timestamp at or below [`EARLIEST_START_TIMESTAMP`]: such a start
+/// means from the beginning, and the sentinel instant times of a bootstrap commit
+/// (`00000000000002`) sort below it, so as a bound it would leave that commit out. A start
+/// of another width, such as the short instants of some tests, stays a bound, compared as
+/// a string the way Java compares it.
+fn lower_bound(start: Option<&str>) -> Option<&str> {
+    start.filter(|start| {
+        let key = instant_time_sort_key(start);
+        key.len() != EARLIEST_START_TIMESTAMP.len() || key.as_ref() > EARLIEST_START_TIMESTAMP
+    })
 }
 
 #[cfg(test)]
@@ -727,10 +756,10 @@ mod tests {
     ) -> TimelineSelector {
         TimelineSelector {
             timezone: "UTC".to_string(),
+            start_timestamp: start_datetime.map(|dt| dt.format("%Y%m%d%H%M%S%3f").to_string()),
+            end_timestamp: end_datetime.map(|dt| dt.format("%Y%m%d%H%M%S%3f").to_string()),
             start_datetime,
             end_datetime,
-            start_timestamp: None,
-            end_timestamp: None,
             range_on_completion_time: false,
             states: states.to_vec(),
             actions: actions.to_vec(),
@@ -828,8 +857,8 @@ mod tests {
     async fn test_completion_time_range_admits_by_completion_not_request() {
         fn instant(requested: &str, completed: &str) -> Instant {
             Instant {
-                timestamp: requested.to_string(),
-                completion_timestamp: Some(completed.to_string()),
+                requested_time: requested.to_string(),
+                completion_time: Some(completed.to_string()),
                 action: Action::Commit,
                 state: State::Completed,
                 epoch_millis: Instant::parse_datetime(requested, "UTC")
@@ -846,6 +875,7 @@ mod tests {
         let configs = Arc::new(HudiConfigs::new([
             (HudiTableConfig::BasePath.as_ref(), "file:///tmp/t"),
             (HudiTableConfig::TimelineLayoutVersion.as_ref(), "2"),
+            (HudiTableConfig::TimelineTimezone.as_ref(), "utc"),
         ]));
         let storage = Storage::new(Arc::new(HashMap::new()), configs.clone()).unwrap();
         let mut timeline = TimelineBuilder::new(configs.clone(), storage)
@@ -865,11 +895,11 @@ mod tests {
             .select(&timeline)
             .unwrap()
             .into_iter()
-            .map(|i| i.timestamp)
+            .map(|i| i.requested_time)
             .collect();
         assert_eq!(
             selected,
-            vec![early.timestamp.clone()],
+            vec![early.requested_time.clone()],
             "the window admits the commit that COMPLETED inside it, and only that one"
         );
 
@@ -885,11 +915,11 @@ mod tests {
             .select(&timeline)
             .unwrap()
             .into_iter()
-            .map(|i| i.timestamp)
+            .map(|i| i.requested_time)
             .collect();
         assert_eq!(
             by_request,
-            vec![late.timestamp],
+            vec![late.requested_time],
             "requested-time bounds pick the other commit — which is the bug"
         );
     }
@@ -918,8 +948,8 @@ mod tests {
         end: Option<&str>,
     ) -> TimelineSelector {
         TimelineSelector {
-            start_timestamp: None,
-            end_timestamp: None,
+            start_timestamp: start.map(str::to_string),
+            end_timestamp: end.map(str::to_string),
             range_on_completion_time: false,
             states: vec![State::Completed],
             actions: vec![Action::Commit, Action::ReplaceCommit],
@@ -1019,7 +1049,10 @@ mod tests {
         let selector = create_test_active_completed_selector(None, None);
         let selected = selector.select(&timeline)?;
         assert_eq!(
-            selected.iter().map(|i| &i.timestamp).collect::<Vec<_>>(),
+            selected
+                .iter()
+                .map(|i| &i.requested_time)
+                .collect::<Vec<_>>(),
             &[
                 "20240103153000",
                 "20240103153010999",
@@ -1032,7 +1065,10 @@ mod tests {
         let selector = create_test_active_completed_selector(Some("20240103153000000"), None);
         let selected = selector.select(&timeline)?;
         assert_eq!(
-            selected.iter().map(|i| &i.timestamp).collect::<Vec<_>>(),
+            selected
+                .iter()
+                .map(|i| &i.requested_time)
+                .collect::<Vec<_>>(),
             &[
                 "20240103153010999",
                 "20240103153020999",
@@ -1044,7 +1080,10 @@ mod tests {
         let selector = create_test_active_completed_selector(None, Some("20240103153030999"));
         let selected = selector.select(&timeline)?;
         assert_eq!(
-            selected.iter().map(|i| &i.timestamp).collect::<Vec<_>>(),
+            selected
+                .iter()
+                .map(|i| &i.requested_time)
+                .collect::<Vec<_>>(),
             &[
                 "20240103153000",
                 "20240103153010999",
@@ -1060,7 +1099,10 @@ mod tests {
         );
         let selected = selector.select(&timeline)?;
         assert_eq!(
-            selected.iter().map(|i| &i.timestamp).collect::<Vec<_>>(),
+            selected
+                .iter()
+                .map(|i| &i.requested_time)
+                .collect::<Vec<_>>(),
             &["20240103153020999"]
         );
         Ok(())
@@ -1131,5 +1173,63 @@ mod tests {
         let range = InstantRange::exact_match(Vec::<String>::new(), "UTC");
         assert!(!range.is_in_range("20250101000000000", "UTC").unwrap());
         assert!(!range.is_in_range_lexicographic("20250101000000000"));
+    }
+
+    /// A start at the earliest timestamp means from the beginning, so on timeline layout 1 a
+    /// bootstrap commit, whose instant time `00000000000002` sorts below that start, is still
+    /// read.
+    #[tokio::test]
+    async fn test_earliest_start_admits_a_bootstrap_commit() {
+        use crate::timeline::EARLIEST_START_TIMESTAMP;
+
+        let mut timeline = create_test_timeline().await;
+        timeline.completed_commits = vec![
+            Instant::from_str("00000000000002.commit").unwrap(),
+            Instant::from_str("20240103153000.commit").unwrap(),
+        ];
+        for selector in [
+            TimelineSelector::completed_actions_in_range(
+                &[Action::Commit],
+                timeline.hudi_configs.clone(),
+                Some(EARLIEST_START_TIMESTAMP),
+                None,
+            ),
+            TimelineSelector::completed_actions_in_completion_time_range(
+                &[Action::Commit],
+                timeline.hudi_configs.clone(),
+                Some(EARLIEST_START_TIMESTAMP),
+                None,
+            ),
+        ] {
+            let selected: Vec<String> = selector
+                .unwrap()
+                .select(&timeline)
+                .unwrap()
+                .into_iter()
+                .map(|i| i.requested_time)
+                .collect();
+            assert_eq!(selected, ["00000000000002", "20240103153000"]);
+        }
+
+        for start_inclusive in [false, true] {
+            let range = InstantRange::new(
+                "UTC".to_string(),
+                Some(EARLIEST_START_TIMESTAMP.to_string()),
+                None,
+                start_inclusive,
+                true,
+            );
+            assert!(range.is_in_range("00000000000002", "UTC").unwrap());
+            assert!(range.is_in_range_lexicographic("00000000000002"));
+        }
+        // A start after the bootstrap commit still bounds it.
+        let range = InstantRange::new(
+            "UTC".to_string(),
+            Some("20240101000000000".to_string()),
+            None,
+            false,
+            true,
+        );
+        assert!(!range.is_in_range("00000000000002", "UTC").unwrap());
     }
 }

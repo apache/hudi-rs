@@ -436,8 +436,44 @@ pub(super) fn restamp_file_name(batch: &RecordBatch, out_name: &str) -> Result<R
         return Ok(batch.clone());
     };
     let mut columns = batch.columns().to_vec();
-    columns[index] = std::sync::Arc::new(StringArray::from(vec![out_name; batch.num_rows()]));
+    columns[index] = std::sync::Arc::new(crate::write::append::repeated_strings(
+        out_name,
+        batch.num_rows(),
+    )?);
     RecordBatch::try_new(batch.schema(), columns).map_err(CoreError::ArrowError)
+}
+
+/// The record key of each of `batch`'s rows. A table that does not populate
+/// meta fields stores no usable `_hoodie_record_key`, so its keys are rendered
+/// from the record key fields, as the index renders them to locate the rows.
+pub(super) fn row_record_keys(
+    hudi_configs: &crate::config::HudiConfigs,
+    batch: &RecordBatch,
+) -> Result<StringArray> {
+    if populates_meta_fields(hudi_configs) {
+        return Ok(string_column(batch, MetaField::RecordKey.as_ref())?.clone());
+    }
+    crate::keygen::record_key::configured_record_key_column(hudi_configs, batch)
+}
+
+/// The partition path of each of `batch`'s rows, read from a file group in
+/// `partition`. Without populated meta fields a row's partition path is the
+/// one its file group is stored under.
+fn row_partition_paths(
+    hudi_configs: &crate::config::HudiConfigs,
+    batch: &RecordBatch,
+    partition: &str,
+) -> Result<StringArray> {
+    if populates_meta_fields(hudi_configs) {
+        return Ok(string_column(batch, MetaField::PartitionPath.as_ref())?.clone());
+    }
+    crate::write::append::repeated_strings(partition, batch.num_rows())
+}
+
+pub(super) fn populates_meta_fields(hudi_configs: &crate::config::HudiConfigs) -> bool {
+    hudi_configs
+        .get_or_default(crate::config::table::HudiTableConfig::PopulatesMetaFields)
+        .into()
 }
 
 /// Stamp `_hoodie_commit_time` / `_hoodie_commit_seqno` with `instant` on rows
@@ -455,7 +491,10 @@ pub(super) fn restamp_matched_rows(
     ) else {
         return Ok(batch.clone());
     };
-    let new_ct: ArrayRef = std::sync::Arc::new(StringArray::from(vec![instant; batch.num_rows()]));
+    let new_ct: ArrayRef = std::sync::Arc::new(crate::write::append::repeated_strings(
+        instant,
+        batch.num_rows(),
+    )?);
     let new_sq: ArrayRef = std::sync::Arc::new(crate::write::append::commit_seqnos(
         instant,
         0,
@@ -515,6 +554,7 @@ impl MergePlan {
         old: RecordBatch,
     ) -> Result<(MergeOutput, Option<Vec<RecordBatch>>)> {
         let key_field = MetaField::RecordKey.as_ref();
+        let configs = ctx.hudi_configs.as_ref();
         let mut rli_deletes = Vec::new();
         let mut marker_deletes = 0usize;
         let mut inserted = 0;
@@ -542,15 +582,15 @@ impl MergePlan {
                 let old = if evict_keys.is_empty() {
                     old
                 } else {
-                    // `string_column` refuses a null key, so every row is valid.
-                    let old_keys = string_column(&old, key_field)?;
+                    // `row_record_keys` refuses a null key, so every row is valid.
+                    let old_keys = row_record_keys(configs, &old)?;
                     let keep: BooleanArray = (0..old.num_rows())
                         .map(|row| Some(!evict_keys.contains(old_keys.value(row))))
                         .collect();
                     filter_record_batch(&old, &keep)?
                 };
-                let old_keys = string_column(&old, key_field)?;
-                let incoming_keys = string_column(&incoming, key_field)?;
+                let old_keys = row_record_keys(configs, &old)?;
+                let incoming_keys = row_record_keys(configs, &incoming)?;
                 // Probed once per stored row, so hashed with the merge's fast hasher.
                 let incoming_key_set: HashSet<&str, foldhash::fast::RandomState> =
                     incoming_keys.iter().flatten().collect();
@@ -663,9 +703,9 @@ impl MergePlan {
                 // written as they are.
                 let delete_markers = delete_marker_rows(&written);
                 let written = if delete_markers.contains(&true) {
-                    let written_keys = string_column(&written, key_field)?;
+                    let written_keys = row_record_keys(configs, &written)?;
                     let written_partitions =
-                        string_column(&written, MetaField::PartitionPath.as_ref())?;
+                        row_partition_paths(configs, &written, &self.partition)?;
                     let mut survivors = Vec::with_capacity(written.num_rows());
                     for (row, deleted) in delete_markers.iter().enumerate() {
                         if *deleted {
@@ -690,8 +730,8 @@ impl MergePlan {
                 (merged, matched)
             }
             GroupOp::DeleteKeys { exact, keys_only } => {
-                let old_keys = string_column(&old, key_field)?;
-                let old_partitions = string_column(&old, MetaField::PartitionPath.as_ref())?;
+                let old_keys = row_record_keys(configs, &old)?;
+                let old_partitions = row_partition_paths(configs, &old, &self.partition)?;
                 let mut keep = Vec::with_capacity(old.num_rows());
                 for row in 0..old.num_rows() {
                     let (key, partition) = (old_keys.value(row), old_partitions.value(row));
@@ -712,18 +752,26 @@ impl MergePlan {
                 (vec![filter_record_batch(&old, &keep)?], matched)
             }
             GroupOp::DeleteWhere { filter } => {
-                let mask = filters_to_row_mask(std::slice::from_ref(&filter), &old)?;
+                let mask = filters_to_row_mask_strict(std::slice::from_ref(&filter), &old)?;
                 let mut selected = Vec::with_capacity(old.num_rows());
                 let mut matched = 0usize;
-                let old_keys = string_column(&old, key_field)?;
-                let old_partitions = string_column(&old, MetaField::PartitionPath.as_ref())?;
+                // Only the record index's tombstones need the keys, and a
+                // table without populated meta fields may have no key fields.
+                let old_keys = if ctx.collect_rli_deletes {
+                    Some((
+                        row_record_keys(configs, &old)?,
+                        row_partition_paths(configs, &old, &self.partition)?,
+                    ))
+                } else {
+                    None
+                };
                 for index in 0..old.num_rows() {
                     if mask.is_valid(index) && mask.value(index) {
                         matched += 1;
-                        if ctx.collect_rli_deletes {
+                        if let Some((stored_keys, partitions)) = &old_keys {
                             rli_deletes.push((
-                                old_keys.value(index).to_string(),
-                                old_partitions.value(index).to_string(),
+                                stored_keys.value(index).to_string(),
+                                partitions.value(index).to_string(),
                             ));
                         }
                     } else {
@@ -736,7 +784,7 @@ impl MergePlan {
                 (vec![take_batch(&old, &selected)?], matched)
             }
             GroupOp::UpdateWhere { filter, set } => {
-                let mask = filters_to_row_mask(std::slice::from_ref(&filter), &old)?;
+                let mask = filters_to_row_mask_strict(std::slice::from_ref(&filter), &old)?;
                 let (updated, matched) = apply_set_updates(&old, &mask, &set)?;
                 if matched == 0 {
                     return Ok((MergeOutput::unchanged(), None));
@@ -798,16 +846,8 @@ pub(super) async fn abort_requested_instant(
 ) -> Result<()> {
     let storage = table.file_system_view.storage.clone();
     crate::write::markers::delete_marker_dir(storage.as_ref(), instant).await;
-    let dir = timeline_dir(table);
-    let requested = format!("{dir}/{instant}.{}.requested", action.as_ref());
-    let inflight = if action == Action::Commit {
-        format!("{dir}/{instant}.inflight")
-    } else {
-        format!("{dir}/{instant}.{}.inflight", action.as_ref())
-    };
-    storage.delete_file(&requested).await?;
-    storage.delete_file(&inflight).await?;
-    Ok(())
+    crate::write::delete_fencing_files(storage.as_ref(), &timeline_dir(table), instant, action)
+        .await
 }
 
 /// Which result slot worker `matched` counts land in.

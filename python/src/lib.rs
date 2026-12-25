@@ -19,6 +19,7 @@
 use pyo3::prelude::*;
 
 mod internal;
+mod write_handle_internal;
 
 #[cfg(feature = "datafusion")]
 mod datafusion_internal;
@@ -32,12 +33,14 @@ fn _internal(_py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
 
     use internal::{
-        HudiCompactionResult, HudiFileGroupReader, HudiFileSlice, HudiInstant, HudiQueryType,
-        HudiReadOptions, HudiRecordBatchStream, HudiTable, HudiTimeline, HudiWriteResult,
+        HudiCompactionResult, HudiFileGroupReader, HudiFileSlice, HudiInstant, HudiLogBlock,
+        HudiQueryType, HudiReadOptions, HudiRecordBatchStream, HudiTable, HudiTimeline,
+        HudiWriteResult,
     };
     m.add_class::<HudiFileGroupReader>()?;
     m.add_class::<HudiFileSlice>()?;
     m.add_class::<HudiInstant>()?;
+    m.add_class::<HudiLogBlock>()?;
     m.add_class::<HudiQueryType>()?;
     m.add_class::<HudiReadOptions>()?;
     m.add_class::<HudiRecordBatchStream>()?;
@@ -45,9 +48,41 @@ fn _internal(_py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<HudiTimeline>()?;
     m.add_class::<HudiWriteResult>()?;
     m.add_class::<HudiCompactionResult>()?;
+
+    use write_handle_internal::{
+        HudiAppendHandle, HudiCreateHandle, HudiMergeHandle, HudiWriteStatus,
+    };
+    m.add_class::<HudiAppendHandle>()?;
+    m.add_class::<HudiCreateHandle>()?;
+    m.add_class::<HudiMergeHandle>()?;
+    m.add_class::<HudiWriteStatus>()?;
     m.add(
         "HudiCoreError",
         m.py().get_type::<internal::HudiCoreError>(),
+    )?;
+    m.add(
+        "HudiTableNotFoundError",
+        m.py().get_type::<internal::HudiTableNotFoundError>(),
+    )?;
+    m.add(
+        "HudiSchemaMismatchError",
+        m.py().get_type::<internal::HudiSchemaMismatchError>(),
+    )?;
+    m.add(
+        "HudiUnsupportedError",
+        m.py().get_type::<internal::HudiUnsupportedError>(),
+    )?;
+    m.add(
+        "HudiWriteConflictError",
+        m.py().get_type::<internal::HudiWriteConflictError>(),
+    )?;
+    m.add(
+        "HudiInvalidConfigError",
+        m.py().get_type::<internal::HudiInvalidConfigError>(),
+    )?;
+    m.add(
+        "HudiStorageError",
+        m.py().get_type::<internal::HudiStorageError>(),
     )?;
 
     m.add_function(wrap_pyfunction!(internal::_config_keys, m)?)?;
