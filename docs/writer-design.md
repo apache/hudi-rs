@@ -458,25 +458,28 @@ The compaction takes its instant before it checks for pending data instants
 and lists the slices. A write from another process that stores its requested
 file after the check then completes after that instant, so its logs belong to
 the new slice. This relies on timeline times that are comparable between the
-two hosts: their clocks differ by less than such a write takes, they use the
-same time zone, and local time does not go back, as it does when daylight
-saving ends. After the listing the compaction looks for pending data instants
-again and does not run if it would merge the logs of one.
+two hosts: their clocks differ by less than such a write takes until it reads
+the clock for its metadata commit's completion time, they use the same time
+zone, and local time does not go back, as it does when daylight saving ends.
+After the listing the compaction looks for pending data instants again and does
+not run if it would merge the logs of one.
 
 The plan and the merge take exactly the logs whose delta commit completed before
 the instant, as in Java's planner. The completion time comes from the active
 metadata timeline or else from its history. A commit can be archived from both
 active timelines before a compaction has merged it, when a writer archives it
 from the data timeline without waiting for one: Java archives the metadata
-timeline up to the first active data commit. A log whose completion time is in
-neither stays out. Java 1.2.1 also leaves out an archived log that sorts above
-its first active instant, which the instant of a partition build can hold back,
-because it does not look such a log up in the history. The set of instants whose
-blocks a reader accepts does not apply here: it comes from the active timelines,
-and a block that the compaction leaves out is lost with the slice. Every slice
-of the `files`, `column_stats`, `partition_stats` and `record_index` partitions
-with such log files gets a new base HFile (1 MiB data blocks), under a
-`compaction` instant with a `HoodieCompactionPlan` that completes as a `commit`.
+timeline up to the first active data commit. A log whose instant is in neither
+stays out. A history entry that has no completion time counts as completed at
+its requested time, as in Java. Java 1.2.1 also leaves out an archived log that
+sorts above its first active instant, which the instant of a partition build can
+hold back, because it does not look such a log up in the history. The set of
+instants whose blocks a reader accepts does not apply here: it comes from the
+active timelines, and a block that the compaction leaves out is lost with the
+slice. Every slice of the `files`, `column_stats`, `partition_stats` and
+`record_index` partitions with such log files gets a new base HFile (1 MiB data
+blocks), under a `compaction` instant with a `HoodieCompactionPlan` that
+completes as a `commit`.
 
 A base record no log block touches is copied as its key and value bytes
 without being decoded.
