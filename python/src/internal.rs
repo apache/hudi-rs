@@ -45,12 +45,14 @@ use datafusion::error::DataFusionError;
 use hudi::config::plan::HudiPlanConfig;
 use hudi::config::read::HudiReadConfig;
 use hudi::config::table::{HudiTableConfig, TableTypeValue};
-use hudi::error::CoreError;
 use hudi::error::Result as HudiResult;
+use hudi::error::{CoreError, WriteConflictReason};
 use hudi::expr::ExprOperator;
 use hudi::expr::filter::Filter;
 use hudi::file_group::FileGroup;
 use hudi::file_group::file_slice::FileSlice;
+use hudi::file_group::log_file::BlockMetadataKey;
+use hudi::file_group::log_file::summary::LogBlockSummary;
 use hudi::file_group::reader::FileGroupReader;
 use hudi::storage::error::StorageError;
 use hudi::storage::util::{absolute_base_uri, join_path_segments, parse_uri};
@@ -106,14 +108,24 @@ create_exception!(
     hudi._internal,
     HudiWriteConflictError,
     HudiCoreError,
-    "An instant file this write needs already exists, so the write stopped before\n\
-     committing. It changed no rows; a pending instant may remain for rollback.\n\
+    "Another writer's action conflicts with this write, so it stopped before committing.\n\
+     It changed no rows; a pending instant may remain for rollback.\n\
      \n\
-     Another writer may have started the same instant, or a failed write left the file\n\
-     behind, so make sure no other writer is running on the table before retrying. Table\n\
+     Another writer may have started the same instant, or a failed write left an instant\n\
+     file behind; or another writer completed, rolled back or changed what this write\n\
+     depends on. Make sure no other writer is running on the table before retrying. Table\n\
      creation writes the metadata table's first instants under fixed names, so a conflict\n\
      there comes from files a failed creation left behind, and every retry fails the same\n\
-     way until they are removed."
+     way until they are removed.\n\
+     \n\
+     ``reason`` says whether the write's instant is still the caller's.\n\
+     ``\"instant_lost\"``: another writer started, completed or rolled back the instant,\n\
+     may roll it back, or is writing to the table, or a pending rollback targets it, so\n\
+     do not recommit it: finish a pending rollback with ``rollback`` and write again\n\
+     under a new instant.\n\
+     ``\"conflicting_write\"``: the instant is still the caller's, but another\n\
+     writer's commit changed a file group it writes, so roll it back and write again\n\
+     against the table's current state, or give up."
 );
 create_exception!(
     hudi._internal,
@@ -151,11 +163,26 @@ fn core_error_to_py_err(err: CoreError) -> PyErr {
         PyErrorClass::TableNotFound => HudiTableNotFoundError::new_err(message),
         PyErrorClass::SchemaMismatch => HudiSchemaMismatchError::new_err(message),
         PyErrorClass::Unsupported => HudiUnsupportedError::new_err(message),
-        PyErrorClass::WriteConflict => HudiWriteConflictError::new_err(message),
+        PyErrorClass::WriteConflict(reason) => write_conflict_error(message, reason),
         PyErrorClass::InvalidConfig => HudiInvalidConfigError::new_err(message),
         PyErrorClass::Storage => HudiStorageError::new_err(message),
         PyErrorClass::Core => HudiCoreError::new_err(message),
     }
+}
+
+/// A [`HudiWriteConflictError`] whose `reason` attribute names `reason`.
+#[cfg(not(tarpaulin_include))]
+fn write_conflict_error(message: String, reason: WriteConflictReason) -> PyErr {
+    let err = HudiWriteConflictError::new_err(message);
+    Python::attach(|py| {
+        match err
+            .value(py)
+            .setattr(intern!(py, "reason"), reason.as_str())
+        {
+            Ok(()) => err,
+            Err(failed) => failed,
+        }
+    })
 }
 
 /// The Python exception class for a [`CoreError`], one variant per class.
@@ -164,7 +191,7 @@ enum PyErrorClass {
     TableNotFound,
     SchemaMismatch,
     Unsupported,
-    WriteConflict,
+    WriteConflict(WriteConflictReason),
     InvalidConfig,
     Storage,
     Core,
@@ -175,7 +202,7 @@ fn py_error_class(err: &CoreError) -> PyErrorClass {
         CoreError::TableNotFound(_) => PyErrorClass::TableNotFound,
         CoreError::Schema(_) => PyErrorClass::SchemaMismatch,
         CoreError::Unsupported(_) => PyErrorClass::Unsupported,
-        CoreError::WriteConflict(_) => PyErrorClass::WriteConflict,
+        CoreError::WriteConflict { reason, .. } => PyErrorClass::WriteConflict(*reason),
         CoreError::Config(_) => PyErrorClass::InvalidConfig,
         CoreError::Storage(
             StorageError::ObjectStoreError(_)
@@ -863,10 +890,104 @@ impl HudiFileGroupReader {
         Ok(HudiRecordBatchStream::from_stream(stream, None))
     }
 
+    /// Describe the blocks of one log file, without decoding its data records.
+    ///
+    /// Every block is returned, in file order, including corrupt blocks, rollback
+    /// blocks, and blocks written by a commit that did not complete.
+    ///
+    /// Parameters:
+    ///     log_file_path (str): The path of the log file, relative to the table's base
+    ///         path, such as one of :meth:`HudiFileSlice.log_files_relative_paths`.
+    ///
+    /// Returns:
+    ///     List[HudiLogBlock]: The blocks of the file.
+    ///
+    /// Raises:
+    ///     HudiCoreError: If the file cannot be read, or a block that is not corrupt cannot
+    ///         be parsed.
+    fn read_log_blocks(&self, log_file_path: &str, py: Python) -> PyResult<Vec<HudiLogBlock>> {
+        let blocks = py.detach(|| {
+            rt().block_on(self.inner.read_log_blocks(log_file_path))
+                .map_err(PythonError::from)
+        })?;
+        Ok(blocks.into_iter().map(HudiLogBlock::from).collect())
+    }
+
     /// Whether this reader targets a metadata table (base path ends with ``.hoodie/metadata``).
     #[getter]
     fn is_metadata_table(&self) -> bool {
         self.inner.is_metadata_table()
+    }
+}
+
+/// One block of a log file, as returned by :meth:`HudiFileGroupReader.read_log_blocks`.
+///
+/// Attributes:
+///     block_type (str): The kind of block: ``AVRO_DATA_BLOCK``, ``PARQUET_DATA_BLOCK``,
+///         ``HFILE_DATA_BLOCK``, ``CDC_DATA_BLOCK``, ``DELETE_BLOCK``, ``COMMAND_BLOCK`` (a
+///         rollback), or ``CORRUPT_BLOCK``.
+///     instant_time (Optional[str]): The instant that wrote the block. ``None`` when the header
+///         does not record one, as for a corrupt block.
+///     target_instant_time (Optional[str]): The instant a rollback block rolls back.
+///     record_count (Optional[int]): The records a block declares: rows of a data block,
+///         deleted keys of a delete block, and 0 for a command block. Data blocks are
+///         not decoded to count them; a delete block is. ``None`` for a corrupt block, and for a block whose content
+///         is in a version that cannot be counted, such as the delete blocks of Hudi 0.13 and
+///         earlier.
+///     header (Dict[str, str]): The block's header, keyed by the names Hudi's Java
+///         ``HeaderMetadataType`` uses, such as ``INSTANT_TIME`` and ``SCHEMA``.
+///     footer (Dict[str, str]): The block's footer.
+///     offset (int): Byte offset in the log file where the block starts.
+///     size (int): Bytes from the start of the block to the next one or the end of the file.
+#[cfg(not(tarpaulin_include))]
+#[derive(Clone, Debug)]
+#[pyclass(from_py_object, get_all)]
+pub struct HudiLogBlock {
+    block_type: String,
+    instant_time: Option<String>,
+    target_instant_time: Option<String>,
+    record_count: Option<u64>,
+    header: HashMap<String, String>,
+    footer: HashMap<String, String>,
+    offset: u64,
+    size: u64,
+}
+
+#[cfg(not(tarpaulin_include))]
+#[pymethods]
+impl HudiLogBlock {
+    fn __repr__(&self) -> String {
+        let or_none = |value: Option<String>| value.unwrap_or_else(|| "None".to_string());
+        format!(
+            "HudiLogBlock(block_type={}, instant_time={}, record_count={}, offset={}, size={})",
+            self.block_type,
+            or_none(self.instant_time.clone()),
+            or_none(self.record_count.map(|count| count.to_string())),
+            self.offset,
+            self.size,
+        )
+    }
+}
+
+#[cfg(not(tarpaulin_include))]
+impl From<LogBlockSummary> for HudiLogBlock {
+    fn from(block: LogBlockSummary) -> Self {
+        let named = |metadata: HashMap<BlockMetadataKey, String>| {
+            metadata
+                .into_iter()
+                .map(|(key, value)| (key.java_name().to_string(), value))
+                .collect()
+        };
+        HudiLogBlock {
+            block_type: block.block_type.java_name().to_string(),
+            instant_time: block.instant_time().map(String::from),
+            target_instant_time: block.target_instant_time().map(String::from),
+            record_count: block.record_count,
+            header: named(block.header),
+            footer: named(block.footer),
+            offset: block.offset,
+            size: block.size,
+        }
     }
 }
 
@@ -2943,7 +3064,7 @@ impl HudiTimeline {
     }
 
     /// Returns the completed ``replacecommit`` instants whose commit metadata has
-    /// ``operationType`` ``cluster``.
+    /// ``operationType`` ``CLUSTER``.
     ///
     /// Reads the commit metadata of every completed replace commit, and raises
     /// ``HudiCoreError`` if one of them has no operation type.
@@ -3227,7 +3348,7 @@ mod tests {
     use arrow::record_batch::{RecordBatch, RecordBatchReader};
     use hudi::WriteResult;
     use hudi::config::error::ConfigError;
-    use hudi::error::{CoreError, Result as HudiResult};
+    use hudi::error::{CoreError, Result as HudiResult, WriteConflictReason};
     use hudi::expr::ExprOperator;
     use hudi::expr::filter::Filter;
     use hudi::object_store;
@@ -3728,7 +3849,20 @@ mod tests {
             (CoreError::TableNotFound(msg()), PyErrorClass::TableNotFound),
             (CoreError::Schema(msg()), PyErrorClass::SchemaMismatch),
             (CoreError::Unsupported(msg()), PyErrorClass::Unsupported),
-            (CoreError::WriteConflict(msg()), PyErrorClass::WriteConflict),
+            (
+                CoreError::WriteConflict {
+                    reason: WriteConflictReason::InstantLost,
+                    message: msg(),
+                },
+                PyErrorClass::WriteConflict(WriteConflictReason::InstantLost),
+            ),
+            (
+                CoreError::WriteConflict {
+                    reason: WriteConflictReason::ConflictingWrite,
+                    message: msg(),
+                },
+                PyErrorClass::WriteConflict(WriteConflictReason::ConflictingWrite),
+            ),
             (
                 CoreError::Config(ConfigError::ParseLine(msg())),
                 PyErrorClass::InvalidConfig,

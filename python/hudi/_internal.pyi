@@ -40,6 +40,7 @@ from typing import (
     ClassVar,
     Dict,
     List,
+    Literal,
     Optional,
     Protocol,
     Sequence,
@@ -97,15 +98,27 @@ class HudiUnsupportedError(HudiCoreError):
 
 class HudiWriteConflictError(HudiCoreError):
     """
-    An instant file this write needs already exists, so the write stopped before
-    committing. It changed no rows; a pending instant may remain for rollback.
+    Another writer's action conflicts with this write, so it stopped before committing.
+    It changed no rows; a pending instant may remain for rollback.
 
-    Another writer may have started the same instant, or a failed write left the file
-    behind, so make sure no other writer is running on the table before retrying. Table
+    Another writer may have started the same instant, or a failed write left an instant
+    file behind; or another writer completed, rolled back or changed what this write
+    depends on. Make sure no other writer is running on the table before retrying. Table
     creation writes the metadata table's first instants under fixed names, so a conflict
     there comes from files a failed creation left behind, and every retry fails the same
     way until they are removed.
+
+    ``reason`` says whether the write's instant is still the caller's.
+    ``"instant_lost"``: another writer started, completed or rolled back the instant,
+    may roll it back, or is writing to the table, or a pending rollback targets it, so
+    do not recommit it: finish a pending rollback with ``rollback`` and write again
+    under a new instant.
+    ``"conflicting_write"``: the instant is still the caller's, but another
+    writer's commit changed a file group it writes, so roll it back and write again
+    against the table's current state, or give up.
     """
+
+    reason: Literal["instant_lost", "conflicting_write"]
 
 class HudiInvalidConfigError(HudiCoreError):
     """
@@ -393,12 +406,65 @@ class HudiFileGroupReader:
         """
         ...
 
+    def read_log_blocks(self, log_file_path: str) -> List["HudiLogBlock"]:
+        """
+        Describe the blocks of one log file, without decoding its data records.
+
+        Every block is returned, in file order, including corrupt blocks, rollback
+        blocks, and blocks written by a commit that did not complete.
+
+        Parameters:
+            log_file_path (str): The path of the log file, relative to the table's base
+                path, such as one of :meth:`HudiFileSlice.log_files_relative_paths`.
+
+        Returns:
+            List[HudiLogBlock]: The blocks of the file.
+
+        Raises:
+            HudiCoreError: If the file cannot be read, or a block that is not corrupt cannot
+                be parsed.
+        """
+        ...
+
     @property
     def is_metadata_table(self) -> bool:
         """
         Whether this reader targets a metadata table (base path ends with ``.hoodie/metadata``).
         """
         ...
+
+@dataclass(init=False)
+class HudiLogBlock:
+    """
+    One block of a log file, as returned by :meth:`HudiFileGroupReader.read_log_blocks`.
+
+    Attributes:
+        block_type (str): The kind of block: ``AVRO_DATA_BLOCK``, ``PARQUET_DATA_BLOCK``,
+            ``HFILE_DATA_BLOCK``, ``CDC_DATA_BLOCK``, ``DELETE_BLOCK``, ``COMMAND_BLOCK`` (a
+            rollback), or ``CORRUPT_BLOCK``.
+        instant_time (Optional[str]): The instant that wrote the block. ``None`` when the header
+            does not record one, as for a corrupt block.
+        target_instant_time (Optional[str]): The instant a rollback block rolls back.
+        record_count (Optional[int]): The records a block declares: rows of a data block,
+            deleted keys of a delete block, and 0 for a command block. Data blocks are
+            not decoded to count them; a delete block is. ``None`` for a corrupt block, and for a block whose content
+            is in a version that cannot be counted, such as the delete blocks of Hudi 0.13 and
+            earlier.
+        header (Dict[str, str]): The block's header, keyed by the names Hudi's Java
+            ``HeaderMetadataType`` uses, such as ``INSTANT_TIME`` and ``SCHEMA``.
+        footer (Dict[str, str]): The block's footer.
+        offset (int): Byte offset in the log file where the block starts.
+        size (int): Bytes from the start of the block to the next one or the end of the file.
+    """
+
+    block_type: str
+    instant_time: Optional[str]
+    target_instant_time: Optional[str]
+    record_count: Optional[int]
+    header: Dict[str, str]
+    footer: Dict[str, str]
+    offset: int
+    size: int
 
 @dataclass(init=False)
 class HudiFileSlice:
@@ -1676,7 +1742,7 @@ class HudiTimeline:
     def get_completed_clustering_commits(self, desc: bool = False) -> List[HudiInstant]:
         """
         Returns the completed ``replacecommit`` instants whose commit metadata has
-        ``operationType`` ``cluster``.
+        ``operationType`` ``CLUSTER``.
 
         Reads the commit metadata of every completed replace commit, and raises
         ``HudiCoreError`` if one of them has no operation type.

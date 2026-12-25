@@ -34,10 +34,17 @@ use crate::metadata::table::encode::{
 };
 
 /// Per-column range extracted from a written Parquet base file.
-#[derive(Debug, Clone)]
+///
+/// Its serde form is the one a checkpointed `WriteStatus` carries, which Java
+/// has no counterpart of; the field names are Java
+/// `HoodieColumnRangeMetadata`'s where it has the field.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ColumnRangeStats {
     pub column_name: String,
+    #[serde(default)]
     pub min_value: Option<ColumnStatValue>,
+    #[serde(default)]
     pub max_value: Option<ColumnStatValue>,
     /// False when the parquet footer gave truncated/absent statistics, so the
     /// bounds are UNKNOWN rather than absent. Readers treat a published record

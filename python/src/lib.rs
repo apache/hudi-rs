@@ -34,13 +34,14 @@ fn _internal(_py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     use internal::{
         HudiCompactionResult, HudiFileGroup, HudiFileGroupReader, HudiFileSlice, HudiInstant,
-        HudiQueryType, HudiReadOptions, HudiRecordBatchStream, HudiTable, HudiTimeline,
-        HudiWriteResult,
+        HudiLogBlock, HudiQueryType, HudiReadOptions, HudiRecordBatchStream, HudiTable,
+        HudiTimeline, HudiWriteResult,
     };
     m.add_class::<HudiFileGroup>()?;
     m.add_class::<HudiFileGroupReader>()?;
     m.add_class::<HudiFileSlice>()?;
     m.add_class::<HudiInstant>()?;
+    m.add_class::<HudiLogBlock>()?;
     m.add_class::<HudiQueryType>()?;
     m.add_class::<HudiReadOptions>()?;
     m.add_class::<HudiRecordBatchStream>()?;

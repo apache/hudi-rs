@@ -101,9 +101,10 @@ enum RewriteKind {
 type Fencing = futures::future::BoxFuture<'static, Result<()>>;
 
 /// Critical section 1: request the action. Mints the instant time under the
-/// table lock and returns it with the [`Fencing`] that stores its fencing
-/// files (requested + inflight) and releases the lock; the write's heavy work
-/// runs unlocked.
+/// table lock and returns it with the [`Fencing`] that starts its heartbeat,
+/// stores its fencing files (requested + inflight), releases the lock and
+/// refuses the write when the timeline shows another writer (see
+/// [`crate::write::WriteFence`]); the write's heavy work runs unlocked.
 ///
 /// A caller may read and plan while the instant is fenced, and awaits the
 /// fencing before it stores a marker or a data file. `kind` picks the
@@ -138,10 +139,10 @@ async fn begin_instant(
     requested_bytes: Vec<u8>,
 ) -> Result<(String, Fencing)> {
     let storage = table.file_system_view.storage.clone();
-    let timeline_dir = timeline_dir(table);
     let inflight_bytes =
         crate::write::inflight_commit_metadata_bytes(operation, is_layout_two(table))?;
     let fences_metadata_commit = crate::write::metadata::fences_metadata_commit_with_instant(table);
+    let fence = crate::write::WriteFence::new(table, fences_metadata_commit)?;
     let lock = crate::write::lock::lock_provider_for(table);
     let critical_section = lock.lock().await?;
     let instant = generate_instant_time(&crate::write::metadata::timeline_timezone(
@@ -150,23 +151,22 @@ async fn begin_instant(
     .await;
     let fenced = instant.clone();
     let fencing = Box::pin(async move {
-        let _critical_section = critical_section;
-        crate::write::fence_timeline_instant_and(
-            storage.as_ref(),
-            &timeline_dir,
-            &fenced,
-            action,
-            requested_bytes,
-            inflight_bytes,
-            async {
-                if fences_metadata_commit {
-                    crate::write::metadata::fence_metadata_commit(storage.as_ref(), &fenced)
-                        .await?;
-                }
-                Ok(())
-            },
-        )
-        .await
+        fence
+            .fence(
+                &fenced,
+                action,
+                requested_bytes,
+                inflight_bytes,
+                critical_section,
+                async {
+                    if fences_metadata_commit {
+                        crate::write::metadata::fence_metadata_commit(storage.as_ref(), &fenced)
+                            .await?;
+                    }
+                    Ok(())
+                },
+            )
+            .await
     });
     Ok((instant, fencing))
 }
@@ -244,6 +244,7 @@ pub async fn upsert_batches(
         return mor_upsert_batches(table, batches, options).await;
     }
     ensure_rewrite_supported(table)?;
+    ensure_cow_upsert_ordering_supported(table)?;
     if batches.is_empty() {
         return Err(CoreError::Write(
             "upsert requires at least one RecordBatch".to_string(),
@@ -976,25 +977,40 @@ async fn rli_deletes_for_replaced_groups(
     if !is_record_index_enabled(table) || replaced.is_empty() {
         return Ok(Vec::new());
     }
-    let key_field = MetaField::RecordKey.as_ref();
+    let populates_meta_fields = cow::populates_meta_fields(&table.hudi_configs);
     // Record keys only: never materialize a replaced group's data columns.
-    let options = ReadOptions::new().with_projection([key_field]);
+    // Without populated meta fields the keys are derived from the configured
+    // record key fields, as the rows were keyed when they were written.
+    let options = if populates_meta_fields {
+        ReadOptions::new().with_projection([MetaField::RecordKey.as_ref()])
+    } else {
+        ReadOptions::new().with_projection(crate::keygen::record_key::configured_record_key_fields(
+            &table.hudi_configs,
+        )?)
+    };
     let reader = table
         .create_file_group_reader_with_options(Some(&options), std::iter::empty::<(&str, String)>())
         .await?;
     let millis = crate::write::metadata::instant_millis(&table.hudi_configs, instant);
     let mut entries = Vec::new();
     for slice in replaced {
-        let batch = reader.read_file_slice(slice, &options).await?;
-        if batch.num_rows() == 0 {
-            continue;
-        }
-        // A table without populated meta fields has no record keys to index;
-        // there is nothing to tombstone and nothing to fail over.
-        if batch.column_by_name(key_field).is_none() {
-            continue;
-        }
-        for key in keys(&batch, key_field)? {
+        let keys = if populates_meta_fields {
+            // A slice whose files carry no record keys has nothing to tombstone.
+            let Some(keys) =
+                crate::write::metadata::record_keys_of_slice(&reader, slice, &options).await?
+            else {
+                continue;
+            };
+            keys
+        } else {
+            let batch = reader.read_file_slice(slice, &options).await?;
+            cow::row_record_keys(&table.hudi_configs, &batch)?
+                .iter()
+                .flatten()
+                .map(str::to_string)
+                .collect()
+        };
+        for key in keys {
             if surviving_keys.contains(&key) {
                 continue;
             }
@@ -1071,8 +1087,10 @@ pub async fn overwrite_batches(table: &mut Table, batches: &[RecordBatch]) -> Re
     let file_name = format!("{file_id}_0-0-0_{instant}.parquet");
     let batches = prepare_batches_for_write(&table.hudi_configs, batches, &instant, &file_name)?;
     let replacement = concat(&batches)?;
-    let surviving: HashSet<String> = keys(&replacement, MetaField::RecordKey.as_ref())?
-        .into_iter()
+    let surviving: HashSet<String> = cow::row_record_keys(&table.hudi_configs, &replacement)?
+        .iter()
+        .flatten()
+        .map(str::to_string)
         .collect();
     let rli_deletes =
         rli_deletes_for_replaced_groups(table, &replaced_slices, &surviving, &instant).await?;
@@ -1140,7 +1158,14 @@ pub async fn dynamic_partition_overwrite_batches(
     let (file_ids, old_paths, log_only, replaced_slices, replaced_log_paths) =
         replaced_groups_from_listing(table, Some(&partition_paths)).await?;
     let replacement = if !file_ids.is_empty() {
-        let table_schema = std::sync::Arc::new(table.get_schema_with_meta_fields().await?);
+        // A table without populated meta fields writes no meta columns, so the
+        // replacement aligns to the data schema alone.
+        let table_schema =
+            std::sync::Arc::new(if cow::populates_meta_fields(&table.hudi_configs) {
+                table.get_schema_with_meta_fields().await?
+            } else {
+                table.get_schema().await?
+            });
         crate::write::align_batch_to_schema(&replacement, &table_schema).ok_or_else(|| {
             CoreError::Schema(
                 "overwrite batch schema does not match the current table schema".to_string(),
@@ -1149,8 +1174,10 @@ pub async fn dynamic_partition_overwrite_batches(
     } else {
         replacement
     };
-    let surviving: HashSet<String> = keys(&replacement, MetaField::RecordKey.as_ref())?
-        .into_iter()
+    let surviving: HashSet<String> = cow::row_record_keys(&table.hudi_configs, &replacement)?
+        .iter()
+        .flatten()
+        .map(str::to_string)
         .collect();
     let rli_deletes =
         rli_deletes_for_replaced_groups(table, &replaced_slices, &surviving, &instant).await?;

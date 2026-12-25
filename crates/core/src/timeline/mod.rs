@@ -116,6 +116,10 @@ pub(crate) struct ListedInstants {
     /// [`Timeline::pending_instants`], which covers only
     /// [`DEFAULT_LOADING_ACTIONS`].
     pub pending: HashSet<String>,
+    /// Request times of [`Self::pending`] instants of the actions that write
+    /// metadata table index records: commits, delta commits, replace commits,
+    /// compactions, clusterings and log compactions.
+    pub pending_writes: HashSet<String>,
     /// Completed rollback and restore instants.
     pub rollbacks_and_restores: Vec<Instant>,
     /// The greatest requested or completion time listed, across every action.
@@ -241,8 +245,10 @@ impl Timeline {
             None,
         )?;
         let admitted = TimelineLoader::instants_from_files(&files, selector, false);
+        let pending = TimelineLoader::pending_instant_times(&files);
         self.listed = Arc::new(ListedInstants {
-            pending: TimelineLoader::pending_instant_times(&files),
+            pending_writes: TimelineLoader::pending_write_instant_times(&files, &pending),
+            pending,
             rollbacks_and_restores: TimelineLoader::instants_from_files(
                 &files,
                 &rollbacks_and_restores,
@@ -647,7 +653,8 @@ impl Timeline {
                 .ok_or_else(|| {
                     CoreError::CommitMetadata("Failed to get operation type".to_string())
                 })?;
-            if op_type == "cluster" {
+            // Java writes the `WriteOperationType` enum name, not its lower-case value.
+            if op_type == "CLUSTER" {
                 clustering_instants.push(instant);
             }
         }
@@ -1619,6 +1626,40 @@ mod tests {
             assert_eq!(instant.action, Action::ReplaceCommit);
             assert_eq!(instant.state, State::Completed);
         }
+    }
+
+    #[tokio::test]
+    async fn test_get_completed_clustering_commits_v9() {
+        let base_url = SampleTable::V9TxnsSimpleNometa.url_to_mor_avro();
+        let timeline = create_test_timeline(base_url).await;
+        let clustering = timeline
+            .get_completed_clustering_commits(false)
+            .await
+            .unwrap();
+        let timestamps: Vec<_> = clustering
+            .iter()
+            .map(|i| i.requested_time.as_str())
+            .collect();
+        assert_eq!(timestamps, ["20260307135840454"]);
+
+        // An insert-overwrite replacecommit is not a clustering.
+        let base_url = SampleTable::V9TxnsSimpleOverwrite.url_to_cow();
+        let timeline = create_test_timeline(base_url).await;
+        assert_eq!(
+            timeline
+                .get_completed_replacecommits(false)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            timeline
+                .get_completed_clustering_commits(false)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]
