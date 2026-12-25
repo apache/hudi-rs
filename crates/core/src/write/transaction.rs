@@ -1035,8 +1035,8 @@ fn touches_existing_file_group(stat: &HoodieWriteStat) -> bool {
 /// reads (`BaseSparkCommitActionExecutor#clusteringHandleUpdate`,
 /// `DeletePartitionUtils#checkForPendingTableServiceActions`, and the pending
 /// clustering candidates of
-/// `SimpleConcurrentFileWritesConflictResolutionStrategy`). This crate does
-/// not read clustering plans, so any pending clustering refuses a
+/// `SimpleConcurrentFileWritesConflictResolutionStrategy`). A staged commit
+/// does not read clustering plans, so any pending clustering refuses a
 /// replacecommit or a commit that writes an existing file group. A pending
 /// clustering is a `.clustering.*` instant: table version 8 names it so,
 /// and the upgrade to it renames version 6's clustering replacecommits.

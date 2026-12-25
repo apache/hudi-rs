@@ -1127,8 +1127,9 @@ class HudiTable:
         """
         Compact a merge-on-read table (experimental): every file group whose latest
         file slice carries log files gets a new base file holding its merged rows, under one
-        compaction instant that completes as a commit. Rows keep their commit time,
-        so incremental reads see no new rows from a compaction.
+        compaction instant that completes as a commit. A file group a pending clustering
+        plans is left out. Rows keep their commit time, so incremental reads see no new
+        rows from a compaction.
 
         Compaction also runs on its own after a delta commit when the table was
         opened with ``hoodie.compact.inline`` (in the write call) or
@@ -1141,7 +1142,8 @@ class HudiTable:
             HudiCompactionResult: No commit is created when no file group has log files.
 
         Raises:
-            HudiCoreError: If the table is copy-on-write.
+            HudiCoreError: If the table is copy-on-write, or if
+                ``hoodie.read.file.group.reader.version`` is ``1``.
         """
         ...
     def await_compaction(self) -> Optional["HudiCompactionResult"]:

@@ -346,8 +346,8 @@ following Java's write client:
    Java refuses to replace or write a file group a pending clustering plan
    reads
    (`DeletePartitionUtils#checkForPendingTableServiceActions` and the
-   pending clustering candidates of its conflict resolution), and this
-   crate does not read clustering plans. A pending clustering is a
+   pending clustering candidates of its conflict resolution), and a staged
+   commit does not read clustering plans. A pending clustering is a
    `.clustering.*` instant.
 5. `pending_commits()` lists inflight commit or deltacommit, and
    replacecommit, instants, including those other writers left behind.

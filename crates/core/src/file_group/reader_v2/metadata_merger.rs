@@ -25,9 +25,11 @@
 //! partition types take the newer record whole, one folds a map, and two share a
 //! rule that combines statistics.
 //!
-//! Selection is on the payload class, not on the merge strategy id. Every
-//! payload-based custom table carries the same all-zeros strategy id, so the id
-//! says only that the payload decides; it cannot say which payload.
+//! Selection is on the payload class, not on the merge strategy id. From table
+//! version 8 on, every payload-based custom table carries the same all-zeros
+//! strategy id, so the id says only that the payload decides; it cannot say which
+//! payload. Before version 8 the id does not count when there is a payload class:
+//! Hudi 0.15 writes the event-time id beside the metadata payload.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -39,6 +41,7 @@ use arrow_buffer::OffsetBuffer;
 use arrow_schema::{DataType, Field, Fields};
 
 use crate::Result;
+use crate::config::table::HudiTableConfig;
 use crate::error::CoreError;
 use crate::file_group::reader_v2::buffered_record::{BufferedRecord, DeleteRecord, RecordPayload};
 use crate::file_group::reader_v2::record_merger::BufferedRecordMerger;
@@ -112,10 +115,11 @@ impl CustomMerger {
 
 /// Which custom merger a table's config selects, if any.
 ///
-/// The payload class is the discriminator. The strategy id is consulted only to
-/// confirm it defers to the payload: an id naming a merger of its own is not
-/// something this crate implements, so it resolves to `None` and CUSTOM stays
-/// refused.
+/// The payload class is the discriminator. From table version 8 on, the strategy
+/// id is consulted to confirm it defers to the payload: an id naming a merger of
+/// its own is not something this crate implements, so it resolves to `None` and
+/// CUSTOM stays refused. Before version 8 the payload class wins over the id, as
+/// in `infer_merge_mode`.
 pub fn resolve_custom_merger(table_config: &HashMap<String, String>) -> Option<CustomMerger> {
     let lookup = |keys: &[&str]| -> String {
         keys.iter()
@@ -126,8 +130,14 @@ pub fn resolve_custom_merger(table_config: &HashMap<String, String>) -> Option<C
     let payload_class = lookup(&PAYLOAD_CLASS_KEYS);
     let strategy_id = lookup(&RECORD_MERGE_STRATEGY_ID_KEYS);
 
-    let defers_to_payload =
-        strategy_id.is_empty() || strategy_id.eq_ignore_ascii_case(PAYLOAD_BASED_STRATEGY_ID);
+    let table_version = table_config
+        .get(HudiTableConfig::TableVersion.as_ref())
+        .and_then(|v| v.trim().parse::<isize>().ok())
+        .unwrap_or(6);
+
+    let defers_to_payload = table_version < 8
+        || strategy_id.is_empty()
+        || strategy_id.eq_ignore_ascii_case(PAYLOAD_BASED_STRATEGY_ID);
     if !defers_to_payload {
         return None;
     }
@@ -1143,36 +1153,34 @@ mod tests {
             ]),
             None
         );
-        // An id naming a merger of its own is not deferring to the payload.
-        assert_eq!(
-            with(&[
-                ("hoodie.compaction.payload.class", METADATA_PAYLOAD_CLASS),
-                (
-                    "hoodie.record.merge.strategy.id",
-                    "eeb8d96f-b1e4-49fd-bbf8-28ac514178e5"
-                ),
-            ]),
-            None
-        );
+        // From version 8 on, an id naming a merger of its own is not deferring to
+        // the payload, under either of its keys. Before version 8, or with no
+        // version stated, the payload class wins: Hudi 0.15 writes this very pair.
+        for strategy_key in RECORD_MERGE_STRATEGY_ID_KEYS {
+            for (version, expected) in [
+                (Some("9"), None),
+                (Some("8"), None),
+                (Some("6"), Some(CustomMerger::MetadataPayload)),
+                (None, Some(CustomMerger::MetadataPayload)),
+            ] {
+                let mut pairs = vec![
+                    ("hoodie.compaction.payload.class", METADATA_PAYLOAD_CLASS),
+                    (strategy_key, "eeb8d96f-b1e4-49fd-bbf8-28ac514178e5"),
+                ];
+                pairs.extend(version.map(|v| ("hoodie.table.version", v)));
+                assert_eq!(
+                    with(&pairs),
+                    expected,
+                    "{strategy_key}, version {version:?}"
+                );
+            }
+        }
         // No id at all still defers to the payload.
         assert_eq!(
             with(&[("hoodie.compaction.payload.class", METADATA_PAYLOAD_CLASS)]),
             Some(CustomMerger::MetadataPayload)
         );
         assert_eq!(with(&[]), None);
-        // A table written before version 8 states the strategy under the older
-        // key. Reading only the newer one makes a real custom merger look like
-        // no merger at all, which admits a table this crate must refuse.
-        assert_eq!(
-            with(&[
-                ("hoodie.compaction.payload.class", METADATA_PAYLOAD_CLASS),
-                (
-                    "hoodie.compaction.record.merger.strategy",
-                    "eeb8d96f-b1e4-49fd-bbf8-28ac514178e5"
-                ),
-            ]),
-            None
-        );
         // And the payload class under the keys a pre-v8 table writes it under.
         for key in [
             "hoodie.datasource.write.payload.class",
