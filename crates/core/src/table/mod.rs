@@ -2174,6 +2174,7 @@ impl Table {
         table_schema: &Schema,
         valid_instants: Option<&HashSet<String>>,
     ) -> Option<HashSet<(String, String)>> {
+        use crate::expr::ExprOperator;
         use crate::keygen::{KeyGeneratorKind, key_generator_kind};
 
         let version = self.record_index_version_for_read(filters, timestamp)?;
@@ -2186,6 +2187,7 @@ impl Table {
         let [key_field] = key_fields.as_slice() else {
             return None;
         };
+        table_schema.field_with_name(key_field).ok()?;
         // A complex key generator stores a single-field key as `field:value`
         // from table version 9; below it the stored form depends on the writer
         // release, so the index cannot be asked.
@@ -2204,6 +2206,15 @@ impl Table {
                 values
             }
         });
+        // A filter on a key of another type asks for a key that is not looked up.
+        if by_field.is_none()
+            && filters.iter().any(|filter| {
+                filter.field == *key_field
+                    && matches!(filter.operator, ExprOperator::Eq | ExprOperator::In)
+            })
+        {
+            return None;
+        }
         let by_meta_field = values_asked_for(filters, table_schema, MetaField::RecordKey.as_ref());
         let keys = match (by_field, by_meta_field) {
             (Some(a), Some(b)) => a.intersection(&b).cloned().collect(),

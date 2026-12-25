@@ -39,10 +39,10 @@ use crate::table::Table;
 use crate::timeline::selector::InstantRange;
 use crate::util::concurrency::{available_cores, bounded_in_order, spawn_aborting};
 use crate::write::metadata::{
-    DEFAULT_RLI_NUM_FILE_GROUPS, RECORD_INDEX_FILE_ID_PREFIX, epoch_millis_to_instant_in,
-    map_record_key_to_file_group_index, mdt_partition_latest_slices_for_write,
-    mdt_partition_latest_slices_with_instants, record_index_file_id, shard_count_from_slices,
-    timeline_timezone,
+    CommittedInstants, DEFAULT_RLI_NUM_FILE_GROUPS, RECORD_INDEX_FILE_ID_PREFIX,
+    epoch_millis_to_instant_in, map_record_key_to_file_group_index,
+    mdt_partition_latest_slices_for_write, mdt_partition_latest_slices_with_instants,
+    record_index_file_id, shard_count_from_slices, timeline_timezone,
 };
 
 /// Metadata-table record-level index (global: key = record key).
@@ -284,6 +284,9 @@ pub(super) async fn index_slices(
             mdt_partition_latest_slices_for_write(table, partition).await?,
         ));
     };
+    // Listed before the partition: a build that is complete here had written
+    // all of its files by then.
+    let opened = table.get_or_init_metadata_table().await?;
     let Some((slices, file_sizes, instants)) =
         mdt_partition_latest_slices_with_instants(storage, partition).await?
     else {
@@ -307,46 +310,54 @@ pub(super) async fn index_slices(
         .iter()
         .any(|(_, base, _)| base.as_deref().is_some_and(compacted_after));
     // An index dropped and built again since the table was opened holds the
-    // table as it was then, in files whose instant sorts below every commit.
-    // What the snapshot cannot see completed after its latest commit began, so
-    // a build that finished before that commit began holds none of it.
+    // table as it was then, and its instant does not say when that was. What
+    // the snapshot cannot see completed after its latest commit began, so a
+    // build that finished before that commit began holds none of it.
     let builds: HashSet<String> = slices
         .iter()
         .flat_map(|(_, base, logs)| base.iter().chain(logs))
-        .filter_map(|path| file_instant(path))
+        .filter_map(|path| build_instant(path, &instants))
         .filter(|instant| {
-            Table::is_partition_build_instant(instant)
-                && instants
-                    .completion_time(instant)
-                    .is_none_or(|built| built >= as_of)
+            instants
+                .completion_time(instant)
+                .is_none_or(|built| built >= as_of)
         })
         .collect();
-    if compacted || !builds.is_empty() {
-        // Listed after the slices, so it shows every compaction, every build
-        // and every commit that can be in the files above.
+    let mut reason = table.partition_built_past_snapshot(opened, &builds).await?;
+    if reason.is_none() && compacted {
+        // Listed after the slices, so it shows every compaction and every
+        // commit that can be in the files above.
         let mdt = table.metadata_table_now().await?;
-        let mut reason = table.partition_built_past_snapshot(&mdt, &builds);
-        if reason.is_none() && compacted {
-            reason = table.metadata_table_past_snapshot(&mdt).await?;
-        }
-        if let Some(reason) = reason {
-            log::warn!("{reason}; not using {partition} for this snapshot");
-            return Ok(None);
-        }
+        reason = table.metadata_table_past_snapshot(&mdt).await?;
+    }
+    if let Some(reason) = reason {
+        log::warn!("{reason}; not using {partition} for this snapshot");
+        return Ok(None);
     }
     Ok(Some((slices, file_sizes)))
 }
 
-/// The instant that wrote the metadata table file at `path`.
-fn file_instant(path: &str) -> Option<String> {
+/// The instant that built the index partition, when the file at `path` is one
+/// that a build writes: a base file that no compaction wrote, or the empty log
+/// file that starts a file group.
+///
+/// `create index` builds with an instant of the metadata table's own, and
+/// asynchronous indexing with one like those of the data timeline.
+fn build_instant(path: &str, instants: &CommittedInstants) -> Option<String> {
     let name = path.rsplit('/').next()?;
     if name.starts_with('.') {
         let log: LogFile = name.parse().ok()?;
-        return Some(log.delta_commit_time);
+        let starts_group = log.write_token == INITIAL_LOG_WRITE_TOKEN;
+        return (starts_group || Table::is_partition_build_instant(&log.delta_commit_time))
+            .then_some(log.delta_commit_time);
     }
     let base: BaseFile = name.parse().ok()?;
-    Some(base.commit_time)
+    (!instants.is_compaction(&base.commit_time)).then_some(base.commit_time)
 }
+
+/// The write token of the empty log file that starts each file group of an
+/// index partition, which no task writes.
+const INITIAL_LOG_WRITE_TOKEN: &str = "0-0-0";
 
 /// A file group of an index partition: file id, base file and log files.
 pub(super) type IndexSlice = (String, Option<String>, Vec<String>);
@@ -614,6 +625,35 @@ mod tests {
     use super::*;
     use crate::hfile::HFileReader;
     use crate::metadata::table::encode::decode_record_index_entry;
+
+    #[test]
+    fn test_a_build_is_told_by_the_files_it_writes() {
+        let instants = CommittedInstants::from_files(
+            &[
+                "00000000000000002_20260101000000500.deltacommit",
+                "20260101000001000_20260101000001500.deltacommit",
+                "20260101000002000_20260101000002500.commit",
+            ]
+            .map(|name| crate::storage::file_metadata::FileMetadata::new(name, 0)),
+        );
+        let build = |name: &str| build_instant(&format!("p/{name}"), &instants);
+        // `create index`, asynchronous indexing, and an instant that is no
+        // longer on the timeline, which may have been either.
+        for instant in [
+            "00000000000000002",
+            "20260101000001000",
+            "20250101000000000",
+        ] {
+            let expected = Some(instant.to_string());
+            let base = format!("s-0000-0_1-2-3_{instant}.hfile");
+            assert_eq!(build(&base), expected);
+            let first_log = format!(".s-0000-0_{instant}.log.1_0-0-0");
+            assert_eq!(build(&first_log), expected);
+        }
+        // A compaction, and the changes of a commit.
+        assert_eq!(build("s-0000-0_1-2-3_20260101000002000.hfile"), None);
+        assert_eq!(build(".s-0000-0_20260101000001000.log.1_1-2-3"), None);
+    }
 
     /// A missing shard also shrinks the modulus, so the keys it misroutes are
     /// mostly ones that live in intact shards, not ones in the missing shard.

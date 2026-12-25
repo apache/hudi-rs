@@ -141,37 +141,43 @@ async fn test_indexes_are_used_only_when_asked_for() {
 
 /// A table opened before the update of `b1`, whose index was then dropped and
 /// built again with that update in it.
-#[tokio::test]
-async fn test_an_index_built_after_the_snapshot_is_not_used() {
-    let zip =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../test/data/secondary_index/cow_rebuilt.zip");
-    let path = hudi_test::extract_test_table_fresh(&zip).join("cow_rebuilt");
+/// The table of the fixture `name` opened as it was before the commits that
+/// followed `create index`, with all of its later files there, and opened now.
+async fn before_and_after_the_rebuild(name: &str) -> (Table, Table) {
+    let zip = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(format!("../test/data/secondary_index/{name}.zip"));
+    let path = hudi_test::extract_test_table_fresh(&zip).join(name);
     let timeline = path.join(".hoodie/timeline");
-    let update = std::fs::read_dir(&timeline)
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-        .filter(|file| file.contains('_') && file.ends_with(".commit"))
-        .max()
-        .unwrap();
-    let instant = update.split('_').next().unwrap();
     let files: Vec<String> = std::fs::read_dir(&timeline)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-        .filter(|file| file.as_str() >= instant && file.starts_with("20"))
+        .filter(|file| file.starts_with("20"))
         .collect();
-    // Without the instants of the update and the rebuild, the table opens as it
-    // was before them.
+    let created = files
+        .iter()
+        .filter(|file| file.contains('_') && file.ends_with(".indexing"))
+        .min()
+        .unwrap()
+        .split('_')
+        .next()
+        .unwrap();
+    let later = |file: &&String| &file[..created.len()] > created;
+    // Without its later instants, the table opens as it was before them.
     let aside = path.join("aside");
     std::fs::create_dir(&aside).unwrap();
-    for file in &files {
+    for file in files.iter().filter(later) {
         std::fs::rename(timeline.join(file), aside.join(file)).unwrap();
     }
     let before = open_at(&path).await;
-    for file in &files {
+    for file in files.iter().filter(later) {
         std::fs::rename(aside.join(file), timeline.join(file)).unwrap();
     }
-    let after = open_at(&path).await;
+    (before, open_at(&path).await)
+}
 
+#[tokio::test]
+async fn test_an_index_built_after_the_snapshot_is_not_used() {
+    let (before, after) = before_and_after_the_rebuild("cow_rebuilt").await;
     let b1 = || vec!["b1".to_string()];
     let read = |city| filters(&[("city", "=", city)]);
     assert_eq!(slices_and_ids(&before, &read("old")).await, (3, b1()));
@@ -181,6 +187,22 @@ async fn test_an_index_built_after_the_snapshot_is_not_used() {
     // The record index is as old as it was.
     let key = filters(&[("id", "=", "b1")]);
     assert_eq!(slices_and_ids(&before, &key).await, (1, b1()));
+}
+
+/// Asynchronous indexing builds with an instant like those of the commits.
+#[tokio::test]
+async fn test_an_index_built_asynchronously_after_the_snapshot_is_not_used() {
+    let (before, after) = before_and_after_the_rebuild("cow_rebuilt_async").await;
+    let one = |id: &str| vec![id.to_string()];
+    let read = |city| filters(&[("city", "=", city)]);
+    assert_eq!(slices_and_ids(&before, &read("old")).await, (3, one("b1")));
+    assert_eq!(slices_and_ids(&before, &read("gone")).await, (3, one("c1")));
+    assert_eq!(slices_and_ids(&after, &read("old")).await, (0, vec![]));
+    assert_eq!(slices_and_ids(&after, &read("new")).await, (1, one("b1")));
+    // The record index, which was built again too, no longer has `c1`.
+    let key = filters(&[("id", "=", "c1")]);
+    assert_eq!(slices_and_ids(&before, &key).await.1, one("c1"));
+    assert_eq!(slices_and_ids(&after, &key).await, (0, vec![]));
 }
 
 #[tokio::test]

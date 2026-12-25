@@ -18,7 +18,7 @@
  */
 //! Metadata table bootstrap and files / record_index / stats partition updates.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::Result;
 use crate::config::properties::escape_property;
@@ -2068,6 +2068,9 @@ pub(crate) struct CommittedInstants {
     /// Completed instants, each with its completion time when the timeline
     /// records one.
     completed: HashMap<String, Option<String>>,
+    /// Those of [`Self::completed`] that are compactions, which complete as a
+    /// `commit`.
+    compactions: HashSet<String>,
     earliest_active: Option<String>,
 }
 
@@ -2084,6 +2087,12 @@ impl CommittedInstants {
                         instant.completion_time.clone(),
                     )
                 })
+                .collect(),
+            compactions: mdt_timeline
+                .completed_commits
+                .iter()
+                .filter(|instant| instant.action == Action::Commit)
+                .map(|instant| instant.requested_time.clone())
                 .collect(),
             earliest_active: mdt_timeline.earliest_active_instant.clone(),
         }
@@ -2105,6 +2114,7 @@ impl CommittedInstants {
     pub(crate) fn from_files(files: &[crate::storage::file_metadata::FileMetadata]) -> Self {
         use std::str::FromStr;
         let mut completed: HashMap<String, Option<String>> = HashMap::new();
+        let mut compactions: HashSet<String> = HashSet::new();
         let mut earliest_active: Option<String> = None;
         for file in files {
             let name = &file.name;
@@ -2129,10 +2139,14 @@ impl CommittedInstants {
                 Some((requested, completion)) => (requested, Some(completion.to_string())),
                 None => (times, None),
             };
+            if name.ends_with(".commit") {
+                compactions.insert(requested.to_string());
+            }
             completed.insert(requested.to_string(), completion);
         }
         Self {
             completed,
+            compactions,
             earliest_active,
         }
     }
@@ -2140,6 +2154,11 @@ impl CommittedInstants {
     /// When `timestamp` completed, or `None` when the timeline does not say.
     pub(crate) fn completion_time(&self, timestamp: &str) -> Option<&str> {
         self.completed.get(timestamp)?.as_deref()
+    }
+
+    /// Whether `timestamp` is known to be a compaction.
+    pub(crate) fn is_compaction(&self, timestamp: &str) -> bool {
+        self.compactions.contains(timestamp)
     }
 
     pub(crate) fn is_committed(&self, timestamp: &str) -> bool {

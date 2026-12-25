@@ -613,3 +613,50 @@ async fn test_repeated_key_is_found_outside_its_indexed_location() {
         }
     }
 }
+
+/// As above for a key that is not a string. A filter on it is no lookup, and
+/// one on the record key field next to it must not become one.
+#[tokio::test]
+async fn test_a_filter_on_a_key_of_another_type_is_not_looked_up() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().to_str().unwrap();
+    let mut table = Table::create(path)
+        .with_table_name("t")
+        .with_record_key_fields(["id"])
+        .with_partition_fields(["p"])
+        .with_record_index_enabled(true)
+        .with_option("hoodie.parquet.small.file.limit", "0")
+        .create()
+        .await
+        .unwrap();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("p", DataType::Utf8, false),
+    ]));
+    for partition in ["x", "y"] {
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![7])),
+                Arc::new(StringArray::from(vec![partition])),
+            ],
+        )
+        .unwrap();
+        table.append([batch]).await.unwrap();
+    }
+    let table = Table::new(path).await.unwrap();
+    let rows = async |filters: &[(&str, &str, &str)]| {
+        let options = ReadOptions::new()
+            .with_filters(filters.iter().copied())
+            .unwrap();
+        let batches = table.read(&options).await.unwrap();
+        batches.iter().map(RecordBatch::num_rows).sum::<usize>()
+    };
+    // The index names only the file group in `y`.
+    let meta = ("_hoodie_record_key", "=", "7");
+    assert_eq!(rows(&[meta]).await, 1);
+    for key in [("id", "=", "7"), ("id", "IN", "7,8")] {
+        assert_eq!(rows(&[key]).await, 2);
+        assert_eq!(rows(&[key, meta]).await, 2);
+    }
+}

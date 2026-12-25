@@ -25,7 +25,7 @@ through them. [generate.py](generate.py) writes them:
 
 ```sh
 pip install pyspark==3.5.8
-python generate.py hudi-spark3.5-bundle_2.12-1.2.1.jar <new directory> cow mor mor_two_indexes cow_rebuilt
+python generate.py hudi-spark3.5-bundle_2.12-1.2.1.jar <new directory> cow mor mor_two_indexes cow_rebuilt cow_rebuilt_async
 python generate.py hudi-spark3.5-bundle_2.12-1.0.2.jar <new directory> v8_cow
 ```
 
@@ -36,8 +36,9 @@ python generate.py hudi-spark3.5-bundle_2.12-1.0.2.jar <new directory> v8_cow
 | `mor_two_indexes` | 1.2.1 | 9 | `city`, `note` |
 | `v8_cow` | 1.0.2 | 8 | `city`, `note` |
 | `cow_rebuilt` | 1.2.1 | 9 | `city` |
+| `cow_rebuilt_async` | 1.2.1 | 9 | `city` |
 
-Each but `cow_rebuilt` has four file groups and the same history: three inserts, `create index`,
+Each but the last two has four file groups and the same history: three inserts, `create index`,
 then an update of `b1`'s city, a delete of `c1`, an insert of `d0` and an update of
 `a1`'s note. The metadata table is compacted during it, so the entries are in
 both HFiles and log files.
@@ -47,3 +48,6 @@ not see the change when it updates the second index of a merge-on-read table.
 
 `cow_rebuilt` has the three inserts, `create index` and the update of `b1`'s city;
 then the index is dropped and created again.
+
+`cow_rebuilt_async` also has the delete of `c1`, and then both the record index
+and the index are dropped and created again with `hoodie.metadata.index.async`.

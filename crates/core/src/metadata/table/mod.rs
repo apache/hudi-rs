@@ -62,6 +62,7 @@ use crate::table::ReadOptions;
 use crate::table::Table;
 use crate::table::builder::TableBuilder;
 use crate::table::partition::PartitionPruner;
+use crate::timeline::Timeline;
 use crate::timeline::instant::{Action, Instant, State};
 use crate::timeline::selector::TimelineSelector;
 use crate::util::concurrency::TIMELINE_READ_CONCURRENCY;
@@ -759,34 +760,70 @@ impl Table {
     /// handle's snapshot, or `None` when it can.
     ///
     /// A build reads the data table as it is then, so one that finishes after a
-    /// commit the snapshot cannot see may hold that commit's changes. Its
-    /// instant sorts below every data instant and says nothing of when that was;
-    /// only its completion on `mdt` does. An instant that is no longer on the
-    /// active timeline has no completion time there, so it counts as finished
-    /// after any such commit.
-    pub(crate) fn partition_built_past_snapshot(
+    /// commit the snapshot cannot see may hold that commit's changes. Only its
+    /// completion tells, not its instant. `opened` is the metadata table with
+    /// its timeline as listed before the partition was:
+    ///
+    /// - A build complete there is compared with the unseen commits there. One
+    ///   that completed since did so after the build.
+    /// - A build that is not may be past the snapshot, and the partition may
+    ///   have been listed before all of its files were there.
+    /// - A build that archival has removed has no completion time, so it counts
+    ///   as finished after any unseen commit. Whether an instant that sorts
+    ///   below every data instant is one takes a look at the timeline as it is
+    ///   now, since a new build's instant does too.
+    pub(crate) async fn partition_built_past_snapshot(
         &self,
-        mdt: &Table,
+        opened: &Table,
         builds: &HashSet<String>,
-    ) -> Option<String> {
-        let unseen = self.earliest_unseen_completion(mdt);
-        builds
-            .iter()
-            .find(|build| {
-                if mdt.timeline.listed.pending.contains(*build) {
-                    return true;
-                }
-                let completion = mdt
-                    .timeline
+    ) -> Result<Option<String>> {
+        let timeline = &opened.timeline;
+        let unseen = self.earliest_unseen_completion(opened);
+        let mut now: Option<Table> = None;
+        for build in builds {
+            let completed = |timeline: &Timeline| {
+                timeline
                     .completed_commits
                     .iter()
-                    .find(|instant| instant.requested_time == **build)
-                    .and_then(|instant| instant.completion_time.as_deref());
-                unseen.is_some_and(|unseen| completion.is_none_or(|built| built > unseen))
-            })
-            .map(|build| {
-                format!("The metadata table's {build} is unfinished or past this table's snapshot")
-            })
+                    .find(|instant| instant.requested_time == *build)
+                    .cloned()
+            };
+            let past = if let Some(instant) = completed(timeline) {
+                unseen.is_some_and(|unseen| {
+                    instant
+                        .completion_time
+                        .as_deref()
+                        .is_none_or(|built| built > unseen)
+                })
+            } else if !Self::is_partition_build_instant(build) {
+                // The instants of `create index` sort first whenever they are
+                // from, so they do not show how far archival has come.
+                let archived = timeline
+                    .completed_commits
+                    .iter()
+                    .map(|instant| &instant.requested_time)
+                    .chain(&timeline.pending_instants)
+                    .filter(|instant| !Self::is_partition_build_instant(instant))
+                    .min()
+                    .is_some_and(|earliest| build < earliest);
+                !archived || unseen.is_some()
+            } else {
+                if now.is_none() {
+                    now = Some(self.metadata_table_now().await?);
+                }
+                now.as_ref().is_some_and(|now| {
+                    now.timeline.listed.pending.contains(build)
+                        || completed(&now.timeline).is_some()
+                        || self.earliest_unseen_completion(now).is_some()
+                })
+            };
+            if past {
+                return Ok(Some(format!(
+                    "The metadata table's {build} is unfinished or past this table's snapshot"
+                )));
+            }
+        }
+        Ok(None)
     }
 
     /// Why `mdt` cannot be read as of this handle's snapshot, or `None` when it
@@ -2314,9 +2351,11 @@ mod tests {
             table_at_c5(dir.path()).await;
             let handle = Table::new(dir.path().to_str().unwrap()).await.unwrap();
             let past = async |build: &str| {
-                let mdt = handle.metadata_table_now().await.unwrap();
+                let opened = handle.get_or_init_metadata_table().await.unwrap();
                 handle
-                    .partition_built_past_snapshot(&mdt, &HashSet::from([build.to_string()]))
+                    .partition_built_past_snapshot(opened, &HashSet::from([build.to_string()]))
+                    .await
+                    .unwrap()
                     .is_some()
             };
             let built = "00000000000000000";
@@ -2340,6 +2379,55 @@ mod tests {
             let done = format!("{rebuilt}_99991231235959999.deltacommit");
             std::fs::write(timeline.join(done), "").unwrap();
             assert!(past(rebuilt).await);
+        }
+
+        /// The same for a build of asynchronous indexing, whose instant is like
+        /// those of the data timeline.
+        #[tokio::test]
+        async fn an_asynchronous_partition_build_is_dated_by_its_completion() {
+            let dir = tempfile::tempdir().unwrap();
+            table_at_c5(dir.path()).await;
+            let open = async || Table::new(dir.path().to_str().unwrap()).await.unwrap();
+            let past = async |handle: &Table, build: &str| {
+                let opened = handle.get_or_init_metadata_table().await.unwrap();
+                handle
+                    .partition_built_past_snapshot(opened, &HashSet::from([build.to_string()]))
+                    .await
+                    .unwrap()
+                    .is_some()
+            };
+            let timeline = dir.path().join(".hoodie/metadata/.hoodie/timeline");
+            let complete = |build: &str, completion: &str| {
+                std::fs::write(
+                    timeline.join(format!("{build}_{completion}.deltacommit")),
+                    "",
+                )
+                .unwrap();
+            };
+            let archived = "20000101000000000";
+            let handle = open().await;
+            assert!(!past(&handle, archived).await);
+
+            // One that finished after the metadata table was opened may have been
+            // listed before all of its files were there.
+            let build = crate::write::append::generate_instant_time("local").await;
+            complete(&build, &build);
+            assert!(past(&handle, &build).await);
+            let handle = open().await;
+            assert!(!past(&handle, &build).await);
+
+            // The metadata table is opened after a commit the handle cannot see.
+            let handle = open().await;
+            open()
+                .await
+                .upsert([rows("sf", &[("a", 2)])])
+                .await
+                .unwrap();
+            let late = crate::write::append::generate_instant_time("local").await;
+            complete(&late, &late);
+            assert!(!past(&handle, &build).await);
+            assert!(past(&handle, &late).await);
+            assert!(past(&handle, archived).await);
         }
 
         /// A handle opened on a table with no commits reads the metadata table as

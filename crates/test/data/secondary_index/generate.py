@@ -34,6 +34,7 @@ TABLES = {
     "mor_two_indexes": ("mor", ["city", "note"]),
     "v8_cow": ("cow", ["city", "note"]),
     "cow_rebuilt": ("cow", ["city"]),
+    "cow_rebuilt_async": ("cow", ["city"]),
 }
 
 # One file each, in the partition of the first element. The cities `!` and `~`
@@ -101,6 +102,13 @@ for name in sys.argv[3:]:
     if name == "cow_rebuilt":
         spark.sql(f"drop index idx_city on {table}")
         spark.sql(f"create index idx_city on {table} (city)")
+    elif name == "cow_rebuilt_async":
+        spark.sql(f"delete from {table} where id = 'c1'")
+        spark.sql("set hoodie.metadata.index.async=true")
+        for index, column in (("record_index", "id"), ("idx_city", "city")):
+            spark.sql(f"drop index {index} on {table}")
+            spark.sql(f"create index {index} on {table} ({column})")
+        spark.sql("set hoodie.metadata.index.async=false")
     else:
         spark.sql(f"delete from {table} where id = 'c1'")
         spark.sql(f"insert into {table} values ('d0', 'shared', 'n5', 3, 'y')")
