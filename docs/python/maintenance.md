@@ -67,8 +67,9 @@ When no file group has log files, `compact()` writes nothing and returns a resul
 `requested_time` is `None`. A copy-on-write table has nothing to compact, and `compact()`
 raises `HudiCoreError` there.
 
-Compaction can run beside writes in the same process, but not yet beside another process that writes
-to or compacts the table; see [Compaction beside writes](concurrency.md#compaction-beside-writes).
+Do not call `compact()` while another process writes to the table or compacts it. To compact beside
+writes, use background compaction, described below; see
+[Compaction beside writes](concurrency.md#compaction-beside-writes).
 
 ## Compact automatically
 

@@ -40,11 +40,15 @@ Compaction can run beside writes. Within one process,
 [background compaction](maintenance.md#compact-automatically) runs while the handle that started it
 keeps writing, one write at a time.
 
-Compacting from a different process than the one that writes is not supported yet:
+Compacting from a different process than the one that writes is not supported yet. It needs a lock
+that works across processes, which hudi-rs does not have yet
+([#1294](https://github.com/apache/hudi-rs/issues/1294)). Java Hudi likewise requires a lock provider
+when a separate job compacts a table that has the metadata table. Without the lock:
 
-- A write that completes while the other process plans the compaction can be missing from the plan.
-  Its rows then disappear from reads, although both calls report success. The metadata table, which
-  both processes compact as they commit, has the same gap.
+- An upsert that completes while the other process plans the compaction can be missing from the
+  plan. The update can then disappear from reads, although both calls report success. A commit from
+  either process can also compact the metadata table, which can lose track of an upsert's files in
+  the same way.
 - When two processes compact one table at once, the later one can delete files that the earlier one
   then commits, and reads of the table can fail.
 
