@@ -234,7 +234,7 @@ async fn test_a_record_index_being_built_again_is_not_used() {
     let zip =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../test/data/secondary_index/cow_rebuilt.zip");
     let path = hudi_test::extract_test_table_fresh(&zip).join("cow_rebuilt");
-    let table = Table::new(path.to_str().unwrap()).await.unwrap();
+    let table = Table::new(path.as_str()).await.unwrap();
     let key = filters(&[("id", "=", "b1")]);
     let b1 = vec!["b1".to_string()];
     assert_eq!(slices_and_ids(&table, &key).await, (1, b1.clone()));
