@@ -681,6 +681,65 @@ async fn open_missing_metadata_table_is_not_table_not_found() {
     );
 }
 
+/// A metadata table opened by mistake, whose commits record no schema, fails with an error
+/// naming the table to open instead. The original error is kept, also for a corrupt commit.
+#[tokio::test]
+async fn read_metadata_table_without_schema_names_the_data_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let mut table = Table::create(uri)
+        .with_table_name("t")
+        .with_record_key_fields(["id"])
+        .create()
+        .await
+        .unwrap();
+    let ids = std::sync::Arc::new(StringArray::from(vec!["a"]));
+    table
+        .append([RecordBatch::try_from_iter([("id", ids as _)]).unwrap()])
+        .await
+        .unwrap();
+
+    let data_url = table.base_url();
+    let data_url = data_url.as_str().trim_end_matches('/');
+    let hint = format!(
+        "; {data_url}/.hoodie/metadata is the metadata table of the table at {data_url}; \
+         open {data_url} to read the table"
+    );
+    let metadata_table = Table::new(&format!("{uri}/.hoodie/metadata"))
+        .await
+        .unwrap();
+    let options = ReadOptions::new();
+    for err in [
+        metadata_table.get_schema().await.unwrap_err(),
+        metadata_table.get_schema_in_avro_str().await.unwrap_err(),
+        metadata_table.get_file_slices(&options).await.unwrap_err(),
+        metadata_table.read(&options).await.unwrap_err(),
+    ] {
+        let err = err.to_string();
+        assert!(err.ends_with(&hint), "{err}");
+    }
+
+    let timeline_dir = dir.path().join(".hoodie/metadata/.hoodie/timeline");
+    let newest_commit = std::fs::read_dir(timeline_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "deltacommit"))
+        .max()
+        .unwrap();
+    std::fs::write(newest_commit, "garbage").unwrap();
+    let metadata_table = Table::new(&format!("{uri}/.hoodie/metadata"))
+        .await
+        .unwrap();
+    for err in [
+        metadata_table.get_schema().await.unwrap_err(),
+        metadata_table.get_schema_in_avro_str().await.unwrap_err(),
+    ] {
+        let err = err.to_string();
+        assert!(err.contains("Failed to create Avro reader"), "{err}");
+        assert!(err.ends_with(&hint), "{err}");
+    }
+}
+
 /// Test helper module for v6 tables (pre-1.0 spec)
 mod v6_tables {
     use super::*;

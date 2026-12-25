@@ -244,6 +244,7 @@ pub async fn upsert_batches(
         return mor_upsert_batches(table, batches, options).await;
     }
     ensure_rewrite_supported(table)?;
+    ensure_cow_upsert_ordering_supported(table)?;
     if batches.is_empty() {
         return Err(CoreError::Write(
             "upsert requires at least one RecordBatch".to_string(),
@@ -976,21 +977,38 @@ async fn rli_deletes_for_replaced_groups(
     if !is_record_index_enabled(table) || replaced.is_empty() {
         return Ok(Vec::new());
     }
-    let key_field = MetaField::RecordKey.as_ref();
+    let populates_meta_fields = cow::populates_meta_fields(&table.hudi_configs);
     // Record keys only: never materialize a replaced group's data columns.
-    let options = ReadOptions::new().with_projection([key_field]);
+    // Without populated meta fields the keys are derived from the configured
+    // record key fields, as the rows were keyed when they were written.
+    let options = if populates_meta_fields {
+        ReadOptions::new().with_projection([MetaField::RecordKey.as_ref()])
+    } else {
+        ReadOptions::new().with_projection(crate::keygen::record_key::configured_record_key_fields(
+            &table.hudi_configs,
+        )?)
+    };
     let reader = table
         .create_file_group_reader_with_options(Some(&options), std::iter::empty::<(&str, String)>())
         .await?;
     let millis = crate::write::metadata::instant_millis(&table.hudi_configs, instant);
     let mut entries = Vec::new();
     for slice in replaced {
-        // A table without populated meta fields has no record keys to index;
-        // there is nothing to tombstone and nothing to fail over.
-        let Some(keys) =
-            crate::write::metadata::record_keys_of_slice(&reader, slice, &options).await?
-        else {
-            continue;
+        let keys = if populates_meta_fields {
+            // A slice whose files carry no record keys has nothing to tombstone.
+            let Some(keys) =
+                crate::write::metadata::record_keys_of_slice(&reader, slice, &options).await?
+            else {
+                continue;
+            };
+            keys
+        } else {
+            let batch = reader.read_file_slice(slice, &options).await?;
+            cow::row_record_keys(&table.hudi_configs, &batch)?
+                .iter()
+                .flatten()
+                .map(str::to_string)
+                .collect()
         };
         for key in keys {
             if surviving_keys.contains(&key) {
@@ -1069,8 +1087,10 @@ pub async fn overwrite_batches(table: &mut Table, batches: &[RecordBatch]) -> Re
     let file_name = format!("{file_id}_0-0-0_{instant}.parquet");
     let batches = prepare_batches_for_write(&table.hudi_configs, batches, &instant, &file_name)?;
     let replacement = concat(&batches)?;
-    let surviving: HashSet<String> = keys(&replacement, MetaField::RecordKey.as_ref())?
-        .into_iter()
+    let surviving: HashSet<String> = cow::row_record_keys(&table.hudi_configs, &replacement)?
+        .iter()
+        .flatten()
+        .map(str::to_string)
         .collect();
     let rli_deletes =
         rli_deletes_for_replaced_groups(table, &replaced_slices, &surviving, &instant).await?;
@@ -1138,7 +1158,14 @@ pub async fn dynamic_partition_overwrite_batches(
     let (file_ids, old_paths, log_only, replaced_slices, replaced_log_paths) =
         replaced_groups_from_listing(table, Some(&partition_paths)).await?;
     let replacement = if !file_ids.is_empty() {
-        let table_schema = std::sync::Arc::new(table.get_schema_with_meta_fields().await?);
+        // A table without populated meta fields writes no meta columns, so the
+        // replacement aligns to the data schema alone.
+        let table_schema =
+            std::sync::Arc::new(if cow::populates_meta_fields(&table.hudi_configs) {
+                table.get_schema_with_meta_fields().await?
+            } else {
+                table.get_schema().await?
+            });
         crate::write::align_batch_to_schema(&replacement, &table_schema).ok_or_else(|| {
             CoreError::Schema(
                 "overwrite batch schema does not match the current table schema".to_string(),
@@ -1147,8 +1174,10 @@ pub async fn dynamic_partition_overwrite_batches(
     } else {
         replacement
     };
-    let surviving: HashSet<String> = keys(&replacement, MetaField::RecordKey.as_ref())?
-        .into_iter()
+    let surviving: HashSet<String> = cow::row_record_keys(&table.hudi_configs, &replacement)?
+        .iter()
+        .flatten()
+        .map(str::to_string)
         .collect();
     let rli_deletes =
         rli_deletes_for_replaced_groups(table, &replaced_slices, &surviving, &instant).await?;

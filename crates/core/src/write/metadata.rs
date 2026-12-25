@@ -376,30 +376,38 @@ async fn bootstrap_empty_hfile_partition(
         instant,
     )
     .await?;
-    let mut stats = Vec::with_capacity(num_file_groups);
-    for shard in 0..num_file_groups {
-        let file_id = file_id_fn(shard);
-        let base_name = format!("{file_id}_0-0-0_{instant}.hfile");
-        let empty = encode_metadata_hfile(&[], schema_json, codec)?;
-        let size = empty.len() as i64;
-        storage
-            .put_file(
-                &format!("{METADATA_BASE}/{partition_name}/{base_name}"),
-                empty,
-            )
-            .await?;
-        stats.push(HoodieWriteStat {
-            file_id: Some(file_id),
-            path: Some(format!("{partition_name}/{base_name}")),
-            base_file: Some(base_name),
-            prev_commit: Some("null".to_string()),
-            num_writes: Some(0),
-            total_write_bytes: Some(size),
-            file_size_in_bytes: Some(size),
-            partition_path: Some(partition_name.to_string()),
-            ..Default::default()
-        });
-    }
+    // Every shard's base file is the same empty HFile, so it is encoded once.
+    let empty = bytes::Bytes::from(encode_metadata_hfile(&[], schema_json, codec)?);
+    let size = empty.len() as i64;
+    // Every put is awaited before a failure is reported, so none of them lands
+    // after the caller has removed the partial metadata table.
+    let stats = futures::future::join_all((0..num_file_groups).map(|shard| {
+        let empty = empty.clone();
+        async move {
+            let file_id = file_id_fn(shard);
+            let base_name = format!("{file_id}_0-0-0_{instant}.hfile");
+            storage
+                .put_file(
+                    &format!("{METADATA_BASE}/{partition_name}/{base_name}"),
+                    empty,
+                )
+                .await?;
+            Ok(HoodieWriteStat {
+                file_id: Some(file_id),
+                path: Some(format!("{partition_name}/{base_name}")),
+                base_file: Some(base_name),
+                prev_commit: Some("null".to_string()),
+                num_writes: Some(0),
+                total_write_bytes: Some(size),
+                file_size_in_bytes: Some(size),
+                partition_path: Some(partition_name.to_string()),
+                ..Default::default()
+            })
+        }
+    }))
+    .await
+    .into_iter()
+    .collect::<Result<Vec<_>>>()?;
     write_metadata_commit(
         storage,
         instant,
@@ -3953,5 +3961,43 @@ mod tests {
             .map(|tasks| tasks.into_iter().flatten().collect())
             .collect();
         assert_eq!(by_shard, expected);
+    }
+
+    /// A failed put of one empty base file is reported only once the others
+    /// have ended, so none lands after `create` has removed the partial table.
+    #[tokio::test]
+    async fn test_bootstrap_awaits_every_base_file_put_before_a_failure() {
+        use crate::storage::fault::{FaultyPutStore, PutFault};
+        use crate::storage::recording::{RequestKind, record_all_storage_requests};
+        // The failed put ends at once and the others only after the delay.
+        let recording = record_all_storage_requests(std::time::Duration::from_millis(10));
+        let dir = tempfile::tempdir().unwrap();
+        let url = url::Url::from_directory_path(dir.path()).unwrap();
+        let storage = Storage::new_with_base_url(url.clone()).unwrap();
+        let failing = record_index_file_id(0);
+        let faulty = FaultyPutStore::new_for_any_put(
+            storage.object_store.clone(),
+            PutFault::NotLanded,
+            move |path| path.as_ref().contains(&failing),
+        );
+        let storage = Storage::new_with_object_store(url, faulty, storage.hudi_configs.clone());
+
+        let result = bootstrap_empty_hfile_partition(
+            &storage,
+            &bootstrap_instant(0),
+            MetadataPartitionType::RecordIndex.partition_name(),
+            DEFAULT_RLI_NUM_FILE_GROUPS,
+            &record_index_file_id,
+            record_index_metadata_avro_schema_json().unwrap(),
+            DEFAULT_METADATA_HFILE_CODEC,
+            "UTC",
+        )
+        .await;
+
+        assert!(result.is_err());
+        assert_eq!(
+            recording.log.matching(RequestKind::Put, ".hfile").len(),
+            DEFAULT_RLI_NUM_FILE_GROUPS - 1
+        );
     }
 }
