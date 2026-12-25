@@ -6053,6 +6053,47 @@ async fn test_half_configured_custom_delete_marker_is_refused() {
         rows_by_id(&rows),
         vec![("a".to_string(), 10), ("b".to_string(), 2)]
     );
+
+    // Append dispatches a version 6 table to its own path before the checks
+    // every other write takes, so it must refuse half a marker there too,
+    // before writing any file or pending commit.
+    for (key, value) in [
+        ("hoodie.payload.delete.field", "op"),
+        ("hoodie.payload.delete.marker", "D"),
+    ] {
+        let v6_dir = tempdir().unwrap();
+        std::fs::create_dir_all(v6_dir.path().join(".hoodie")).unwrap();
+        std::fs::write(
+            v6_dir.path().join(".hoodie/hoodie.properties"),
+            [
+                "hoodie.table.name=t",
+                "hoodie.table.type=COPY_ON_WRITE",
+                "hoodie.table.version=6",
+                "hoodie.timeline.layout.version=1",
+                "hoodie.populate.meta.fields=false",
+                "hoodie.base.file.format=parquet",
+                &format!("{key}={value}"),
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+        let mut v6_table = Table::new(v6_dir.path().to_str().unwrap()).await.unwrap();
+        let err = v6_table
+            .append([ordered_op_batch(vec![("a", 1, 100, "I")])])
+            .await
+            .err()
+            .unwrap_or_else(|| {
+                panic!("a version 6 append must refuse half a custom delete marker")
+            });
+        assert_refused(err, &format!("{key}={value}"));
+        let mut listed: Vec<String> = std::fs::read_dir(v6_dir.path())
+            .unwrap()
+            .chain(std::fs::read_dir(v6_dir.path().join(".hoodie")).unwrap())
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        listed.sort();
+        assert_eq!(listed, [".hoodie", "hoodie.properties"]);
+    }
 }
 
 /// `(id, city, v, meta{ts})` rows, for tables ordered by the nested `meta.ts`.
