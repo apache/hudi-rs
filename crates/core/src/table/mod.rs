@@ -371,23 +371,22 @@ impl Table {
     /// `hoodie.metadata.enable=false`, in the options or, when they do not set
     /// it, on the table. Writes do not ask this: they keep the metadata table up
     /// to date whatever the config says.
-    fn reads_metadata_table(&self, options: &ReadOptions) -> bool {
-        let key = HudiTableConfig::MetadataTableEnabled.as_ref();
-        let disabled = options
-            .hudi_options
-            .get(key)
-            .map(String::as_str)
-            .or_else(|| self.hudi_configs.get_raw(key))
-            .is_some_and(|v| v.trim().eq_ignore_ascii_case("false"));
-        !disabled && self.is_metadata_table_enabled()
+    fn reads_metadata_table(&self, options: &ReadOptions) -> Result<bool> {
+        let config = HudiTableConfig::MetadataTableEnabled;
+        let enabled = if options.hudi_options.contains_key(config.as_ref()) {
+            config.parse_value(&options.hudi_options)?.into()
+        } else {
+            self.hudi_configs.get(config).map_or(true, bool::from)
+        };
+        Ok(enabled && self.is_metadata_table_enabled())
     }
 
     /// The table a read with `options` plans on: this handle, or a copy of it
     /// without its metadata table when the read does not use that, so the read
     /// lists storage and uses no index or stats kept there.
-    fn for_read(&self, options: &ReadOptions) -> Cow<'_, Self> {
-        if !self.is_metadata_table_enabled() || self.reads_metadata_table(options) {
-            return Cow::Borrowed(self);
+    fn for_read(&self, options: &ReadOptions) -> Result<Cow<'_, Self>> {
+        if self.reads_metadata_table(options)? || !self.is_metadata_table_enabled() {
+            return Ok(Cow::Borrowed(self));
         }
         let mut configs = self.hudi_configs.as_options();
         configs.remove(HudiTableConfig::MetadataTableEnabled.as_ref());
@@ -395,7 +394,7 @@ impl Table {
         let mut table = self.clone();
         table.hudi_configs = Arc::new(HudiConfigs::new(configs));
         table.cached_metadata_snapshot = Default::default();
-        Cow::Owned(table)
+        Ok(Cow::Owned(table))
     }
 
     /// The metadata table a plan lists through, or `None` when the plan lists
@@ -1643,7 +1642,7 @@ impl Table {
     /// Returns [`CoreError::MetadataTable`] when this is a metadata table opened as a table;
     /// read its partitions with [`Self::read_metadata_table_partition_arrow`] on the data table.
     pub async fn get_file_slices(&self, options: &ReadOptions) -> Result<Vec<FileSlice>> {
-        let table = self.for_read(options);
+        let table = self.for_read(options)?;
         let file_slices = boxed(table.plan_file_slices_with(options, FileStats::Estimate)).await?;
         refuse_bootstrap_skeletons(&self.hudi_configs, &file_slices)?;
         Ok(file_slices)
@@ -1713,7 +1712,7 @@ impl Table {
         &self,
         options: &ReadOptions,
     ) -> Result<futures::stream::BoxStream<'static, Result<FileSlice>>> {
-        let table = self.for_read(options);
+        let table = self.for_read(options)?;
         boxed(table.get_file_slices_stream_inner(options)).await
     }
 
@@ -2847,7 +2846,7 @@ impl Table {
         scan: VariantScan,
     ) -> Result<Vec<RecordBatch>> {
         boxed(async move {
-            let table = self.for_read(options);
+            let table = self.for_read(options)?;
             table.validate_variant_fields(&scan).await?;
             let prepared = table.prepare_reader_options(options).await?;
             match prepared.query_type()? {
@@ -3091,7 +3090,7 @@ impl Table {
         scan: VariantScan,
     ) -> Result<futures::stream::BoxStream<'static, Result<RecordBatch>>> {
         boxed(async move {
-            let table = self.for_read(options);
+            let table = self.for_read(options)?;
             table.validate_variant_fields(&scan).await?;
             let prepared = table.prepare_reader_options(options).await?;
             match prepared.query_type()? {
@@ -3591,7 +3590,10 @@ impl Table {
             }
         }
 
-        if !self.reads_metadata_table(options.unwrap_or(&ReadOptions::new())) {
+        if !self
+            .reads_metadata_table(options.unwrap_or(&ReadOptions::new()))
+            .ok()?
+        {
             return None;
         }
 
@@ -3649,7 +3651,7 @@ impl Table {
     pub fn base_file_column_stats_configured(&self) -> Result<bool> {
         use crate::metadata::table::records::MetadataPartitionType;
 
-        if !self.reads_metadata_table(&ReadOptions::new())
+        if !self.reads_metadata_table(&ReadOptions::new())?
             || !self
                 .get_metadata_table_partitions()
                 .iter()

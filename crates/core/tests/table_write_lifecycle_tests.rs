@@ -1254,6 +1254,29 @@ async fn test_read_with_metadata_table_disabled() {
     assert!(table.compute_table_stats(Some(&on)).await.is_some());
     assert!(table.compute_table_stats(Some(&off)).await.is_none());
 
+    // A value other than `true` or `false` is refused.
+    for invalid in ["flase", "False"] {
+        let invalid = ReadOptions::new().with_hudi_option(disabled.0, invalid);
+        for error in [
+            table.read(&invalid).await.err(),
+            table.read_stream(&invalid).await.err(),
+            table.get_file_slices(&invalid).await.err(),
+            table.get_file_slices_stream(&invalid).await.err(),
+        ] {
+            assert!(error.unwrap().to_string().contains(disabled.0));
+        }
+    }
+
+    // A read can turn off what the table sets to `true`.
+    let table = Table::new_with_options(path, [(disabled.0, "true")])
+        .await
+        .unwrap();
+    assert_eq!(
+        rows_by_id(&table.read(&on).await.unwrap()),
+        rows(&[("a", 1)])
+    );
+    assert_eq!(rows_by_id(&table.read(&off).await.unwrap()), all);
+
     // Set on the table, a read can still override it.
     let table = Table::new_with_options(path, [disabled]).await.unwrap();
     assert_eq!(rows_by_id(&table.read(&on).await.unwrap()), all);
