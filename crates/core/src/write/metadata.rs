@@ -2121,6 +2121,11 @@ impl CommittedInstants {
             if !name.chars().next().is_some_and(|c| c.is_ascii_digit())
                 || name.ends_with(".requested")
                 || name.ends_with(".inflight")
+                // Only these write base and log files. A clean, say, does not
+                // make a log file of the same instant committed.
+                || ![".commit", ".deltacommit", ".replacecommit"]
+                    .iter()
+                    .any(|action| name.ends_with(action))
             {
                 continue;
             }
@@ -2177,12 +2182,17 @@ impl CommittedInstants {
 /// compaction has merged it, so an instant that the metadata timeline does not
 /// hold is looked up in its history. Whether it sorts below the active timeline
 /// does not tell: the instants that build a partition sort below every other
-/// and can still be active.
+/// and can still be active. The instants found there are returned too.
+///
+/// The history is looked up by instant alone, whatever the action. No writer
+/// gives another action a delta commit's instant: Java 1.2.1 cleans the metadata
+/// table under a new instant, and under the delta commit's with a suffix on
+/// table version 6. hudi-rs does not clean it.
 pub(crate) async fn mdt_slices_to_compact(
     storage: &Storage,
     partitions: &[String],
     instant: &str,
-) -> Result<Vec<PartitionSlices>> {
+) -> Result<(Vec<PartitionSlices>, HashSet<String>)> {
     let mut listed = Vec::with_capacity(partitions.len());
     for partition in partitions {
         let dir = format!("{METADATA_BASE}/{partition}");
@@ -2195,10 +2205,11 @@ pub(crate) async fn mdt_slices_to_compact(
         .filter_map(|file| mdt_file_instant(&file.name))
         .filter(|written_by| !committed.completed.contains_key(written_by))
         .collect();
+    let mut archived = HashMap::new();
     if !unknown.is_empty() {
         // Java and hudi-rs create the metadata table with the default timeline
         // and history folders. Other folders are not supported here.
-        let archived = crate::timeline::lsm_tree::read_archived_completion_times(
+        archived = crate::timeline::lsm_tree::read_archived_completion_times(
             storage,
             &format!("{METADATA_BASE}/.hoodie/timeline/history"),
             &unknown,
@@ -2206,11 +2217,11 @@ pub(crate) async fn mdt_slices_to_compact(
         .await?;
         committed.completed.extend(
             archived
-                .into_iter()
-                .map(|(instant, completion)| (instant, Some(completion))),
+                .iter()
+                .map(|(instant, completion)| (instant.clone(), Some(completion.clone()))),
         );
     }
-    partitions
+    let slices = partitions
         .iter()
         .zip(listed)
         .map(|(partition, files)| {
@@ -2224,7 +2235,8 @@ pub(crate) async fn mdt_slices_to_compact(
             slices.retain(|(_, _, logs)| !logs.is_empty());
             Ok(slices)
         })
-        .collect()
+        .collect::<Result<_>>()?;
+    Ok((slices, archived.into_keys().collect()))
 }
 
 /// The instant that wrote the metadata table base or log file at `path`.
@@ -2288,7 +2300,8 @@ fn latest_slices_of(
     // let the orphan base shadow the committed slice (and silently drop the
     // still-live pre-compaction logs). Log blocks are fenced separately by the
     // callers: on the read path with the plan's snapshot valid-instant set, on
-    // the write path via valid_metadata_instants.
+    // the write path via valid_metadata_instants, and in a compaction with the
+    // instants of the log files it merges.
 
     // Two passes: log-to-slice association requires the base files to be in
     // place first, and storage listing order is not guaranteed.
@@ -4161,5 +4174,30 @@ mod tests {
         assert!(!committed.completed_before(&at(2), &at(5)));
         assert!(committed.is_committed(&at(1)));
         assert!(!committed.completed_before(&at(1), &at(6)));
+    }
+
+    /// A metadata table clean under the instant of a log file whose delta commit
+    /// never completed does not let a compaction merge the log file, and one
+    /// under a completed delta commit's instant does not hide that commit.
+    #[test]
+    fn test_only_commit_actions_complete_the_files_of_their_instant() {
+        let at = |second| format!("202601010000{second:02}000");
+        let committed = |names: &[String]| {
+            let files: Vec<_> = names
+                .iter()
+                .map(|name| crate::storage::file_metadata::FileMetadata::new(name, 1))
+                .collect();
+            CommittedInstants::from_files(&files)
+        };
+        let clean = format!("{}_{}.clean", at(2), at(8));
+        let pending = format!("{}.deltacommit.inflight", at(2));
+        let completed = format!("{}_{}.deltacommit", at(2), at(5));
+
+        let orphan = committed(&[pending, clean.clone()]);
+        assert!(!orphan.completed_before(&at(2), &at(9)));
+        assert!(!orphan.is_committed(&at(2)));
+        for names in [[clean.clone(), completed.clone()], [completed, clean]] {
+            assert!(committed(&names).completed_before(&at(2), &at(6)));
+        }
     }
 }

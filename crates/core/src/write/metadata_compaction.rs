@@ -27,7 +27,7 @@
 //! `HoodieMetadataPayload` semantics, which for `record_index` is the newer
 //! record's bytes as they are.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use apache_avro::Schema as AvroSchema;
@@ -235,7 +235,7 @@ pub(crate) async fn compact_metadata_table_if_needed(
         return Ok(None);
     }
 
-    let slices = slices_to_compact(storage.as_ref(), &instant).await?;
+    let (slices, archived) = slices_to_compact(storage.as_ref(), &instant).await?;
     if slices.is_empty() || !base_schemas_match(storage.as_ref(), &slices).await? {
         return Ok(None);
     }
@@ -268,6 +268,16 @@ pub(crate) async fn compact_metadata_table_if_needed(
         Ok(stats) => {
             let timezone = crate::write::metadata::timeline_timezone(&table.hudi_configs);
             complete_metadata_compaction(storage.as_ref(), &instant, stats, &timezone).await?;
+            let archived = merged_archived_commits(&slices, &archived);
+            if !archived.is_empty() {
+                log::warn!(
+                    "metadata table compaction {instant} merged commits that were archived \
+                     before any compaction had merged them, by metadata partition: {archived:?}. \
+                     Rows of these commits that reads left out can be back, including old copies \
+                     of keys written or deleted since. To find and remove those copies, see \
+                     https://github.com/apache/hudi-rs/issues/1531"
+                );
+            }
             Ok(Some(instant))
         }
         Err(error) => {
@@ -324,14 +334,19 @@ async fn list_metadata_partitions(storage: &Storage) -> Result<Vec<String>> {
     }
 }
 
-async fn slices_to_compact(storage: &Storage, instant: &str) -> Result<Vec<SliceToCompact>> {
+/// The slices a compaction at `instant` merges, and the instants of listed files
+/// that were found in the metadata timeline's history.
+async fn slices_to_compact(
+    storage: &Storage,
+    instant: &str,
+) -> Result<(Vec<SliceToCompact>, HashSet<String>)> {
     let mut partitions = list_metadata_partitions(storage).await?;
     partitions.sort();
     let (partitions, kinds): (Vec<String>, Vec<MergeKind>) = partitions
         .into_iter()
         .filter_map(|partition| MergeKind::of(&partition).map(|kind| (partition, kind)))
         .unzip();
-    let latest =
+    let (latest, archived) =
         crate::write::metadata::mdt_slices_to_compact(storage, &partitions, instant).await?;
     let mut slices = Vec::new();
     for ((partition, kind), latest) in partitions.iter().zip(kinds).zip(latest) {
@@ -345,7 +360,26 @@ async fn slices_to_compact(storage: &Storage, instant: &str) -> Result<Vec<Slice
             });
         }
     }
-    Ok(slices)
+    Ok((slices, archived))
+}
+
+/// The commits among `archived` whose log files `slices` merge, by metadata
+/// partition.
+fn merged_archived_commits<'a>(
+    slices: &'a [SliceToCompact],
+    archived: &HashSet<String>,
+) -> BTreeMap<&'a str, BTreeSet<String>> {
+    let mut merged: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+    for slice in slices {
+        for path in &slice.log_paths {
+            if let Some(commit) = crate::write::metadata::mdt_file_instant(path)
+                && archived.contains(&commit)
+            {
+                merged.entry(&slice.partition).or_default().insert(commit);
+            }
+        }
+    }
+    merged
 }
 
 /// Whether every slice's base file was written with the output schema, read
@@ -1642,7 +1676,7 @@ mod tests {
             // A log file the plan lists counts as merged, so the plan must not
             // list one that is still on a slice. Only the overlapping write's are.
             let planned = planned_log_files(path, &instant);
-            let slices = slices_to_compact(&handle.storage, "99999999999999999")
+            let (slices, _) = slices_to_compact(&handle.storage, "99999999999999999")
                 .await
                 .unwrap();
             let unmerged: Vec<&str> = slices
@@ -1829,6 +1863,14 @@ mod tests {
             for (file, bytes) in builds {
                 std::fs::write(file, bytes).unwrap();
             }
+
+            // What the compaction's warning names.
+            let (slices, archived) = slices_to_compact(&table.storage, "99999999999999999")
+                .await
+                .unwrap();
+            let named = merged_archived_commits(&slices, &archived);
+            assert_eq!(named.contains_key("files"), committed, "{named:?}");
+            assert!(named.values().flatten().all(|commit| *commit == upserted));
 
             let instant = compact().await;
             assert_eq!(data_rows(path).await, expected, "committed: {committed}");
