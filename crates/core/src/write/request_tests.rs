@@ -585,10 +585,11 @@ async fn test_create_puts_metadata_partition_base_files_together() {
     }
 }
 
-/// A write that finds a failed write lists the timeline again after it reads
-/// the failed write's heartbeat, since a write that completed meanwhile has
-/// deleted its heartbeat, and again once it has rolled the failed write back,
-/// since the listing it searched no longer holds.
+/// A write that finds a failed write lists the timeline again under the table
+/// lock before rolling back, again after it reads the failed write's
+/// heartbeat (since a write that completed meanwhile has deleted its heartbeat),
+/// and again once it has rolled the failed write back (since the listing it
+/// searched no longer holds).
 #[tokio::test]
 async fn test_write_after_failed_write_lists_the_timeline_again() {
     let timeline_lists = |requests: &[Request]| {
@@ -623,7 +624,7 @@ async fn test_write_after_failed_write_lists_the_timeline_again() {
             .any(|r| r.kind == RequestKind::Delete && r.path.contains(&failed)),
         "{after_failure:?}"
     );
-    assert_eq!(timeline_lists(&after_failure), timeline_lists(&clean) + 2);
+    assert_eq!(timeline_lists(&after_failure), timeline_lists(&clean) + 3);
 }
 
 /// After its commit a write lists the data timeline once, to reload its
