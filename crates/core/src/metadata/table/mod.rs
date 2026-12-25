@@ -54,6 +54,7 @@ use crate::config::table::HudiTableConfig::{
     MetadataTableEnabled, MetadataTablePartitions, PartitionFields, TableVersion,
 };
 use crate::error::CoreError;
+use crate::file_group::reader_v2::reader_context::CONFIG_MERGE_TYPE;
 use crate::metadata::METADATA_TABLE_PARTITION_FIELD;
 use crate::metadata::rollback::{RestoreMetadata, RollbackMetadata, RollbackPlan};
 use crate::storage::file_metadata::FileMetadata;
@@ -580,7 +581,11 @@ impl Table {
         if file_slices.is_empty() {
             return Ok(None);
         }
-        let opts = ReadOptions::new().with_end_timestamp(timestamp);
+        // A merge type in `hudi-defaults.conf` is meant for user tables. Without
+        // merging, metadata records are incomplete or out of date.
+        let opts = ReadOptions::new()
+            .with_end_timestamp(timestamp)
+            .with_hudi_option(CONFIG_MERGE_TYPE, "payload_combine");
         let configs = Arc::new(HudiConfigs::new(
             self.hudi_configs
                 .as_options()
