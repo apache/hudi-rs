@@ -1101,12 +1101,7 @@ pub(super) async fn moved_keys_rejected_by_event_time(
     for (row, key) in incoming_keys.into_iter().enumerate() {
         incoming_row_by_key.insert(key.record_key, row);
     }
-    let reader = table
-        .create_file_group_reader_with_options(
-            Some(&ReadOptions::new()),
-            std::iter::empty::<(&str, String)>(),
-        )
-        .await?;
+    let reader = table.create_file_group_reader_for_write().await?;
     for (file_id, moved_keys) in moved {
         let Some(slice) = slices.get(file_id) else {
             continue;

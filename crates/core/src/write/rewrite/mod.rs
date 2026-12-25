@@ -999,9 +999,7 @@ async fn rli_deletes_for_replaced_groups(
             &table.hudi_configs,
         )?)
     };
-    let reader = table
-        .create_file_group_reader_with_options(Some(&options), std::iter::empty::<(&str, String)>())
-        .await?;
+    let reader = table.create_file_group_reader_for_write().await?;
     let millis = crate::write::metadata::instant_millis(&table.hudi_configs, instant)?;
     let mut entries = Vec::new();
     for slice in replaced {
