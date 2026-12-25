@@ -1230,12 +1230,25 @@ impl FileGroupReader {
             // either file group reader, so the version above does not reach it.
             let base_batch = self.read_base_file_eager(base_file_path).await?;
             // Reader version 1 must reconcile a base-only slice to the table schema
-            // just as version 2 does (#1302): the base file can carry stale columns
-            // (meta fields when `hoodie.populate.meta.fields=false`, or a column
-            // type that a later writer promoted). Restore the table's declared
-            // layout so a base-only read returns the same columns and types as the
-            // merged path (which reconciles after the merge, below).
-            if let Some(target) = self.stream_target_schema(
+            // (#1302): the base file can carry stale columns (meta fields when
+            // `hoodie.populate.meta.fields=false`, or a column type that a later
+            // writer promoted). Restore the table's declared layout so a base-only
+            // read returns the columns and types the table declares. This is
+            // "Part of #1302": the merged path still reconciles only a Variant
+            // read, so a promoted column across a slice with log files is unchanged.
+            //
+            // A table that drops its partition columns from the data files leaves
+            // them knowable only from the partition path, and reconciling would
+            // null-fill the column with a wrong value. Leaving the base file as-is
+            // makes the projection fail, which is the honest answer (and what
+            // version 1 did before this change; see `version_two_unsupported_reason`).
+            let drops_partition_columns: bool = self
+                .hudi_configs
+                .get_or_default(HudiTableConfig::DropsPartitionFields)
+                .into();
+            if drops_partition_columns {
+                base_batch
+            } else if let Some(target) = self.stream_target_schema(
                 Some(&base_batch.schema()),
                 &self.read_projection(&options)?,
                 None,
@@ -4647,6 +4660,52 @@ mod tests {
             matches!(err, CoreError::Config(ConfigError::InvalidValue(_))),
             "expected CoreError::Config(InvalidValue), got: {err:?}"
         );
+    }
+
+    /// A table that drops its partition columns from the data files is not
+    /// reconciled to the table schema on a base-only read (#1302): the dropped
+    /// column is not in the base file, and null-filling it would return a wrong
+    /// value. The projection fails instead, as version 1 did before the change.
+    #[tokio::test]
+    async fn test_base_only_reconciliation_skipped_when_partition_columns_are_dropped() -> Result<()>
+    {
+        use crate::table::Table;
+        use hudi_test::QuickstartTripsTable;
+
+        // MorEvoAddCol's base file lacks the column a later writer added, so a
+        // data schema carrying it is what the reconciliation would null-fill.
+        let base_uri = QuickstartTripsTable::MorEvoAddCol
+            .url_to_mor_avro()
+            .to_string();
+        let table = Table::new(&base_uri).await?;
+        let slices = table.get_file_slices(&ReadOptions::new()).await?;
+        let base_file = slices[0].base_file_relative_path()?.unwrap();
+        let schema = Arc::new(table.get_schema_with_meta_fields().await?);
+
+        let mut hudi_options = table_properties_of(&base_uri);
+        hudi_options.insert(
+            HudiTableConfig::BasePath.as_ref().to_string(),
+            base_uri.clone(),
+        );
+        hudi_options.insert(
+            HudiTableConfig::DropsPartitionFields.as_ref().to_string(),
+            "true".to_string(),
+        );
+        // Asserted through the reader directly: `Table` rejects a table that
+        // drops its partition columns before any read, so the config is set here.
+        let configs = Arc::new(HudiConfigs::new(hudi_options));
+        let reader =
+            FileGroupReader::new_with_overrides(None, configs, HashMap::new(), HashMap::new())?
+                .with_data_schema(schema);
+
+        let options = ReadOptions::new().with_projection(["key", "extra"]);
+        let no_logs: [&str; 0] = [];
+        let err = reader
+            .read_file_slice_from_paths(&base_file, no_logs, &options)
+            .await
+            .expect_err("a dropped partition column must not be null-filled");
+        assert!(err.to_string().contains("extra"), "got: {err}");
+        Ok(())
     }
 }
 
