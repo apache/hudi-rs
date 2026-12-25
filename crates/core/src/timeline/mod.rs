@@ -140,8 +140,9 @@ pub(crate) struct ListedInstants {
     latest_commit_metadata: Arc<tokio::sync::OnceCell<Arc<Map<String, Value>>>>,
     /// The data schema resolved from [`Self::latest_commit_metadata`].
     latest_data_schema: Arc<tokio::sync::OnceCell<SchemaRef>>,
-    /// The archived instants, as `(requested, completion)`, that ran past this
-    /// listing's archival boundary; see
+    /// The archived instants that can add rows to an incremental window, as
+    /// `(requested, completion)`, that ran past this listing's archival
+    /// boundary; see
     /// [`Timeline::archived_instant_completed_in`].
     ///
     /// Read once per listing: everything a listing shows as archived was in the
@@ -324,9 +325,10 @@ impl Timeline {
         self.active_loader.has_archived_instants().await
     }
 
-    /// The archived instant that completed last inside the window (`after`,
-    /// `up_to`], as `(requested, completion)`: one that ran alongside instants
-    /// the active timeline still holds. `after` is at or after the archival
+    /// The archived instant that can add rows and completed last inside the
+    /// window (`after`, `up_to`], as `(requested, completion)`: one that ran
+    /// alongside instants the active timeline still holds. A compaction, log
+    /// compaction, clean, rollback or savepoint does not count. `after` is at or after the archival
     /// boundary, [`Self::earliest_active_instant`]. Layout 1 records no
     /// completion times, so there is none.
     ///
@@ -334,9 +336,10 @@ impl Timeline {
     /// [`lsm_tree::archive_lookup_start`] of `after` is at or after the
     /// boundary. The first other window on a listing costs one listing of the
     /// archive folder, and when it holds a history, the `_version_` and
-    /// manifest reads plus the two time columns of each history file from about
-    /// a day before the boundary on. Later windows on that listing are answered
-    /// from memory.
+    /// manifest reads plus the two time columns and `action` of each history
+    /// file from about a day before the boundary on, and the `plan` column of
+    /// a file holding a `commit` or `deltacommit` past the boundary. Later
+    /// windows on that listing are answered from memory.
     pub(crate) async fn archived_instant_completed_in(
         &self,
         after: &str,

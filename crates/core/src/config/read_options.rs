@@ -172,7 +172,8 @@ impl ReadOptions {
     /// with [`CoreError::Unsupported`](crate::error::CoreError::Unsupported)
     /// naming where the active timeline begins. On timeline layout 2, a window
     /// starting there reads the active commits, but a window starting there or
-    /// later is refused when an archived instant completed inside it. As in
+    /// later is refused when an archived commit that wrote rows completed
+    /// inside it (an archived compaction, clean or rollback does not count). As in
     /// Java, the lookup assumes that no instant runs for more than about a day,
     /// so one that ran for longer may be missed without an error.
     pub fn with_start_timestamp<S: AsRef<str>>(mut self, timestamp: S) -> Self {

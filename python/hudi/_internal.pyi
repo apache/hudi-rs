@@ -256,7 +256,8 @@ class HudiReadOptions:
         starts before the active timeline, or has no start, raises
         :class:`HudiUnsupportedError` naming where the active timeline begins. On table
         version 8 and later, a window starting there reads the active commits, but a window
-        starting there or later is refused when an archived instant completed inside it.
+        starting there or later is refused when an archived commit that wrote rows completed
+        inside it (an archived compaction, clean or rollback does not count).
         As in Java, the lookup assumes that no instant runs for more than about a day, so
         one that ran for longer may be missed without an error. To read the
         whole table, take a snapshot read and start the next incremental read at the

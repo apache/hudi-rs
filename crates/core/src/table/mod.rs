@@ -2815,9 +2815,11 @@ impl Table {
     /// times while the boundary is a requested time, and an instant requested
     /// before every active one can complete after some of them, as a delta
     /// commit can complete after a compaction requested later. The archive is
-    /// read only on this path, and only on a layout 2 table that has one. Any
-    /// archived action counts, since the history is read without its action
-    /// column, and, as in Java, an instant that ran for over a day may be missed.
+    /// read only on this path, and only on a layout 2 table that has one. Only
+    /// an archived instant that can add rows counts: a compaction, log
+    /// compaction, clean, rollback or savepoint loses nothing for the window
+    /// (see `lsm_tree::adds_rows`). As in Java, an instant that ran for over a
+    /// day may be missed.
     async fn refuse_window_an_archived_instant_completed_in(
         &self,
         start: &str,
@@ -4076,9 +4078,121 @@ mod tests {
         Ok(())
     }
 
-    /// An archived commit is requested before every active one, but on layout 2
-    /// can complete after some of them, so a window starting at or after the
-    /// boundary can still reach it. A handle reads the history once per timeline
+    /// An archived instant that adds no rows to an incremental window does not
+    /// refuse it: a compaction or log compaction (a `commit` or `deltacommit`
+    /// whose plan the history holds), a clean or a rollback. An archived data
+    /// write completing in the same window still does.
+    #[tokio::test]
+    async fn test_window_an_archived_table_service_completed_in_is_read() {
+        use crate::timeline::lsm_tree::tests::history_file_with_actions;
+        use arrow_array::{Int64Array, StringArray};
+
+        let batch = |id: &str| {
+            RecordBatch::try_new(
+                Arc::new(Schema::new(vec![
+                    Field::new("id", DataType::Utf8, false),
+                    Field::new("value", DataType::Int64, false),
+                ])),
+                vec![
+                    Arc::new(StringArray::from(vec![id])),
+                    Arc::new(Int64Array::from(vec![1])),
+                ],
+            )
+            .unwrap()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let base_uri = dir.path().to_str().unwrap();
+        let mut table = Table::create(base_uri)
+            .with_table_name("t")
+            .with_record_key_fields(["id"])
+            .create()
+            .await
+            .unwrap();
+        let mut completed = Vec::new();
+        for id in ["a", "b", "c"] {
+            let result = table.upsert([batch(id)]).await.unwrap();
+            completed.push(result.completion_time.unwrap());
+        }
+        let before = |instant: &str, millis: i64| {
+            const FORMAT: &str = "%Y%m%d%H%M%S%3f";
+            (chrono::NaiveDateTime::parse_from_str(instant, FORMAT).unwrap()
+                - chrono::TimeDelta::milliseconds(millis))
+            .format(FORMAT)
+            .to_string()
+        };
+        let boundary = Table::new(base_uri)
+            .await
+            .unwrap()
+            .timeline
+            .earliest_active_instant
+            .clone()
+            .unwrap();
+        let history = dir.path().join(".hoodie/timeline/history");
+        std::fs::create_dir_all(&history).unwrap();
+        // Each archived instant is requested before the boundary and completes
+        // inside the window that starts at the first commit's completion.
+        let publish = |version: usize, rows: &[(String, &str, Option<&[u8]>)]| {
+            let rows: Vec<_> = rows
+                .iter()
+                .map(|(requested, action, plan)| {
+                    (
+                        requested.as_str(),
+                        Some(completed[1].as_str()),
+                        *action,
+                        *plan,
+                    )
+                })
+                .collect();
+            let name = format!("{}_{}_0.parquet", rows[0].0, rows[rows.len() - 1].0);
+            let bytes = history_file_with_actions(&rows);
+            std::fs::write(history.join(&name), &bytes).unwrap();
+            std::fs::write(
+                history.join(format!("manifest_{version}")),
+                format!(
+                    r#"{{"files":[{{"fileName":"{name}","fileLen":{}}}]}}"#,
+                    bytes.len()
+                ),
+            )
+            .unwrap();
+            std::fs::write(history.join("_version_"), version.to_string()).unwrap();
+        };
+        let plan: Option<&[u8]> = Some(b"plan");
+        let table_services = vec![
+            (before(&boundary, 5), "commit", plan),
+            (before(&boundary, 4), "deltacommit", plan),
+            (before(&boundary, 3), "clean", plan),
+            (before(&boundary, 2), "rollback", None),
+        ];
+        publish(1, &table_services);
+        let window = ReadOptions::new()
+            .with_query_type(QueryType::Incremental)
+            .with_start_timestamp(&completed[0]);
+        let rows =
+            |batches: Vec<RecordBatch>| batches.iter().map(RecordBatch::num_rows).sum::<usize>();
+        let table = Table::new(base_uri).await.unwrap();
+        assert!(completed[0] >= boundary);
+        assert_eq!(rows(table.read(&window).await.unwrap()), 2);
+
+        let data_write = before(&boundary, 1);
+        let mut with_data_write = table_services;
+        with_data_write.push((data_write.clone(), "deltacommit", None));
+        publish(2, &with_data_write);
+        let err = Table::new(base_uri)
+            .await
+            .unwrap()
+            .read(&window)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, CoreError::Unsupported(message) if message.contains(&data_write)),
+            "{err}"
+        );
+    }
+
+    /// An archived commit is requested before the earliest active instant
+    /// (unless the table was archived beyond a savepoint), but on layout 2 can
+    /// complete after it, so a window starting at or after the boundary can
+    /// still reach it. A handle reads the history once per timeline
     /// listing, however many windows it checks.
     #[tokio::test]
     async fn test_window_an_archived_commit_completed_in_is_refused() {

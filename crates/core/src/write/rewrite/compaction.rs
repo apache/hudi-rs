@@ -1797,6 +1797,94 @@ mod tests {
         (delta_commit, delta_commit_completion, moved)
     }
 
+    /// A compaction C requested before a delta commit D, completed after D was
+    /// requested, and archived while D stays active: an async compaction that
+    /// ran beside the writes. Returns D's requested time and C's completion.
+    async fn table_with_archived_compaction_completed_after_active_delta_commit(
+        path: &Path,
+    ) -> (String, String) {
+        let mut table = archiving_mor_table(path, ARCHIVING).await;
+        table
+            .append([batch(&[("a", "sf", 1, 10), ("b", "sf", 1, 20)])])
+            .await
+            .unwrap();
+        table.upsert([batch(&[("a", "sf", 2, 11)])]).await.unwrap();
+        let compaction = table.compact().await.unwrap();
+        let compaction_requested = compaction.requested_time.clone().unwrap();
+        let delta_commit = table
+            .upsert([batch(&[("b", "sf", 2, 21)])])
+            .await
+            .unwrap()
+            .requested_time
+            .unwrap();
+
+        let compaction_completion = plus_millis(&delta_commit, 1);
+        move_compaction(
+            path,
+            &compaction,
+            &compaction_requested,
+            &compaction_completion,
+        );
+        complete_delta_commit_at(path, &delta_commit, &plus_millis(&delta_commit, 2));
+
+        // The fifth commit archives the three oldest by requested time: the
+        // insert, the first upsert and C.
+        let mut table = Table::new_with_options(path.to_str().unwrap(), ARCHIVING)
+            .await
+            .unwrap();
+        table.append([batch(&[("c", "ny", 1, 30)])]).await.unwrap();
+        let active = timeline_files(path);
+        assert!(
+            active
+                .iter()
+                .all(|name| !name.starts_with(&compaction_requested)),
+            "C must be archived: {active:?}"
+        );
+        assert!(
+            active
+                .iter()
+                .any(|name| name.starts_with(&format!("{delta_commit}_"))),
+            "D must stay active: {active:?}"
+        );
+        (delta_commit, compaction_completion)
+    }
+
+    /// A poll whose window an archived compaction completed in reads the rows
+    /// the window's commits wrote: the compaction adds none.
+    #[tokio::test]
+    async fn test_window_an_archived_compaction_completed_in_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let (delta_commit, compaction_completion) =
+            table_with_archived_compaction_completed_after_active_delta_commit(dir.path()).await;
+        let table = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+        assert_eq!(
+            table.timeline.earliest_active_instant.as_deref(),
+            Some(delta_commit.as_str())
+        );
+        // From the boundary: the window holds C's completion.
+        assert!(compaction_completion > delta_commit);
+        let incremental = snapshot_with(
+            &table,
+            &ReadOptions::new()
+                .with_query_type(QueryType::Incremental)
+                .with_start_timestamp(&delta_commit),
+        )
+        .await;
+        // The rows written by commits requested from D on, as a snapshot shows
+        // them.
+        let snapshot = snapshot(&table).await;
+        let changed: Vec<_> = snapshot
+            .iter()
+            .filter(|row| row.4 >= delta_commit)
+            .cloned()
+            .collect();
+        assert_eq!(
+            data_only(&changed),
+            vec![row("b", "sf", 2, 21), row("c", "ny", 1, 30)]
+        );
+        assert_eq!(data_only(&incremental), data_only(&changed));
+    }
+
     /// The log of an archived delta commit that completed after a compaction
     /// of its file group belongs to the compaction's slice, so reads return
     /// its rows from then on. The compaction's plan, which does not list it,
