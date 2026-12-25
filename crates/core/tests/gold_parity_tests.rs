@@ -540,22 +540,6 @@ const KNOWN: &[Known] = &[
         reader_version: "1",
         reason: "version 1 admits blocks from an instant that never completed",
     },
-    // Version 1 only: the partition column comes back as Utf8 from one file slice
-    // and Int64 from another, so the batches cannot be concatenated. The
-    // version 2 reads both as Int64 now that it takes the table's
-    // schema rather than each base file's.
-    Known {
-        fixture: "v9_timebasedkeygen_epochmillis",
-        scope: CaseScope::SelectStar,
-        reader_version: "1",
-        reason: "batches of differing shape",
-    },
-    Known {
-        fixture: "v9_timebasedkeygen_unixtimestamp",
-        scope: CaseScope::SelectStar,
-        reader_version: "1",
-        reason: "batches of differing shape",
-    },
     // Version 1 only, all fixed in version 2: it concatenates a
     // partial-update log block onto a wider base batch without checking and
     // panics; it models an avro map's entries field differently between base
@@ -630,12 +614,6 @@ const KNOWN: &[Known] = &[
     },
     // Same cause again — the column is simply absent from what version 1 returns,
     // whatever query type asks for it.
-    Known {
-        fixture: "table_evo_add_col",
-        scope: CaseScope::Case("read_optimized"),
-        reader_version: "1",
-        reason: "version 1 drops a column added by a later writer",
-    },
     Known {
         fixture: "table_evo_add_col",
         scope: CaseScope::Case("incr_all"),
