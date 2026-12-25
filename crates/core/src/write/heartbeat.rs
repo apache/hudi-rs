@@ -318,6 +318,15 @@ impl HeartbeatClient {
         locked(&self.state).running.remove(instant)
     }
 
+    /// Put a detached heartbeat back into this client if none is running for
+    /// `instant`.
+    pub(crate) fn restore(&self, instant: String, heartbeat: Heartbeat) {
+        locked(&self.state)
+            .running
+            .entry(instant)
+            .or_insert(heartbeat);
+    }
+
     /// Stop refreshing the heartbeat of `instant` and delete it (Java `stop`).
     /// A refresh under way is awaited first, so it cannot store the heartbeat
     /// again after the delete. A failed delete is logged: the heartbeat then

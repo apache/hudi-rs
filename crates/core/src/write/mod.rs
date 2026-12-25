@@ -1475,21 +1475,65 @@ pub(crate) async fn complete_updated_write(
     table.heartbeats.ensure_not_expired(instant)?;
     let lock = lock::lock_provider_for(table);
     let critical_section = lock.lock().await?;
+    let is_staged = staged.is_some();
     if let Some(staged) = staged {
         transaction::ensure_committable(table, instant, staged).await?;
     }
     let timezone = metadata::timeline_timezone(&table.hudi_configs);
-    let metadata_commit = async {
-        if fences_metadata_commit || fenced_with_instant {
-            metadata::complete_metadata_commit(storage.as_ref(), instant, mdt_stats, &timezone)
-                .await
-        } else if table.is_metadata_table_enabled() {
-            metadata::write_metadata_commit(storage.as_ref(), instant, mdt_stats, &timezone).await
+    let metadata_table_enabled = table.is_metadata_table_enabled();
+    let heartbeat = table.heartbeats.take(instant);
+    let heartbeats = table.heartbeats.clone();
+    let mdt_heartbeats = heartbeats.clone();
+    let mdt_scope = table.current_write_scope();
+    let mdt_instant = instant.to_string();
+    let mdt_storage = storage.clone();
+    let mdt_timezone = timezone.clone();
+    // Run the metadata table's delta commit in its own task that holds the
+    // table lock and heartbeat until the put finishes, so a cancelled write
+    // cannot leave an orphaned metadata delta commit landing after rollback.
+    let mdt_task = tokio::spawn(async move {
+        let result = if fences_metadata_commit || fenced_with_instant {
+            metadata::complete_metadata_commit(
+                mdt_storage.as_ref(),
+                &mdt_instant,
+                mdt_stats,
+                &mdt_timezone,
+            )
+            .await
+        } else if metadata_table_enabled {
+            metadata::write_metadata_commit(
+                mdt_storage.as_ref(),
+                &mdt_instant,
+                mdt_stats,
+                &mdt_timezone,
+            )
+            .await
         } else {
             Ok(())
+        };
+        let caller_dropped =
+            !is_staged && mdt_scope.as_ref().is_some_and(|s| s.strong_count() == 0);
+        if (result.is_err() || caller_dropped)
+            && let Some(heartbeat) = heartbeat
+        {
+            if is_staged {
+                // Keep the staged commit's heartbeat alive for recommit even if
+                // the caller stopped waiting.
+                mdt_heartbeats.restore(mdt_instant, heartbeat);
+            } else {
+                drop(tokio::spawn(heartbeat.stop_and_delete(mdt_instant)));
+            }
+            return (result, critical_section, None);
         }
-    };
-    if let Err(error) = metadata_commit.await {
+        (result, critical_section, heartbeat)
+    });
+    let (mdt_result, critical_section, heartbeat) = mdt_task
+        .await
+        .map_err(|e| CoreError::Write(format!("metadata commit task failed: {e}")))?;
+    if let Some(heartbeat) = heartbeat {
+        heartbeats.restore(instant.to_string(), heartbeat);
+    }
+    if let Err(error) = mdt_result {
         for path in written_paths {
             let _ = storage.delete_file(path).await;
         }
@@ -1511,7 +1555,7 @@ pub(crate) async fn complete_updated_write(
     // Run the commit put in its own task that holds the table lock and the
     // heartbeat until the put finishes. If the caller is dropped while waiting
     // (timeout, `tokio::select!`, cancelled task), the task still finishes the
-    // put and stops the heartbeat before releasing the lock, so a subsequent
+    // put and handles the heartbeat before releasing the lock, so a subsequent
     // write's rollback waits and sees the final timeline state.
     let heartbeat = table.heartbeats.take(instant);
     let instant_owned = instant.to_string();
@@ -1523,12 +1567,19 @@ pub(crate) async fn complete_updated_write(
             .put_file_if_absent(&commit_relative_path, commit_bytes_for_put)
             .await;
         completed_writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        if let Some(heartbeat) = heartbeat {
-            heartbeat.stop_and_delete(instant_owned).await;
-        }
-        (completed_before, put, critical_section)
+        let stop_heartbeat = match (put.as_ref(), heartbeat) {
+            (Err(_), Some(heartbeat)) if is_staged => {
+                // A staged commit stays open for recommit when its put fails,
+                // so keep its heartbeat running even if the caller stopped waiting.
+                heartbeats.restore(instant_owned, heartbeat);
+                None
+            }
+            (_, Some(heartbeat)) => Some(tokio::spawn(heartbeat.stop_and_delete(instant_owned))),
+            (_, None) => None,
+        };
+        (completed_before, put, critical_section, stop_heartbeat)
     });
-    let (completed_before, put, critical_section) = commit_task
+    let (completed_before, put, critical_section, stop_heartbeat) = commit_task
         .await
         .map_err(|e| CoreError::Write(format!("commit task failed: {e}")))?;
     put?;
@@ -1548,7 +1599,9 @@ pub(crate) async fn complete_updated_write(
     let listed_at_start = !(completed.action == Action::Commit && table.is_mor())
         && table.completed_writes_before_listing == Some(completed_before);
     // Bookkeeping retries on the next write. The write's markers, which
-    // nothing below reads, are deleted meanwhile.
+    // nothing below reads, are deleted meanwhile, and so is the heartbeat: it
+    // was spawned once the commit was durable, and keeps running even if the
+    // caller stops waiting.
     let bookkeeping = async {
         if let Err(error) =
             post_complete_bookkeeping(table, storage.as_ref(), listed_at_start).await
@@ -1574,7 +1627,12 @@ pub(crate) async fn complete_updated_write(
             markers::delete_written_markers(storage.as_ref(), instant).await;
         }
     };
-    futures::join!(delete_markers, bookkeeping);
+    let stop_heartbeat = async {
+        if let Some(handle) = stop_heartbeat {
+            let _ = handle.await;
+        }
+    };
+    futures::join!(delete_markers, stop_heartbeat, bookkeeping);
     table.clear_read_caches();
     Ok(CompletedWrite {
         completion_time: completion,
