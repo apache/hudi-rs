@@ -877,7 +877,7 @@ pub async fn delete_keys(table: &mut Table, delete_keys: &[HoodieKey]) -> Result
         return mor_delete_keys(table, delete_keys).await;
     }
     ensure_rewrite_supported(table)?;
-    let clustering = PendingClustering::of_listed(table).await?;
+    let clustering = std::sync::Arc::new(PendingClustering::of_listed(table).await?);
     let (instant, fencing) = begin_rewrite_instant(table, "DELETE", RewriteKind::Commit).await?;
     // The instant is fenced while the keys are looked up.
     let index = crate::index::for_table_checked(table).await;
@@ -961,6 +961,9 @@ pub async fn delete_keys(table: &mut Table, delete_keys: &[HoodieKey]) -> Result
         MergeCommitOptions {
             matched_slot: MatchedSlot::Deletes,
             abort_on_noop: true,
+            // Candidates are picked by file id alone, so when two partitions share
+            // one a group the lookup did not name can match a requested key.
+            pending_clustering: clustering_guard(&clustering, "delete"),
             ..Default::default()
         },
     )
