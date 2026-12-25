@@ -180,6 +180,20 @@ pub async fn append_batches(
     let mut partition_rows_sorted: Vec<_> = partition_rows.into_iter().collect();
     partition_rows_sorted.sort_by(|a, b| a.0.cmp(&b.0));
 
+    // The partition metadata checks run together (bounded) rather than one per
+    // partition in the planning loop below, so their round trips do not grow
+    // with the partitions this write touches (#1444). They still land before
+    // any data file is put.
+    crate::write::ensure_partition_metadata_bulk(
+        storage.as_ref(),
+        partition_rows_sorted
+            .iter()
+            .map(|(partition, _)| partition.clone()),
+        &request_instant,
+        crate::write::write_task_parallelism(table),
+    )
+    .await?;
+
     // Plan every output file name up front and write markers before any data
     // file is put — rollback of a crashed write is driven by these markers.
     let mut file_plan: HashMap<String, std::collections::VecDeque<(String, String)>> =
@@ -222,12 +236,6 @@ pub async fn append_batches(
             .iter()
             .map(|(batch_idx, rows)| take_rows(&batches[*batch_idx], rows))
             .collect::<Result<Vec<_>>>()?;
-        crate::write::ensure_partition_metadata(
-            storage.as_ref(),
-            &partition_path,
-            &request_instant,
-        )
-        .await?;
         // The partition's record keys, in the order its pieces hold the rows,
         // moved out of the derived keys file by file. Made after the await: a
         // borrowing iterator held across it defeats the future's Send check.
