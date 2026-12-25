@@ -191,13 +191,12 @@ fn set_drop_partition_columns(table_path: &Path) {
     fs::write(props_path, format!("{}\n", lines.join("\n"))).unwrap();
 }
 
-fn dropped_partition_column_mor_table() -> PathBuf {
-    let table_path =
-        PathBuf::from(SampleTable::V6SimplekeygenNonhivestyle.path_to_mor_parquet_fresh());
-    set_drop_partition_columns(&table_path);
+fn dropped_partition_column_mor_table() -> hudi_test::FreshTable {
+    let table_path = SampleTable::V6SimplekeygenNonhivestyle.path_to_mor_parquet_fresh();
+    set_drop_partition_columns(table_path.as_path());
 
     let mut parquet_files = Vec::new();
-    collect_parquet_files(&table_path, &mut parquet_files);
+    collect_parquet_files(table_path.as_path(), &mut parquet_files);
     assert!(!parquet_files.is_empty());
     for parquet_file in parquet_files {
         rewrite_parquet_without_column(&parquet_file, "byteField");
@@ -497,7 +496,7 @@ async fn test_hudi_scan_exec_strips_filters_on_dropped_partition_columns() {
     let table_path = dropped_partition_column_mor_table();
     let ctx = SessionContext::new();
     let hudi = HudiDataSource::new_with_options(
-        table_path.to_str().unwrap(),
+        table_path.as_str(),
         [
             (InputPartitions.as_ref(), "2"),
             (HudiInternalConfig::SkipConfigValidation.as_ref(), "true"),
@@ -545,7 +544,7 @@ async fn test_hudi_scan_exec_strips_filters_on_dropped_partition_columns() {
     // no `byteField`; the filter is answered by partition pruning alone.
     let ro_ctx = SessionContext::new();
     let ro = HudiDataSource::new_with_options(
-        table_path.to_str().unwrap(),
+        table_path.as_str(),
         [
             (UseReadOptimizedMode.as_ref(), "true"),
             (HudiInternalConfig::SkipConfigValidation.as_ref(), "true"),
@@ -556,7 +555,7 @@ async fn test_hudi_scan_exec_strips_filters_on_dropped_partition_columns() {
     ro_ctx.register_table("sample", Arc::new(ro)).unwrap();
     let ro_rows = id_name_active_rows(&ro_ctx.sql(sql).await.unwrap().collect().await.unwrap());
     let expected = Table::new_with_options(
-        table_path.to_str().unwrap(),
+        table_path.as_str(),
         [(HudiInternalConfig::SkipConfigValidation.as_ref(), "true")],
     )
     .await

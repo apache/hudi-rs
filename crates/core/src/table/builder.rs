@@ -1412,7 +1412,7 @@ mod tests {
     /// A private copy of `table` whose `hoodie.properties` the store stamped a
     /// day ago and whose timeline files it stamped since, as on a table that has
     /// committed after its properties last changed.
-    fn table_with_settled_properties(table: hudi_test::SampleTable) -> String {
+    fn table_with_settled_properties(table: hudi_test::SampleTable) -> hudi_test::FreshTable {
         let base_uri = table.path_to_cow_fresh();
         let hoodie = PathBuf::from(&base_uri).join(".hoodie");
         let now = std::time::SystemTime::now();
