@@ -613,11 +613,11 @@ async fn parity_c_spark_services_on_rs_tables() {
 }
 
 // ---------------------------------------------------------------------------
-// Scenario L: rs writes while a Spark clustering is pending, then Spark runs it.
+// Scenario M: rs writes while a Spark clustering is pending, then Spark runs it.
 // ---------------------------------------------------------------------------
 #[tokio::test]
 #[ignore = "Spark parity: run via `make parity` (needs SPARK_HOME)"]
-async fn parity_l_rs_writes_around_a_pending_spark_clustering() {
+async fn parity_m_rs_writes_around_a_pending_spark_clustering() {
     if !enabled() {
         return;
     }
@@ -1699,4 +1699,114 @@ async fn rs_writes_spark_reads_variant() {
         "spark_read_variant.py",
         &[temp.path().to_str().unwrap()],
     );
+}
+
+// ---------------------------------------------------------------------------
+// Scenario L: rs archives on a table that Spark compacts the metadata table
+// of, then Spark archives the metadata timeline.
+// ---------------------------------------------------------------------------
+#[tokio::test]
+#[ignore = "Spark parity: run via `make parity` (needs SPARK_HOME)"]
+async fn parity_l_rs_archival_keeps_commits_the_metadata_table_needs() {
+    if !enabled() {
+        return;
+    }
+    let env = spark_env();
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("t");
+    let archival = [
+        "hoodie.clean.commits.retained=1",
+        "hoodie.keep.min.commits=2",
+        "hoodie.keep.max.commits=3",
+    ];
+    let mut spark_options = Vec::new();
+    for option in archival {
+        spark_options.extend(["--write-option", option]);
+    }
+    let compact_metadata = [
+        spark_options.as_slice(),
+        &[
+            "--write-option",
+            "hoodie.metadata.compact.max.delta.commits=1",
+        ],
+    ]
+    .concat();
+
+    // Spark compacts the metadata table inside its second commit, so the
+    // compacted base files do not hold that commit's file.
+    let mut expected = vec![row("a", Some("sf"), 1, 10), row("b", Some("nyc"), 1, 20)];
+    for written in &expected {
+        let written = std::slice::from_ref(written);
+        spark_write_with(
+            &env,
+            &path,
+            "upsert",
+            "cow",
+            true,
+            written,
+            &compact_metadata,
+        );
+    }
+    let requested = latest_completed_instant(&path);
+    let completed = completion_time(&path.join(".hoodie/timeline"), &requested).unwrap();
+    let metadata_timeline = path.join(".hoodie/metadata/.hoodie/timeline");
+    let compacted = std::fs::read_dir(&metadata_timeline)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.ends_with(".commit"))
+        .map(|name| name.split_once('_').unwrap().0.to_string())
+        .max()
+        .unwrap();
+    assert!(
+        requested < compacted && compacted < completed,
+        "commit {requested}_{completed}, metadata compaction {compacted}"
+    );
+
+    for i in 0..5 {
+        let mut table = Table::new_with_options(path.to_str().unwrap(), archival.map(split_option))
+            .await
+            .unwrap();
+        let written = row(&format!("r{i}"), Some(&format!("p{i}")), 1, i);
+        table
+            .upsert([batch(std::slice::from_ref(&written))])
+            .await
+            .unwrap();
+        expected.push(written);
+    }
+    assert!(
+        completion_time(&path.join(".hoodie/timeline"), &requested).is_some(),
+        "rs archived the commit"
+    );
+    let last = row("z", Some("z"), 1, 90);
+    spark_write_with(
+        &env,
+        &path,
+        "upsert",
+        "cow",
+        true,
+        std::slice::from_ref(&last),
+        &spark_options,
+    );
+    expected.push(last);
+    expected.sort();
+
+    assert_eq!(spark_read(&env, &path), expected, "spark read");
+    assert_eq!(rs_read(&path).await, expected, "rs read");
+}
+
+fn split_option(option: &str) -> (&str, &str) {
+    option.split_once('=').unwrap()
+}
+
+/// The completion time of the instant requested at `requested`, while it is on
+/// the active timeline.
+fn completion_time(timeline: &Path, requested: &str) -> Option<String> {
+    std::fs::read_dir(timeline).unwrap().find_map(|entry| {
+        let name = entry.unwrap().file_name().into_string().unwrap();
+        let (time, _) = name
+            .strip_prefix(requested)?
+            .strip_prefix('_')?
+            .split_once('.')?;
+        Some(time.to_string())
+    })
 }

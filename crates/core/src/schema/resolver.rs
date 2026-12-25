@@ -80,20 +80,16 @@ pub async fn resolve_avro_schema_with_meta_fields(table: &Table) -> Result<Strin
 /// Adds the data table to open to the error for a schema that cannot be resolved, when `table` is
 /// a metadata table. Other errors are returned as they are.
 fn name_metadata_table(table: &Table, err: CoreError) -> CoreError {
-    if !table.is_metadata_table()
-        || !matches!(
-            err,
-            CoreError::SchemaNotFound(_) | CoreError::CommitMetadata(_)
-        )
-    {
+    if !matches!(
+        err,
+        CoreError::SchemaNotFound(_) | CoreError::CommitMetadata(_)
+    ) {
         return err;
     }
-    let base_url = table.base_url();
-    let path = base_url.as_str().trim_end_matches('/');
-    let parent = path.strip_suffix("/.hoodie/metadata").unwrap_or(path);
-    CoreError::MetadataTable(format!(
-        "{err}; {path} is the metadata table of the table at {parent}; open {parent} to read the table"
-    ))
+    match table.data_table_hint() {
+        Some(hint) => CoreError::MetadataTable(format!("{err}; {hint}")),
+        None => err,
+    }
 }
 
 fn resolve_data_schema_from_create_schema(table: &Table) -> Result<Schema> {

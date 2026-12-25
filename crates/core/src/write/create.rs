@@ -288,7 +288,8 @@ impl TableCreateBuilder {
     /// `hoodie.write.lock.provider` to a value writes refuse (only a single writer with the
     /// in-process lock is supported), or an index is enabled without what it depends on (the
     /// record index and `column_stats` need the metadata table, `partition_stats` needs
-    /// `column_stats`).
+    /// `column_stats`), or only one of `hoodie.payload.delete.field` and
+    /// `hoodie.payload.delete.marker` is set.
     pub async fn create(mut self) -> Result<Table> {
         // The builder derives the metadata table layout, key generator and
         // checksum from these, so an override would persist a table that
@@ -600,6 +601,11 @@ impl TableCreateBuilder {
         // Refuse what opening the table would reject before any file is written.
         crate::table::validation::validate_configs(&configs)?;
         crate::write::archival::validated_keep_range(&configs)?;
+        // Reads and writes refuse half a custom delete marker, so a table
+        // stored with one could be opened but never read or written.
+        crate::file_group::reader_v2::delete_context::DeleteContext::get_custom_delete_marker(
+            configs.raw_options(),
+        )?;
         let mut storage_options = self.storage_options.clone();
         crate::table::builder::resolve_storage_env_vars(&mut storage_options);
         let storage = Storage::new(Arc::new(storage_options), Arc::new(configs))?;
@@ -758,6 +764,7 @@ mod tests {
 mod lifecycle_tests {
     use crate::config::table::TableTypeValue;
     use crate::table::Table;
+    use hudi_test::util::EnvVarGuard;
 
     /// Default create: COW tv9, partitioned, event-time ordering, MDT with
     /// files/RLI/col-stats/partition-stats. Exercises the full property and
@@ -828,7 +835,10 @@ mod lifecycle_tests {
     #[serial_test::serial(env_vars)]
     async fn test_create_resolves_storage_env_vars() {
         const KEY: &str = "AWS_ALLOW_HTTP";
-        let saved = std::env::var(KEY).ok();
+        // Credentials from the shell must not decide the outcome: half a key
+        // pair fails storage creation before it reads the option under test.
+        let _env = EnvVarGuard::unset_prefixed("AWS_");
+        let _key = EnvVarGuard::save([KEY]);
         unsafe { std::env::set_var(KEY, "not-a-bool") };
 
         let result = Table::create("s3://bucket/trips")
@@ -837,12 +847,6 @@ mod lifecycle_tests {
             .create()
             .await;
 
-        unsafe {
-            match &saved {
-                Some(v) => std::env::set_var(KEY, v),
-                None => std::env::remove_var(KEY),
-            }
-        }
         let Err(err) = result else {
             panic!("create must fail on the invalid env option");
         };

@@ -137,7 +137,14 @@ async fn mor_upsert_rows(
     };
     let clustering = PendingClustering::of_listed(table).await?;
     let (instant, fencing) = begin_deltacommit(table, "UPSERT").await?;
-    let instant_time_millis = crate::write::metadata::instant_millis(&table.hudi_configs, &instant);
+    let instant_time_millis = if is_record_index_enabled(table) {
+        Some(crate::write::metadata::instant_millis(
+            &table.hudi_configs,
+            &instant,
+        )?)
+    } else {
+        None
+    };
     let incoming_keys: Vec<String> = tagged_keys.iter().map(|k| k.record_key.clone()).collect();
     // The instant is fenced while the write looks its keys up and plans.
     let locate = async {
@@ -374,16 +381,21 @@ async fn mor_upsert_rows(
     let mut stats = Vec::new();
     let mut written_paths = Vec::<String>::new();
     let mut files_mdt = Vec::new();
-    let mut rli_entries: Vec<RecordIndexEntry> = index_deletes
-        .into_iter()
-        .map(|key| RecordIndexEntry {
-            record_key: key.record_key,
-            partition_path: key.partition_path,
-            file_id: String::new(),
-            instant_time_millis,
-            is_deleted: true,
-        })
-        .collect();
+    let mut rli_entries: Vec<RecordIndexEntry> =
+        if let Some(instant_time_millis) = instant_time_millis {
+            index_deletes
+                .into_iter()
+                .map(|key| RecordIndexEntry {
+                    record_key: key.record_key,
+                    partition_path: key.partition_path,
+                    file_id: String::new(),
+                    instant_time_millis,
+                    is_deleted: true,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
     let mut stats_updates = Vec::new();
     // Delete log blocks for keys that moved partitions.
     for ((partition_path, file_id), moved) in &moved_tombstones {
@@ -585,16 +597,18 @@ async fn mor_upsert_rows(
                 output.size,
                 false,
             ));
-            rli_entries.extend(insert_indices.iter().map(|row| {
-                let key = &tagged_keys[*row as usize];
-                RecordIndexEntry {
-                    record_key: key.record_key.clone(),
-                    partition_path: partition_path.clone(),
-                    file_id: file_id.clone(),
-                    instant_time_millis,
-                    is_deleted: false,
-                }
-            }));
+            if let Some(instant_time_millis) = instant_time_millis {
+                rli_entries.extend(insert_indices.iter().map(|row| {
+                    let key = &tagged_keys[*row as usize];
+                    RecordIndexEntry {
+                        record_key: key.record_key.clone(),
+                        partition_path: partition_path.clone(),
+                        file_id: file_id.clone(),
+                        instant_time_millis,
+                        is_deleted: false,
+                    }
+                }));
+            }
         }
         for (plan, output) in log_plans.iter().zip(log_outputs) {
             // Java HoodieAppendHandle collects column ranges for log
@@ -865,7 +879,14 @@ async fn mor_delete_copies(
     let mut written_paths = Vec::<String>::new();
     let mut files_mdt = Vec::new();
     let mut deleted = 0;
-    let instant_time_millis = crate::write::metadata::instant_millis(&table.hudi_configs, &instant);
+    let instant_time_millis = if is_record_index_enabled(table) {
+        Some(crate::write::metadata::instant_millis(
+            &table.hudi_configs,
+            &instant,
+        )?)
+    } else {
+        None
+    };
     let mut record_index = Vec::new();
     // One delete log per file group. Each task encodes its block and puts it,
     // so no more blocks than the task parallelism are held at once.
@@ -885,9 +906,13 @@ async fn mor_delete_copies(
         .iter()
         .map(|(location, _)| location.partition_path.as_str())
         .collect();
-    for partition_path in partitions {
-        crate::write::ensure_partition_metadata(storage.as_ref(), partition_path, &instant).await?;
-    }
+    crate::write::ensure_partition_metadata_bulk(
+        storage.as_ref(),
+        partitions,
+        &instant,
+        crate::write::write_task_parallelism(table),
+    )
+    .await?;
     for (location, keys) in grouped {
         let partition_path = location.partition_path.clone();
         let file_id = location.file_id.clone();
@@ -960,13 +985,15 @@ async fn mor_delete_copies(
         ) in logs.into_iter().zip(sizes)
         {
             deleted += keys.len();
-            record_index.extend(keys.iter().map(|key| RecordIndexEntry {
-                record_key: key.clone(),
-                partition_path: partition_path.clone(),
-                file_id: String::new(),
-                instant_time_millis,
-                is_deleted: true,
-            }));
+            if let Some(instant_time_millis) = instant_time_millis {
+                record_index.extend(keys.iter().map(|key| RecordIndexEntry {
+                    record_key: key.clone(),
+                    partition_path: partition_path.clone(),
+                    file_id: String::new(),
+                    instant_time_millis,
+                    is_deleted: true,
+                }));
+            }
             files_mdt.push((partition_path.clone(), log_name.clone(), size, false));
             // Empty when the file group is log-only: Java's delta write stat
             // leaves `baseFile` empty in that case and the file-group builder

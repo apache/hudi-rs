@@ -850,6 +850,9 @@ impl Table {
         crate::index::record_index_lookup_concurrency(&self.hudi_configs)?;
         crate::write::archival::validated_keep_range(&self.hudi_configs)?;
         crate::write::metadata::metadata_hfile_codec_for(self)?;
+        crate::file_group::reader_v2::delete_context::DeleteContext::get_custom_delete_marker(
+            self.hudi_configs.raw_options(),
+        )?;
         Ok(())
     }
 
@@ -1588,6 +1591,8 @@ impl Table {
     ///
     /// Returns [`CoreError::Unsupported`] when the read reaches a file slice whose base file is
     /// still a METADATA_ONLY bootstrap skeleton.
+    /// Returns [`CoreError::MetadataTable`] when this is a metadata table opened as a table;
+    /// read its partitions with [`Self::read_metadata_table_partition_arrow`] on the data table.
     pub async fn get_file_slices(&self, options: &ReadOptions) -> Result<Vec<FileSlice>> {
         let file_slices = self
             .plan_file_slices_with(options, FileStats::Estimate)
@@ -2324,7 +2329,8 @@ impl Table {
     /// and the table plans no file slice for it to read.
     ///
     /// Like a read, this refuses a table whose schema-on-read history renames
-    /// a column or reuses a dropped column's name.
+    /// a column or reuses a dropped column's name, and a metadata table opened
+    /// as a table.
     pub async fn create_file_group_reader_with_options<S, K, V>(
         &self,
         read_options: Option<&ReadOptions>,
@@ -2335,6 +2341,7 @@ impl Table {
         K: AsRef<str>,
         V: Into<String>,
     {
+        self.refuse_metadata_table_read()?;
         self.ensure_readable_schema_history().await?;
         let hudi_opts: HashMap<String, String> = match read_options {
             Some(opts) => self.prepare_reader_options(opts).await?.hudi_options,
@@ -2433,6 +2440,7 @@ impl Table {
     /// `EndTimestamp` for snapshots; `StartTimestamp` / `EndTimestamp`
     /// defaults filled for incremental queries.
     async fn prepare_reader_options(&self, options: &ReadOptions) -> Result<ReadOptions> {
+        self.refuse_metadata_table_read()?;
         if options
             .hudi_options
             .contains_key(crate::storage::reader::CONFIG_DFS_BUFFER_MAX_SIZE)
@@ -2751,6 +2759,8 @@ impl Table {
     ///
     /// Returns [`CoreError::Unsupported`] when the read reaches a file slice whose base file is
     /// still a METADATA_ONLY bootstrap skeleton.
+    /// Returns [`CoreError::MetadataTable`] when this is a metadata table opened as a table;
+    /// read its partitions with [`Self::read_metadata_table_partition_arrow`] on the data table.
     pub async fn read(&self, options: &ReadOptions) -> Result<Vec<RecordBatch>> {
         self.read_with_variant(options, VariantScan::default())
             .await
@@ -2967,6 +2977,8 @@ impl Table {
     ///
     /// Returns [`CoreError::Unsupported`] when the read reaches a file slice whose base file is
     /// still a METADATA_ONLY bootstrap skeleton.
+    /// Returns [`CoreError::MetadataTable`] when this is a metadata table opened as a table;
+    /// read its partitions with [`Self::read_metadata_table_partition_arrow`] on the data table.
     ///
     /// # Example
     /// ```no_run
@@ -4071,6 +4083,7 @@ mod tests {
     use crate::storage::Storage;
     use crate::storage::util::join_url_segments;
     use crate::timeline::EARLIEST_START_TIMESTAMP;
+    use hudi_test::util::EnvVarGuard;
     use hudi_test::{SampleTable, assert_arrow_field_names_eq, assert_avro_field_names_eq};
     use serial_test::serial;
     use std::collections::HashSet;
@@ -4698,6 +4711,10 @@ mod tests {
     #[tokio::test]
     #[serial(env_vars)]
     async fn get_invalid_table_props() {
+        let _env = EnvVarGuard::save([HUDI_CONF_DIR]);
+        unsafe {
+            env::remove_var(HUDI_CONF_DIR);
+        }
         let configs = get_test_configs("table_props_invalid").await;
         assert!(configs.get(BaseFileFormat).is_err());
         assert!(configs.get(Checksum).is_err());
@@ -4720,6 +4737,10 @@ mod tests {
     #[tokio::test]
     #[serial(env_vars)]
     async fn get_default_for_invalid_table_props() {
+        let _env = EnvVarGuard::save([HUDI_CONF_DIR]);
+        unsafe {
+            env::remove_var(HUDI_CONF_DIR);
+        }
         let configs = get_test_configs("table_props_invalid").await;
         let actual: String = configs.get_or_default(BaseFileFormat).into();
         assert_eq!(actual, "parquet");
@@ -4790,6 +4811,10 @@ mod tests {
     #[tokio::test]
     #[serial(env_vars)]
     async fn get_global_table_props() {
+        let _env = EnvVarGuard::save([HUDI_CONF_DIR]);
+        unsafe {
+            env::remove_var(HUDI_CONF_DIR);
+        }
         // Without the environment variable HUDI_CONF_DIR
         let configs = get_test_configs("table_props_partial").await;
         assert!(configs.get(DatabaseName).is_err());
@@ -4832,9 +4857,6 @@ mod tests {
                 .map(String::as_str),
             Some(r"C:\tmp\hudi\lock")
         );
-        unsafe {
-            env::remove_var(HUDI_CONF_DIR);
-        }
     }
 
     #[tokio::test]
