@@ -1180,6 +1180,7 @@ impl Table {
     /// Compact a merge-on-read table (experimental): every file group whose
     /// latest file slice carries log files gets a new base file holding its
     /// merged rows, under one compaction instant that completes as a `commit`.
+    /// A file group a pending clustering plans is left out.
     ///
     /// Rows keep their `_hoodie_commit_time`, so incremental reads see no new
     /// rows from a compaction. Returns a result whose `requested_time` is

@@ -443,6 +443,25 @@ impl TimelineLoader {
             .collect()
     }
 
+    /// The `pending` instant times of clusterings, ascending. Table version 8
+    /// names a clustering's pending files `.clustering`; it completes as a
+    /// replacecommit.
+    pub(crate) fn pending_clustering_instant_times(
+        files: &[FileMetadata],
+        pending: &HashSet<String>,
+    ) -> Vec<String> {
+        let clusterings: std::collections::BTreeSet<String> = files
+            .iter()
+            .filter_map(|file_info| {
+                let (timestamp, _, is_pending) = instant_file_times(&file_info.name)?;
+                let action = file_info.name.split('.').nth(1)?;
+                (is_pending && pending.contains(timestamp) && action == "clustering")
+                    .then(|| timestamp.to_string())
+            })
+            .collect();
+        clusterings.into_iter().collect()
+    }
+
     /// The greatest requested or completion time in a listing of the active
     /// timeline, across every action.
     pub(crate) fn latest_instant_time(files: &[FileMetadata]) -> Option<String> {
