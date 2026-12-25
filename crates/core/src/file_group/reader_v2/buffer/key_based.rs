@@ -1233,67 +1233,6 @@ fn array_value_equals_sentinel(arr: &dyn Array, sentinel: &str) -> bool {
     }
 }
 
-/// Whole-column variant of [`array_value_equals_sentinel`] (which inspects row 0
-/// only): returns true if ANY row of `arr` equals the toasted `sentinel`. Same
-/// STRING/BYTES type coverage; short-circuits on the first match.
-fn column_contains_sentinel(arr: &dyn Array, sentinel: &str) -> bool {
-    match arr.data_type() {
-        DataType::Utf8 => arr
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .is_some_and(|a| a.iter().any(|v| v == Some(sentinel))),
-        DataType::LargeUtf8 => arr
-            .as_any()
-            .downcast_ref::<LargeStringArray>()
-            .is_some_and(|a| a.iter().any(|v| v == Some(sentinel))),
-        DataType::Binary => arr
-            .as_any()
-            .downcast_ref::<BinaryArray>()
-            .is_some_and(|a| a.iter().any(|v| v == Some(sentinel.as_bytes()))),
-        DataType::LargeBinary => arr
-            .as_any()
-            .downcast_ref::<LargeBinaryArray>()
-            .is_some_and(|a| a.iter().any(|v| v == Some(sentinel.as_bytes()))),
-        _ => false,
-    }
-}
-
-/// Fail-closed guard against harm H7 (CDC unavailable-placeholder leakage): a
-/// `FILL_UNAVAILABLE` sentinel must never survive into a log-only-insert output
-/// batch. Such a record had no base row and no prior log record to fill from
-/// (the base-vs-log kernel and the log-vs-log blend in `process_next_data_record`
-/// both fill only against a *present* prior), so the toasted placeholder would
-/// otherwise be emitted as a real column value.
-///
-/// On the snapshot read path this is unreachable — a Debezium `op=u` (the only op
-/// that carries the sentinel) always has a reachable prior in the same file slice
-/// (base or an earlier log block). This guard turns a silent leak into a loud
-/// error if a future reader (incremental / skip_merge over a partial log range)
-/// makes the no-prior path reachable without adding explicit toasted-insert
-/// handling. Callers invoke it only when a sentinel is configured, so
-/// non-Debezium tables pay nothing.
-fn guard_no_unavailable_sentinel(
-    batch: &RecordBatch,
-    sentinel: &str,
-    key_field_names: &[String],
-) -> Result<()> {
-    for (i, field) in batch.schema().fields().iter().enumerate() {
-        if is_key_or_meta_column(field.name(), key_field_names) {
-            continue;
-        }
-        if column_contains_sentinel(batch.column(i).as_ref(), sentinel) {
-            return Err(crate::error::CoreError::ReadFileSliceError(format!(
-                "FILL_UNAVAILABLE sentinel leaked into a log-only insert (column '{}'): a toasted \
-                 record reached output with no prior value to fill from (harm H7). Unreachable on \
-                 the snapshot read path; if hit, a reader made the no-prior path reachable and needs \
-                 explicit toasted-insert handling.",
-                field.name()
-            )));
-        }
-    }
-    Ok(())
-}
-
 /// Partial-update (`FILL_UNAVAILABLE`) blend for the merge WINNER: each
 /// STRING/BYTES column of `log_rec` whose value equals the toasted `sentinel` (a
 /// column Debezium couldn't capture) is replaced with the loser row's value for
@@ -2199,17 +2138,6 @@ impl HoodieFileGroupRecordBuffer for KeyBasedFileGroupRecordBuffer {
             return Ok(None);
         }
         let batch = records_to_batch(records, target_schema.clone())?;
-        // A FILL_UNAVAILABLE sentinel must never survive into a
-        // log-only insert (a record with no base row and no prior to fill from).
-        // Debezium-only — gated on a configured sentinel, so non-Debezium tables
-        // pay nothing; one scan of this (log-only) batch when it is set.
-        if let Some(sentinel) = self.unavailable_value.as_deref() {
-            guard_no_unavailable_sentinel(
-                &batch,
-                sentinel,
-                &self.record_context.record_key_fields,
-            )?;
-        }
         if batch.num_rows() == 0 {
             Ok(None)
         } else {
@@ -8473,16 +8401,11 @@ mod tests {
         );
     }
 
-    /// H7 (PR #95 re-review, harm catalog): a FILL_UNAVAILABLE toasted record
-    /// that is a LOG-ONLY insert — no base row and no earlier log record to fill
-    /// the sentinel from — must FAIL LOUDLY, never emit the
-    /// `__debezium_unavailable_value` placeholder as a real column value. On the
-    /// snapshot path this is unreachable (a Debezium `op=u` always has a reachable
-    /// prior), so the guard protects a future reader (incremental / skip_merge)
-    /// that makes the no-prior path reachable. Discriminating: pre-guard code
-    /// emitted `k_new` with `val` = sentinel (silent leak) instead of erroring.
+    /// A toasted log record with no base row and no earlier log record has
+    /// nothing to fill the sentinel from, so it keeps it, as in Hudi Java. An
+    /// incremental read of only the update's commit reaches this.
     #[test]
-    fn h7_toasted_log_only_insert_with_no_prior_fails_loudly() {
+    fn test_toasted_log_only_insert_with_no_prior_keeps_sentinel() {
         const SENTINEL: &str = "__debezium_unavailable_value";
         let debz_schema: Arc<Schema> = Arc::new(Schema::new(vec![
             Field::new("_hoodie_record_key", DataType::Utf8, false),
@@ -8490,7 +8413,6 @@ mod tests {
             Field::new("_event_lsn", DataType::Int64, false),
         ]));
 
-        // Leak case: toasted log-only insert over an EMPTY base → no prior.
         let mut buffer = build_debezium_event_time_buffer();
         buffer
             .process_data_block(&mut make_data_block_inline(
@@ -8516,48 +8438,11 @@ mod tests {
             .unwrap();
         let conv = buffer.reader_context.schema_handler.get_output_converter();
         let iter = new_buffered_test(buffer, required, requested, conv, DEFAULT_BATCH_SIZE);
-        let collected: Result<Vec<RecordBatch>> = drain(iter).into_iter().collect();
-        let err = collected.expect_err(
-            "toasted log-only insert with no prior must fail loudly, not leak sentinel",
-        );
-        let msg = format!("{err}");
-        assert!(
-            msg.contains("sentinel leaked") && msg.contains("val"),
-            "expected the H7 guard error naming the leaked column, got: {msg}"
-        );
-
-        // Control: a real (non-sentinel) log-only insert drains cleanly.
-        let mut buffer2 = build_debezium_event_time_buffer();
-        buffer2
-            .process_data_block(&mut make_data_block_inline(
-                debezium_batch(&[("k_new", "real_value", 20)]),
-                "i1",
-            ))
-            .unwrap();
-        buffer2.set_base_file_source(Box::new(arrow_array::RecordBatchIterator::new(
-            std::iter::empty(),
-            debz_schema.clone(),
-        )));
-        let required2 = buffer2
-            .reader_context
-            .schema_handler
-            .required_schema
-            .clone()
-            .unwrap();
-        let requested2 = buffer2
-            .reader_context
-            .schema_handler
-            .requested_schema
-            .clone()
-            .unwrap();
-        let conv2 = buffer2.reader_context.schema_handler.get_output_converter();
-        let iter2 = new_buffered_test(buffer2, required2, requested2, conv2, DEFAULT_BATCH_SIZE);
-        let batches: Vec<RecordBatch> = drain(iter2)
+        let batches: Vec<RecordBatch> = drain(iter)
             .into_iter()
             .collect::<Result<Vec<RecordBatch>>>()
-            .expect("a clean (non-sentinel) log-only insert must drain without error");
-        let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
-        assert_eq!(rows, 1, "the real-value insert should emit exactly one row");
+            .unwrap();
+        assert_eq!(batches, vec![debezium_batch(&[("k_new", SENTINEL, 20)])]);
     }
 
     // =========================================================================
