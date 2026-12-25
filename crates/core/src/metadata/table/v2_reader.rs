@@ -34,7 +34,7 @@ use std::sync::{Arc, OnceLock};
 
 use arrow_array::cast::AsArray;
 use arrow_array::{Array, RecordBatch};
-use arrow_schema::SchemaRef;
+use arrow_schema::{DataType, Fields, Schema, SchemaRef};
 
 use crate::Result;
 use crate::config::HudiConfigs;
@@ -50,6 +50,7 @@ use crate::metadata::table::encode::hoodie_metadata_schema_json;
 use crate::metadata::table::records::{
     FilesPartitionRecord, HoodieMetadataFileInfo, MetadataRecordType,
 };
+use crate::schema::batch_evolution::{FIELD_DEFAULT_KEY, project_batch_to_schema};
 use crate::storage::Storage;
 
 /// Column names in `HoodieMetadataRecord`, as the metadata table's schema spells
@@ -186,7 +187,7 @@ impl MetadataTableV2Reader {
             )
             .with_base_file_size(base_file_size),
             ReaderParameters::default(),
-            Some(metadata_record_schema()?),
+            Some(metadata_read_schema()?),
             None,
         )?;
 
@@ -197,7 +198,8 @@ impl MetadataTableV2Reader {
             keys.len(),
             reader.read_stats().merge_map_peak_entries
         );
-        Ok(batch)
+        // Callers get the schema without the marked defaults.
+        project_batch_to_schema(&batch, &metadata_record_schema()?)
     }
 
     /// Convert the merged Arrow batch into the decoded records the caller expects.
@@ -367,6 +369,59 @@ fn metadata_record_schema() -> Result<SchemaRef> {
         .map_err(|e| CoreError::MetadataTable(format!("metadata record schema: {e}")))
 }
 
+/// [`metadata_record_schema`] with the Avro default of each field that can't be
+/// null marked on it, so the read fills in one an older release did not write:
+/// `isTightBound`, which Hudi 0.15 lacks.
+fn metadata_read_schema() -> Result<SchemaRef> {
+    static SCHEMA: OnceLock<std::result::Result<SchemaRef, String>> = OnceLock::new();
+    let schema = metadata_record_schema()?;
+    SCHEMA
+        .get_or_init(|| {
+            let json = hoodie_metadata_schema_json().map_err(|e| e.to_string())?;
+            let avro: serde_json::Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
+            Ok(Arc::new(Schema::new_with_metadata(
+                with_avro_defaults(schema.fields(), &avro),
+                schema.metadata().clone(),
+            )))
+        })
+        .clone()
+        .map_err(|e| CoreError::MetadataTable(format!("metadata read schema: {e}")))
+}
+
+/// `fields` of the Avro record `avro`, each non-nullable one that has an Avro
+/// default marked with it, in nested records too.
+fn with_avro_defaults(fields: &Fields, avro: &serde_json::Value) -> Fields {
+    let empty = vec![];
+    let avro_fields = avro["fields"].as_array().unwrap_or(&empty);
+    fields
+        .iter()
+        .map(|field| {
+            let Some(avro_field) = avro_fields.iter().find(|f| f["name"] == **field.name()) else {
+                return field.clone();
+            };
+            let mut marked = field.as_ref().clone();
+            if let DataType::Struct(children) = field.data_type() {
+                // A nullable record is a union of null and the record.
+                let avro_type = &avro_field["type"];
+                let record = avro_type
+                    .as_array()
+                    .and_then(|branches| branches.iter().find(|branch| branch.is_object()))
+                    .unwrap_or(avro_type);
+                marked =
+                    marked.with_data_type(DataType::Struct(with_avro_defaults(children, record)));
+            }
+            if let Some(default) = avro_field.get("default")
+                && !field.is_nullable()
+            {
+                let mut metadata = marked.metadata().clone();
+                metadata.insert(FIELD_DEFAULT_KEY.to_string(), default.to_string());
+                marked = marked.with_metadata(metadata);
+            }
+            Arc::new(marked)
+        })
+        .collect()
+}
+
 /// `.` is the non-partitioned table's on-disk partition name; callers use `""`.
 fn normalise_partition(raw: &str) -> String {
     if raw == FilesPartitionRecord::NON_PARTITIONED_NAME {
@@ -440,6 +495,49 @@ mod tests {
             .get_file_slice_as_of(crate::file_group::reader_v2::MAX_INSTANT_TIME)
             .expect("the file group has a slice")
             .clone())
+    }
+
+    /// Every field of the Avro schema whose default isn't null is marked, wherever
+    /// it is nested, with a value the read can fill in.
+    #[test]
+    fn test_metadata_read_schema_marks_every_avro_default() {
+        fn avro_defaults(value: &serde_json::Value, found: &mut Vec<(String, String)>) {
+            match value {
+                serde_json::Value::Object(map) => {
+                    if let Some(default) = map.get("default").filter(|d| !d.is_null()) {
+                        let name = map["name"].as_str().unwrap().to_string();
+                        found.push((name, default.to_string()));
+                    }
+                    map.values().for_each(|v| avro_defaults(v, found));
+                }
+                serde_json::Value::Array(items) => {
+                    items.iter().for_each(|v| avro_defaults(v, found));
+                }
+                _ => {}
+            }
+        }
+        fn marked(fields: &Fields, found: &mut Vec<(String, String)>) {
+            for field in fields {
+                if let Some(default) = field.metadata().get(FIELD_DEFAULT_KEY) {
+                    found.push((field.name().clone(), default.clone()));
+                }
+                if let DataType::Struct(children) = field.data_type() {
+                    marked(children, found);
+                }
+            }
+        }
+        let avro = serde_json::from_str(hoodie_metadata_schema_json().unwrap()).unwrap();
+        let (mut expected, mut found) = (vec![], vec![]);
+        avro_defaults(&avro, &mut expected);
+        marked(metadata_read_schema().unwrap().fields(), &mut found);
+        expected.sort();
+        found.sort();
+        assert_eq!(found, expected);
+        let pair = |name: &str, default: &str| (name.to_string(), default.to_string());
+        assert_eq!(
+            found,
+            [pair("fileIdEncoding", "0"), pair("isTightBound", "false")]
+        );
     }
 
     /// What each reader costs on the same metadata slice, which decides whether the

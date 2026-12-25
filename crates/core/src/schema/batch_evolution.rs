@@ -31,7 +31,8 @@
 use crate::Result;
 use crate::error::CoreError;
 use arrow_array::{
-    Array, ArrayRef, RecordBatch, StringArray, UnionArray, new_empty_array, new_null_array,
+    Array, ArrayRef, BooleanArray, Int32Array, RecordBatch, StringArray, UnionArray,
+    new_empty_array, new_null_array,
 };
 use arrow_schema::{DataType, FieldRef, SchemaRef, TimeUnit, UnionFields, UnionMode};
 use parquet::variant::{VariantArray, VariantType, unshred_variant};
@@ -40,6 +41,33 @@ use std::sync::Arc;
 /// Microseconds per millisecond — the ÷1000 factor for the NTZ (local-timestamp)
 /// micros→millis arithmetic conversion. Mirrors Java `DateTimeUtils.MICROS_PER_MILLIS`.
 const MICROS_PER_MILLIS: i64 = 1000;
+
+/// Field metadata key for the JSON default a non-nullable struct child is filled
+/// with when the source lacks it. Only the metadata table's record schema sets it;
+/// without it a missing non-nullable child is an error.
+pub(crate) const FIELD_DEFAULT_KEY: &str = "hudi.field.default";
+
+/// `len` copies of `default`, the [`FIELD_DEFAULT_KEY`] value of `field`.
+fn default_array(field: &FieldRef, default: &str, len: usize) -> Result<ArrayRef> {
+    let array: Option<ArrayRef> = match field.data_type() {
+        DataType::Boolean => default
+            .parse()
+            .ok()
+            .map(|v: bool| Arc::new(BooleanArray::from(vec![v; len])) as ArrayRef),
+        DataType::Int32 => default
+            .parse()
+            .ok()
+            .map(|v| Arc::new(Int32Array::from_value(v, len)) as ArrayRef),
+        _ => None,
+    };
+    array.ok_or_else(|| {
+        CoreError::Schema(format!(
+            "evolution: default {default} of field '{}' is not a supported {}",
+            field.name(),
+            field.data_type()
+        ))
+    })
+}
 
 /// Project `batch` to `target` schema: reorder by name, null-fill missing
 /// nullable columns, evolve types. Identity-cheap when schemas already match.
@@ -472,12 +500,15 @@ pub(crate) fn evolve_array(src: &ArrayRef, target_field: &FieldRef) -> Result<Ar
                     None if tf.is_nullable() => {
                         children.push(new_null_array(tf.data_type(), sa.len()))
                     }
-                    None => {
-                        return Err(CoreError::Schema(format!(
-                            "evolution: non-nullable struct child '{}' absent",
-                            tf.name()
-                        )));
-                    }
+                    None => match tf.metadata().get(FIELD_DEFAULT_KEY) {
+                        Some(default) => children.push(default_array(tf, default, sa.len())?),
+                        None => {
+                            return Err(CoreError::Schema(format!(
+                                "evolution: non-nullable struct child '{}' absent",
+                                tf.name()
+                            )));
+                        }
+                    },
                 }
             }
             Ok(Arc::new(
@@ -854,6 +885,60 @@ mod tests {
         let out = project_batch_to_schema(&b, &target).unwrap();
         assert_eq!(out.schema(), target);
         assert!(out.column(1).is_null(0) && out.column(1).is_null(1));
+    }
+
+    /// A missing struct child that can't be null is filled only when the target
+    /// says with what, under null structs too.
+    #[test]
+    fn test_project_fills_a_marked_non_nullable_struct_child() {
+        use arrow_array::{Array, BooleanArray, StructArray};
+        use arrow_schema::Fields;
+
+        let a = Field::new("a", DataType::Int32, true);
+        let source = StructArray::new(
+            Fields::from(vec![a.clone()]),
+            vec![Arc::new(Int32Array::from(vec![1, 2]))],
+            Some(vec![true, false].into()),
+        );
+        let b = batch(
+            vec![Field::new("s", source.data_type().clone(), true)],
+            vec![Arc::new(source)],
+        );
+        let project = |children: Vec<Field>| {
+            let target = DataType::Struct(Fields::from(children));
+            let target: SchemaRef = Arc::new(Schema::new(vec![Field::new("s", target, true)]));
+            project_batch_to_schema(&b, &target)
+        };
+        let flag = Field::new("flag", DataType::Boolean, false);
+        let count = Field::new("count", DataType::Int32, false);
+        let marked = |field: &Field, default: &str| {
+            field
+                .clone()
+                .with_metadata(std::collections::HashMap::from([(
+                    super::FIELD_DEFAULT_KEY.to_string(),
+                    default.to_string(),
+                )]))
+        };
+
+        let out = project(vec![a.clone(), marked(&flag, "true"), marked(&count, "7")]).unwrap();
+        let out = out
+            .column(0)
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .unwrap();
+        assert!(out.is_valid(0) && out.is_null(1));
+        let flags = out.column(1).as_any().downcast_ref::<BooleanArray>();
+        assert_eq!(flags.unwrap(), &BooleanArray::from(vec![true, true]));
+        let counts = out.column(2).as_any().downcast_ref::<Int32Array>();
+        assert_eq!(counts.unwrap(), &Int32Array::from(vec![7, 7]));
+
+        for (field, message) in [
+            (flag.clone(), "non-nullable struct child 'flag' absent"),
+            (marked(&flag, "7"), "default 7 of field 'flag'"),
+        ] {
+            let error = project(vec![a.clone(), field]).unwrap_err().to_string();
+            assert!(error.contains(message), "{error}");
+        }
     }
 
     /// Union branches are matched by name, not position: the target adds a
