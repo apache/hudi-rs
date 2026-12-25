@@ -42,8 +42,8 @@ keeps writing, one write at a time.
 
 Compacting from a different process than the one that writes is not supported yet. It needs a lock
 that works across processes, which hudi-rs does not have yet
-([#1294](https://github.com/apache/hudi-rs/issues/1294)). Java Hudi likewise requires a lock provider
-when a separate job compacts a table that has the metadata table. Without the lock:
+([#1294](https://github.com/apache/hudi-rs/issues/1294)). Java Hudi needs such a lock for the same
+setup too. Without the lock:
 
 - An upsert that completes while the other process plans the compaction can be missing from the
   plan. The update can then disappear from reads, although both calls report success. A commit from

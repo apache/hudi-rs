@@ -146,9 +146,10 @@ On table version 8 and later, a write that crashes leaves an unfinished commit. 
 on the table rolls it back from its marker files, deleting the partial files, before it starts.
 Readers never see the partial data, since a commit is visible only once it completes.
 
-If the process was killed, its last heartbeat still looks live for 10 minutes by default. Until it
-expires, new writes raise `HudiWriteConflictError`, because they cannot tell the crashed write from
-a running one. Make sure the old process has stopped, then retry after that time.
+If the process was killed in the middle of a write, that write's last heartbeat still looks live for
+10 minutes by default. Until it expires, new writes raise `HudiWriteConflictError`, because they
+cannot tell the crashed write from a running one. Make sure the old process has stopped, then retry
+after that time.
 
 An append to a version 6 table writes no markers and rolls nothing back. If it crashes after
 storing its data file, the file stays on storage without a commit, and it reads as committed
