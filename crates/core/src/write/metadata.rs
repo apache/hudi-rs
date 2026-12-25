@@ -1400,7 +1400,7 @@ pub(crate) async fn record_index_updates_from_base_files(
         .buffer_unordered(parallelism)
         .try_collect()
         .await?;
-    let millis = instant_millis(&table.hudi_configs, instant);
+    let millis = instant_millis(&table.hudi_configs, instant)?;
     let groups: Vec<(String, String)> = changed
         .iter()
         .map(|stat| {
