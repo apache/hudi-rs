@@ -1550,8 +1550,8 @@ pub(crate) async fn complete_updated_write(
         let _ = table.timeline.reload_completed_commits().await;
     };
     let delete_markers = async {
-        if staged.is_some() {
-            markers::delete_marker_dir(storage.as_ref(), instant).await;
+        if let Some(staged) = staged {
+            markers::delete_markers(storage.as_ref(), instant, staged.marker_files).await;
         } else {
             markers::delete_written_markers(storage.as_ref(), instant).await;
         }

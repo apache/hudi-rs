@@ -320,21 +320,19 @@ pub(crate) async fn archive_timeline_if_needed(
         .await?;
     }
 
-    // Remove archived instants from the active timeline: fencing files first
-    // (ascending), completed files after. A fencing file that survives stops
-    // archival before any completed file goes, since an instant with fencing
-    // files and no completed file reads as a failed write to roll back.
-    for instant in &to_archive {
-        for fencing in fencing_by_instant
-            .get(&instant.requested)
-            .into_iter()
-            .flatten()
-        {
-            storage
-                .delete_file(&format!("{timeline_dir}/{fencing}"))
-                .await?;
-        }
-    }
+    // Remove archived instants from the active timeline: every fencing file
+    // first, in one batch, completed files after. Fencing files may go in any
+    // order, since each archived instant keeps its completed file meanwhile and
+    // reads as completed. A fencing file that survives stops archival before
+    // any completed file goes, since an instant with fencing files and no
+    // completed file reads as a failed write to roll back.
+    let fencing_files = to_archive
+        .iter()
+        .filter_map(|instant| fencing_by_instant.get(&instant.requested))
+        .flatten()
+        .map(|fencing| format!("{timeline_dir}/{fencing}"))
+        .collect();
+    storage.delete_files(fencing_files).await?;
     // Completed files go in ascending order and stop at the first failure
     // (Java TimelineArchiverV2), so the survivors are the newest instants and
     // a retry never archives a set that skips a published instant.
