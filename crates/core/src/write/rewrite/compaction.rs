@@ -2054,6 +2054,7 @@ mod tests {
             .with_option("hoodie.record.merge.mode", "COMMIT_TIME_ORDERING")
             .with_option("hoodie.keep.min.commits", "4")
             .with_option("hoodie.keep.max.commits", "5")
+            .with_option("hoodie.metadata.compact.max.delta.commits", "1")
             .create()
             .await
             .unwrap();
