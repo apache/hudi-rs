@@ -21,7 +21,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow::array::{Array, BooleanArray, Int64Array, StringArray, StructArray};
-use arrow::datatypes::{DataType, Field, Schema};
+use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use arrow::record_batch::RecordBatch;
 use hudi_core::config::read::HudiReadConfig;
 use hudi_core::config::table::{HudiTableConfig, TableTypeValue};
@@ -1712,6 +1712,75 @@ async fn test_merge_on_read_writes_parquet_logs_and_merges_snapshot() {
             ("d".to_string(), 40),
         ]
     );
+}
+
+/// A delete by key carries no ordering value, so it applies whatever the type of
+/// the ordering field, under both file group reader versions.
+#[tokio::test]
+async fn test_delete_keys_applies_for_every_ordering_type_and_reader_version() {
+    let rows = |rows: Vec<(&str, i64, i64)>, ordering_type: &DataType| {
+        let batch = ordered_batch(rows);
+        let ordering = arrow::compute::cast(batch.column(2), ordering_type).unwrap();
+        RecordBatch::try_from_iter([
+            ("id", batch.column(0).clone()),
+            ("value", batch.column(1).clone()),
+            ("event_time", ordering),
+        ])
+        .unwrap()
+    };
+
+    for (ordering_type, ordering_field) in [
+        (DataType::Utf8, Some("event_time")),
+        (DataType::Float64, Some("event_time")),
+        (DataType::Decimal128(20, 2), Some("event_time")),
+        (
+            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            Some("event_time"),
+        ),
+        (DataType::Int64, Some("event_time")),
+        (DataType::Int64, None),
+    ] {
+        let dir = tempdir().unwrap();
+        let mut table = Table::create(dir.path().to_str().unwrap())
+            .with_table_name("trips")
+            .with_table_type(TableTypeValue::MergeOnRead)
+            .with_record_key_fields(["id"])
+            .with_ordering_fields(ordering_field)
+            .create()
+            .await
+            .unwrap();
+        table
+            .upsert([rows(
+                vec![("a", 1, 5), ("b", 1, 5), ("c", 1, 5)],
+                &ordering_type,
+            )])
+            .await
+            .unwrap();
+        table
+            .delete_keys(["a", "b"].map(|key| HoodieKey {
+                record_key: key.to_string(),
+                partition_path: String::new(),
+            }))
+            .await
+            .unwrap();
+        // Written after the delete, so it is kept despite its lower ordering.
+        table
+            .upsert([rows(vec![("b", 2, 3)], &ordering_type)])
+            .await
+            .unwrap();
+
+        for reader_version in ["1", "2"] {
+            let options = ReadOptions::new().with_hudi_option(
+                HudiReadConfig::FileGroupReaderVersion.as_ref(),
+                reader_version,
+            );
+            assert_eq!(
+                rows_by_id(&table.read(&options).await.unwrap()),
+                vec![("b".to_string(), 2), ("c".to_string(), 1)],
+                "{ordering_type}, ordering field {ordering_field:?}, reader version {reader_version}"
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -5090,6 +5159,216 @@ async fn test_base_file_footer_omits_bloom_filter_without_meta_fields() {
     );
 }
 
+/// Without populated meta fields, copy-on-write upserts and deletes key the
+/// stored rows by their record key fields, with either index.
+#[tokio::test]
+async fn test_cow_upsert_and_delete_without_meta_fields() {
+    for record_index in [true, false] {
+        let dir = tempdir().unwrap();
+        let mut table = Table::create(dir.path().to_str().unwrap())
+            .with_table_name("trips")
+            .with_record_key_fields(["id"])
+            .with_partition_fields(["city"])
+            .with_populates_meta_fields(false)
+            .with_record_index_enabled(record_index)
+            .create()
+            .await
+            .unwrap();
+        table
+            .append([partitioned_batch(vec![
+                ("a", "sf", 1),
+                ("b", "sf", 2),
+                ("c", "nyc", 3),
+                ("e", "nyc", 5),
+            ])])
+            .await
+            .unwrap();
+
+        let upsert = table
+            .upsert([partitioned_batch(vec![("a", "sf", 10), ("d", "nyc", 4)])])
+            .await
+            .unwrap();
+        assert_eq!(
+            (upsert.num_updates, upsert.num_inserts),
+            (1, 1),
+            "record_index={record_index}"
+        );
+        assert_eq!(
+            rows_by_id(&table.read(&ReadOptions::new()).await.unwrap()),
+            vec![
+                ("a".to_string(), 10),
+                ("b".to_string(), 2),
+                ("c".to_string(), 3),
+                ("d".to_string(), 4),
+                ("e".to_string(), 5),
+            ],
+            "record_index={record_index}"
+        );
+
+        let deleted = table
+            .delete_keys([
+                HoodieKey {
+                    record_key: "b".to_string(),
+                    partition_path: "city=sf".to_string(),
+                },
+                HoodieKey {
+                    record_key: "c".to_string(),
+                    partition_path: String::new(),
+                },
+            ])
+            .await
+            .unwrap();
+        assert_eq!(deleted.num_deletes, 2, "record_index={record_index}");
+
+        let deleted = table.delete("value = 4").await.unwrap();
+        assert_eq!(deleted.num_deletes, 1, "record_index={record_index}");
+        assert_eq!(
+            rows_by_id(&table.read(&ReadOptions::new()).await.unwrap()),
+            vec![("a".to_string(), 10), ("e".to_string(), 5)],
+            "record_index={record_index}"
+        );
+        if record_index {
+            let keys: Vec<HoodieKey> = [("a", "sf"), ("b", "sf"), ("c", "nyc"), ("d", "nyc")]
+                .iter()
+                .map(|(key, city)| HoodieKey {
+                    record_key: key.to_string(),
+                    partition_path: format!("city={city}"),
+                })
+                .collect();
+            let located = hudi_core::index::for_table_checked(&table)
+                .await
+                .tag_location(&table, &keys)
+                .await
+                .unwrap();
+            assert!(located[&keys[0]].is_some(), "a is still indexed");
+            for key in &keys[1..] {
+                assert!(
+                    located[key].is_none(),
+                    "{} was deleted but is still indexed",
+                    key.record_key
+                );
+            }
+        }
+    }
+}
+
+/// An upsert on an EVENT_TIME_ORDERING table without meta fields is refused
+/// before an instant is requested: the merge would resolve to append-only and
+/// let an older row replace a newer one.
+#[tokio::test]
+async fn test_cow_upsert_without_meta_fields_refuses_event_time_ordering() {
+    let path = hudi_test::SampleTable::V8SimplekeygenHivestyleNoMetafields.path_to_cow_fresh();
+    let mut table = Table::new(&path).await.unwrap();
+    let long_values = |batches: &[RecordBatch]| -> Vec<(i32, i64)> {
+        let mut values: Vec<(i32, i64)> = batches
+            .iter()
+            .flat_map(|batch| {
+                let ids = batch
+                    .column_by_name("id")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<arrow::array::Int32Array>()
+                    .unwrap()
+                    .clone();
+                let longs = batch
+                    .column_by_name("longField")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<arrow::array::Int64Array>()
+                    .unwrap()
+                    .clone();
+                (0..batch.num_rows())
+                    .map(|row| (ids.value(row), longs.value(row)))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        values.sort();
+        values
+    };
+    let before_rows = table.read(&ReadOptions::new()).await.unwrap();
+    let before_values = long_values(&before_rows);
+    let before = timelines_and_markers(std::path::Path::new(&path));
+
+    // An existing row with a lower ordering value than the one stored.
+    let row = before_rows
+        .iter()
+        .find(|batch| batch.num_rows() > 0)
+        .unwrap()
+        .slice(0, 1);
+    let schema = row.schema();
+    let long_index = schema.index_of("longField").unwrap();
+    let mut columns = row.columns().to_vec();
+    columns[long_index] = Arc::new(arrow::array::Int64Array::from(vec![-1]));
+    let older = RecordBatch::try_new(schema, columns).unwrap();
+
+    let err = table
+        .upsert([older])
+        .await
+        .expect_err("an event-time upsert without meta fields must be refused");
+    assert!(
+        matches!(err, CoreError::Unsupported(ref msg) if msg.contains("COMMIT_TIME_ORDERING")),
+        "{err:?}"
+    );
+    assert_eq!(timelines_and_markers(std::path::Path::new(&path)), before);
+    assert_eq!(
+        long_values(&table.read(&ReadOptions::new()).await.unwrap()),
+        before_values
+    );
+}
+
+/// Ordering fields are not stored on a table without meta fields, so creating
+/// one with both is refused rather than dropping the ordering fields silently.
+#[tokio::test]
+async fn test_create_refuses_ordering_fields_without_meta_fields() {
+    let dir = tempdir().unwrap();
+    let err = Table::create(dir.path().to_str().unwrap())
+        .with_table_name("trips")
+        .with_record_key_fields(["id"])
+        .with_ordering_fields(["value"])
+        .with_populates_meta_fields(false)
+        .create()
+        .await
+        .expect_err("ordering fields without meta fields must be refused");
+    assert!(matches!(err, CoreError::Unsupported(_)), "{err:?}");
+    assert!(!dir.path().join(".hoodie").exists());
+}
+
+/// A table without meta fields whose merge mode cannot be resolved, such as
+/// one naming a custom merger only by its strategy id, refuses upserts rather
+/// than merging them as last write wins.
+#[tokio::test]
+async fn test_cow_upsert_without_meta_fields_refuses_unresolved_merge_mode() {
+    let dir = tempdir().unwrap();
+    let mut table = Table::create(dir.path().to_str().unwrap())
+        .with_table_name("trips")
+        .with_record_key_fields(["id"])
+        .with_partition_fields(["city"])
+        .with_populates_meta_fields(false)
+        .with_option(
+            "hoodie.record.merge.strategy.id",
+            "00000000-0000-0000-0000-0000000000aa",
+        )
+        .create()
+        .await
+        .unwrap();
+    table
+        .append([partitioned_batch(vec![("a", "sf", 10)])])
+        .await
+        .unwrap();
+    let before = timelines_and_markers(dir.path());
+
+    let err = table
+        .upsert([partitioned_batch(vec![("a", "sf", 1)])])
+        .await
+        .expect_err("an upsert with an unresolved merge mode must be refused");
+    assert!(matches!(err, CoreError::Unsupported(_)), "{err:?}");
+    assert_eq!(timelines_and_markers(dir.path()), before);
+    assert_eq!(
+        rows_by_id(&table.read(&ReadOptions::new()).await.unwrap()),
+        vec![("a".to_string(), 10)]
+    );
+}
+
 /// An append whose batch declares a column non-nullable keeps the table's
 /// nullable declaration, so the file holding nulls stays readable.
 #[tokio::test]
@@ -5325,6 +5604,63 @@ async fn test_delete_on_non_key_column_keeps_unmatched_copies_of_the_key() {
                 })
                 .collect();
             assert_eq!(values, [2], "{label}");
+        }
+    }
+}
+
+/// An update by filter changes the copies of a key that match, and only those.
+#[tokio::test]
+async fn test_update_on_non_key_column_changes_only_matched_copies_of_the_key() {
+    for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
+        for record_index in [false, true] {
+            for (second_city, filter, updated, expected) in [
+                ("nyc", "value = 1", 1, [2, 100]),
+                ("nyc", "value = 2", 1, [1, 100]),
+                ("nyc", "value > 0", 2, [100, 100]),
+                ("sf", "value = 1", 1, [2, 100]),
+                ("sf", "value = 2", 1, [1, 100]),
+                ("sf", "value > 0", 2, [100, 100]),
+            ] {
+                let label =
+                    format!("{table_type:?}, record_index={record_index}, {second_city}, {filter}");
+                let dir = tempdir().unwrap();
+                let builder = Table::create(dir.path().to_str().unwrap())
+                    .with_table_name("trips")
+                    .with_table_type(table_type.clone())
+                    .with_record_key_fields(["id"])
+                    .with_partition_fields(["city"]);
+                let builder = if record_index {
+                    builder.with_record_index_enabled(true)
+                } else {
+                    builder.with_metadata_table_enabled(false)
+                };
+                let mut table = builder.create().await.unwrap();
+                for (city, value) in [("nyc", 1), (second_city, 2)] {
+                    table
+                        .append([city_batch(vec![("a", city, value)])])
+                        .await
+                        .unwrap();
+                }
+                let result = table.update(filter, set_value(100)).await.unwrap();
+                assert_eq!(result.num_updates, updated, "{label}");
+                assert_eq!(result.num_inserts, 0, "{label}");
+                let rows = Table::new(dir.path().to_str().unwrap())
+                    .await
+                    .unwrap()
+                    .read(&ReadOptions::new())
+                    .await
+                    .unwrap();
+                let mut values: Vec<i64> = rows
+                    .iter()
+                    .flat_map(|batch| {
+                        let column = batch.column_by_name("value").unwrap();
+                        let values = column.as_any().downcast_ref::<Int64Array>().unwrap();
+                        values.iter().flatten().collect::<Vec<_>>()
+                    })
+                    .collect();
+                values.sort_unstable();
+                assert_eq!(values, expected, "{label}");
+            }
         }
     }
 }
@@ -6064,4 +6400,79 @@ async fn test_cow_filter_on_meta_field_with_meta_fields() {
     assert_eq!(deleted.num_deletes, 1);
     let rows = rows_by_id(&table.read(&ReadOptions::new()).await.unwrap());
     assert_eq!(rows, vec![("a".to_string(), 99)]);
+}
+
+/// Overwrites on a table without meta fields keep the record index in step:
+/// the rows they write stay indexed and the rows they replace are dropped.
+#[tokio::test]
+async fn test_overwrites_without_meta_fields_keep_record_index_in_step() {
+    for dynamic in [false, true] {
+        let dir = tempdir().unwrap();
+        let mut table = Table::create(dir.path().to_str().unwrap())
+            .with_table_name("trips")
+            .with_record_key_fields(["id"])
+            .with_partition_fields(["city"])
+            .with_populates_meta_fields(false)
+            .with_record_index_enabled(true)
+            .create()
+            .await
+            .unwrap();
+        table
+            .append([partitioned_batch(vec![("a", "sf", 1), ("b", "sf", 2)])])
+            .await
+            .unwrap();
+        let a = HoodieKey {
+            record_key: "a".to_string(),
+            partition_path: "city=sf".to_string(),
+        };
+        let replaced_file_id = match hudi_core::index::for_table_checked(&table).await {
+            index @ hudi_core::index::TableIndex::Record(_) => index
+                .tag_location(&table, std::slice::from_ref(&a))
+                .await
+                .unwrap()[&a]
+                .as_ref()
+                .unwrap()
+                .file_id
+                .clone(),
+            _ => panic!("dynamic={dynamic}: the record index must be built after the append"),
+        };
+        let replacement = [partitioned_batch(vec![("a", "sf", 10), ("x", "sf", 11)])];
+        if dynamic {
+            table
+                .dynamic_partition_overwrite(replacement)
+                .await
+                .unwrap();
+        } else {
+            table.overwrite(replacement).await.unwrap();
+        }
+
+        let keys: Vec<HoodieKey> = ["a", "b", "x"]
+            .iter()
+            .map(|key| HoodieKey {
+                record_key: key.to_string(),
+                partition_path: "city=sf".to_string(),
+            })
+            .collect();
+        let index = hudi_core::index::for_table_checked(&table).await;
+        assert!(
+            matches!(index, hudi_core::index::TableIndex::Record(_)),
+            "dynamic={dynamic}: the lookup must go through the record index"
+        );
+        let located = index.tag_location(&table, &keys).await.unwrap();
+        let a_location = located[&keys[0]]
+            .as_ref()
+            .unwrap_or_else(|| panic!("dynamic={dynamic}: a was rewritten"));
+        assert_ne!(
+            a_location.file_id, replaced_file_id,
+            "dynamic={dynamic}: a must point to the new file group"
+        );
+        assert!(
+            located[&keys[1]].is_none(),
+            "dynamic={dynamic}: b was replaced"
+        );
+        assert!(
+            located[&keys[2]].is_some(),
+            "dynamic={dynamic}: x was written"
+        );
+    }
 }

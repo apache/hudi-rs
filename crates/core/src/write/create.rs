@@ -334,6 +334,15 @@ impl TableCreateBuilder {
                     .to_string(),
             ));
         }
+        // Without populated meta fields the merge strategy resolves to
+        // append-only, so ordering fields would never be compared; they are not
+        // stored either, so accepting them would drop them silently.
+        if !self.populates_meta_fields && !self.ordering_fields.is_empty() {
+            return Err(CoreError::Unsupported(
+                "ordering fields require populated meta fields; remove the ordering fields or set populates_meta_fields to true"
+                    .to_string(),
+            ));
+        }
         // Java HoodieBackedTableMetadataWriter removes PARTITION_STATS for
         // non-partitioned tables; mirror that instead of erroring.
         let partition_stats_enabled =
@@ -753,6 +762,7 @@ mod tests {
 mod lifecycle_tests {
     use crate::config::table::TableTypeValue;
     use crate::table::Table;
+    use hudi_test::util::EnvVarGuard;
 
     /// Default create: COW tv9, partitioned, event-time ordering, MDT with
     /// files/RLI/col-stats/partition-stats. Exercises the full property and
@@ -823,7 +833,10 @@ mod lifecycle_tests {
     #[serial_test::serial(env_vars)]
     async fn test_create_resolves_storage_env_vars() {
         const KEY: &str = "AWS_ALLOW_HTTP";
-        let saved = std::env::var(KEY).ok();
+        // Credentials from the shell must not decide the outcome: half a key
+        // pair fails storage creation before it reads the option under test.
+        let _env = EnvVarGuard::unset_prefixed("AWS_");
+        let _key = EnvVarGuard::save([KEY]);
         unsafe { std::env::set_var(KEY, "not-a-bool") };
 
         let result = Table::create("s3://bucket/trips")
@@ -832,12 +845,6 @@ mod lifecycle_tests {
             .create()
             .await;
 
-        unsafe {
-            match &saved {
-                Some(v) => std::env::set_var(KEY, v),
-                None => std::env::remove_var(KEY),
-            }
-        }
         let Err(err) = result else {
             panic!("create must fail on the invalid env option");
         };

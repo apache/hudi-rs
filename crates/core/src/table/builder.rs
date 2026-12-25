@@ -722,6 +722,7 @@ mod tests {
         RequestKind, record_storage_requests, record_storage_requests_around_first_list,
     };
     use hudi_test::SampleTable;
+    use hudi_test::util::EnvVarGuard;
     use serial_test::serial;
 
     fn create_table_builder() -> TableBuilder {
@@ -1269,10 +1270,11 @@ mod tests {
     #[test]
     #[serial(env_vars)]
     fn test_resolve_cloud_env_vars_with_hudi_style() {
+        let _env = EnvVarGuard::save([
+            "HOODIE_ENV_fs_DOT_s3a_DOT_access_DOT_key",
+            "HOODIE_ENV_fs_DOT_s3a_DOT_secret_DOT_key",
+        ]);
         unsafe {
-            std::env::remove_var("HOODIE_ENV_fs_DOT_s3a_DOT_access_DOT_key");
-            std::env::remove_var("HOODIE_ENV_fs_DOT_s3a_DOT_secret_DOT_key");
-
             std::env::set_var(
                 "HOODIE_ENV_fs_DOT_s3a_DOT_access_DOT_key",
                 "test_access_key",
@@ -1294,20 +1296,16 @@ mod tests {
             resolver.storage_options.get("fs.s3a.secret.key"),
             Some(&"test_secret_key".to_string())
         );
-
-        unsafe {
-            std::env::remove_var("HOODIE_ENV_fs_DOT_s3a_DOT_access_DOT_key");
-            std::env::remove_var("HOODIE_ENV_fs_DOT_s3a_DOT_secret_DOT_key");
-        }
     }
 
     #[test]
     #[serial(env_vars)]
     fn test_resolve_cloud_env_vars_precedence() {
+        let _env = EnvVarGuard::save([
+            "HOODIE_ENV_fs_DOT_s3a_DOT_access_DOT_key",
+            "AWS_ACCESS_KEY_ID",
+        ]);
         unsafe {
-            std::env::remove_var("HOODIE_ENV_fs_DOT_s3a_DOT_access_DOT_key");
-            std::env::remove_var("AWS_ACCESS_KEY_ID");
-
             // Test that manually set storage options take precedence over env vars
             std::env::set_var("HOODIE_ENV_fs_DOT_s3a_DOT_access_DOT_key", "env_access_key");
             std::env::set_var("AWS_ACCESS_KEY_ID", "standard_access_key");
@@ -1324,11 +1322,6 @@ mod tests {
             resolver.storage_options.get("fs.s3a.access.key"),
             Some(&"manual_access_key".to_string())
         );
-
-        unsafe {
-            std::env::remove_var("HOODIE_ENV_fs_DOT_s3a_DOT_access_DOT_key");
-            std::env::remove_var("AWS_ACCESS_KEY_ID");
-        }
     }
 
     /// Regression test: a read config describing HOW to read must survive onto the
@@ -1727,6 +1720,7 @@ mod tests {
     #[test]
     #[serial(env_vars)]
     fn test_hudi_defaults_are_read_without_a_tokio_runtime() {
+        let _env = EnvVarGuard::save([HUDI_CONF_DIR]);
         unsafe {
             std::env::set_var(HUDI_CONF_DIR, "tests/data/hudi_conf_dir");
         }
@@ -1734,9 +1728,6 @@ mod tests {
         futures::executor::block_on(OptionResolver::imbue_global_hudi_configs_if_absent(
             &mut options,
         ));
-        unsafe {
-            std::env::remove_var(HUDI_CONF_DIR);
-        }
         assert_eq!(options["hoodie.database.name"], "tmpdb");
     }
 
@@ -1751,14 +1742,11 @@ mod tests {
             base_url.as_str(),
             [("hoodie.internal.skip.config.validation", "true")],
         );
+        let _env = EnvVarGuard::save([HUDI_CONF_DIR]);
         unsafe {
             std::env::set_var(HUDI_CONF_DIR, "tests/data/hudi_conf_dir");
         }
-        let resolved = resolver.resolve_options().await;
-        unsafe {
-            std::env::remove_var(HUDI_CONF_DIR);
-        }
-        resolved.unwrap();
+        resolver.resolve_options().await.unwrap();
 
         assert_eq!(resolver.hudi_options["hoodie.database.name"], "tmpdb");
         assert_eq!(resolver.hudi_options["hoodie.table.type"], "mor");
@@ -1769,6 +1757,10 @@ mod tests {
     #[tokio::test]
     #[serial(env_vars)]
     async fn test_skipped_validation_still_requires_table_name_and_type() {
+        let _env = EnvVarGuard::save([HUDI_CONF_DIR]);
+        unsafe {
+            std::env::remove_var(HUDI_CONF_DIR);
+        }
         let cases = [
             ("hoodie.table.name=t\n", "hoodie.table.type"),
             ("hoodie.table.name=t\nhoodie.table.type=bogus\n", "bogus"),
