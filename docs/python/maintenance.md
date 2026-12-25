@@ -117,7 +117,8 @@ None
 On table version 8 and later, every write ends by archiving the oldest completed instants once
 the active timeline holds more than `hoodie.keep.max.commits` (default 30) completed commits,
 down to the newest `hoodie.keep.min.commits` (default 20). Appends to a version 6 table do not
-archive. Archival stops earlier in three cases:
+archive. Set `hoodie.archive.automatic` to `"false"` to skip archival on write entirely, leaving
+completed commits on the active timeline past `hoodie.keep.max.commits`. Archival stops earlier in three cases:
 
 - At the earliest replace commit, which `overwrite()`, `dynamic_partition_overwrite()` and
   Spark clustering write. hudi-rs has no cleaner to delete the files a replace commit retires,

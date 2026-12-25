@@ -230,6 +230,34 @@ async fn test_an_index_without_base_files_is_not_used() {
 }
 
 #[tokio::test]
+async fn test_a_record_index_being_built_again_is_not_used() {
+    let zip =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../test/data/secondary_index/cow_rebuilt.zip");
+    let path = hudi_test::extract_test_table_fresh(&zip).join("cow_rebuilt");
+    let table = Table::new(path.to_str().unwrap()).await.unwrap();
+    let key = filters(&[("id", "=", "b1")]);
+    let b1 = vec!["b1".to_string()];
+    assert_eq!(slices_and_ids(&table, &key).await, (1, b1.clone()));
+    // As left by dropping the record index and starting to build it again:
+    // each shard has only the empty log file of a build whose commit has not
+    // started.
+    let build = "_00000000000000001.log";
+    let index = path.join(".hoodie/metadata/record_index");
+    for entry in std::fs::read_dir(&index).unwrap() {
+        let file = entry.unwrap();
+        let name = file.file_name().into_string().unwrap();
+        if name.contains(build) {
+            let renamed = name.replace(build, "_00000000000000004.log");
+            std::fs::rename(file.path(), index.join(renamed)).unwrap();
+        } else if name != ".hoodie_partition_metadata" {
+            std::fs::remove_file(file.path()).unwrap();
+        }
+    }
+    let (_, ids) = slices_and_ids(&table, &key).await;
+    assert_eq!(ids, b1);
+}
+
+#[tokio::test]
 async fn test_filters_combine() {
     let table = open("cow").await;
     let cases: &[Case] = &[
