@@ -783,6 +783,18 @@ impl Timeline {
         Ok(schema.as_ref().clone())
     }
 
+    /// The data schema `instant` recorded, or that of a data file it wrote,
+    /// without Hudi meta fields.
+    pub(crate) async fn get_schema_at(&self, instant: &Instant) -> Result<Schema> {
+        // Boxed for the same layout-depth reason as `get_instant_metadata`.
+        async {
+            let commit_metadata = self.get_instant_metadata(instant).await?;
+            resolve_data_schema_from_commit_metadata(&commit_metadata, self.storage.clone()).await
+        }
+        .boxed()
+        .await
+    }
+
     /// Get all completed instants (commit/deltacommit/replacecommit) whose
     /// request timestamp is ≤ `timestamp`, sorted ascending by timestamp.
     pub(crate) fn get_completed_instants_at_or_before(

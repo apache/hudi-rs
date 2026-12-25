@@ -80,6 +80,9 @@ Unable to parse timestamp: 2026-12-13 due to errors:
 
 A timestamp before the table's first commit reads an empty table.
 
+The rows have the columns and types the table had then: a column dropped later is still
+there, and one added later is not.
+
 ## What the timestamp is compared with
 
 Each commit has a requested time (when it started, the `requested_time` of a write result or

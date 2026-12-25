@@ -92,7 +92,7 @@ fn name_metadata_table(table: &Table, err: CoreError) -> CoreError {
     }
 }
 
-fn resolve_data_schema_from_create_schema(table: &Table) -> Result<Schema> {
+pub(crate) fn resolve_data_schema_from_create_schema(table: &Table) -> Result<Schema> {
     if let Some(create_schema) = table.hudi_configs.try_get(HudiTableConfig::CreateSchema)? {
         let avro_schema_str: String = create_schema.into();
         arrow_schema_from_avro_schema_str(&avro_schema_str)
