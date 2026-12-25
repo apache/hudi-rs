@@ -54,6 +54,7 @@ use crate::config::table::HudiTableConfig::{
     MetadataTableEnabled, MetadataTablePartitions, PartitionFields, TableVersion,
 };
 use crate::error::CoreError;
+use crate::file_group::reader_v2::reader_context::CONFIG_MERGE_TYPE;
 use crate::metadata::METADATA_TABLE_PARTITION_FIELD;
 use crate::metadata::rollback::{RestoreMetadata, RollbackMetadata, RollbackPlan};
 use crate::storage::file_metadata::FileMetadata;
@@ -65,6 +66,7 @@ use crate::table::partition::PartitionPruner;
 use crate::timeline::Timeline;
 use crate::timeline::instant::{Action, Instant, State};
 use crate::timeline::selector::TimelineSelector;
+use crate::util::boxed;
 use crate::util::concurrency::TIMELINE_READ_CONCURRENCY;
 
 use records::FilesPartitionRecord;
@@ -227,10 +229,13 @@ impl Table {
         &self,
         partition_pruner: &PartitionPruner,
     ) -> Result<HashMap<String, FilesPartitionRecord>> {
-        let (metadata_table, valid) = self.metadata_table_as_of_snapshot().await?;
-        metadata_table
-            .fetch_files_partition_records(partition_pruner, &valid)
-            .await
+        boxed(async move {
+            let (metadata_table, valid) = self.metadata_table_as_of_snapshot().await?;
+            metadata_table
+                .fetch_files_partition_records(partition_pruner, &valid)
+                .await
+        })
+        .await
     }
 
     /// The `files` partition as an Arrow batch, undecoded.
@@ -252,12 +257,15 @@ impl Table {
         &self,
         keys: &[&str],
     ) -> Result<arrow_array::RecordBatch> {
-        // Callers plan their own file slices from this batch.
-        self.ensure_readable_schema_history().await?;
-        let (metadata_table, valid) = self.metadata_table_as_of_snapshot().await?;
-        metadata_table
-            .read_files_partition_batch(keys, &valid)
-            .await
+        boxed(async move {
+            // Callers plan their own file slices from this batch.
+            self.ensure_readable_schema_history().await?;
+            let (metadata_table, valid) = self.metadata_table_as_of_snapshot().await?;
+            metadata_table
+                .read_files_partition_batch(keys, &valid)
+                .await
+        })
+        .await
     }
 
     /// Read one metadata-table partition as an Arrow batch, undecoded.
@@ -302,10 +310,13 @@ impl Table {
                  declared partitions: {declared:?}"
             )));
         }
-        let (metadata_table, valid) = self.metadata_table_as_of_snapshot().await?;
-        metadata_table
-            .read_metadata_table_partition_batch(partition, keys, &valid)
-            .await
+        boxed(async move {
+            let (metadata_table, valid) = self.metadata_table_as_of_snapshot().await?;
+            metadata_table
+                .read_metadata_table_partition_batch(partition, keys, &valid)
+                .await
+        })
+        .await
     }
 
     /// Fetch records from the `files` partition with optional partition pruning.
@@ -325,7 +336,7 @@ impl Table {
         partition_pruner: &PartitionPruner,
         valid_instants: &HashSet<String>,
     ) -> Result<HashMap<String, FilesPartitionRecord>> {
-        self.fetch_files_partition_records_listed(partition_pruner, valid_instants, None)
+        boxed(self.fetch_files_partition_records_listed(partition_pruner, valid_instants, None))
             .await
     }
 
@@ -570,7 +581,11 @@ impl Table {
         if file_slices.is_empty() {
             return Ok(None);
         }
-        let opts = ReadOptions::new().with_end_timestamp(timestamp);
+        // A merge type in `hudi-defaults.conf` is meant for user tables. Without
+        // merging, metadata records are incomplete or out of date.
+        let opts = ReadOptions::new()
+            .with_end_timestamp(timestamp)
+            .with_hudi_option(CONFIG_MERGE_TYPE, "payload_combine");
         let configs = Arc::new(HudiConfigs::new(
             self.hudi_configs
                 .as_options()

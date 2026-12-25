@@ -348,11 +348,19 @@ async fn request_compaction(table: &mut Table) -> Result<Option<(String, Vec<Fil
     let _cs1 = lock.lock().await?;
     table.timeline.reload_completed_commits().await?;
     table.clear_read_caches();
+    // A file group in pending clustering is left out, as Java's
+    // `BaseHoodieCompactionPlanGenerator` leaves it out.
+    let clustering = crate::write::clustering::PendingClustering::of_listed(table).await?;
     let mut slices: Vec<FileSlice> = table
         .plan_file_slices(&ReadOptions::new())
         .await?
         .into_iter()
         .filter(FileSlice::has_log_file)
+        .filter(|slice| {
+            clustering
+                .instant_of(&slice.partition_path, slice.file_id())
+                .is_none()
+        })
         .collect();
     if slices.is_empty() {
         return Ok(None);
@@ -407,12 +415,7 @@ async fn execute_compaction(
         hudi_configs: table.hudi_configs.clone(),
         storage: storage.clone(),
         reader: Some(std::sync::Arc::new(
-            table
-                .create_file_group_reader_with_options(
-                    Some(&ReadOptions::new()),
-                    std::iter::empty::<(&str, String)>(),
-                )
-                .await?,
+            table.create_file_group_reader_for_write().await?,
         )),
         instant: instant.to_string(),
         props: crate::write::file::parquet_writer_props(&table.hudi_configs),
@@ -420,6 +423,7 @@ async fn execute_compaction(
         collect_ranges: is_column_stats_enabled(table),
         event_time: uses_event_time_merge(&table.hudi_configs)?,
         collect_rli_deletes: false,
+        pending_clustering: None,
         variant_shredding: Default::default(),
     };
 
@@ -2054,6 +2058,7 @@ mod tests {
             .with_option("hoodie.record.merge.mode", "COMMIT_TIME_ORDERING")
             .with_option("hoodie.keep.min.commits", "4")
             .with_option("hoodie.keep.max.commits", "5")
+            .with_option("hoodie.metadata.compact.max.delta.commits", "1")
             .create()
             .await
             .unwrap();

@@ -27,6 +27,9 @@ readme.workspace = true
 description.workspace = true
 homepage.workspace = true
 repository.workspace = true
+# Fixtures read from the checkout at test time; the Python sdist would otherwise
+# carry them through its path dependencies on this crate.
+exclude = ["/data/"]
 
 [dependencies]
 # arrow

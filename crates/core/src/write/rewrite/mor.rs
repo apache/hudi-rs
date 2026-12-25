@@ -157,6 +157,7 @@ async fn mor_upsert_rows(
     } else {
         deduplicate_and_key(table, &incoming, &ordering_fields)?
     };
+    let clustering = PendingClustering::of_listed(table).await?;
     let (instant, fencing) = begin_deltacommit(table, "UPSERT").await?;
     let instant_time_millis = if is_record_index_enabled(table) {
         Some(crate::write::metadata::instant_millis(
@@ -333,6 +334,18 @@ async fn mor_upsert_rows(
     }
     // Log-append targets: tagged updates, per file group.
     let log_tasks: HashMap<(String, String), Vec<u32>> = update_indices;
+    refuse_pending_clustering(
+        table,
+        &instant,
+        Action::DeltaCommit,
+        &clustering,
+        "upsert",
+        log_tasks
+            .keys()
+            .chain(moved_tombstones.keys())
+            .map(|(partition, file_id)| (partition.as_str(), file_id.as_str())),
+    )
+    .await?;
     // (partition, file_id) -> (base file name, base instant, `cdc_slice_logs`)
     // from latest slices.
     let cdc_enabled = is_cdc_enabled(table.hudi_configs.raw_options());
@@ -877,6 +890,14 @@ async fn mor_delete_copies(
     if grouped.is_empty() {
         return Ok(WriteResult::default());
     }
+    PendingClustering::of_listed(table)
+        .await?
+        .ensure_untouched(
+            "delete",
+            grouped
+                .iter()
+                .map(|(location, _)| (location.partition_path.as_str(), location.file_id.as_str())),
+        )?;
 
     let instant = request_deltacommit(table, "DELETE").await?;
     let storage = table.file_system_view.storage.clone();
@@ -1140,12 +1161,7 @@ pub(super) async fn moved_keys_rejected_by_event_time(
     for (row, key) in incoming_keys.into_iter().enumerate() {
         incoming_row_by_key.insert(key.record_key, row);
     }
-    let reader = table
-        .create_file_group_reader_with_options(
-            Some(&ReadOptions::new()),
-            std::iter::empty::<(&str, String)>(),
-        )
-        .await?;
+    let reader = table.create_file_group_reader_for_write().await?;
     for (file_id, moved_keys) in moved {
         let Some(slice) = slices.get(file_id) else {
             continue;

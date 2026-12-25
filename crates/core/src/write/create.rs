@@ -290,7 +290,11 @@ impl TableCreateBuilder {
     /// record index and `column_stats` need the metadata table, `partition_stats` needs
     /// `column_stats`), or only one of `hoodie.payload.delete.field` and
     /// `hoodie.payload.delete.marker` is set.
-    pub async fn create(mut self) -> Result<Table> {
+    pub async fn create(self) -> Result<Table> {
+        crate::util::boxed(self.create_inner()).await
+    }
+
+    async fn create_inner(mut self) -> Result<Table> {
         // The builder derives the metadata table layout, key generator and
         // checksum from these, so an override would persist a table that
         // disagrees with what was initialized.
