@@ -1755,6 +1755,10 @@ mod tests {
     #[tokio::test]
     #[serial(env_vars)]
     async fn test_skipped_validation_still_requires_table_name_and_type() {
+        let _env = EnvVarGuard::save([HUDI_CONF_DIR]);
+        unsafe {
+            std::env::remove_var(HUDI_CONF_DIR);
+        }
         let cases = [
             ("hoodie.table.name=t\n", "hoodie.table.type"),
             ("hoodie.table.name=t\nhoodie.table.type=bogus\n", "bogus"),

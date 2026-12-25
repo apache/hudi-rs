@@ -4574,6 +4574,10 @@ mod tests {
     #[tokio::test]
     #[serial(env_vars)]
     async fn get_invalid_table_props() {
+        let _env = EnvVarGuard::save([HUDI_CONF_DIR]);
+        unsafe {
+            env::remove_var(HUDI_CONF_DIR);
+        }
         let configs = get_test_configs("table_props_invalid").await;
         assert!(configs.get(BaseFileFormat).is_err());
         assert!(configs.get(Checksum).is_err());
@@ -4596,6 +4600,10 @@ mod tests {
     #[tokio::test]
     #[serial(env_vars)]
     async fn get_default_for_invalid_table_props() {
+        let _env = EnvVarGuard::save([HUDI_CONF_DIR]);
+        unsafe {
+            env::remove_var(HUDI_CONF_DIR);
+        }
         let configs = get_test_configs("table_props_invalid").await;
         let actual: String = configs.get_or_default(BaseFileFormat).into();
         assert_eq!(actual, "parquet");
