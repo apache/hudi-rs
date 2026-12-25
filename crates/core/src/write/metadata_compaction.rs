@@ -54,7 +54,7 @@ use crate::timeline::instant::Action;
 use crate::timeline::selector::InstantRange;
 
 const METADATA_BASE: &str = ".hoodie/metadata";
-const MDT_TIMELINE: &str = ".hoodie/metadata/.hoodie/timeline";
+pub(crate) const MDT_TIMELINE: &str = ".hoodie/metadata/.hoodie/timeline";
 const MAX_DELTA_COMMITS: &str = "hoodie.metadata.compact.max.delta.commits";
 /// Twice Java's default: each compaction rewrites every metadata file group
 /// with log files under the write's lock, so fewer, larger ones cost writes less.
