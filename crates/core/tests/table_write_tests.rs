@@ -2590,6 +2590,208 @@ async fn test_cow_write_stats_count_per_file() {
     );
 }
 
+/// Prepare two valid COW file groups with the same file id in different
+/// partitions. The writer generates unique UUIDs, so adjust one base file
+/// and its commit metadata to represent a table produced by another writer.
+async fn cow_table_with_shared_file_id(dir: &std::path::Path) -> (Table, String) {
+    use hudi_core::metadata::commit::HoodieCommitMetadata;
+    use parquet::arrow::ArrowWriter;
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+    let path = dir.to_str().unwrap();
+    let mut table = Table::create(path)
+        .with_table_name("trips")
+        .with_table_version(8)
+        .with_table_type(TableTypeValue::CopyOnWrite)
+        .with_record_key_fields(["id"])
+        .with_partition_fields(["city"])
+        .with_ordering_fields(["value"])
+        .with_metadata_table_enabled(false)
+        .create()
+        .await
+        .unwrap();
+    let commit = table
+        .append([city_batch(vec![("a", "sf", 1), ("b", "nyc", 2)])])
+        .await
+        .unwrap();
+    let slices = table.get_file_slices(&ReadOptions::new()).await.unwrap();
+    assert_eq!(slices.len(), 2);
+    let sf = slices
+        .iter()
+        .find(|s| s.partition_path == "city=sf")
+        .unwrap();
+    let nyc = slices
+        .iter()
+        .find(|s| s.partition_path == "city=nyc")
+        .unwrap();
+    let shared_id = sf.file_id().to_string();
+    assert_ne!(nyc.file_id(), shared_id);
+    let old_path = nyc.base_file_relative_path().unwrap().unwrap();
+    let new_path = old_path.replacen(nyc.file_id(), &shared_id, 1);
+    let new_name = std::path::Path::new(&new_path)
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap();
+    let reader =
+        ParquetRecordBatchReaderBuilder::try_new(std::fs::File::open(dir.join(&old_path)).unwrap())
+            .unwrap();
+    let mut writer = ArrowWriter::try_new(
+        std::fs::File::create(dir.join(&new_path)).unwrap(),
+        reader.schema().clone(),
+        None,
+    )
+    .unwrap();
+    for batch in reader.build().unwrap() {
+        let batch = batch.unwrap();
+        let schema = batch.schema();
+        let (index, _) = schema.column_with_name("_hoodie_file_name").unwrap();
+        let mut columns = batch.columns().to_vec();
+        columns[index] = Arc::new(StringArray::from(vec![new_name; batch.num_rows()]));
+        writer
+            .write(&RecordBatch::try_new(schema, columns).unwrap())
+            .unwrap();
+    }
+    writer.close().unwrap();
+    std::fs::remove_file(dir.join(&old_path)).unwrap();
+
+    let commit_path = dir.join(".hoodie/timeline").join(format!(
+        "{}_{}.commit",
+        commit.requested_time.unwrap(),
+        commit.completion_time.unwrap(),
+    ));
+    let mut metadata =
+        HoodieCommitMetadata::from_avro_bytes(&std::fs::read(&commit_path).unwrap()).unwrap();
+    let stats = metadata
+        .partition_to_write_stats
+        .as_mut()
+        .unwrap()
+        .get_mut("city=nyc")
+        .unwrap();
+    assert_eq!(stats.len(), 1);
+    let stat = &mut stats[0];
+    assert_eq!(stat.file_id.as_deref(), Some(nyc.file_id()));
+    assert_eq!(stat.path.as_deref(), Some(old_path.as_str()));
+    stat.file_id = Some(shared_id.clone());
+    stat.path = Some(new_path.clone());
+    if let Some(base_file) = &mut stat.base_file {
+        *base_file = base_file.replacen(nyc.file_id(), &shared_id, 1);
+    }
+    let bytes = std::fs::metadata(dir.join(&new_path)).unwrap().len() as i64;
+    stat.file_size_in_bytes = Some(bytes);
+    stat.total_write_bytes = Some(bytes);
+    std::fs::write(commit_path, metadata.to_avro_bytes().unwrap()).unwrap();
+
+    let table = Table::new(path).await.unwrap();
+    let slices = table.get_file_slices(&ReadOptions::new()).await.unwrap();
+    assert_eq!(slices.len(), 2);
+    assert!(slices.iter().all(|slice| slice.file_id() == shared_id));
+    (table, shared_id)
+}
+
+#[tokio::test]
+async fn test_cow_upsert_routes_shared_file_ids_by_partition() {
+    async fn city_rows(table: &Table, city: &str) -> Vec<(String, i64)> {
+        rows_by_id(
+            &table
+                .read(
+                    &ReadOptions::new()
+                        .with_filters([("city", "=", city)])
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+    }
+
+    let dir = tempdir().unwrap();
+    let (mut table, shared_id) = cow_table_with_shared_file_id(dir.path()).await;
+    let result = table
+        .upsert([city_batch(vec![
+            ("a", "sf", 10),
+            ("b", "nyc", 20),
+            ("c", "sf", 30),
+            ("d", "nyc", 40),
+        ])])
+        .await
+        .unwrap();
+    assert_eq!((result.num_updates, result.num_inserts), (2, 2));
+    assert_eq!(
+        city_rows(&table, "sf").await,
+        vec![("a".to_string(), 10), ("c".to_string(), 30)]
+    );
+    assert_eq!(
+        city_rows(&table, "nyc").await,
+        vec![("b".to_string(), 20), ("d".to_string(), 40)]
+    );
+    let slices = table.get_file_slices(&ReadOptions::new()).await.unwrap();
+    assert_eq!(
+        slices.len(),
+        2,
+        "inserts must pack into their own small files"
+    );
+    assert!(slices.iter().all(|slice| slice.file_id() == shared_id));
+
+    // Stale cross-partition updates must compare against their own old slice.
+    table
+        .upsert([city_batch(vec![("a", "nyc", 9), ("b", "sf", 19)])])
+        .await
+        .unwrap();
+    assert_eq!(
+        city_rows(&table, "sf").await,
+        vec![("a".to_string(), 10), ("c".to_string(), 30)]
+    );
+    assert_eq!(
+        city_rows(&table, "nyc").await,
+        vec![("b".to_string(), 20), ("d".to_string(), 40)]
+    );
+
+    // A partial update resolves against the stored row of the correct group:
+    // the unselected partition column stays at its old value.
+    table
+        .upsert_with(
+            [city_batch(vec![("a", "nyc", 11), ("b", "sf", 21)])],
+            UpsertOptions {
+                update_columns: Some(vec!["value".to_string()]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        city_rows(&table, "sf").await,
+        vec![("a".to_string(), 11), ("c".to_string(), 30)]
+    );
+    assert_eq!(
+        city_rows(&table, "nyc").await,
+        vec![("b".to_string(), 21), ("d".to_string(), 40)]
+    );
+
+    // Winning moves evict the old rows from both groups, even though their
+    // file ids match, and preserve the other records in each partition.
+    table
+        .upsert([city_batch(vec![("a", "nyc", 50), ("b", "sf", 60)])])
+        .await
+        .unwrap();
+    assert_eq!(
+        city_rows(&table, "sf").await,
+        vec![("b".to_string(), 60), ("c".to_string(), 30)]
+    );
+    assert_eq!(
+        city_rows(&table, "nyc").await,
+        vec![("a".to_string(), 50), ("d".to_string(), 40)]
+    );
+    assert_eq!(
+        rows_by_id(&table.read(&ReadOptions::new()).await.unwrap()),
+        vec![
+            ("a".to_string(), 50),
+            ("b".to_string(), 60),
+            ("c".to_string(), 30),
+            ("d".to_string(), 40),
+        ]
+    );
+}
+
 /// A key stored in several partitions (as a non-global Java index allows)
 /// resolves to the copy in the incoming record's partition.
 #[tokio::test]

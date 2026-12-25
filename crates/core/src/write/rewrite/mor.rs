@@ -1082,11 +1082,11 @@ async fn mor_delete_copies(
 /// a cross-partition update that loses the event-time merge keeps the old row
 /// in its old partition. Returns the record keys whose incoming rows LOSE
 /// against the located slices (strictly lower ordering; ties move).
-pub(super) async fn moved_keys_rejected_by_event_time(
+pub(super) async fn moved_keys_rejected_by_event_time<K: Eq + std::hash::Hash + Sync>(
     table: &Table,
     incoming: &RecordBatch,
-    moved: &HashMap<String, Vec<String>>, // file_id -> record keys moved from it
-    slices: &HashMap<String, crate::file_group::file_slice::FileSlice>,
+    moved: &HashMap<K, Vec<String>>, // group -> record keys moved from it
+    slices: &HashMap<K, crate::file_group::file_slice::FileSlice>,
     ordering_fields: &[String],
 ) -> Result<HashSet<String>> {
     let mut rejected = HashSet::new();
@@ -1107,8 +1107,8 @@ pub(super) async fn moved_keys_rejected_by_event_time(
             std::iter::empty::<(&str, String)>(),
         )
         .await?;
-    for (file_id, moved_keys) in moved {
-        let Some(slice) = slices.get(file_id) else {
+    for (group, moved_keys) in moved {
+        let Some(slice) = slices.get(group) else {
             continue;
         };
         let old = reader.read_file_slice(slice, &ReadOptions::new()).await?;
