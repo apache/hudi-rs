@@ -1870,9 +1870,9 @@ impl FileGroupReader {
             .await?
             .read_block_summaries()
             .await
+            .map_err(|e| error_at(log_file_path, e))
         })
         .await
-        .map_err(|e| error_at(log_file_path, e))
     }
 
     // =========================================================================
