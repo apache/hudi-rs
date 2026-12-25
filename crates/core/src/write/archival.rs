@@ -155,6 +155,17 @@ pub(crate) async fn archive_timeline_if_needed(
     // files a reader could mistake for committed.
     let completed_set: std::collections::HashSet<&str> =
         completed.iter().map(|c| c.requested.as_str()).collect();
+    // A pending rollback defers archival: the writer refuses or resumes it by
+    // its target's state on the active timeline, and an archived target would
+    // read as not completed there.
+    if fencing_by_instant.iter().any(|(ts, names)| {
+        !completed_set.contains(ts.as_str())
+            && names
+                .iter()
+                .any(|name| action_from_fencing_name(name, ts) == "rollback")
+    }) {
+        return Ok(());
+    }
     for (ts, names) in &fencing_by_instant {
         let is_write_action = names.iter().any(|name| {
             matches!(

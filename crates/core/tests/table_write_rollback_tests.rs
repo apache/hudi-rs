@@ -828,6 +828,77 @@ async fn test_pending_rollback_of_completed_instant_is_refused() {
     assert_eq!(pending_rollbacks(&timeline), vec![rollback_ts.to_string()]);
 }
 
+/// The refusal above holds when the next write is due to archive the
+/// rollback's completed target: archival waits for the pending rollback.
+#[tokio::test]
+async fn test_pending_rollback_keeps_its_completed_target_from_archival() {
+    let dir = tempdir().unwrap();
+    let mut table = Table::create(dir.path().to_str().unwrap())
+        .with_table_name("trips")
+        .with_record_key_fields(["id"])
+        .with_partition_fields(["city"])
+        .with_option("hoodie.keep.min.commits", "1")
+        .with_option("hoodie.keep.max.commits", "2")
+        .create()
+        .await
+        .unwrap();
+    let committed = table.append([batch(vec![("a", "sf", 1)])]).await.unwrap();
+    let target = committed.requested_time.clone().unwrap();
+    let data_file = std::fs::read_dir(dir.path().join("city=sf"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+        .find(|name| name.ends_with(".parquet"))
+        .unwrap();
+    let relative = format!("city=sf/{data_file}");
+    table.append([batch(vec![("b", "nyc", 2)])]).await.unwrap();
+    table.append([batch(vec![("c", "la", 3)])]).await.unwrap();
+
+    let timeline = dir.path().join(".hoodie/timeline");
+    let completed_target = || {
+        std::fs::read_dir(&timeline)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .any(|name| name.starts_with(&format!("{target}_")) && name.ends_with(".commit"))
+    };
+    assert!(completed_target(), "the target is still active");
+    let rollback_ts = "30000101000000017";
+    let plan = HoodieRollbackPlan {
+        instant_to_rollback: Some(HoodieInstantInfo {
+            commit_time: target.clone(),
+            action: "commit".to_string(),
+        }),
+        rollback_requests: Some(vec![HoodieRollbackRequest {
+            partition_path: "city=sf".to_string(),
+            file_id: Some(data_file.split('_').next().unwrap().to_string()),
+            latest_base_instant: Some(target.clone()),
+            files_to_be_deleted: vec![absolute(&table, &relative)],
+            log_blocks_to_be_deleted: Some(Default::default()),
+        }]),
+        version: Some(1),
+    };
+    std::fs::write(
+        timeline.join(format!("{rollback_ts}.rollback.requested")),
+        plan.to_avro_bytes().unwrap(),
+    )
+    .unwrap();
+
+    let err = table
+        .append([batch(vec![("d", "sf", 4)])])
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, CoreError::Unsupported(msg)
+            if msg.contains(rollback_ts) && msg.contains(&target)),
+        "{err}"
+    );
+    assert!(
+        dir.path().join(&relative).exists(),
+        "committed data file must survive"
+    );
+    assert!(completed_target(), "the target must not be archived");
+    assert_eq!(pending_rollbacks(&timeline), vec![rollback_ts.to_string()]);
+}
+
 /// A pending rollback of a compaction belongs to the table service that owns
 /// the compaction; the writer leaves it alone.
 #[tokio::test]
