@@ -681,6 +681,58 @@ async fn test_write_lists_for_metadata_compaction_only_when_due() {
     assert_eq!(completed(".commit"), 1);
 }
 
+/// A due metadata compaction lists the metadata partitions together to plan
+/// what it compacts, not one after another.
+#[tokio::test]
+async fn test_metadata_compaction_lists_partitions_together() {
+    let (instant, requests) = requests_on(
+        async |dir| {
+            drop(written_table(dir, TableTypeValue::MergeOnRead).await);
+            Table::new_with_options(
+                dir.to_str().unwrap(),
+                [("hoodie.metadata.compact.max.delta.commits", "1")],
+            )
+            .await
+            .unwrap()
+        },
+        async |table| {
+            crate::write::metadata_compaction::compact_metadata_table_if_needed(
+                table,
+                crate::write::metadata::DEFAULT_METADATA_HFILE_CODEC,
+            )
+            .await
+            .unwrap()
+            .expect("the compaction is due")
+        },
+    )
+    .await;
+
+    let report = report("metadata compaction", &requests);
+    let plan = requests
+        .iter()
+        .find(|r| {
+            r.kind == RequestKind::Put
+                && r.path
+                    .ends_with(&format!("/{instant}.compaction.requested"))
+        })
+        .expect("the compaction plan");
+    let partitions = [
+        "metadata column_stats",
+        "metadata files",
+        "metadata record_index",
+    ];
+    let lists: Vec<Request> = requests
+        .iter()
+        .filter(|r| r.kind == RequestKind::List && r.end <= plan.start)
+        .filter(|r| partitions.contains(&target(&r.path)))
+        .cloned()
+        .collect();
+    let mut listed: Vec<&str> = lists.iter().map(|r| target(&r.path)).collect();
+    listed.sort_unstable();
+    assert_eq!(listed, partitions, "{report}");
+    assert_eq!(serial_round_trips(&lists), 1, "{report}");
+}
+
 /// With no write in progress nothing keeps a metadata partition's listing: a
 /// handle that is not writing may be looking at a table others write.
 #[tokio::test]
