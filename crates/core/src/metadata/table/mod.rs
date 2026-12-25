@@ -80,6 +80,41 @@ impl Table {
         crate::util::path::is_metadata_table_path(&base_path)
     }
 
+    /// The data table to open instead, when this is a metadata table; `None`
+    /// for any other table.
+    pub(crate) fn data_table_hint(&self) -> Option<String> {
+        if !self.is_metadata_table() {
+            return None;
+        }
+        let base_url = self.base_url();
+        let path = base_url.as_str().trim_end_matches('/');
+        let parent = path.strip_suffix("/.hoodie/metadata").unwrap_or(path);
+        Some(format!(
+            "{path} is the metadata table of the table at {parent}; open {parent} to read the table"
+        ))
+    }
+
+    /// Refuse to plan or read a metadata table opened as a table.
+    ///
+    /// Its `hoodie.properties` names no partition field, so planning lists no
+    /// file slices and the read returns no rows rather than an error. With the
+    /// partition field given, its HFile log blocks reach a merge that does not
+    /// read them. Its records are read from the data table, with
+    /// [`Self::read_metadata_table_partition_arrow`].
+    ///
+    /// # Errors
+    /// [`CoreError::MetadataTable`] naming the data table, when this is a
+    /// metadata table.
+    pub(crate) fn refuse_metadata_table_read(&self) -> Result<()> {
+        match self.data_table_hint() {
+            None => Ok(()),
+            Some(hint) => Err(CoreError::MetadataTable(format!(
+                "a metadata table is not read directly; read one of its partitions with \
+                 read_metadata_table_partition_arrow on its data table; {hint}"
+            ))),
+        }
+    }
+
     /// Get the list of available metadata table partitions for this table.
     ///
     /// Returns the partitions configured in [`MetadataTablePartitions`].
