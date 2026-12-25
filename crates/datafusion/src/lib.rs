@@ -83,7 +83,7 @@ use log::warn;
 
 use crate::footer_cache::FooterCachingReaderFactory;
 use crate::hudi_exec::HudiScanExec;
-use crate::util::expr::exprs_to_filters;
+use crate::util::expr::{exprs_to_filters, literal_survives_text};
 use hudi_core::config::read::HudiReadConfig::{
     FileSliceReadConcurrency, InputPartitions, UseReadOptimizedMode,
 };
@@ -945,17 +945,16 @@ impl TableSnapshot {
                 !between.negated
                     && matches!(&*between.expr, Expr::Column(_))
                     && Self::is_supported_operand(schema, &between.expr)
-                    && matches!(&*between.low, Expr::Literal(..))
-                    && matches!(&*between.high, Expr::Literal(..))
+                    && matches!(&*between.low, Expr::Literal(lit, _) if literal_survives_text(lit))
+                    && matches!(&*between.high, Expr::Literal(lit, _) if literal_survives_text(lit))
             }
             Expr::InList(in_list) => {
                 !in_list.list.is_empty()
                     && matches!(in_list.expr.as_ref(), Expr::Column(_))
                     && Self::is_supported_operand(schema, &in_list.expr)
-                    && in_list
-                        .list
-                        .iter()
-                        .all(|expr| matches!(expr, Expr::Literal(..)))
+                    && in_list.list.iter().all(
+                        |expr| matches!(expr, Expr::Literal(lit, _) if literal_survives_text(lit)),
+                    )
             }
             _ => false,
         }
@@ -978,7 +977,7 @@ impl TableSnapshot {
             Expr::Column(col) => schema
                 .column_with_name(&col.name)
                 .is_some_and(|(_, f)| !hudi_core::schema::variant::contains_variant(f)),
-            Expr::Literal(..) => true,
+            Expr::Literal(lit, _) => literal_survives_text(lit),
             _ => false,
         }
     }
