@@ -97,6 +97,15 @@ impl FileGroupReader {
         split: &CdcFileSplit,
         options: &ReadOptions,
     ) -> Result<BoxStream<'static, Result<ChangelogBatch>>> {
+        crate::util::boxed(self.read_cdc_file_split_stream_inner(instant, split, options)).await
+    }
+
+    async fn read_cdc_file_split_stream_inner(
+        &self,
+        instant: &str,
+        split: &CdcFileSplit,
+        options: &ReadOptions,
+    ) -> Result<BoxStream<'static, Result<ChangelogBatch>>> {
         let instant = parse_timeline_format(instant)?;
         let mut reader = self.clone();
         reader.hudi_configs = self.v2_reader_configs(options)?;

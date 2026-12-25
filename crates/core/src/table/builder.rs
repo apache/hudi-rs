@@ -190,11 +190,11 @@ impl TableBuilder {
     pub async fn build(&mut self) -> Result<Table> {
         let shared_storage = self.resolve_shared_storage()?;
         let mut option_resolver = self.option_resolver.clone();
-        Self::build_with_resolver(
+        crate::util::boxed(Self::build_with_resolver(
             &mut option_resolver,
             shared_storage.as_deref(),
             ConflictCheck::Enforce,
-        )
+        ))
         .await
     }
 
@@ -397,7 +397,9 @@ impl OptionResolver {
     ///
     /// Note: an error may occur when 1 and 2 have conflicts.
     pub async fn resolve_options(&mut self) -> Result<()> {
-        self.resolve_options_with_storage(None).await.map(|_| ())
+        crate::util::boxed(self.resolve_options_with_storage(None))
+            .await
+            .map(|_| ())
     }
 
     /// [`Self::resolve_options`], returning the `Storage` the table properties
