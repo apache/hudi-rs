@@ -55,7 +55,7 @@ use crate::expr::variant::VariantScan;
 use crate::file_group::base_file::BaseFile;
 use crate::file_group::file_slice::FileSlice;
 use crate::file_group::reader::FileGroupReader;
-use crate::file_group::reader_v2::reader_context::CompletionGateInputs;
+use crate::file_group::reader_v2::reader_context::{CONFIG_MERGE_TYPE, CompletionGateInputs};
 use crate::keygen::is_timestamp_based_keygen;
 use crate::keygen::record_key::configured_record_key_fields;
 use crate::metadata::METADATA_TABLE_PARTITION_FIELD;
@@ -2370,6 +2370,22 @@ impl Table {
             let reader = self.build_file_group_reader(hudi_opts, extra_storage_overrides)?;
             self.finish_reader(reader).await
         })
+        .await
+    }
+
+    /// The reader a write takes current rows from.
+    ///
+    /// It always merges every log file. Settings on the table or handle that make
+    /// a read skip log files or return them unmerged must not decide which rows a
+    /// write keeps.
+    pub(crate) async fn create_file_group_reader_for_write(&self) -> Result<FileGroupReader> {
+        let options = ReadOptions::new()
+            .with_hudi_option(HudiReadConfig::UseReadOptimizedMode.as_ref(), "false")
+            .with_hudi_option(CONFIG_MERGE_TYPE, "payload_combine");
+        self.create_file_group_reader_with_options(
+            Some(&options),
+            std::iter::empty::<(&str, String)>(),
+        )
         .await
     }
 

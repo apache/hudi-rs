@@ -747,6 +747,57 @@ async fn test_partitioned_cow_hive_style_keeps_partition_columns() {
     assert_eq!(location.partition_path, "city=sf");
 }
 
+/// Without a metadata table, a partition with a subdirectory is still read,
+/// updated and replaced, and files in the subdirectory are not.
+#[tokio::test]
+async fn test_partition_with_a_subdirectory_without_metadata_table() {
+    let dir = tempdir().unwrap();
+    let mut table = Table::create(dir.path().to_str().unwrap())
+        .with_table_name("trips")
+        .with_record_key_fields(["id"])
+        .with_partition_fields(["city"])
+        .with_metadata_table_enabled(false)
+        .create()
+        .await
+        .unwrap();
+    table
+        .append([partitioned_batch(vec![("a", "sf", 1), ("b", "nyc", 2)])])
+        .await
+        .unwrap();
+    let partition = dir.path().join("city=sf");
+    std::fs::create_dir(partition.join("notes")).unwrap();
+    std::fs::write(partition.join("notes/readme.txt"), b"").unwrap();
+    assert_snapshot_async(&table, vec![("a", 1), ("b", 2)]).await;
+
+    let mut files = Vec::new();
+    visit_files(&partition, &mut files);
+    let base_file = files
+        .iter()
+        .find(|file| file.extension().is_some_and(|e| e == "parquet"))
+        .unwrap();
+    std::fs::create_dir(partition.join("backup")).unwrap();
+    std::fs::copy(
+        base_file,
+        partition
+            .join("backup")
+            .join(base_file.file_name().unwrap()),
+    )
+    .unwrap();
+    assert_snapshot_async(&table, vec![("a", 1), ("b", 2)]).await;
+
+    table
+        .upsert([partitioned_batch(vec![("a", "sf", 10)])])
+        .await
+        .unwrap();
+    assert_snapshot_async(&table, vec![("a", 10), ("b", 2)]).await;
+
+    table
+        .overwrite([partitioned_batch(vec![("c", "nyc", 3)])])
+        .await
+        .unwrap();
+    assert_snapshot_async(&table, vec![("c", 3)]).await;
+}
+
 #[tokio::test]
 async fn test_partitioned_mor_writes_logs_under_partition() {
     let dir = tempdir().unwrap();
