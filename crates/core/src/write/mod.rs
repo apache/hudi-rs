@@ -949,14 +949,19 @@ pub(crate) async fn post_complete_bookkeeping(
     // Not held behind the latest MDT compaction as Java's archiver is: an
     // archived instant's MDT log blocks stay valid through its MDT
     // deltacommit, which the MDT keeps active until a compaction covers it.
-    archival::archive_timeline_if_needed(
-        storage,
-        &crate::write::append::timeline_dir(table),
-        &crate::timeline::lsm_tree::history_dir(&table.hudi_configs),
-        min_keep,
-        max_keep,
-    )
-    .await?;
+    // `hoodie.archive.automatic=false` skips archival on write (Java's
+    // `autoArchiveOnCommit` early return), right next to the archival call
+    // so the check moves with it if the call is relocated.
+    if archival::archive_automatic_enabled(&table.hudi_configs) {
+        archival::archive_timeline_if_needed(
+            storage,
+            &crate::write::append::timeline_dir(table),
+            &crate::timeline::lsm_tree::history_dir(&table.hudi_configs),
+            min_keep,
+            max_keep,
+        )
+        .await?;
+    }
     // The MDT's own timeline is NOT archived: like Java, MDT archival is
     // bounded by the latest MDT compaction (file slices need every instant
     // since the last base file), and we do not compact the MDT yet.
