@@ -458,9 +458,11 @@ pending, by a crash or by another engine, runs on the next write under its own
 instant and plan, whatever the threshold, as Java's
 `runAnyPendingCompactions` does; an inflight one first has the base files
 written under its instant deleted. A plan this writer cannot run as planned
-(one naming a partition it does not compact, or files no longer in the latest
-slices) is left in place with a warning, and holds back new compactions until
-the engine that scheduled it completes it. A compaction this writer plans
+(one with no operations, one naming a partition it does not compact, one whose
+files are no longer in the latest slices, or one leaving out a log file of a
+latest slice that completed before the plan's instant) is left in place with a
+warning, and holds back new compactions until the engine that scheduled it
+completes it. A compaction this writer plans
 whose base files fail to write is rolled back at once (its base files and
 fencing files deleted).
 

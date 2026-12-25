@@ -311,7 +311,7 @@ async fn run_pending_metadata_compaction(
     let Ok(plan) = plan else {
         return left_in_place("its plan cannot be read");
     };
-    let slices = match planned_slices(storage.as_ref(), &plan).await? {
+    let slices = match planned_slices(storage.as_ref(), &plan, instant).await? {
         Ok(slices) => slices,
         Err(reason) => return left_in_place(&reason),
     };
@@ -347,14 +347,24 @@ async fn run_pending_metadata_compaction(
     }
 }
 
-/// The slices `plan` compacts, each with its planned base file and log files
-/// in slice order, or why this writer cannot run the plan: a partition whose
-/// payload semantics it does not know, or a file group whose latest slice no
-/// longer holds the planned files.
+/// The slices `plan`, scheduled at `instant`, compacts, each with its planned
+/// base file and log files in slice order, or why this writer cannot run the
+/// plan: it has no operations, which would complete as a compaction that
+/// wrote nothing and reset the delta commit count; a partition whose payload
+/// semantics it does not know; or a file group whose latest slice no longer
+/// holds the planned files, or holds a log file the plan leaves out that
+/// completed before `instant`, whose changes the new base file would hide. A
+/// log file that completed at or after `instant` is left out on purpose and
+/// stays on the slice.
 async fn planned_slices(
     storage: &Storage,
     plan: &CompactionPlan,
+    instant: &str,
 ) -> Result<std::result::Result<Vec<SliceToCompact>, String>> {
+    use std::str::FromStr;
+    if plan.operations.as_ref().is_none_or(Vec::is_empty) {
+        return Ok(Err("it has no operations".to_string()));
+    }
     let mut by_partition: BTreeMap<&str, Vec<&CompactionOperation>> = BTreeMap::new();
     for operation in plan.operations.iter().flatten() {
         let Some(partition) = operation.partition_path.as_deref() else {
@@ -369,8 +379,12 @@ async fn planned_slices(
                 "it compacts the {partition} partition, which this writer does not"
             )));
         };
-        let latest =
-            crate::write::metadata::mdt_partition_latest_slices(storage, partition).await?;
+        let Some((latest, _, committed)) =
+            crate::write::metadata::mdt_partition_latest_slices_with_instants(storage, partition)
+                .await?
+        else {
+            return Ok(Err(format!("the {partition} partition does not exist")));
+        };
         for operation in operations {
             let Some(file_id) = operation.file_id.as_deref() else {
                 return Ok(Err(format!(
@@ -394,6 +408,22 @@ async fn planned_slices(
                 .flatten()
                 .map(|path| file_name(path))
                 .collect();
+            for path in log_paths
+                .iter()
+                .filter(|path| !planned.contains(file_name(path)))
+            {
+                let log = crate::file_group::log_file::LogFile::from_str(file_name(path))?;
+                let completion = committed
+                    .completion_time(&log.delta_commit_time)
+                    .unwrap_or(&log.delta_commit_time);
+                if committed.is_committed(&log.delta_commit_time) && completion < instant {
+                    return Ok(Err(format!(
+                        "{partition}/{file_id} has log file {}, which completed before the plan \
+                         and is not in it",
+                        file_name(path)
+                    )));
+                }
+            }
             let log_paths: Vec<String> = log_paths
                 .iter()
                 .filter(|path| planned.contains(file_name(path)))
@@ -1746,11 +1776,17 @@ mod tests {
 
     /// A pending compaction this writer cannot run as planned is left in
     /// place for the engine that scheduled it, and holds back new ones: one
-    /// naming a partition whose payload semantics this writer does not know,
-    /// and one whose planned log file is gone.
+    /// with no operations, one naming a partition whose payload semantics
+    /// this writer does not know, one whose planned log file is gone, and one
+    /// that leaves out a log file which completed before it was scheduled.
     #[tokio::test]
     async fn test_a_pending_metadata_compaction_it_cannot_run_is_left_in_place() {
-        for case in ["unknown partition", "missing log"] {
+        for case in [
+            "no operations",
+            "unknown partition",
+            "missing log",
+            "unplanned log",
+        ] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path();
             let mut table = indexed_table(path, TableTypeValue::MergeOnRead, "1000").await;
@@ -1761,15 +1797,20 @@ mod tests {
                     .unwrap();
             let storage = table.file_system_view.storage.clone();
             let mut slices = slices_to_compact(storage.as_ref()).await.unwrap();
-            let first = &mut slices[0];
+            let partitions = list_metadata_partitions(storage.as_ref()).await.unwrap();
             match case {
-                "unknown partition" => first.partition = "secondary_index_idx".to_string(),
-                _ => {
+                "no operations" => slices.clear(),
+                "unknown partition" => slices[0].partition = "secondary_index_idx".to_string(),
+                "missing log" => {
+                    let first = &mut slices[0];
                     let gone = format!(
                         "{METADATA_BASE}/{}/.{}_20000101000000000.log.1_0-0-0",
                         first.partition, first.file_id
                     );
                     first.log_paths.push(gone);
+                }
+                _ => {
+                    slices[0].log_paths.pop().unwrap();
                 }
             }
             let scheduled = crate::write::append::generate_instant_time(
@@ -1795,16 +1836,81 @@ mod tests {
                 "{case}"
             );
             assert_eq!(metadata_timeline_files(path), timeline, "{case}");
-            assert!(
-                std::fs::read_dir(path.join(METADATA_BASE).join(&slices[1].partition))
-                    .unwrap()
-                    .all(|e| !e
+            for partition in &partitions {
+                assert!(
+                    std::fs::read_dir(path.join(METADATA_BASE).join(partition))
                         .unwrap()
-                        .file_name()
-                        .to_string_lossy()
-                        .ends_with(&format!("_{scheduled}.hfile"))),
-                "{case}"
+                        .all(|e| !e
+                            .unwrap()
+                            .file_name()
+                            .to_string_lossy()
+                            .ends_with(&format!("_{scheduled}.hfile"))),
+                    "{case}: {partition}"
+                );
+            }
+        }
+    }
+
+    /// A pending compaction whose base file write fails stays inflight, with
+    /// nothing written under its instant left behind, and the next write
+    /// completes it under the same instant, with the rows of both writes.
+    #[tokio::test]
+    async fn test_a_failed_run_of_a_pending_metadata_compaction_runs_again() {
+        use crate::storage::fault::{FaultyPutStore, PutFault};
+        for fault in [PutFault::NotLanded, PutFault::LandedThenError] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path();
+            let mut table = indexed_table(path, TableTypeValue::MergeOnRead, "1000").await;
+            write_history(&mut table).await;
+            let scheduled = schedule_metadata_compaction(&table, false).await;
+            let mut expected = data_rows(path).await;
+
+            let storage = table.file_system_view.storage.clone();
+            let faulty =
+                FaultyPutStore::new_for_any_put(storage.object_store.clone(), fault, |path| {
+                    path.as_ref().ends_with(".hfile")
+                });
+            table.file_system_view.storage = Storage::new_with_object_store(
+                storage.base_url.as_ref().clone(),
+                faulty.clone(),
+                storage.hudi_configs.clone(),
             );
+            table.upsert([batch(&[("b", "sf", 4, 21)])]).await.unwrap();
+            assert!(!faulty.is_armed(), "{fault:?}");
+            expected.push(("b".into(), "sf".into(), 4, 21));
+            expected.sort();
+            let timeline = metadata_timeline_files(path);
+            assert!(
+                timeline.contains(&format!("{scheduled}.compaction.inflight")),
+                "{timeline:?}"
+            );
+            assert!(
+                timeline.iter().all(|n| !n.ends_with(".commit")),
+                "{fault:?}"
+            );
+            for partition in list_metadata_partitions(storage.as_ref()).await.unwrap() {
+                assert!(
+                    std::fs::read_dir(path.join(METADATA_BASE).join(&partition))
+                        .unwrap()
+                        .all(|e| !e
+                            .unwrap()
+                            .file_name()
+                            .to_string_lossy()
+                            .ends_with(&format!("_{scheduled}.hfile"))),
+                    "{fault:?}: {partition}"
+                );
+            }
+            assert_eq!(data_rows(path).await, expected, "{fault:?}");
+
+            table.upsert([batch(&[("f", "la", 5, 60)])]).await.unwrap();
+            expected.push(("f".into(), "la".into(), 5, 60));
+            expected.sort();
+            let timeline = metadata_timeline_files(path);
+            let commits: Vec<&String> =
+                timeline.iter().filter(|n| n.ends_with(".commit")).collect();
+            assert_eq!(commits.len(), 1, "{timeline:?}");
+            assert!(commits[0].starts_with(&format!("{scheduled}_")));
+            assert_eq!(data_rows(path).await, expected, "{fault:?}");
         }
     }
 
