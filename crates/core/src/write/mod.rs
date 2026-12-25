@@ -74,6 +74,7 @@ pub(crate) use rewrite::{ensure_parquet_base_file_format, ensure_writable_table_
 pub use transaction::{CommitOptions, StartCommitOptions};
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::str::FromStr;
 
 use crate::Result;
@@ -109,6 +110,36 @@ pub(crate) async fn ensure_partition_metadata(
          partitionDepth={depth}\n"
     );
     storage.put_file(&meta_rel, body.into_bytes()).await?;
+    Ok(())
+}
+
+/// Ensure `.hoodie_partition_metadata` exists for each partition in
+/// `partition_paths`, running the checks together at a bounded concurrency
+/// rather than one after another, so the round trips do not grow with the
+/// number of partitions a write touches (see #1444).
+///
+/// Duplicate partition paths are checked once. A single failure aborts the
+/// write: without the metadata a Spark FS read would not list the partition.
+pub(crate) async fn ensure_partition_metadata_bulk(
+    storage: &Storage,
+    partition_paths: impl IntoIterator<Item = impl AsRef<str>>,
+    instant: &str,
+    concurrency: usize,
+) -> Result<()> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut unique: Vec<String> = Vec::new();
+    for partition_path in partition_paths {
+        let partition_path = partition_path.as_ref();
+        if !partition_path.is_empty() && seen.insert(partition_path.to_string()) {
+            unique.push(partition_path.to_string());
+        }
+    }
+    for chunk in unique.chunks(concurrency.max(1)) {
+        let running = chunk
+            .iter()
+            .map(|partition_path| ensure_partition_metadata(storage, partition_path, instant));
+        futures::future::try_join_all(running).await?;
+    }
     Ok(())
 }
 
@@ -918,14 +949,19 @@ pub(crate) async fn post_complete_bookkeeping(
     // Not held behind the latest MDT compaction as Java's archiver is: an
     // archived instant's MDT log blocks stay valid through its MDT
     // deltacommit, which the MDT keeps active until a compaction covers it.
-    archival::archive_timeline_if_needed(
-        storage,
-        &crate::write::append::timeline_dir(table),
-        &crate::timeline::lsm_tree::history_dir(&table.hudi_configs),
-        min_keep,
-        max_keep,
-    )
-    .await?;
+    // `hoodie.archive.automatic=false` skips archival on write (Java's
+    // `autoArchiveOnCommit` early return), right next to the archival call
+    // so the check moves with it if the call is relocated.
+    if archival::archive_automatic_enabled(&table.hudi_configs) {
+        archival::archive_timeline_if_needed(
+            storage,
+            &crate::write::append::timeline_dir(table),
+            &crate::timeline::lsm_tree::history_dir(&table.hudi_configs),
+            min_keep,
+            max_keep,
+        )
+        .await?;
+    }
     // The MDT's own timeline is NOT archived: like Java, MDT archival is
     // bounded by the latest MDT compaction (file slices need every instant
     // since the last base file), and we do not compact the MDT yet.
@@ -1514,8 +1550,8 @@ pub(crate) async fn complete_updated_write(
         let _ = table.timeline.reload_completed_commits().await;
     };
     let delete_markers = async {
-        if staged.is_some() {
-            markers::delete_marker_dir(storage.as_ref(), instant).await;
+        if let Some(staged) = staged {
+            markers::delete_markers(storage.as_ref(), instant, staged.marker_files).await;
         } else {
             markers::delete_written_markers(storage.as_ref(), instant).await;
         }
@@ -1814,6 +1850,31 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(std::fs::read_to_string(&meta).unwrap(), first);
+    }
+
+    #[tokio::test]
+    async fn test_ensure_partition_metadata_bulk_creates_each_partition() {
+        let dir = tempfile::tempdir().unwrap();
+        let base_url = url::Url::from_directory_path(dir.path()).unwrap();
+        let storage = Storage::new_with_base_url(base_url).unwrap();
+        // Empty path and a duplicate are skipped; the rest each get metadata.
+        ensure_partition_metadata_bulk(
+            &storage,
+            ["city=sf", "", "city=nyc", "city=sf"],
+            "20260101000000000",
+            4,
+        )
+        .await
+        .unwrap();
+        for partition in ["city=sf", "city=nyc"] {
+            let meta = dir
+                .path()
+                .join(partition)
+                .join(".hoodie_partition_metadata");
+            let body = std::fs::read_to_string(&meta).unwrap();
+            assert!(body.contains("commitTime=20260101000000000"), "{partition}");
+        }
+        assert!(!dir.path().join(".hoodie_partition_metadata").exists());
     }
 
     /// Inflight commit metadata bytes: Avro OCF for layout v2, JSON for v1.

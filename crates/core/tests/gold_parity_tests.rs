@@ -540,21 +540,6 @@ const KNOWN: &[Known] = &[
         reader_version: "1",
         reason: "version 1 admits blocks from an instant that never completed",
     },
-    // Version 1 only: it now reads a log-only slice but returns it without the
-    // base columns. Nothing it is asked to project changes that, so the
-    // fixture is blanketed.
-    Known {
-        fixture: "table_log_compaction",
-        scope: CaseScope::Any,
-        reader_version: "1",
-        reason: "version 1 drops the base columns",
-    },
-    Known {
-        fixture: "table_log_only",
-        scope: CaseScope::Any,
-        reader_version: "1",
-        reason: "version 1 drops the base columns",
-    },
     // Version 1 only: the partition column comes back as Utf8 from one file slice
     // and Int64 from another, so the batches cannot be concatenated. The
     // version 2 reads both as Int64 now that it takes the table's

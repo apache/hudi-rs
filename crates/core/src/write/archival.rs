@@ -73,6 +73,21 @@ pub(crate) fn validated_keep_range(
     Ok((min_keep, max_keep))
 }
 
+/// Java `hoodie.archive.automatic` (default `true`): when `false`, writes
+/// skip timeline archival entirely (Java's `autoArchiveOnCommit` early
+/// return), so completed commits stay on the active timeline past
+/// `hoodie.keep.max.commits` until archival is run some other way.
+pub(crate) fn archive_automatic_enabled(hudi_configs: &crate::config::HudiConfigs) -> bool {
+    // Java semantics: unset defaults to true; when set, the value is
+    // compared case-insensitively and anything other than "true" is false
+    // (as in write/create.rs), so e.g. "True" still enables archival
+    // instead of erroring after the commit is written.
+    match hudi_configs.as_options().get("hoodie.archive.automatic") {
+        None => true,
+        Some(value) => value.trim().eq_ignore_ascii_case("true"),
+    }
+}
+
 /// Java `hoodie.timeline.manifest.retained.versions` default.
 const RETAINED_MANIFEST_VERSIONS: i64 = 3;
 
@@ -305,21 +320,19 @@ pub(crate) async fn archive_timeline_if_needed(
         .await?;
     }
 
-    // Remove archived instants from the active timeline: fencing files first
-    // (ascending), completed files after. A fencing file that survives stops
-    // archival before any completed file goes, since an instant with fencing
-    // files and no completed file reads as a failed write to roll back.
-    for instant in &to_archive {
-        for fencing in fencing_by_instant
-            .get(&instant.requested)
-            .into_iter()
-            .flatten()
-        {
-            storage
-                .delete_file(&format!("{timeline_dir}/{fencing}"))
-                .await?;
-        }
-    }
+    // Remove archived instants from the active timeline: every fencing file
+    // first, in one batch, completed files after. Fencing files may go in any
+    // order, since each archived instant keeps its completed file meanwhile and
+    // reads as completed. A fencing file that survives stops archival before
+    // any completed file goes, since an instant with fencing files and no
+    // completed file reads as a failed write to roll back.
+    let fencing_files = to_archive
+        .iter()
+        .filter_map(|instant| fencing_by_instant.get(&instant.requested))
+        .flatten()
+        .map(|fencing| format!("{timeline_dir}/{fencing}"))
+        .collect();
+    storage.delete_files(fencing_files).await?;
     // Completed files go in ascending order and stop at the first failure
     // (Java TimelineArchiverV2), so the survivors are the newest instants and
     // a retry never archives a set that skips a published instant.
@@ -543,6 +556,94 @@ mod lifecycle_tests {
                 && (n.ends_with(".commit") || n.ends_with(".deltacommit"))),
             "the savepointed commit must not be archived: {names:?}"
         );
+    }
+
+    fn completed_commit_count(timeline: &std::path::Path) -> usize {
+        std::fs::read_dir(timeline)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.ends_with(".commit") || n.ends_with(".deltacommit"))
+            .count()
+    }
+
+    fn history_file_count(dir: &std::path::Path) -> usize {
+        let history = dir.join(".hoodie/timeline/history");
+        std::fs::read_dir(&history).map_or(0, |entries| {
+            entries
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_name().to_string_lossy().ends_with(".parquet"))
+                .count()
+        })
+    }
+
+    /// `hoodie.archive.automatic=false` (issue #1475 row 10): writes past
+    /// `hoodie.keep.max.commits` archive nothing, so every completed commit
+    /// stays on the active timeline and no history files are written.
+    #[tokio::test]
+    async fn test_archive_automatic_false_keeps_all_commits_active() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut table = Table::create(dir.path().to_str().unwrap())
+            .with_table_name("t")
+            .with_record_key_fields(["id"])
+            .with_option("hoodie.keep.min.commits", "3")
+            .with_option("hoodie.keep.max.commits", "4")
+            .with_option("hoodie.archive.automatic", "false")
+            .create()
+            .await
+            .unwrap();
+        let timeline = dir.path().join(".hoodie/timeline");
+        // Capture the oldest completed instants before writing past
+        // `hoodie.keep.max.commits`, so the assertions below check that
+        // those exact `.commit`/`.deltacommit` files survive, not merely
+        // that no archived history file was written.
+        for i in 0..2 {
+            table.append([batch(&format!("k{i}"), i)]).await.unwrap();
+        }
+        let oldest_instants: Vec<String> = std::fs::read_dir(&timeline)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.ends_with(".commit") || n.ends_with(".deltacommit"))
+            .collect();
+        assert_eq!(oldest_instants.len(), 2);
+        for i in 2..8 {
+            table.append([batch(&format!("k{i}"), i)]).await.unwrap();
+        }
+        assert_eq!(completed_commit_count(&timeline), 8);
+        for instant in &oldest_instants {
+            assert!(
+                timeline.join(instant).exists(),
+                "oldest instant {instant} must survive writes past keep.max when hoodie.archive.automatic=false"
+            );
+        }
+        assert_eq!(history_file_count(dir.path()), 0);
+    }
+
+    /// Control for the test above: `hoodie.archive.automatic=True` (capital
+    /// T) still archives, matching Java's case-insensitive comparison;
+    /// `parse::<bool>()` would reject it and silently skip archival.
+    #[tokio::test]
+    async fn test_archive_automatic_true_capital_t_still_archives() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut table = Table::create(dir.path().to_str().unwrap())
+            .with_table_name("t")
+            .with_record_key_fields(["id"])
+            .with_option("hoodie.keep.min.commits", "3")
+            .with_option("hoodie.keep.max.commits", "4")
+            .with_option("hoodie.archive.automatic", "True")
+            .create()
+            .await
+            .unwrap();
+        for i in 0..8 {
+            table.append([batch(&format!("k{i}"), i)]).await.unwrap();
+        }
+        let timeline = dir.path().join(".hoodie/timeline");
+        assert!(
+            completed_commit_count(&timeline) < 8,
+            "\"True\" must enable archival and move old commits off the active timeline"
+        );
+        assert!(history_file_count(dir.path()) >= 1);
     }
 
     /// Drives repeated archival from inside the crate: manifest rotation,

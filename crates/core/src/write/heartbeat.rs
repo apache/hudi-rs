@@ -29,7 +29,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
 use futures::future::Either;
@@ -151,11 +151,35 @@ struct ClientState {
     abandoned: HashSet<String>,
 }
 
+/// When a heartbeat was last stored.
+#[derive(Clone, Copy)]
+struct Beat {
+    monotonic: Instant,
+    wall: SystemTime,
+}
+
+impl Beat {
+    fn now() -> Self {
+        Self {
+            monotonic: Instant::now(),
+            wall: SystemTime::now(),
+        }
+    }
+
+    /// The longer of the times the two clocks measured. The monotonic clock can
+    /// stop while the host is suspended, but other writers judge expiry by the
+    /// wall clock, which in turn can be set back.
+    fn elapsed(&self) -> Duration {
+        self.monotonic
+            .elapsed()
+            .max(self.wall.elapsed().unwrap_or_default())
+    }
+}
+
 struct Heartbeat {
     storage: Arc<Storage>,
     expiry: Duration,
-    /// When the heartbeat was last stored, on Tokio's clock.
-    last_beat: Arc<Mutex<Instant>>,
+    last_beat: Arc<Mutex<Beat>>,
     stop: tokio::sync::watch::Sender<bool>,
     refresher: AbortOnDrop<()>,
     /// The write verb that started the heartbeat, if any.
@@ -193,7 +217,7 @@ impl HeartbeatClient {
             return Ok(false);
         }
         let path = heartbeat_path(instant);
-        let started = Instant::now();
+        let started = Beat::now();
         storage.put_file(&path, Bytes::new()).await.map_err(|e| {
             CoreError::Write(format!(
                 "Unable to generate heartbeat for instant {instant}: {e}"
@@ -363,9 +387,9 @@ impl HeartbeatClient {
 }
 
 impl Heartbeat {
-    /// How long ago this heartbeat was last stored, on Tokio's clock.
+    /// How long ago this heartbeat was last stored.
     fn since_last_beat(&self) -> Duration {
-        Instant::now().saturating_duration_since(*locked(&self.last_beat))
+        locked(&self.last_beat).elapsed()
     }
 
     async fn stop_and_delete(self, instant: String) {
@@ -386,7 +410,7 @@ async fn refresh(
     storage: Arc<Storage>,
     instant: String,
     settings: HeartbeatSettings,
-    last_beat: Arc<Mutex<Instant>>,
+    last_beat: Arc<Mutex<Beat>>,
     mut stopped: tokio::sync::watch::Receiver<bool>,
 ) {
     let path = heartbeat_path(&instant);
@@ -399,8 +423,8 @@ async fn refresh(
         if let Either::Right(_) = futures::future::select(tick, stop).await {
             return;
         }
-        let now = Instant::now();
-        if now.saturating_duration_since(*locked(&last_beat)) > settings.expiry() {
+        let now = Beat::now();
+        if locked(&last_beat).elapsed() > settings.expiry() {
             log::error!(
                 "Missed generating heartbeat for instant {instant} within allowable interval {} \
                  ms; stopping heartbeat refresh",
@@ -412,7 +436,14 @@ async fn refresh(
         // beat and the next tick tries again, rather than outlasting the expiry.
         let bound = settings.refresh_period();
         match tokio::time::timeout(bound, storage.put_file(&path, Bytes::new())).await {
-            Ok(Ok(())) => *locked(&last_beat) = now,
+            Ok(Ok(())) => {
+                // A last beat that expired during the store, as when the host
+                // was suspended, is kept, so the next tick stops.
+                let mut last_beat = locked(&last_beat);
+                if last_beat.elapsed() <= settings.expiry() {
+                    *last_beat = now;
+                }
+            }
             Ok(Err(error)) => log::warn!(
                 "Failed to update heartbeat for instant {instant}; will retry on next tick: \
                  {error}"
@@ -423,5 +454,82 @@ async fn refresh(
                 bound.as_millis()
             ),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use object_store::local::LocalFileSystem;
+
+    use super::*;
+    use crate::storage::fault::BeforeRequestStore;
+
+    /// A host suspend stops the monotonic clock but not the wall clock, so only
+    /// the wall time of the last beat is moved back here.
+    #[tokio::test(start_paused = true)]
+    async fn test_heartbeat_expires_across_a_host_suspend() {
+        let dir = tempfile::tempdir().unwrap();
+        let base_url = url::Url::from_directory_path(dir.path()).unwrap();
+        let storage = Storage::new_with_base_url(base_url).unwrap();
+        let settings = HeartbeatSettings {
+            interval: Duration::from_secs(60),
+            tolerable_misses: 5,
+        };
+        let client = HeartbeatClient::default();
+        for (suspended, expired) in [(240, false), (360, true)] {
+            let instant = format!("20260101000000{suspended}");
+            client
+                .start(storage.clone(), &instant, settings, None)
+                .await
+                .unwrap();
+            let file = dir.path().join(heartbeat_path(&instant));
+            std::fs::remove_file(&file).unwrap();
+            locked(&locked(&client.state).running[&instant].last_beat).wall -=
+                Duration::from_secs(suspended);
+
+            assert_eq!(client.ensure_not_expired(&instant).is_err(), expired);
+            assert_eq!(client.is_live_here(&instant), Some(!expired));
+
+            tokio::time::sleep(settings.refresh_period() * 3 / 2).await;
+            assert_eq!(file.exists(), !expired);
+        }
+    }
+
+    /// The host is suspended while a refresh is being stored, so the last beat
+    /// expires before the store finishes.
+    #[tokio::test(start_paused = true)]
+    async fn test_refresh_stored_after_the_last_beat_expired_does_not_revive_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = HeartbeatSettings {
+            interval: Duration::from_secs(60),
+            tolerable_misses: 5,
+        };
+        let instant = "20260101000000000";
+        let last_beat = Arc::new(Mutex::new(Beat::now()));
+        let suspended = last_beat.clone();
+        let store = BeforeRequestStore::before_put(
+            Arc::new(LocalFileSystem::new()),
+            |_| true,
+            Box::pin(async move { locked(&suspended).wall -= Duration::from_secs(360) }),
+        );
+        let storage = Storage::new_with_object_store(
+            url::Url::from_directory_path(dir.path()).unwrap(),
+            store.clone(),
+            Arc::new(HudiConfigs::empty()),
+        );
+        let (_stop, stopped) = tokio::sync::watch::channel(false);
+        let refresher = tokio::spawn(refresh(
+            storage,
+            instant.to_string(),
+            settings,
+            last_beat.clone(),
+            stopped,
+        ));
+
+        tokio::time::sleep(settings.refresh_period() * 5 / 2).await;
+        assert!(!store.is_armed());
+        assert!(dir.path().join(heartbeat_path(instant)).exists());
+        assert!(locked(&last_beat).elapsed() > settings.expiry());
+        assert!(refresher.is_finished());
     }
 }

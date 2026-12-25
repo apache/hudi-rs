@@ -169,6 +169,28 @@ pub enum HudiReadConfig {
     /// Honored only by file group reader version 2 — see
     /// [`Self::FileGroupReaderVersion`].
     MergeUseRecordPositions,
+
+    /// Skip file groups with the table's secondary indexes. Defaults to `false`.
+    ///
+    /// With `true`, an `=` or `IN` filter on a string column with a secondary
+    /// index reads only the file groups the index names, in a snapshot read of
+    /// the latest commit that is not read-optimized.
+    ///
+    /// Such a read trusts the index as Spark's data skipping does, and misses
+    /// the rows that the index does not lead to. Nothing in the table shows
+    /// that it has any, so turn this on only for a table where these do not
+    /// apply:
+    ///
+    /// - Hudi 1.1 to 1.2.1 leaves out of the index what the write that creates it
+    ///   through write options and a row-writer `bulk_insert` write
+    ///   (apache/hudi#21122).
+    /// - Hudi 1.2.1 updates only one of several secondary indexes with the log
+    ///   files of a merge-on-read table. The others stay stale even if that one
+    ///   is dropped.
+    /// - The record index keeps one location per record key, so of the rows of a
+    ///   key that was inserted more than once only those of one file group are
+    ///   found.
+    UseSecondaryIndex,
 }
 
 /// Where a [`HudiReadConfig`] may legitimately be set.
@@ -210,7 +232,8 @@ impl HudiReadConfig {
             | Self::FileSliceReadConcurrency
             | Self::ScanMaxMemorySize
             | Self::FileGroupReaderVersion
-            | Self::MergeUseRecordPositions => ReadConfigScope::TableOrRead,
+            | Self::MergeUseRecordPositions
+            | Self::UseSecondaryIndex => ReadConfigScope::TableOrRead,
         }
     }
 
@@ -242,6 +265,7 @@ impl HudiReadConfig {
             // record positions is read with this set, and a reader that invented
             // its own spelling would ignore what the writer was told.
             Self::MergeUseRecordPositions => "hoodie.merge.use.record.positions",
+            Self::UseSecondaryIndex => "hoodie.read.use.secondary.index",
         }
     }
 }
@@ -328,6 +352,7 @@ impl ConfigParser for HudiReadConfig {
                 FileGroupReaderVersion::default().as_usize(),
             )),
             HudiReadConfig::MergeUseRecordPositions => Some(HudiConfigValue::Boolean(false)),
+            HudiReadConfig::UseSecondaryIndex => Some(HudiConfigValue::Boolean(false)),
             HudiReadConfig::StreamBatchSize => Some(HudiConfigValue::UInteger(1024usize)),
             HudiReadConfig::FileSliceReadConcurrency => Some(HudiConfigValue::UInteger(4usize)),
             _ => None,
@@ -355,7 +380,9 @@ impl ConfigParser for HudiReadConfig {
             Self::FileGroupReaderVersion => get_result
                 .and_then(FileGroupReaderVersion::from_str)
                 .map(|v| HudiConfigValue::UInteger(v.as_usize())),
-            Self::UseReadOptimizedMode | Self::MergeUseRecordPositions => get_result
+            Self::UseReadOptimizedMode
+            | Self::MergeUseRecordPositions
+            | Self::UseSecondaryIndex => get_result
                 .and_then(|v| {
                     bool::from_str(v).map_err(|e| ParseBool(self.key(), v.to_string(), e))
                 })
