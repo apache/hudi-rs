@@ -23,6 +23,7 @@ use std::sync::Arc;
 use arrow::array::{Array, BooleanArray, Int64Array, StringArray, StructArray};
 use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use arrow::record_batch::RecordBatch;
+use hudi_core::config::error::ConfigError;
 use hudi_core::config::read::HudiReadConfig;
 use hudi_core::config::table::{HudiTableConfig, TableTypeValue};
 use hudi_core::error::CoreError;
@@ -6147,6 +6148,113 @@ async fn test_merge_on_read_projection_without_custom_delete_marker_column() {
         .unwrap();
     assert_projected_to_id_and_value(&projected);
     assert_eq!(rows_by_id(&projected), expected);
+}
+
+/// A custom delete marker with only one of `hoodie.payload.delete.field` and
+/// `hoodie.payload.delete.marker` set is refused when the table is created,
+/// read or written, as Java refuses it, rather than ignored with the rows meant
+/// as deletes left visible. A table that already holds half of one still opens
+/// and can be inspected, as in Java.
+#[tokio::test]
+async fn test_half_configured_custom_delete_marker_is_refused() {
+    let dir = tempdir().unwrap();
+    let base_uri = dir.path().to_str().unwrap();
+    let create = || {
+        Table::create(base_uri)
+            .with_table_name("t")
+            .with_table_type(TableTypeValue::MergeOnRead)
+            .with_record_key_fields(["id"])
+            .with_ordering_fields(["event_time"])
+            .with_populates_meta_fields(true)
+    };
+    let assert_refused = |err: CoreError, set: &str| {
+        assert!(
+            matches!(err, CoreError::Config(ConfigError::InvalidValue(_)))
+                && err.to_string().contains(&format!("{set} is set without")),
+            "unexpected error: {err}"
+        );
+    };
+    let assert_reads_and_writes_refused = |mut table: Table, set: String| async move {
+        assert!(!table.get_schema().await.unwrap().fields().is_empty());
+        assert!(
+            !table
+                .get_file_slices(&ReadOptions::new())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        for version in ["1", "2"] {
+            let options = ReadOptions::new()
+                .with_hudi_option("hoodie.read.file.group.reader.version", version);
+            let err = table
+                .read(&options)
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("a read must refuse half a custom delete marker"));
+            assert_refused(err, &set);
+        }
+        let err = table
+            .upsert([ordered_op_batch(vec![("b", 20, 200, "D")])])
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("a write must refuse half a custom delete marker"));
+        assert_refused(err, &set);
+    };
+
+    let err = create()
+        .with_option("hoodie.payload.delete.field", "op")
+        .create()
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("create must refuse a delete field without a marker"));
+    assert_refused(err, "hoodie.payload.delete.field=op");
+    assert!(!dir.path().join(".hoodie/hoodie.properties").exists());
+
+    let mut table = create().create().await.unwrap();
+    table
+        .append([ordered_op_batch(vec![
+            ("a", 1, 100, "I"),
+            ("b", 2, 100, "I"),
+        ])])
+        .await
+        .unwrap();
+    table
+        .upsert([ordered_op_batch(vec![("a", 10, 150, "D")])])
+        .await
+        .unwrap();
+
+    rewrite_table_props(dir.path(), &[], &[("hoodie.payload.delete.field", "op")]);
+    let stored = Table::new(base_uri).await.unwrap();
+    assert_reads_and_writes_refused(stored, "hoodie.payload.delete.field=op".to_string()).await;
+    rewrite_table_props(dir.path(), &["hoodie.payload.delete.field"], &[]);
+
+    let opened = Table::new_with_options(base_uri, [("hoodie.payload.delete.marker", "D")])
+        .await
+        .unwrap();
+    assert_reads_and_writes_refused(opened, "hoodie.payload.delete.marker=D".to_string()).await;
+
+    let table = Table::new(base_uri).await.unwrap();
+    for (key, value) in [
+        ("hoodie.payload.delete.field", "op"),
+        ("hoodie.payload.delete.marker", "D"),
+    ] {
+        for version in ["1", "2"] {
+            let options = ReadOptions::new()
+                .with_hudi_option("hoodie.read.file.group.reader.version", version)
+                .with_hudi_option(key, value);
+            let err = table
+                .read(&options)
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("a read must refuse half a custom delete marker"));
+            assert_refused(err, &format!("{key}={value}"));
+        }
+    }
+    let rows = table.read(&ReadOptions::new()).await.unwrap();
+    assert_eq!(
+        rows_by_id(&rows),
+        vec![("a".to_string(), 10), ("b".to_string(), 2)]
+    );
 }
 
 /// `(id, city, v, meta{ts})` rows, for tables ordered by the nested `meta.ts`.

@@ -1101,12 +1101,7 @@ pub(super) async fn moved_keys_rejected_by_event_time<K: Eq + std::hash::Hash + 
     for (row, key) in incoming_keys.into_iter().enumerate() {
         incoming_row_by_key.insert(key.record_key, row);
     }
-    let reader = table
-        .create_file_group_reader_with_options(
-            Some(&ReadOptions::new()),
-            std::iter::empty::<(&str, String)>(),
-        )
-        .await?;
+    let reader = table.create_file_group_reader_for_write().await?;
     for (group, moved_keys) in moved {
         let Some(slice) = slices.get(group) else {
             continue;
