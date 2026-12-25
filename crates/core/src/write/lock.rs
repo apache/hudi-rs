@@ -49,6 +49,7 @@ use crate::Result;
 use crate::config::HudiConfigs;
 use crate::config::table::HudiTableConfig;
 use crate::error::CoreError;
+use crate::storage::util::parse_uri;
 use crate::table::Table;
 
 const CONCURRENCY_MODE_KEY: &str = "hoodie.write.concurrency.mode";
@@ -58,6 +59,23 @@ const IN_PROCESS_LOCK_PROVIDERS: [&str; 2] = [
     "org.apache.hudi.core.transaction.lock.InProcessLockProvider",
     "org.apache.hudi.client.transaction.lock.InProcessLockProvider",
 ];
+
+/// The table's base path as the key of what this process shares between handles
+/// on one table: its lock, its completed write count and its compactions.
+pub(crate) fn table_base_path(table: &Table) -> String {
+    resolved_base_path(
+        table
+            .hudi_configs
+            .get_or_default(HudiTableConfig::BasePath)
+            .into(),
+    )
+}
+
+/// The URL that storage resolves `base_path` to, so every spelling of one path
+/// is the same key. A path that doesn't resolve has no storage, and stays as given.
+fn resolved_base_path(base_path: String) -> String {
+    parse_uri(&base_path).map_or(base_path, String::from)
+}
 
 /// A held table lock; releases on drop.
 pub struct LockLease {
@@ -79,10 +97,11 @@ pub struct InProcessLockProvider {
 }
 
 impl InProcessLockProvider {
-    /// A provider for the table at `base_path`. Providers for the same path share one lock.
+    /// A provider for the table at `base_path`. Providers for the same path share one lock,
+    /// also where one spells it as a local path and another as a `file://` URL.
     pub fn new(base_path: impl Into<String>) -> Self {
         Self {
-            base_path: base_path.into(),
+            base_path: resolved_base_path(base_path.into()),
         }
     }
 
@@ -121,10 +140,7 @@ impl LockProvider for InProcessLockProvider {
 /// it, completed an instant its listing may lack.
 pub(crate) fn completed_write_count(table: &Table) -> Arc<AtomicU64> {
     static COUNTS: OnceLock<Mutex<HashMap<String, Arc<AtomicU64>>>> = OnceLock::new();
-    let base_path: String = table
-        .hudi_configs
-        .get_or_default(HudiTableConfig::BasePath)
-        .into();
+    let base_path = table_base_path(table);
     let registry = COUNTS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut map = registry
         .lock()
@@ -135,11 +151,7 @@ pub(crate) fn completed_write_count(table: &Table) -> Arc<AtomicU64> {
 /// The lock provider for a table. Always in-process today; later this reads
 /// `hoodie.write.lock.provider` to construct external providers.
 pub(crate) fn lock_provider_for(table: &Table) -> Arc<dyn LockProvider> {
-    let base_path: String = table
-        .hudi_configs
-        .get_or_default(HudiTableConfig::BasePath)
-        .into();
-    Arc::new(InProcessLockProvider::new(base_path))
+    Arc::new(InProcessLockProvider::new(table_base_path(table)))
 }
 
 /// Refuse lock and concurrency settings this writer cannot honor: it takes
@@ -173,4 +185,37 @@ pub(crate) fn ensure_supported_concurrency_options(
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every spelling of a path that storage resolves to one URL shares a lock.
+    #[tokio::test]
+    async fn test_spellings_of_one_base_path_share_a_lock() {
+        let held = InProcessLockProvider::new("/lock-test/a table");
+        let lease = held.lock().await.unwrap();
+        for spelling in [
+            "/lock-test/a table/",
+            "/lock-test/x/../a table",
+            "file:///lock-test/a table",
+            "file:///lock-test/a%20table/",
+        ] {
+            let other = InProcessLockProvider::new(spelling);
+            assert!(
+                futures::FutureExt::now_or_never(other.lock()).is_none(),
+                "{spelling} takes another lock"
+            );
+        }
+        for other_table in ["/lock-test/a table2", "s3://lock-test/a table"] {
+            let other = InProcessLockProvider::new(other_table);
+            assert!(
+                futures::FutureExt::now_or_never(other.lock()).is_some(),
+                "{other_table} takes the same lock"
+            );
+        }
+        drop(lease);
+        assert!(futures::FutureExt::now_or_never(held.lock()).is_some());
+    }
 }
