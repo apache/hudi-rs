@@ -300,13 +300,14 @@ impl FileGroup {
     }
 
     /// The log files with no completion time, written by an instant below
-    /// `archival_boundary`, including those in log-only file groups.
+    /// `archival_boundary`, in slices that have no base file.
     pub(crate) fn archived_log_files_below<'a>(
         &'a self,
         archival_boundary: &'a str,
     ) -> impl Iterator<Item = &'a LogFile> + 'a {
         self.file_slices
             .values()
+            .filter(|file_slice| file_slice.base_file.is_none())
             .flat_map(|file_slice| &file_slice.log_files)
             .filter(move |log_file| {
                 log_file.completion_time.is_none()

@@ -77,9 +77,6 @@ pub(crate) struct LogPlacementCache {
     /// Completion times by requested time; `None` for an instant the history
     /// does not hold.
     archived: tokio::sync::Mutex<HashMap<String, Option<String>>>,
-    /// Instants rolled back as `clustering` or `replacecommit` in the LSM
-    /// history, keyed by the manifest version they were read from.
-    archived_rolled_back_clustering: tokio::sync::Mutex<Option<(i64, HashSet<String>)>>,
 }
 
 impl LogPlacementCache {
@@ -149,10 +146,17 @@ impl LogPlacementReader {
         self.trust_archived_history
     }
 
-    /// Instants rolled back with action `clustering` or `replacecommit` by any
-    /// completed rollback on the active or archived timeline.
-    pub(crate) async fn rolled_back_clustering_instants(&self) -> Result<HashSet<String>> {
-        let mut rolled_back = HashSet::new();
+    /// Subset of `targets` rolled back with action `clustering` or
+    /// `replacecommit` by any completed rollback on the active or archived
+    /// timeline, stopping once every target has a match.
+    pub(crate) async fn rolled_back_clustering_instants(
+        &self,
+        targets: &HashSet<String>,
+    ) -> Result<HashSet<String>> {
+        if targets.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let mut matched = HashSet::new();
         for instant in &self.active_rollbacks {
             let bytes = match self.active_loader.load_instant_bytes(instant).await {
                 Ok(bytes) => bytes,
@@ -161,27 +165,36 @@ impl LogPlacementReader {
                 ))) => continue,
                 Err(error) => return Err(error),
             };
+            // A crash can leave an empty .rollback file on the active timeline.
+            if bytes.is_empty() {
+                continue;
+            }
             let meta = RollbackMetadata::from_avro_bytes(&bytes)?;
-            rolled_back.extend(meta.rolled_back_clustering_instants().map(str::to_string));
+            for rolled_back in meta.rolled_back_clustering_instants() {
+                if targets.contains(rolled_back) {
+                    matched.insert(rolled_back.to_string());
+                }
+            }
+            if matched.len() == targets.len() {
+                return Ok(matched);
+            }
         }
 
+        let remaining: HashSet<String> = targets
+            .iter()
+            .filter(|t| !matched.contains(*t))
+            .cloned()
+            .collect();
         let version = read_version(&self.storage, &self.history_dir).await?;
-        let mut cache = self.cache.archived_rolled_back_clustering.lock().await;
-        if let Some((cached_version, cached)) = cache.as_ref()
-            && *cached_version == version
-        {
-            rolled_back.extend(cached.iter().cloned());
-            return Ok(rolled_back);
-        }
-        let (loaded_version, loaded) = read_archived_rolled_back_clustering_instants(
+        let archived = read_archived_rolled_back_clustering_instants(
             &self.storage,
             &self.history_dir,
             version,
+            &remaining,
         )
         .await?;
-        rolled_back.extend(loaded.iter().cloned());
-        *cache = Some((loaded_version, loaded));
-        Ok(rolled_back)
+        matched.extend(archived);
+        Ok(matched)
     }
 
     /// Whether `instant` is a compaction completed on the active timeline.

@@ -395,26 +395,36 @@ async fn completion_times_in(
     Ok(completion_times)
 }
 
-/// Instants rolled back with action `clustering` or `replacecommit` by any
-/// completed rollback in the LSM history at `version` (retrying once if the
-/// published manifest version moves mid-read).
+/// Subset of `targets` rolled back with action `clustering` or `replacecommit`
+/// by any completed rollback in the LSM history at `version`, stopping once
+/// every target is matched (retrying once if the published manifest version
+/// moves mid-read).
 pub(crate) async fn read_archived_rolled_back_clustering_instants(
     storage: &Storage,
     history_dir: &str,
     mut version: i64,
-) -> Result<(i64, HashSet<String>)> {
+    targets: &HashSet<String>,
+) -> Result<HashSet<String>> {
+    if targets.is_empty() || version == 0 {
+        return Ok(HashSet::new());
+    }
     let mut retried = false;
     loop {
-        if version == 0 {
-            return Ok((0, HashSet::new()));
-        }
         let read = async {
             let manifest = read_manifest_at(storage, history_dir, version).await?;
-            let per_file = bounded_in_order(&manifest.files, TIMELINE_READ_CONCURRENCY, |entry| {
-                rolled_back_clustering_in(storage, history_dir, entry)
-            })
-            .await?;
-            Ok((version, per_file.into_iter().flatten().collect()))
+            let mut matched = HashSet::new();
+            for entry in &manifest.files {
+                let found = rolled_back_clustering_in(storage, history_dir, entry).await?;
+                for instant in found {
+                    if targets.contains(&instant) {
+                        matched.insert(instant);
+                    }
+                }
+                if matched.len() == targets.len() {
+                    break;
+                }
+            }
+            Ok(matched)
         };
         match read.await {
             Err(error) if !retried => {
