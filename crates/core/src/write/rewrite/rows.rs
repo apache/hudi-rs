@@ -111,6 +111,21 @@ pub(super) async fn data_for_filter_matches(
     )))
 }
 
+/// The (record key, file id) pairs that the rows of whole file groups hold more than once. A
+/// merge-on-read delete of such a key removes only the first of its rows.
+pub(super) fn keys_stored_twice(
+    record_keys: &[String],
+    file_ids: &[String],
+) -> HashSet<(String, String)> {
+    let mut seen = HashSet::with_capacity(record_keys.len());
+    record_keys
+        .iter()
+        .zip(file_ids)
+        .filter(|(key, file_id)| !seen.insert((key.as_str(), file_id.as_str())))
+        .map(|(key, file_id)| (key.clone(), file_id.clone()))
+        .collect()
+}
+
 pub(super) fn concat(batches: &[RecordBatch]) -> Result<RecordBatch> {
     let first = batches
         .first()

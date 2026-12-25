@@ -643,6 +643,25 @@ pub async fn upsert_batches(
 /// The (partition path, file id) of the file group that the record index names for each record key.
 type IndexedFileGroups = HashMap<String, (String, String)>;
 
+/// [`crate::index::indexed_file_groups`] without the keys that the file group named for them holds
+/// twice, going by `stored_twice` of [`keys_stored_twice`]: a merge-on-read delete leaves one of
+/// their rows there, so their entries stay.
+async fn indexed_file_groups_to_empty(
+    table: &Table,
+    record_keys: &[&str],
+    stored_twice: &HashSet<(String, String)>,
+) -> Result<Option<IndexedFileGroups>> {
+    let mut indexed = crate::index::indexed_file_groups(table, record_keys).await?;
+    if let Some(indexed) = &mut indexed {
+        for (key, file_id) in stored_twice {
+            if indexed.get(key).is_some_and(|(_, file)| file == file_id) {
+                indexed.remove(key);
+            }
+        }
+    }
+    Ok(indexed)
+}
+
 /// Whether `indexed` names the file group `file_id` of `partition_path` for `record_key`.
 fn names_file_group(
     indexed: &IndexedFileGroups,
@@ -687,7 +706,8 @@ pub async fn delete_filter(table: &mut Table, filter: Filter) -> Result<WriteRes
         if matched_rows.is_empty() {
             return Ok(WriteResult::default());
         }
-        return mor_delete_rows(table, &matched_rows).await;
+        let stored_twice = keys_stored_twice(&record_keys, &row_file_ids);
+        return mor_delete_rows(table, &matched_rows, &stored_twice).await;
     }
 
     // COW scan path — any column; no configured record key required. Each

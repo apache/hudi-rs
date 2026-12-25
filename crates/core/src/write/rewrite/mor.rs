@@ -103,14 +103,22 @@ pub(super) async fn mor_upsert_batches(
     mor_upsert_rows(table, batches, options, None).await
 }
 
+/// The file groups that rows selected by their values were read from.
+struct RowGroups {
+    /// The (partition path, file id) of each row.
+    of_rows: Vec<(String, String)>,
+    /// The [`keys_stored_twice`] of those file groups.
+    stored_twice: HashSet<(String, String)>,
+}
+
 /// Upserts each row to the file group its key is located in or, when
-/// `row_groups` names each row's (partition path, file id), to that one. Rows
-/// that share a key are then not deduplicated, as each updates its own copy.
+/// `row_groups` names the one each row was read from, to that one. Rows that
+/// share a key are then not deduplicated, as each updates its own copy.
 async fn mor_upsert_rows(
     table: &mut Table,
     batches: &[RecordBatch],
     options: UpsertOptions,
-    row_groups: Option<&[(String, String)]>,
+    row_groups: Option<&RowGroups>,
 ) -> Result<WriteResult> {
     ensure_mor_merge_supported(table)?;
     if options.update_columns.is_some() {
@@ -153,6 +161,7 @@ async fn mor_upsert_rows(
         };
         let slices = latest_slice_files(table).await?;
         row_groups
+            .of_rows
             .iter()
             .map(|(partition_path, file_id)| {
                 mor_location(partition_path, file_id, &slices)
@@ -279,14 +288,19 @@ async fn mor_upsert_rows(
     )
     .await?;
     in_place_index_deletes.retain(|(row, _)| !stale_deletes.contains(row));
-    if row_groups.is_some() && instant_time_millis.is_some() && !in_place_index_deletes.is_empty() {
+    if let Some(row_groups) = row_groups
+        && instant_time_millis.is_some()
+        && !in_place_index_deletes.is_empty()
+    {
         // Rows selected by their values, not through the index: an entry goes
         // only with the copy of its key that it names.
         let deleted_keys: Vec<&str> = in_place_index_deletes
             .iter()
             .map(|(row, _)| incoming_keys[*row].as_str())
             .collect();
-        if let Some(indexed) = crate::index::indexed_file_groups(table, &deleted_keys).await? {
+        if let Some(indexed) =
+            indexed_file_groups_to_empty(table, &deleted_keys, &row_groups.stored_twice).await?
+        {
             in_place_index_deletes.retain(|(row, location)| {
                 names_file_group(
                     &indexed,
@@ -777,11 +791,15 @@ pub(super) async fn mor_update_filter(
         .filter_map(|(index, matches)| matches.unwrap_or(false).then_some(index as u32))
         .collect::<Vec<_>>();
     let updated_rows = take_batch(&merged, &matched_indices)?;
-    let row_groups: Vec<(String, String)> = partition_paths_for_batch(&updated_rows)
+    let of_rows = partition_paths_for_batch(&updated_rows)
         .into_iter()
         .zip(&matched_indices)
         .map(|(partition_path, &row)| (partition_path, row_file_ids[row as usize].clone()))
         .collect();
+    let row_groups = RowGroups {
+        of_rows,
+        stored_twice: keys_stored_twice(&batch_record_keys(table, &old)?, &row_file_ids),
+    };
     // Drop meta so prepare_batches_for_write stamps the new commit instant.
     let data_only = crate::write::strip_meta_columns(&updated_rows)?;
     mor_upsert_rows(
@@ -819,10 +837,11 @@ pub(super) async fn mor_delete_keys(
 /// Deletes each matched row's key only from the file group the row was read
 /// from: a filter on a non-key column selects rows, so other stored copies of
 /// the key stay, and so does the key's record index entry when it names one
-/// of them.
+/// of them or a file group that holds the key twice.
 pub(super) async fn mor_delete_rows(
     table: &mut Table,
     rows: &[(HoodieKey, String)],
+    stored_twice: &HashSet<(String, String)>,
 ) -> Result<WriteResult> {
     let mut grouper = crate::index::CopyGrouper::with_capacity(rows.len());
     for (position, (key, file_id)) in rows.iter().enumerate() {
@@ -835,7 +854,11 @@ pub(super) async fn mor_delete_rows(
         .collect();
     let (slices, indexed) = futures::try_join!(
         latest_slice_files(table),
-        Box::pin(crate::index::indexed_file_groups(table, &record_keys))
+        Box::pin(indexed_file_groups_to_empty(
+            table,
+            &record_keys,
+            stored_twice
+        ))
     )?;
     mor_delete_copies(table, &slices, &groups, &record_keys, indexed.as_ref()).await
 }
