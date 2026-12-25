@@ -440,25 +440,28 @@ async fn mor_upsert_rows(
         let content = crate::write::build_delete_log_block(&instant, &pairs, 0)?;
         let size = content.len() as i64;
         // Only a table with CDC enabled needs the slice the tombstones are for.
-        let mut slice = base_by_group
+        let slice = base_by_group
             .get_mut(&(partition_path.clone(), file_id.clone()))
             .filter(|_| cdc_enabled);
         markers.stored().await?;
         storage.put_file(&log_file, content).await?;
         written_paths.push(log_file.clone());
         files_mdt.push((partition_path.clone(), log_name.clone(), size, false));
-        let mut log_files = vec![log_name];
-        if let Some((.., logs)) = &mut slice {
-            // The group's data log of this commit, if any, comes after this one.
-            logs.append(&mut log_files);
-            log_files.clone_from(logs);
-        }
+        let (base_file, prev_commit, log_files) = match slice {
+            Some((base_file, base_instant, logs)) => {
+                let log_files = stat_log_files(logs, log_name.clone());
+                // The group's data log of this commit, if any, comes after this one.
+                logs.push(log_name);
+                (base_file.clone(), Some(base_instant.clone()), log_files)
+            }
+            None => (String::new(), None, stat_log_files(&[], log_name)),
+        };
         stats.push(HoodieWriteStat {
             file_id: Some(file_id.clone()),
             path: Some(log_file),
-            base_file: Some(slice.as_ref().map(|s| s.0.clone()).unwrap_or_default()),
-            log_files: Some(log_files),
-            prev_commit: slice.map(|s| s.1.clone()),
+            base_file: Some(base_file),
+            log_files,
+            prev_commit,
             num_writes: Some(moved.len() as i64),
             num_deletes: Some(moved.len() as i64),
             total_write_bytes: Some(size),

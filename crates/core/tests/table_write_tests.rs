@@ -27,6 +27,7 @@ use hudi_core::config::error::ConfigError;
 use hudi_core::config::read::HudiReadConfig;
 use hudi_core::config::table::{HudiTableConfig, TableTypeValue};
 use hudi_core::error::CoreError;
+use hudi_core::file_group::file_slice::FileSlice;
 use hudi_core::index::{HoodieIndex, HoodieKey, SimpleIndex};
 use hudi_core::table::partition::PartitionPruner;
 use hudi_core::table::{QueryType, ReadOptions, Table, UpsertOptions};
@@ -2561,6 +2562,16 @@ async fn test_delta_write_stats_list_the_slice_logs_with_cdc() {
         rewrite_table_props(dir.path(), &[CDC], &[(CDC, cdc)]);
         let mut table = Table::new(uri).await.unwrap();
         let base_instant = table.timeline.completed_commits[0].requested_time.clone();
+        // The base file of each file group's latest slice.
+        let base_files = async |table: &Table| -> HashMap<String, String> {
+            let slices = table.get_file_slices(&ReadOptions::new()).await.unwrap();
+            let base_file = |slice: &FileSlice| slice.base_file.as_ref().unwrap().file_name();
+            slices
+                .iter()
+                .map(|slice| (slice.file_id().to_string(), base_file(slice)))
+                .collect()
+        };
+        let seeded = base_files(&table).await;
 
         // (file group, base file, previous commit, log files) of each log file
         // the latest commit wrote.
@@ -2596,7 +2607,7 @@ async fn test_delta_write_stats_list_the_slice_logs_with_cdc() {
         assert_eq!(first.len(), 2);
         let mut logs: HashMap<String, Vec<String>> = HashMap::new();
         for (file_id, base_file, previous, names) in &first {
-            assert!(base_file.starts_with(file_id.as_str()), "{base_file}");
+            assert_eq!(base_file, &seeded[file_id]);
             assert_eq!(previous.as_ref(), Some(&base_instant));
             assert_eq!(names.len(), 1);
             logs.insert(file_id.clone(), names.clone());
@@ -2659,14 +2670,39 @@ async fn test_delta_write_stats_list_the_slice_logs_with_cdc() {
         assert_eq!(deletes.0, data.0);
         assert!(deletes.3.last().unwrap().contains(".log.1_"), "{deletes:?}");
         assert!(data.3.last().unwrap().contains(".log.2_"), "{data:?}");
-        let (earlier, mut before_data) = if cdc == "true" {
-            (logs[&deletes.0].len(), deletes.3.clone())
-        } else {
-            (0, Vec::new())
+        let base = (seeded[&data.0].clone(), Some(base_instant.clone()));
+        assert_eq!((data.1.clone(), data.2.clone()), base);
+        let before = |stat: &(String, String, Option<String>, Vec<String>)| {
+            let mut names = stat.3[..stat.3.len() - 1].to_vec();
+            names.sort();
+            names
         };
-        assert_eq!(deletes.3.len(), earlier + 1);
-        before_data.push(data.3.last().unwrap().clone());
-        assert_eq!(data.3, before_data, "cdc={cdc}");
+        if cdc == "true" {
+            assert_eq!((deletes.1.clone(), deletes.2.clone()), base);
+            let mut earlier = logs[&deletes.0].clone();
+            assert_eq!(before(deletes), earlier);
+            earlier.push(deletes.3.last().unwrap().clone());
+            earlier.sort();
+            assert_eq!(before(data), earlier);
+        } else {
+            assert_eq!(before(deletes), Vec::<String>::new());
+            assert_eq!(before(data), Vec::<String>::new());
+        }
+
+        // A compaction starts a file slice without log files.
+        let compaction = table.compact().await.unwrap().requested_time;
+        let compacted = base_files(&table).await;
+        table
+            .upsert([city_batch(vec![("d", "nyc", 7)])])
+            .await
+            .unwrap();
+        let written = stats(&table).await;
+        let [(file_id, base_file, previous, names)] = written.as_slice() else {
+            panic!("{written:?}");
+        };
+        assert_ne!(base_file, &seeded[file_id]);
+        assert_eq!((base_file, previous), (&compacted[file_id], &compaction));
+        assert_eq!(names.len(), 1);
     }
 }
 
