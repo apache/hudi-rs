@@ -5609,6 +5609,63 @@ async fn test_delete_on_non_key_column_keeps_unmatched_copies_of_the_key() {
     }
 }
 
+/// An update by filter changes the copies of a key that match, and only those.
+#[tokio::test]
+async fn test_update_on_non_key_column_changes_only_matched_copies_of_the_key() {
+    for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
+        for record_index in [false, true] {
+            for (second_city, filter, updated, expected) in [
+                ("nyc", "value = 1", 1, [2, 100]),
+                ("nyc", "value = 2", 1, [1, 100]),
+                ("nyc", "value > 0", 2, [100, 100]),
+                ("sf", "value = 1", 1, [2, 100]),
+                ("sf", "value = 2", 1, [1, 100]),
+                ("sf", "value > 0", 2, [100, 100]),
+            ] {
+                let label =
+                    format!("{table_type:?}, record_index={record_index}, {second_city}, {filter}");
+                let dir = tempdir().unwrap();
+                let builder = Table::create(dir.path().to_str().unwrap())
+                    .with_table_name("trips")
+                    .with_table_type(table_type.clone())
+                    .with_record_key_fields(["id"])
+                    .with_partition_fields(["city"]);
+                let builder = if record_index {
+                    builder.with_record_index_enabled(true)
+                } else {
+                    builder.with_metadata_table_enabled(false)
+                };
+                let mut table = builder.create().await.unwrap();
+                for (city, value) in [("nyc", 1), (second_city, 2)] {
+                    table
+                        .append([city_batch(vec![("a", city, value)])])
+                        .await
+                        .unwrap();
+                }
+                let result = table.update(filter, set_value(100)).await.unwrap();
+                assert_eq!(result.num_updates, updated, "{label}");
+                assert_eq!(result.num_inserts, 0, "{label}");
+                let rows = Table::new(dir.path().to_str().unwrap())
+                    .await
+                    .unwrap()
+                    .read(&ReadOptions::new())
+                    .await
+                    .unwrap();
+                let mut values: Vec<i64> = rows
+                    .iter()
+                    .flat_map(|batch| {
+                        let column = batch.column_by_name("value").unwrap();
+                        let values = column.as_any().downcast_ref::<Int64Array>().unwrap();
+                        values.iter().flatten().collect::<Vec<_>>()
+                    })
+                    .collect();
+                values.sort_unstable();
+                assert_eq!(values, expected, "{label}");
+            }
+        }
+    }
+}
+
 /// Archival must keep at least one commit and trigger at or above the count
 /// it trims to. Create refuses any other range before writing, and a write
 /// opened with one fails before it starts.

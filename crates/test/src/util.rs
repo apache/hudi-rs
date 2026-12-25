@@ -21,6 +21,7 @@ use arrow_array::{Array, BooleanArray, Int32Array, StringArray};
 #[cfg(feature = "datafusion")]
 use datafusion::prelude::SessionContext;
 use std::env;
+use std::ffi::OsString;
 
 /// The values of a string array, whether it is `Utf8` or `Utf8View` (which a
 /// DataFusion session with view types produces). Nulls are not expected.
@@ -91,6 +92,57 @@ pub fn set_fixed_timezone(tz: &str) {
 pub fn reset_timezone() {
     // SAFETY: Only used in serial tests
     unsafe { env::remove_var("TZ") };
+}
+
+/// Restores environment variables to the values they had when the guard was
+/// created, also when the test panics.
+///
+/// Only for tests in the `serial(env_vars)` group: the process environment is
+/// shared by every test thread.
+#[must_use = "the saved values are restored when the guard is dropped"]
+pub struct EnvVarGuard(Vec<(OsString, Option<OsString>)>);
+
+impl EnvVarGuard {
+    /// Remembers the current value of each of `keys`, set or not.
+    pub fn save<K: Into<OsString>>(keys: impl IntoIterator<Item = K>) -> Self {
+        Self(
+            keys.into_iter()
+                .map(|key| {
+                    let key = key.into();
+                    let value = env::var_os(&key);
+                    (key, value)
+                })
+                .collect(),
+        )
+    }
+
+    /// Remembers and then removes every variable whose name starts with `prefix`.
+    pub fn unset_prefixed(prefix: &str) -> Self {
+        let guard = Self::save(
+            env::vars_os()
+                .map(|(key, _)| key)
+                .filter(|key| key.to_string_lossy().starts_with(prefix)),
+        );
+        for (key, _) in &guard.0 {
+            // SAFETY: Only used in serial tests
+            unsafe { env::remove_var(key) };
+        }
+        guard
+    }
+}
+
+impl Drop for EnvVarGuard {
+    fn drop(&mut self) {
+        for (key, value) in &self.0 {
+            // SAFETY: Only used in serial tests
+            unsafe {
+                match value {
+                    Some(value) => env::set_var(key, value),
+                    None => env::remove_var(key),
+                }
+            }
+        }
+    }
 }
 
 #[macro_export]
