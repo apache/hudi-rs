@@ -964,6 +964,7 @@ pub(crate) async fn post_complete_bookkeeping(
             metadata_timeline,
             min_keep,
             max_keep,
+            archival::cleaner_retention(&table.hudi_configs)?,
         )
         .await?;
     }

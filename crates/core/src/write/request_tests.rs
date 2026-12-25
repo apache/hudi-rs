@@ -1261,7 +1261,7 @@ async fn archival_requests(
     use crate::config::table::HudiTableConfig;
     use crate::storage::Storage;
     use crate::storage::counting::CountingObjectStore;
-    use crate::write::archival::archive_timeline_if_needed;
+    use crate::write::archival::{CleanerRetention, archive_timeline_if_needed};
 
     let timeline_with_instants = || {
         let dir = tempfile::tempdir().unwrap();
@@ -1283,6 +1283,7 @@ async fn archival_requests(
             None,
             1,
             archived,
+            CleanerRetention::None,
         )
         .await
         .unwrap();
