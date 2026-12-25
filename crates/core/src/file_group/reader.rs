@@ -244,6 +244,7 @@ impl FileGroupReader {
         hudi_configs: Arc<HudiConfigs>,
         storage: Arc<Storage>,
     ) -> Result<Self> {
+        crate::storage::reader::stream_window_size(&hudi_configs)?;
         let format = BaseFileFormatValue::resolve_from_configs(&hudi_configs, None)?;
         let base_file_reader = Self::create_optional_base_file_reader(&storage, &format)?;
 
@@ -4565,6 +4566,33 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn test_new_with_overrides_invalid_dfs_buffer_max_size_returns_config_error() {
+        use crate::config::error::ConfigError;
+        use crate::storage::reader::CONFIG_DFS_BUFFER_MAX_SIZE;
+
+        let dir = tempfile::tempdir().unwrap();
+        let base_url = url::Url::from_directory_path(dir.path()).unwrap();
+        let base_configs = Arc::new(HudiConfigs::new([(
+            HudiTableConfig::BasePath.as_ref(),
+            base_url.as_str(),
+        )]));
+        let extra_hudi_opts =
+            HashMap::from([(CONFIG_DFS_BUFFER_MAX_SIZE.to_string(), "abc".to_string())]);
+
+        let err = FileGroupReader::new_with_overrides(
+            None,
+            base_configs,
+            extra_hudi_opts,
+            HashMap::new(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, CoreError::Config(ConfigError::InvalidValue(_))),
+            "expected CoreError::Config(InvalidValue), got: {err:?}"
+        );
     }
 }
 
