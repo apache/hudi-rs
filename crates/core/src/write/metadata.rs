@@ -18,7 +18,7 @@
  */
 //! Metadata table bootstrap and files / record_index / stats partition updates.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::Result;
 use crate::config::properties::escape_property;
@@ -376,30 +376,38 @@ async fn bootstrap_empty_hfile_partition(
         instant,
     )
     .await?;
-    let mut stats = Vec::with_capacity(num_file_groups);
-    for shard in 0..num_file_groups {
-        let file_id = file_id_fn(shard);
-        let base_name = format!("{file_id}_0-0-0_{instant}.hfile");
-        let empty = encode_metadata_hfile(&[], schema_json, codec)?;
-        let size = empty.len() as i64;
-        storage
-            .put_file(
-                &format!("{METADATA_BASE}/{partition_name}/{base_name}"),
-                empty,
-            )
-            .await?;
-        stats.push(HoodieWriteStat {
-            file_id: Some(file_id),
-            path: Some(format!("{partition_name}/{base_name}")),
-            base_file: Some(base_name),
-            prev_commit: Some("null".to_string()),
-            num_writes: Some(0),
-            total_write_bytes: Some(size),
-            file_size_in_bytes: Some(size),
-            partition_path: Some(partition_name.to_string()),
-            ..Default::default()
-        });
-    }
+    // Every shard's base file is the same empty HFile, so it is encoded once.
+    let empty = bytes::Bytes::from(encode_metadata_hfile(&[], schema_json, codec)?);
+    let size = empty.len() as i64;
+    // Every put is awaited before a failure is reported, so none of them lands
+    // after the caller has removed the partial metadata table.
+    let stats = futures::future::join_all((0..num_file_groups).map(|shard| {
+        let empty = empty.clone();
+        async move {
+            let file_id = file_id_fn(shard);
+            let base_name = format!("{file_id}_0-0-0_{instant}.hfile");
+            storage
+                .put_file(
+                    &format!("{METADATA_BASE}/{partition_name}/{base_name}"),
+                    empty,
+                )
+                .await?;
+            Ok(HoodieWriteStat {
+                file_id: Some(file_id),
+                path: Some(format!("{partition_name}/{base_name}")),
+                base_file: Some(base_name),
+                prev_commit: Some("null".to_string()),
+                num_writes: Some(0),
+                total_write_bytes: Some(size),
+                file_size_in_bytes: Some(size),
+                partition_path: Some(partition_name.to_string()),
+                ..Default::default()
+            })
+        }
+    }))
+    .await
+    .into_iter()
+    .collect::<Result<Vec<_>>>()?;
     write_metadata_commit(
         storage,
         instant,
@@ -1400,7 +1408,7 @@ pub(crate) async fn record_index_updates_from_base_files(
         .buffer_unordered(parallelism)
         .try_collect()
         .await?;
-    let millis = instant_millis(&table.hudi_configs, instant);
+    let millis = instant_millis(&table.hudi_configs, instant)?;
     let groups: Vec<(String, String)> = changed
         .iter()
         .map(|stat| {
@@ -1939,16 +1947,35 @@ pub(crate) async fn mdt_partition_latest_slices_with_sizes(
     Vec<(String, Option<String>, Vec<String>)>,
     HashMap<String, u64>,
 )> {
+    Ok(
+        match mdt_partition_latest_slices_with_instants(storage, partition).await? {
+            Some((slices, sizes, _)) => (slices, sizes),
+            None => (Vec::new(), HashMap::new()),
+        },
+    )
+}
+
+/// The latest slice of each file group of a metadata table partition: file id,
+/// base file and log files.
+type PartitionSlices = Vec<(String, Option<String>, Vec<String>)>;
+
+/// [`mdt_partition_latest_slices_with_sizes`] with the instants that fence the
+/// base files, listed after the partition. `None` when it does not exist.
+pub(crate) async fn mdt_partition_latest_slices_with_instants(
+    storage: &Storage,
+    partition: &str,
+) -> Result<Option<(PartitionSlices, HashMap<String, u64>, CommittedInstants)>> {
     let dir = format!("{METADATA_BASE}/{partition}");
     let Some(listed) = list_mdt_partition(storage, &dir).await? else {
-        return Ok((Vec::new(), HashMap::new()));
+        return Ok(None);
     };
     let sizes = listed
         .iter()
         .map(|file| (format!("{dir}/{}", file.name), file.size))
         .collect();
-    let slices = mdt_partition_latest_slices_fenced(storage, partition, None, Some(listed)).await?;
-    Ok((slices, sizes))
+    let committed = CommittedInstants::list(storage).await?;
+    let slices = latest_slices_of(partition, listed, &committed)?;
+    Ok(Some((slices, sizes, committed)))
 }
 
 /// [`mdt_partition_latest_slices_with_sizes`] for the write in progress on
@@ -2041,6 +2068,9 @@ pub(crate) struct CommittedInstants {
     /// Completed instants, each with its completion time when the timeline
     /// records one.
     completed: HashMap<String, Option<String>>,
+    /// Those of [`Self::completed`] that are compactions, which complete as a
+    /// `commit`.
+    compactions: HashSet<String>,
     earliest_active: Option<String>,
 }
 
@@ -2057,6 +2087,12 @@ impl CommittedInstants {
                         instant.completion_time.clone(),
                     )
                 })
+                .collect(),
+            compactions: mdt_timeline
+                .completed_commits
+                .iter()
+                .filter(|instant| instant.action == Action::Commit)
+                .map(|instant| instant.requested_time.clone())
                 .collect(),
             earliest_active: mdt_timeline.earliest_active_instant.clone(),
         }
@@ -2078,6 +2114,7 @@ impl CommittedInstants {
     pub(crate) fn from_files(files: &[crate::storage::file_metadata::FileMetadata]) -> Self {
         use std::str::FromStr;
         let mut completed: HashMap<String, Option<String>> = HashMap::new();
+        let mut compactions: HashSet<String> = HashSet::new();
         let mut earliest_active: Option<String> = None;
         for file in files {
             let name = &file.name;
@@ -2102,17 +2139,26 @@ impl CommittedInstants {
                 Some((requested, completion)) => (requested, Some(completion.to_string())),
                 None => (times, None),
             };
+            if name.ends_with(".commit") {
+                compactions.insert(requested.to_string());
+            }
             completed.insert(requested.to_string(), completion);
         }
         Self {
             completed,
+            compactions,
             earliest_active,
         }
     }
 
     /// When `timestamp` completed, or `None` when the timeline does not say.
-    fn completion_time(&self, timestamp: &str) -> Option<&str> {
+    pub(crate) fn completion_time(&self, timestamp: &str) -> Option<&str> {
         self.completed.get(timestamp)?.as_deref()
+    }
+
+    /// Whether `timestamp` is known to be a compaction.
+    pub(crate) fn is_compaction(&self, timestamp: &str) -> bool {
+        self.compactions.contains(timestamp)
     }
 
     pub(crate) fn is_committed(&self, timestamp: &str) -> bool {
@@ -2133,7 +2179,6 @@ async fn mdt_partition_latest_slices_fenced(
     mdt_timeline: Option<&crate::timeline::Timeline>,
     listed: Option<Vec<crate::storage::file_metadata::FileMetadata>>,
 ) -> Result<Vec<(String, Option<String>, Vec<String>)>> {
-    use std::str::FromStr;
     let dir = format!("{METADATA_BASE}/{partition}");
     let listed = match listed {
         Some(files) => files,
@@ -2142,16 +2187,29 @@ async fn mdt_partition_latest_slices_fenced(
             None => return Ok(Vec::new()),
         },
     };
+    let committed = match mdt_timeline {
+        Some(mdt_timeline) => CommittedInstants::from_timeline(mdt_timeline),
+        None => CommittedInstants::list(storage).await?,
+    };
+    latest_slices_of(partition, listed, &committed)
+}
+
+/// The latest slices of `partition` among its `listed` files, with only the base
+/// files that `committed` admits.
+fn latest_slices_of(
+    partition: &str,
+    listed: Vec<crate::storage::file_metadata::FileMetadata>,
+    committed: &CommittedInstants,
+) -> Result<PartitionSlices> {
+    use std::str::FromStr;
+
+    let dir = format!("{METADATA_BASE}/{partition}");
     // Admit only bases whose instant is committed on the MDT timeline: a crash
     // between writing a compaction HFile and completing its .commit must not
     // let the orphan base shadow the committed slice (and silently drop the
     // still-live pre-compaction logs). Log blocks are fenced separately by the
     // callers: on the read path with the plan's snapshot valid-instant set, on
     // the write path via valid_metadata_instants.
-    let committed = match mdt_timeline {
-        Some(mdt_timeline) => CommittedInstants::from_timeline(mdt_timeline),
-        None => CommittedInstants::list(storage).await?,
-    };
 
     // Two passes: log-to-slice association requires the base files to be in
     // place first, and storage listing order is not guaranteed.
@@ -2686,15 +2744,17 @@ pub(crate) async fn complete_metadata_commit(
 /// The zone is the table's `hoodie.table.timeline.timezone`, matching Java's
 /// HoodieInstantTimeGenerator: parsing a LOCAL-zone table's instants as UTC
 /// writes an offset instantTime into the index.
-pub(crate) fn instant_to_epoch_millis_in(instant: &str, timezone: &str) -> i64 {
+///
+/// An instant that does not parse in `timezone` is an error naming the instant;
+/// storing a fallback value would put a wrong instantTime in the index.
+pub(crate) fn instant_to_epoch_millis_in(instant: &str, timezone: &str) -> Result<i64> {
     Instant::parse_datetime(instant, timezone)
         .map(|dt| dt.timestamp_millis())
-        .unwrap_or_else(|_| {
-            debug_assert!(
-                instant.parse::<i64>().is_ok(),
-                "unparseable instant '{instant}'"
-            );
-            instant.parse::<i64>().unwrap_or(0)
+        .map_err(|error| {
+            crate::error::CoreError::Timeline(format!(
+                "Cannot convert timeline instant '{instant}' in timezone '{timezone}' to epoch \
+                 millis: {error}"
+            ))
         })
 }
 
@@ -2707,7 +2767,10 @@ pub(crate) fn timeline_timezone(hudi_configs: &crate::config::HudiConfigs) -> St
 }
 
 /// Epoch millis of `instant` in the zone the table mints instants in.
-pub(crate) fn instant_millis(hudi_configs: &crate::config::HudiConfigs, instant: &str) -> i64 {
+pub(crate) fn instant_millis(
+    hudi_configs: &crate::config::HudiConfigs,
+    instant: &str,
+) -> Result<i64> {
     instant_to_epoch_millis_in(instant, &timeline_timezone(hudi_configs))
 }
 
@@ -2866,8 +2929,20 @@ mod tests {
     fn test_record_index_instant_round_trips_in_each_zone() {
         let instant = "20260102030405678";
         for zone in ["UTC", "LOCAL"] {
-            let millis = instant_to_epoch_millis_in(instant, zone);
+            let millis = instant_to_epoch_millis_in(instant, zone).unwrap();
             assert_eq!(epoch_millis_to_instant_in(millis, zone), instant, "{zone}");
+        }
+    }
+
+    /// An instant that does not parse is rejected instead of stored as a
+    /// fallback epoch value.
+    #[test]
+    fn test_record_index_instant_unparseable_is_rejected() {
+        for instant in ["not-a-timestamp", "20261340000000000"] {
+            let error = instant_to_epoch_millis_in(instant, "UTC")
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(instant), "{error}");
         }
     }
 
@@ -3511,7 +3586,8 @@ mod tests {
                 record_key: record_key.to_string(),
                 partition_path: location.partition_path,
                 file_id: location.file_id,
-                instant_time_millis: instant_millis(&table.hudi_configs, &location.instant_time),
+                instant_time_millis: instant_millis(&table.hudi_configs, &location.instant_time)
+                    .unwrap(),
                 is_deleted: false,
             };
             let base = HFileWriter::write(
@@ -3953,5 +4029,43 @@ mod tests {
             .map(|tasks| tasks.into_iter().flatten().collect())
             .collect();
         assert_eq!(by_shard, expected);
+    }
+
+    /// A failed put of one empty base file is reported only once the others
+    /// have ended, so none lands after `create` has removed the partial table.
+    #[tokio::test]
+    async fn test_bootstrap_awaits_every_base_file_put_before_a_failure() {
+        use crate::storage::fault::{FaultyPutStore, PutFault};
+        use crate::storage::recording::{RequestKind, record_all_storage_requests};
+        // The failed put ends at once and the others only after the delay.
+        let recording = record_all_storage_requests(std::time::Duration::from_millis(10));
+        let dir = tempfile::tempdir().unwrap();
+        let url = url::Url::from_directory_path(dir.path()).unwrap();
+        let storage = Storage::new_with_base_url(url.clone()).unwrap();
+        let failing = record_index_file_id(0);
+        let faulty = FaultyPutStore::new_for_any_put(
+            storage.object_store.clone(),
+            PutFault::NotLanded,
+            move |path| path.as_ref().contains(&failing),
+        );
+        let storage = Storage::new_with_object_store(url, faulty, storage.hudi_configs.clone());
+
+        let result = bootstrap_empty_hfile_partition(
+            &storage,
+            &bootstrap_instant(0),
+            MetadataPartitionType::RecordIndex.partition_name(),
+            DEFAULT_RLI_NUM_FILE_GROUPS,
+            &record_index_file_id,
+            record_index_metadata_avro_schema_json().unwrap(),
+            DEFAULT_METADATA_HFILE_CODEC,
+            "UTC",
+        )
+        .await;
+
+        assert!(result.is_err());
+        assert_eq!(
+            recording.log.matching(RequestKind::Put, ".hfile").len(),
+            DEFAULT_RLI_NUM_FILE_GROUPS - 1
+        );
     }
 }

@@ -708,6 +708,131 @@ async fn open_missing_metadata_table_is_not_table_not_found() {
     );
 }
 
+/// A metadata table opened by mistake, whose commits record no schema, fails with an error
+/// naming the table to open instead. The original error is kept, also for a corrupt commit.
+#[tokio::test]
+async fn read_metadata_table_without_schema_names_the_data_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let mut table = Table::create(uri)
+        .with_table_name("t")
+        .with_record_key_fields(["id"])
+        .create()
+        .await
+        .unwrap();
+    let ids = std::sync::Arc::new(StringArray::from(vec!["a"]));
+    table
+        .append([RecordBatch::try_from_iter([("id", ids as _)]).unwrap()])
+        .await
+        .unwrap();
+
+    let data_url = table.base_url();
+    let data_url = data_url.as_str().trim_end_matches('/');
+    let hint = format!(
+        "; {data_url}/.hoodie/metadata is the metadata table of the table at {data_url}; \
+         open {data_url} to read the table"
+    );
+    let metadata_table = Table::new(&format!("{uri}/.hoodie/metadata"))
+        .await
+        .unwrap();
+    let options = ReadOptions::new();
+    for err in [
+        metadata_table.get_schema().await.unwrap_err(),
+        metadata_table.get_schema_in_avro_str().await.unwrap_err(),
+        metadata_table.get_file_slices(&options).await.unwrap_err(),
+        metadata_table.read(&options).await.unwrap_err(),
+    ] {
+        let err = err.to_string();
+        assert!(err.contains(&hint), "{err}");
+    }
+
+    let timeline_dir = dir.path().join(".hoodie/metadata/.hoodie/timeline");
+    let newest_commit = std::fs::read_dir(timeline_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "deltacommit"))
+        .max()
+        .unwrap();
+    std::fs::write(newest_commit, "garbage").unwrap();
+    let metadata_table = Table::new(&format!("{uri}/.hoodie/metadata"))
+        .await
+        .unwrap();
+    for err in [
+        metadata_table.get_schema().await.unwrap_err(),
+        metadata_table.get_schema_in_avro_str().await.unwrap_err(),
+    ] {
+        let err = err.to_string();
+        assert!(err.contains("Failed to create Avro reader"), "{err}");
+        assert!(err.contains(&hint), "{err}");
+    }
+}
+
+/// A metadata table opened as a table, here one written by Spark whose commits record a schema,
+/// refuses to be planned or read, with an error naming the data table and the metadata read on
+/// it. Without its partition field the read returned no rows; with it, the read failed on the
+/// HFile log blocks.
+#[tokio::test]
+async fn read_metadata_table_directly_names_the_data_table() -> Result<()> {
+    let data_path = SampleTable::V9TxnsNonpartMeta.path_to_mor_avro();
+    let data_table = Table::new(&data_path).await?;
+    let data_url = data_table.base_url();
+    let data_url = data_url.as_str().trim_end_matches('/');
+    let hint = format!(
+        "; {data_url}/.hoodie/metadata is the metadata table of the table at {data_url}; \
+         open {data_url} to read the table"
+    );
+    let metadata_path = format!("{data_path}/.hoodie/metadata");
+    let options = ReadOptions::new();
+    for table_options in [vec![], vec![("hoodie.table.partition.fields", "partition")]] {
+        let metadata_table = Table::new_with_options(&metadata_path, table_options.clone()).await?;
+        for (entry_point, result) in [
+            (
+                "get_file_slices",
+                metadata_table.get_file_slices(&options).await.map(|_| ()),
+            ),
+            (
+                "get_file_slices_stream",
+                metadata_table
+                    .get_file_slices_stream(&options)
+                    .await
+                    .map(|_| ()),
+            ),
+            ("read", metadata_table.read(&options).await.map(|_| ())),
+            (
+                "read_stream",
+                metadata_table.read_stream(&options).await.map(|_| ()),
+            ),
+            (
+                "create_file_group_reader_with_options",
+                metadata_table
+                    .create_file_group_reader_with_options(
+                        None,
+                        hudi_core::config::util::empty_options(),
+                    )
+                    .await
+                    .map(|_| ()),
+            ),
+        ] {
+            let Err(err) = result else {
+                panic!("{entry_point} with {table_options:?} must refuse a metadata table");
+            };
+            let message = err.to_string();
+            assert!(
+                matches!(err, CoreError::MetadataTable(_))
+                    && message.contains("read_metadata_table_partition_arrow")
+                    && message.contains(&hint),
+                "{entry_point} with {table_options:?}: {message}"
+            );
+        }
+    }
+
+    let files = data_table
+        .read_metadata_table_partition_arrow("files", &[])
+        .await?;
+    assert!(files.num_rows() > 0);
+    Ok(())
+}
+
 /// Test helper module for v6 tables (pre-1.0 spec)
 mod v6_tables {
     use super::*;
