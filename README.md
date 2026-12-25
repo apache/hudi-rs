@@ -66,7 +66,7 @@ bindings. It creates, writes, and reads Hudi tables from Rust and Python in a si
 | Table versions    | Read: 6, 8, 9 (Hudi 0.14 and later). Write: 8, 9 (Hudi 1.0 and later), plus a narrow append path on 6           |
 | Queries           | Snapshot, time travel, incremental, read-optimized (MOR), streaming snapshot reads, column filters with pruning |
 | Writes            | Create, append, upsert, update, delete (by predicate, key, or key columns), overwrite, dynamic partition overwrite |
-| Table services    | Merge-on-read compaction (experimental: on demand, inline, or in the background), rollback of failed writes, timeline archival |
+| Table services    | Merge-on-read compaction (experimental: on demand, inline, or in the background), rollback of failed writes, timeline archival, savepoints |
 | Metadata table    | File listings, column and partition stats, record-level index, kept up to date on every write and compacted as it grows (on by default) |
 | Base file formats | Parquet (read and write), Lance (read, `lance` feature), HFile (metadata table)                                 |
 | Variant columns   | Read, shredded or not, and append and upsert on version 9 tables; see the [reader spec](docs/reader-spec.md#variant-columns) and [writer spec](docs/writer-spec.md#variant-writes) |
@@ -725,6 +725,30 @@ mor.upsert([batch]).await?; // updates go to log files
 
 let result = mor.compact().await?;
 println!("{} {} {}", result.num_file_groups, result.num_log_files, result.num_writes);
+```
+
+### Savepoints
+
+A savepoint pins the file slices of one completed commit, written as Java Hudi writes it:
+Spark's cleaner keeps the pinned files (except in a partition that has since been dropped,
+whose directory it can delete), timeline archival stops at the savepointed commit,
+Spark's `CALL show_savepoints` lists it, and `CALL rollback_to_savepoint` restores the table
+to it. A savepoint holds archival at its commit until it is deleted, so the active timeline
+grows meanwhile, unless a Java writer sets `hoodie.archive.beyond.savepoint=true`, under which
+Spark refuses to restore. Savepoints are written on table versions 8 and 9. Read the
+[maintenance guide](https://github.com/apache/hudi-rs/blob/main/docs/python/maintenance.md#savepoints) before restoring to one.
+
+```python
+savepoint = table.create_savepoint(user="etl", comments="before backfill")  # latest commit
+table.savepoints()  # completed savepoints as of this handle's timeline, whichever engine made them
+table.delete_savepoint(savepoint.requested_time)
+```
+
+```rust
+use hudi::table::SavepointOptions;
+
+let savepoint = table.create_savepoint(SavepointOptions::default()).await?;
+table.delete_savepoint(&savepoint.requested_time).await?;
 ```
 
 ### Behavior Notes

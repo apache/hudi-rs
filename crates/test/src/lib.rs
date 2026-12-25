@@ -790,6 +790,10 @@ impl SampleTable {
         self.path(TableFormat::MorAvro)
     }
 
+    pub fn path_to_mor_avro_fresh(&self) -> String {
+        self.path_fresh(TableFormat::MorAvro)
+    }
+
     pub fn url(&self, format: TableFormat) -> Url {
         let path = self.path(format);
         Url::from_file_path(path).unwrap()

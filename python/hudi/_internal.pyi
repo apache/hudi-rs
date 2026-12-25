@@ -1311,6 +1311,98 @@ class HudiTable:
             List[str]: The pending instant times.
         """
         ...
+    def create_savepoint(
+        self,
+        instant_time: Optional[str] = None,
+        user: Optional[str] = None,
+        comments: Optional[str] = None,
+    ) -> "HudiSavepoint":
+        """
+        Savepoint a completed commit, so that Java's cleaner keeps its file slices,
+        timeline archival stops at it, and Spark can restore the table to it
+        (``CALL rollback_to_savepoint``). The savepoint is stored as Java stores it,
+        and Spark's ``CALL show_savepoints`` lists it.
+
+        Java's cleaner can still delete the savepointed files of a partition that has
+        since been dropped, because it deletes the whole directory.
+
+        Archival stops at the savepoint until it is deleted, so the active timeline
+        grows meanwhile. Java's ``hoodie.archive.beyond.savepoint=true`` lifts that
+        for Java writers, and Spark then refuses to restore to a savepoint.
+
+        A file that is already gone can go unnoticed if the commit that wrote it is
+        archived by now. When the metadata table lists the files, those of the latest
+        commit are not looked for on storage.
+
+        Parameters:
+            instant_time (Optional[str]): Requested time of the commit; the latest
+                completed commit when omitted.
+            user (Optional[str]): Who made the savepoint; empty when omitted.
+            comments (Optional[str]): Free text; empty when omitted.
+
+        Returns:
+            HudiSavepoint: The savepoint created.
+
+        Raises:
+            HudiCoreError: If the commit is pending, archived, unknown or already
+                savepointed; if the latest clean retains only later commits; if a file it
+                needs is found to be gone, or a clean is about to delete one; if a rollback
+                or restore that undoes it or an earlier commit, or a write requested before
+                it other than a compaction, is pending; if commits completed around it in
+                another order than they were requested in, or a completed merge-on-read
+                compaction was requested while it was being written; if the table has no
+                commit, is on a table version this writer does not write, is set up for
+                concurrent writers or with several base file formats, or has commits
+                archived after a still active one; or if the timeline keeps changing during
+                the call.
+        """
+        ...
+    def savepoints(self) -> List["HudiSavepoint"]:
+        """
+        The completed savepoints on the timeline this handle listed, oldest commit
+        first, whichever engine made them.
+
+        Returns:
+            List[HudiSavepoint]: Empty when the table has none.
+
+        Raises:
+            HudiCoreError: If a savepoint's metadata cannot be read.
+        """
+        ...
+    def delete_savepoint(self, instant_time: str) -> None:
+        """
+        Delete the savepoint of the commit requested at ``instant_time``.
+
+        Parameters:
+            instant_time (str): Requested time of the savepointed commit.
+
+        Raises:
+            HudiCoreError: If that commit has no savepoint, nor a leftover file of one from
+                a create or delete that crashed, or if the table is on a version this
+                writer does not write or is set up for concurrent writers.
+        """
+        ...
+
+@dataclass(init=False)
+class HudiSavepoint:
+    """
+    A completed savepoint, from :meth:`HudiTable.create_savepoint` or
+    :meth:`HudiTable.savepoints`.
+
+    Attributes:
+        requested_time (str): Requested time of the savepointed commit.
+        completion_time (Optional[str]): When the savepoint instant completed, or
+            ``None`` on table version 6, whose timeline records no completion times.
+        user (str): Who made the savepoint.
+        created_at_millis (int): Epoch milliseconds when it was made.
+        comments (str): Free text it was made with.
+    """
+
+    requested_time: str
+    completion_time: Optional[str]
+    user: str
+    created_at_millis: int
+    comments: str
 
 @dataclass(init=False)
 class HudiWriteResult:
