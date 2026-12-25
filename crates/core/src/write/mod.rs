@@ -947,11 +947,14 @@ pub(crate) fn archival_due(table: &crate::table::Table) -> bool {
 /// The MDT's own timeline is not archived: like Java, MDT archival is bounded
 /// by the latest MDT compaction (file slices need every instant since the
 /// last base file).
-pub(crate) async fn archive_before_write(table: &crate::table::Table) {
+///
+/// Returns whether archival was due, so a caller that keeps using the
+/// handle's listing knows it may be stale.
+pub(crate) async fn archive_before_write(table: &crate::table::Table) -> bool {
+    if !archival_due(table) {
+        return false;
+    }
     let archived = async {
-        if !archival_due(table) {
-            return Ok(());
-        }
         let (min_keep, max_keep) = archival::validated_keep_range(&table.hudi_configs)?;
         // Under the table lock, as a completion: archival publishes the
         // history manifest and removes active instant files, which another
@@ -973,6 +976,7 @@ pub(crate) async fn archive_before_write(table: &crate::table::Table) {
     if let Err(error) = archived.await {
         log::warn!("timeline archival failed: {error}");
     }
+    true
 }
 
 /// Inflight instant metadata: a `HoodieCommitMetadata` with the operation type

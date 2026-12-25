@@ -3265,7 +3265,13 @@ impl Table {
         options: &StartCommitOptions,
     ) -> Result<String> {
         self.validate_for_write(async { Ok(()) }).await?;
-        crate::write::archive_before_write(self).await;
+        // Refused before archival changes the table.
+        crate::write::transaction::ensure_start_input(self, operation, options)?;
+        if crate::write::archive_before_write(self).await {
+            // Archival removed active instant files this handle may list.
+            self.timeline.reload_completed_commits().await?;
+            self.clear_read_caches();
+        }
         crate::write::transaction::start_commit(self, operation, options).await
     }
 

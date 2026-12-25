@@ -170,6 +170,21 @@ fn ensure_indexes_from_base_files_only(table: &Table, commits: &str) -> Result<(
     }
 }
 
+/// Refuse what [`start_commit`] refuses for `operation` and `options`
+/// alone, before the caller changes the table.
+pub(crate) fn ensure_start_input(
+    table: &Table,
+    operation: WriteOperationType,
+    options: &StartCommitOptions,
+) -> Result<()> {
+    ensure_supported(table)?;
+    ensure_partition_paths(table, operation, &options.partition_paths)?;
+    if operation.commit_action_type(table.is_mor()) == Action::ReplaceCommit {
+        ensure_indexes_from_base_files_only(table, "replacecommits")?;
+    }
+    Ok(())
+}
+
 /// Java `BaseHoodieWriteClient#startCommit` without its eager rollback: the
 /// caller may keep earlier instants open and complete them later. A
 /// replacecommit's requested file names the operation, as the overwrite
@@ -193,11 +208,9 @@ pub(crate) async fn start_commit(
     operation: WriteOperationType,
     options: &StartCommitOptions,
 ) -> Result<String> {
-    ensure_supported(table)?;
-    ensure_partition_paths(table, operation, &options.partition_paths)?;
+    ensure_start_input(table, operation, options)?;
     let action = operation.commit_action_type(table.is_mor());
     let requested_bytes = if action == Action::ReplaceCommit {
-        ensure_indexes_from_base_files_only(table, "replacecommits")?;
         let mut requested = HoodieRequestedReplaceMetadata::for_operation(operation.as_ref());
         if !options.partition_paths.is_empty() {
             let paths = serde_json::to_string(&options.partition_paths)

@@ -4223,6 +4223,62 @@ async fn test_recommit_and_rollback_replacecommit() {
     }
 }
 
+/// A start refused for its input leaves the table as it was even when
+/// archival is due, and a start that archives leaves its handle reading the
+/// timeline archival left: its history matches a freshly opened handle's.
+#[tokio::test]
+async fn test_start_commit_with_archival_due() {
+    let dir = tempfile::tempdir().unwrap();
+    drop(create_table(dir.path(), false).await);
+    let keep = [
+        ("hoodie.keep.min.commits", "1"),
+        ("hoodie.keep.max.commits", "2"),
+    ];
+    let open = || Table::new_with_options(dir.path().to_str().unwrap(), keep);
+    let mut table = open().await.unwrap();
+    let mut committed = Vec::new();
+    for (i, row) in [("a", 1), ("b", 2), ("c", 3)].into_iter().enumerate() {
+        committed.push(commit_file(&mut table, "sf", &format!("group-{i}"), &[row]).await);
+    }
+    let files = || {
+        let mut names: Vec<String> = std::fs::read_dir(dir.path().join(".hoodie/timeline"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        names.sort();
+        names
+    };
+    let before = files();
+
+    let mut table = open().await.unwrap();
+    let options = StartCommitOptions::new().with_partition_paths(["city=sf"]);
+    let error = table
+        .start_commit_with_options(WriteOperationType::Insert, &options)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("partition paths are for"), "{error}");
+    assert_eq!(files(), before, "a refused start must not archive");
+
+    let mut table = open().await.unwrap();
+    table
+        .start_commit(WriteOperationType::Upsert)
+        .await
+        .unwrap();
+    for instant in &committed[..2] {
+        assert!(
+            completed_files(dir.path(), instant).is_empty(),
+            "the start archives {instant}"
+        );
+    }
+    assert_eq!(completed_files(dir.path(), &committed[2]).len(), 1);
+    fn history<T: std::fmt::Debug>(entries: Vec<T>) -> Vec<String> {
+        entries.into_iter().map(|e| format!("{e:?}")).collect()
+    }
+    let fresh = history(open().await.unwrap().get_history(None).await.unwrap());
+    assert_eq!(history(table.get_history(None).await.unwrap()), fresh);
+}
+
 /// Partition paths an operation does not take, a partition delete with
 /// none, and a malformed path are refused before anything is stored.
 #[tokio::test]
