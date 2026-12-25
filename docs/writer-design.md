@@ -543,6 +543,11 @@ The acceptance gate for interop lives in
   upserts on the new base files, and rs then compacts Spark's log files. A
   pending rs compaction plan is read through by both engines and rolled back
   by the next rs compaction.
+- **M — rs writes around a pending Spark clustering**: Spark schedules a
+  clustering on an rs-written COW/MOR table; rs updates and deletes into the
+  planned file group are refused, other writes and rs compaction go around
+  it, and after Spark runs the clustering both engines read every write rs
+  made.
 
 ## 8. Module map
 
