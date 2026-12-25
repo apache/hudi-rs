@@ -49,6 +49,7 @@ mod rewrite;
 mod variant;
 pub use variant::AppendOptions;
 pub(crate) mod rollback;
+pub(crate) mod savepoint;
 pub(crate) mod sizing;
 pub(crate) mod transaction;
 
@@ -71,6 +72,7 @@ pub(crate) use rewrite::{
     upsert_batches,
 };
 pub(crate) use rewrite::{ensure_parquet_base_file_format, ensure_writable_table_version};
+pub use savepoint::Savepoint;
 pub use transaction::{CommitOptions, StartCommitOptions};
 
 use std::collections::HashMap;

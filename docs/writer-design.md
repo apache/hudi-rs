@@ -528,6 +528,7 @@ The acceptance gate for interop lives in
   upserts on the new base files, and rs then compacts Spark's log files. A
   pending rs compaction plan is read through by both engines and rolled back
   by the next rs compaction.
+- **L — savepoints**: rs lists a Spark savepoint and stops archival at it.
 
 ## 8. Module map
 

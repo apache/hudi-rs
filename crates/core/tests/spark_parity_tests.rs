@@ -1532,6 +1532,98 @@ async fn parity_k_rs_compaction_spark_interop() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// Scenario L: savepoints across engines. L2: rs lists a Spark savepoint and
+// its archival stops at it.
+// ---------------------------------------------------------------------------
+
+fn spark_savepoint(env: &SparkEnv, path: &Path, op: &str, args: &[&str]) {
+    let path = path.to_string_lossy().to_string();
+    let mut all = vec!["--path", path.as_str(), "--op", op];
+    all.extend_from_slice(args);
+    run_spark(env, "spark_savepoint.py", &all);
+}
+
+fn timeline_names(path: &Path) -> Vec<String> {
+    std::fs::read_dir(path.join(".hoodie/timeline"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+        .collect()
+}
+
+fn is_active_commit(path: &Path, instant: &str) -> bool {
+    timeline_names(path).iter().any(|name| {
+        name.starts_with(&format!("{instant}_"))
+            && (name.ends_with(".commit") || name.ends_with(".deltacommit"))
+    })
+}
+
+#[tokio::test]
+#[ignore = "Spark parity: run via `make parity` (needs SPARK_HOME)"]
+async fn parity_l2_spark_savepoint_rs_honours() {
+    if !enabled() {
+        return;
+    }
+    let env = spark_env();
+    let dir = tempdir().unwrap();
+    let path = dir.path();
+    spark_write(
+        &env,
+        path,
+        "upsert",
+        "cow",
+        true,
+        &[row("a", Some("sf"), 1, 10)],
+    );
+    let instant = latest_completed_instant(path);
+    spark_savepoint(
+        &env,
+        path,
+        "create",
+        &[
+            "--instant",
+            instant.as_str(),
+            "--user",
+            "spark_user",
+            "--comments",
+            "tag=from_spark",
+        ],
+    );
+
+    let mut table = Table::new_with_options(
+        path.to_str().unwrap(),
+        [
+            ("hoodie.keep.min.commits", "2"),
+            ("hoodie.keep.max.commits", "3"),
+        ],
+    )
+    .await
+    .unwrap();
+    let listed = table.savepoints().await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].requested_time, instant);
+    assert_eq!(listed[0].user, "spark_user");
+    assert_eq!(listed[0].comments, "tag=from_spark");
+    assert!(listed[0].completion_time.is_some());
+
+    let mut expected = vec![row("a", Some("sf"), 1, 10)];
+    for i in 0..5 {
+        let key = format!("k{i}");
+        table
+            .append([batch(&[row(&key, Some("nyc"), 1, i)])])
+            .await
+            .unwrap();
+        expected.push(row(&key, Some("nyc"), 1, i));
+    }
+    expected.sort();
+    assert!(
+        is_active_commit(path, &instant),
+        "rs archival stopped at the spark savepoint"
+    );
+    assert_eq!(rs_read(path).await, expected);
+    assert_eq!(spark_read(&env, path), expected);
+}
+
 const MDT_COMPACT_EVERY: &str = "hoodie.metadata.compact.max.delta.commits";
 
 /// Completed compactions on the metadata table's timeline.
