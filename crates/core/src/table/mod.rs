@@ -74,7 +74,7 @@ use crate::table::builder::TableBuilder;
 use crate::table::file_pruner::FilePruner;
 use crate::table::fs_view::FileSystemView;
 use crate::table::partition::{PartitionPruner, is_table_partitioned, project_partition_schema};
-use crate::timeline::instant::Instant;
+use crate::timeline::instant::{Instant, instant_time_sort_key};
 use crate::timeline::util::format_timestamp;
 use crate::timeline::view::TimelineView;
 use crate::timeline::{EARLIEST_START_TIMESTAMP, Timeline};
@@ -2786,6 +2786,10 @@ impl Table {
         start: &str,
         end: &str,
     ) -> Result<()> {
+        // An empty window misses nothing, wherever it lies.
+        if instant_time_sort_key(start) >= instant_time_sort_key(end) {
+            return Ok(());
+        }
         let Some(boundary) = self.window_predates_active_timeline(start) else {
             return self
                 .refuse_window_an_archived_instant_completed_in(start, end)
@@ -2852,8 +2856,9 @@ impl Table {
     /// below it, or `None` when the window is wholly inside the active timeline.
     fn window_predates_active_timeline(&self, start: &str) -> Option<&str> {
         let boundary = self.timeline.earliest_active_instant.as_deref()?;
-        // Instant times are compared as strings, the way Hudi compares them.
-        (start < boundary).then_some(boundary)
+        // Instant times are compared as strings, the way Hudi compares them, with
+        // a seconds-only time read as its first millisecond, as the selector does.
+        (instant_time_sort_key(start) < instant_time_sort_key(boundary)).then_some(boundary)
     }
 
     /// Read records, dispatching on `options.query_type`.
@@ -4083,6 +4088,21 @@ mod tests {
             hudi_table.window_predates_active_timeline(&after).is_none(),
             "a window inside the active timeline must not be refused"
         );
+
+        // A seconds-only start names the boundary's first millisecond, as the
+        // selector reads it, so it is not before a boundary at that millisecond.
+        let mut at_a_whole_second = hudi_table.clone();
+        at_a_whole_second.timeline.earliest_active_instant = Some("20261225120000000".to_string());
+        assert!(
+            at_a_whole_second
+                .window_predates_active_timeline("20261225120000")
+                .is_none()
+        );
+        assert!(
+            at_a_whole_second
+                .window_predates_active_timeline("20261225115959")
+                .is_some()
+        );
         Ok(())
     }
 
@@ -4180,6 +4200,13 @@ mod tests {
         let table = Table::new(base_uri).await.unwrap();
         assert!(completed[0] >= boundary);
         assert_eq!(rows(table.read(&window).await.unwrap()), 2);
+        // An empty window misses nothing, even before the active timeline.
+        let long_before = before(&boundary, 10_000);
+        let empty = ReadOptions::new()
+            .with_query_type(QueryType::Incremental)
+            .with_start_timestamp(&long_before)
+            .with_end_timestamp(&long_before);
+        assert_eq!(rows(table.read(&empty).await.unwrap()), 0);
 
         let data_write = before(&boundary, 1);
         let mut with_data_write = table_services;

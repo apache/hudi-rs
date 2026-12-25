@@ -43,7 +43,7 @@ use crate::schema::resolver::{
 use crate::statistics::estimator::FileStatsEstimator;
 use crate::storage::Storage;
 use crate::timeline::builder::TimelineBuilder;
-use crate::timeline::instant::{Action, State};
+use crate::timeline::instant::{Action, State, instant_time_sort_key};
 use crate::timeline::loader::{PrelistedTimeline, TimelineLoader};
 use crate::timeline::log_placement::{LogPlacementCache, LogPlacementReader};
 use crate::timeline::selector::TimelineSelector;
@@ -361,9 +361,12 @@ impl Timeline {
         let Some(boundary) = self.earliest_active_instant.as_deref() else {
             return Ok(None);
         };
+        // A seconds-only time is read as its first millisecond, as the selector
+        // reads it.
+        let (after, up_to) = (instant_time_sort_key(after), instant_time_sort_key(up_to));
         if !self.is_layout_two()
             || after >= up_to
-            || lsm_tree::archive_lookup_start(after).as_str() >= boundary
+            || lsm_tree::archive_lookup_start(&after).as_str() >= boundary
         {
             return Ok(None);
         }
@@ -384,7 +387,9 @@ impl Timeline {
             .await?;
         Ok(past_boundary
             .iter()
-            .filter(|(_, completion)| completion.as_str() > after && completion.as_str() <= up_to)
+            .filter(|(_, completion)| {
+                completion.as_str() > after.as_ref() && completion.as_str() <= up_to.as_ref()
+            })
             .max_by(|a, b| a.1.cmp(&b.1))
             .cloned())
     }

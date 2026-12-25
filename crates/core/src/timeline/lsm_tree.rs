@@ -262,7 +262,7 @@ pub(crate) async fn archived_instants_completed_after(
             .files
             .iter()
             .filter(|entry| {
-                file_range(entry).is_some_and(|(file_min, file_max)| {
+                lookup_range(entry).is_some_and(|(file_min, file_max)| {
                     file_max >= earliest.as_str() && file_min < boundary
                 })
             })
@@ -305,6 +305,21 @@ pub(crate) async fn archived_instants_completed_after(
         Ok(kept)
     })
     .await
+}
+
+/// The instant range of a history file that a lookup for archived instants
+/// trusts: [`file_range`], except that a name with its newer instant first, as
+/// an upgrade from table version 6 can write (Java names a file by its batch's
+/// first and last rows), bounds nothing, so the file is read for every lookup.
+/// An ordered name can still miss some instants, when the upgrade copied
+/// unsorted rows or Java compacted such files, which this cannot tell.
+fn lookup_range(entry: &LsmFileEntry) -> Option<(&str, &str)> {
+    let (first, second) = file_range(entry)?;
+    Some(if first <= second {
+        (first, second)
+    } else {
+        ("", "~")
+    })
 }
 
 /// Whether an archived instant with this completed `action` can add rows to an
@@ -404,20 +419,10 @@ pub(crate) async fn archived_completion_times(
     completion_times_in_files(storage, history_dir, &files).await
 }
 
-/// The `{min}_{max}` instant range a history file's name gives. Java names a
-/// file by its batch's first and last rows, and an upgrade from table
-/// version 6 can name one newer instant first, a range that need not bound
-/// its instants: such a name gives the widest range, so every lookup reads
-/// that file. An ordered name can still miss some instants, when the upgrade
-/// copied unsorted rows or Java compacted such files, which this cannot tell.
+/// The `{min}_{max}` instant range a history file's name gives.
 fn file_range(entry: &LsmFileEntry) -> Option<(&str, &str)> {
     let mut range = entry.file_name.splitn(3, '_');
-    let (first, second) = (range.next()?, range.next()?);
-    Some(if first <= second {
-        (first, second)
-    } else {
-        ("", "~")
-    })
+    Some((range.next()?, range.next()?))
 }
 
 async fn completion_times_in_files(
@@ -849,6 +854,10 @@ pub(crate) mod tests {
             ("20260101000000700", completion, "rollback", None),
             ("20260101000000800", completion, "savepoint", None),
             ("20260101000000900", completion, "a_future_action", None),
+            ("20260101000000910", completion, "restore", None),
+            ("20260101000000920", completion, "indexing", None),
+            ("20260101000000930", completion, "compaction", None),
+            ("20260101000000940", completion, "logcompaction", None),
             // Outside: completed before the boundary, requested at it.
             (
                 "20260101000000950",
@@ -892,9 +901,58 @@ pub(crate) mod tests {
                 "20260101000000900",
             ],
             "data writes, a replacecommit and an unknown action count, from a file of any \
-             name; compactions (a commit or deltacommit with a plan), cleans, rollbacks and \
-             savepoints do not"
+             name; compactions (a commit or deltacommit with a plan), cleans, rollbacks, \
+             savepoints, restores and indexing do not"
         );
+    }
+
+    /// What this reader cannot interpret counts the instant, so the read is
+    /// refused rather than missing it: a history without an `action` column,
+    /// and a plan stored as something other than binary.
+    #[tokio::test]
+    async fn test_archived_instants_completed_after_counts_what_it_cannot_read() {
+        let write = |columns: Vec<(&str, ArrayRef)>| {
+            let batch = RecordBatch::try_from_iter(columns).unwrap();
+            let mut parquet = Vec::new();
+            let mut writer =
+                parquet::arrow::ArrowWriter::try_new(&mut parquet, batch.schema(), None).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+            parquet
+        };
+        let strings = |values: &[&str]| Arc::new(StringArray::from(values.to_vec())) as ArrayRef;
+        let completion = "20260101000002000";
+        let no_action = write(vec![
+            ("instantTime", strings(&["20260101000000100"])),
+            ("completionTime", strings(&[completion])),
+        ]);
+        let text_plan = write(vec![
+            ("instantTime", strings(&["20260101000000200"])),
+            ("completionTime", strings(&[completion])),
+            ("action", strings(&["commit"])),
+            ("plan", strings(&["a plan"])),
+        ]);
+        let (first, second) = (
+            "20260101000000100_20260101000000100_0.parquet",
+            "20260101000000200_20260101000000200_0.parquet",
+        );
+        let dir = tempfile::tempdir().unwrap();
+        publish(
+            dir.path(),
+            1,
+            &[(first, no_action), (second, text_plan)],
+            &[first, second],
+        );
+        let storage = storage_over(dir.path(), Arc::new(LocalFileSystem::new()));
+        let mut kept: Vec<String> =
+            archived_instants_completed_after(&storage, HISTORY, "20260101000001000")
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|(requested, _)| requested)
+                .collect();
+        kept.sort();
+        assert_eq!(kept, ["20260101000000100", "20260101000000200"]);
     }
 
     /// Completion times come from the files whose range holds an instant
