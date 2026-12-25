@@ -349,10 +349,10 @@ impl MetadataTableV2Reader {
 /// The metadata record schema this crate writes, as the Arrow schema a base
 /// file written with it decodes to.
 ///
-/// Every slice is read at this schema, so a base file another release wrote
-/// (Hudi 1.0.x's schema has no `valueType`) is evolved to it before it merges
-/// with the log blocks this crate appends, as Java resolves each file to the
-/// reader's `HoodieMetadataRecord` schema.
+/// Every slice is read at this schema, so a base file or log block another
+/// release wrote (Hudi 1.0.x's schema has no `valueType`) is evolved to it
+/// before the two merge, as Java resolves each file to the reader's
+/// `HoodieMetadataRecord` schema.
 fn metadata_record_schema() -> Result<SchemaRef> {
     static SCHEMA: OnceLock<std::result::Result<SchemaRef, String>> = OnceLock::new();
     SCHEMA

@@ -449,14 +449,15 @@ A touched record merges with `HoodieMetadataPayload` semantics; for
 decodes nothing. A key whose last record is a delete-block tombstone is
 dropped. A merged stats record decoded from a millisecond value type is
 written back with that type, as Java's merge keeps the newer record's. A
-record written with another schema (Hudi 1.0.x's has no `valueType`) is
+record written with the schema of Hudi 1.0.0 to 1.0.2 (no `valueType`) is
 decoded with that schema and encoded under the output schema: stats records
 through their typed decoder, since generic Avro resolution would retype stats
 bounds whose union branches share a shape, and `record_index` records with
-each union branch as written. Each
-slice is compacted in memory, two slices at a time. A crashed metadata
-compaction is rolled back (its base files and fencing files deleted) before
-the next one runs.
+each union branch as written. Any other schema is refused: base files are
+checked from their file info before the compaction is planned, and log blocks
+before anything in the slice merges. Each slice is compacted in memory, two
+slices at a time. A crashed metadata compaction is rolled back (its base files
+and fencing files deleted) before the next one runs.
 
 ## 6. Query semantics (writer-relevant)
 
