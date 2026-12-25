@@ -5467,7 +5467,7 @@ async fn test_staged_instant_survives_another_writer() {
 #[tokio::test(start_paused = true)]
 async fn test_commit_heartbeat_expired_under_lock_refused() {
     let short = [
-        ("hoodie.client.heartbeat.interval_in_ms", "1000"),
+        ("hoodie.client.heartbeat.interval_in_ms", "60000"),
         ("hoodie.client.heartbeat.tolerable.misses", "2"),
     ];
     let dir = tempfile::tempdir().unwrap();
@@ -5493,7 +5493,7 @@ async fn test_commit_heartbeat_expired_under_lock_refused() {
         table.file_system_view.storage.object_store.clone(),
         completed_metadata,
         Box::pin(async {
-            tokio::time::advance(std::time::Duration::from_secs(3)).await;
+            tokio::time::advance(std::time::Duration::from_secs(180)).await;
         }),
     );
     set_store(&mut table, store.clone());

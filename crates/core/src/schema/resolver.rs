@@ -43,7 +43,7 @@ pub async fn resolve_data_schema(table: &Table) -> Result<Schema> {
     match table.get_timeline().get_latest_schema().await {
         Ok(schema) => Ok(schema),
         Err(CoreError::TimelineNoCommit) => resolve_data_schema_from_create_schema(table),
-        Err(e) => Err(e),
+        Err(e) => Err(name_metadata_table(table, e)),
     }
 }
 
@@ -67,7 +67,7 @@ pub async fn resolve_avro_schema(table: &Table) -> Result<String> {
     match table.get_timeline().get_latest_avro_schema().await {
         Ok(schema) => Ok(schema),
         Err(CoreError::TimelineNoCommit) => resolve_avro_schema_from_create_schema(table),
-        Err(e) => Err(e),
+        Err(e) => Err(name_metadata_table(table, e)),
     }
 }
 
@@ -75,6 +75,21 @@ pub async fn resolve_avro_schema(table: &Table) -> Result<String> {
 pub async fn resolve_avro_schema_with_meta_fields(table: &Table) -> Result<String> {
     let avro_schema_str = resolve_avro_schema(table).await?;
     prepend_meta_fields_to_avro_schema_str(&avro_schema_str)
+}
+
+/// Adds the data table to open to the error for a schema that cannot be resolved, when `table` is
+/// a metadata table. Other errors are returned as they are.
+fn name_metadata_table(table: &Table, err: CoreError) -> CoreError {
+    if !matches!(
+        err,
+        CoreError::SchemaNotFound(_) | CoreError::CommitMetadata(_)
+    ) {
+        return err;
+    }
+    match table.data_table_hint() {
+        Some(hint) => CoreError::MetadataTable(format!("{err}; {hint}")),
+        None => err,
+    }
 }
 
 fn resolve_data_schema_from_create_schema(table: &Table) -> Result<Schema> {

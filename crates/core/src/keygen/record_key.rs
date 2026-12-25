@@ -243,7 +243,8 @@ pub(crate) fn record_keys_for_batch(
     )?))
 }
 
-fn configured_record_key_column(
+/// [`record_keys_for_batch`] as a string column.
+pub(crate) fn configured_record_key_column(
     hudi_configs: &HudiConfigs,
     batch: &RecordBatch,
 ) -> Result<StringArray> {

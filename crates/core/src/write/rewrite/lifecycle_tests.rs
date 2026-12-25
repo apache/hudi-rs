@@ -2116,7 +2116,7 @@ async fn test_single_writer_rolled_back_write_does_not_complete() {
 
 /// With one tolerable miss the expiry is a single interval, so the heartbeat
 /// is stored twice per interval: a write that outlasts the interval, with
-/// refreshes that run up to 300 ms late, still commits. Tokio's clock is
+/// refreshes that run up to 18 s late, still commits. Tokio's clock is
 /// paused, so time moves only when the test moves it.
 #[tokio::test(start_paused = true)]
 async fn test_single_writer_heartbeat_with_one_tolerable_miss_outlasts_its_interval() {
@@ -2124,7 +2124,7 @@ async fn test_single_writer_heartbeat_with_one_tolerable_miss_outlasts_its_inter
     let dir = tempfile::tempdir().unwrap();
     seeded_table(dir.path(), TableTypeValue::CopyOnWrite).await;
     let options = [
-        ("hoodie.client.heartbeat.interval_in_ms", "1000"),
+        ("hoodie.client.heartbeat.interval_in_ms", "60000"),
         ("hoodie.client.heartbeat.tolerable.misses", "1"),
     ];
     let mut table = Table::new_with_options(dir.path().to_str().unwrap(), options)
@@ -2135,10 +2135,10 @@ async fn test_single_writer_heartbeat_with_one_tolerable_miss_outlasts_its_inter
             inner,
             |path| path.as_ref().contains("/.hoodie/.temp/") && !path.as_ref().contains("metadata"),
             Box::pin(async {
-                // 1.5 s of writing in 300 ms steps; each refresh due in a
+                // 90 s of writing in 18 s steps; each refresh due in a
                 // step runs, late, at its end.
                 for _ in 0..5 {
-                    tokio::time::advance(std::time::Duration::from_millis(300)).await;
+                    tokio::time::advance(std::time::Duration::from_secs(18)).await;
                     tokio::time::sleep(std::time::Duration::from_millis(1)).await;
                 }
             }),

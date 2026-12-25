@@ -36,8 +36,10 @@ use crate::file_group::base_file::reader::{
 };
 use crate::file_group::file_slice::FileSlice;
 use crate::file_group::incremental::{exact_instant_range, set_instants};
-use crate::file_group::log_file::reader::LogFileReader;
+use crate::file_group::log_file::reader::{LogFileReader, error_at};
 use crate::file_group::log_file::scanner::{LogFileScanner, ScanResult};
+use crate::file_group::log_file::summary::LogBlockSummary;
+use crate::file_group::reader_v2::delete_context::DeleteContext;
 use crate::file_group::reader_v2::metadata_merger::resolve_custom_merger;
 use crate::file_group::reader_v2::reader_context::{
     CONFIG_MERGE_TYPE, CompletionGateInputs, skips_merge,
@@ -243,6 +245,11 @@ impl FileGroupReader {
         hudi_configs: Arc<HudiConfigs>,
         storage: Arc<Storage>,
     ) -> Result<Self> {
+        crate::storage::reader::stream_window_size(&hudi_configs)?;
+        // Checked here rather than when the table is opened, so a table that
+        // stores half a custom delete marker can still be inspected; Java also
+        // fails only once rows are read or written.
+        DeleteContext::get_custom_delete_marker(hudi_configs.raw_options())?;
         let format = BaseFileFormatValue::resolve_from_configs(&hudi_configs, None)?;
         let base_file_reader = Self::create_optional_base_file_reader(&storage, &format)?;
 
@@ -1153,10 +1160,9 @@ impl FileGroupReader {
     /// [`Self::read_file_slice_from_paths_stream`], so the rows come back in
     /// the order that read emits them.
     ///
-    /// An empty `base_file_path` merges the log files alone. With file group
-    /// reader version 2 (the default), a reader without the table's schema
-    /// takes it from the newest log block. Not every read checks that the commit of
-    /// each log block completed. From table version 8, passing a file slice's
+    /// An empty `base_file_path` merges the log files alone. A reader without
+    /// the table's schema then takes it from the newest log block. Not every
+    /// read checks that the commit of each log block completed. From table version 8, passing a file slice's
     /// log files leaves out those of a commit that never completed. Below
     /// version 8 the check is per block and needs the timeline, so it also
     /// needs a reader from the table, and a read that file group reader version 2
@@ -1224,12 +1230,21 @@ impl FileGroupReader {
             // either file group reader, so the version above does not reach it.
             self.read_base_file_eager(base_file_path).await?
         } else {
+            // A slice with no base file has no footer to take the columns from.
+            let log_only_schema = if base_file_path.is_empty() {
+                Some(
+                    self.resolved_data_schema(base_file_path, &log_file_paths)
+                        .await?,
+                )
+            } else {
+                None
+            };
             let instant_range = self.create_instant_range_for_log_file_scan()?;
             let scan_result = LogFileScanner::new(self.hudi_configs.clone(), self.storage.clone())
                 .scan(log_file_paths, &instant_range)
                 .await?;
 
-            let log_batches = match scan_result {
+            let mut log_batches = match scan_result {
                 ScanResult::RecordBatches(batches) => batches,
                 ScanResult::Empty => RecordBatches::new(),
                 ScanResult::HFileRecords(_) => {
@@ -1239,7 +1254,17 @@ impl FileGroupReader {
                 }
             };
 
-            let base_batch = self.read_base_file_eager(base_file_path).await?;
+            let base_batch = match log_only_schema {
+                Some(schema) => {
+                    for batch in &mut log_batches.data_batches {
+                        *batch = crate::schema::batch_evolution::project_batch_to_schema(
+                            batch, &schema,
+                        )?;
+                    }
+                    RecordBatch::new_empty(schema)
+                }
+                None => self.read_base_file_eager(base_file_path).await?,
+            };
             let schema = base_batch.schema();
             let num_data_batches = log_batches.num_data_batches() + 1;
             let num_delete_batches = log_batches.num_delete_batches();
@@ -1796,6 +1821,44 @@ impl FileGroupReader {
         Ok(Box::pin(stream))
     }
 
+    /// Describe the blocks of one log file, without decoding its data records.
+    ///
+    /// `log_file_path` is relative to the table's base path. Every block is
+    /// returned, in file order, including corrupt blocks, rollback blocks, and
+    /// blocks written by a commit that did not complete.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the file cannot be read, or when a block that is not corrupt
+    /// has a header or content that cannot be parsed.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// # async fn example() -> hudi_core::error::Result<()> {
+    /// use hudi_core::file_group::reader::FileGroupReader;
+    ///
+    /// let options: [(&str, &str); 0] = [];
+    /// let reader = FileGroupReader::new_with_options("/tmp/trips", options).await?;
+    /// let path = "city=chennai/.f1-0_20250101000000000.log.1_0-1-1";
+    /// for block in reader.read_log_blocks(path).await? {
+    ///     println!("{:?} at {}: {:?}", block.block_type, block.offset, block.record_count);
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn read_log_blocks(&self, log_file_path: &str) -> Result<Vec<LogBlockSummary>> {
+        LogFileReader::new_streaming(
+            self.hudi_configs.clone(),
+            self.storage.clone(),
+            log_file_path,
+        )
+        .await?
+        .read_block_summaries()
+        .await
+        .map_err(|e| error_at(log_file_path, e))
+    }
+
     // =========================================================================
     // Metadata table
     //
@@ -1960,6 +2023,69 @@ mod tests {
     use std::str::FromStr;
     use std::sync::Arc;
     use url::Url;
+
+    /// The directory and file name of a log file that holds one block.
+    fn log_file_fixture(name: &str) -> (PathBuf, String) {
+        let crate_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let dir = crate_dir.join("tests/data/log_files").join(name);
+        let dir = canonicalize(dir).unwrap();
+        let file = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .find(|file| file.contains(".log.") && !file.ends_with(".crc"))
+            .unwrap();
+        (dir, file)
+    }
+
+    fn log_file_bytes(name: &str) -> Vec<u8> {
+        let (dir, file) = log_file_fixture(name);
+        std::fs::read(dir.join(file)).unwrap()
+    }
+
+    fn reader_at(dir: &std::path::Path) -> FileGroupReader {
+        FileGroupReader::new_with_resolved_options(
+            Url::from_directory_path(dir).unwrap().as_str(),
+            [
+                (HudiTableConfig::TableName.as_ref(), "t"),
+                (HudiTableConfig::TableType.as_ref(), "MERGE_ON_READ"),
+                (HudiTableConfig::TableVersion.as_ref(), "8"),
+                (HudiTableConfig::TimelineLayoutVersion.as_ref(), "2"),
+            ],
+            empty_options(),
+        )
+        .unwrap()
+    }
+
+    /// A block whose records cannot be counted is an error that says where it is.
+    #[tokio::test]
+    async fn test_read_log_blocks_reports_a_block_it_cannot_count() {
+        let good = log_file_bytes("valid_log_avro_data");
+        // Avro content in a block marked as HFile has no HFile trailer to read.
+        let mut uncountable = good.clone();
+        uncountable[18..22].copy_from_slice(&4u32.to_be_bytes());
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = [good.clone(), uncountable].concat();
+        std::fs::write(dir.path().join("bad.log"), bytes).unwrap();
+
+        let err = reader_at(dir.path())
+            .read_log_blocks("bad.log")
+            .await
+            .unwrap_err();
+        let place = format!("bad.log: block at offset {}: ", good.len());
+        assert!(err.to_string().contains(&place), "got: {err}");
+    }
+
+    /// A data block marked as a command block is not passed over.
+    #[tokio::test]
+    async fn test_a_command_block_with_content_is_an_error() {
+        let mut bytes = log_file_bytes("valid_log_avro_data");
+        bytes[18..22].copy_from_slice(&0u32.to_be_bytes());
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("bad.log"), bytes).unwrap();
+        let reader = reader_at(dir.path());
+        let err = reader.read_log_blocks("bad.log").await.unwrap_err();
+        assert!(err.to_string().contains("Command block has"), "got: {err}");
+    }
 
     /// A filtered slice read reaches the parquet reader: with two rows per
     /// row group, a key filter fetches one row group of the file.
@@ -2494,6 +2620,37 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, CoreError::Unsupported(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn test_constructors_refuse_half_a_custom_delete_marker() {
+        use crate::config::error::ConfigError;
+
+        let base_uri = get_base_uri_with_valid_props_minimum();
+        let half = [("hoodie.payload.delete.field", "op")];
+        let assert_refused = |err: CoreError| {
+            assert!(
+                matches!(&err, CoreError::Config(ConfigError::InvalidValue(msg))
+                    if msg.contains("hoodie.payload.delete.field=op is set without")),
+                "{err:?}"
+            );
+        };
+
+        let mut props = table_properties_of(&base_uri);
+        props.extend(half.map(|(k, v)| (k.to_string(), v.to_string())));
+        assert_refused(
+            FileGroupReader::new_with_resolved_options(
+                &get_non_existent_base_uri(),
+                props,
+                empty_options(),
+            )
+            .unwrap_err(),
+        );
+        assert_refused(
+            FileGroupReader::new_with_options(&base_uri, half)
+                .await
+                .unwrap_err(),
+        );
     }
 
     /// A reader built from shipped properties reads an evolved table the way a
@@ -4445,6 +4602,33 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn test_new_with_overrides_invalid_dfs_buffer_max_size_returns_config_error() {
+        use crate::config::error::ConfigError;
+        use crate::storage::reader::CONFIG_DFS_BUFFER_MAX_SIZE;
+
+        let dir = tempfile::tempdir().unwrap();
+        let base_url = url::Url::from_directory_path(dir.path()).unwrap();
+        let base_configs = Arc::new(HudiConfigs::new([(
+            HudiTableConfig::BasePath.as_ref(),
+            base_url.as_str(),
+        )]));
+        let extra_hudi_opts =
+            HashMap::from([(CONFIG_DFS_BUFFER_MAX_SIZE.to_string(), "abc".to_string())]);
+
+        let err = FileGroupReader::new_with_overrides(
+            None,
+            base_configs,
+            extra_hudi_opts,
+            HashMap::new(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, CoreError::Config(ConfigError::InvalidValue(_))),
+            "expected CoreError::Config(InvalidValue), got: {err:?}"
+        );
     }
 }
 

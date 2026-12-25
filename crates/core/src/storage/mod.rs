@@ -563,12 +563,14 @@ impl Storage {
     /// Only the object metadata is fetched here; no file bytes are read until
     /// the caller reads.
     pub async fn get_streaming_storage_reader(&self, relative_path: &str) -> Result<StorageReader> {
+        let window_size =
+            crate::storage::reader::stream_window_size(&self.hudi_configs).map_err(|e| {
+                StorageError::ReaderError(std::io::Error::new(std::io::ErrorKind::InvalidInput, e))
+            })?;
         let obj_url = join_url_segments(&self.base_url, &[relative_path])?;
         let obj_path = ObjPath::from_url_path(obj_url.path())?;
         let obj_store = self.object_store.clone();
         let obj_meta = obj_store.head(&obj_path).await?;
-        let window_size = crate::storage::reader::stream_window_size(&self.hudi_configs)
-            .map_err(StorageError::ReaderError)?;
         Ok(
             StorageReader::new_streaming(obj_store, obj_meta, window_size)
                 .with_split_reads(self.splits_large_reads()),
@@ -592,8 +594,10 @@ impl Storage {
         let obj_url = join_url_segments(&self.base_url, &[relative_path])?;
         let obj_path = ObjPath::from_url_path(obj_url.path())?;
         let obj_store = self.object_store.clone();
-        let window_size = crate::storage::reader::stream_window_size(&self.hudi_configs)
-            .map_err(StorageError::ReaderError)?;
+        let window_size =
+            crate::storage::reader::stream_window_size(&self.hudi_configs).map_err(|e| {
+                StorageError::ReaderError(std::io::Error::new(std::io::ErrorKind::InvalidInput, e))
+            })?;
         let first = object_store::GetOptions {
             range: Some(object_store::GetRange::Bounded(0..window_size)),
             ..Default::default()
