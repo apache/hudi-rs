@@ -34,15 +34,24 @@ the same time is not supported. On a table of version 8 or later:
 
 Run the writes of one table from one process, one after another.
 
-The one-writer rule covers compaction too, whether you call `compact()` or a write starts it, but
-the checks above do not. Do not let a compaction overlap with another process that writes to or
-compacts the same table, because nothing detects the overlap. An upsert that completes while the
-compaction is being planned can be lost, although both calls report success. Of two overlapping
-compactions, the later one can delete files the earlier one then commits, and reads of the table can
-fail. If a scheduled job can run longer than its interval, make the next run wait for it to finish.
+## Compaction beside writes
 
-[Background compaction](maintenance.md#compact-automatically) may run beside later writes made, one
-at a time, through the handle that started it.
+Compaction can run beside writes. Within one process,
+[background compaction](maintenance.md#compact-automatically) runs while the handle that started it
+keeps writing, one write at a time.
+
+Compacting from a different process than the one that writes is not supported yet:
+
+- A write that completes while the other process plans the compaction can be missing from the plan.
+  Its rows then disappear from reads, although both calls report success. The metadata table, which
+  both processes compact as they commit, has the same gap.
+- When two processes compact one table at once, the later one can delete files that the earlier one
+  then commits, and reads of the table can fail.
+
+To compact from a separate job, run it when no other process writes to or compacts the table. If the
+job can run longer than its interval, make the next run wait for it to finish.
+
+## Several handles or tables
 
 Within one process, writes through any number of `HudiTable` handles of the same table are
 serialized for their short commit steps only; that does not make concurrent writes safe
