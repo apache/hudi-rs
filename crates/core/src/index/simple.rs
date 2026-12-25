@@ -69,9 +69,7 @@ impl SimpleIndex {
         if slices.is_empty() {
             return Ok(by_record_key);
         }
-        let reader = table
-            .create_file_group_reader_with_options(None, std::iter::empty::<(&str, &str)>())
-            .await?;
+        let reader = table.create_file_group_reader_for_write().await?;
         for slice in slices {
             let batch = reader.read_file_slice(&slice, &ReadOptions::new()).await?;
             // Java `HoodieKeyLocationFetchHandle` tags a key with its base
