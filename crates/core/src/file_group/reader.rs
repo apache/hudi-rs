@@ -1856,13 +1856,16 @@ impl FileGroupReader {
     /// # }
     /// ```
     pub async fn read_log_blocks(&self, log_file_path: &str) -> Result<Vec<LogBlockSummary>> {
-        LogFileReader::new_streaming(
-            self.hudi_configs.clone(),
-            self.storage.clone(),
-            log_file_path,
-        )
-        .await?
-        .read_block_summaries()
+        boxed(async {
+            LogFileReader::new_streaming(
+                self.hudi_configs.clone(),
+                self.storage.clone(),
+                log_file_path,
+            )
+            .await?
+            .read_block_summaries()
+            .await
+        })
         .await
         .map_err(|e| error_at(log_file_path, e))
     }

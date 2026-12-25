@@ -156,6 +156,7 @@ fn read_futures_are_send(table: &Table, reader: &FileGroupReader, slice: &FileSl
     assert_send(table.compute_table_stats(Some(&options)));
     assert_send(table.base_file_column_stats(&[]));
     assert_send(reader.read_file_slice(slice, &options));
+    assert_send(reader.read_log_blocks("a"));
     assert_send(reader.read_file_slice_from_paths("a", ["b"], &options));
     assert_send(reader.read_file_slice_stream(slice, &options));
     assert_send(reader.read_file_slice_from_paths_stream("a", ["b"], &options));
