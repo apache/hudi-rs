@@ -1036,3 +1036,55 @@ async fn test_partitioned_copy_on_write_upsert_requests() {
     );
     assert_eq!(serial_round_trips(&requests), 18, "{report}");
 }
+
+/// A write reads each pending clustering plan once, on top of what it reads
+/// with none pending. The same upsert of an unplanned file group runs on a
+/// table Spark scheduled a clustering on, with and without its plan.
+#[tokio::test]
+async fn test_pending_clustering_plan_requests() {
+    for mor in [false, true] {
+        let mut profiles = Vec::new();
+        for planned in [false, true] {
+            let ((), requests) = requests_on(
+                async |_| {
+                    let path = hudi_test::pending_clustering_table_fresh(mor);
+                    if !planned {
+                        let timeline = path.join(".hoodie/timeline");
+                        for entry in std::fs::read_dir(&timeline).unwrap() {
+                            let entry = entry.unwrap();
+                            if entry.file_name().to_string_lossy().contains(".clustering.") {
+                                std::fs::remove_file(entry.path()).unwrap();
+                            }
+                        }
+                    }
+                    Table::new(path.to_str().unwrap()).await.unwrap()
+                },
+                async |table| {
+                    let schema = Arc::new(Schema::new(vec![
+                        Field::new("id", DataType::Utf8, true),
+                        Field::new("ts", DataType::Int64, true),
+                        Field::new("v", DataType::Int64, true),
+                        Field::new("p", DataType::Utf8, true),
+                    ]));
+                    let batch = RecordBatch::try_new(
+                        schema,
+                        vec![
+                            Arc::new(StringArray::from(vec!["c"])),
+                            Arc::new(Int64Array::from(vec![3])),
+                            Arc::new(Int64Array::from(vec![30])),
+                            Arc::new(StringArray::from(vec!["p2"])),
+                        ],
+                    )
+                    .unwrap();
+                    assert_eq!(table.upsert([batch]).await.unwrap().num_updates, 1);
+                },
+            )
+            .await;
+            profiles.push((report("upsert", &requests), profile(&requests)));
+        }
+        let (without, with) = (&profiles[0], &profiles[1]);
+        let mut expected = without.1.clone();
+        *expected.entry("GET timeline".to_string()).or_default() += 1;
+        assert_eq!(with.1, expected, "mor={mor}\n{}\n{}", without.0, with.0);
+    }
+}

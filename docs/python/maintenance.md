@@ -32,11 +32,16 @@
 Tables hudi-rs writes are Hudi tables like any other, so Spark can run the services hudi-rs
 does not have yet (cleaning, clustering) on them.
 
+While a clustering Spark scheduled is pending, an upsert, update, delete or overwrite that would
+change a file group in its plan is refused, as Spark refuses it: running the clustering would drop
+the change. The error names the file group and the clustering instant; run or cancel that
+clustering, then retry. New inserts and `compact()` go around the planned file groups.
+
 ## Compact a merge-on-read table
 
 On a merge-on-read table, upserts, updates and deletes write log files beside the Parquet base
 files, and every read merges them. `compact()` folds the log files of every file group into a
-new base file, as one compaction commit. Rows keep their commit time, so compaction adds
+new base file, as one compaction commit, leaving out file groups a pending clustering plans. Rows keep their commit time, so compaction adds
 nothing to [incremental reads](incremental-reads.md). The compaction API is marked
 experimental.
 

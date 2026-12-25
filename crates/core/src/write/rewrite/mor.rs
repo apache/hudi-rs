@@ -118,6 +118,7 @@ pub(super) async fn mor_upsert_batches(
     // Derived before the instant is fenced, so input the key generator
     // refuses leaves no timeline trace.
     let (incoming, tagged_keys) = deduplicate_and_key(table, &incoming, &ordering_fields)?;
+    let clustering = PendingClustering::of_listed(table).await?;
     let (instant, fencing) = begin_deltacommit(table, "UPSERT").await?;
     let instant_time_millis = crate::write::metadata::instant_millis(&table.hudi_configs, &instant);
     let incoming_keys: Vec<String> = tagged_keys.iter().map(|k| k.record_key.clone()).collect();
@@ -269,6 +270,18 @@ pub(super) async fn mor_upsert_batches(
     }
     // Log-append targets: tagged updates, per file group.
     let log_tasks: HashMap<(String, String), Vec<u32>> = update_indices;
+    refuse_pending_clustering(
+        table,
+        &instant,
+        Action::DeltaCommit,
+        &clustering,
+        "upsert",
+        log_tasks
+            .keys()
+            .chain(moved_tombstones.keys())
+            .map(|(partition, file_id)| (partition.as_str(), file_id.as_str())),
+    )
+    .await?;
     // (partition, file_id) -> (base file name, base instant) from latest slices.
     let mut base_by_group: HashMap<(String, String), (String, String)> = HashMap::new();
     for (partition, slices) in &slices_by_partition {
@@ -776,6 +789,14 @@ async fn mor_delete_copies(
     if grouped.is_empty() {
         return Ok(WriteResult::default());
     }
+    PendingClustering::of_listed(table)
+        .await?
+        .ensure_untouched(
+            "delete",
+            grouped
+                .iter()
+                .map(|(location, _)| (location.partition_path.as_str(), location.file_id.as_str())),
+        )?;
 
     let instant = request_deltacommit(table, "DELETE").await?;
     let storage = table.file_system_view.storage.clone();
