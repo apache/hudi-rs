@@ -74,8 +74,13 @@ pub(crate) fn table_base_path(table: &Table) -> String {
 /// The URL that storage resolves `base_path` to, so a local path and its `file://`
 /// URL are the same key. A URL keeps an escape it doesn't need, as in `%74` for `t`,
 /// and is then another key. A path that doesn't resolve has no storage, and stays as given.
+///
+/// Some keys are resolved twice, and `parse_uri` removes one trailing slash per
+/// call, so all of them are removed here.
 fn resolved_base_path(base_path: String) -> String {
-    parse_uri(&base_path).map_or(base_path, String::from)
+    parse_uri(&base_path).map_or(base_path, |url| {
+        url.as_str().trim_end_matches('/').to_string()
+    })
 }
 
 /// A held table lock; releases on drop.
@@ -192,6 +197,18 @@ pub(crate) fn ensure_supported_concurrency_options(
 mod tests {
     use super::*;
 
+    #[test]
+    fn test_resolving_a_base_path_again_changes_nothing() {
+        for base_path in ["/tmp/t//", "file:///tmp/t///", "file:///", "s3://bucket/"] {
+            let resolved = resolved_base_path(base_path.to_string());
+            assert_eq!(
+                resolved_base_path(resolved.clone()),
+                resolved,
+                "{base_path}"
+            );
+        }
+    }
+
     /// Every spelling of a path that storage resolves to one URL shares a lock.
     #[tokio::test]
     async fn test_spellings_of_one_base_path_share_a_lock() {
@@ -202,6 +219,7 @@ mod tests {
             "/lock-test/x/../a table",
             "file:///lock-test/a table",
             "file:///lock-test/a%20table/",
+            "file:///lock-test/a%20table//",
         ] {
             let other = InProcessLockProvider::new(spelling);
             assert!(
