@@ -48,6 +48,7 @@ use crate::metadata::meta_field::MetaField;
 use crate::metadata::table::column_stats::ColumnRangeStats;
 use crate::storage::Storage;
 use crate::table::ReadOptions;
+use crate::util::boxed;
 use crate::write::append::{arrow_schema_to_avro_json, repeated_strings, with_meta_columns};
 use crate::write::file::{base_file_bloom_filter_config, parquet_writer_props};
 use crate::write::markers::{self, Marker, MarkerIoType};
@@ -345,7 +346,7 @@ impl StagedWrite {
             .map_err(|e| write_error(format!("create footer task failed: {e}")))??;
         let rows = encoded.num_records() as i64;
         let column_ranges = encoded.column_ranges.take();
-        let mut stat = self.put(encoded.into_bytes()).await?;
+        let mut stat = boxed(self.put(encoded.into_bytes())).await?;
         stat.base_file = Some(self.file_name);
         stat.prev_commit = Some("null".into());
         stat.num_writes = Some(rows);
@@ -696,7 +697,7 @@ impl MergeHandle {
         .await
         .map_err(|e| write_error(format!("merge encoding task failed: {e}")))??;
         let column_ranges = encoded.column_ranges.take();
-        let mut stat = staged.put(encoded.into_bytes()).await?;
+        let mut stat = boxed(staged.put(encoded.into_bytes())).await?;
         if let Some(base) = staged.base {
             stat.prev_base_file = Some(base.file_name());
             stat.prev_commit = Some(base.commit_time);
@@ -888,7 +889,7 @@ impl AppendHandle {
                 &staged.ordering,
             )?);
         }
-        let mut stat = staged.put(bytes).await?;
+        let mut stat = boxed(staged.put(bytes)).await?;
         let data_rows = data.len() as i64;
         let deleted_rows = deletes.len() as i64;
         // Java's v8+ append stats use the delta instant and start a new log
