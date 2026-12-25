@@ -235,7 +235,11 @@ pub(crate) async fn maybe_compact_inline(table: &mut Table) {
         .into_iter()
         .chain(table.storage_options())
         .collect();
-    let task_base_path = table_base_path(table);
+    // The path as configured: the registry's key can't always be opened, as at the root of a store.
+    let task_base_path: String = table
+        .hudi_configs
+        .get_or_default(crate::config::table::HudiTableConfig::BasePath)
+        .into();
     // Options cannot carry an injected store, so the task derives from it.
     let injected = table
         .storage
@@ -1490,6 +1494,34 @@ mod tests {
             .expect("the first handle's compaction");
         assert_eq!((result.num_file_groups, result.num_log_files), (1, 1));
         assert_eq!(table.await_compaction().await.unwrap(), None);
+    }
+
+    /// The background compaction opens the table by its configured base path. At
+    /// the root of a store, the registry's key is no path that can be opened.
+    #[tokio::test]
+    async fn test_async_compaction_at_the_root_of_an_injected_store() {
+        use object_store::local::LocalFileSystem;
+
+        let dir = tempfile::tempdir().unwrap();
+        mor_table(dir.path(), &[]).await;
+        let store = LocalFileSystem::new_with_prefix(dir.path()).unwrap();
+        let mut table = TableBuilder::from_base_uri("custom:///")
+            .with_hudi_options([
+                ("hoodie.datasource.compaction.async.enable", "true"),
+                ("hoodie.compact.inline.max.delta.commits", "2"),
+            ])
+            .with_object_store(Arc::new(store))
+            .build()
+            .await
+            .unwrap();
+        table.append([batch(&[("a", "sf", 1, 10)])]).await.unwrap();
+        table.upsert([batch(&[("a", "sf", 2, 11)])]).await.unwrap();
+        let result = table
+            .await_compaction()
+            .await
+            .unwrap()
+            .expect("a compaction was started");
+        assert_eq!((result.num_file_groups, result.num_log_files), (1, 1));
     }
 
     /// Two handles over different injected stores at one URI are different

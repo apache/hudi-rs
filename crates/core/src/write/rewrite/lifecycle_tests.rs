@@ -1665,7 +1665,10 @@ async fn other_process(dir: &std::path::Path) -> Table {
 fn other_process_uri(dir: &std::path::Path) -> String {
     let link = dir.join(".hoodie/other-process");
     if !link.exists() {
+        #[cfg(unix)]
         std::os::unix::fs::symlink(dir, &link).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(dir, &link).unwrap();
     }
     link.to_str().unwrap().to_string()
 }
