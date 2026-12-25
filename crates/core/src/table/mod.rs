@@ -3946,6 +3946,7 @@ mod tests {
     use crate::storage::Storage;
     use crate::storage::util::join_url_segments;
     use crate::timeline::EARLIEST_START_TIMESTAMP;
+    use hudi_test::util::EnvVarGuard;
     use hudi_test::{SampleTable, assert_arrow_field_names_eq, assert_avro_field_names_eq};
     use serial_test::serial;
     use std::collections::HashSet;
@@ -4665,6 +4666,10 @@ mod tests {
     #[tokio::test]
     #[serial(env_vars)]
     async fn get_global_table_props() {
+        let _env = EnvVarGuard::save([HUDI_CONF_DIR]);
+        unsafe {
+            env::remove_var(HUDI_CONF_DIR);
+        }
         // Without the environment variable HUDI_CONF_DIR
         let configs = get_test_configs("table_props_partial").await;
         assert!(configs.get(DatabaseName).is_err());
@@ -4707,9 +4712,6 @@ mod tests {
                 .map(String::as_str),
             Some(r"C:\tmp\hudi\lock")
         );
-        unsafe {
-            env::remove_var(HUDI_CONF_DIR);
-        }
     }
 
     #[tokio::test]
