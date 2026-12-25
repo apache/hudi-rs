@@ -21,7 +21,14 @@
 
 `upsert` is the merge operation: input rows whose record key is already in the table replace
 the stored rows, and the rest are inserted. It looks keys up in the record index (or scans the
-table's keys when the index is off), so it never creates duplicate keys.
+table's keys when the index is off), so it does not create duplicate keys.
+
+This relies on the record index having every key. Spark can store a row in a log file of a
+merge-on-read table without adding its key to the index
+([apache/hudi#21448](https://github.com/apache/hudi/issues/21448)), and `upsert` then adds a second
+row for the key. It does not look for such rows, because each upsert with a new key would then
+read the whole table. To replace such a row, delete the key first: a delete by key does look for
+it. The delete is a commit of its own, and the new row is then stored whatever its ordering value.
 
 ```python
 import tempfile

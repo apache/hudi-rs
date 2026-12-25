@@ -22,8 +22,8 @@ mod record;
 mod secondary;
 mod simple;
 
+pub(crate) use record::{KeyFileGroups, locate_file_groups, record_index_lookup_concurrency};
 pub use record::{RecordIndex, is_record_index_enabled};
-pub(crate) use record::{locate_file_groups, record_index_lookup_concurrency};
 pub(crate) use secondary::{locate_file_groups_by_value, secondary_indexes};
 pub use simple::SimpleIndex;
 
@@ -165,10 +165,12 @@ impl HoodieIndex for TableIndex {
 }
 
 impl TableIndex {
-    /// Every stored copy each key names, for a delete that must reach all of
-    /// them: in any partition for an empty `partition_path`, otherwise only in
-    /// that partition. The record index is global, so it holds at most one per
-    /// key.
+    /// The stored copies of each key that the index knows, for a delete: in any
+    /// partition for an empty `partition_path`, otherwise only in that
+    /// partition. The simple index finds every copy. The record index is
+    /// global, so it holds at most one per key. A key it lacks has none: a merge-on-read delete uses
+    /// [`Self::stored_copy_groups`], which also looks for such a key in the
+    /// file slices.
     pub(crate) async fn stored_copies(
         &self,
         table: &Table,
@@ -193,7 +195,9 @@ impl TableIndex {
 }
 
 impl TableIndex {
-    /// [`Self::stored_copies`] grouped by the file group holding each copy.
+    /// [`Self::stored_copies`] grouped by the file group holding each copy, for
+    /// a merge-on-read delete. Keys that the record index lacks are looked for
+    /// in the file slices.
     pub(crate) async fn stored_copy_groups(
         &self,
         table: &Table,
@@ -218,7 +222,8 @@ impl TableIndex {
     }
 
     /// Run a write's `lookup` in this index and its `plan` of the table's
-    /// file slices, which read different metadata partitions, together. A
+    /// file slices, which read different metadata partitions, together (a
+    /// delete of a key that the record index lacks plans them again). A
     /// simple index scans the file slices itself, so its lookup runs after
     /// the plan and reuses what the plan read.
     ///

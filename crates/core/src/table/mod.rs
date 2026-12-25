@@ -1038,6 +1038,12 @@ impl Table {
     /// If a key occurs more than once in an input batch, the row with the
     /// highest ordering (precombine) value is retained when ordering fields
     /// are configured; otherwise the final occurrence is retained.
+    ///
+    /// With the record index, a key that the index lacks is a new key. Spark can store a row in a
+    /// log file of a merge-on-read table without adding its key to the index
+    /// ([apache/hudi#21448](https://github.com/apache/hudi/issues/21448)); an upsert of such a key
+    /// adds a second row. Looking for such rows would read every file slice in each upsert that
+    /// has a new key.
     pub async fn upsert(
         &mut self,
         batches: impl IntoIterator<Item = RecordBatch>,
@@ -1123,9 +1129,12 @@ impl Table {
     ///
     /// Uses the table index (RLI when enabled, otherwise SimpleIndex) to locate
     /// affected file groups. Unknown keys, and an empty input, succeed without creating a
-    /// commit and report zero deletes.
+    /// commit and report zero deletes. On a merge-on-read table, keys that the record index
+    /// lacks are looked for in every file slice, as Spark can store a row in a log file without
+    /// adding its key to the index
+    /// ([apache/hudi#21448](https://github.com/apache/hudi/issues/21448)).
     ///
-    /// The index is the source of truth for where a key lives. When the record
+    /// Otherwise the index is the source of truth for where a key lives. When the record
     /// index is enabled a single-writer table keeps it in step with the data: every
     /// write updates it in the same commit as the data it names, so a key resolves
     /// to the file group that holds it. SimpleIndex stores no index to keep in step;
@@ -2017,7 +2026,10 @@ impl Table {
                 .file_groups_for_record_keys(filters, timestamp, &table_schema, valid_instants)
                 .await
             {
-                Some(located) => Some((located, false)),
+                Some(crate::index::KeyFileGroups::Located(located)) => Some((located, false)),
+                // Every file group is read. A secondary index is not asked, as
+                // it may lack the row as well.
+                Some(crate::index::KeyFileGroups::MissingKey) => None,
                 None if secondary => self
                     .file_groups_for_indexed_values(
                         filters,
@@ -2159,8 +2171,8 @@ impl Table {
         }
     }
 
-    /// The file groups the record-level index names for the record keys
-    /// `filters` ask for, or `None` when the index cannot answer.
+    /// What the record-level index says about the record keys `filters` ask
+    /// for, or `None` when it cannot answer.
     ///
     /// Only an equality or `IN` filter on the table's single string record key
     /// field (or on `_hoodie_record_key`) is a key lookup, and only for a read
@@ -2175,7 +2187,7 @@ impl Table {
         timestamp: &str,
         table_schema: &Schema,
         valid_instants: Option<&HashSet<String>>,
-    ) -> Option<HashSet<(String, String)>> {
+    ) -> Option<crate::index::KeyFileGroups> {
         use crate::expr::ExprOperator;
         use crate::keygen::{KeyGeneratorKind, key_generator_kind};
 

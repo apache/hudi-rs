@@ -135,6 +135,13 @@ async fn test_indexes_are_used_only_when_asked_for() {
     let table = open_at(&base).await;
     let off = n6().with_hudi_option(USE_INDEX, "false");
     assert_eq!(slices_and_ids(&table, &off).await, found);
+    // A record key filter is answered by the record index alone, also when that
+    // one lacks a key.
+    for (keys, slices) in [("a1", 1), ("a1,absent", ALL)] {
+        let options = filters(&[("id", "IN", keys), ("note", "=", "n6")]);
+        let expected = (slices, vec!["a1".to_string()]);
+        assert_eq!(slices_and_ids(&table, &options).await, expected, "{keys}");
+    }
     let invalid = n6().with_hudi_option(USE_INDEX, "yes");
     assert!(table.get_file_slices(&invalid).await.is_err());
 }
