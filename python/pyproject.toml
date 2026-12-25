@@ -16,7 +16,7 @@
 # under the License.
 
 [build-system]
-requires = ["maturin>=1.5,<2.0"]
+requires = ["maturin>=1.17.0,<2.0"]
 build-backend = "maturin"
 
 [project]
