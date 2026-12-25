@@ -44,7 +44,6 @@ pub(crate) struct RequestCounts {
     gets: AtomicUsize,
     /// Metadata-only lookups.
     heads: AtomicUsize,
-    recursive_prefixes: Mutex<Vec<Option<Path>>>,
     delimiter_lists: AtomicUsize,
     /// Reads in flight now, and the most that ever were at once.
     in_flight: AtomicUsize,
@@ -83,10 +82,6 @@ impl RequestCounts {
 
     pub(crate) fn heads(&self) -> usize {
         self.heads.load(Ordering::Relaxed)
-    }
-
-    pub(crate) fn recursive_prefixes(&self) -> Vec<Option<Path>> {
-        self.recursive_prefixes.lock().unwrap().clone()
     }
 
     pub(crate) fn delimiter_lists(&self) -> usize {
@@ -271,11 +266,6 @@ impl ObjectStore for CountingObjectStore {
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
-        self.counts
-            .recursive_prefixes
-            .lock()
-            .unwrap()
-            .push(prefix.cloned());
         self.counts.lists.fetch_add(1, Ordering::Relaxed);
         self.inner.list(prefix)
     }
