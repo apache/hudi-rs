@@ -34,8 +34,8 @@ fn _internal(_py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     use internal::{
         HudiCompactionResult, HudiFileGroupReader, HudiFileSlice, HudiInstant, HudiLogBlock,
-        HudiQueryType, HudiReadOptions, HudiRecordBatchStream, HudiTable, HudiTimeline,
-        HudiWriteResult,
+        HudiQueryType, HudiReadOptions, HudiRecordBatchStream, HudiSavepoint, HudiTable,
+        HudiTimeline, HudiWriteResult,
     };
     m.add_class::<HudiFileGroupReader>()?;
     m.add_class::<HudiFileSlice>()?;
@@ -48,6 +48,7 @@ fn _internal(_py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<HudiTimeline>()?;
     m.add_class::<HudiWriteResult>()?;
     m.add_class::<HudiCompactionResult>()?;
+    m.add_class::<HudiSavepoint>()?;
 
     use write_handle_internal::{
         HudiAppendHandle, HudiCreateHandle, HudiMergeHandle, HudiWriteStatus,

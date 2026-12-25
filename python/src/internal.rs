@@ -55,9 +55,8 @@ use hudi::file_group::log_file::summary::LogBlockSummary;
 use hudi::file_group::reader::FileGroupReader;
 use hudi::storage::error::StorageError;
 use hudi::storage::util::{absolute_base_uri, join_path_segments, parse_uri};
-use hudi::table::CompactionResult;
 use hudi::table::builder::TableBuilder;
-use hudi::table::{QueryType, ReadOptions, Table};
+use hudi::table::{CompactionResult, QueryType, ReadOptions, Savepoint, SavepointOptions, Table};
 use hudi::timeline::Timeline;
 use hudi::timeline::instant::Instant;
 use hudi::write::{CommitOptions, StartCommitOptions, WriteOperationType};
@@ -122,7 +121,8 @@ create_exception!(
      ``\"instant_lost\"``: another writer started, completed or rolled back the instant,\n\
      may roll it back, or is writing to the table, or a pending rollback targets it, so\n\
      do not recommit it: finish a pending rollback with ``rollback`` and write again\n\
-     under a new instant.\n\
+     under a new instant. From ``create_savepoint`` it means the timeline kept changing\n\
+     and nothing was written, so call it again.\n\
      ``\"conflicting_write\"``: the instant is still the caller's, but another\n\
      writer's commit changed a file group it writes or the table's schema, so roll it\n\
      back and write again against the table's current state, or give up."
@@ -2280,6 +2280,140 @@ impl HudiTable {
                 .map_err(PythonError::from)
         })?;
         Ok(instants)
+    }
+
+    /// Savepoint a completed commit, so that Java's cleaner keeps its file slices,
+    /// timeline archival stops at it, and Spark can restore the table to it
+    /// (``CALL rollback_to_savepoint``). The savepoint is stored as Java stores it,
+    /// and Spark's ``CALL show_savepoints`` lists it.
+    ///
+    /// The savepoints section of the maintenance guide has the limits, such as what
+    /// Java's cleaner can still delete and what to do before a restore.
+    ///
+    /// Parameters:
+    ///     instant_time (Optional[str]): Requested time of the commit; when omitted, the
+    ///         latest completed commit in storage, which can be newer than what this
+    ///         handle has read.
+    ///     user (Optional[str]): Who made the savepoint; empty when omitted.
+    ///     comments (Optional[str]): Free text; empty when omitted.
+    ///
+    /// Returns:
+    ///     HudiSavepoint: The savepoint created.
+    ///
+    /// Raises:
+    ///     HudiUnsupportedError: If the table is on a version this writer does not write,
+    ///         is set up for concurrent writers or has several base file formats, or if
+    ///         instants after a still active commit are archived.
+    ///     HudiWriteConflictError: If the timeline keeps changing during the call. Nothing
+    ///         was written, so call it again.
+    ///     HudiCoreError: If the table has no commit; if the commit is pending, archived,
+    ///         unknown or already savepointed; if the latest clean retains only later
+    ///         commits; if a clean deleted or is about to delete a file the commit needs;
+    ///         if a rollback or restore that undoes it or an earlier commit,
+    ///         or a write or clustering (not a compaction) requested before it, is pending; or if
+    ///         commits completed around it in another order than they were requested in, or
+    ///         a completed merge-on-read compaction was requested while it was being
+    ///         written.
+    #[pyo3(signature = (instant_time=None, *, user=None, comments=None))]
+    fn create_savepoint(
+        &mut self,
+        instant_time: Option<String>,
+        user: Option<String>,
+        comments: Option<String>,
+        py: Python,
+    ) -> PyResult<HudiSavepoint> {
+        let options = SavepointOptions {
+            instant_time,
+            user,
+            comments,
+        };
+        let savepoint = py.detach(|| {
+            rt().block_on(self.inner.create_savepoint(options))
+                .map_err(PythonError::from)
+        })?;
+        Ok(HudiSavepoint::from(savepoint))
+    }
+
+    /// The completed savepoints on the timeline this handle listed, oldest commit
+    /// first, whichever engine made them.
+    ///
+    /// Returns:
+    ///     List[HudiSavepoint]: Empty when the table has none.
+    ///
+    /// Raises:
+    ///     HudiCoreError: If a savepoint's metadata cannot be read.
+    fn savepoints(&self, py: Python) -> PyResult<Vec<HudiSavepoint>> {
+        let savepoints = py.detach(|| {
+            rt().block_on(self.inner.savepoints())
+                .map_err(PythonError::from)
+        })?;
+        Ok(savepoints.into_iter().map(HudiSavepoint::from).collect())
+    }
+
+    /// Delete the savepoint of the commit requested at ``instant_time``.
+    ///
+    /// Parameters:
+    ///     instant_time (str): Requested time of the savepointed commit.
+    ///
+    /// Raises:
+    ///     HudiUnsupportedError: If the table is on a version this writer does not write or
+    ///         is set up for concurrent writers.
+    ///     HudiCoreError: If that commit has no savepoint, nor a leftover file of one from
+    ///         a create or delete that crashed.
+    fn delete_savepoint(&mut self, instant_time: &str, py: Python) -> PyResult<()> {
+        py.detach(|| {
+            rt().block_on(self.inner.delete_savepoint(instant_time))
+                .map_err(PythonError::from)
+        })?;
+        Ok(())
+    }
+}
+
+/// A completed savepoint, from :meth:`HudiTable.create_savepoint` or
+/// :meth:`HudiTable.savepoints`.
+///
+/// Attributes:
+///     requested_time (str): Requested time of the savepointed commit.
+///     completion_time (Optional[str]): When the savepoint instant completed, or
+///         ``None`` on table version 6, whose timeline records no completion times.
+///     user (str): Who made the savepoint.
+///     created_at_millis (int): Epoch milliseconds when it was made.
+///     comments (str): Free text it was made with.
+#[cfg(not(tarpaulin_include))]
+#[pyclass(frozen, eq, get_all)]
+#[derive(PartialEq)]
+pub struct HudiSavepoint {
+    requested_time: String,
+    completion_time: Option<String>,
+    user: String,
+    created_at_millis: i64,
+    comments: String,
+}
+
+#[cfg(not(tarpaulin_include))]
+#[pymethods]
+impl HudiSavepoint {
+    fn __repr__(&self) -> String {
+        let completion = self
+            .completion_time
+            .as_ref()
+            .map_or_else(|| "None".to_string(), |t| format!("'{t}'"));
+        format!(
+            "HudiSavepoint(requested_time='{}', completion_time={completion}, user={:?}, created_at_millis={}, comments={:?})",
+            self.requested_time, self.user, self.created_at_millis, self.comments,
+        )
+    }
+}
+
+impl From<Savepoint> for HudiSavepoint {
+    fn from(s: Savepoint) -> Self {
+        Self {
+            requested_time: s.requested_time,
+            completion_time: s.completion_time,
+            user: s.user,
+            created_at_millis: s.created_at_millis,
+            comments: s.comments,
+        }
     }
 }
 

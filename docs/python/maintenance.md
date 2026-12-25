@@ -26,7 +26,7 @@
 | Roll back a failed write | automatic on a [later write](#failed-writes) | 0.6.0 |
 | Compact the metadata table | automatic | 0.6.0 |
 | Clean old file versions | not yet | |
-| Savepoints | not yet | |
+| Pin a commit against cleaning | `create_savepoint()`, `delete_savepoint()` | 0.9.0 |
 | Clustering | not yet | |
 
 Tables hudi-rs writes are Hudi tables like any other, so Spark can run the services hudi-rs
@@ -177,4 +177,47 @@ Parquet and log files on storage, so storage grows with every rewrite and every 
 stays readable with [time travel](time-travel.md). To reclaim the space, run Hudi's
 cleaner from Spark on the table.
 
-Savepoints, which pin a commit against cleaning, are not yet available from Python either.
+## Savepoints
+
+A savepoint pins the files of one completed commit, so that Spark's cleaner keeps them and
+Spark's `CALL rollback_to_savepoint` can restore the table to that commit. Table versions 8
+and 9 take savepoints.
+
+```python
+savepoint = table.create_savepoint(user="etl", comments="before backfill")  # latest commit
+print([s.comments for s in table.savepoints()])  # whichever engine made them
+table.delete_savepoint(savepoint.requested_time)
+```
+
+```text
+['before backfill']
+```
+
+The `create_savepoint` docstring lists every refusal. What to know before using one:
+
+- Pass `instant_time` to savepoint an older commit. It is refused once the latest clean
+  retains only later commits, or when a clean deletes a file that commit needs.
+- If files were deleted by hand or by another tool, a savepoint can name files that are gone,
+  or leave them out, with no warning.
+- If you write to a partition again after dropping it, a Spark clean planned before that write
+  can delete the new files too. A savepoint made after that can miss them without a warning.
+- A commit is refused while a write or clustering requested before it is unfinished (a
+  compaction does not count), or when overlapping writes completed in another order than they
+  were requested in. Savepoint a commit requested after those finished instead.
+- A commit is refused while an unfinished rollback or restore is to undo it or an earlier
+  commit. Complete that first.
+- A savepoint does not extend time travel. Once the cleaner's retained commits have moved past
+  it, hudi-rs and Spark refuse to read as of that commit, although its files are kept.
+- Archival stops at a savepoint until it is deleted, so the active timeline grows meanwhile.
+- Do not create a savepoint while Spark cleans the table. A clean that Spark has planned but
+  not yet written to the timeline can still delete its files.
+- Spark's cleaner can delete the whole directory of a dropped partition, savepointed files
+  included.
+- Before restoring to a savepoint, delete the savepoints of later commits. Otherwise Spark
+  rolls back the commits after the latest savepoint, then fails and refuses writes. To
+  recover, delete the later savepoints and run the same restore again.
+- After a restore, `CREATE INDEX` in Spark can hide rows committed since
+  ([apache/hudi#21452](https://github.com/apache/hudi/issues/21452)).
+- Do not set `hoodie.archive.beyond.savepoint=true` in Spark on a table you may restore. It
+  archives commits after the savepoint, and Spark refuses a restore only when that session
+  has it set too.
