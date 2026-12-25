@@ -4821,6 +4821,9 @@ mod hive_style_keygen_partition_pruning {
     /// is never spelled that way by a query; before the reader parsed a literal by its own
     /// spelling, this read failed outright with
     /// "Failed to parse epoch microseconds '2024-03-01T00:00:00Z'".
+    ///
+    /// Column statistics alone select the same files, so this does not show that partitions
+    /// were pruned; the `PartitionPruner` unit tests cover that.
     #[tokio::test]
     async fn timestamp_column_prunes_on_a_datetime_literal() -> Result<()> {
         let base_url = SampleTable::V9TimebasedkeygenHivestyleEpochmicros.url_to_cow();

@@ -1231,6 +1231,54 @@ mod tests {
         }
     }
 
+    /// Under `EPOCHMICROSECONDS` a datetime literal prunes partitions only when the table
+    /// records the writer's output timezone. This checks the pruner alone: a table-level
+    /// read also drops files by column statistics, which hides a partition left unpruned.
+    #[test]
+    fn epoch_micros_datetime_literal_prunes_only_with_a_recorded_timezone() {
+        let filters = [
+            ts_filter(ExprOperator::Gte, "2024-03-01T00:00:00Z"),
+            ts_filter(ExprOperator::Lt, "2024-03-03T00:00:00Z"),
+        ];
+        let pruner_for = |timezone: Option<&str>| {
+            let mut options = vec![
+                ("hoodie.table.partition.fields", "ts"),
+                (
+                    "hoodie.table.keygenerator.class",
+                    "org.apache.hudi.keygen.TimestampBasedKeyGenerator",
+                ),
+                (
+                    "hoodie.keygen.timebased.timestamp.type",
+                    "EPOCHMICROSECONDS",
+                ),
+                ("hoodie.keygen.timebased.output.dateformat", "yyyy-MM-dd"),
+                ("hoodie.datasource.write.hive_style_partitioning", "true"),
+            ];
+            options.extend(timezone.map(|tz| ("hoodie.keygen.timebased.timezone", tz)));
+            PartitionPruner::new(
+                &filters,
+                &partition_path_schema(),
+                &HudiConfigs::new(options),
+            )
+            .unwrap()
+        };
+
+        let pruner = pruner_for(Some("UTC"));
+        assert!(pruner.unapplied_filters().is_empty());
+        for included in ["ts=2024-03-01", "ts=2024-03-02", "ts=2024-03-03"] {
+            assert!(pruner.should_include(included), "{included}");
+        }
+        for excluded in ["ts=2024-02-29", "ts=2024-03-04"] {
+            assert!(!pruner.should_include(excluded), "{excluded}");
+        }
+
+        let pruner = pruner_for(None);
+        assert_eq!(pruner.unapplied_filters().len(), filters.len());
+        for path in ["ts=2024-02-29", "ts=2024-03-01", "ts=2024-03-04"] {
+            assert!(pruner.should_include(path), "{path}");
+        }
+    }
+
     #[test]
     fn day_granularity_range_selects_only_days_in_range() {
         let pruner = PartitionPruner::new(
