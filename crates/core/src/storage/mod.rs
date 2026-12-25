@@ -857,7 +857,11 @@ impl Storage {
     pub(crate) async fn delete_files(&self, relative_paths: Vec<String>) -> Result<()> {
         let mut first_error = None;
         let mut locations = Vec::with_capacity(relative_paths.len());
-        let s3 = matches!(self.base_url.scheme(), "s3" | "s3a");
+        // `s3://`, `s3a://` and the HTTPS URLs object_store routes to S3.
+        let s3 = matches!(
+            ObjectStoreScheme::parse(&self.base_url),
+            Ok((ObjectStoreScheme::AmazonS3, _))
+        );
         for relative_path in &relative_paths {
             match self.relative_obj_path(relative_path) {
                 Ok(location) => locations.push(Ok(location)),
@@ -976,36 +980,42 @@ mod tests {
     #[tokio::test]
     async fn delete_files_fails_when_the_whole_batch_is_not_found() {
         let names = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
-        let s3_url = Url::parse("s3://bucket/table/").unwrap();
-        let memory: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-        for name in ["a", "b"] {
-            memory
-                .put(
-                    &ObjPath::from(format!("table/{name}")),
-                    b"x".to_vec().into(),
-                )
-                .await
-                .unwrap();
-        }
-        let s3 = Storage::new_with_object_store(
-            s3_url.clone(),
-            Arc::new(crate::storage::fault::BatchNotFound(memory.clone())),
-            Arc::new(HudiConfigs::new([(
-                HudiTableConfig::BasePath.as_ref(),
-                s3_url.as_str(),
-            )])),
-        );
-        for batch in [names(&["a", "b"]), names(&["a"])] {
-            let error = s3.delete_files(batch).await.unwrap_err();
-            assert!(error.to_string().contains("not found"), "{error}");
-        }
-        for name in ["a", "b"] {
-            assert!(
+        for s3_url in [
+            "s3://bucket/table/",
+            "https://bucket.s3.us-west-2.amazonaws.com/table/",
+        ] {
+            let s3_url = Url::parse(s3_url).unwrap();
+            let memory: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+            for name in ["a", "b"] {
                 memory
-                    .head(&ObjPath::from(format!("table/{name}")))
+                    .put(
+                        &ObjPath::from(format!("table/{name}")),
+                        b"x".to_vec().into(),
+                    )
                     .await
-                    .is_ok()
+                    .unwrap();
+            }
+            let s3 = Storage::new_with_object_store(
+                s3_url.clone(),
+                Arc::new(crate::storage::fault::BatchNotFound(memory.clone())),
+                Arc::new(HudiConfigs::new([(
+                    HudiTableConfig::BasePath.as_ref(),
+                    s3_url.as_str(),
+                )])),
             );
+            for batch in [names(&["a", "b"]), names(&["a"])] {
+                let error = s3.delete_files(batch).await.unwrap_err();
+                assert!(error.to_string().contains("not found"), "{s3_url}: {error}");
+            }
+            for name in ["a", "b"] {
+                assert!(
+                    memory
+                        .head(&ObjPath::from(format!("table/{name}")))
+                        .await
+                        .is_ok(),
+                    "{s3_url}"
+                );
+            }
         }
 
         let dir = tempfile::tempdir().unwrap();
