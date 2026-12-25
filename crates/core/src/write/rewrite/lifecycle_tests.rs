@@ -2532,3 +2532,186 @@ async fn test_single_writer_refuses_unsupported_settings() {
     );
     assert_eq!(timeline(), before);
 }
+
+/// `(id, city, ts, v)` of every merged row, whatever read settings the table holds.
+async fn merged_rows(path: &std::path::Path) -> Vec<(String, String, i64, i64)> {
+    use arrow::array::AsArray;
+    use arrow::datatypes::Int64Type;
+    let options = ReadOptions::new()
+        .with_hudi_option("hoodie.read.use.read_optimized.mode", "false")
+        .with_hudi_option("hoodie.datasource.merge.type", "payload_combine");
+    let table = Table::new(path.to_str().unwrap()).await.unwrap();
+    let mut out = Vec::new();
+    for batch in table.read(&options).await.unwrap() {
+        let column = |name: &str| batch.column_by_name(name).unwrap().clone();
+        let (ids, cities, ts, v) = (column("id"), column("city"), column("ts"), column("v"));
+        for row in 0..batch.num_rows() {
+            out.push((
+                ids.as_string::<i32>().value(row).to_string(),
+                cities.as_string::<i32>().value(row).to_string(),
+                ts.as_primitive::<Int64Type>().value(row),
+                v.as_primitive::<Int64Type>().value(row),
+            ));
+        }
+    }
+    out.sort();
+    out
+}
+
+/// A write on a merge-on-read table starts from the merged rows. Read settings
+/// on the table or the handle that skip log files or leave them unmerged do not
+/// change which rows it keeps.
+#[tokio::test]
+async fn test_mor_writes_ignore_read_settings() {
+    const SETTINGS: [(&str, &str); 2] = [
+        ("hoodie.read.use.read_optimized.mode", "true"),
+        ("hoodie.datasource.merge.type", "skip_merge"),
+    ];
+    type Row = (&'static str, &'static str, i64, i64);
+    // Before each write: `a` was updated and `b` deleted in log files, `c` is
+    // only in a base file, and `d` is only in a log file.
+    let cases: [(&str, bool, &[Row]); 6] = [
+        (
+            "compact",
+            true,
+            &[("a", "sf", 5, 11), ("c", "ny", 1, 30), ("d", "sf", 1, 40)],
+        ),
+        ("delete", true, &[("c", "ny", 1, 30), ("d", "sf", 1, 40)]),
+        (
+            "update",
+            true,
+            &[("a", "sf", 5, 12), ("c", "ny", 1, 30), ("d", "sf", 1, 40)],
+        ),
+        (
+            "update deleted",
+            true,
+            &[("a", "sf", 5, 11), ("c", "ny", 1, 30), ("d", "sf", 1, 40)],
+        ),
+        (
+            "stale move",
+            true,
+            &[("a", "sf", 5, 11), ("c", "ny", 1, 30), ("d", "sf", 1, 40)],
+        ),
+        // Without the metadata table the index reads the file slices.
+        (
+            "upsert log-only",
+            false,
+            &[("a", "sf", 5, 11), ("c", "ny", 1, 30), ("d", "sf", 2, 41)],
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (key, value) in SETTINGS {
+        for on_table in [false, true] {
+            for (write, metadata_table, expected) in cases {
+                let dir = tempfile::tempdir().unwrap();
+                let uri = dir.path().to_str().unwrap();
+                let mut setup = Table::create(uri)
+                    .with_table_name("t")
+                    .with_table_type(TableTypeValue::MergeOnRead)
+                    .with_record_key_fields(["id"])
+                    .with_partition_fields(["city"])
+                    .with_ordering_fields(["ts"])
+                    .with_metadata_table_enabled(metadata_table)
+                    .create()
+                    .await
+                    .unwrap();
+                let first = [("a", "sf", 1, 10), ("b", "sf", 1, 20), ("c", "ny", 1, 30)];
+                setup.append([batch(&first)]).await.unwrap();
+                setup.upsert([batch(&[("a", "sf", 5, 11)])]).await.unwrap();
+                setup.delete("id = 'b'").await.unwrap();
+                fabricate_log_only_slice(&mut setup, "city=sf", batch(&[("d", "sf", 1, 40)])).await;
+
+                let mut table = if on_table {
+                    let properties = dir.path().join(".hoodie/hoodie.properties");
+                    let mut text = std::fs::read_to_string(&properties).unwrap();
+                    text.push_str(&format!("{key}={value}\n"));
+                    std::fs::write(&properties, text).unwrap();
+                    Table::new(uri).await.unwrap()
+                } else {
+                    Table::new_with_options(uri, [(key, value)]).await.unwrap()
+                };
+                let set_v = |v: i64| {
+                    let schema = Schema::new(vec![Field::new("v", DataType::Int64, false)]);
+                    let column = Arc::new(Int64Array::from(vec![v])) as ArrayRef;
+                    RecordBatch::try_new(Arc::new(schema), vec![column]).unwrap()
+                };
+                let result = match write {
+                    "compact" => table
+                        .compact()
+                        .await
+                        .map(|result| assert_eq!(result.num_file_groups, 2)),
+                    "delete" => table.delete("v = 11").await.map(|_| ()),
+                    "update" => table.update("v = 11", set_v(12)).await.map(|_| ()),
+                    "update deleted" => table.update("v = 20", set_v(21)).await.map(|_| ()),
+                    "stale move" => table
+                        .upsert([batch(&[("a", "ny", 3, 99)])])
+                        .await
+                        .map(|_| ()),
+                    "upsert log-only" => table
+                        .upsert([batch(&[("d", "sf", 2, 41)])])
+                        .await
+                        .map(|_| ()),
+                    other => panic!("unknown write {other}"),
+                };
+                let place = if on_table { "table" } else { "handle" };
+                let case = format!("{write} with {key}={value} on the {place}");
+                if let Err(error) = result {
+                    wrong.push(format!("{case}: {error}"));
+                    continue;
+                }
+                let expected: Vec<_> = expected
+                    .iter()
+                    .map(|(id, city, ts, v)| (id.to_string(), city.to_string(), *ts, *v))
+                    .collect();
+                let rows = merged_rows(dir.path()).await;
+                if rows != expected {
+                    wrong.push(format!("{case}: {rows:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "wrong rows after:\n{}", wrong.join("\n"));
+}
+
+/// Replacing a log-only file group removes its keys from the record index also
+/// when the handle reads base files only.
+#[tokio::test]
+async fn test_replaced_log_only_group_keys_ignore_read_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let mut setup = Table::create(uri)
+        .with_table_name("t")
+        .with_table_type(TableTypeValue::MergeOnRead)
+        .with_record_key_fields(["id"])
+        .with_partition_fields(["city"])
+        .with_ordering_fields(["ts"])
+        .create()
+        .await
+        .unwrap();
+    setup.append([batch(&[("a", "sf", 1, 10)])]).await.unwrap();
+    fabricate_log_only_slice(&mut setup, "city=sf", batch(&[("b", "sf", 1, 20)])).await;
+
+    let table = Table::new_with_options(uri, [("hoodie.read.use.read_optimized.mode", "true")])
+        .await
+        .unwrap();
+    let slices = table.plan_file_slices(&ReadOptions::new()).await.unwrap();
+    assert_eq!(slices.len(), 2);
+    let instant = crate::write::append::generate_instant_time("local").await;
+    let mut keys: Vec<_> = super::rli_deletes_for_replaced_groups(
+        &table,
+        &slices,
+        &std::collections::HashSet::new(),
+        &instant,
+    )
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|entry| entry.record_key)
+    .collect();
+    keys.sort();
+    assert_eq!(
+        keys,
+        ["a", "b"],
+        "wrong rows after replacing a log-only group"
+    );
+}
