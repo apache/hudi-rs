@@ -64,9 +64,10 @@ use crate::file_group::reader_v2::record_merger::{
     BufferedRecordMergerFactory, should_keep_newer_record,
 };
 use crate::file_group::reader_v2::update_processor::{UpdateStats, create_update_processor};
+use arrow_array::cast::AsArray;
 use arrow_array::{
     Array, ArrayRef, BinaryArray, BooleanArray, Int32Array, Int64Array, LargeBinaryArray,
-    LargeStringArray, RecordBatch, StringArray,
+    LargeStringArray, RecordBatch, StringArray, UInt32Array,
 };
 use arrow_buffer::BooleanBufferBuilder;
 use arrow_schema::DataType;
@@ -1035,13 +1036,13 @@ impl KeyBasedFileGroupRecordBuffer {
                 else {
                     return merger.delta_merge(&record, existing);
                 };
-                let union = union_schema(&ib.schema(), &prior_batch.schema());
                 let new_wins = commit_time_ordering || should_keep_newer_record(prior, &record);
                 let (winner, loser, ordering_value) = if new_wins {
                     (&ib, &prior_batch, record.ordering_value.clone())
                 } else {
                     (&prior_batch, &ib, prior.ordering_value.clone())
                 };
+                let union = union_schema(&winner.schema(), &loser.schema());
                 Ok(Some(BufferedRecord::new_data(
                     record.record_key.clone(),
                     overlay_partial_over_prior(winner, loser, &union)?,
@@ -1096,9 +1097,26 @@ impl KeyBasedFileGroupRecordBuffer {
             // BatchRef payload is stored in-memory (IPC serialization deferred to
             // spill only).
             let merger = &self.base.buffered_record_merger;
-            self.base
-                .records
-                .merge_in_place_owned(key, |existing| merger.delta_merge(&record, existing))?;
+            let commit_time_ordering = self.base.record_merge_mode == "COMMIT_TIME_ORDERING";
+            self.base.records.merge_in_place_owned(key, |existing| {
+                // A partial update that wins over a later full row takes the
+                // columns it omits from that row, as Java's `partialMerge` does.
+                if let Some(prior) = existing
+                    && !commit_time_ordering
+                    && prior.schema().is_some_and(|s| is_partial_update(&s))
+                    && !should_keep_newer_record(prior, &record)
+                    && let (Some(winner), Some(loser)) = (prior.get_record(), record.get_record())
+                {
+                    let union = union_schema(&winner.schema(), &loser.schema());
+                    let completed = overlay_partial_over_prior(&winner, &loser, &union)?;
+                    return Ok(Some(BufferedRecord::new_data(
+                        record.record_key.clone(),
+                        copy_row(&completed)?,
+                        prior.ordering_value.clone(),
+                    )));
+                }
+                merger.delta_merge(&record, existing)
+            })?;
         }
 
         // Track peak merge-map size.
@@ -1739,19 +1757,63 @@ pub(crate) fn pad_partial_to_target(
     })
 }
 
-/// Schema union of a partial `incoming` record over a `prior` record: the
-/// prior's fields followed by any incoming field the prior lacks. Used for the
-/// log-vs-log partial merge so the buffered result carries the columns from BOTH
-/// log updates (and stays narrower than the reader schema only if their union
-/// still omits some — letting base-vs-log fill the remainder).
-fn union_schema(incoming: &Schema, prior: &Schema) -> SchemaRef {
-    let mut fields: Vec<arrow_schema::FieldRef> = prior.fields().iter().cloned().collect();
-    for f in incoming.fields() {
-        if prior.index_of(f.name()).is_err() {
+/// A copy of a one-row batch that holds only the row. A slice holds the whole of
+/// the batch it was taken from, and the merge map charges each record for all it
+/// holds. `take` alone reserves a list the length of the source batch's values,
+/// and shares the buffers of a string or binary view.
+fn copy_row(row: &RecordBatch) -> Result<RecordBatch> {
+    let first = UInt32Array::from(vec![0]);
+    let columns = row
+        .columns()
+        .iter()
+        .map(|column| {
+            let mut column = arrow::compute::take(column, &first, None)?;
+            column.shrink_to_fit();
+            Ok(match column.data_type() {
+                DataType::Utf8View => Arc::new(column.as_string_view().gc()) as ArrayRef,
+                DataType::BinaryView => Arc::new(column.as_binary_view().gc()) as ArrayRef,
+                _ => column,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(RecordBatch::try_new(row.schema(), columns)?)
+}
+
+/// Schema metadata key of a record folded from partial updates only. It is not
+/// [`PARTIAL_UPDATE_SCHEMA_KEY`], because the fold can carry every column, and
+/// then it is read as a full record.
+const PARTIAL_UPDATE_UNION_KEY: &str = "hudi.partial_update_union";
+
+/// Whether the record is a partial update, or a fold of partial updates. A full
+/// row written before a column was added lacks that column too, but it is not a
+/// partial update: its value of the column is null.
+fn is_partial_update(schema: &Schema) -> bool {
+    let metadata = schema.metadata();
+    metadata.contains_key(PARTIAL_UPDATE_SCHEMA_KEY)
+        || metadata.contains_key(PARTIAL_UPDATE_UNION_KEY)
+}
+
+/// Schema union of two log records: the fields of the `winner`, followed by any
+/// field of the `loser` it lacks. Used for the log-vs-log partial merge so the
+/// buffered result carries the columns from BOTH records (and stays narrower than
+/// the reader schema only if their union still omits some, letting base-vs-log
+/// fill the remainder). A column both carry has the winner's type, which can
+/// differ from the loser's when the column was widened between the two writes.
+/// The union of two partial updates is marked with [`PARTIAL_UPDATE_UNION_KEY`],
+/// so that a later full row can supply what both omit.
+fn union_schema(winner: &Schema, loser: &Schema) -> SchemaRef {
+    let mut fields: Vec<arrow_schema::FieldRef> = winner.fields().iter().cloned().collect();
+    for f in loser.fields() {
+        if winner.index_of(f.name()).is_err() {
             fields.push(f.clone());
         }
     }
-    Arc::new(Schema::new(fields))
+    let metadata = if is_partial_update(winner) && is_partial_update(loser) {
+        HashMap::from([(PARTIAL_UPDATE_UNION_KEY.to_string(), "true".to_string())])
+    } else {
+        HashMap::new()
+    };
+    Arc::new(Schema::new_with_metadata(fields, metadata))
 }
 
 impl HoodieFileGroupRecordBuffer for KeyBasedFileGroupRecordBuffer {
@@ -2325,6 +2387,7 @@ mod tests {
     use crate::file_group::reader_v2::buffered_record::OrderingValue;
     use crate::file_group::reader_v2::schema_handler::FileGroupReaderSchemaHandler;
     use crate::file_group::record_batches::RecordBatches;
+    use arrow_array::types::Int32Type;
     use arrow_array::{Int32Array, Int64Array, StringArray};
     use arrow_schema::{DataType, Field, Schema};
     use std::sync::Arc;
@@ -7144,6 +7207,282 @@ mod tests {
             (9, 99, Some("late".to_string())),
             "winner keeps a=99 at ts=9; the losing partial still contributes note"
         );
+    }
+
+    /// A record carrying every column of [`pu_event_schema`].
+    fn pu_event_full(key: &str, ts: i64, a: i32, note: &str) -> BufferedRecord {
+        let batch = RecordBatch::try_new(
+            pu_event_schema(),
+            vec![
+                Arc::new(StringArray::from(vec![key])) as _,
+                Arc::new(Int64Array::from(vec![ts])) as _,
+                Arc::new(Int32Array::from(vec![a])) as _,
+                Arc::new(StringArray::from(vec![Some(note)])) as _,
+            ],
+        )
+        .unwrap();
+        BufferedRecord::new_data(key.to_string(), batch, Some(OrderingValue::Long(ts)))
+    }
+
+    /// `record` as the log decoder returns it from a partial-update block.
+    fn from_partial_block(record: BufferedRecord) -> BufferedRecord {
+        let batch = record.get_record().unwrap();
+        let metadata = HashMap::from([(PARTIAL_UPDATE_SCHEMA_KEY.to_string(), "true".to_string())]);
+        let schema = Schema::new_with_metadata(batch.schema().fields().clone(), metadata);
+        BufferedRecord::new_data(
+            record.record_key.clone(),
+            batch.with_schema(Arc::new(schema)).unwrap(),
+            record.ordering_value.clone(),
+        )
+    }
+
+    /// Partial updates and full rows of one key in each arrival order. Whichever
+    /// record wins, the columns it omits come from the record it is merged with.
+    #[test]
+    fn test_partial_update_and_full_row_in_each_arrival_order() {
+        const EVENT: &str = "EVENT_TIME_ORDERING";
+        const COMMIT: &str = "COMMIT_TIME_ORDERING";
+        let partial = |ts| from_partial_block(pu_event_partial("k1", ts, 99));
+        let full = |ts| pu_event_full("k1", ts, 20, "full");
+        let cases = [
+            (
+                "full, newer partial",
+                EVENT,
+                vec![full(7), partial(9)],
+                (9, 99),
+            ),
+            (
+                "partial, older full",
+                EVENT,
+                vec![partial(9), full(7)],
+                (9, 99),
+            ),
+            (
+                "partial, full older than the base row",
+                EVENT,
+                vec![partial(9), full(3)],
+                (9, 99),
+            ),
+            (
+                "two partials, older full",
+                EVENT,
+                vec![partial(9), partial(8), full(7)],
+                (9, 99),
+            ),
+            (
+                "partial, newer full",
+                EVENT,
+                vec![partial(7), full(9)],
+                (9, 20),
+            ),
+            (
+                "full, older partial",
+                EVENT,
+                vec![full(9), partial(7)],
+                (9, 20),
+            ),
+            (
+                "commit time, full last",
+                COMMIT,
+                vec![partial(9), full(7)],
+                (7, 20),
+            ),
+            (
+                "commit time, partial last",
+                COMMIT,
+                vec![full(9), partial(7)],
+                (7, 99),
+            ),
+        ];
+        for (name, merge_mode, records, (ts, a)) in cases {
+            let mut buffer = build_pu_buffer(merge_mode);
+            for record in records {
+                buffer.process_next_data_record(record, "k1").unwrap();
+            }
+            assert_eq!(
+                pu_event_drain(buffer),
+                (ts, a, Some("full".to_string())),
+                "{name}"
+            );
+        }
+    }
+
+    /// Partial updates completed by a block of older full rows are charged for
+    /// their own rows, not each for the whole block.
+    #[test]
+    fn test_partial_updates_completed_by_full_rows_hold_only_their_rows() {
+        const ROWS: usize = 1024;
+        let keys: Vec<String> = (0..ROWS).map(|i| format!("k{i}")).collect();
+        let note = "x".repeat(1024);
+        let full = |ts: i64| {
+            RecordBatch::try_new(
+                pu_event_schema(),
+                vec![
+                    Arc::new(StringArray::from_iter_values(&keys)) as _,
+                    Arc::new(Int64Array::from(vec![ts; ROWS])) as _,
+                    Arc::new(Int32Array::from(vec![ts as i32; ROWS])) as _,
+                    Arc::new(StringArray::from(vec![note.as_str(); ROWS])) as _,
+                ],
+            )
+            .unwrap()
+        };
+        let partial = full(9).project(&[0, 1, 2]).unwrap();
+        let metadata = HashMap::from([(PARTIAL_UPDATE_SCHEMA_KEY.to_string(), "true".to_string())]);
+        let schema = Schema::new_with_metadata(partial.schema().fields().clone(), metadata);
+        let partial = partial.with_schema(Arc::new(schema)).unwrap();
+
+        let mut buffer = build_pu_event_buffer();
+        for (batch, instant) in [(partial, "i1"), (full(7), "i2")] {
+            buffer
+                .process_data_block(&mut make_data_block(batch, instant))
+                .unwrap();
+        }
+        let completed = buffer.base.records.get("k1").unwrap().unwrap();
+        assert_eq!(completed.get_record().unwrap().num_columns(), 4);
+        let peak = buffer.merge_map_peak_in_memory_bytes();
+        assert!(peak < 16 << 20, "{peak} bytes for about 1 MiB of rows");
+    }
+
+    /// A copied row keeps its values and lets go of the batch it was sliced from,
+    /// whether its columns are lists, views or structs.
+    #[test]
+    fn test_copy_row_holds_only_the_row() {
+        const ROWS: i32 = 1024;
+        let ints = arrow_array::ListArray::from_iter_primitive::<Int32Type, _, _>(
+            (0..ROWS).map(|row| Some((0..256).map(move |i| Some(row + i)))),
+        );
+        let strings =
+            StringArray::from_iter_values((0..ROWS).map(|row| row.to_string().repeat(100)));
+        let string_views = arrow_array::StringViewArray::from_iter_values(
+            (0..ROWS).map(|row| row.to_string().repeat(100)),
+        );
+        let binary_views = string_views.clone().to_binary_view();
+        let nested = arrow_array::StructArray::from(vec![(
+            Arc::new(Field::new("ints", ints.data_type().clone(), true)),
+            Arc::new(ints.clone()) as ArrayRef,
+        )]);
+        let batch = RecordBatch::try_from_iter([
+            ("ints", Arc::new(ints) as ArrayRef),
+            ("strings", Arc::new(strings) as ArrayRef),
+            ("string_views", Arc::new(string_views) as ArrayRef),
+            ("binary_views", Arc::new(binary_views) as ArrayRef),
+            ("nested", Arc::new(nested) as ArrayRef),
+        ])
+        .unwrap();
+        let row = batch.slice(5, 1);
+        let copy = copy_row(&row).unwrap();
+        assert_eq!(copy, row);
+        let held = copy.get_array_memory_size();
+        assert!(held < 8 << 10, "{held} bytes for about 2 KiB of values");
+    }
+
+    /// A delete that loses to a partial update leaves nothing to take the
+    /// omitted columns from, so they come from the base row in either order.
+    #[test]
+    fn test_partial_update_and_older_delete_in_each_arrival_order() {
+        let delete = |buffer: &mut KeyBasedFileGroupRecordBuffer| {
+            let delete = DeleteRecord {
+                record_key: "k1".to_string(),
+                ordering_value: Some(OrderingValue::Long(7)),
+            };
+            buffer.process_next_deleted_record(delete, "k1").unwrap();
+        };
+        for delete_first in [true, false] {
+            let mut buffer = build_pu_event_buffer();
+            if delete_first {
+                delete(&mut buffer);
+            }
+            let update = from_partial_block(pu_event_partial("k1", 9, 99));
+            buffer.process_next_data_record(update, "k1").unwrap();
+            if !delete_first {
+                delete(&mut buffer);
+            }
+            assert_eq!(
+                pu_event_drain(buffer),
+                (9, 99, Some("keep".to_string())),
+                "delete first: {delete_first}"
+            );
+        }
+    }
+
+    /// A full row written before a column was added is not a partial update, so
+    /// when it wins, it doesn't take the column from the row it beat.
+    #[test]
+    fn test_full_row_without_a_later_column_takes_nothing_from_an_older_row() {
+        let mut buffer = build_pu_event_buffer();
+        for record in [
+            pu_event_partial("k1", 9, 99),
+            pu_event_full("k1", 7, 20, "full"),
+        ] {
+            buffer.process_next_data_record(record, "k1").unwrap();
+        }
+        let kept = buffer.base.records.get("k1").unwrap().unwrap();
+        assert_eq!(kept.ordering_value, Some(OrderingValue::Long(9)));
+        assert!(kept.schema().unwrap().index_of("note").is_err());
+    }
+
+    /// [`pu_event_schema`] rows of one key written while `note` was still an int.
+    fn pu_event_int_note(ts: i64, note: i32) -> RecordBatch {
+        let mut fields = pu_event_schema().fields().to_vec();
+        fields[3] = Arc::new(Field::new("note", DataType::Int32, true));
+        RecordBatch::try_new(
+            Arc::new(Schema::new(fields)),
+            vec![
+                Arc::new(StringArray::from(vec!["k1"])) as _,
+                Arc::new(Int64Array::from(vec![ts])) as _,
+                Arc::new(Int32Array::from(vec![20])) as _,
+                Arc::new(Int32Array::from(vec![note])) as _,
+            ],
+        )
+        .unwrap()
+    }
+
+    /// `note` was an int when the first records were written and is a string now.
+    /// The value that wins is read as a string, whichever type it was written with.
+    #[test]
+    fn test_partial_updates_across_a_widened_column() {
+        let record =
+            |batch, ts| BufferedRecord::new_data("k1".into(), batch, Some(OrderingValue::Long(ts)));
+        let int_full = |ts| record(pu_event_int_note(ts, 7), ts);
+        let int_partial = |ts| {
+            let without_a = pu_event_int_note(ts, 7).project(&[0, 1, 3]).unwrap();
+            from_partial_block(record(without_a, ts))
+        };
+        let partial = |ts| from_partial_block(pu_event_partial("k1", ts, 99));
+        let note = |ts| from_partial_block(pu_event_partial_note("k1", ts, "new"));
+        let cases = [
+            (
+                "two partials",
+                vec![int_partial(8), partial(9)],
+                (9, 99, "7"),
+            ),
+            (
+                "older full row",
+                vec![partial(9), int_full(7)],
+                (9, 99, "7"),
+            ),
+            (
+                "older full row, then a newer note",
+                vec![partial(9), int_full(7), note(10)],
+                (10, 99, "new"),
+            ),
+            (
+                "older note, then a newer one",
+                vec![int_partial(8), note(9)],
+                (9, 10, "new"),
+            ),
+        ];
+        for (name, records, (ts, a, note)) in cases {
+            let mut buffer = build_pu_event_buffer();
+            for record in records {
+                buffer.process_next_data_record(record, "k1").unwrap();
+            }
+            assert_eq!(
+                pu_event_drain(buffer),
+                (ts, a, Some(note.to_string())),
+                "{name}"
+            );
+        }
     }
 
     /// Whether two log records fold does not depend on the projection. `k1`'s

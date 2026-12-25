@@ -296,6 +296,21 @@ pub enum QuickstartTripsTable {
     /// gold_data = Spark `SELECT *` snapshot, 2 rows.
     #[strum(serialize = "table_partial_update_event_time")]
     MorPartialUpdateEventTime,
+    /// v9 MOR non-partitioned, EVENT_TIME_ORDERING, where a PARTIAL-update log
+    /// block and a block of full rows touch the same key, in each arrival order.
+    ///
+    /// Provenance: `table_partial_update_older_full_row.sql` beside this zip
+    /// (Spark 3.5 / Hudi 1.2.1).
+    /// Schema: id STRING, ts LONG, a STRING, b STRING (non-partitioned).
+    /// Layout: base .parquet (5 rows at ts 100) + a partial update of `ts`,`a` +
+    /// full rows + a partial update of `ts`,`a` + a delete, each its own log file.
+    /// Semantics: the partial updates omit `b`. `k1` and `k2` get a full row that
+    /// loses to the partial update before it, and still take `b` from that row,
+    /// not from the base file. `k3` gets the two in the other order. The full row
+    /// of `k5` wins. `k4` is deleted.
+    /// gold_data = Spark `SELECT *` snapshot, 4 rows.
+    #[strum(serialize = "table_partial_update_older_full_row")]
+    MorPartialUpdateOlderFullRow,
     /// v9 MOR non-partitioned, base + 1 HFILE-format log file
     /// (`HFILE_DATA_BLOCK`).
     ///
