@@ -316,7 +316,7 @@ pub(super) async fn index_slices(
     let builds: HashSet<String> = slices
         .iter()
         .flat_map(|(_, base, logs)| base.iter().chain(logs))
-        .filter_map(|path| build_instant(path, &instants))
+        .filter_map(|path| build_instant(path, file_sizes.get(path).copied(), &instants))
         .filter(|instant| {
             instants
                 .completion_time(instant)
@@ -343,21 +343,22 @@ pub(super) async fn index_slices(
 ///
 /// `create index` builds with an instant of the metadata table's own, and
 /// asynchronous indexing with one like those of the data timeline.
-fn build_instant(path: &str, instants: &CommittedInstants) -> Option<String> {
+fn build_instant(path: &str, size: Option<u64>, instants: &CommittedInstants) -> Option<String> {
     let name = path.rsplit('/').next()?;
     if name.starts_with('.') {
         let log: LogFile = name.parse().ok()?;
-        let starts_group = log.write_token == INITIAL_LOG_WRITE_TOKEN;
-        return (starts_group || Table::is_partition_build_instant(&log.delta_commit_time))
+        let is_empty = size.is_some_and(|size| size <= EMPTY_LOG_SIZE);
+        return (is_empty || Table::is_partition_build_instant(&log.delta_commit_time))
             .then_some(log.delta_commit_time);
     }
     let base: BaseFile = name.parse().ok()?;
     (!instants.is_compaction(&base.commit_time)).then_some(base.commit_time)
 }
 
-/// The write token of the empty log file that starts each file group of an
-/// index partition, which no task writes.
-const INITIAL_LOG_WRITE_TOKEN: &str = "0-0-0";
+/// The size of the log file that starts each file group of an index partition: a
+/// delete block without keys. Its write token `0-0-0` does not tell it, since
+/// this crate gives that to every index log file it writes.
+const EMPTY_LOG_SIZE: u64 = 80;
 
 /// A file group of an index partition: file id, base file and log files.
 pub(super) type IndexSlice = (String, Option<String>, Vec<String>);
@@ -636,7 +637,7 @@ mod tests {
             ]
             .map(|name| crate::storage::file_metadata::FileMetadata::new(name, 0)),
         );
-        let build = |name: &str| build_instant(&format!("p/{name}"), &instants);
+        let build = |name: &str, size| build_instant(&format!("p/{name}"), Some(size), &instants);
         // `create index`, asynchronous indexing, and an instant that is no
         // longer on the timeline, which may have been either.
         for instant in [
@@ -646,13 +647,25 @@ mod tests {
         ] {
             let expected = Some(instant.to_string());
             let base = format!("s-0000-0_1-2-3_{instant}.hfile");
-            assert_eq!(build(&base), expected);
+            assert_eq!(build(&base, 9_000), expected);
             let first_log = format!(".s-0000-0_{instant}.log.1_0-0-0");
-            assert_eq!(build(&first_log), expected);
+            assert_eq!(build(&first_log, EMPTY_LOG_SIZE), expected);
         }
         // A compaction, and the changes of a commit.
-        assert_eq!(build("s-0000-0_1-2-3_20260101000002000.hfile"), None);
-        assert_eq!(build(".s-0000-0_20260101000001000.log.1_1-2-3"), None);
+        let compacted = "s-0000-0_1-2-3_20260101000002000.hfile";
+        assert_eq!(build(compacted, 9_000), None);
+        let one_delete = crate::write::build_delete_log_block(
+            "20260101000001000",
+            &[("k".to_string(), "record_index".to_string())],
+            0,
+        )
+        .unwrap();
+        for log in [
+            ".s-0000-0_20260101000001000.log.1_1-2-3",
+            ".s-0000-0_20260101000001000.log.1_0-0-0",
+        ] {
+            assert_eq!(build(log, one_delete.len() as u64), None);
+        }
     }
 
     /// A missing shard also shrinks the modulus, so the keys it misroutes are

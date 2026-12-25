@@ -660,3 +660,35 @@ async fn test_a_filter_on_a_key_of_another_type_is_not_looked_up() {
         assert_eq!(rows(&[key, meta]).await, 2);
     }
 }
+
+/// A write after the table was opened adds to the index without rebuilding it,
+/// so the open table keeps using it.
+#[tokio::test]
+async fn test_an_open_table_uses_the_index_after_later_writes() {
+    for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
+        let dir = tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        let mut table = Table::create(path)
+            .with_table_name("t")
+            .with_record_key_fields(["id"])
+            .with_table_type(table_type)
+            .with_record_index_enabled(true)
+            .with_option("hoodie.parquet.small.file.limit", "0")
+            .create()
+            .await
+            .unwrap();
+        for group in 0..3 {
+            table.append([batch(group, 100)]).await.unwrap();
+        }
+        let opened = Table::new(path).await.unwrap();
+        let lookup = filters(&[("id", "=", "k04")]);
+        let found = (1, vec!["k04".to_string()]);
+        assert_eq!(slices_and_ids(&opened, &lookup).await, found);
+        table.append([batch(3, 100)]).await.unwrap();
+        assert_eq!(slices_and_ids(&opened, &lookup).await, found);
+        // As well when it first looks after the write.
+        let opened = Table::new(path).await.unwrap();
+        table.append([batch(4, 100)]).await.unwrap();
+        assert_eq!(slices_and_ids(&opened, &lookup).await, found);
+    }
+}
