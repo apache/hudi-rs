@@ -64,9 +64,10 @@ use crate::file_group::reader_v2::record_merger::{
     BufferedRecordMergerFactory, should_keep_newer_record,
 };
 use crate::file_group::reader_v2::update_processor::{UpdateStats, create_update_processor};
+use arrow_array::cast::AsArray;
 use arrow_array::{
     Array, ArrayRef, BinaryArray, BooleanArray, Int32Array, Int64Array, LargeBinaryArray,
-    LargeStringArray, RecordBatch, StringArray,
+    LargeStringArray, RecordBatch, StringArray, UInt32Array,
 };
 use arrow_buffer::BooleanBufferBuilder;
 use arrow_schema::DataType;
@@ -1042,9 +1043,10 @@ impl KeyBasedFileGroupRecordBuffer {
                 } else {
                     (&prior_batch, &ib, prior.ordering_value.clone())
                 };
+                let combined = overlay_partial_over_prior(winner, loser, &union)?;
                 Ok(Some(BufferedRecord::new_data(
                     record.record_key.clone(),
-                    overlay_partial_over_prior(winner, loser, &union)?,
+                    copy_row(&combined)?,
                     ordering_value,
                 )))
             })?;
@@ -1067,6 +1069,17 @@ impl KeyBasedFileGroupRecordBuffer {
             // The fill only rewrites default/sentinel columns and never touches
             // `ordering_value`, so it cannot change the winner; a same-ordering tie
             // keeps the incoming (new) as the winner, matching `should_keep_newer_record`.
+            let fill = |winner, loser: &RecordBatch| -> Result<BufferedRecord> {
+                let (filled, changed) = self.fill_partial(winner, loser, 0)?;
+                if changed && let Some(row) = filled.get_record() {
+                    return Ok(BufferedRecord::new_data(
+                        filled.record_key,
+                        copy_row(&row)?,
+                        filled.ordering_value,
+                    ));
+                }
+                Ok(filled)
+            };
             let stored = match self.base.records.get(&key)? {
                 None => record, // no prior: nothing to fill from; store as-is.
                 Some(prior) => {
@@ -1074,14 +1087,14 @@ impl KeyBasedFileGroupRecordBuffer {
                         || should_keep_newer_record(&prior, &record);
                     if new_wins {
                         match prior.get_record() {
-                            Some(prior_batch) => self.fill_partial(record, &prior_batch, 0)?.0,
+                            Some(prior_batch) => fill(record, &prior_batch)?,
                             // Prior is a delete tombstone → nothing to fill from.
                             None => record,
                         }
                     } else {
                         // Existing wins: back-fill existing from the incoming loser.
                         match record.get_record() {
-                            Some(incoming_batch) => self.fill_partial(prior, &incoming_batch, 0)?.0,
+                            Some(incoming_batch) => fill(prior, &incoming_batch)?,
                             // Incoming is a tombstone (no columns) → keep existing.
                             None => prior,
                         }
@@ -1739,6 +1752,28 @@ pub(crate) fn pad_partial_to_target(
     })
 }
 
+/// A copy of a one-row batch that holds only the row. A slice holds the whole of
+/// the batch it was taken from, and the merge map charges each record for all it
+/// holds. `take` alone reserves a list the length of the source batch's values,
+/// and shares the buffers of a string or binary view.
+fn copy_row(row: &RecordBatch) -> Result<RecordBatch> {
+    let first = UInt32Array::from(vec![0]);
+    let columns = row
+        .columns()
+        .iter()
+        .map(|column| {
+            let mut column = arrow::compute::take(column, &first, None)?;
+            column.shrink_to_fit();
+            Ok(match column.data_type() {
+                DataType::Utf8View => Arc::new(column.as_string_view().gc()) as ArrayRef,
+                DataType::BinaryView => Arc::new(column.as_binary_view().gc()) as ArrayRef,
+                _ => column,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(RecordBatch::try_new(row.schema(), columns)?)
+}
+
 /// Schema union of a partial `incoming` record over a `prior` record: the
 /// prior's fields followed by any incoming field the prior lacks. Used for the
 /// log-vs-log partial merge so the buffered result carries the columns from BOTH
@@ -2325,6 +2360,7 @@ mod tests {
     use crate::file_group::reader_v2::buffered_record::OrderingValue;
     use crate::file_group::reader_v2::schema_handler::FileGroupReaderSchemaHandler;
     use crate::file_group::record_batches::RecordBatches;
+    use arrow_array::types::Int32Type;
     use arrow_array::{Int32Array, Int64Array, StringArray};
     use arrow_schema::{DataType, Field, Schema};
     use std::sync::Arc;
@@ -7144,6 +7180,123 @@ mod tests {
             (9, 99, Some("late".to_string())),
             "winner keeps a=99 at ts=9; the losing partial still contributes note"
         );
+    }
+
+    /// Full rows updated by a later block of partial updates are charged for their
+    /// own rows, not each for the whole of both blocks.
+    #[test]
+    fn test_full_rows_updated_by_partial_updates_hold_only_their_rows() {
+        const ROWS: usize = 1024;
+        let keys: Vec<String> = (0..ROWS).map(|i| format!("k{i}")).collect();
+        let note = "x".repeat(1024);
+        let full = |ts: i64| {
+            RecordBatch::try_new(
+                pu_event_schema(),
+                vec![
+                    Arc::new(StringArray::from_iter_values(&keys)) as _,
+                    Arc::new(Int64Array::from(vec![ts; ROWS])) as _,
+                    Arc::new(Int32Array::from(vec![ts as i32; ROWS])) as _,
+                    Arc::new(StringArray::from(vec![note.as_str(); ROWS])) as _,
+                ],
+            )
+            .unwrap()
+        };
+        let partial = full(9).project(&[0, 1, 2]).unwrap();
+
+        let mut buffer = build_pu_event_buffer();
+        for (batch, instant) in [(full(7), "i1"), (partial, "i2")] {
+            buffer
+                .process_data_block(&mut make_data_block(batch, instant))
+                .unwrap();
+        }
+        // `note` comes from the full row, and every other column from the update.
+        let updated = buffer.base.records.get("k1").unwrap().unwrap();
+        assert_eq!(updated.get_record().unwrap(), full(9).slice(1, 1));
+        let peak = buffer.merge_map_peak_in_memory_bytes();
+        assert!(peak < 16 << 20, "{peak} bytes for about 1 MiB of rows");
+    }
+
+    /// Rows whose default or placeholder column is filled from another log record
+    /// are charged for their own rows, whichever of the two arrives first.
+    #[test]
+    fn test_log_records_filled_from_each_other_hold_only_their_rows() {
+        const ROWS: usize = 256;
+        let keys: Vec<String> = (0..ROWS).map(|i| format!("k{i}")).collect();
+        let value = "x".repeat(1024);
+        let block = |payload: Option<&str>, ts: i64| {
+            RecordBatch::try_new(
+                toasted_schema(),
+                vec![
+                    Arc::new(StringArray::from_iter_values(&keys)) as _,
+                    Arc::new(StringArray::from(vec![payload; ROWS])) as _,
+                    Arc::new(Int64Array::from(vec![ts; ROWS])) as _,
+                ],
+            )
+            .unwrap()
+        };
+        let mut peaks = vec![];
+        for (rule, missing) in [("default", None), ("placeholder", Some(TOASTED_SENTINEL))] {
+            let older = block(Some(&value), 1);
+            let newer = block(missing, 2);
+            for (order, blocks) in [
+                ("newer last", [older.clone(), newer.clone()]),
+                ("newer first", [newer, older]),
+            ] {
+                let mut buffer = match missing {
+                    None => build_ignore_defaults_buffer(),
+                    Some(_) => build_toasted_buffer(),
+                };
+                for batch in blocks {
+                    buffer
+                        .process_data_block(&mut make_data_block(batch, "i1"))
+                        .unwrap();
+                }
+                let filled = buffer.base.records.get("k1").unwrap().unwrap();
+                assert_eq!(
+                    filled.get_record().unwrap(),
+                    block(Some(&value), 2).slice(1, 1),
+                    "{rule}, {order}"
+                );
+                peaks.push((rule, order, buffer.merge_map_peak_in_memory_bytes()));
+            }
+        }
+        assert!(
+            peaks.iter().all(|(_, _, peak)| *peak < 4 << 20),
+            "about 256 KiB of rows: {peaks:?}"
+        );
+    }
+
+    /// A copied row keeps its values and lets go of the batch it was sliced from,
+    /// whether its columns are lists, views or structs.
+    #[test]
+    fn test_copy_row_holds_only_the_row() {
+        const ROWS: i32 = 1024;
+        let ints = arrow_array::ListArray::from_iter_primitive::<Int32Type, _, _>(
+            (0..ROWS).map(|row| Some((0..256).map(move |i| Some(row + i)))),
+        );
+        let strings =
+            StringArray::from_iter_values((0..ROWS).map(|row| row.to_string().repeat(100)));
+        let string_views = arrow_array::StringViewArray::from_iter_values(
+            (0..ROWS).map(|row| row.to_string().repeat(100)),
+        );
+        let binary_views = string_views.clone().to_binary_view();
+        let nested = arrow_array::StructArray::from(vec![(
+            Arc::new(Field::new("ints", ints.data_type().clone(), true)),
+            Arc::new(ints.clone()) as ArrayRef,
+        )]);
+        let batch = RecordBatch::try_from_iter([
+            ("ints", Arc::new(ints) as ArrayRef),
+            ("strings", Arc::new(strings) as ArrayRef),
+            ("string_views", Arc::new(string_views) as ArrayRef),
+            ("binary_views", Arc::new(binary_views) as ArrayRef),
+            ("nested", Arc::new(nested) as ArrayRef),
+        ])
+        .unwrap();
+        let row = batch.slice(5, 1);
+        let copy = copy_row(&row).unwrap();
+        assert_eq!(copy, row);
+        let held = copy.get_array_memory_size();
+        assert!(held < 8 << 10, "{held} bytes for about 2 KiB of values");
     }
 
     /// Whether two log records fold does not depend on the projection. `k1`'s
