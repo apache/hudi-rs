@@ -1417,11 +1417,14 @@ async fn committed_file_ids<'a>(
         .iter()
         .map(|partition| storage.list_files(Some(partition)))
         .collect();
-    let listings: Vec<_> = futures::stream::iter(lists)
-        .buffered(write_task_parallelism(table))
-        .try_collect()
-        .await?;
-    for (partition, files) in unlisted.into_iter().zip(listings) {
+    // Each listing is folded in as it arrives, in order, so at most the
+    // parallelism's worth of listings are held at once.
+    let mut listings = futures::stream::iter(lists).buffered(write_task_parallelism(table));
+    let mut partitions = unlisted.iter().copied();
+    while let Some(files) = listings.try_next().await? {
+        let Some(partition) = partitions.next() else {
+            break;
+        };
         let mut ids = HashMap::new();
         for file in files {
             // A log-only file group has no base file, and its ID is as taken.
@@ -1515,12 +1518,15 @@ async fn latest_completed_base_files<'a>(
         .keys()
         .map(|partition| storage.list_files(Some(partition)))
         .collect();
-    let listings: Vec<_> = futures::stream::iter(lists)
-        .buffered(parallelism)
-        .try_collect()
-        .await?;
     let mut latest: HashMap<(&str, &str), BaseFile> = HashMap::new();
-    for ((partition, file_ids), files) in groups.into_iter().zip(listings) {
+    // Each listing is folded in as it arrives, in order, so at most
+    // `parallelism` listings are held at once.
+    let mut listings = futures::stream::iter(lists).buffered(parallelism);
+    let mut groups = groups.iter();
+    while let Some(files) = listings.try_next().await? {
+        let Some((&partition, file_ids)) = groups.next() else {
+            break;
+        };
         for file in files {
             if file.name.starts_with('.') {
                 continue;
