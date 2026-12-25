@@ -145,7 +145,7 @@ pub struct KeyBasedFileGroupRecordBuffer {
     /// TOAST: `__debezium_unavailable_value`): a winning log column equal to `v`
     /// is replaced with the prior base value during merge. `None` disables the
     /// rule (the common case) so non-partial-update reads pay nothing. Read from
-    /// `hoodie.record.merge.property.partial.update.unavailable.value`.
+    /// `hoodie.record.merge.property.hoodie.write.partial.update.unavailable.value`.
     unavailable_value: Option<String>,
 
     /// Partial-update `IGNORE_DEFAULTS` flag. `true` when the table's
@@ -203,9 +203,9 @@ enum DefaultRetain {
 /// Reader-config key carrying the Debezium-style partial-update "unavailable
 /// value" sentinel (set by Hudi's `HoodieTableConfig` for payloads like
 /// `PostgresDebeziumAvroPayload`). Mirrors Java's
-/// `RECORD_MERGE_PROPERTY_PREFIX + "partial.update.unavailable.value"`.
+/// `RECORD_MERGE_PROPERTY_PREFIX + PARTIAL_UPDATE_UNAVAILABLE_VALUE`.
 const PARTIAL_UPDATE_UNAVAILABLE_VALUE: &str =
-    "hoodie.record.merge.property.partial.update.unavailable.value";
+    "hoodie.record.merge.property.hoodie.write.partial.update.unavailable.value";
 
 /// Table-config key carrying the partial-update mode
 /// (`hoodie.table.partial.update.mode`; set by Hudi's `HoodieTableConfig`, e.g.
@@ -8332,7 +8332,7 @@ mod tests {
     //      (base) value for that column (Postgres TOAST / FILL_UNAVAILABLE).
     //
     // Rule 3 is implemented via `fill_unavailable_from_base` (gated on the
-    // `hoodie.record.merge.property.partial.update.unavailable.value` config):
+    // `hoodie.record.merge.property.hoodie.write.partial.update.unavailable.value` config):
     // when a winning log column equals the sentinel, the prior base value is
     // kept. This test asserts that Postgres semantics: without the rule the log
     // wins wholesale and the sentinel string leaks into the output.
@@ -8355,7 +8355,8 @@ mod tests {
         // HoodieTableConfig auto-derives it): toasted columns carrying this
         // sentinel keep the prior base value.
         ctx.hoodie_reader_config.insert(
-            "hoodie.record.merge.property.partial.update.unavailable.value".to_string(),
+            "hoodie.record.merge.property.hoodie.write.partial.update.unavailable.value"
+                .to_string(),
             "__debezium_unavailable_value".to_string(),
         );
         ctx.rebuild_record_context(String::new());
