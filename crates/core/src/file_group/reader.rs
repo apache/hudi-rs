@@ -232,9 +232,6 @@ impl FileGroupReader {
     ) -> Result<Self> {
         let mut final_opts = hudi_configs.as_options();
         final_opts.extend(extra_hudi_opts);
-        // These options skip `validate_configs`, and a read can set half a
-        // custom delete marker in its own options.
-        DeleteContext::get_custom_delete_marker(&final_opts)?;
         let hudi_configs = Arc::new(HudiConfigs::new(final_opts));
         let storage_opts = Arc::new(storage_opts);
         let storage = match shared {
@@ -249,6 +246,10 @@ impl FileGroupReader {
         storage: Arc<Storage>,
     ) -> Result<Self> {
         crate::storage::reader::stream_window_size(&hudi_configs)?;
+        // Checked here rather than when the table is opened, so a table that
+        // stores half a custom delete marker can still be inspected; Java also
+        // fails only once rows are read or written.
+        DeleteContext::get_custom_delete_marker(hudi_configs.raw_options())?;
         let format = BaseFileFormatValue::resolve_from_configs(&hudi_configs, None)?;
         let base_file_reader = Self::create_optional_base_file_reader(&storage, &format)?;
 
@@ -2619,6 +2620,37 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, CoreError::Unsupported(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn test_constructors_refuse_half_a_custom_delete_marker() {
+        use crate::config::error::ConfigError;
+
+        let base_uri = get_base_uri_with_valid_props_minimum();
+        let half = [("hoodie.payload.delete.field", "op")];
+        let assert_refused = |err: CoreError| {
+            assert!(
+                matches!(&err, CoreError::Config(ConfigError::InvalidValue(msg))
+                    if msg.contains("hoodie.payload.delete.field=op is set without")),
+                "{err:?}"
+            );
+        };
+
+        let mut props = table_properties_of(&base_uri);
+        props.extend(half.map(|(k, v)| (k.to_string(), v.to_string())));
+        assert_refused(
+            FileGroupReader::new_with_resolved_options(
+                &get_non_existent_base_uri(),
+                props,
+                empty_options(),
+            )
+            .unwrap_err(),
+        );
+        assert_refused(
+            FileGroupReader::new_with_options(&base_uri, half)
+                .await
+                .unwrap_err(),
+        );
     }
 
     /// A reader built from shipped properties reads an evolved table the way a

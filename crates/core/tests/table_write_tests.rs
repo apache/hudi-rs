@@ -5893,8 +5893,9 @@ async fn test_merge_on_read_projection_without_custom_delete_marker_column() {
 
 /// A custom delete marker with only one of `hoodie.payload.delete.field` and
 /// `hoodie.payload.delete.marker` set is refused when the table is created,
-/// opened or read, as Java refuses it, rather than ignored with the rows meant
-/// as deletes left visible.
+/// read or written, as Java refuses it, rather than ignored with the rows meant
+/// as deletes left visible. A table that already holds half of one still opens
+/// and can be inspected, as in Java.
 #[tokio::test]
 async fn test_half_configured_custom_delete_marker_is_refused() {
     let dir = tempdir().unwrap();
@@ -5913,6 +5914,32 @@ async fn test_half_configured_custom_delete_marker_is_refused() {
                 && err.to_string().contains(&format!("{set} is set without")),
             "unexpected error: {err}"
         );
+    };
+    let assert_reads_and_writes_refused = |mut table: Table, set: String| async move {
+        assert!(!table.get_schema().await.unwrap().fields().is_empty());
+        assert!(
+            !table
+                .get_file_slices(&ReadOptions::new())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        for version in ["1", "2"] {
+            let options = ReadOptions::new()
+                .with_hudi_option("hoodie.read.file.group.reader.version", version);
+            let err = table
+                .read(&options)
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("a read must refuse half a custom delete marker"));
+            assert_refused(err, &set);
+        }
+        let err = table
+            .upsert([ordered_op_batch(vec![("b", 20, 200, "D")])])
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("a write must refuse half a custom delete marker"));
+        assert_refused(err, &set);
     };
 
     let err = create()
@@ -5937,12 +5964,17 @@ async fn test_half_configured_custom_delete_marker_is_refused() {
         .await
         .unwrap();
 
-    let err = Table::new_with_options(base_uri, [("hoodie.payload.delete.marker", "D")])
-        .await
-        .err()
-        .unwrap_or_else(|| panic!("opening must refuse a delete marker without a field"));
-    assert_refused(err, "hoodie.payload.delete.marker=D");
+    rewrite_table_props(dir.path(), &[], &[("hoodie.payload.delete.field", "op")]);
+    let stored = Table::new(base_uri).await.unwrap();
+    assert_reads_and_writes_refused(stored, "hoodie.payload.delete.field=op".to_string()).await;
+    rewrite_table_props(dir.path(), &["hoodie.payload.delete.field"], &[]);
 
+    let opened = Table::new_with_options(base_uri, [("hoodie.payload.delete.marker", "D")])
+        .await
+        .unwrap();
+    assert_reads_and_writes_refused(opened, "hoodie.payload.delete.marker=D".to_string()).await;
+
+    let table = Table::new(base_uri).await.unwrap();
     for (key, value) in [
         ("hoodie.payload.delete.field", "op"),
         ("hoodie.payload.delete.marker", "D"),
@@ -5959,6 +5991,11 @@ async fn test_half_configured_custom_delete_marker_is_refused() {
             assert_refused(err, &format!("{key}={value}"));
         }
     }
+    let rows = table.read(&ReadOptions::new()).await.unwrap();
+    assert_eq!(
+        rows_by_id(&rows),
+        vec![("a".to_string(), 10), ("b".to_string(), 2)]
+    );
 }
 
 /// `(id, city, v, meta{ts})` rows, for tables ordered by the nested `meta.ts`.
