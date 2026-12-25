@@ -43,9 +43,9 @@ use std::sync::Arc;
 const MICROS_PER_MILLIS: i64 = 1000;
 
 /// Field metadata key for the JSON default a non-nullable struct child is filled
-/// with when the source lacks it. Only the metadata table's record schema sets it;
-/// without it a missing non-nullable child is an error.
-pub(crate) const FIELD_DEFAULT_KEY: &str = "hudi.field.default";
+/// with when the source lacks it. Internal: without it a missing non-nullable child
+/// is an error.
+pub(crate) const FIELD_DEFAULT_KEY: &str = "__hudi_internal.field_default";
 
 /// `len` copies of `default`, the [`FIELD_DEFAULT_KEY`] value of `field`.
 fn default_array(field: &FieldRef, default: &str, len: usize) -> Result<ArrayRef> {
@@ -500,6 +500,8 @@ pub(crate) fn evolve_array(src: &ArrayRef, target_field: &FieldRef) -> Result<Ar
                     None if tf.is_nullable() => {
                         children.push(new_null_array(tf.data_type(), sa.len()))
                     }
+                    // Only the metadata table reader sets the key, and it removes it
+                    // before returning rows.
                     None => match tf.metadata().get(FIELD_DEFAULT_KEY) {
                         Some(default) => children.push(default_array(tf, default, sa.len())?),
                         None => {

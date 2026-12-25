@@ -861,8 +861,14 @@ async fn test_read_table_upgraded_from_0_15() -> Result<()> {
             upgraded_row("4", "la", 40.0)
         ]
     );
-    // A filter on the record key goes through the record index.
+    // The record index leaves one file of the two. Column stats can't: the file
+    // in `sf` holds keys 1 and 3.
     let by_key = ReadOptions::new().with_filters([("id", "=", "2")])?;
+    let table = Table::new(&cow).await?;
+    assert_eq!(table.get_file_slices(&ReadOptions::new()).await?.len(), 2);
+    let slices = table.get_file_slices(&by_key).await?;
+    let partitions: Vec<_> = slices.iter().map(|s| s.partition_path.as_str()).collect();
+    assert_eq!(partitions, ["nyc"]);
     assert_eq!(upgraded_rows(&cow, &by_key).await?, [nyc]);
     Ok(())
 }
@@ -879,8 +885,12 @@ async fn test_read_metadata_partitions_upgraded_from_0_15() -> Result<()> {
         .read_metadata_table_files_partition_arrow(&[])
         .await?;
     assert_eq!(files.schema(), current.schema());
-    let schema = format!("{:?}", files.schema());
-    assert!(!schema.contains("hudi.field.default"), "{schema}");
+    // The marker of a field's default stays inside the reader.
+    let assert_unmarked = |batch: &RecordBatch| {
+        let schema = format!("{:?}", batch.schema());
+        assert!(!schema.contains("__hudi_internal"), "{schema}");
+    };
+    assert_unmarked(&files);
 
     let cow = Table::new(&SampleTable::V9UpgradedFrom015.path_to_cow()).await?;
     let files = cow.read_metadata_table_files_partition_arrow(&[]).await?;
@@ -890,12 +900,14 @@ async fn test_read_metadata_partitions_upgraded_from_0_15() -> Result<()> {
             .read_metadata_table_partition_arrow("record_index", &[key])
             .await?;
         assert_eq!(entries.num_rows(), found, "{key}");
+        assert_unmarked(&entries);
     }
 
     // `fare` of the only file in `nyc`, which 0.15 wrote.
     let batch = cow
         .read_metadata_table_partition_arrow("column_stats", &[])
         .await?;
+    assert_unmarked(&batch);
     let stats = batch.column_by_name("ColumnStatsMetadata").unwrap();
     let stats = stats.as_struct();
     let text = |name: &str| stats.column_by_name(name).unwrap().as_string::<i32>();
