@@ -695,8 +695,6 @@ mod tests {
         }
     }
 
-    /// A missing shard also shrinks the modulus, so the keys it misroutes are
-    /// mostly ones that live in intact shards, not ones in the missing shard.
     /// A failed listing of the record index is an error. `None` is only for a table without a
     /// populated record index.
     #[tokio::test]
@@ -735,6 +733,8 @@ mod tests {
         assert!(indexed.is_none());
     }
 
+    /// A missing shard also shrinks the modulus, so the keys it misroutes are
+    /// mostly ones that live in intact shards, not ones in the missing shard.
     #[tokio::test]
     async fn test_lookup_errors_when_a_shard_is_missing() {
         use arrow_array::{Int64Array, RecordBatch, StringArray};

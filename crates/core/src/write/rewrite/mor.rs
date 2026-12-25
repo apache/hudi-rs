@@ -108,7 +108,7 @@ struct RowGroups {
     /// The (partition path, file id) of each row.
     of_rows: Vec<(String, String)>,
     /// The [`keys_stored_twice`] of those file groups.
-    stored_twice: HashSet<(String, String)>,
+    stored_twice: HashSet<(String, String, String)>,
 }
 
 /// Upserts each row to the file group its key is located in or, when
@@ -798,7 +798,11 @@ pub(super) async fn mor_update_filter(
         .collect();
     let row_groups = RowGroups {
         of_rows,
-        stored_twice: keys_stored_twice(&batch_record_keys(table, &old)?, &row_file_ids),
+        stored_twice: keys_stored_twice(
+            &batch_record_keys(table, &old)?,
+            &partition_paths_for_batch(&old),
+            &row_file_ids,
+        ),
     };
     // Drop meta so prepare_batches_for_write stamps the new commit instant.
     let data_only = crate::write::strip_meta_columns(&updated_rows)?;
@@ -841,7 +845,7 @@ pub(super) async fn mor_delete_keys(
 pub(super) async fn mor_delete_rows(
     table: &mut Table,
     rows: &[(HoodieKey, String)],
-    stored_twice: &HashSet<(String, String)>,
+    stored_twice: &HashSet<(String, String, String)>,
 ) -> Result<WriteResult> {
     let mut grouper = crate::index::CopyGrouper::with_capacity(rows.len());
     for (position, (key, file_id)) in rows.iter().enumerate() {

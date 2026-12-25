@@ -5765,8 +5765,8 @@ async fn test_delete_keys_keeps_the_index_entry_of_a_copy_in_another_partition()
 }
 
 /// Of a key stored twice in one merge-on-read file, the reader removes only the first row, whichever
-/// rows a statement matches and in either order of their ordering values. The index entry stays with
-/// the row that is left.
+/// rows a statement matches, or none when the first row is newer than the delete. The index entry
+/// stays with what is left.
 #[tokio::test]
 async fn test_mor_removing_a_key_stored_twice_in_a_file_keeps_its_index_entry() {
     for by_update in [false, true] {
@@ -5783,12 +5783,20 @@ async fn test_mor_removing_a_key_stored_twice_in_a_file_keeps_its_index_entry() 
                 } else {
                     table.delete(filter).await.unwrap();
                 }
+                // The update's marker keeps the value 10, older than the first row's 20.
+                let left = if by_update && stored == [20, 10] && filter == "value = 10" {
+                    vec![10, 20]
+                } else {
+                    vec![stored[1]]
+                };
+                let mut expected = vec![("a".to_string(), 5)];
+                expected.extend(left.into_iter().map(|value| ("b".to_string(), value)));
                 let rows = rows_by_id(&table.read(&ReadOptions::new()).await.unwrap());
-                assert!(rows.iter().any(|(id, _)| id == "b"), "{label}: {rows:?}");
+                assert_eq!(rows, expected, "{label}");
                 assert_eq!(
                     indexed_partitions(&table, &["a", "b"]).await,
                     [Some("city=sf".to_string()), Some("city=nyc".to_string())],
-                    "{label}: {rows:?}"
+                    "{label}"
                 );
             }
         }

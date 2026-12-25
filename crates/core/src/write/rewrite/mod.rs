@@ -649,12 +649,12 @@ type IndexedFileGroups = HashMap<String, (String, String)>;
 async fn indexed_file_groups_to_empty(
     table: &Table,
     record_keys: &[&str],
-    stored_twice: &HashSet<(String, String)>,
+    stored_twice: &HashSet<(String, String, String)>,
 ) -> Result<Option<IndexedFileGroups>> {
     let mut indexed = crate::index::indexed_file_groups(table, record_keys).await?;
     if let Some(indexed) = &mut indexed {
-        for (key, file_id) in stored_twice {
-            if indexed.get(key).is_some_and(|(_, file)| file == file_id) {
+        for (key, partition_path, file_id) in stored_twice {
+            if names_file_group(indexed, key, partition_path, file_id) {
                 indexed.remove(key);
             }
         }
@@ -706,7 +706,7 @@ pub async fn delete_filter(table: &mut Table, filter: Filter) -> Result<WriteRes
         if matched_rows.is_empty() {
             return Ok(WriteResult::default());
         }
-        let stored_twice = keys_stored_twice(&record_keys, &row_file_ids);
+        let stored_twice = keys_stored_twice(&record_keys, &partitions, &row_file_ids);
         return mor_delete_rows(table, &matched_rows, &stored_twice).await;
     }
 
