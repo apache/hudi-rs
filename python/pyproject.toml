@@ -48,7 +48,7 @@ devel = [
     "ruff==0.17.7",
     "mypy==2.4.1",
     "pre-commit",
-    "pandas>=2.2",
+    "pandas>=2.3.3",
     "polars>=1.0",
     "duckdb>=1.1",
 ]
