@@ -658,6 +658,7 @@ impl MergeHandle {
             event_time: !staged.ordering.is_empty(),
             variant_shredding: Arc::default(),
             collect_rli_deletes: false,
+            pending_clustering: None,
         };
         let ordering = staged.ordering.clone();
         let out_name = staged.file_name.clone();

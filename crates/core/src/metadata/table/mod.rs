@@ -2100,6 +2100,36 @@ mod tests {
         Ok(())
     }
 
+    /// Hudi 0.15 names the event-time merge strategy beside the metadata payload
+    /// class. The payload decides how the records of its metadata table merge.
+    #[tokio::test]
+    async fn reads_the_files_partition_of_a_table_written_by_hudi_0_15() -> Result<()> {
+        let table_path = SampleTable::V6MetadataTable.path_to_cow();
+        let table = Table::new(&table_path).await?;
+
+        let batch = table
+            .read_metadata_table_partition_arrow("files", &[])
+            .await?;
+        assert_eq!(batch.num_rows(), 3, "two partitions and the list of them");
+
+        let partition_schema = table.get_partition_schema().await?;
+        let pruner = PartitionPruner::new(&[], &partition_schema, table.hudi_configs.as_ref())?;
+        let records = table.read_metadata_table_files_partition(&pruner).await?;
+        for partition in ["city=nyc", "city=sf"] {
+            let mut on_disk: Vec<String> = std::fs::read_dir(format!("{table_path}/{partition}"))?
+                .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+                .collect::<std::io::Result<_>>()?;
+            on_disk.retain(|name| name.ends_with(".parquet"));
+            on_disk.sort();
+            assert_eq!(on_disk.len(), 2, "each partition was written twice");
+
+            let mut listed = records[partition].active_file_names();
+            listed.sort();
+            assert_eq!(listed, on_disk, "{partition}");
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn read_metadata_table_partition_arrow_rejects_an_undeclared_partition() -> Result<()> {
         let table = Table::new(&SampleTable::V9TxnsSimpleMeta.path_to_cow()).await?;
