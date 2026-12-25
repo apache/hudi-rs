@@ -270,9 +270,11 @@ archived. Slice planning on layout 2 reads it only to place the log file of an
 archived delta commit that a later base slice follows, when the plans of the
 active compactions after it cannot: it then reads the completion times of those
 instants from the history files whose range holds them. The MDT's own
-timeline is *not* archived yet. Java's archiver also holds data archival behind
-the latest MDT compaction; this one does not, since an archived instant's MDT
-log blocks stay readable through its active MDT deltacommit (§3.3).
+timeline is *not* archived yet. Like Java's archiver, this one keeps every data
+commit from the first that completed after the latest MDT compaction was
+requested, and archives nothing before the first MDT compaction: Java's MDT
+archiver goes as far as the active data timeline, and a reader skips the MDT log
+blocks of an instant that is active on neither timeline (§3.3).
 
 ## 4. Writing data
 
@@ -528,7 +530,7 @@ The acceptance gate for interop lives in
   upserts on the new base files, and rs then compacts Spark's log files. A
   pending rs compaction plan is read through by both engines and rolled back
   by the next rs compaction.
-- **L — savepoints**: rs lists a Spark savepoint and stops archival at it.
+- **N — savepoints**: rs lists a Spark savepoint and stops archival at it.
 
 ## 8. Module map
 
