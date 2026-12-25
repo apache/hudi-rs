@@ -39,6 +39,7 @@ use crate::file_group::incremental::{exact_instant_range, set_instants};
 use crate::file_group::log_file::reader::{LogFileReader, error_at};
 use crate::file_group::log_file::scanner::{LogFileScanner, ScanResult};
 use crate::file_group::log_file::summary::LogBlockSummary;
+use crate::file_group::reader_v2::delete_context::DeleteContext;
 use crate::file_group::reader_v2::metadata_merger::resolve_custom_merger;
 use crate::file_group::reader_v2::reader_context::{
     CONFIG_MERGE_TYPE, CompletionGateInputs, skips_merge,
@@ -244,6 +245,11 @@ impl FileGroupReader {
         hudi_configs: Arc<HudiConfigs>,
         storage: Arc<Storage>,
     ) -> Result<Self> {
+        crate::storage::reader::stream_window_size(&hudi_configs)?;
+        // Checked here rather than when the table is opened, so a table that
+        // stores half a custom delete marker can still be inspected; Java also
+        // fails only once rows are read or written.
+        DeleteContext::get_custom_delete_marker(hudi_configs.raw_options())?;
         let format = BaseFileFormatValue::resolve_from_configs(&hudi_configs, None)?;
         let base_file_reader = Self::create_optional_base_file_reader(&storage, &format)?;
 
@@ -2616,6 +2622,37 @@ mod tests {
         assert!(matches!(err, CoreError::Unsupported(_)), "{err:?}");
     }
 
+    #[tokio::test]
+    async fn test_constructors_refuse_half_a_custom_delete_marker() {
+        use crate::config::error::ConfigError;
+
+        let base_uri = get_base_uri_with_valid_props_minimum();
+        let half = [("hoodie.payload.delete.field", "op")];
+        let assert_refused = |err: CoreError| {
+            assert!(
+                matches!(&err, CoreError::Config(ConfigError::InvalidValue(msg))
+                    if msg.contains("hoodie.payload.delete.field=op is set without")),
+                "{err:?}"
+            );
+        };
+
+        let mut props = table_properties_of(&base_uri);
+        props.extend(half.map(|(k, v)| (k.to_string(), v.to_string())));
+        assert_refused(
+            FileGroupReader::new_with_resolved_options(
+                &get_non_existent_base_uri(),
+                props,
+                empty_options(),
+            )
+            .unwrap_err(),
+        );
+        assert_refused(
+            FileGroupReader::new_with_options(&base_uri, half)
+                .await
+                .unwrap_err(),
+        );
+    }
+
     /// A reader built from shipped properties reads an evolved table the way a
     /// table-built one does once it is handed the table's schema: a column added
     /// after the base file is null-filled for rows from the base file and present
@@ -4565,6 +4602,33 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn test_new_with_overrides_invalid_dfs_buffer_max_size_returns_config_error() {
+        use crate::config::error::ConfigError;
+        use crate::storage::reader::CONFIG_DFS_BUFFER_MAX_SIZE;
+
+        let dir = tempfile::tempdir().unwrap();
+        let base_url = url::Url::from_directory_path(dir.path()).unwrap();
+        let base_configs = Arc::new(HudiConfigs::new([(
+            HudiTableConfig::BasePath.as_ref(),
+            base_url.as_str(),
+        )]));
+        let extra_hudi_opts =
+            HashMap::from([(CONFIG_DFS_BUFFER_MAX_SIZE.to_string(), "abc".to_string())]);
+
+        let err = FileGroupReader::new_with_overrides(
+            None,
+            base_configs,
+            extra_hudi_opts,
+            HashMap::new(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, CoreError::Config(ConfigError::InvalidValue(_))),
+            "expected CoreError::Config(InvalidValue), got: {err:?}"
+        );
     }
 }
 

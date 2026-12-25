@@ -453,6 +453,7 @@ async fn test_commit_marked_file_without_status_deleted() {
         .await
         .unwrap();
     assert!(!dropped.exists());
+    assert!(markers(&table, &instant).await.is_empty());
     assert_eq!(rows(dir.path()).await, expected(&[("a", 1)]));
 }
 
@@ -5403,7 +5404,7 @@ async fn test_staged_instant_survives_another_writer() {
 #[tokio::test(start_paused = true)]
 async fn test_commit_heartbeat_expired_under_lock_refused() {
     let short = [
-        ("hoodie.client.heartbeat.interval_in_ms", "1000"),
+        ("hoodie.client.heartbeat.interval_in_ms", "60000"),
         ("hoodie.client.heartbeat.tolerable.misses", "2"),
     ];
     let dir = tempfile::tempdir().unwrap();
@@ -5429,7 +5430,7 @@ async fn test_commit_heartbeat_expired_under_lock_refused() {
         table.file_system_view.storage.object_store.clone(),
         completed_metadata,
         Box::pin(async {
-            tokio::time::advance(std::time::Duration::from_secs(3)).await;
+            tokio::time::advance(std::time::Duration::from_secs(180)).await;
         }),
     );
     set_store(&mut table, store.clone());
@@ -6598,4 +6599,112 @@ async fn test_verb_refused_when_another_writers_rollback_targets_it() {
             "{ctx}"
         );
     }
+}
+
+/// Requests by kind: `[GET, HEAD, LIST, PUT, DELETE, delete streams]`.
+fn tally(counts: &crate::storage::counting::RequestCounts) -> [usize; 6] {
+    [
+        counts.gets(),
+        counts.heads(),
+        counts.lists(),
+        counts.puts(),
+        counts.deletes(),
+        counts.delete_streams(),
+    ]
+}
+
+/// Stages `files` new base files in one partition under one instant and
+/// commits them, returning the commit's requests as [`tally`] counts them.
+async fn staged_commit_requests(metadata: bool, files: usize) -> [usize; 6] {
+    use crate::storage::counting::CountingObjectStore;
+    use crate::table::builder::TableBuilder;
+    use object_store::local::LocalFileSystem;
+
+    let dir = tempfile::tempdir().unwrap();
+    commit_base(&mut create_table(dir.path(), metadata).await).await;
+    let (store, counts) = CountingObjectStore::new(Arc::new(LocalFileSystem::new()));
+    let mut table = TableBuilder::from_base_uri(dir.path().to_str().unwrap())
+        .with_object_store(store)
+        .build()
+        .await
+        .unwrap();
+    let instant = table
+        .start_commit(WriteOperationType::Insert)
+        .await
+        .unwrap();
+    let mut statuses = Vec::new();
+    for n in 0..files {
+        let key = format!("k{n}");
+        statuses.push(stage(&table, &instant, "nyc", &format!("group-{n}"), &[(&key, 0)]).await);
+    }
+    let before = tally(&counts);
+    table
+        .commit(&instant, statuses, &schema(), &CommitOptions::default())
+        .await
+        .unwrap();
+    let after = tally(&counts);
+    assert!(markers(&table, &instant).await.is_empty());
+    std::array::from_fn(|i| after[i] - before[i])
+}
+
+/// A staged commit deletes its markers, one per file, in one delete stream,
+/// and makes no other request per file: against a one-file commit, it deletes
+/// one more object per file and opens no more delete streams.
+#[tokio::test]
+async fn test_staged_commit_deletes_markers_in_one_stream() {
+    for metadata in [false, true] {
+        let one = staged_commit_requests(metadata, 1).await;
+        for files in [10, 100] {
+            let ctx = format!("metadata table enabled: {metadata}, files: {files}");
+            let many = staged_commit_requests(metadata, files).await;
+            assert_eq!(many[..4], one[..4], "{ctx}: {many:?} against {one:?}");
+            assert_eq!(
+                many[4..],
+                [one[4] + files - 1, one[5]],
+                "{ctx}: {many:?} against {one:?}"
+            );
+        }
+    }
+}
+
+/// A marker whose delete fails stays after the commit, and the commit's other
+/// markers are still deleted, whichever marker the delete stream yields first.
+#[tokio::test]
+async fn test_staged_commit_failed_marker_delete_leaves_only_that_marker() {
+    // The first marker the delete stream yields, which is the one that fails.
+    static FAILED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    let dir = tempfile::tempdir().unwrap();
+    let mut table = create_table(dir.path(), false).await;
+    let instant = table
+        .start_commit(WriteOperationType::Insert)
+        .await
+        .unwrap();
+    let mut statuses = Vec::new();
+    for (n, key) in ["a", "b", "c"].into_iter().enumerate() {
+        statuses.push(stage(&table, &instant, "sf", &format!("group-{n}"), &[(key, 0)]).await);
+    }
+    let store = DeleteFails(
+        table.file_system_view.storage.object_store.clone(),
+        |path| {
+            path.contains(".marker.")
+                && FAILED
+                    .lock()
+                    .unwrap()
+                    .get_or_insert_with(|| path.to_string())
+                    .as_str()
+                    == path
+        },
+    );
+    set_store(&mut table, Arc::new(store));
+    table
+        .commit(&instant, statuses, &schema(), &CommitOptions::default())
+        .await
+        .unwrap();
+    let failed = FAILED.lock().unwrap().clone().unwrap();
+    let kept = failed
+        .split_once(&format!(".hoodie/.temp/{instant}/"))
+        .unwrap()
+        .1;
+    assert_eq!(markers(&table, &instant).await, [kept]);
+    assert_eq!(completed_files(dir.path(), &instant).len(), 1);
 }

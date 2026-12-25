@@ -768,6 +768,17 @@ mod tests {
     }
 
     #[test]
+    fn test_try_create_instant_longer_than_17_digits_keeps_milliseconds() {
+        let selector = create_test_selector(&[Action::Commit], &[State::Completed], None, None);
+        let instant = selector
+            .try_create_instant("20240101000000123001.commit")
+            .unwrap();
+
+        assert_eq!(instant.requested_time, "20240101000000123001");
+        assert_eq!(instant.epoch_millis, 1_704_067_200_123);
+    }
+
+    #[test]
     fn test_try_create_instant() {
         let selector = create_test_selector(&[Action::Commit], &[State::Completed], None, None);
         assert!(

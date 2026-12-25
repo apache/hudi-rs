@@ -17,6 +17,7 @@
  * under the License.
  */
 use crate::config::HudiConfigs;
+use crate::config::error::ConfigError;
 use bytes::Bytes;
 use object_store::path::Path as ObjPath;
 use object_store::{GetResult, ObjectMeta, ObjectStore, ObjectStoreExt};
@@ -115,7 +116,12 @@ pub fn hfile_whole_read_max_size(hudi_configs: &HudiConfigs) -> Result<u64> {
 /// byte count is an error rather than a silent fallback: someone setting this is
 /// tuning memory, and quietly giving them 16 MiB when they asked for 1 MiB is
 /// the failure this config exists to prevent.
-pub fn stream_window_size(hudi_configs: &HudiConfigs) -> Result<u64> {
+///
+/// # Errors
+///
+/// Returns [`ConfigError::InvalidValue`] if `hoodie.memory.dfs.buffer.max.size`
+/// is present and is not a positive `u64` byte count.
+pub fn stream_window_size(hudi_configs: &HudiConfigs) -> crate::config::error::Result<u64> {
     let Some(raw) = hudi_configs
         .as_options()
         .get(CONFIG_DFS_BUFFER_MAX_SIZE)
@@ -124,7 +130,7 @@ pub fn stream_window_size(hudi_configs: &HudiConfigs) -> Result<u64> {
         return Ok(DEFAULT_STREAM_WINDOW_SIZE);
     };
     match raw.trim().parse::<u64>() {
-        Ok(0) | Err(_) => Err(Error::other(format!(
+        Ok(0) | Err(_) => Err(ConfigError::InvalidValue(format!(
             "{CONFIG_DFS_BUFFER_MAX_SIZE} must be a positive integer byte count, got '{raw}'"
         ))),
         Ok(size) => Ok(size),
@@ -944,6 +950,10 @@ mod tests {
             let configs = HudiConfigs::new([(CONFIG_DFS_BUFFER_MAX_SIZE, bad)]);
             let err = stream_window_size(&configs)
                 .expect_err("'{bad}' is not a positive byte count and must not be accepted");
+            assert!(
+                matches!(err, ConfigError::InvalidValue(_)),
+                "the error must be ConfigError::InvalidValue, got: {err:?}"
+            );
             assert!(
                 format!("{err}").contains(CONFIG_DFS_BUFFER_MAX_SIZE),
                 "the error must name the config, got: {err}"
