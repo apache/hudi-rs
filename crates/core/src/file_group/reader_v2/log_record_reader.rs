@@ -514,10 +514,9 @@ pub(crate) async fn walk_log_headers(
     // that Pass 3's budget does not bound, so every walk reserves from this one
     // budget. With a single window for the scan, only the first of a slice's
     // large log files could keep its prefix.
+    let window_size = crate::storage::reader::stream_window_size(&hudi_configs)?;
     let resident_budget = Arc::new(ResidentBudget::new(
-        crate::storage::reader::stream_window_size(&hudi_configs)
-            .unwrap_or(0)
-            .saturating_mul(LOG_FILE_WALK_CONCURRENCY as u64),
+        window_size.saturating_mul(LOG_FILE_WALK_CONCURRENCY as u64),
     ));
     // Walk headers only, out of a bounded fetch window. Passes 1 and 2
     // read nothing but a block's header, so the gates below decide what is
@@ -798,8 +797,7 @@ impl BaseHoodieLogRecordReader {
         hudi_configs: &crate::config::HudiConfigs,
         ordered: &mut [LogBlock],
     ) -> Result<()> {
-        let budget = crate::storage::reader::stream_window_size(hudi_configs)
-            .map_err(crate::error::CoreError::ReadLogFileError)?;
+        let budget = crate::storage::reader::stream_window_size(hudi_configs)?;
         let decoder = self.block_decoder();
         let windows = Self::plan_content_windows(ordered, budget);
         log::debug!(

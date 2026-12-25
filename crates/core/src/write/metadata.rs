@@ -18,7 +18,7 @@
  */
 //! Metadata table bootstrap and files / record_index / stats partition updates.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::Result;
 use crate::config::properties::escape_property;
@@ -1947,16 +1947,35 @@ pub(crate) async fn mdt_partition_latest_slices_with_sizes(
     Vec<(String, Option<String>, Vec<String>)>,
     HashMap<String, u64>,
 )> {
+    Ok(
+        match mdt_partition_latest_slices_with_instants(storage, partition).await? {
+            Some((slices, sizes, _)) => (slices, sizes),
+            None => (Vec::new(), HashMap::new()),
+        },
+    )
+}
+
+/// The latest slice of each file group of a metadata table partition: file id,
+/// base file and log files.
+type PartitionSlices = Vec<(String, Option<String>, Vec<String>)>;
+
+/// [`mdt_partition_latest_slices_with_sizes`] with the instants that fence the
+/// base files, listed after the partition. `None` when it does not exist.
+pub(crate) async fn mdt_partition_latest_slices_with_instants(
+    storage: &Storage,
+    partition: &str,
+) -> Result<Option<(PartitionSlices, HashMap<String, u64>, CommittedInstants)>> {
     let dir = format!("{METADATA_BASE}/{partition}");
     let Some(listed) = list_mdt_partition(storage, &dir).await? else {
-        return Ok((Vec::new(), HashMap::new()));
+        return Ok(None);
     };
     let sizes = listed
         .iter()
         .map(|file| (format!("{dir}/{}", file.name), file.size))
         .collect();
-    let slices = mdt_partition_latest_slices_fenced(storage, partition, None, Some(listed)).await?;
-    Ok((slices, sizes))
+    let committed = CommittedInstants::list(storage).await?;
+    let slices = latest_slices_of(partition, listed, &committed)?;
+    Ok(Some((slices, sizes, committed)))
 }
 
 /// [`mdt_partition_latest_slices_with_sizes`] for the write in progress on
@@ -2049,6 +2068,9 @@ pub(crate) struct CommittedInstants {
     /// Completed instants, each with its completion time when the timeline
     /// records one.
     completed: HashMap<String, Option<String>>,
+    /// Those of [`Self::completed`] that are compactions, which complete as a
+    /// `commit`.
+    compactions: HashSet<String>,
     earliest_active: Option<String>,
 }
 
@@ -2065,6 +2087,12 @@ impl CommittedInstants {
                         instant.completion_time.clone(),
                     )
                 })
+                .collect(),
+            compactions: mdt_timeline
+                .completed_commits
+                .iter()
+                .filter(|instant| instant.action == Action::Commit)
+                .map(|instant| instant.requested_time.clone())
                 .collect(),
             earliest_active: mdt_timeline.earliest_active_instant.clone(),
         }
@@ -2086,6 +2114,7 @@ impl CommittedInstants {
     pub(crate) fn from_files(files: &[crate::storage::file_metadata::FileMetadata]) -> Self {
         use std::str::FromStr;
         let mut completed: HashMap<String, Option<String>> = HashMap::new();
+        let mut compactions: HashSet<String> = HashSet::new();
         let mut earliest_active: Option<String> = None;
         for file in files {
             let name = &file.name;
@@ -2110,17 +2139,26 @@ impl CommittedInstants {
                 Some((requested, completion)) => (requested, Some(completion.to_string())),
                 None => (times, None),
             };
+            if name.ends_with(".commit") {
+                compactions.insert(requested.to_string());
+            }
             completed.insert(requested.to_string(), completion);
         }
         Self {
             completed,
+            compactions,
             earliest_active,
         }
     }
 
     /// When `timestamp` completed, or `None` when the timeline does not say.
-    fn completion_time(&self, timestamp: &str) -> Option<&str> {
+    pub(crate) fn completion_time(&self, timestamp: &str) -> Option<&str> {
         self.completed.get(timestamp)?.as_deref()
+    }
+
+    /// Whether `timestamp` is known to be a compaction.
+    pub(crate) fn is_compaction(&self, timestamp: &str) -> bool {
+        self.compactions.contains(timestamp)
     }
 
     pub(crate) fn is_committed(&self, timestamp: &str) -> bool {
@@ -2141,7 +2179,6 @@ async fn mdt_partition_latest_slices_fenced(
     mdt_timeline: Option<&crate::timeline::Timeline>,
     listed: Option<Vec<crate::storage::file_metadata::FileMetadata>>,
 ) -> Result<Vec<(String, Option<String>, Vec<String>)>> {
-    use std::str::FromStr;
     let dir = format!("{METADATA_BASE}/{partition}");
     let listed = match listed {
         Some(files) => files,
@@ -2150,16 +2187,29 @@ async fn mdt_partition_latest_slices_fenced(
             None => return Ok(Vec::new()),
         },
     };
+    let committed = match mdt_timeline {
+        Some(mdt_timeline) => CommittedInstants::from_timeline(mdt_timeline),
+        None => CommittedInstants::list(storage).await?,
+    };
+    latest_slices_of(partition, listed, &committed)
+}
+
+/// The latest slices of `partition` among its `listed` files, with only the base
+/// files that `committed` admits.
+fn latest_slices_of(
+    partition: &str,
+    listed: Vec<crate::storage::file_metadata::FileMetadata>,
+    committed: &CommittedInstants,
+) -> Result<PartitionSlices> {
+    use std::str::FromStr;
+
+    let dir = format!("{METADATA_BASE}/{partition}");
     // Admit only bases whose instant is committed on the MDT timeline: a crash
     // between writing a compaction HFile and completing its .commit must not
     // let the orphan base shadow the committed slice (and silently drop the
     // still-live pre-compaction logs). Log blocks are fenced separately by the
     // callers: on the read path with the plan's snapshot valid-instant set, on
     // the write path via valid_metadata_instants.
-    let committed = match mdt_timeline {
-        Some(mdt_timeline) => CommittedInstants::from_timeline(mdt_timeline),
-        None => CommittedInstants::list(storage).await?,
-    };
 
     // Two passes: log-to-slice association requires the base files to be in
     // place first, and storage listing order is not guaranteed.

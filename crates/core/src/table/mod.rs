@@ -265,11 +265,38 @@ fn instant_time_minus_one(instant_time: &str) -> String {
     }
 }
 
+/// The values that the `=` and `IN` filters on `column` ask for: those in every
+/// such filter. `None` when there is none, or when `column` is not a string: an
+/// index stores a value as text, which another type's filter value need not
+/// match.
+fn values_asked_for(filters: &[Filter], schema: &Schema, column: &str) -> Option<HashSet<String>> {
+    use crate::expr::ExprOperator;
+
+    let is_string = schema.field_with_name(column).is_ok_and(|field| {
+        matches!(
+            field.data_type(),
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+        )
+    });
+    if !is_string {
+        return None;
+    }
+    filters
+        .iter()
+        .filter(|filter| {
+            filter.field == column && matches!(filter.operator, ExprOperator::Eq | ExprOperator::In)
+        })
+        .map(|filter| filter.values.iter().cloned().collect::<HashSet<String>>())
+        .reduce(|a, b| a.intersection(&b).cloned().collect())
+}
+
 /// Whether planning may narrow file groups with the record-level index.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum KeyLookup {
-    /// A snapshot of the latest commit, which the index reflects.
-    UseIndex,
+    /// A snapshot of the latest commit, which the index reflects. With
+    /// `secondary`, the read also asked for the secondary indexes
+    /// ([`HudiReadConfig::UseSecondaryIndex`]).
+    UseIndex { secondary: bool },
     /// An incremental window, or a snapshot that leaves out a commit that
     /// completed after it. The index reflects every completed commit, so it can
     /// drop a file group such a read must read. Key-equality incremental reads
@@ -851,7 +878,7 @@ impl Table {
         let file_slices = self
             .get_file_slices_inner(
                 &self.timeline,
-                KeyLookup::UseIndex,
+                KeyLookup::UseIndex { secondary: false },
                 &latest,
                 &[],
                 false,
@@ -1266,6 +1293,15 @@ impl Table {
     /// Panics under the same condition as [`Self::table_type`].
     pub fn is_mor(&self) -> bool {
         self.table_type() == TableTypeValue::MergeOnRead.as_ref()
+    }
+
+    /// Whether a read with `options` may skip file groups with secondary indexes.
+    fn uses_secondary_index(&self, options: &ReadOptions) -> crate::Result<bool> {
+        let config = HudiReadConfig::UseSecondaryIndex;
+        if options.hudi_options.contains_key(config.as_ref()) {
+            return Ok(config.parse_value(&options.hudi_options)?.into());
+        }
+        Ok(self.hudi_configs.get_or_default(config).into())
     }
 
     fn is_base_file_only(&self, options: &ReadOptions) -> crate::Result<bool> {
@@ -1779,7 +1815,9 @@ impl Table {
         }
         let key_lookup = match left_out {
             Some(_) => KeyLookup::Skip,
-            None => KeyLookup::UseIndex,
+            None => KeyLookup::UseIndex {
+                secondary: self.uses_secondary_index(prepared)?,
+            },
         };
         self.get_file_slices_inner(
             planning.as_ref().unwrap_or(&self.timeline),
@@ -1968,29 +2006,64 @@ impl Table {
         // The index describes merged rows, which a read-optimized read of a
         // merge-on-read table does not see.
         let read_optimized = base_file_only && self.is_mor();
-        if key_lookup == KeyLookup::UseIndex
+        let located = if let KeyLookup::UseIndex { secondary } = key_lookup
             && !read_optimized
-            && let Some(located) = self
-                .file_groups_for_record_keys(
-                    filters,
-                    timestamp,
-                    &table_schema,
-                    metadata
-                        .as_ref()
-                        .map(|(snapshot, _)| &snapshot.valid_instants),
-                )
-                .await
         {
+            let valid_instants = metadata
+                .as_ref()
+                .map(|(snapshot, _)| &snapshot.valid_instants);
+            match self
+                .file_groups_for_record_keys(filters, timestamp, &table_schema, valid_instants)
+                .await
+            {
+                Some(located) => Some((located, false)),
+                None if secondary => self
+                    .file_groups_for_indexed_values(
+                        filters,
+                        timestamp,
+                        &table_schema,
+                        valid_instants,
+                        file_slices.len(),
+                    )
+                    .await
+                    .map(|located| (located, true)),
+                None => None,
+            }
+        } else {
+            None
+        };
+        if let Some((mut located, by_value)) = located {
+            // A secondary index covers every partition, the plan only the ones
+            // that the filters leave.
+            if by_value {
+                located.retain(|(partition, _)| partition_pruner.should_include(partition));
+            }
             let planned: HashSet<(&str, &str)> = file_slices
                 .iter()
                 .map(|fs| (fs.partition_path.as_str(), fs.file_id()))
                 .collect();
-            // A file group the index names that this plan lacks (another
-            // filter pruned it, or the index disagrees with the snapshot)
-            // leaves the plan as it is.
-            if located.iter().all(|(partition, file_id)| {
-                planned.contains(&(partition.as_str(), file_id.as_str()))
-            }) {
+            let missing: Vec<(&str, &str)> = located
+                .iter()
+                .map(|(partition, file_id)| (partition.as_str(), file_id.as_str()))
+                .filter(|group| !planned.contains(group))
+                .collect();
+            // A file group that the index names and this plan lacks leaves the plan
+            // as it is: another filter rules it out, or the index disagrees with
+            // the snapshot. In the first case a repeated record key can still have
+            // a row in a file group that the record index does not name.
+            //
+            // A read that asked for secondary indexes accepts missing such rows, so
+            // there it is enough that the snapshot lists the file group, and only
+            // statistics ruled it out.
+            let agrees = missing.is_empty()
+                || (by_value
+                    && !file_pruner.is_empty()
+                    && metadata.as_ref().is_some_and(|(snapshot, _)| {
+                        self.file_system_view
+                            .lists_file_groups(&snapshot.files, timeline_view.borrow(), &missing)
+                            .unwrap_or(false)
+                    }));
+            if agrees {
                 file_slices.retain(|fs| {
                     located.contains(&(fs.partition_path.clone(), fs.file_id().to_string()))
                 });
@@ -2005,6 +2078,84 @@ impl Table {
             }
         }
         Ok(file_slices)
+    }
+
+    /// The table version when a read of the commit at `timestamp` may use the
+    /// record index: the latest commit on table version 8 or later, whose
+    /// metadata table this reader can list.
+    fn record_index_version_for_read(&self, filters: &[Filter], timestamp: &str) -> Option<isize> {
+        let metadata_off = self
+            .hudi_configs
+            .get_raw(HudiTableConfig::MetadataTableEnabled.as_ref())
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("false"));
+        if filters.is_empty()
+            || metadata_off
+            || !self.is_metadata_table_enabled()
+            || !crate::index::is_record_index_enabled(self)
+            || self.timeline.get_latest_commit_time_as_option() != Some(timestamp)
+        {
+            return None;
+        }
+        let version: isize = self
+            .hudi_configs
+            .try_get(HudiTableConfig::TableVersion)
+            .ok()
+            .flatten()
+            .map(Into::into)?;
+        (version >= 8).then_some(version)
+    }
+
+    /// The file groups that hold the values `filters` ask for in columns with a
+    /// secondary index, or `None` when the indexes cannot answer or would not
+    /// narrow a plan of `planned_slices`.
+    ///
+    /// Only an equality or `IN` filter on a string column is a lookup: the index
+    /// stores a value as text, which another type's filter value need not match.
+    /// Otherwise as [`Self::file_groups_for_record_keys`]: anything the lookup
+    /// cannot handle leaves the full scan in place, and the row-level mask still
+    /// applies the filter.
+    async fn file_groups_for_indexed_values(
+        &self,
+        filters: &[Filter],
+        timestamp: &str,
+        table_schema: &Schema,
+        valid_instants: Option<&HashSet<String>>,
+        planned_slices: usize,
+    ) -> Option<HashSet<(String, String)>> {
+        // Reading the only file slice costs no more than looking it up.
+        if planned_slices <= 1 {
+            return None;
+        }
+        self.record_index_version_for_read(filters, timestamp)?;
+        if !filters
+            .iter()
+            .any(|filter| values_asked_for(filters, table_schema, &filter.field).is_some())
+        {
+            return None;
+        }
+        let located = async {
+            let mut lookups = Vec::new();
+            for index in crate::index::secondary_indexes(self).await? {
+                if let Some(values) = values_asked_for(filters, table_schema, &index.column) {
+                    lookups.push((index, values));
+                }
+            }
+            crate::index::locate_file_groups_by_value(
+                self,
+                &lookups,
+                planned_slices,
+                timestamp,
+                valid_instants,
+            )
+            .await
+        };
+        match located.await {
+            Ok(located) => located,
+            Err(e) => {
+                log::warn!("secondary index lookup failed, reading every file slice: {e}");
+                None
+            }
+        }
     }
 
     /// The file groups the record-level index names for the record keys
@@ -2025,30 +2176,9 @@ impl Table {
         valid_instants: Option<&HashSet<String>>,
     ) -> Option<HashSet<(String, String)>> {
         use crate::expr::ExprOperator;
-        use crate::index::is_record_index_enabled;
         use crate::keygen::{KeyGeneratorKind, key_generator_kind};
 
-        let metadata_off = self
-            .hudi_configs
-            .get_raw(HudiTableConfig::MetadataTableEnabled.as_ref())
-            .is_some_and(|v| v.trim().eq_ignore_ascii_case("false"));
-        if filters.is_empty()
-            || metadata_off
-            || !self.is_metadata_table_enabled()
-            || !is_record_index_enabled(self)
-            || self.timeline.get_latest_commit_time_as_option() != Some(timestamp)
-        {
-            return None;
-        }
-        let version: isize = self
-            .hudi_configs
-            .try_get(HudiTableConfig::TableVersion)
-            .ok()
-            .flatten()
-            .map(Into::into)?;
-        if version < 8 {
-            return None;
-        }
+        let version = self.record_index_version_for_read(filters, timestamp)?;
         let key_fields: Vec<String> = self
             .hudi_configs
             .try_get(HudiTableConfig::RecordKeyFields)
@@ -2058,12 +2188,7 @@ impl Table {
         let [key_field] = key_fields.as_slice() else {
             return None;
         };
-        // The index stores the key as a string; only a string column's filter
-        // value is that same text.
-        let key_is_string = matches!(
-            table_schema.field_with_name(key_field).ok()?.data_type(),
-            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
-        );
+        table_schema.field_with_name(key_field).ok()?;
         // A complex key generator stores a single-field key as `field:value`
         // from table version 9; below it the stored form depends on the writer
         // release, so the index cannot be asked.
@@ -2072,37 +2197,30 @@ impl Table {
             KeyGeneratorKind::Complex | KeyGeneratorKind::SparkSql if version >= 9 => true,
             _ => return None,
         };
-        let mut keys: Option<HashSet<String>> = None;
-        for filter in filters {
-            if !matches!(filter.operator, ExprOperator::Eq | ExprOperator::In) {
-                continue;
-            }
-            let values: HashSet<String> = if filter.field == *key_field {
-                if !key_is_string {
-                    return None;
-                }
-                filter
-                    .values
-                    .iter()
-                    .map(|v| {
-                        if prefixed {
-                            format!("{key_field}:{v}")
-                        } else {
-                            v.clone()
-                        }
-                    })
+        let by_field = values_asked_for(filters, table_schema, key_field).map(|values| {
+            if prefixed {
+                values
+                    .into_iter()
+                    .map(|value| format!("{key_field}:{value}"))
                     .collect()
-            } else if filter.field == MetaField::RecordKey.as_ref() {
-                filter.values.iter().cloned().collect()
             } else {
-                continue;
-            };
-            keys = Some(match keys {
-                Some(prior) => prior.intersection(&values).cloned().collect(),
-                None => values,
-            });
+                values
+            }
+        });
+        // A filter on a key of another type asks for a key that is not looked up.
+        if by_field.is_none()
+            && filters.iter().any(|filter| {
+                filter.field == *key_field
+                    && matches!(filter.operator, ExprOperator::Eq | ExprOperator::In)
+            })
+        {
+            return None;
         }
-        let keys = keys?;
+        let by_meta_field = values_asked_for(filters, table_schema, MetaField::RecordKey.as_ref());
+        let keys = match (by_field, by_meta_field) {
+            (Some(a), Some(b)) => a.intersection(&b).cloned().collect(),
+            (keys, None) | (None, keys) => keys?,
+        };
         let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
         match crate::index::locate_file_groups(self, &keys, timestamp, valid_instants).await {
             Ok(located) => located,
@@ -2315,6 +2433,12 @@ impl Table {
     /// `EndTimestamp` for snapshots; `StartTimestamp` / `EndTimestamp`
     /// defaults filled for incremental queries.
     async fn prepare_reader_options(&self, options: &ReadOptions) -> Result<ReadOptions> {
+        if options
+            .hudi_options
+            .contains_key(crate::storage::reader::CONFIG_DFS_BUFFER_MAX_SIZE)
+        {
+            crate::storage::reader::stream_window_size(&HudiConfigs::new(&options.hudi_options))?;
+        }
         let mut options = options.with_sanitized_timestamps();
         // Only `resolve_as_of_version` sets it.
         options
