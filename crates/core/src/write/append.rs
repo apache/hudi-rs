@@ -1800,7 +1800,10 @@ mod tests {
         .expect("a UTC mint must not wait for a local-time mint");
         assert_eq!(utc.len(), 17);
 
-        let local = local.await.unwrap();
+        let local = tokio::time::timeout(std::time::Duration::from_secs(30), local)
+            .await
+            .expect("the local mint must finish once local time passes the seed")
+            .unwrap();
         assert!(local > ahead, "{local} must follow {ahead}");
     }
 }
