@@ -405,7 +405,10 @@ pub(crate) async fn read_archived_rolled_back_clustering_instants(
     mut version: i64,
     targets: &HashSet<String>,
 ) -> Result<HashSet<String>> {
-    if targets.is_empty() || version == 0 {
+    let Some(earliest) = targets.iter().min().map(String::as_str) else {
+        return Ok(HashSet::new());
+    };
+    if version == 0 {
         return Ok(HashSet::new());
     }
     let mut retried = false;
@@ -414,6 +417,13 @@ pub(crate) async fn read_archived_rolled_back_clustering_instants(
             let manifest = read_manifest_at(storage, history_dir, version).await?;
             let mut matched = HashSet::new();
             for entry in &manifest.files {
+                // A rollback is always later than the instant it rolls back,
+                // so files ending before `earliest` cannot hold one. Hudi can
+                // write the later instant first when upgrading from version 6,
+                // so compare against the later of the two instants.
+                if file_range(entry).is_some_and(|(first, second)| first.max(second) < earliest) {
+                    continue;
+                }
                 let found = rolled_back_clustering_in(storage, history_dir, entry).await?;
                 for instant in found {
                     if targets.contains(&instant) {

@@ -215,7 +215,8 @@ impl TimelineView {
         //    stopping once each has a match).
         // `hoodie.fail.on.timeline.archiving` is a Java writer setting and is
         // not stored in the table, so the history is assumed to be complete
-        // unless the reader passes `hoodie.fail.on.timeline.archiving=false`.
+        // unless `hoodie.fail.on.timeline.archiving=false` is passed as a
+        // table option (it has no effect in `ReadOptions`).
         if reader.trust_archived_history() {
             let candidates: Vec<(usize, LogFile)> = file_groups
                 .iter()
