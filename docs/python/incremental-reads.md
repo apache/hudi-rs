@@ -178,7 +178,9 @@ instant after the handle opens, with an earlier completion time, is skipped.
   [snapshot read first](#read-the-whole-table-then-follow-changes). On table version 8 and
   later, a window that starts at the named instant reads only the active commits, accepting that
   archived changes are missing. Version 6 tables bound requested times, so there such a window
-  would leave out the commit at that instant, and the error names only the snapshot read. A
+  would leave out the commit at that instant, and the error names only the snapshot read. On
+  version 8 and later, a window starting at or after that instant is also refused when an
+  archived instant completed inside it, and the error names the archived instant. A
   window that starts at the completion time of the last archived commit misses nothing but is
   refused too, and so, on version 6 tables, is any read reaching before the active timeline once
   only clean or rollback instants are archived. A consumer that reads after fewer than

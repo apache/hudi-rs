@@ -443,7 +443,9 @@ impl HudiReadOptions {
     /// Archived commits are not read, so on a table with archived commits a window that
     /// starts before the active timeline, or has no start, raises
     /// :class:`HudiUnsupportedError` naming where the active timeline begins. On table
-    /// version 8 and later, a window starting there reads the active commits. To read the
+    /// version 8 and later, a window starting there reads the active commits, but a window
+    /// starting there or later is refused when an archived instant completed inside it.
+    /// To read the
     /// whole table, take a snapshot read and start the next incremental read at the
     /// :meth:`HudiTimeline.get_latest_completion_time` of the same handle's timeline.
     fn with_start_timestamp(&self, timestamp: &str) -> Self {

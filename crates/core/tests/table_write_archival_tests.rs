@@ -280,9 +280,9 @@ async fn test_archival_honors_configured_history_path() {
     assert!(!timeline.join("history").exists());
 }
 
-/// Reads of an MDT-enabled table never consult the archived timeline: a
-/// history file that cannot be parsed must not fail a snapshot read, the MDT
-/// file listing, or a stats-pruned read.
+/// Snapshot reads of an MDT-enabled table never consult the archived timeline:
+/// a history file that cannot be parsed must not fail a snapshot read, the MDT
+/// file listing, or a stats-pruned read. Incremental reads do consult it.
 #[tokio::test]
 async fn test_reads_do_not_depend_on_archived_history() {
     let dir = tempdir().unwrap();

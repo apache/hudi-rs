@@ -171,7 +171,8 @@ impl ReadOptions {
     /// window that starts before the active timeline, or has no start, fails
     /// with [`CoreError::Unsupported`](crate::error::CoreError::Unsupported)
     /// naming where the active timeline begins. On timeline layout 2, a window
-    /// starting there reads the active commits.
+    /// starting there reads the active commits, but a window starting there or
+    /// later is refused when an archived instant completed inside it.
     pub fn with_start_timestamp<S: AsRef<str>>(mut self, timestamp: S) -> Self {
         self.hudi_options.insert(
             HudiReadConfig::StartTimestamp.as_ref().to_string(),

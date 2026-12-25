@@ -1877,6 +1877,9 @@ mod tests {
             sf_rows_as_of(&table, &plus_millis(&delta_commit, 3)).await,
             vec![row("a", "sf", 2, 11), row("b", "sf", 2, 21)]
         );
+        assert_eq!(counts.requests_to("history/_version_"), (0, 0));
+        // An incremental window checks whether an archived instant, such as D,
+        // completed inside it, so it reads the history. D completed at the start.
         let incremental = snapshot_with(
             &table,
             &ReadOptions::new()
@@ -1885,8 +1888,22 @@ mod tests {
         )
         .await;
         assert_eq!(data_only(&incremental), expected[2..].to_vec());
-
-        assert_eq!(counts.requests_to("history/_version_"), (0, 0));
+        // A window D completed in would miss its update, though it starts
+        // inside the active timeline.
+        let before_d = plus_millis(&delta_commit_completion, -1);
+        assert!(before_d.as_str() >= table.timeline.earliest_active_instant.as_deref().unwrap());
+        let err = table
+            .read(
+                &ReadOptions::new()
+                    .with_query_type(QueryType::Incremental)
+                    .with_start_timestamp(&before_d),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, CoreError::Unsupported(message) if message.contains(&delta_commit)),
+            "{err}"
+        );
         assert_eq!(
             counts.requests_to(&format!("{compaction}.compaction.requested")),
             (0, 1),

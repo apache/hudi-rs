@@ -216,39 +216,102 @@ pub(crate) async fn read_manifest(
 /// Completion times, keyed by requested time, of the archived instants in
 /// `requested`, read from the current history files whose name range holds
 /// one of them. An instant the history does not hold, or no history, is left
-/// out.
-///
-/// A manifest or file that the current version names can be gone by the time
-/// it is read, when another writer publishes a newer version and removes what
-/// the old one named. A failed read is therefore retried once if `_version_`
-/// has moved since.
+/// out. Retried as [`read_current_history`] says.
 pub(crate) async fn read_archived_completion_times(
     storage: &Storage,
     history_dir: &str,
     requested: &BTreeSet<String>,
 ) -> Result<HashMap<String, String>> {
+    read_current_history(storage, history_dir, |manifest| async move {
+        let files: Vec<&LsmFileEntry> = manifest
+            .files
+            .iter()
+            .filter(|entry| {
+                file_range(entry).is_some_and(|(file_min, file_max)| {
+                    requested
+                        .range::<str, _>((Bound::Included(file_min), Bound::Included(file_max)))
+                        .next()
+                        .is_some()
+                })
+            })
+            .collect();
+        let mut times = completion_times_in_files(storage, history_dir, &files).await?;
+        times.retain(|instant, _| requested.contains(instant));
+        Ok(times)
+    })
+    .await
+}
+
+/// The archived instant requested before `boundary` that completed last inside
+/// the window (`after`, `up_to`], as `(requested, completion)`; `None` when the
+/// history holds none. Retried as [`read_current_history`] says.
+///
+/// Like Java's `CompletionTimeQueryViewV2`, this assumes no instant runs for
+/// more than a day, so only history files whose name range reaches into the day
+/// before `after` are read, two time columns each. An archived instant
+/// requested more than a day before `after` that completed inside the window is
+/// therefore not found, and the read it guards misses it without an error.
+pub(crate) async fn archived_instant_completed_in(
+    storage: &Storage,
+    history_dir: &str,
+    after: &str,
+    up_to: &str,
+    boundary: &str,
+) -> Result<Option<(String, String)>> {
+    // An unparsable start reads every file below the boundary.
+    let earliest = one_day_before(after).unwrap_or_default();
+    let earliest = earliest.as_str();
+    read_current_history(storage, history_dir, |manifest| async move {
+        let files: Vec<&LsmFileEntry> = manifest
+            .files
+            .iter()
+            .filter(|entry| {
+                file_range(entry)
+                    .is_some_and(|(file_min, file_max)| file_max >= earliest && file_min < boundary)
+            })
+            .collect();
+        let times = completion_times_in_files(storage, history_dir, &files).await?;
+        Ok(times
+            .into_iter()
+            .filter(|(requested, completion)| {
+                requested.as_str() < boundary
+                    && completion.as_str() > after
+                    && completion.as_str() <= up_to
+            })
+            .max_by(|a, b| a.1.cmp(&b.1)))
+    })
+    .await
+}
+
+/// The instant time one day before `instant`, in the 17-digit form.
+fn one_day_before(instant: &str) -> Option<String> {
+    let format = if instant.len() == 14 {
+        "%Y%m%d%H%M%S"
+    } else {
+        "%Y%m%d%H%M%S%3f"
+    };
+    let time = chrono::NaiveDateTime::parse_from_str(instant, format).ok()?;
+    let earlier = time.checked_sub_signed(chrono::TimeDelta::days(1))?;
+    Some(earlier.format("%Y%m%d%H%M%S%3f").to_string())
+}
+
+/// Run `read` over the manifest `_version_` names. A manifest or file that the
+/// current version names can be gone by the time it is read, when another
+/// writer publishes a newer version and removes what the old one named. A
+/// failed read is therefore retried once if `_version_` has moved since.
+async fn read_current_history<T, F, Fut>(storage: &Storage, history_dir: &str, read: F) -> Result<T>
+where
+    F: Fn(LsmManifest) -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
     let mut version = read_version(storage, history_dir).await?;
     let mut retried = false;
     loop {
-        let read = async {
-            let manifest = read_manifest_at(storage, history_dir, version).await?;
-            let files: Vec<&LsmFileEntry> = manifest
-                .files
-                .iter()
-                .filter(|entry| {
-                    file_range(entry).is_some_and(|(file_min, file_max)| {
-                        requested
-                            .range::<str, _>((Bound::Included(file_min), Bound::Included(file_max)))
-                            .next()
-                            .is_some()
-                    })
-                })
-                .collect();
-            let mut times = completion_times_in_files(storage, history_dir, &files).await?;
-            times.retain(|instant, _| requested.contains(instant));
-            Ok(times)
+        let result = match read_manifest_at(storage, history_dir, version).await {
+            Ok(manifest) => read(manifest).await,
+            Err(error) => Err(error),
         };
-        match read.await {
+        match result {
             Err(error) if !retried => {
                 let latest = read_version(storage, history_dir).await?;
                 if latest == version {
@@ -395,7 +458,7 @@ async fn completion_times_in(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::storage::fault::BeforeRequestStore;
     use arrow_array::{ArrayRef, BinaryArray, Int32Array, RecordBatch};
@@ -405,7 +468,7 @@ mod tests {
 
     const HISTORY: &str = "history";
 
-    fn history_file(rows: &[(&str, Option<&str>)]) -> Vec<u8> {
+    pub(crate) fn history_file(rows: &[(&str, Option<&str>)]) -> Vec<u8> {
         let schema = lsm_instant_schema();
         let batch = RecordBatch::try_new(
             schema.clone(),

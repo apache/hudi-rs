@@ -314,6 +314,34 @@ impl Timeline {
         self.active_loader.has_archived_instants().await
     }
 
+    /// The archived instant requested before `boundary` that completed last inside
+    /// the window (`after`, `up_to`], as `(requested, completion)`: one that ran
+    /// alongside instants the active timeline still holds. Layout 1 records no
+    /// completion times, so there is none.
+    ///
+    /// Costs one listing of the archive folder, and when it holds a history,
+    /// the `_version_` and manifest reads plus the two time columns of each
+    /// history file whose name range reaches into the day before `after`
+    /// (see [`lsm_tree::archived_instant_completed_in`]).
+    pub(crate) async fn archived_instant_completed_in(
+        &self,
+        after: &str,
+        up_to: &str,
+        boundary: &str,
+    ) -> Result<Option<(String, String)>> {
+        if !self.is_layout_two() || !self.has_archived_instants().await? {
+            return Ok(None);
+        }
+        lsm_tree::archived_instant_completed_in(
+            &self.storage,
+            &lsm_tree::history_dir(&self.hudi_configs),
+            after,
+            up_to,
+            boundary,
+        )
+        .await
+    }
+
     /// Whether this timeline is on layout 2, which records completion times.
     pub(crate) fn is_layout_two(&self) -> bool {
         self.active_loader.is_layout_two()
