@@ -1280,6 +1280,7 @@ async fn archival_requests(
             storage,
             ".hoodie/timeline",
             ".hoodie/timeline/history",
+            None,
             1,
             archived,
         )
