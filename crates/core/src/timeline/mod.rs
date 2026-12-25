@@ -43,7 +43,7 @@ use crate::schema::resolver::{
 use crate::statistics::estimator::FileStatsEstimator;
 use crate::storage::Storage;
 use crate::timeline::builder::TimelineBuilder;
-use crate::timeline::instant::{Action, State, instant_time_sort_key};
+use crate::timeline::instant::{Action, State};
 use crate::timeline::loader::{PrelistedTimeline, TimelineLoader};
 use crate::timeline::log_placement::{LogPlacementCache, LogPlacementReader};
 use crate::timeline::selector::TimelineSelector;
@@ -340,10 +340,10 @@ impl Timeline {
     /// The archived instant that can add rows and completed last inside the
     /// window (`after`, `up_to`], as `(requested, completion)`: one that ran
     /// alongside instants the active timeline still holds. A compaction, log
-    /// compaction, clean, rollback or savepoint does not count. `after` is at
-    /// or after the archival boundary, [`Self::earliest_active_instant`].
-    /// Layout 1 records no
-    /// completion times, so there is none.
+    /// compaction, clean, rollback, savepoint, restore or indexing does not
+    /// count. `after` is at or after the archival boundary,
+    /// [`Self::earliest_active_instant`]. Layout 1 records no completion times,
+    /// so there is none.
     ///
     /// Nothing is read when the window is empty or
     /// [`lsm_tree::archive_lookup_start`] of `after` is at or after the
@@ -361,12 +361,10 @@ impl Timeline {
         let Some(boundary) = self.earliest_active_instant.as_deref() else {
             return Ok(None);
         };
-        // A seconds-only time is read as its first millisecond, as the selector
-        // reads it.
-        let (after, up_to) = (instant_time_sort_key(after), instant_time_sort_key(up_to));
+        // Compared as strings, as the selector compares completion times.
         if !self.is_layout_two()
             || after >= up_to
-            || lsm_tree::archive_lookup_start(&after).as_str() >= boundary
+            || lsm_tree::archive_lookup_start(after).as_str() >= boundary
         {
             return Ok(None);
         }
@@ -387,9 +385,7 @@ impl Timeline {
             .await?;
         Ok(past_boundary
             .iter()
-            .filter(|(_, completion)| {
-                completion.as_str() > after.as_ref() && completion.as_str() <= up_to.as_ref()
-            })
+            .filter(|(_, completion)| completion.as_str() > after && completion.as_str() <= up_to)
             .max_by(|a, b| a.1.cmp(&b.1))
             .cloned())
     }

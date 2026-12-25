@@ -580,7 +580,7 @@ impl TimelineSelector {
 /// (`00000000000002`) sort below it, so as a bound it would leave that commit out. A start
 /// of another width, such as the short instants of some tests, stays a bound, compared as
 /// a string the way Java compares it.
-fn lower_bound(start: Option<&str>) -> Option<&str> {
+pub(crate) fn lower_bound(start: Option<&str>) -> Option<&str> {
     start.filter(|start| {
         let key = instant_time_sort_key(start);
         key.len() != EARLIEST_START_TIMESTAMP.len() || key.as_ref() > EARLIEST_START_TIMESTAMP

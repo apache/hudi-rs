@@ -75,6 +75,7 @@ use crate::table::file_pruner::FilePruner;
 use crate::table::fs_view::FileSystemView;
 use crate::table::partition::{PartitionPruner, is_table_partitioned, project_partition_schema};
 use crate::timeline::instant::{Instant, instant_time_sort_key};
+use crate::timeline::selector::lower_bound;
 use crate::timeline::util::format_timestamp;
 use crate::timeline::view::TimelineView;
 use crate::timeline::{EARLIEST_START_TIMESTAMP, Timeline};
@@ -2786,9 +2787,18 @@ impl Table {
         start: &str,
         end: &str,
     ) -> Result<()> {
-        // An empty window misses nothing, wherever it lies.
-        if instant_time_sort_key(start) >= instant_time_sort_key(end) {
-            return Ok(());
+        // An empty window misses nothing, wherever it lies. It is judged as the
+        // selector bounds it: a start at or below the earliest instant time means
+        // from the beginning, and layout 2 compares completion times as strings.
+        if let Some(start) = lower_bound(Some(start)) {
+            let empty = if self.timeline.is_layout_two() {
+                start >= end
+            } else {
+                instant_time_sort_key(start) >= instant_time_sort_key(end)
+            };
+            if empty {
+                return Ok(());
+            }
         }
         let Some(boundary) = self.window_predates_active_timeline(start) else {
             return self
@@ -2829,9 +2839,9 @@ impl Table {
     /// commit can complete after a compaction requested later. The archive is
     /// read only on this path, and only on a layout 2 table that has one. Only
     /// an archived instant that can add rows counts: a compaction, log
-    /// compaction, clean, rollback or savepoint loses nothing for the window
-    /// (see `lsm_tree::adds_rows`). As in Java, an instant that ran for over a
-    /// day may be missed.
+    /// compaction, clean, rollback, savepoint, restore or indexing loses
+    /// nothing for the window (see `lsm_tree::adds_rows`). As in Java, an
+    /// instant that ran for over a day may be missed.
     async fn refuse_window_an_archived_instant_completed_in(
         &self,
         start: &str,
@@ -2847,8 +2857,8 @@ impl Table {
         Err(CoreError::Unsupported(format!(
             "incremental read from '{start}' to '{end}' covers the archived instant \
              '{requested}', which completed at '{completed}', and archived commits are not \
-             read, so the window may be missing changes. To read the whole table, take a snapshot read and \
-             continue incrementally from the table's latest completion time"
+             read, so the window may be missing changes. To read the whole table, take a \
+             snapshot read and continue incrementally from the table's latest completion time"
         )))
     }
 
@@ -2856,9 +2866,15 @@ impl Table {
     /// below it, or `None` when the window is wholly inside the active timeline.
     fn window_predates_active_timeline(&self, start: &str) -> Option<&str> {
         let boundary = self.timeline.earliest_active_instant.as_deref()?;
-        // Instant times are compared as strings, the way Hudi compares them, with
-        // a seconds-only time read as its first millisecond, as the selector does.
-        (instant_time_sort_key(start) < instant_time_sort_key(boundary)).then_some(boundary)
+        // Instant times are compared as strings, the way Hudi compares them. On
+        // layout 1 the window bounds requested times, which the selector compares
+        // with a seconds-only time read as its first millisecond.
+        let predates = if self.timeline.is_layout_two() {
+            start < boundary
+        } else {
+            instant_time_sort_key(start) < instant_time_sort_key(boundary)
+        };
+        predates.then_some(boundary)
     }
 
     /// Read records, dispatching on `options.query_type`.
@@ -4207,6 +4223,15 @@ mod tests {
             .with_start_timestamp(&long_before)
             .with_end_timestamp(&long_before);
         assert_eq!(rows(table.read(&empty).await.unwrap()), 0);
+        // No start means from the beginning, so a window up to a bootstrap
+        // instant time, which sorts below every other, is not empty.
+        let from_the_beginning = ReadOptions::new()
+            .with_query_type(QueryType::Incremental)
+            .with_end_timestamp("00000000000002");
+        assert!(matches!(
+            table.read(&from_the_beginning).await.unwrap_err(),
+            CoreError::Unsupported(_)
+        ));
 
         let data_write = before(&boundary, 1);
         let mut with_data_write = table_services;
