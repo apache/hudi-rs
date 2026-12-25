@@ -212,8 +212,10 @@ Some reads are refused although they miss nothing:
 - On version 8 and later, a window that an archived commit completed in which added no rows to
   this read: a clustering, an empty commit, a compaction whose plan was lost, or a write only to
   partitions the read prunes or to log files a read-optimized read skips.
-- The read lists `.hoodie/timeline/history` and reads part of it, so it needs list access there,
-  and an unreadable history file in range fails it.
+- A read that could reach archived commits lists the archive folder (`.hoodie/timeline/history`,
+  or `.hoodie/archived` on version 6 tables), also on a table that has archived nothing, so it
+  needs list access there; on version 8 and later it can also read part of the history, and an
+  unreadable history file in range fails it.
 
 Some archived commits can still be missed without an error:
 
