@@ -362,6 +362,16 @@ pub(super) struct MergeCtx {
         std::sync::Arc<std::collections::BTreeMap<String, arrow_schema::DataType>>,
     /// Collect (key, partition) of removed rows for RLI tombstones.
     pub(super) collect_rli_deletes: bool,
+    /// File groups in pending clustering, and the operation a worker that
+    /// would rewrite one of them is refused as.
+    pub(super) pending_clustering: Option<PendingClusteringGuard>,
+}
+
+/// [`MergeCtx::pending_clustering`].
+#[derive(Clone)]
+pub(super) struct PendingClusteringGuard {
+    pub(super) planned: std::sync::Arc<crate::write::clustering::PendingClustering>,
+    pub(super) operation: &'static str,
 }
 
 /// What a merge worker does to its file group's rows.
@@ -534,11 +544,32 @@ pub(super) fn merge_file_group_task(
         let storage = ctx.storage.clone();
         let (props, bloom, collect_ranges) = (ctx.props.clone(), ctx.bloom, ctx.collect_ranges);
         let path = relative_data_path(&plan.partition, &plan.out_name);
+        // Checked once the merge shows the group changes, as a filter's
+        // matches are known only then.
+        let clustering = ctx.pending_clustering.clone().and_then(|guard| {
+            let instant = guard
+                .planned
+                .instant_of(&plan.partition, &plan.file_id)?
+                .to_string();
+            Some((
+                guard.operation,
+                plan.partition.clone(),
+                plan.file_id.clone(),
+                instant,
+            ))
+        });
         // The merge is a long synchronous section; on the blocking pool it
         // cannot stall the async workers other tasks run on.
         let (mut output, merged) = tokio::task::spawn_blocking(move || plan.merge(ctx, old))
             .await
             .map_err(|e| CoreError::Write(format!("merge task panicked: {e}")))??;
+        if merged.is_some()
+            && let Some((operation, partition, file_id, instant)) = clustering
+        {
+            return Err(crate::write::clustering::refusal(
+                operation, &partition, &file_id, &instant,
+            ));
+        }
         if let Some(merged) = merged {
             let encoded =
                 crate::write::file::encode_parquet(props, bloom, merged, collect_ranges).await?;
@@ -874,6 +905,7 @@ pub(super) struct MergeCommitOptions {
     pub(super) matched_slot: MatchedSlot,
     pub(super) abort_on_noop: bool,
     pub(super) variant_shredding: std::collections::BTreeMap<String, arrow_schema::DataType>,
+    pub(super) pending_clustering: Option<PendingClusteringGuard>,
 }
 
 /// A pre-stamped new file group write (inserts that open new groups).
@@ -905,6 +937,7 @@ pub(super) async fn commit_merge_plans(
         matched_slot,
         abort_on_noop,
         variant_shredding,
+        pending_clustering,
     } = options;
     let storage = table.file_system_view.storage.clone();
     let props = crate::write::file::parquet_writer_props(&table.hudi_configs);
@@ -936,6 +969,7 @@ pub(super) async fn commit_merge_plans(
         event_time: uses_event_time_merge(&table.hudi_configs)?,
         variant_shredding: std::sync::Arc::new(variant_shredding),
         collect_rli_deletes: rli_enabled && matched_slot == MatchedSlot::Deletes,
+        pending_clustering,
     };
 
     // Markers before any data write: MERGE for rewrites, CREATE for new groups.
