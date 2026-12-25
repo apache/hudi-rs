@@ -453,9 +453,16 @@ written with a schema other than the output schema are refused, since generic
 Avro resolution would retype stats bounds whose union branches share a shape;
 base files are checked from their file info first, so a table whose metadata
 an older Java release wrote skips compaction before anything is fenced. Each
-slice is compacted in memory, two slices at a time. A crashed metadata
-compaction is rolled back (its base files and fencing files deleted) before
-the next one runs.
+slice is compacted in memory, two slices at a time. A metadata compaction left
+pending, by a crash or by another engine, runs on the next write under its own
+instant and plan, whatever the threshold, as Java's
+`runAnyPendingCompactions` does; an inflight one first has the base files
+written under its instant deleted. A plan this writer cannot run as planned
+(one naming a partition it does not compact, or files no longer in the latest
+slices) is left in place with a warning, and holds back new compactions until
+the engine that scheduled it completes it. A compaction this writer plans
+whose base files fail to write is rolled back at once (its base files and
+fencing files deleted).
 
 ## 6. Query semantics (writer-relevant)
 
