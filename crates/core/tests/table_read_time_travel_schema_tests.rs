@@ -296,7 +296,7 @@ async fn time_travel_to_a_commit_without_a_schema() {
 }
 
 #[tokio::test]
-async fn time_travel_prefers_a_file_the_commit_wrote_to_one_it_updated() {
+async fn time_travel_ignores_the_schema_of_a_base_file_the_commit_updated() {
     // The first write stat is an update of a base file an earlier commit wrote.
     let update_first = |commit: &mut serde_json::Value| {
         commit["extraMetadata"]["schema"] = "".into();
@@ -324,8 +324,7 @@ async fn time_travel_prefers_a_file_the_commit_wrote_to_one_it_updated() {
     };
 
     let edits: [&dyn Fn(&mut serde_json::Value); 2] = [&update_first, &update_only];
-    let expected = [vec!["id", "name"], vec!["id"]];
-    for (edit, expected) in edits.into_iter().zip(expected) {
+    for edit in edits {
         let (dir, table, [first, _]) = two_commits(edit, |_| {}).await;
         let id: ArrayRef = Arc::new(Int32Array::from(vec![1]));
         let old = RecordBatch::try_from_iter([("id", id)]).unwrap();
@@ -336,7 +335,7 @@ async fn time_travel_prefers_a_file_the_commit_wrote_to_one_it_updated() {
 
         let options = ReadOptions::new().with_as_of_timestamp(&first);
         let schema = table.get_read_schema(&options).await.unwrap();
-        assert_eq!(names(&schema), expected);
+        assert_eq!(names(&schema), ["id", "name"]);
     }
 }
 
