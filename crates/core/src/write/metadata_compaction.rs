@@ -1828,10 +1828,9 @@ mod tests {
                 expected.sort();
             }
 
-            // Each timeline keeps what follows the upsert: the last write, and
-            // the first compaction when that sorts above it.
-            let metadata_keep = if committed { 2 } else { 1 };
-            for (timeline, keep) in [(DATA_TIMELINE, 1), (MDT_TIMELINE, metadata_keep)] {
+            // Each timeline keeps the last write only, so the first compaction
+            // is archived too, and its base files are committed by the history.
+            for timeline in [DATA_TIMELINE, MDT_TIMELINE] {
                 if !committed {
                     for file in std::fs::read_dir(path.join(timeline)).unwrap() {
                         let file = file.unwrap();
@@ -1845,8 +1844,8 @@ mod tests {
                     timeline,
                     &format!("{timeline}/history"),
                     None,
-                    keep,
-                    keep,
+                    1,
+                    1,
                 )
                 .await
                 .unwrap();
@@ -1860,7 +1859,7 @@ mod tests {
                 );
             }
 
-            for (file, bytes) in builds {
+            for (file, bytes) in &builds {
                 std::fs::write(file, bytes).unwrap();
             }
 
@@ -1896,6 +1895,11 @@ mod tests {
             assert_eq!(data_rows(path).await, expected, "committed: {committed}");
             let planned = planned_log_files(path, &instant);
             assert_eq!(planned.iter().any(|log| log.contains(&upserted)), committed);
+            // While a build instant is active, a reader leaves out the base files
+            // of an archived compaction, so the contents are compared without it.
+            for (file, _) in &builds {
+                std::fs::remove_file(file).unwrap();
+            }
             if committed {
                 assert_eq!(metadata_views(path).await, merged);
             }
