@@ -39,7 +39,7 @@ use async_recursion::async_recursion;
 use dashmap::DashMap;
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt, stream};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 #[derive(Clone, Debug)]
@@ -227,73 +227,6 @@ impl FileLister {
         Ok(partitions)
     }
 
-    fn relevant_partition_paths_from_objects(
-        paths: BoxStream<'static, Result<String>>,
-        partition_pruner: PartitionPruner,
-    ) -> BoxStream<'static, Result<String>> {
-        stream::try_unfold((paths, HashSet::new()), move |(mut paths, mut seen)| {
-            let partition_pruner = partition_pruner.clone();
-            async move {
-                while let Some(relative_path) = paths.try_next().await? {
-                    let first_segment = relative_path.split('/').next().unwrap_or_default();
-                    if LAKE_FORMAT_METADATA_DIRS.contains(&first_segment) {
-                        continue;
-                    }
-
-                    let Some((partition_path, _)) = relative_path.rsplit_once('/') else {
-                        continue;
-                    };
-                    if (!partition_pruner.is_empty()
-                        && !partition_pruner.should_include(partition_path))
-                        || seen.contains(partition_path)
-                    {
-                        continue;
-                    }
-                    let partition_path = partition_path.to_string();
-                    seen.insert(partition_path.clone());
-                    return Ok(Some((partition_path, (paths, seen))));
-                }
-                Ok(None)
-            }
-        })
-        .boxed()
-    }
-
-    /// List root directories once to exclude metadata subtrees before starting
-    /// the object store's paginated recursive listing of each data subtree.
-    ///
-    /// Object order is not guaranteed, so exact-once emission retains previously
-    /// emitted partition paths for the lifetime of the stream.
-    fn list_relevant_partition_paths_stream(&self) -> Result<BoxStream<'static, Result<String>>> {
-        if !is_table_partitioned(&self.hudi_configs)? {
-            return Ok(stream::once(async { Ok(EMPTY_PARTITION_PATH.to_string()) }).boxed());
-        }
-
-        let storage = self.storage.clone();
-        let paths = stream::once(async move {
-            let dirs = storage.list_dirs(None).await?;
-            let paths = stream::iter(
-                dirs.into_iter()
-                    .filter(|dir| !LAKE_FORMAT_METADATA_DIRS.contains(&dir.as_str())),
-            )
-            .map(move |dir| {
-                storage
-                    .list_relative_paths_stream(Some(&dir))
-                    .map(|paths| paths.map_err(CoreError::from))
-                    .map_err(CoreError::from)
-            })
-            .try_flatten();
-            Ok::<_, CoreError>(paths)
-        })
-        .try_flatten()
-        .boxed();
-        let partition_pruner = self.partition_pruner.clone();
-        Ok(Self::relevant_partition_paths_from_objects(
-            paths,
-            partition_pruner,
-        ))
-    }
-
     fn listing_parallelism(&self) -> Result<usize> {
         self.hudi_configs
             .try_get(ListingParallelism)?
@@ -354,16 +287,12 @@ impl FileLister {
 
     /// Stream file groups one partition at a time.
     ///
-    /// Partition discovery and per-partition file listing are both deferred
-    /// until the returned stream is polled. The recursive discovery listing
-    /// intentionally does not reuse its individual file entries: object stores
-    /// do not guarantee per-partition contiguity, so doing so correctly would
-    /// retain incomplete file groups for the whole table. Each newly discovered
-    /// partition therefore gets one delimiter listing to obtain its complete
-    /// file set. At most
-    /// `hoodie.plan.listing.parallelism` partition listings are in flight, so
-    /// callers can consume completed partitions without retaining every table
-    /// file group or slice in memory.
+    /// Nothing is listed until the returned stream is polled. The first poll
+    /// finds all relevant partitions, as
+    /// [`Self::list_file_groups_for_relevant_partitions`] does. At most
+    /// `hoodie.plan.listing.parallelism` partition listings are then in flight,
+    /// so callers can consume completed partitions without retaining every
+    /// table file group or slice in memory.
     pub async fn list_file_groups_for_relevant_partitions_stream<
         V: CompletionTimeView + Send + Sync + 'static,
     >(
@@ -372,7 +301,13 @@ impl FileLister {
         estimator: Option<FileStatsEstimator>,
     ) -> Result<BoxStream<'static, Result<(String, Vec<FileGroup>)>>> {
         let parallelism = self.listing_parallelism()?;
-        let partition_paths = self.list_relevant_partition_paths_stream()?;
+        let lister = self.clone();
+        let partition_paths = stream::once(async move {
+            let paths = lister.list_relevant_partition_paths().await?;
+            Ok::<_, CoreError>(stream::iter(paths.into_iter().map(Ok)))
+        })
+        .try_flatten()
+        .boxed();
         Ok(self.file_groups_from_partition_paths(
             partition_paths,
             completion_time_view,
@@ -512,66 +447,55 @@ mod test {
     }
 
     #[tokio::test]
-    async fn streamed_discovery_skips_metadata_subtrees() {
+    async fn streamed_listing_is_lazy_and_skips_folders_inside_partitions() {
         use crate::storage::counting::CountingObjectStore;
-        use object_store::path::Path as ObjPath;
 
         let temp_dir = tempdir().unwrap();
-        for dir in [
-            ".hoodie/metadata",
-            "_delta_log",
-            "metadata",
-            "year=2026/month=10",
-            "year=2025/month=12",
+        for file in [
+            ".hoodie/metadata/entry",
+            "_delta_log/entry",
+            "metadata/entry",
+            "2025/12/.hoodie_partition_metadata",
+            "2026/10/.hoodie_partition_metadata",
+            "2026/10/backup/not-a-hudi-name.parquet",
         ] {
-            std::fs::create_dir_all(temp_dir.path().join(dir)).unwrap();
-            std::fs::write(temp_dir.path().join(dir).join("entry"), []).unwrap();
+            let file = temp_dir.path().join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, []).unwrap();
         }
         let base_url = Url::from_directory_path(temp_dir.path()).unwrap();
         let configs = Arc::new(HudiConfigs::new([
             (BasePath.as_ref(), base_url.as_str()),
-            (PartitionFields.as_ref(), "year,month"),
+            (PartitionFields.as_ref(), "partition"),
         ]));
         let mut storage = Storage::new(Arc::new(HashMap::new()), configs.clone()).unwrap();
         let (store, counts) = CountingObjectStore::new(storage.object_store.clone());
         Arc::get_mut(&mut storage).unwrap().object_store = store;
         let lister = FileLister::new(configs, storage, PartitionPruner::empty());
-        let mut paths = lister.list_relevant_partition_paths_stream().unwrap();
-        assert_eq!(counts.delimiter_lists(), 0);
-        assert!(counts.recursive_prefixes().is_empty());
-        let first = paths.try_next().await.unwrap().unwrap();
-        assert_eq!(
-            counts.recursive_prefixes().len(),
-            1,
-            "later subtrees stay lazy"
-        );
-        let mut partitions: HashSet<_> = paths.try_collect().await.unwrap();
-        partitions.insert(first);
-        assert_eq!(
-            partitions,
-            HashSet::from([
-                "year=2026/month=10".to_string(),
-                "year=2025/month=12".to_string()
-            ])
-        );
-        let prefixes = counts.recursive_prefixes();
-        assert_eq!(prefixes.len(), 2);
-        for dir in ["year=2026", "year=2025"] {
-            let expected = ObjPath::from_url_path(format!("{}{dir}", base_url.path())).unwrap();
-            assert!(prefixes.contains(&Some(expected)));
-        }
-        assert_eq!(counts.delimiter_lists(), 1);
+
+        let groups = lister
+            .list_file_groups_for_relevant_partitions_stream(Arc::new(layout_v1_view()), None)
+            .await
+            .unwrap();
+        assert_eq!(counts.lists(), 0, "listing must be lazy");
+        let groups: Vec<_> = groups.try_collect().await.unwrap();
+        let mut streamed: Vec<_> = groups.into_iter().map(|(partition, _)| partition).collect();
+        streamed.sort();
+        assert_eq!(streamed, ["2025/12", "2026/10"]);
     }
 
     #[tokio::test]
-    async fn streamed_discovery_handles_metadata_only_and_nonpartitioned_tables() {
+    async fn partitions_of_metadata_only_and_nonpartitioned_tables() {
         use crate::storage::counting::CountingObjectStore;
 
         let temp_dir = tempdir().unwrap();
         std::fs::create_dir(temp_dir.path().join(".hoodie")).unwrap();
         std::fs::write(temp_dir.path().join(".hoodie/entry"), []).unwrap();
         let base_url = Url::from_directory_path(temp_dir.path()).unwrap();
-        for fields in ["partition", ""] {
+        for (fields, expected, lists) in [
+            ("partition", vec![], 1),
+            ("", vec![EMPTY_PARTITION_PATH], 0),
+        ] {
             let configs = Arc::new(HudiConfigs::new([
                 (BasePath.as_ref(), base_url.as_str()),
                 (PartitionFields.as_ref(), fields),
@@ -580,74 +504,10 @@ mod test {
             let (store, counts) = CountingObjectStore::new(storage.object_store.clone());
             Arc::get_mut(&mut storage).unwrap().object_store = store;
             let lister = FileLister::new(configs, storage, PartitionPruner::empty());
-            let paths: Vec<_> = lister
-                .list_relevant_partition_paths_stream()
-                .unwrap()
-                .try_collect()
-                .await
-                .unwrap();
-            if fields.is_empty() {
-                assert_eq!(paths, [EMPTY_PARTITION_PATH]);
-                assert_eq!(counts.delimiter_lists(), 0);
-            } else {
-                assert!(paths.is_empty());
-                assert_eq!(counts.delimiter_lists(), 1);
-            }
-            assert!(counts.recursive_prefixes().is_empty());
+            let paths = lister.list_relevant_partition_paths().await.unwrap();
+            assert_eq!(paths, expected);
+            assert_eq!(counts.lists(), lists);
         }
-    }
-
-    #[tokio::test]
-    async fn streamed_partition_discovery_deduplicates_unordered_paths() {
-        let object_paths = stream::iter([
-            Ok(".hoodie/metadata/ignored".to_string()),
-            Ok("partition=0000/first.parquet".to_string()),
-            Ok("partition=0001/first.parquet".to_string()),
-            Ok("partition=0000/second.parquet".to_string()),
-            Ok("partition=0002/first.parquet".to_string()),
-        ])
-        .boxed();
-        let mut partitions = FileLister::relevant_partition_paths_from_objects(
-            object_paths,
-            PartitionPruner::empty(),
-        );
-
-        assert_eq!(
-            partitions.try_next().await.unwrap().as_deref(),
-            Some("partition=0000")
-        );
-        assert_eq!(
-            partitions.try_next().await.unwrap().as_deref(),
-            Some("partition=0001")
-        );
-        assert_eq!(
-            partitions.try_next().await.unwrap().as_deref(),
-            Some("partition=0002")
-        );
-        assert!(partitions.try_next().await.unwrap().is_none());
-    }
-
-    #[tokio::test]
-    async fn streamed_partition_discovery_propagates_later_errors() {
-        let objects = stream::iter([
-            Ok("partition=0000/first.parquet".to_string()),
-            Err(CoreError::FileGroup("discovery failed".to_string())),
-        ])
-        .boxed();
-        let mut partitions =
-            FileLister::relevant_partition_paths_from_objects(objects, PartitionPruner::empty());
-        assert_eq!(
-            partitions.try_next().await.unwrap().as_deref(),
-            Some("partition=0000")
-        );
-        assert!(
-            partitions
-                .try_next()
-                .await
-                .unwrap_err()
-                .to_string()
-                .contains("discovery failed")
-        );
     }
 
     #[tokio::test]
