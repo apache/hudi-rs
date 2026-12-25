@@ -145,37 +145,46 @@ async fn time_travel_leaves_out_a_column_added_later() {
     }
 }
 
-/// A version 6 table, whose commit metadata is JSON, with two appended rows.
-/// `edit_first` and `edit_last` change what the two commits recorded.
+type Edit<'a> = &'a dyn Fn(&mut serde_json::Value);
+
+/// A version 6 table with two appended rows, see [`commits`].
 async fn two_commits(
     edit_first: impl Fn(&mut serde_json::Value),
     edit_last: impl Fn(&mut serde_json::Value),
 ) -> (TempDir, Table, [String; 2]) {
+    let (dir, table, instants) = commits("", &[&edit_first, &edit_last]).await;
+    (dir, table, instants.try_into().unwrap())
+}
+
+/// A version 6 table, whose commit metadata is JSON, with a row appended for
+/// each of `edits`, which change what the commits recorded. `properties` are
+/// added to the table's own.
+async fn commits(properties: &str, edits: &[Edit<'_>]) -> (TempDir, Table, Vec<String>) {
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();
     fs::create_dir(dir.path().join(".hoodie")).unwrap();
     fs::write(
         dir.path().join(".hoodie/hoodie.properties"),
-        "hoodie.table.name=t\nhoodie.table.type=COPY_ON_WRITE\nhoodie.table.version=6\n\
-         hoodie.timeline.layout.version=1\nhoodie.populate.meta.fields=false\n",
+        format!(
+            "hoodie.table.name=t\nhoodie.table.type=COPY_ON_WRITE\nhoodie.table.version=6\n\
+             hoodie.timeline.layout.version=1\nhoodie.populate.meta.fields=false\n{properties}"
+        ),
     )
     .unwrap();
     let mut table = Table::new(uri).await.unwrap();
-    for (id, name) in [(1, "a"), (2, "b")] {
+    for (id, name) in (1..).zip(["a", "b", "c"]).take(edits.len()) {
         let id: ArrayRef = Arc::new(Int32Array::from(vec![id]));
         let name: ArrayRef = Arc::new(StringArray::from(vec![name]));
         let batch = RecordBatch::try_from_iter([("id", id), ("name", name)]).unwrap();
         table.append([batch]).await.unwrap();
     }
-    let instants: [String; 2] = commit_times(&table).try_into().unwrap();
-    let edit = |instant: &str, edit: &dyn Fn(&mut serde_json::Value)| {
+    let instants = commit_times(&table);
+    for (instant, edit) in instants.iter().zip(edits) {
         let path = dir.path().join(format!(".hoodie/{instant}.commit"));
         let mut commit = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         edit(&mut commit);
         fs::write(&path, serde_json::to_vec(&commit).unwrap()).unwrap();
-    };
-    edit(&instants[0], &edit_first);
-    edit(&instants[1], &edit_last);
+    }
     let table = Table::new(uri).await.unwrap();
     (dir, table, instants)
 }
@@ -336,6 +345,34 @@ async fn time_travel_ignores_the_schema_of_a_base_file_the_commit_updated() {
         let options = ReadOptions::new().with_as_of_timestamp(&first);
         let schema = table.get_read_schema(&options).await.unwrap();
         assert_eq!(names(&schema), ["id", "name"]);
+    }
+}
+
+#[tokio::test]
+async fn time_travel_to_a_commit_that_only_drops_partitions() {
+    // Java's partition TTL job commits an empty schema and no data files.
+    let drop_partitions = |commit: &mut serde_json::Value| {
+        commit["extraMetadata"]["schema"] = "".into();
+        commit["partitionToWriteStats"] = serde_json::json!({});
+    };
+    let keep = |_: &mut serde_json::Value| {};
+    let create_schema = r#"hoodie.table.create.schema={"type":"record","name":"t","fields":[{"name":"id","type":"int"}]}"#;
+
+    // The schema of the commit before it, not the create or the current one.
+    // Without such a commit, the create schema.
+    let cases: [([Edit; 3], &[&str]); 2] = [
+        ([&keep, &drop_partitions, &drop_name], &["id", "name"]),
+        ([&drop_partitions, &drop_partitions, &keep], &["id"]),
+    ];
+    for (edits, expected) in cases {
+        let (_dir, table, instants) = commits(create_schema, &edits).await;
+        let options = ReadOptions::new().with_as_of_timestamp(&instants[1]);
+        for batch in read_all_ways(&table, &options).await {
+            assert_eq!(names(&batch.schema()), expected);
+            assert_eq!(batch.num_rows(), 2);
+        }
+        let schema = table.get_read_schema(&options).await.unwrap();
+        assert_eq!(names(&schema), expected);
     }
 }
 

@@ -888,7 +888,7 @@ impl Table {
                 &[],
                 false,
                 FileStats::Skip,
-                None,
+                &[],
             )
             .await?;
         refuse_bootstrap_skeletons(&self.hudi_configs, &file_slices)
@@ -1398,12 +1398,12 @@ impl Table {
     pub async fn get_read_schema(&self, options: &ReadOptions) -> Result<Schema> {
         let time_travel = options.query_type()? == QueryType::Snapshot
             && (options.as_of_timestamp().is_some() || options.as_of_version.is_some());
-        let schema_instant = if time_travel {
-            self.schema_instant(&self.prepare_reader_options(options).await?)?
+        let schema_instants = if time_travel {
+            self.schema_instants(&self.prepare_reader_options(options).await?)?
         } else {
-            None
+            Vec::new()
         };
-        let schema = match boxed(self.data_schema_for_read_at(schema_instant.as_ref())).await {
+        let schema = match boxed(self.data_schema_for_read_at(&schema_instants)).await {
             Ok(schema) => schema,
             Err(CoreError::SchemaNotFound(_))
                 if self.timeline.get_latest_commit_time_as_option().is_none() =>
@@ -1430,21 +1430,21 @@ impl Table {
         self.get_schema_inner(populates_meta_fields).await
     }
 
-    /// The commit whose schema a time-travel read uses: the last one completed among
-    /// those `prepared` includes, as Java's `TableSchemaResolver.getTableSchema(timestamp)`
-    /// picks it.
+    /// The commits a time-travel read takes its schema from: those `prepared`
+    /// includes, oldest first. The last one that has a schema gives it, see
+    /// [`Self::data_schema_at`].
     ///
-    /// `None` means the table's current schema: for a read that is not a time-travel
+    /// Empty means the table's current schema: for a read that is not a time-travel
     /// snapshot, one that includes the latest commit, and one from before the active
     /// timeline, whose commits are archived.
-    fn schema_instant(&self, prepared: &ReadOptions) -> Result<Option<Instant>> {
+    fn schema_instants(&self, prepared: &ReadOptions) -> Result<Vec<Instant>> {
         if prepared.query_type()? != QueryType::Snapshot || prepared.as_of_timestamp().is_none() {
-            return Ok(None);
+            return Ok(Vec::new());
         }
         let Some(timestamp) = prepared.end_timestamp() else {
-            return Ok(None);
+            return Ok(Vec::new());
         };
-        let mut instants = match prepared
+        let instants = match prepared
             .hudi_options
             .get(HudiInternalConfig::AsOfVersion.as_ref())
         {
@@ -1456,23 +1456,27 @@ impl Table {
                 .timeline
                 .get_completed_instants_at_or_before(timestamp)?,
         };
-        Ok(instants
-            .pop()
-            .filter(|instant| self.timeline.completed_commits.last() != Some(instant)))
+        if instants.last() == self.timeline.completed_commits.last() {
+            return Ok(Vec::new());
+        }
+        Ok(instants)
     }
 
-    /// The table's data schema as of `instant`, or its current one for `None`,
-    /// without Hudi meta fields.
+    /// The table's data schema as of the last of `instants`, or its current one
+    /// when there are none, without Hudi meta fields.
     ///
-    /// A commit that records no schema and has no data file to take it from
-    /// falls back to the create schema, then to the current schema. One whose
-    /// metadata cannot be read is an error.
-    async fn data_schema_at(&self, instant: Option<&Instant>) -> Result<Schema> {
-        let Some(instant) = instant else {
+    /// A commit can record no schema and have no data file to take it from, as
+    /// one that only drops partitions. The commits before it are then tried,
+    /// latest first, then the create schema, then the current schema. A commit
+    /// whose metadata cannot be read is an error.
+    async fn data_schema_at(&self, instants: &[Instant]) -> Result<Schema> {
+        if instants.is_empty() {
             return self.get_schema().await;
-        };
-        if let Some(schema) = self.timeline.get_schema_at(instant).await? {
-            return Ok(schema.as_ref().clone());
+        }
+        for instant in instants.iter().rev() {
+            if let Some(schema) = self.timeline.get_schema_at(instant).await? {
+                return Ok(schema.as_ref().clone());
+            }
         }
         match resolve_data_schema_from_create_schema(self) {
             Err(CoreError::SchemaNotFound(_)) => self.get_schema().await,
@@ -1480,12 +1484,13 @@ impl Table {
         }
     }
 
-    /// [`Self::data_schema_for_read`] as of `instant`, or the current one for `None`.
-    async fn data_schema_for_read_at(&self, instant: Option<&Instant>) -> Result<Schema> {
-        if instant.is_none() {
+    /// [`Self::data_schema_for_read`] as of the last of `instants`, or the current one
+    /// when there are none.
+    async fn data_schema_for_read_at(&self, instants: &[Instant]) -> Result<Schema> {
+        if instants.is_empty() {
             return self.data_schema_for_read().await;
         }
-        let schema = self.data_schema_at(instant).await?;
+        let schema = self.data_schema_at(instants).await?;
         let populates_meta_fields: bool = self
             .hudi_configs
             .get_or_default(HudiTableConfig::PopulatesMetaFields)
@@ -1807,8 +1812,8 @@ impl Table {
             (self.timeline.create_view_as_of(timestamp).await?, None)
         };
         let filters = &prepared.filters;
-        let schema_instant = self.schema_instant(&prepared)?;
-        let data_schema = self.data_schema_at(schema_instant.as_ref()).await?;
+        let schema_instants = self.schema_instants(&prepared)?;
+        let data_schema = self.data_schema_at(&schema_instants).await?;
         let partition_schema = match self.partition_path_schema()? {
             Some(schema) => schema,
             None => project_partition_schema(&data_schema, &self.partition_field_names()?)?,
@@ -1925,7 +1930,7 @@ impl Table {
                 secondary: self.uses_secondary_index(prepared)?,
             },
         };
-        let schema_instant = self.schema_instant(prepared)?;
+        let schema_instants = self.schema_instants(prepared)?;
         self.get_file_slices_inner(
             planning.as_ref().unwrap_or(&self.timeline),
             key_lookup,
@@ -1933,7 +1938,7 @@ impl Table {
             &prepared.filters,
             base_file_only,
             file_stats,
-            schema_instant.as_ref(),
+            &schema_instants,
         )
         .await
     }
@@ -1947,7 +1952,7 @@ impl Table {
         filters: &[Filter],
         base_file_only: bool,
         file_stats: FileStats,
-        schema_instant: Option<&Instant>,
+        schema_instants: &[Instant],
     ) -> Result<Vec<FileSlice>> {
         // The schema history check lists storage on its own, so it runs while
         // the plan reads. Its refusal names the real reason a plan of such a
@@ -1961,7 +1966,7 @@ impl Table {
                 base_file_only,
                 key_lookup,
                 file_stats,
-                schema_instant,
+                schema_instants,
             ))
             .await)
         })?;
@@ -1987,7 +1992,7 @@ impl Table {
         base_file_only: bool,
         key_lookup: KeyLookup,
         file_stats: FileStats,
-        schema_instant: Option<&Instant>,
+        schema_instants: &[Instant],
     ) -> Result<Vec<FileSlice>> {
         // A plan of the whole table that an earlier plan of this snapshot read
         // the metadata table for reuses what it read.
@@ -2022,7 +2027,7 @@ impl Table {
                 let schemas = async {
                     let path_schema = self.partition_path_schema()?;
                     // Both planning schemas come from one read of the commit metadata.
-                    let data_schema = self.data_schema_at(schema_instant).await?;
+                    let data_schema = self.data_schema_at(schema_instants).await?;
                     let partition_schema = match path_schema {
                         Some(schema) => schema,
                         None => {
@@ -2398,7 +2403,7 @@ impl Table {
             base_file_only,
             KeyLookup::Skip,
             FileStats::Estimate,
-            None,
+            &[],
         ))
         .await?
         .into_iter()
@@ -2458,16 +2463,16 @@ impl Table {
             .collect();
         boxed(async move {
             self.ensure_readable_schema_history().await?;
-            let (hudi_opts, schema_instant) = match read_options {
+            let (hudi_opts, schema_instants) = match read_options {
                 Some(opts) => {
                     let prepared = self.prepare_reader_options(opts).await?;
-                    let schema_instant = self.schema_instant(&prepared)?;
-                    (prepared.hudi_options, schema_instant)
+                    let schema_instants = self.schema_instants(&prepared)?;
+                    (prepared.hudi_options, schema_instants)
                 }
-                None => (HashMap::new(), None),
+                None => (HashMap::new(), Vec::new()),
             };
             let reader = self.build_file_group_reader(hudi_opts, extra_storage_overrides)?;
-            self.finish_reader(reader, schema_instant.as_ref()).await
+            self.finish_reader(reader, &schema_instants).await
         })
         .await
     }
@@ -2496,13 +2501,13 @@ impl Table {
     /// the log scan admits uncommitted blocks. Both return plausible rows. So the
     /// steps live here and each path calls this rather than repeating them.
     ///
-    /// `schema_instant` is what [`Self::schema_instant`] gives for the read.
+    /// `schema_instants` is what [`Self::schema_instants`] gives for the read.
     async fn finish_reader(
         &self,
         mut reader: FileGroupReader,
-        schema_instant: Option<&Instant>,
+        schema_instants: &[Instant],
     ) -> Result<FileGroupReader> {
-        match self.data_schema_for_read_at(schema_instant).await {
+        match self.data_schema_for_read_at(schema_instants).await {
             Ok(schema) => reader.set_data_schema(std::sync::Arc::new(schema)),
             // A table with no completed commit and no create schema has no
             // columns yet, and no file slice for the reader to read.
@@ -2550,7 +2555,7 @@ impl Table {
     }
 
     /// Build a reader for one of this table's own read paths, carrying the
-    /// table's data schema for the read, see [`Self::schema_instant`].
+    /// table's data schema for the read, see [`Self::schema_instants`].
     ///
     /// The three read paths all need the same two steps, and a path that
     /// performed only the first would read an evolved table with a stale schema —
@@ -2560,8 +2565,8 @@ impl Table {
             prepared.hudi_options.clone(),
             std::iter::empty::<(&str, &str)>(),
         )?;
-        let schema_instant = self.schema_instant(prepared)?;
-        self.finish_reader(reader, schema_instant.as_ref()).await
+        let schema_instants = self.schema_instants(prepared)?;
+        self.finish_reader(reader, &schema_instants).await
     }
 
     async fn validate_variant_fields(
@@ -2570,8 +2575,8 @@ impl Table {
         scan: &VariantScan,
     ) -> Result<()> {
         if scan.scalar.is_some() || !scan.predicates.is_empty() {
-            let schema_instant = self.schema_instant(prepared)?;
-            let schema = self.data_schema_at(schema_instant.as_ref()).await?;
+            let schema_instants = self.schema_instants(prepared)?;
+            let schema = self.data_schema_at(&schema_instants).await?;
             if let Some((column, _)) = scan.projection() {
                 schema
                     .field_with_name(column)?
