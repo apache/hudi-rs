@@ -1217,7 +1217,8 @@ impl Table {
     /// # Errors
     ///
     /// Returns [`CoreError::Unsupported`] on a copy-on-write table, which has no log files to
-    /// compact, and while the table still holds a METADATA_ONLY bootstrap skeleton.
+    /// compact, while the table still holds a METADATA_ONLY bootstrap skeleton, and when
+    /// `hoodie.read.file.group.reader.version` is `1`, which would persist wrong rows.
     pub async fn compact(&mut self) -> Result<CompactionResult> {
         let _scope = self.begin_write_scope();
         let result = boxed(crate::write::compact_table(self)).await;
@@ -1684,9 +1685,9 @@ impl Table {
 
     /// Stream file slices targeted by a read, in unspecified order.
     ///
-    /// Storage-backed snapshot reads limit concurrent partition listings. Discovery
-    /// lists every object under each top-level data directory, so its cost follows
-    /// the file count. Dropping the stream drops outstanding partition futures.
+    /// Storage-backed snapshot reads find all partitions before the first slice, as
+    /// [`Self::get_file_slices`] does, then limit concurrent partition listings.
+    /// Dropping the stream drops outstanding partition futures.
     /// Metadata-backed reads and reads as of a version use the same materialized plan
     /// as [`Self::get_file_slices`], to preserve index semantics and the version's
     /// commits. Incremental reads retain the touched file IDs.
