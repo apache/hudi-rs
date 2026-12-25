@@ -590,14 +590,24 @@ pub(crate) async fn commit(
         drop(locked);
         fenced
     };
-    reconcile_against_markers(storage.as_ref(), instant, &paths, parallelism).await?;
     let partitions: BTreeSet<&str> = stats
         .iter()
         .filter_map(|stat| stat.partition_path.as_deref())
         .collect();
-    for partition in partitions {
-        ensure_partition_metadata(storage.as_ref(), partition, instant).await?;
-    }
+    let ensured: Vec<_> = partitions
+        .into_iter()
+        .map(|partition| ensure_partition_metadata(storage.as_ref(), partition, instant))
+        .collect();
+    // Independent: the partitions are those of the files the commit keeps.
+    // Both run to the end, and reconciliation's error is reported first.
+    let (reconciled, ensured) = futures::join!(
+        reconcile_against_markers(storage.as_ref(), instant, &paths, parallelism),
+        futures::stream::iter(ensured)
+            .buffer_unordered(parallelism)
+            .try_collect::<Vec<()>>(),
+    );
+    let marker_files = reconciled?;
+    ensured?;
     let files = stats
         .iter()
         .zip(&paths)
@@ -653,6 +663,7 @@ pub(crate) async fn commit(
     let staged = StagedCommit {
         stats: &stats,
         partition_to_replace_file_ids: partition_to_replace_file_ids.as_ref(),
+        marker_files: &marker_files,
     };
     let completed =
         complete_updated_write(table, instant, action, bytes, updated, &[], Some(staged)).await?;
@@ -1029,6 +1040,9 @@ pub(crate) struct StagedCommit<'a> {
     pub(crate) stats: &'a [HoodieWriteStat],
     /// The file groups a replacecommit replaces, by partition.
     pub(crate) partition_to_replace_file_ids: Option<&'a HashMap<String, Vec<String>>>,
+    /// The files its reconciliation listed in the instant's marker dir,
+    /// deleted once the instant completes.
+    pub(crate) marker_files: &'a [String],
 }
 
 /// Checks run under the table lock before a staged commit completes: the
@@ -1166,7 +1180,13 @@ async fn ensure_no_conflict(
             .insert(stat.file_id.as_deref().unwrap_or_default());
     }
     let (latest, existing, replaced) = futures::try_join!(
-        latest_completed_base_files(storage, timeline, stats, &listed),
+        latest_completed_base_files(
+            storage,
+            timeline,
+            stats,
+            &listed,
+            write_task_parallelism(table)
+        ),
         committed_file_ids(table, timeline, &created),
         replaced_file_groups(table, timeline)
     )?;
@@ -1387,12 +1407,25 @@ async fn committed_file_ids<'a>(
     cache.seen = seen;
     let storage = table.file_system_view.storage.as_ref();
     let committed = super::metadata::CommittedInstants::from_files(timeline);
-    for &partition in created.keys() {
-        if cache.partitions.contains_key(partition) {
-            continue;
-        }
+    let unlisted: Vec<&str> = created
+        .keys()
+        .copied()
+        .filter(|partition| !cache.partitions.contains_key(*partition))
+        .collect();
+    let lists: Vec<_> = unlisted
+        .iter()
+        .map(|partition| storage.list_files(Some(partition)))
+        .collect();
+    // Each listing is folded in as it arrives, in order, so at most the
+    // parallelism's worth of listings are held at once.
+    let mut listings = futures::stream::iter(lists).buffered(write_task_parallelism(table));
+    let mut partitions = unlisted.iter().copied();
+    while let Some(files) = listings.try_next().await? {
+        let Some(partition) = partitions.next() else {
+            break;
+        };
         let mut ids = HashMap::new();
-        for file in storage.list_files(Some(partition)).await? {
+        for file in files {
             // A log-only file group has no base file, and its ID is as taken.
             let (file_id, instant) = if LogFile::is_log_file_name(&file.name) {
                 match file.name.parse::<LogFile>() {
@@ -1467,6 +1500,7 @@ async fn latest_completed_base_files<'a>(
     timeline: &[FileMetadata],
     stats: &'a [HoodieWriteStat],
     listed: &BTreeSet<&str>,
+    parallelism: usize,
 ) -> Result<HashMap<(&'a str, &'a str), String>> {
     let committed = super::metadata::CommittedInstants::from_files(timeline);
     let mut groups: BTreeMap<&str, HashSet<&str>> = BTreeMap::new();
@@ -1479,9 +1513,20 @@ async fn latest_completed_base_files<'a>(
             .or_default()
             .insert(stat.file_id.as_deref().unwrap_or_default());
     }
+    let lists: Vec<_> = groups
+        .keys()
+        .map(|partition| storage.list_files(Some(partition)))
+        .collect();
     let mut latest: HashMap<(&str, &str), BaseFile> = HashMap::new();
-    for (partition, file_ids) in groups {
-        for file in storage.list_files(Some(partition)).await? {
+    // Each listing is folded in as it arrives, in order, so at most
+    // `parallelism` listings are held at once.
+    let mut listings = futures::stream::iter(lists).buffered(parallelism);
+    let mut groups = groups.iter();
+    while let Some(files) = listings.try_next().await? {
+        let Some((&partition, file_ids)) = groups.next() else {
+            break;
+        };
+        for file in files {
             if file.name.starts_with('.') {
                 continue;
             }
@@ -1663,15 +1708,17 @@ async fn ensure_files_exist(storage: &Storage, paths: &[&str], parallelism: usiz
 
 /// Java `HoodieTable#reconcileAgainstMarkers`: delete created or merged files
 /// the commit does not include, such as those of a failed or superseded flush.
+/// Returns every file the marker dir held, for the commit to delete once it
+/// completes.
 async fn reconcile_against_markers(
     storage: &Storage,
     instant: &str,
     paths: &[&str],
     parallelism: usize,
-) -> Result<()> {
+) -> Result<Vec<String>> {
     let valid: HashSet<&str> = paths.iter().copied().collect();
-    let invalid: Vec<String> = markers::read_markers(storage, instant)
-        .await?
+    let (markers, listed) = markers::list_markers(storage, instant).await?;
+    let invalid: Vec<String> = markers
         .iter()
         .filter_map(|marker| markers::parse_marker_name(marker))
         .filter(|(path, io_type)| {
@@ -1684,7 +1731,7 @@ async fn reconcile_against_markers(
         .buffer_unordered(parallelism)
         .try_collect::<Vec<()>>()
         .await?;
-    Ok(())
+    Ok(listed)
 }
 
 fn write_result(

@@ -36,6 +36,7 @@ use crate::metadata::table::records::MetadataPartitionType;
 use crate::storage::Storage;
 use crate::storage::reader::{HFILE_WHOLE_READ_WITH_KEYS_MAX_SIZE, hfile_whole_read_max_size};
 use crate::table::Table;
+use crate::timeline::instant::Instant;
 use crate::timeline::selector::InstantRange;
 use crate::util::concurrency::{available_cores, bounded_in_order, spawn_aborting};
 use crate::write::metadata::{
@@ -353,7 +354,12 @@ pub(super) async fn index_slices(
                 .is_none_or(|built| built >= as_of)
         })
         .collect();
-    let mut reason = table.partition_built_past_snapshot(opened, &builds).await?;
+    let mut reason = match unfilled_build(&slices, &builds, &opened.timeline.completed_commits) {
+        Some(build) => Some(format!(
+            "The metadata table's {build} has written only the log files that start its file groups"
+        )),
+        None => table.partition_built_past_snapshot(opened, &builds).await?,
+    };
     if reason.is_none() && compacted {
         // Listed after the slices, so it shows every compaction and every
         // commit that can be in the files above.
@@ -365,6 +371,39 @@ pub(super) async fn index_slices(
         return Ok(None);
     }
     Ok(Some((slices, file_sizes)))
+}
+
+/// One of `builds` that wrote no base file of `slices` and is not among
+/// `completed`, the metadata table's instants completed before `slices` were
+/// listed.
+///
+/// A build creates each file group with an empty log file before it starts the
+/// commit that fills them, so such a build may not have begun, and the
+/// partition would answer every key with "absent". It is not an archived
+/// build: archival stops at the latest compaction, which writes a base file in
+/// every file group.
+fn unfilled_build<'a>(
+    slices: &[IndexSlice],
+    builds: &'a HashSet<String>,
+    completed: &[Instant],
+) -> Option<&'a String> {
+    let filled: HashSet<String> = slices
+        .iter()
+        .filter_map(|(_, base, _)| {
+            base.as_deref()?
+                .rsplit('/')
+                .next()?
+                .parse::<BaseFile>()
+                .ok()
+        })
+        .map(|base| base.commit_time)
+        .collect();
+    builds.iter().find(|build| {
+        !filled.contains(*build)
+            && !completed
+                .iter()
+                .any(|instant| instant.requested_time == **build)
+    })
 }
 
 /// The instant that built the index partition, when the file at `path` is one
@@ -696,6 +735,35 @@ mod tests {
         ] {
             assert_eq!(build(log, one_delete.len() as u64), None);
         }
+    }
+
+    #[test]
+    fn test_a_build_without_base_files_must_have_completed() {
+        let completed: Vec<Instant> = ["00000000000000001_20260101000000500.deltacommit"]
+            .iter()
+            .map(|name| name.parse().unwrap())
+            .collect();
+        let shard = |base: Option<&str>, log: &str| {
+            let logs = vec![format!("p/.s-0000-0_{log}.log.1_0-0-0")];
+            ("s-0000-0".to_string(), base.map(|b| format!("p/{b}")), logs)
+        };
+        let unfilled = |slices: &[IndexSlice], build: &str| {
+            unfilled_build(slices, &HashSet::from([build.to_string()]), &completed).cloned()
+        };
+        // Only its empty log files: complete, or with its commit not begun.
+        let started = [shard(None, "00000000000000001")];
+        assert_eq!(unfilled(&started, "00000000000000001"), None);
+        let started = [shard(None, "00000000000000004")];
+        assert_eq!(
+            unfilled(&started, "00000000000000004"),
+            Some("00000000000000004".to_string())
+        );
+        // A base file of the build, as an archived one has.
+        let filled = [shard(
+            Some("s-0000-0_0-1-2_00000000000000004.hfile"),
+            "00000000000000004",
+        )];
+        assert_eq!(unfilled(&filled, "00000000000000004"), None);
     }
 
     /// A missing shard also shrinks the modulus, so the keys it misroutes are

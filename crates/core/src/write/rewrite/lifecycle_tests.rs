@@ -1168,7 +1168,7 @@ async fn test_compaction_beside_a_write_leaves_its_bookkeeping_due() {
     ];
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap().to_string();
-    let mut table = Table::create(&uri)
+    Table::create(&uri)
         .with_table_name("t")
         .with_table_type(TableTypeValue::MergeOnRead)
         .with_record_key_fields(["id"])
@@ -1179,6 +1179,9 @@ async fn test_compaction_beside_a_write_leaves_its_bookkeeping_due() {
         .create()
         .await
         .unwrap();
+    // Archival needs a metadata compaction to have run after a commit.
+    let compact = [("hoodie.metadata.compact.max.delta.commits", "1")];
+    let mut table = Table::new_with_options(&uri, compact).await.unwrap();
     table.append([batch(&[("a", "sf", 1, 10)])]).await.unwrap();
     table.upsert([batch(&[("a", "sf", 2, 11)])]).await.unwrap();
 

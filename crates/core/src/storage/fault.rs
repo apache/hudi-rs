@@ -29,8 +29,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use async_trait::async_trait;
-use futures::StreamExt;
 use futures::stream::BoxStream;
+use futures::{StreamExt, TryStreamExt};
 use object_store::path::Path;
 use object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
@@ -249,6 +249,72 @@ impl ObjectStore for DeleteFails {
     }
 }
 
+/// Answers a bulk delete as S3 does when its `DeleteObjects` request is
+/// answered with 404 as a whole: one not-found error naming the whole batch,
+/// and nothing deleted.
+#[derive(Debug)]
+pub(crate) struct BatchNotFound(pub(crate) Arc<dyn ObjectStore>);
+
+impl std::fmt::Display for BatchNotFound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "BatchNotFound({})", self.0)
+    }
+}
+
+#[async_trait]
+impl ObjectStore for BatchNotFound {
+    async fn put_opts(
+        &self,
+        location: &Path,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> Result<PutResult> {
+        self.0.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &Path,
+        opts: PutMultipartOptions,
+    ) -> Result<Box<dyn MultipartUpload>> {
+        self.0.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
+        self.0.get_opts(location, options).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, Result<Path>>,
+    ) -> BoxStream<'static, Result<Path>> {
+        futures::stream::once(async move {
+            let paths: Vec<Path> = locations.try_collect().await?;
+            Err(object_store::Error::NotFound {
+                path: paths
+                    .iter()
+                    .map(Path::to_string)
+                    .collect::<Vec<_>>()
+                    .join(","),
+                source: "bucket not found".into(),
+            })
+        })
+        .boxed()
+    }
+
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
+        self.0.list(prefix)
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
+        self.0.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> Result<()> {
+        self.0.copy_opts(from, to, options).await
+    }
+}
+
 /// Fails every read of a path the predicate matches.
 #[derive(Debug)]
 pub(crate) struct GetFails(pub(crate) Arc<dyn ObjectStore>, pub(crate) fn(&str) -> bool);
@@ -297,6 +363,70 @@ impl ObjectStore for GetFails {
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
         self.0.list(prefix)
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
+        self.0.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> Result<()> {
+        self.0.copy_opts(from, to, options).await
+    }
+}
+
+/// Ends every recursive LIST with NotFound after its first object, as a
+/// listing does when another writer deletes the prefix while it pages.
+#[derive(Debug)]
+pub(crate) struct ListNotFoundAfterFirst(pub(crate) Arc<dyn ObjectStore>);
+
+impl std::fmt::Display for ListNotFoundAfterFirst {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ListNotFoundAfterFirst({})", self.0)
+    }
+}
+
+#[async_trait]
+impl ObjectStore for ListNotFoundAfterFirst {
+    async fn put_opts(
+        &self,
+        location: &Path,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> Result<PutResult> {
+        self.0.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &Path,
+        opts: PutMultipartOptions,
+    ) -> Result<Box<dyn MultipartUpload>> {
+        self.0.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
+        self.0.get_opts(location, options).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, Result<Path>>,
+    ) -> BoxStream<'static, Result<Path>> {
+        self.0.delete_stream(locations)
+    }
+
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
+        let path = prefix.map(Path::to_string).unwrap_or_default();
+        self.0
+            .list(prefix)
+            .take(1)
+            .chain(futures::stream::once(async move {
+                Err(object_store::Error::NotFound {
+                    path,
+                    source: "listed prefix deleted".into(),
+                })
+            }))
+            .boxed()
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
@@ -562,13 +692,20 @@ impl BeforeRequestStore {
         self.task.lock().unwrap().is_some()
     }
 
-    async fn run_task_before(&self, request: Request, path: &Path) {
-        let task = if request == self.on && (self.matches)(path) {
+    fn take_task(
+        &self,
+        request: Request,
+        path: &Path,
+    ) -> Option<futures::future::BoxFuture<'static, ()>> {
+        if request == self.on && (self.matches)(path) {
             self.task.lock().unwrap().take()
         } else {
             None
-        };
-        if let Some(task) = task {
+        }
+    }
+
+    async fn run_task_before(&self, request: Request, path: &Path) {
+        if let Some(task) = self.take_task(request, path) {
             task.await;
         }
     }
@@ -622,7 +759,14 @@ impl ObjectStore for BeforeRequestStore {
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
-        self.inner.list(prefix)
+        let Some(task) = prefix.and_then(|prefix| self.take_task(Request::List, prefix)) else {
+            return self.inner.list(prefix);
+        };
+        let inner = self.inner.clone();
+        let prefix = prefix.cloned();
+        futures::stream::once(task)
+            .flat_map(move |()| inner.list(prefix.as_ref()))
+            .boxed()
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
