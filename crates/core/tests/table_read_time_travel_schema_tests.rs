@@ -30,6 +30,7 @@ use futures::TryStreamExt;
 use hudi_core::error::CoreError;
 use hudi_core::table::{QueryType, ReadOptions, Table};
 use hudi_test::QuickstartTripsTable;
+use parquet::arrow::ArrowWriter;
 use tempfile::TempDir;
 
 /// The batches of every way to read one snapshot, each merged into one batch.
@@ -292,6 +293,51 @@ async fn time_travel_to_a_commit_without_a_schema() {
         schema.field_with_name("id").unwrap().data_type(),
         &DataType::Int32
     );
+}
+
+#[tokio::test]
+async fn time_travel_prefers_a_file_the_commit_wrote_to_one_it_updated() {
+    // The first write stat is an update of a base file an earlier commit wrote.
+    let update_first = |commit: &mut serde_json::Value| {
+        commit["extraMetadata"]["schema"] = "".into();
+        for stats in commit["partitionToWriteStats"]
+            .as_object_mut()
+            .unwrap()
+            .values_mut()
+        {
+            let stats = stats.as_array_mut().unwrap();
+            let mut stat = stats[0].clone();
+            stat["path"] = ".old_0.log.1_0-0-0".into();
+            stat["baseFile"] = "old_0-0-0_0.parquet".into();
+            stats.insert(0, stat);
+        }
+    };
+    let update_only = |commit: &mut serde_json::Value| {
+        update_first(commit);
+        for stats in commit["partitionToWriteStats"]
+            .as_object_mut()
+            .unwrap()
+            .values_mut()
+        {
+            stats.as_array_mut().unwrap().truncate(1);
+        }
+    };
+
+    let edits: [&dyn Fn(&mut serde_json::Value); 2] = [&update_first, &update_only];
+    let expected = [vec!["id", "name"], vec!["id"]];
+    for (edit, expected) in edits.into_iter().zip(expected) {
+        let (dir, table, [first, _]) = two_commits(edit, |_| {}).await;
+        let id: ArrayRef = Arc::new(Int32Array::from(vec![1]));
+        let old = RecordBatch::try_from_iter([("id", id)]).unwrap();
+        let file = fs::File::create(dir.path().join("old_0-0-0_0.parquet")).unwrap();
+        let mut writer = ArrowWriter::try_new(file, old.schema(), None).unwrap();
+        writer.write(&old).unwrap();
+        writer.close().unwrap();
+
+        let options = ReadOptions::new().with_as_of_timestamp(&first);
+        let schema = table.get_read_schema(&options).await.unwrap();
+        assert_eq!(names(&schema), expected);
+    }
 }
 
 #[tokio::test]

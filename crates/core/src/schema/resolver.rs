@@ -131,7 +131,8 @@ pub(crate) async fn resolve_data_schema_from_commit_metadata(
 }
 
 /// The data schema an earlier commit wrote with: the one it recorded, or that of
-/// the first data file it wrote that is still there. `None` when it has neither.
+/// the first data file it wrote that is still there, or else that of a base file
+/// it updated. `None` when it has none of these.
 ///
 /// Metadata that cannot be parsed is an error, not a commit without a schema.
 pub(crate) async fn resolve_data_schema_of_commit(
@@ -142,21 +143,25 @@ pub(crate) async fn resolve_data_schema_of_commit(
         return arrow_schema_from_avro_schema_str(&avro_schema_str).map(Some);
     }
     let metadata = HoodieCommitMetadata::from_json_map(commit_metadata)?;
-    for (partition, stat) in metadata.iter_write_stats() {
-        let base_file = stat
-            .base_file
+    let written = metadata
+        .iter_write_stats()
+        .filter_map(|(_, stat)| stat.path.clone());
+    // An update of a merge-on-read table names the base file an earlier commit
+    // wrote, so these come after every file this commit wrote.
+    let updated = metadata.iter_write_stats().filter_map(|(partition, stat)| {
+        stat.base_file
             .as_ref()
-            .map(|base_file| join_path_segments(partition, base_file));
-        for path in stat.path.iter().chain(base_file.iter()) {
-            match read_schema_by_extension(path, &storage).await {
-                Ok(Some(schema)) => return Ok(Some(schema)),
-                // Not a data file, or one that a clean removed since.
-                Ok(None) => {}
-                Err(CoreError::Storage(StorageError::ObjectStoreError(
-                    object_store::Error::NotFound { .. },
-                ))) => {}
-                Err(e) => return Err(e),
-            }
+            .map(|base_file| join_path_segments(partition, base_file))
+    });
+    for path in written.chain(updated) {
+        match read_schema_by_extension(&path, &storage).await {
+            Ok(Some(schema)) => return Ok(Some(schema)),
+            // Not a data file, or one that a clean removed since.
+            Ok(None) => {}
+            Err(CoreError::Storage(StorageError::ObjectStoreError(
+                object_store::Error::NotFound { .. },
+            ))) => {}
+            Err(e) => return Err(e),
         }
     }
     Ok(None)
