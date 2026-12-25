@@ -758,6 +758,7 @@ mod tests {
 mod lifecycle_tests {
     use crate::config::table::TableTypeValue;
     use crate::table::Table;
+    use hudi_test::util::EnvVarGuard;
 
     /// Default create: COW tv9, partitioned, event-time ordering, MDT with
     /// files/RLI/col-stats/partition-stats. Exercises the full property and
@@ -828,7 +829,10 @@ mod lifecycle_tests {
     #[serial_test::serial(env_vars)]
     async fn test_create_resolves_storage_env_vars() {
         const KEY: &str = "AWS_ALLOW_HTTP";
-        let saved = std::env::var(KEY).ok();
+        // Credentials from the shell must not decide the outcome: half a key
+        // pair fails storage creation before it reads the option under test.
+        let _env = EnvVarGuard::unset_prefixed("AWS_");
+        let _key = EnvVarGuard::save([KEY]);
         unsafe { std::env::set_var(KEY, "not-a-bool") };
 
         let result = Table::create("s3://bucket/trips")
@@ -837,12 +841,6 @@ mod lifecycle_tests {
             .create()
             .await;
 
-        unsafe {
-            match &saved {
-                Some(v) => std::env::set_var(KEY, v),
-                None => std::env::remove_var(KEY),
-            }
-        }
         let Err(err) = result else {
             panic!("create must fail on the invalid env option");
         };
