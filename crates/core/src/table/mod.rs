@@ -1042,6 +1042,11 @@ impl Table {
     /// If a key occurs more than once in an input batch, the row with the
     /// highest ordering (precombine) value is retained when ordering fields
     /// are configured; otherwise the final occurrence is retained.
+    ///
+    /// # Errors
+    ///
+    /// Fails, among other cases, with [`CoreError::Unsupported`] on a copy-on-write table with
+    /// `hoodie.table.cdc.enabled=true`.
     pub async fn upsert(
         &mut self,
         batches: impl IntoIterator<Item = RecordBatch>,
@@ -1053,6 +1058,10 @@ impl Table {
     ///
     /// Variant input uses the logical unshredded Arrow type. Shredding applies
     /// to v9 base files and Parquet log blocks written by this upsert.
+    ///
+    /// # Errors
+    ///
+    /// Fails where [`Self::upsert`] does.
     pub async fn upsert_with(
         &mut self,
         batches: impl IntoIterator<Item = RecordBatch>,
@@ -1118,6 +1127,9 @@ impl Table {
     /// Fails with [`CoreError::Write`] on a filter that is not one comparison: its field must be
     /// one token, and its value one literal, a quoted string or a token without spaces or
     /// symbols. So `AND` and `OR` are refused outside a quoted value.
+    ///
+    /// Returns [`CoreError::Unsupported`] on a copy-on-write table with
+    /// `hoodie.table.cdc.enabled=true`.
     pub async fn delete(&mut self, filter: &str) -> Result<WriteResult> {
         let filter = parse_write_filter(filter)?;
         ensure_record_key_list_parsable(&self.hudi_configs, &filter)?;
@@ -1142,6 +1154,11 @@ impl Table {
     /// rows a later scan removes while the location is accurate. It is a contract
     /// with a trustworthy index, not a guarantee of the rows a later scan will
     /// return.
+    ///
+    /// # Errors
+    ///
+    /// Fails, among other cases, with [`CoreError::Unsupported`] on a copy-on-write table with
+    /// `hoodie.table.cdc.enabled=true`.
     pub async fn delete_keys(
         &mut self,
         keys: impl IntoIterator<Item = crate::index::HoodieKey>,
@@ -1167,6 +1184,9 @@ impl Table {
     /// upsert keeps it), when only some partition fields are present, and with
     /// [`CoreError::Unsupported`] on a table without configured record key fields. Unknown keys,
     /// and `batches` that hold no rows, succeed without creating a commit and report zero deletes.
+    ///
+    /// Returns [`CoreError::Unsupported`] on a copy-on-write table with
+    /// `hoodie.table.cdc.enabled=true`.
     pub async fn delete_records(
         &mut self,
         batches: impl IntoIterator<Item = RecordBatch>,
@@ -1228,6 +1248,9 @@ impl Table {
     /// # Errors
     ///
     /// Fails with [`CoreError::Write`] on a filter that [`Self::delete`] refuses.
+    ///
+    /// Returns [`CoreError::Unsupported`] on a copy-on-write table with
+    /// `hoodie.table.cdc.enabled=true`.
     pub async fn update(&mut self, filter: &str, updates: RecordBatch) -> Result<WriteResult> {
         let filter = parse_write_filter(filter)?;
         ensure_record_key_list_parsable(&self.hudi_configs, &filter)?;

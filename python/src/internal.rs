@@ -1857,7 +1857,8 @@ impl HudiTable {
     ///
     /// Raises:
     ///     HudiSchemaMismatchError: If ``data`` does not match the table schema.
-    ///     HudiUnsupportedError: If ``update_columns`` is set on a merge-on-read table.
+    ///     HudiUnsupportedError: On a copy-on-write table with ``hoodie.table.cdc.enabled=true``,
+    ///         or if ``update_columns`` is set on a merge-on-read table.
     #[pyo3(signature = (data, update_columns=None))]
     fn upsert(
         &mut self,
@@ -1899,6 +1900,7 @@ impl HudiTable {
     ///         batches (such as an empty ``pyarrow.Table``).
     ///     HudiCoreError: For batch input that does not match the table schema or does not
     ///         hold exactly one row.
+    ///     HudiUnsupportedError: On a copy-on-write table with ``hoodie.table.cdc.enabled=true``.
     fn update(
         &mut self,
         predicate: &str,
@@ -1938,6 +1940,9 @@ impl HudiTable {
     ///
     /// Returns:
     ///     HudiWriteResult: No commit is created when nothing matches.
+    ///
+    /// Raises:
+    ///     HudiUnsupportedError: On a copy-on-write table with ``hoodie.table.cdc.enabled=true``.
     fn delete(&mut self, predicate: &str, py: Python) -> PyResult<HudiWriteResult> {
         let result = py.detach(|| {
             rt().block_on(self.inner.delete(predicate))
@@ -1957,6 +1962,9 @@ impl HudiTable {
     /// Returns:
     ///     HudiWriteResult: No commit is created when no key exists, including when
     ///     ``keys`` is empty.
+    ///
+    /// Raises:
+    ///     HudiUnsupportedError: On a copy-on-write table with ``hoodie.table.cdc.enabled=true``.
     fn delete_keys(&mut self, keys: &Bound<'_, PyAny>, py: Python) -> PyResult<HudiWriteResult> {
         let keys = to_hoodie_keys(keys)?;
         let result = py.detach(|| {
@@ -1981,6 +1989,9 @@ impl HudiTable {
     /// Returns:
     ///     HudiWriteResult: No commit is created when no key exists, including when
     ///     ``data`` holds no rows.
+    ///
+    /// Raises:
+    ///     HudiUnsupportedError: On a copy-on-write table with ``hoodie.table.cdc.enabled=true``.
     fn delete_records(&mut self, data: &Bound<'_, PyAny>, py: Python) -> PyResult<HudiWriteResult> {
         let batches = to_batches(data)?;
         let result = py.detach(|| {

@@ -20,7 +20,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow::array::{Array, ArrayRef, BooleanArray, Int64Array, StringArray, StructArray};
+use arrow::array::{Array, ArrayRef, AsArray, BooleanArray, Int64Array, StringArray, StructArray};
 use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use arrow::record_batch::RecordBatch;
 use hudi_core::config::error::ConfigError;
@@ -1926,8 +1926,8 @@ async fn test_delete_with_no_keys_refuses_what_a_delete_refuses() {
 }
 
 /// A copy-on-write rewrite logs no changes, so on a table with CDC enabled it is
-/// refused before an instant is requested. The other writes leave commits that
-/// say what they changed on their own.
+/// refused before its instant is requested. Appends, overwrites and merge-on-read
+/// writes are still accepted.
 #[tokio::test]
 async fn test_cdc_enabled_table_refuses_only_copy_on_write_rewrites() {
     let rows = |rows: &[(&str, &str, i64)]| {
@@ -1993,7 +1993,9 @@ async fn test_cdc_enabled_table_refuses_only_copy_on_write_rewrites() {
         ];
         for (verb, result) in results {
             if table_type == TableTypeValue::MergeOnRead {
-                result.unwrap_or_else(|e| panic!("{verb}: {e}"));
+                let result = result.unwrap_or_else(|e| panic!("{verb}: {e}"));
+                let no_op = ["delete by value", "no delete_keys"].contains(&verb);
+                assert_eq!(result.requested_time.is_none(), no_op, "{verb}");
                 continue;
             }
             let err = result
@@ -2010,15 +2012,27 @@ async fn test_cdc_enabled_table_refuses_only_copy_on_write_rewrites() {
             assert!(table.compact().await.unwrap().num_log_files > 0);
         }
 
+        let ids = async |table: &Table| {
+            let read = table.read(&ReadOptions::new()).await.unwrap();
+            let mut ids: Vec<String> = Vec::new();
+            for batch in &read {
+                let column = batch.column_by_name("id").unwrap().as_string::<i32>();
+                ids.extend(column.iter().flatten().map(str::to_string));
+            }
+            ids.sort();
+            ids.concat()
+        };
+        let is_cow = table_type == TableTypeValue::CopyOnWrite;
         table.append([rows(&[("e", "sf", 1)])]).await.unwrap();
+        assert_eq!(ids(&table).await, if is_cow { "abcde" } else { "ce" });
         let replacement = rows(&[("f", "sf", 1)]);
         table
             .dynamic_partition_overwrite([replacement])
             .await
             .unwrap();
+        assert_eq!(ids(&table).await, if is_cow { "cdf" } else { "cf" });
         table.overwrite([rows(&[("g", "la", 1)])]).await.unwrap();
-        let read = table.read(&ReadOptions::new()).await.unwrap();
-        assert_eq!(read.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+        assert_eq!(ids(&table).await, "g");
     }
 }
 
