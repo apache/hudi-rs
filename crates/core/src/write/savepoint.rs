@@ -1,0 +1,755 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+//! Savepoints (Java `SavepointActionExecutor` and `SavepointHelpers`).
+//!
+//! A savepoint of commit `T` is `{T}.savepoint.inflight` (empty) followed by
+//! `{T}_{completion}.savepoint`, which holds `HoodieSavepointMetadata`: every
+//! file of the latest file slice at or before `T`, by partition. Java's
+//! cleaner keeps any slice holding a listed file, its archiver stops at the
+//! first completed savepoint unless `hoodie.archive.beyond.savepoint` is set,
+//! and its restore, without that config, rolls the table back to one.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::str::FromStr;
+
+use crate::Result;
+use crate::error::{CoreError, WriteConflictReason};
+use crate::file_group::base_file::BaseFile;
+use crate::file_group::file_slice::FileSlice;
+use crate::metadata::rollback::RestorePlan;
+use crate::metadata::savepoint::SavepointMetadata;
+use crate::storage::file_metadata::FileMetadata;
+use crate::table::Table;
+use crate::timeline::instant::{Action, Instant, State};
+use crate::timeline::lsm_tree;
+use crate::util::concurrency::{TIMELINE_READ_CONCURRENCY, bounded_in_order};
+use crate::write::rollback::{pending_rollback_targets, timeline_listing};
+use crate::write::{append, lock};
+
+/// How often [`create_savepoint`] plans when the instants its plan depends on
+/// change before its critical section.
+const MAX_PLAN_ATTEMPTS: usize = 3;
+
+const MULTIPLE_BASE_FILE_FORMATS_KEY: &str = "hoodie.table.multiple.base.file.formats.enable";
+
+/// Options of [`Table::create_savepoint`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SavepointOptions {
+    /// Who made the savepoint; empty when `None`.
+    pub user: Option<String>,
+    /// Free-text comments; empty when `None`.
+    pub comments: Option<String>,
+}
+
+/// A completed savepoint on the active timeline.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Savepoint {
+    /// Requested time of the savepointed commit, which the savepoint instant
+    /// shares.
+    pub requested_time: String,
+    /// When the savepoint instant completed; `None` on timeline layout 1,
+    /// which records no completion times.
+    pub completion_time: Option<String>,
+    /// Who made the savepoint (Java `savepointedBy`).
+    pub user: String,
+    /// Epoch milliseconds when the savepoint was made.
+    pub created_at_millis: i64,
+    /// Free-text comments the savepoint was made with.
+    pub comments: String,
+}
+
+impl Savepoint {
+    fn new(instant: &Instant, metadata: SavepointMetadata) -> Self {
+        Self {
+            requested_time: instant.requested_time.clone(),
+            completion_time: instant.completion_time.clone(),
+            user: metadata.savepointed_by,
+            created_at_millis: metadata.savepointed_at,
+            comments: metadata.comments,
+        }
+    }
+}
+
+fn ensure_savepoints_writable(table: &Table) -> Result<()> {
+    lock::ensure_supported_concurrency(&table.hudi_configs)?;
+    crate::write::ensure_writable_table_version(table)
+}
+
+/// Refuse to savepoint a table whose files this crate cannot list in full: the
+/// savepoint would not name the missing ones, and a clean could delete them.
+///
+/// Those are a table with several base file formats, where only one is listed,
+/// and one with commits archived while an older commit is still active, whose
+/// files are taken for uncommitted. Java leaves the second when it archives with
+/// `hoodie.archive.beyond.savepoint=true`. Any archived instant counts, so a
+/// table is also refused over an archived clean, which a table upgraded from
+/// version 6 can have, until its older commits are archived too.
+async fn ensure_every_file_is_listed(table: &Table) -> Result<()> {
+    let options = table.hudi_configs.as_options();
+    if options
+        .get(MULTIPLE_BASE_FILE_FORMATS_KEY)
+        .is_some_and(|enabled| enabled.eq_ignore_ascii_case("true"))
+    {
+        return Err(CoreError::Unsupported(format!(
+            "Cannot savepoint a table with {MULTIPLE_BASE_FILE_FORMATS_KEY}=true"
+        )));
+    }
+    let Some(earliest) = &table.timeline.earliest_active_instant else {
+        return Ok(());
+    };
+    let history = lsm_tree::history_dir(&table.hudi_configs);
+    if lsm_tree::has_archived_after(&table.file_system_view.storage, &history, earliest).await? {
+        return Err(CoreError::Unsupported(format!(
+            "Cannot savepoint: instants requested after {earliest} are archived while it is still \
+             active. Archive it first, after deleting its savepoint if it has one"
+        )));
+    }
+    Ok(())
+}
+
+fn active_files_of(files: &[FileMetadata], action: &Action) -> Vec<Instant> {
+    let mut instants: Vec<Instant> = files
+        .iter()
+        .filter_map(|file| Instant::from_str(&file.name).ok())
+        .filter(|instant| &instant.action == action)
+        .collect();
+    instants.sort_by(|a, b| {
+        a.requested_time
+            .cmp(&b.requested_time)
+            .then_with(|| a.state.cmp(&b.state))
+    });
+    instants
+}
+
+/// The completed savepoints on the timeline `table` listed when it opened or
+/// last wrote, oldest commit first.
+pub(crate) async fn list_savepoints(table: &Table) -> Result<Vec<Savepoint>> {
+    let instants = &table.timeline.listed.savepoints;
+    // Each read keeps the summary alone: the file lists of every savepoint
+    // together can outgrow memory.
+    bounded_in_order(instants, TIMELINE_READ_CONCURRENCY, |instant| async move {
+        let bytes = table.timeline.load_instant_bytes(instant).await?;
+        let metadata = SavepointMetadata::from_avro_bytes(&bytes).map_err(|e| {
+            CoreError::Timeline(format!(
+                "Failed to read savepoint {}: {e}",
+                instant.file_name()
+            ))
+        })?;
+        Ok(Savepoint::new(instant, metadata))
+    })
+    .await
+}
+
+/// Refuse to savepoint `instant_time` when it already has a savepoint. One in
+/// the file name form of timeline layout 1, which an upgrade can leave behind
+/// and Java accepts, counts too.
+fn validate_savepoint_target(instant_time: &str, timeline_files: &[FileMetadata]) -> Result<()> {
+    if active_files_of(timeline_files, &Action::Savepoint)
+        .iter()
+        .any(|savepoint| {
+            savepoint.state == State::Completed && savepoint.requested_time == instant_time
+        })
+    {
+        return Err(CoreError::InvalidValue(format!(
+            "Cannot savepoint {instant_time}: it already has a savepoint"
+        )));
+    }
+    Ok(())
+}
+
+/// Refuse to savepoint `instant_time` while a write requested before it is
+/// pending.
+///
+/// Once that write completes, a read as of `instant_time` includes it, and the
+/// savepoint does not pin its files: after a clean of those, the read loses
+/// their rows. A pending compaction or log compaction is allowed, because it
+/// only rewrites rows of the slices that are pinned.
+///
+/// Java creates the savepoint.
+fn ensure_no_earlier_pending_write(
+    instant_time: &str,
+    timeline_files: &[FileMetadata],
+) -> Result<()> {
+    match timeline_listing(timeline_files)
+        .pending
+        .into_iter()
+        .find(|pending| {
+            let is_write = matches!(
+                pending.action.as_str(),
+                "commit" | "deltacommit" | "replacecommit" | "clustering"
+            );
+            is_write && pending.timestamp.as_str() < instant_time
+        }) {
+        Some(pending) => Err(CoreError::InvalidValue(format!(
+            "Cannot savepoint {instant_time}: {} {} was requested before it and has not \
+             completed. Complete it or roll it back first",
+            pending.action, pending.timestamp
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// Refuse to savepoint `instant_time` while a pending rollback or restore is to
+/// undo it, or an earlier commit, whose files the savepoint can list. An instant
+/// before the active timeline counts as a commit, as it does for reads.
+///
+/// Java creates the savepoint, but then rolls back no commit that has one, so
+/// the rollback of `instant_time` cannot finish. By default Spark retries it
+/// before each write, so those fail too until the savepoint is deleted.
+///
+/// A rollback whose plan does not parse is ignored; Java skips or deletes it.
+async fn ensure_not_being_undone(
+    table: &Table,
+    instant_time: &str,
+    timeline_files: &[FileMetadata],
+) -> Result<()> {
+    let listing = timeline_listing(timeline_files);
+    let restores: Vec<String> = listing
+        .pending
+        .iter()
+        .filter(|pending| pending.action == "restore")
+        .map(|pending| pending.timestamp.clone())
+        .collect();
+    let mut undone = pending_rollback_targets(table, listing).await?;
+    for restore in restores {
+        let path = format!(
+            "{}/{restore}.restore.requested",
+            append::timeline_dir(table)
+        );
+        let plan = table.file_system_view.storage.get_file_data(&path).await?;
+        let plan = RestorePlan::from_avro_bytes(&plan)
+            .map_err(|e| CoreError::Timeline(format!("Failed to read {path}: {e}")))?;
+        let instants = plan.instants_to_rollback.into_iter();
+        undone.extend(instants.map(|instant| instant.commit_time));
+    }
+    let is_committed = committed_instants(table);
+    match undone
+        .iter()
+        .find(|undone| undone.as_str() <= instant_time && is_committed(undone))
+    {
+        Some(undone) => Err(CoreError::InvalidValue(format!(
+            "Cannot savepoint {instant_time}: a rollback or restore that undoes commit {undone} \
+             has not completed. Complete it first"
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// Whether an instant committed: it completed, or is archived, which only
+/// completed instants are.
+fn committed_instants(table: &Table) -> impl Fn(&str) -> bool + '_ {
+    let earliest_active = table.timeline.earliest_active_instant.as_deref();
+    let completed: HashSet<&str> = table
+        .timeline
+        .completed_commits
+        .iter()
+        .map(|commit| commit.requested_time.as_str())
+        .collect();
+    move |instant| {
+        completed.contains(instant) || earliest_active.is_some_and(|earliest| instant < earliest)
+    }
+}
+
+/// Whether `action` undoes other instants.
+fn is_undo(action: &str) -> bool {
+    matches!(action, "rollback" | "restore")
+}
+
+/// Refuse to savepoint `target` when a commit in `completed` was requested
+/// before it and completed after it, or the reverse.
+///
+/// A savepoint takes the commits requested up to `target`, while Java's restore
+/// rolls back those completed after it (`RestorePlanActionExecutor`), so a
+/// restore would delete files the savepoint pins, or keep files it does not. On
+/// a merge-on-read table, Java compares each compaction with the target by
+/// requested time (`RestoreInstantComparatorFactory`), so one never disagrees,
+/// unless it is the target itself. Java creates a savepoint in every case.
+fn ensure_completed_in_requested_order(
+    target: &Instant,
+    completed: &[Instant],
+    is_mor: bool,
+) -> Result<()> {
+    let is_compaction = |instant: &Instant| is_mor && instant.action == Action::Commit;
+    // As in Java, commits completed at the same time go by requested time.
+    let by_completion = |instant: &Instant| {
+        (
+            instant.completion_time.clone(),
+            instant.requested_time.clone(),
+        )
+    };
+    match completed.iter().find(|commit| {
+        !is_compaction(commit)
+            && commit.requested_time.cmp(&target.requested_time)
+                != by_completion(commit).cmp(&by_completion(target))
+    }) {
+        Some(commit) => Err(CoreError::InvalidValue(format!(
+            "Cannot savepoint {}: it and commit {} completed in the reverse of the order they \
+             were requested in, so a restore to it would not give the version it names. Savepoint \
+             a commit requested after both have completed",
+            target.requested_time, commit.requested_time
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// The names of every file in `slices`, by partition path.
+fn file_names(slices: &[FileSlice]) -> HashMap<String, Vec<String>> {
+    let mut files: HashMap<String, Vec<String>> = HashMap::new();
+    for slice in slices {
+        let names = files.entry(slice.partition_path.clone()).or_default();
+        names.extend(slice.base_file.iter().map(BaseFile::file_name));
+        names.extend(slice.log_files.iter().map(|log_file| log_file.file_name()));
+    }
+    files
+}
+
+/// Names of the timeline files a savepoint of `instant_time` is planned from:
+/// those of every clean, rollback and restore, and of every instant at or before
+/// that commit.
+fn planned_from(files: &[FileMetadata], instant_time: &str) -> BTreeSet<String> {
+    files
+        .iter()
+        .filter(|file| {
+            // By name, as `Instant` parses no clustering or log compaction.
+            let Some((times, suffix)) = file.name.split_once('.') else {
+                return false;
+            };
+            let requested = times.split('_').next().unwrap_or(times);
+            let action = suffix.split('.').next().unwrap_or_default();
+            requested.starts_with(|c: char| c.is_ascii_digit())
+                && (requested <= instant_time || action == "clean" || is_undo(action))
+        })
+        .map(|file| file.name.clone())
+        .collect()
+}
+
+/// A savepoint checked and ready to write.
+struct SavepointPlan {
+    instant_time: String,
+    metadata: SavepointMetadata,
+    /// [`planned_from`] of the listing it was checked against.
+    planned_from: BTreeSet<String>,
+}
+
+pub(crate) async fn create_savepoint(
+    table: &mut Table,
+    options: SavepointOptions,
+) -> Result<Savepoint> {
+    ensure_savepoints_writable(table)?;
+    for _ in 0..MAX_PLAN_ATTEMPTS {
+        let plan = plan_savepoint(table, &options).await?;
+        if let Some(savepoint) = write_savepoint(table, plan).await? {
+            refresh(table).await;
+            return Ok(savepoint);
+        }
+    }
+    Err(CoreError::WriteConflict {
+        reason: WriteConflictReason::InstantLost,
+        message: format!(
+            "Cannot savepoint: the timeline changed while the savepoint was planned, in each of \
+             {MAX_PLAN_ATTEMPTS} attempts"
+        ),
+    })
+}
+
+async fn plan_savepoint(table: &mut Table, options: &SavepointOptions) -> Result<SavepointPlan> {
+    let listed = table.timeline.list_active_timeline().await?;
+    let timeline_files = listed.files.clone();
+    table
+        .timeline
+        .reload_completed_commits_from(Some(listed))
+        .await?;
+    table.clear_read_caches();
+    ensure_every_file_is_listed(table).await?;
+    let completed = &table.timeline.completed_commits;
+    let target = completed.last().ok_or(CoreError::TimelineNoCommit)?;
+    let instant_time = target.requested_time.clone();
+    validate_savepoint_target(&instant_time, &timeline_files)?;
+    ensure_completed_in_requested_order(target, completed, table.is_mor())?;
+    ensure_no_earlier_pending_write(&instant_time, &timeline_files)?;
+    ensure_not_being_undone(table, &instant_time, &timeline_files).await?;
+    let slices = table.savepoint_slices(&instant_time).await?;
+    Ok(SavepointPlan {
+        planned_from: planned_from(&timeline_files, &instant_time),
+        metadata: SavepointMetadata::new(
+            options.user.clone().unwrap_or_default(),
+            chrono::Utc::now().timestamp_millis(),
+            options.comments.clone().unwrap_or_default(),
+            file_names(&slices),
+        ),
+        instant_time,
+    })
+}
+
+/// Write the savepoint, or nothing and return `None` when the instants it was
+/// planned from have changed: a clean planned against a timeline without this
+/// savepoint may delete what it lists, and the commit may since be archived,
+/// rolled back or savepointed.
+///
+/// A caller that stops waiting does not stop this, as long as its runtime keeps
+/// running, and the lock is held until it is done: a store can finish a put
+/// whose caller is gone, and a create that took the lock before that would write
+/// a second savepoint of the commit, which one Spark delete does not remove.
+async fn write_savepoint(table: &Table, plan: SavepointPlan) -> Result<Option<Savepoint>> {
+    let SavepointPlan {
+        instant_time,
+        metadata,
+        planned_from: planned,
+    } = plan;
+    let bytes = metadata.to_avro_bytes()?;
+    let timezone = crate::write::metadata::timeline_timezone(&table.hudi_configs);
+    let timeline_dir = append::timeline_dir(table);
+    let storage = table.file_system_view.storage.clone();
+    let lock = lock::lock_provider_for(table);
+    let critical_section = lock.lock().await?;
+    let write = async move {
+        let _critical_section = critical_section;
+        let files = storage.list_files(Some(&timeline_dir)).await?;
+        if planned_from(&files, &instant_time) != planned {
+            return Ok(None);
+        }
+        let inflight = Instant {
+            requested_time: instant_time.clone(),
+            completion_time: None,
+            action: Action::Savepoint,
+            state: State::Inflight,
+            epoch_millis: 0,
+        };
+        let inflight_path = inflight.relative_path_with_base(&timeline_dir)?;
+        // An inflight file without a completed one is a create or delete that
+        // crashed halfway; it pins nothing, so it is redone.
+        if active_files_of(&files, &Action::Savepoint)
+            .iter()
+            .any(|instant| instant.requested_time == instant_time)
+        {
+            storage.delete_file(&inflight_path).await?;
+        }
+        storage
+            .put_file_if_absent(&inflight_path, Vec::<u8>::new())
+            .await?;
+        let completion = append::generate_instant_time(&timezone).await;
+        let completed = Instant::new_completed(instant_time, Action::Savepoint, Some(completion))?;
+        storage
+            .put_file_if_absent(&completed.relative_path_with_base(&timeline_dir)?, bytes)
+            .await?;
+        Ok(Some(Savepoint::new(&completed, metadata)))
+    };
+    tokio::spawn(write)
+        .await
+        .map_err(|e| CoreError::Write(format!("savepoint task failed: {e}")))?
+}
+
+/// Delete the savepoint of `instant_time`: its completed file, then its
+/// inflight file (Java `SavepointHelpers.deleteSavepoint`).
+///
+/// An inflight file alone is what a delete that crashed between the two leaves,
+/// so it is deleted too.
+pub(crate) async fn delete_savepoint(table: &mut Table, instant_time: &str) -> Result<()> {
+    ensure_savepoints_writable(table)?;
+    let timeline_dir = append::timeline_dir(table);
+    let storage = table.file_system_view.storage.clone();
+    let lock = lock::lock_provider_for(table);
+    let critical_section = lock.lock().await?;
+    let files = storage.list_files(Some(&timeline_dir)).await?;
+    let (completed, pending): (Vec<Instant>, Vec<Instant>) =
+        active_files_of(&files, &Action::Savepoint)
+            .into_iter()
+            .filter(|instant| instant.requested_time == instant_time)
+            .partition(|instant| instant.state == State::Completed);
+    if completed.is_empty() && pending.is_empty() {
+        return Err(CoreError::InvalidValue(format!(
+            "No savepoint at {instant_time}"
+        )));
+    }
+    for savepoint in completed.iter().chain(&pending) {
+        storage
+            .delete_file(&savepoint.relative_path_with_base(&timeline_dir)?)
+            .await?;
+    }
+    drop(critical_section);
+    refresh(table).await;
+    Ok(())
+}
+
+/// List the timeline again after a savepoint is written or deleted. That change
+/// is durable, so a failure here does not fail it: the handle keeps its earlier
+/// listing until the next write or open.
+async fn refresh(table: &mut Table) {
+    if let Err(error) = table.timeline.reload_completed_commits().await {
+        log::warn!("listing the timeline after a savepoint change failed: {error}");
+    }
+    table.clear_read_caches();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    use arrow_array::{Int64Array, RecordBatch, StringArray};
+    use arrow_schema::{DataType, Field, Schema};
+
+    fn rows(value: i64) -> RecordBatch {
+        RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Utf8, false),
+                Field::new("value", DataType::Int64, false),
+            ])),
+            vec![
+                Arc::new(StringArray::from(vec!["a"])),
+                Arc::new(Int64Array::from(vec![value])),
+            ],
+        )
+        .unwrap()
+    }
+
+    /// A table without a metadata table, and the requested time of each of its
+    /// `commits` upserts.
+    async fn table_with_commits(dir: &std::path::Path, commits: usize) -> (Table, Vec<String>) {
+        let mut table = Table::create(dir.to_str().unwrap())
+            .with_table_name("trips")
+            .with_record_key_fields(["id"])
+            .with_metadata_table_enabled(false)
+            .create()
+            .await
+            .unwrap();
+        let mut times = Vec::new();
+        for i in 0..commits {
+            let result = table.upsert([rows(i as i64)]).await.unwrap();
+            times.push(result.requested_time.unwrap());
+        }
+        (table, times)
+    }
+
+    /// Whatever changes at or before the commit, and any clean, between the
+    /// plan and the lock leaves the savepoint unwritten. A later commit does not.
+    #[tokio::test]
+    async fn test_write_savepoint_only_on_the_timeline_it_was_planned_from() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut table, commits) = table_with_commits(dir.path(), 2).await;
+        let timeline = dir.path().join(".hoodie/timeline");
+        let target = &commits[1];
+        let before_first = commits[0].parse::<u64>().unwrap() - 1;
+        let options = SavepointOptions::default();
+        let savepoint_files = || {
+            std::fs::read_dir(&timeline)
+                .unwrap()
+                .filter(|e| {
+                    let name = e.as_ref().unwrap().file_name();
+                    name.to_string_lossy().contains(".savepoint")
+                })
+                .count()
+        };
+        for landed in [
+            "29990101000000001.clean.requested".to_string(),
+            "29990101000000001.rollback.requested".to_string(),
+            format!("{before_first}.clustering.requested"),
+            format!("{target}.savepoint.inflight"),
+        ] {
+            let before = savepoint_files();
+            let plan = plan_savepoint(&mut table, &options).await.unwrap();
+            let landed = timeline.join(landed);
+            std::fs::write(&landed, b"").unwrap();
+            let changed = savepoint_files();
+            assert_eq!(write_savepoint(&table, plan).await.unwrap(), None);
+            assert_eq!(savepoint_files(), changed, "{landed:?}: nothing is written");
+            std::fs::remove_file(landed).unwrap();
+            assert_eq!(savepoint_files(), before);
+        }
+
+        // The commit itself archived: its files leave the active timeline.
+        let plan = plan_savepoint(&mut table, &options).await.unwrap();
+        let completed = std::fs::read_dir(&timeline)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|path| {
+                let name = path.file_name().unwrap().to_string_lossy();
+                name.starts_with(&format!("{target}_"))
+            })
+            .unwrap();
+        let bytes = std::fs::read(&completed).unwrap();
+        std::fs::remove_file(&completed).unwrap();
+        assert_eq!(write_savepoint(&table, plan).await.unwrap(), None);
+        std::fs::write(&completed, bytes).unwrap();
+
+        let plan = plan_savepoint(&mut table, &options).await.unwrap();
+        std::fs::write(timeline.join("29990101000000001.commit.requested"), b"").unwrap();
+        let savepoint = write_savepoint(&table, plan).await.unwrap().unwrap();
+        assert_eq!(&savepoint.requested_time, target);
+        assert_eq!(savepoint_files(), 2);
+    }
+
+    /// Each case is a commit's action, requested and completion time against a
+    /// target requested at 20 and completed at 30.
+    #[test]
+    fn test_savepoint_target_completed_in_requested_order() {
+        let instant = |action: &Action, requested: &str, completion: &str| {
+            Instant::new_completed(
+                format!("202401010000000{requested}"),
+                action.clone(),
+                Some(format!("202401010000000{completion}")),
+            )
+            .unwrap()
+        };
+        use Action::{Commit, DeltaCommit, ReplaceCommit};
+        for (is_mor, target, commit, requested, completion, refused) in [
+            (false, Commit, Commit, "10", "15", false),
+            (false, Commit, Commit, "10", "40", true),
+            (false, Commit, ReplaceCommit, "10", "40", true),
+            (false, Commit, Commit, "25", "28", true),
+            (false, Commit, Commit, "40", "50", false),
+            (false, Commit, Commit, "10", "30", false),
+            (true, DeltaCommit, DeltaCommit, "10", "40", true),
+            (true, DeltaCommit, ReplaceCommit, "10", "40", true),
+            (true, DeltaCommit, Commit, "10", "40", false),
+            (true, Commit, DeltaCommit, "10", "15", false),
+            (true, Commit, DeltaCommit, "10", "40", true),
+            (true, Commit, DeltaCommit, "25", "28", true),
+        ] {
+            let target = instant(&target, "20", "30");
+            let commit = instant(&commit, requested, completion);
+            let result = ensure_completed_in_requested_order(
+                &target,
+                &[commit.clone(), target.clone()],
+                is_mor,
+            );
+            assert_eq!(result.is_err(), refused, "{is_mor} {target:?} {commit:?}");
+        }
+    }
+
+    /// Two commits open at once complete in the reverse order: the later one is
+    /// refused, and the next commit can be savepointed.
+    #[tokio::test]
+    async fn test_create_savepoint_refused_after_commits_completed_out_of_order() {
+        use crate::write::{CommitOptions, WriteOperationType};
+        let dir = tempfile::tempdir().unwrap();
+        let (mut table, _) = table_with_commits(dir.path(), 1).await;
+        let first = table
+            .start_commit(WriteOperationType::Insert)
+            .await
+            .unwrap();
+        let second = table
+            .start_commit(WriteOperationType::Insert)
+            .await
+            .unwrap();
+        for instant in [&second, &first] {
+            table
+                .commit(
+                    instant,
+                    vec![],
+                    &rows(0).schema(),
+                    &CommitOptions::default(),
+                )
+                .await
+                .unwrap();
+        }
+        let options = SavepointOptions::default();
+        let error = create_savepoint(&mut table, options.clone())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(&format!("Cannot savepoint {second}")) && error.contains(&first),
+            "{error}"
+        );
+        let next = table.upsert([rows(1)]).await.unwrap().requested_time;
+        let savepoint = create_savepoint(&mut table, options).await.unwrap();
+        assert_eq!(Some(savepoint.requested_time), next);
+    }
+
+    /// The next create waits for a put that lands after its caller stopped
+    /// waiting, so the commit gets one savepoint.
+    #[tokio::test]
+    async fn test_create_savepoint_after_a_cancelled_one_whose_put_still_lands() {
+        use crate::storage::Storage;
+        use crate::storage::fault::LateLandingPutStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut table, commits) = table_with_commits(dir.path(), 1).await;
+        let received = Arc::new(tokio::sync::Notify::new());
+        let mut storage = Storage::clone(&table.file_system_view.storage);
+        let notify = received.clone();
+        storage.object_store = LateLandingPutStore::new(
+            storage.object_store.clone(),
+            std::time::Duration::from_millis(200),
+            move |path| {
+                let completed = path.as_ref().ends_with(".savepoint");
+                if completed {
+                    notify.notify_one();
+                }
+                completed
+            },
+        );
+        table.file_system_view.storage = Arc::new(storage);
+        tokio::select! {
+            created = create_savepoint(&mut table, SavepointOptions::default()) => {
+                panic!("completed before it was cancelled: {created:?}")
+            }
+            () = received.notified() => {}
+        }
+
+        let mut table = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+        let retried = create_savepoint(&mut table, SavepointOptions::default()).await;
+        let error = retried.unwrap_err().to_string();
+        assert!(error.contains("already has a savepoint"), "{error}");
+        let savepoints = table.savepoints().await.unwrap();
+        assert_eq!(savepoints.len(), 1);
+        assert_eq!(savepoints[0].requested_time, commits[0]);
+    }
+
+    /// The savepoint is on storage once its completed file is, so a listing that
+    /// fails after that does not fail the create.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_create_savepoint_succeeds_when_the_refresh_fails() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use crate::storage::Storage;
+        use crate::storage::fault::BeforeRequestStore;
+        use futures::FutureExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut table, commits) = table_with_commits(dir.path(), 1).await;
+        let timeline = dir.path().join(".hoodie/timeline");
+        let set_mode = |path: &std::path::Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        // Files can still be written there, but not listed.
+        let unlistable = timeline.clone();
+        let mut storage = Storage::clone(&table.file_system_view.storage);
+        let store = BeforeRequestStore::before_put(
+            storage.object_store.clone(),
+            |path| path.as_ref().ends_with(".savepoint"),
+            async move { set_mode(&unlistable, 0o300) }.boxed(),
+        );
+        storage.object_store = store.clone();
+        table.file_system_view.storage = Arc::new(storage);
+
+        let created = create_savepoint(&mut table, SavepointOptions::default()).await;
+        let unlisted = table.timeline.list_active_timeline().await.is_err();
+        set_mode(&timeline, 0o755);
+        assert!(!store.is_armed());
+        if !unlisted {
+            return; // Listed despite the mode, as root does.
+        }
+        assert_eq!(created.unwrap().requested_time, commits[0]);
+        let reopened = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+        assert_eq!(reopened.savepoints().await.unwrap().len(), 1);
+    }
+}
