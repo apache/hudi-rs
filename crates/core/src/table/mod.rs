@@ -1118,6 +1118,9 @@ impl Table {
     /// Fails with [`CoreError::Write`] on a filter that is not one comparison: its field must be
     /// one token, and its value one literal, a quoted string or a token without spaces or
     /// symbols. So `AND` and `OR` are refused outside a quoted value.
+    ///
+    /// On a merge-on-read table, fails with [`CoreError::Unsupported`] when the filter is not
+    /// routed through [`Self::delete_keys`] and `hoodie.read.file.group.reader.version` is `1`.
     pub async fn delete(&mut self, filter: &str) -> Result<WriteResult> {
         let filter = parse_write_filter(filter)?;
         ensure_record_key_list_parsable(&self.hudi_configs, &filter)?;
@@ -1234,7 +1237,9 @@ impl Table {
     ///
     /// # Errors
     ///
-    /// Fails with [`CoreError::Write`] on a filter that [`Self::delete`] refuses.
+    /// Fails with [`CoreError::Write`] on a filter that [`Self::delete`] refuses, and with
+    /// [`CoreError::Unsupported`] on a merge-on-read table when
+    /// `hoodie.read.file.group.reader.version` is `1`.
     pub async fn update(&mut self, filter: &str, updates: RecordBatch) -> Result<WriteResult> {
         let filter = parse_write_filter(filter)?;
         ensure_record_key_list_parsable(&self.hudi_configs, &filter)?;

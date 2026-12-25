@@ -1052,6 +1052,8 @@ class HudiTable:
                 batches (such as an empty ``pyarrow.Table``).
             HudiCoreError: For batch input that does not match the table schema or does not
                 hold exactly one row.
+            HudiUnsupportedError: On a merge-on-read table, when
+                ``hoodie.read.file.group.reader.version`` is ``1``.
         """
         ...
     def delete(self, predicate: str) -> "HudiWriteResult":
@@ -1065,6 +1067,10 @@ class HudiTable:
 
         Returns:
             HudiWriteResult: No commit is created when nothing matches.
+
+        Raises:
+            HudiUnsupportedError: On a merge-on-read table, when the predicate is not looked up
+                by record key and ``hoodie.read.file.group.reader.version`` is ``1``.
         """
         ...
     def delete_keys(self, keys: List[Union[str, Tuple[str, str]]]) -> "HudiWriteResult":

@@ -1899,6 +1899,8 @@ impl HudiTable {
     ///         batches (such as an empty ``pyarrow.Table``).
     ///     HudiCoreError: For batch input that does not match the table schema or does not
     ///         hold exactly one row.
+    ///     HudiUnsupportedError: On a merge-on-read table, when
+    ///         ``hoodie.read.file.group.reader.version`` is ``1``.
     fn update(
         &mut self,
         predicate: &str,
@@ -1938,6 +1940,10 @@ impl HudiTable {
     ///
     /// Returns:
     ///     HudiWriteResult: No commit is created when nothing matches.
+    ///
+    /// Raises:
+    ///     HudiUnsupportedError: On a merge-on-read table, when the predicate is not looked up
+    ///         by record key and ``hoodie.read.file.group.reader.version`` is ``1``.
     fn delete(&mut self, predicate: &str, py: Python) -> PyResult<HudiWriteResult> {
         let result = py.detach(|| {
             rt().block_on(self.inner.delete(predicate))
