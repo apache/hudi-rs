@@ -18,7 +18,7 @@
  */
 //! Metadata table bootstrap and files / record_index / stats partition updates.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::Result;
 use crate::config::properties::escape_property;
@@ -1929,17 +1929,9 @@ async fn compute_partition_stats_records(
 /// Returns `(file id, base hfile relative path, ordered log relative paths)`.
 /// The base is `None` for a log-only file group: Spark initializes
 /// column_stats and partition_stats that way, and every log of such a group
-/// is live.
-pub(crate) async fn mdt_partition_latest_slices(
-    storage: &Storage,
-    partition: &str,
-) -> Result<Vec<(String, Option<String>, Vec<String>)>> {
-    mdt_partition_latest_slices_fenced(storage, partition, None, None).await
-}
-
-/// [`mdt_partition_latest_slices`] with the listed size of every file in the
-/// partition, keyed by the relative path the slices name it by, so a caller
-/// opening a base file can skip asking storage for its size.
+/// is live. With them comes the listed size of every file in the partition,
+/// keyed by the relative path the slices name it by, so a caller opening a base
+/// file can skip asking storage for its size.
 pub(crate) async fn mdt_partition_latest_slices_with_sizes(
     storage: &Storage,
     partition: &str,
@@ -2156,6 +2148,12 @@ impl CommittedInstants {
         self.completed.get(timestamp)?.as_deref()
     }
 
+    /// Whether `timestamp` is known to have completed before `instant`.
+    fn completed_before(&self, timestamp: &str, instant: &str) -> bool {
+        self.completion_time(timestamp)
+            .is_some_and(|completion| completion < instant)
+    }
+
     /// Whether `timestamp` is known to be a compaction.
     pub(crate) fn is_compaction(&self, timestamp: &str) -> bool {
         self.compactions.contains(timestamp)
@@ -2170,7 +2168,88 @@ impl CommittedInstants {
     }
 }
 
-/// [`mdt_partition_latest_slices`], fencing bases with `mdt_timeline` when
+/// The latest slices of each of `partitions` as a compaction at `instant` merges
+/// them: with the log files whose delta commit completed before it, as in
+/// Java's `BaseHoodieCompactionPlanGenerator`. The others belong to the slice
+/// that the compaction creates, or have no known completion time.
+///
+/// Archival can remove a delta commit from both active timelines before any
+/// compaction has merged it, so an instant that the metadata timeline does not
+/// hold is looked up in its history. Whether it sorts below the active timeline
+/// does not tell: the instants that build a partition sort below every other
+/// and can still be active.
+pub(crate) async fn mdt_slices_to_compact(
+    storage: &Storage,
+    partitions: &[String],
+    instant: &str,
+) -> Result<Vec<PartitionSlices>> {
+    let mut listed = Vec::with_capacity(partitions.len());
+    for partition in partitions {
+        let dir = format!("{METADATA_BASE}/{partition}");
+        listed.push(list_mdt_partition(storage, &dir).await?.unwrap_or_default());
+    }
+    let mut committed = CommittedInstants::list(storage).await?;
+    let unknown: BTreeSet<String> = listed
+        .iter()
+        .flatten()
+        .filter_map(|file| mdt_file_instant(&file.name))
+        .filter(|written_by| !committed.completed.contains_key(written_by))
+        .collect();
+    if !unknown.is_empty() {
+        // Java and hudi-rs create the metadata table with the default timeline
+        // and history folders. Other folders are not supported here.
+        let archived = crate::timeline::lsm_tree::read_archived_completion_times(
+            storage,
+            &format!("{METADATA_BASE}/.hoodie/timeline/history"),
+            &unknown,
+        )
+        .await?;
+        committed.completed.extend(
+            archived
+                .into_iter()
+                .map(|(instant, completion)| (instant, Some(completion))),
+        );
+    }
+    partitions
+        .iter()
+        .zip(listed)
+        .map(|(partition, files)| {
+            let mut slices = latest_slices_of(partition, files, &committed)?;
+            for (_, _, logs) in &mut slices {
+                logs.retain(|log| {
+                    mdt_file_instant(log)
+                        .is_some_and(|written_by| committed.completed_before(&written_by, instant))
+                });
+            }
+            slices.retain(|(_, _, logs)| !logs.is_empty());
+            Ok(slices)
+        })
+        .collect()
+}
+
+/// The instant that wrote the metadata table base or log file at `path`.
+pub(crate) fn mdt_file_instant(path: &str) -> Option<String> {
+    let name = path.rsplit('/').next()?;
+    if name.ends_with(".hfile") {
+        let base = name
+            .parse::<crate::file_group::base_file::BaseFile>()
+            .ok()?;
+        return Some(base.commit_time);
+    }
+    let log = name.parse::<crate::file_group::log_file::LogFile>().ok()?;
+    Some(log.delta_commit_time)
+}
+
+/// The slices of [`mdt_partition_latest_slices_with_sizes`] without the sizes.
+#[cfg(test)]
+pub(crate) async fn mdt_partition_latest_slices(
+    storage: &Storage,
+    partition: &str,
+) -> Result<PartitionSlices> {
+    mdt_partition_latest_slices_fenced(storage, partition, None, None).await
+}
+
+/// The latest slices of `partition`, fencing bases with `mdt_timeline` when
 /// given and by listing the MDT timeline otherwise, from `listed` when given
 /// and by listing the partition otherwise.
 async fn mdt_partition_latest_slices_fenced(
@@ -2232,8 +2311,9 @@ fn latest_slices_of(
             // its deltacommit *completed*. Its request time cannot stand in for
             // that: Java compacts the metadata table inside a data commit, so
             // the compaction sorts above that commit's instant without holding
-            // its changes. One the timeline has no completion time for has been
-            // archived, below every active compaction, or is not committed.
+            // its changes. One that `committed` has no completion time for is
+            // archived or not committed. A compaction looks archived ones up
+            // first; a reader skips the blocks of either.
             log.completion_time = Some(
                 committed
                     .completion_time(&log.delta_commit_time)
@@ -4067,5 +4147,19 @@ mod tests {
             recording.log.matching(RequestKind::Put, ".hfile").len(),
             DEFAULT_RLI_NUM_FILE_GROUPS - 1
         );
+    }
+
+    /// A log file that completed at a compaction's instant belongs to the slice
+    /// that the compaction creates, and one with no completion time to none.
+    #[test]
+    fn test_completed_before_is_strict_and_needs_a_completion_time() {
+        let at = |second| format!("202601010000{second:02}000");
+        let name = format!("{}_{}.deltacommit", at(2), at(5));
+        let file = crate::storage::file_metadata::FileMetadata::new(name, 1);
+        let committed = CommittedInstants::from_files(&[file]);
+        assert!(committed.completed_before(&at(2), &at(6)));
+        assert!(!committed.completed_before(&at(2), &at(5)));
+        assert!(committed.is_committed(&at(1)));
+        assert!(!committed.completed_before(&at(1), &at(6)));
     }
 }
