@@ -754,6 +754,7 @@ pub(super) async fn mor_update_filter(
 ) -> Result<WriteResult> {
     crate::write::ensure_supported_key_generator(&table.hudi_configs)?;
     ensure_mor_merge_supported(table)?;
+    ensure_merging_reader_version(table, "predicate update")?;
     ensure_configured_record_key(table)?;
     let Some((old, _, _, row_file_ids)) = data_for_filter_matches(table, &filter).await? else {
         return Ok(WriteResult::default());

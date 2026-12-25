@@ -630,6 +630,7 @@ pub enum SampleTable {
     V6CleanKeepLatestCommits,
     V6ComplexkeygenHivestyle,
     V6Empty,
+    V6MetadataTable,
     V6Nonpartitioned,
     V6NonpartitionedRollback,
     V6SchemaOnReadAddColumn,
@@ -712,6 +713,7 @@ impl SampleTable {
     pub fn available_formats(&self) -> &'static [TableFormat] {
         match self {
             Self::V6CleanKeepLatestCommits
+            | Self::V6MetadataTable
             | Self::V6SchemaOnReadAddColumn
             | Self::V6TimebasedkeygenNonhivestyle
             | Self::V6TimebasedkeygenHivestyleDay

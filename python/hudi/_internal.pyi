@@ -1142,7 +1142,8 @@ class HudiTable:
             HudiCompactionResult: No commit is created when no file group has log files.
 
         Raises:
-            HudiCoreError: If the table is copy-on-write.
+            HudiCoreError: If the table is copy-on-write, or if
+                ``hoodie.read.file.group.reader.version`` is ``1``.
         """
         ...
     def await_compaction(self) -> Optional["HudiCompactionResult"]:
