@@ -2753,7 +2753,10 @@ impl Table {
         // The start is exclusive. On layout 1 it bounds requested times, so a
         // window starting at the boundary would leave out the commit there.
         let active_only = if self.timeline.is_layout_two() {
-            format!("; to read only the active commits, start the window at '{boundary}'")
+            format!(
+                "; to read only the active commits, start the window at '{boundary}', which is \
+                 also refused if an archived instant completed inside that window"
+            )
         } else {
             String::new()
         };
