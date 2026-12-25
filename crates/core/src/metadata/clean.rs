@@ -20,11 +20,8 @@
 //! Reading a completed clean instant.
 
 use crate::Result;
-use crate::error::CoreError;
-use apache_avro::Reader as AvroReader;
-use apache_avro::from_value;
+use crate::metadata::decode_first_record;
 use serde::Deserialize;
-use std::io::Cursor;
 
 /// The fields of `HoodieCleanMetadata` this crate reads.
 ///
@@ -43,18 +40,7 @@ impl CleanMetadata {
     /// Decode the bytes of a completed `.clean` instant, an Avro object
     /// container on both timeline layouts.
     pub fn from_avro_bytes(bytes: &[u8]) -> Result<Self> {
-        let mut records = AvroReader::new(Cursor::new(bytes)).map_err(|e| {
-            CoreError::CommitMetadata(format!("Failed to create Avro reader for clean: {e}"))
-        })?;
-        let value = records
-            .next()
-            .ok_or_else(|| {
-                CoreError::CommitMetadata("Clean metadata contains no records".to_string())
-            })?
-            .map_err(|e| CoreError::CommitMetadata(format!("Failed to read clean record: {e}")))?;
-        from_value::<Self>(&value).map_err(|e| {
-            CoreError::CommitMetadata(format!("Failed to deserialize clean metadata: {e}"))
-        })
+        decode_first_record(bytes, "clean metadata")
     }
 
     /// The earliest commit whose file slices the clean kept, if it recorded one.
@@ -66,6 +52,7 @@ impl CleanMetadata {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::error::CoreError;
     use apache_avro::types::Record;
     use apache_avro::{Schema, Writer};
 
