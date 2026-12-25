@@ -71,8 +71,9 @@ pub(crate) fn table_base_path(table: &Table) -> String {
     )
 }
 
-/// The URL that storage resolves `base_path` to, so every spelling of one path
-/// is the same key. A path that doesn't resolve has no storage, and stays as given.
+/// The URL that storage resolves `base_path` to, so a local path and its `file://`
+/// URL are the same key. A URL keeps an escape it doesn't need, as in `%74` for `t`,
+/// and is then another key. A path that doesn't resolve has no storage, and stays as given.
 fn resolved_base_path(base_path: String) -> String {
     parse_uri(&base_path).map_or(base_path, String::from)
 }
