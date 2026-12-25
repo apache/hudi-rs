@@ -55,7 +55,7 @@ use crate::expr::variant::VariantScan;
 use crate::file_group::base_file::BaseFile;
 use crate::file_group::file_slice::FileSlice;
 use crate::file_group::reader::FileGroupReader;
-use crate::file_group::reader_v2::reader_context::CompletionGateInputs;
+use crate::file_group::reader_v2::reader_context::{CONFIG_MERGE_TYPE, CompletionGateInputs};
 use crate::keygen::is_timestamp_based_keygen;
 use crate::keygen::record_key::configured_record_key_fields;
 use crate::metadata::METADATA_TABLE_PARTITION_FIELD;
@@ -79,6 +79,7 @@ use crate::timeline::util::format_timestamp;
 use crate::timeline::view::TimelineView;
 use crate::timeline::{EARLIEST_START_TIMESTAMP, Timeline};
 use crate::util::arrow::project_batch_by_names;
+use crate::util::boxed;
 use crate::util::concurrency::{TIMELINE_READ_CONCURRENCY, bounded_in_order};
 use crate::write::{CommitOptions, StartCommitOptions, WriteOperationType, WriteStatus};
 use arrow::record_batch::RecordBatch;
@@ -1059,7 +1060,7 @@ impl Table {
     ) -> Result<WriteResult> {
         let batches: Vec<RecordBatch> = batches.into_iter().collect();
         let _scope = self.begin_write_scope();
-        let result = crate::write::upsert_batches(self, &batches, options).await;
+        let result = boxed(crate::write::upsert_batches(self, &batches, options)).await;
         self.end_write(result).await
     }
 
@@ -1078,7 +1079,7 @@ impl Table {
     ) -> Result<WriteResult> {
         let batches: Vec<RecordBatch> = batches.into_iter().collect();
         let _scope = self.begin_write_scope();
-        let result = crate::write::overwrite_batches(self, &batches).await;
+        let result = boxed(crate::write::overwrite_batches(self, &batches)).await;
         self.end_write(result).await
     }
 
@@ -1098,7 +1099,10 @@ impl Table {
     ) -> Result<WriteResult> {
         let batches: Vec<RecordBatch> = batches.into_iter().collect();
         let _scope = self.begin_write_scope();
-        let result = crate::write::dynamic_partition_overwrite_batches(self, &batches).await;
+        let result = boxed(crate::write::dynamic_partition_overwrite_batches(
+            self, &batches,
+        ))
+        .await;
         self.end_write(result).await
     }
 
@@ -1118,7 +1122,7 @@ impl Table {
         let filter = parse_write_filter(filter)?;
         ensure_record_key_list_parsable(&self.hudi_configs, &filter)?;
         let _scope = self.begin_write_scope();
-        let result = crate::write::delete_filter(self, filter).await;
+        let result = boxed(crate::write::delete_filter(self, filter)).await;
         self.end_write(result).await
     }
 
@@ -1144,7 +1148,7 @@ impl Table {
     ) -> Result<WriteResult> {
         let keys: Vec<crate::index::HoodieKey> = keys.into_iter().collect();
         let _scope = self.begin_write_scope();
-        let result = crate::write::delete_keys(self, &keys).await;
+        let result = boxed(crate::write::delete_keys(self, &keys)).await;
         self.end_write(result).await
     }
 
@@ -1169,7 +1173,7 @@ impl Table {
     ) -> Result<WriteResult> {
         let batches: Vec<RecordBatch> = batches.into_iter().collect();
         let _scope = self.begin_write_scope();
-        let result = crate::write::delete_records(self, &batches).await;
+        let result = boxed(crate::write::delete_records(self, &batches)).await;
         self.end_write(result).await
     }
 
@@ -1193,7 +1197,7 @@ impl Table {
     /// compact, and while the table still holds a METADATA_ONLY bootstrap skeleton.
     pub async fn compact(&mut self) -> Result<CompactionResult> {
         let _scope = self.begin_write_scope();
-        let result = crate::write::compact_table(self).await;
+        let result = boxed(crate::write::compact_table(self)).await;
         self.end_write(result).await
     }
 
@@ -1203,12 +1207,15 @@ impl Table {
     /// the process before this returns leaves the compaction pending for the
     /// next one to roll back.
     pub async fn await_compaction(&mut self) -> Result<Option<CompactionResult>> {
-        let result = crate::write::await_async_compaction(self).await?;
-        if result.is_some() {
-            self.timeline.reload_completed_commits().await?;
-            self.clear_read_caches();
-        }
-        Ok(result)
+        boxed(async move {
+            let result = crate::write::await_async_compaction(self).await?;
+            if result.is_some() {
+                self.timeline.reload_completed_commits().await?;
+                self.clear_read_caches();
+            }
+            Ok(result)
+        })
+        .await
     }
 
     /// The completed savepoints on the timeline this handle listed, oldest
@@ -1230,7 +1237,7 @@ impl Table {
         let filter = parse_write_filter(filter)?;
         ensure_record_key_list_parsable(&self.hudi_configs, &filter)?;
         let _scope = self.begin_write_scope();
-        let result = crate::write::update_filter(self, filter, updates).await;
+        let result = boxed(crate::write::update_filter(self, filter, updates)).await;
         self.end_write(result).await
     }
 
@@ -1331,13 +1338,13 @@ impl Table {
     /// 1. Timeline commit metadata.
     /// 2. `hoodie.properties` file's [HudiTableConfig::CreateSchema].
     pub async fn get_schema_in_avro_str(&self) -> Result<String> {
-        self.get_schema_in_avro_str_inner(false).await
+        boxed(self.get_schema_in_avro_str_inner(false)).await
     }
 
     /// Get the latest Avro schema string of the table, with Hudi meta fields (`_hoodie_*`)
     /// prepended.
     pub async fn get_schema_in_avro_str_with_meta_fields(&self) -> Result<String> {
-        self.get_schema_in_avro_str_inner(true).await
+        boxed(self.get_schema_in_avro_str_inner(true)).await
     }
 
     async fn get_schema_in_avro_str_inner(&self, includes_meta_fields: bool) -> Result<String> {
@@ -1356,13 +1363,13 @@ impl Table {
     /// 2. Base file schema.
     /// 3. `hoodie.properties` file's [HudiTableConfig::CreateSchema].
     pub async fn get_schema(&self) -> Result<Schema> {
-        self.get_schema_inner(false).await
+        boxed(self.get_schema_inner(false)).await
     }
 
     /// Get the latest [arrow_schema::Schema] of the table, with Hudi meta fields (`_hoodie_*`)
     /// prepended.
     pub async fn get_schema_with_meta_fields(&self) -> Result<Schema> {
-        self.get_schema_inner(true).await
+        boxed(self.get_schema_inner(true)).await
     }
 
     /// The schema of the batches [`Self::read`] and [`Self::read_stream`] return for
@@ -1384,7 +1391,7 @@ impl Table {
     /// Returns [`CoreError::Schema`] when `options.projection` names a column the
     /// table's schema does not have, as the read itself does.
     pub async fn get_read_schema(&self, options: &ReadOptions) -> Result<Schema> {
-        let schema = match self.data_schema_for_read().await {
+        let schema = match boxed(self.data_schema_for_read()).await {
             Ok(schema) => schema,
             Err(CoreError::SchemaNotFound(_))
                 if self.timeline.get_latest_commit_time_as_option().is_none() =>
@@ -1488,6 +1495,10 @@ impl Table {
     ///
     /// Returns [`CoreError::CommitMetadata`] when a commit's metadata cannot be parsed.
     pub async fn get_history(&self, limit: Option<usize>) -> Result<Vec<HistoryEntry>> {
+        boxed(self.get_history_inner(limit)).await
+    }
+
+    async fn get_history_inner(&self, limit: Option<usize>) -> Result<Vec<HistoryEntry>> {
         let archived = self.timeline.has_archived_instants().await?;
         let (commits, numbered) = self.commits_in_version_order();
         let numbered = if archived { 0 } else { numbered };
@@ -1599,9 +1610,7 @@ impl Table {
     /// Returns [`CoreError::MetadataTable`] when this is a metadata table opened as a table;
     /// read its partitions with [`Self::read_metadata_table_partition_arrow`] on the data table.
     pub async fn get_file_slices(&self, options: &ReadOptions) -> Result<Vec<FileSlice>> {
-        let file_slices = self
-            .plan_file_slices_with(options, FileStats::Estimate)
-            .await?;
+        let file_slices = boxed(self.plan_file_slices_with(options, FileStats::Estimate)).await?;
         refuse_bootstrap_skeletons(&self.hudi_configs, &file_slices)?;
         Ok(file_slices)
     }
@@ -1667,6 +1676,13 @@ impl Table {
     /// }
     /// ```
     pub async fn get_file_slices_stream(
+        &self,
+        options: &ReadOptions,
+    ) -> Result<futures::stream::BoxStream<'static, Result<FileSlice>>> {
+        boxed(self.get_file_slices_stream_inner(options)).await
+    }
+
+    async fn get_file_slices_stream_inner(
         &self,
         options: &ReadOptions,
     ) -> Result<futures::stream::BoxStream<'static, Result<FileSlice>>> {
@@ -2347,13 +2363,36 @@ impl Table {
         V: Into<String>,
     {
         self.refuse_metadata_table_read()?;
-        self.ensure_readable_schema_history().await?;
-        let hudi_opts: HashMap<String, String> = match read_options {
-            Some(opts) => self.prepare_reader_options(opts).await?.hudi_options,
-            None => HashMap::new(),
-        };
-        let reader = self.build_file_group_reader(hudi_opts, extra_storage_overrides)?;
-        self.finish_reader(reader).await
+        let extra_storage_overrides: Vec<(String, String)> = extra_storage_overrides
+            .into_iter()
+            .map(|(k, v)| (k.as_ref().to_string(), v.into()))
+            .collect();
+        boxed(async move {
+            self.ensure_readable_schema_history().await?;
+            let hudi_opts: HashMap<String, String> = match read_options {
+                Some(opts) => self.prepare_reader_options(opts).await?.hudi_options,
+                None => HashMap::new(),
+            };
+            let reader = self.build_file_group_reader(hudi_opts, extra_storage_overrides)?;
+            self.finish_reader(reader).await
+        })
+        .await
+    }
+
+    /// The reader a write takes current rows from.
+    ///
+    /// It always merges every log file. Settings on the table or handle that make
+    /// a read skip log files or return them unmerged must not decide which rows a
+    /// write keeps.
+    pub(crate) async fn create_file_group_reader_for_write(&self) -> Result<FileGroupReader> {
+        let options = ReadOptions::new()
+            .with_hudi_option(HudiReadConfig::UseReadOptimizedMode.as_ref(), "false")
+            .with_hudi_option(CONFIG_MERGE_TYPE, "payload_combine");
+        self.create_file_group_reader_with_options(
+            Some(&options),
+            std::iter::empty::<(&str, String)>(),
+        )
+        .await
     }
 
     /// Carry this table's per-read state onto a freshly built reader.
@@ -2777,12 +2816,15 @@ impl Table {
         options: &ReadOptions,
         scan: VariantScan,
     ) -> Result<Vec<RecordBatch>> {
-        self.validate_variant_fields(&scan).await?;
-        let prepared = self.prepare_reader_options(options).await?;
-        match prepared.query_type()? {
-            QueryType::Snapshot => self.read_snapshot_inner(&prepared, scan).await,
-            QueryType::Incremental => self.read_incremental_inner(&prepared, scan).await,
-        }
+        boxed(async move {
+            self.validate_variant_fields(&scan).await?;
+            let prepared = self.prepare_reader_options(options).await?;
+            match prepared.query_type()? {
+                QueryType::Snapshot => self.read_snapshot_inner(&prepared, scan).await,
+                QueryType::Incremental => self.read_incremental_inner(&prepared, scan).await,
+            }
+        })
+        .await
     }
 
     async fn read_snapshot_inner(
@@ -3017,14 +3059,17 @@ impl Table {
         options: &ReadOptions,
         scan: VariantScan,
     ) -> Result<futures::stream::BoxStream<'static, Result<RecordBatch>>> {
-        self.validate_variant_fields(&scan).await?;
-        let prepared = self.prepare_reader_options(options).await?;
-        match prepared.query_type()? {
-            QueryType::Snapshot => self.read_snapshot_stream_inner(&prepared, scan).await,
-            QueryType::Incremental => Err(CoreError::Unsupported(
-                "Streaming for incremental queries is not yet supported".to_string(),
-            )),
-        }
+        boxed(async move {
+            self.validate_variant_fields(&scan).await?;
+            let prepared = self.prepare_reader_options(options).await?;
+            match prepared.query_type()? {
+                QueryType::Snapshot => self.read_snapshot_stream_inner(&prepared, scan).await,
+                QueryType::Incremental => Err(CoreError::Unsupported(
+                    "Streaming for incremental queries is not yet supported".to_string(),
+                )),
+            }
+        })
+        .await
     }
 
     async fn read_snapshot_stream_inner(
@@ -3136,7 +3181,7 @@ impl Table {
     ) -> Result<WriteResult> {
         let batches: Vec<RecordBatch> = batches.into_iter().collect();
         let _scope = self.begin_write_scope();
-        let result = crate::write::append_batches(self, &batches, options).await;
+        let result = boxed(crate::write::append_batches(self, &batches, options)).await;
         self.end_write(result).await
     }
 
@@ -3261,8 +3306,11 @@ impl Table {
         operation: WriteOperationType,
         options: &StartCommitOptions,
     ) -> Result<String> {
-        self.validate_for_write(async { Ok(()) }).await?;
-        crate::write::transaction::start_commit(self, operation, options).await
+        boxed(async move {
+            self.validate_for_write(async { Ok(()) }).await?;
+            crate::write::transaction::start_commit(self, operation, options).await
+        })
+        .await
     }
 
     /// Complete the inflight `instant` with the status of every flush it
@@ -3338,12 +3386,15 @@ impl Table {
         schema: &Schema,
         options: &CommitOptions,
     ) -> Result<WriteResult> {
-        self.validate_for_write(async { Ok(()) }).await?;
-        let _scope = self.begin_write_scope();
-        let result =
-            crate::write::transaction::commit(self, instant, statuses, schema, options, false)
-                .await;
-        self.end_write(result).await
+        boxed(async move {
+            self.validate_for_write(async { Ok(()) }).await?;
+            let _scope = self.begin_write_scope();
+            let result =
+                crate::write::transaction::commit(self, instant, statuses, schema, options, false)
+                    .await;
+            self.end_write(result).await
+        })
+        .await
     }
 
     /// [`Self::commit`] after a restart, from the statuses the caller
@@ -3373,11 +3424,15 @@ impl Table {
         schema: &Schema,
         options: &CommitOptions,
     ) -> Result<WriteResult> {
-        self.validate_for_write(async { Ok(()) }).await?;
-        let _scope = self.begin_write_scope();
-        let result =
-            crate::write::transaction::commit(self, instant, statuses, schema, options, true).await;
-        self.end_write(result).await
+        boxed(async move {
+            self.validate_for_write(async { Ok(()) }).await?;
+            let _scope = self.begin_write_scope();
+            let result =
+                crate::write::transaction::commit(self, instant, statuses, schema, options, true)
+                    .await;
+            self.end_write(result).await
+        })
+        .await
     }
 
     /// Roll back the pending write `instant` (Java
@@ -3395,18 +3450,21 @@ impl Table {
     /// [`Self::recommit`]. An instant that a write verb on this handle, or a
     /// clone of it, is still writing fails with [`CoreError::WriteConflict`].
     pub async fn rollback(&mut self, instant: &str) -> Result<bool> {
-        self.validate_for_write_any_format(async { Ok(()) }).await?;
-        let _scope = self.begin_write_scope();
-        let result = crate::write::transaction::rollback(self, instant).await;
-        // Even a failed rollback may have deleted metadata table files.
-        self.clear_read_caches_for_write();
-        // Best effort: the rollback is done, and a reload failure must not
-        // read as one the caller should retry.
-        if let Err(error) = self.timeline.reload_completed_commits_from(None).await {
-            log::warn!("failed to reload the timeline after rolling back {instant}: {error}");
-        }
-        self.reopen_metadata_table_if_behind();
-        self.end_write(result).await
+        boxed(async move {
+            self.validate_for_write_any_format(async { Ok(()) }).await?;
+            let _scope = self.begin_write_scope();
+            let result = crate::write::transaction::rollback(self, instant).await;
+            // Even a failed rollback may have deleted metadata table files.
+            self.clear_read_caches_for_write();
+            // Best effort: the rollback is done, and a reload failure must not
+            // read as one the caller should retry.
+            if let Err(error) = self.timeline.reload_completed_commits_from(None).await {
+                log::warn!("failed to reload the timeline after rolling back {instant}: {error}");
+            }
+            self.reopen_metadata_table_if_behind();
+            self.end_write(result).await
+        })
+        .await
     }
 
     /// Every partition path of the table, as Java's
@@ -3436,7 +3494,7 @@ impl Table {
     /// [`Self::rollback`] only instants whose writers have stopped, which
     /// [`Self::has_live_heartbeat`] tells for a writer that keeps a heartbeat.
     pub async fn pending_commits(&self) -> Result<Vec<String>> {
-        crate::write::transaction::pending_commits(self).await
+        boxed(crate::write::transaction::pending_commits(self)).await
     }
 
     /// Whether the heartbeat of `instant` is live: stored, and last stored
@@ -3461,7 +3519,7 @@ impl Table {
     /// digits, or if the heartbeat settings are invalid, and with the
     /// storage error if the heartbeat cannot be read.
     pub async fn has_live_heartbeat(&self, instant: &str) -> Result<bool> {
-        crate::write::transaction::has_live_heartbeat(self, instant).await
+        boxed(crate::write::transaction::has_live_heartbeat(self, instant)).await
     }
 
     /// When the heartbeat of `instant` was last stored, as the store's
@@ -3475,7 +3533,10 @@ impl Table {
         &self,
         instant: &str,
     ) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
-        crate::write::transaction::last_heartbeat_time(self, instant).await
+        boxed(crate::write::transaction::last_heartbeat_time(
+            self, instant,
+        ))
+        .await
     }
 
     /// Compute estimated table-level statistics for scan planning.
@@ -3486,6 +3547,10 @@ impl Table {
     /// is incremental (commit metadata does not reliably carry base file sizes
     /// for all commit types).
     pub async fn compute_table_stats(&self, options: Option<&ReadOptions>) -> Option<(u64, u64)> {
+        boxed(self.compute_table_stats_inner(options)).await
+    }
+
+    async fn compute_table_stats_inner(&self, options: Option<&ReadOptions>) -> Option<(u64, u64)> {
         if let Some(opts) = options {
             match opts.query_type() {
                 Ok(QueryType::Incremental) => return None,
@@ -3586,6 +3651,13 @@ impl Table {
     ///
     /// Fails when the metadata table cannot be read.
     pub async fn base_file_column_stats(
+        &self,
+        file_slices: &[FileSlice],
+    ) -> Result<Option<Vec<HashMap<String, BaseFileColumnStats>>>> {
+        boxed(self.base_file_column_stats_inner(file_slices)).await
+    }
+
+    async fn base_file_column_stats_inner(
         &self,
         file_slices: &[FileSlice],
     ) -> Result<Option<Vec<HashMap<String, BaseFileColumnStats>>>> {
