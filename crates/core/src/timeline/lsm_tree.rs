@@ -404,10 +404,12 @@ pub(crate) async fn archived_completion_times(
     completion_times_in_files(storage, history_dir, &files).await
 }
 
-/// The `{min}_{max}` instant range a history file's name gives. A file that
-/// an upgrade from table version 6 wrote can be named by its first and last
-/// rows, the newer first, which bound none of its instants: such a name gives
-/// the widest range, so every lookup reads the file.
+/// The `{min}_{max}` instant range a history file's name gives. Java names a
+/// file by its batch's first and last rows, and an upgrade from table
+/// version 6 can name one newer instant first, a range that need not bound
+/// its instants: such a name gives the widest range, so every lookup reads
+/// that file. An ordered name can still miss some instants, when the upgrade
+/// copied unsorted rows or Java compacted such files, which this cannot tell.
 fn file_range(entry: &LsmFileEntry) -> Option<(&str, &str)> {
     let mut range = entry.file_name.splitn(3, '_');
     let (first, second) = (range.next()?, range.next()?);
@@ -658,10 +660,11 @@ pub(crate) mod tests {
         history_file_with_actions(&rows)
     }
 
-    /// A history file of `(requested, completion, action, plan)` rows.
-    pub(crate) fn history_file_with_actions(
-        rows: &[(&str, Option<&str>, &str, Option<&[u8]>)],
-    ) -> Vec<u8> {
+    /// One history row: `(requested, completion, action, plan)`.
+    pub(crate) type HistoryRowSpec<'a> = (&'a str, Option<&'a str>, &'a str, Option<&'a [u8]>);
+
+    /// A history file of [`HistoryRowSpec`] rows.
+    pub(crate) fn history_file_with_actions(rows: &[HistoryRowSpec<'_>]) -> Vec<u8> {
         let schema = lsm_instant_schema();
         let batch = RecordBatch::try_new(
             schema.clone(),

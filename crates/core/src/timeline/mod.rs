@@ -144,8 +144,7 @@ pub(crate) struct ListedInstants {
     latest_data_schema: Arc<tokio::sync::OnceCell<SchemaRef>>,
     /// The archived instants that can add rows to an incremental window, as
     /// `(requested, completion)`, that ran past this listing's archival
-    /// boundary; see
-    /// [`Timeline::archived_instant_completed_in`].
+    /// boundary; see [`Timeline::archived_instant_completed_in`].
     ///
     /// Read once per listing: everything a listing shows as archived was in the
     /// history before it left the active timeline, so later history adds
@@ -331,8 +330,9 @@ impl Timeline {
     /// The archived instant that can add rows and completed last inside the
     /// window (`after`, `up_to`], as `(requested, completion)`: one that ran
     /// alongside instants the active timeline still holds. A compaction, log
-    /// compaction, clean, rollback or savepoint does not count. `after` is at or after the archival
-    /// boundary, [`Self::earliest_active_instant`]. Layout 1 records no
+    /// compaction, clean, rollback or savepoint does not count. `after` is at
+    /// or after the archival boundary, [`Self::earliest_active_instant`].
+    /// Layout 1 records no
     /// completion times, so there is none.
     ///
     /// Nothing is read when the window is empty or
