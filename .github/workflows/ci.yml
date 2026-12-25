@@ -22,27 +22,33 @@ on:
     branches:
       - main
       - release/**
-    paths-ignore:
-      - '**.md'
-      - '.github/ISSUE_TEMPLATE/**'
-      - '.github/PULL_REQUEST_TEMPLATE.md'
-      - '.asf.yaml'
-      - '.licenserc.yaml'
-      - '.commitlintrc.yaml'
-      - 'LICENSE'
-      - 'NOTICE'
+    # The Python guide's code blocks run in python-tests, so its Markdown is not skipped.
+    paths:
+      - '**'
+      - '!**.md'
+      - '!.github/ISSUE_TEMPLATE/**'
+      - '!.github/PULL_REQUEST_TEMPLATE.md'
+      - '!.asf.yaml'
+      - '!.licenserc.yaml'
+      - '!.commitlintrc.yaml'
+      - '!LICENSE'
+      - '!NOTICE'
+      - 'docs/python/**'
   pull_request:
     branches:
       - main
-    paths-ignore:
-      - '**.md'
-      - '.github/ISSUE_TEMPLATE/**'
-      - '.github/PULL_REQUEST_TEMPLATE.md'
-      - '.asf.yaml'
-      - '.licenserc.yaml'
-      - '.commitlintrc.yaml'
-      - 'LICENSE'
-      - 'NOTICE'
+    # The Python guide's code blocks run in python-tests, so its Markdown is not skipped.
+    paths:
+      - '**'
+      - '!**.md'
+      - '!.github/ISSUE_TEMPLATE/**'
+      - '!.github/PULL_REQUEST_TEMPLATE.md'
+      - '!.asf.yaml'
+      - '!.licenserc.yaml'
+      - '!.commitlintrc.yaml'
+      - '!LICENSE'
+      - '!NOTICE'
+      - 'docs/python/**'
 
 # A pull request keeps only its latest run. A push gets a group per commit, so every commit landed
 # on main or a release branch keeps its own result instead of showing as cancelled.
@@ -208,11 +214,11 @@ jobs:
             fi
           done
       # `lance` is off by default in hudi-core, so a plain dependency must not
-      # build the Lance stack, its opendal store or the object_store 0.14 shim.
+      # build the Lance stack or the object_store 0.14 shim.
       # Two-sided like the rocksdb check: found with the feature, absent without.
       - name: Assert a default hudi-core pulls no Lance stack
         run: |
-          for pkg in lance-core opendal object_store@0.14; do
+          for pkg in lance-core lance-io object_store@0.14; do
             if ! out=$(cargo tree -p hudi-core --features lance -e normal,build -i "$pkg" 2>&1) \
                || ! printf '%s\n' "$out" | grep -q "^${pkg%@*} "; then
               echo "cargo tree did not find $pkg with --features lance"
@@ -222,6 +228,19 @@ jobs:
             fi
             if out=$(cargo tree -p hudi-core -e normal,build -i "$pkg" 2>&1); then
               echo "$pkg is reachable from a default hudi-core"
+              printf '%s\n' "$out"
+              exit 1
+            elif ! printf '%s\n' "$out" | grep -q 'did not match any packages'; then
+              echo "cargo tree failed for a reason other than $pkg being absent"
+              printf '%s\n' "$out"
+              exit 1
+            fi
+          done
+          # Even with `lance` enabled, `lance-io`'s default cloud stores stay off:
+          # hudi-core wraps its own `object_store` rather than building Lance's.
+          for pkg in opendal aws-config reqsign-core; do
+            if out=$(cargo tree -p hudi-core --features lance -e normal,build -i "$pkg" 2>&1); then
+              echo "$pkg is reachable from hudi-core --features lance"
               printf '%s\n' "$out"
               exit 1
             elif ! printf '%s\n' "$out" | grep -q 'did not match any packages'; then
@@ -501,7 +520,7 @@ jobs:
         with:
           target: ${{ matrix.target }}
           command: build
-          args: --release -m python/Cargo.toml --out dist
+          args: --release --strip -m python/Cargo.toml --out dist
           # Pin the image rather than relying on the default, so this job and the
           # release steps are provably the same environment.
           manylinux: '2014'
@@ -513,6 +532,7 @@ jobs:
       # compile time. Each runner installs the wheel it just built.
       - name: Import the built wheel
         run: |
+          ls -l dist/*.whl
           python -m pip install --upgrade pip
           python -m pip install dist/*.whl
           python -c "import hudi; print(hudi.__file__)"

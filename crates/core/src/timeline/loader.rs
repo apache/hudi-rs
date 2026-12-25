@@ -19,7 +19,8 @@
 
 use crate::Result;
 use crate::config::HudiConfigs;
-use crate::config::table::HudiTableConfig::{ArchiveLogFolder, TimelineHistoryPath, TimelinePath};
+use crate::config::table::BaseFileFormatValue;
+use crate::config::table::HudiTableConfig::{ArchiveLogFolder, TimelinePath};
 use crate::error::CoreError;
 use crate::metadata::HUDI_METADATA_DIR;
 use crate::metadata::commit::HoodieCommitMetadata;
@@ -166,12 +167,38 @@ pub(crate) struct PrelistedTimeline {
     pub(crate) files: Vec<FileMetadata>,
 }
 
-/// The layout-2 LSM history directory, shared by the reader and the archiver
-/// so both resolve the same folder.
-pub(crate) fn lsm_history_dir(hudi_configs: &HudiConfigs) -> String {
-    let timeline_path: String = hudi_configs.get_or_default(TimelinePath).into();
-    let history_path: String = hudi_configs.get_or_default(TimelineHistoryPath).into();
-    format!("{HUDI_METADATA_DIR}/{timeline_path}/{history_path}")
+/// The layout-1 archived timeline directory: `hoodie.archivelog.folder` under
+/// `.hoodie/`, as Java's `HoodieTableMetaClient.getArchivePath` resolves it
+/// (HoodieTableMetaClient.java:287 at release-0.14.1). A value that already
+/// starts with `.hoodie/`, as this crate's default does, is taken as is.
+fn layout_one_archive_dir(hudi_configs: &HudiConfigs) -> String {
+    let folder: String = hudi_configs.get_or_default(ArchiveLogFolder).into();
+    let folder = folder.trim_matches('/');
+    if folder.is_empty() {
+        HUDI_METADATA_DIR.to_string()
+    } else if folder == HUDI_METADATA_DIR || folder.starts_with(&format!("{HUDI_METADATA_DIR}/")) {
+        folder.to_string()
+    } else {
+        format!("{HUDI_METADATA_DIR}/{folder}")
+    }
+}
+
+/// Java's layout-1 archive log files are named `.commits_.archive.*`
+/// (HoodieArchivedTimeline.java:256 at release-0.14.1).
+const LAYOUT_ONE_ARCHIVE_FILE_PREFIX: &str = ".commits_.archive";
+
+/// Java's layout-2 LSM history files: a `_version_` file, `manifest_{N}`
+/// snapshots and `{min}_{max}_{level}.parquet` files
+/// (LSMTimeline.java:112-118 at release-1.1.1).
+const LSM_VERSION_FILE_NAME: &str = "_version_";
+const LSM_MANIFEST_FILE_PREFIX: &str = "manifest_";
+
+/// Whether `name` is an LSM history file. The history folder exists from
+/// table creation, and an object store can list its marker object as a file.
+fn is_lsm_history_file(name: &str) -> bool {
+    name == LSM_VERSION_FILE_NAME
+        || name.starts_with(LSM_MANIFEST_FILE_PREFIX)
+        || BaseFileFormatValue::Parquet.matches_extension(name)
 }
 
 /// `(requested time, completion time, pending)` of an active timeline file of
@@ -249,8 +276,15 @@ impl TimelineLoader {
         &self.storage
     }
 
-    /// Check if this is a Layout Two Active loader (for testing/assertions)
-    #[cfg(test)]
+    /// Whether this loader reads timeline layout 2, which records completion times.
+    pub(crate) fn is_layout_two(&self) -> bool {
+        matches!(
+            self.layout,
+            TimelineLayout::V2Active | TimelineLayout::V2Archived
+        )
+    }
+
+    /// Check if this is a Layout Two Active loader
     pub(crate) fn is_layout_two_active(&self) -> bool {
         matches!(self.layout, TimelineLayout::V2Active)
     }
@@ -263,7 +297,7 @@ impl TimelineLoader {
 
     /// Returns the directory for active timeline instants.
     ///
-    /// - Layout One (v6-v8): `.hoodie/`
+    /// - Layout One (before table version 8): `.hoodie/`
     /// - Layout Two (v8+): `.hoodie/{timeline_path}` (configurable via `hoodie.timeline.path`, default: `timeline`)
     fn get_active_timeline_dir(&self) -> String {
         match self.layout {
@@ -276,16 +310,15 @@ impl TimelineLoader {
 
     /// Returns the directory for archived timeline instants.
     ///
-    /// - Layout One (v6-v8): configurable via `hoodie.archivelog.folder` (default: `.hoodie/archived`)
+    /// - Layout One (before table version 8): `hoodie.archivelog.folder` under `.hoodie/` (resolves to `.hoodie/archived` by default)
     /// - Layout Two (v8+): `.hoodie/{timeline_path}/{history_path}` (LSM history)
     fn get_archived_timeline_dir(&self) -> String {
         match self.layout {
             TimelineLayout::V1Active | TimelineLayout::V1Archived => {
-                // Layout 1 uses hoodie.archivelog.folder for archived timeline
-                self.hudi_configs.get_or_default(ArchiveLogFolder).into()
+                layout_one_archive_dir(&self.hudi_configs)
             }
             TimelineLayout::V2Active | TimelineLayout::V2Archived => {
-                lsm_history_dir(&self.hudi_configs)
+                crate::timeline::lsm_tree::history_dir(&self.hudi_configs)
             }
         }
     }
@@ -335,6 +368,33 @@ impl TimelineLoader {
         ))
     }
 
+    /// Whether instants have been archived out of the active timeline: the
+    /// archived timeline's directory holds an archive file (on layout 1, a
+    /// `.commits_.archive.*` log; on layout 2, a file of the LSM history).
+    pub(crate) async fn has_archived_instants(&self) -> Result<bool> {
+        let layout_one = matches!(
+            self.layout,
+            TimelineLayout::V1Active | TimelineLayout::V1Archived
+        );
+        match self
+            .storage
+            .list_files(Some(&self.get_archived_timeline_dir()))
+            .await
+        {
+            Ok(files) => Ok(files.iter().any(|file| {
+                if layout_one {
+                    file.name.starts_with(LAYOUT_ONE_ARCHIVE_FILE_PREFIX)
+                } else {
+                    is_lsm_history_file(&file.name)
+                }
+            })),
+            Err(crate::storage::error::StorageError::ObjectStoreError(
+                object_store::Error::NotFound { .. },
+            )) => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     /// [`Self::list_pending_instant_times`] over a listing already taken.
     pub(crate) fn pending_instant_times(files: &[FileMetadata]) -> HashSet<String> {
         let mut pending: HashSet<String> = HashSet::new();
@@ -354,6 +414,33 @@ impl TimelineLoader {
         // also has a requested and an inflight file. Pending means it reached no
         // completed state at all.
         &pending - &completed
+    }
+
+    /// The `pending` instant times, from [`Self::pending_instant_times`], of
+    /// the actions that write metadata table index records; `{ts}.inflight`
+    /// is a commit's inflight file in both timeline layouts.
+    pub(crate) fn pending_write_instant_times(
+        files: &[FileMetadata],
+        pending: &HashSet<String>,
+    ) -> HashSet<String> {
+        const WRITES: [&str; 7] = [
+            "commit",
+            "deltacommit",
+            "replacecommit",
+            "compaction",
+            "clustering",
+            "logcompaction",
+            "inflight",
+        ];
+        files
+            .iter()
+            .filter_map(|file_info| {
+                let (timestamp, _, is_pending) = instant_file_times(&file_info.name)?;
+                let action = file_info.name.split('.').nth(1)?;
+                (is_pending && pending.contains(timestamp) && WRITES.contains(&action))
+                    .then(|| timestamp.to_string())
+            })
+            .collect()
     }
 
     /// The greatest requested or completion time in a listing of the active
@@ -449,10 +536,10 @@ impl TimelineLoader {
     /// # Not yet implemented
     ///
     /// Neither layout reads archived instants today. V2 returns empty outright.
-    /// V1 lists the archive folder and parses file *names* as instants, but Hudi
-    /// stores archived instants as records inside Avro archive logs
-    /// (`.commits_.archive.*`) rather than as one file per instant, so that
-    /// listing yields nothing either.
+    /// V1 lists only the archive logs (`.commits_.archive.*`) in the archive
+    /// folder and parses their file *names* as instants, but Hudi stores
+    /// archived instants as records inside those Avro logs rather than as one
+    /// file per instant, so that listing yields nothing either.
     ///
     /// Callers must therefore not treat an empty result as "no archived instants
     /// in range" — see `Table::warn_if_window_predates_active_timeline`, which
@@ -476,13 +563,15 @@ impl TimelineLoader {
 
         match self.layout {
             TimelineLayout::V1Archived => {
-                // Resolve archive folder from configs or fallback
-                let archive_dir: String = self.hudi_configs.get_or_default(ArchiveLogFolder).into();
+                let archive_dir = self.get_archived_timeline_dir();
 
                 // List files and try creating instants through selector
                 let files = self.storage.list_files(Some(&archive_dir)).await?;
                 let mut instants = Vec::new();
                 for file_info in files {
+                    if !file_info.name.starts_with(LAYOUT_ONE_ARCHIVE_FILE_PREFIX) {
+                        continue;
+                    }
                     if let Ok(instant) = selector.try_create_instant(file_info.name.as_str()) {
                         instants.push(instant);
                     }
@@ -504,7 +593,7 @@ impl TimelineLoader {
 
     /// Load instant metadata from storage and parse based on the layout version.
     ///
-    /// Layout Version 1 (v6-v8): JSON format
+    /// Layout Version 1 (before table version 8): JSON format
     /// Layout Version 2 (v8+): Avro format
     ///
     /// Returns the metadata as a JSON Map for uniform processing.
@@ -581,7 +670,7 @@ impl TimelineLoader {
 
     /// Load instant metadata and return as a JSON string.
     ///
-    /// Layout Version 1 (v6-v8): Return raw JSON bytes
+    /// Layout Version 1 (before table version 8): Return raw JSON bytes
     /// Layout Version 2 (v8+): Parse Avro and serialize to JSON
     pub(crate) async fn load_instant_metadata_as_json(&self, instant: &Instant) -> Result<String> {
         let bytes = self.read_instant_file(instant).await?;
@@ -617,33 +706,37 @@ mod tests {
     use crate::config::table::HudiTableConfig;
     use std::collections::HashMap;
 
-    /// An archived instant is enumerated when the archived loader is used.
-    ///
-    /// Nothing covered this: the existing tests assert only that the loader is
-    /// *constructed* when `hoodie.internal.timeline.archived.enabled` is set,
-    /// never that it finds anything. Without this, the opt-in could resolve a
-    /// directory and return nothing and every test would still pass.
-    ///
-    /// Layout v1 keeps archived instants as ordinarily-named files under
-    /// `hoodie.archivelog.folder`, so the timeline can be laid out directly
-    /// rather than generated: what is under test is the enumeration, not the
-    /// file format.
+    /// Java writes only `.commits_.archive.*` logs to the layout-1 archive
+    /// folder, so the archived loader takes no instant from an instant-named
+    /// file there.
     #[tokio::test]
-    async fn test_archived_instants_are_enumerated_from_the_archive_folder() {
-        use crate::timeline::selector::TimelineSelector;
-
+    async fn test_layout_one_archived_loader_takes_only_archive_logs() {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path();
         std::fs::create_dir_all(base.join(".hoodie/archived")).unwrap();
-        // One archived instant, and one active instant the archived loader must
-        // NOT pick up — it reads the archive folder, not the table's timeline.
         std::fs::write(base.join(".hoodie/archived/20240101000000000.commit"), "{}").unwrap();
         std::fs::write(base.join(".hoodie/20240301000000000.commit"), "{}").unwrap();
 
-        let configs = Arc::new(HudiConfigs::new([(
-            HudiTableConfig::BasePath.as_ref().to_string(),
-            format!("file://{}", base.display()),
-        )]));
+        // The crate's default and Java's `archived`, which every version-6
+        // `hoodie.properties` carries, name the same folder.
+        for folder in [None, Some("archived")] {
+            let mut options = vec![(
+                HudiTableConfig::BasePath.as_ref().to_string(),
+                format!("file://{}", base.display()),
+            )];
+            if let Some(folder) = folder {
+                options.push((
+                    HudiTableConfig::ArchiveLogFolder.as_ref().to_string(),
+                    folder.to_string(),
+                ));
+            }
+            assert_no_archived_instants(Arc::new(HudiConfigs::new(options)), folder).await;
+        }
+    }
+
+    async fn assert_no_archived_instants(configs: Arc<HudiConfigs>, folder: Option<&str>) {
+        use crate::timeline::selector::TimelineSelector;
+
         let storage = Storage::new(Arc::new(HashMap::new()), configs.clone()).unwrap();
 
         // A window covering both instants, so exclusion cannot be an artifact of
@@ -664,15 +757,9 @@ mod tests {
             .load_archived_instants(&selector, false)
             .await
             .unwrap();
-        let timestamps: Vec<&str> = found.iter().map(|i| i.requested_time.as_str()).collect();
-        assert_eq!(
-            timestamps,
-            vec!["20240101000000000"],
-            "the archived loader must return the archived instant and only that"
-        );
+        assert!(found.is_empty(), "{folder:?}: {found:?}");
 
-        // An ACTIVE loader has no archived part and must return nothing, which is
-        // what makes the opt-in the thing that changes the answer.
+        // An ACTIVE loader has no archived part and must return nothing.
         let active = TimelineLoader::new_layout_one_active(configs, storage);
         assert!(
             active
@@ -759,6 +846,40 @@ mod tests {
         let loader = TimelineLoader::new_layout_one_archived(configs, storage);
 
         assert_eq!(loader.get_archived_timeline_dir(), ".hoodie/custom_archive");
+    }
+
+    /// A name an object store lists for the history folder's own marker
+    /// object, or any other stray file, is not an LSM timeline file.
+    #[test]
+    fn test_lsm_history_file_names() {
+        for name in [
+            "_version_",
+            "manifest_3",
+            "20240101000000000_20240102000000000_0.parquet",
+        ] {
+            assert!(is_lsm_history_file(name), "{name}");
+        }
+        for name in ["history", "_SUCCESS", "manifest", "version"] {
+            assert!(!is_lsm_history_file(name), "{name}");
+        }
+    }
+
+    /// Java writes `hoodie.archivelog.folder` relative to `.hoodie/`
+    /// (`archived` in every version-6 `hoodie.properties`).
+    #[test]
+    fn test_layout_one_archive_folder_resolves_under_the_meta_folder() {
+        for (folder, expected) in [
+            ("archived", ".hoodie/archived"),
+            ("/archived/", ".hoodie/archived"),
+            (".hoodie/custom_archive", ".hoodie/custom_archive"),
+            ("", ".hoodie"),
+        ] {
+            let configs = HudiConfigs::new([(
+                HudiTableConfig::ArchiveLogFolder.as_ref().to_string(),
+                folder.to_string(),
+            )]);
+            assert_eq!(layout_one_archive_dir(&configs), expected, "{folder:?}");
+        }
     }
 
     #[test]

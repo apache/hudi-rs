@@ -33,7 +33,10 @@ use crate::config::read::{HudiReadConfig, ReadConfigScope};
 use crate::config::table::HudiTableConfig;
 use crate::config::util::{parse_data_for_options, split_hudi_options_from_others};
 use crate::config::{ConfigParser, HUDI_CONF_DIR, HudiConfigs};
+use crate::error::CoreError;
 use crate::storage::Storage;
+use crate::storage::error::StorageError;
+use crate::storage::util::absolute_base_uri;
 use crate::table::Table;
 use crate::table::fs_view::FileSystemView;
 use crate::table::validation::validate_configs;
@@ -125,7 +128,9 @@ impl_with_options!(
 );
 
 impl TableBuilder {
-    /// Create Hudi table builder from base table uri
+    /// Create Hudi table builder from base table uri.
+    ///
+    /// A relative local path is resolved against the current directory here, once.
     pub fn from_base_uri(base_uri: &str) -> Self {
         let option_resolver = OptionResolver::new(base_uri);
         TableBuilder {
@@ -281,6 +286,7 @@ impl TableBuilder {
             completed_writes_before_listing: None,
             write_scope: Default::default(),
             committed_file_ids: Default::default(),
+            heartbeats: Default::default(),
         })
     }
 
@@ -318,7 +324,11 @@ impl TableBuilder {
 /// Also supports standard cloud storage env vars like `AWS_ACCESS_KEY_ID`, `GOOGLE_APPLICATION_CREDENTIALS`, `AZURE_STORAGE_ACCOUNT_KEY`, etc.
 ///
 /// [note] All keys will be converted to lowercase.
-pub(crate) fn resolve_storage_env_vars(storage_options: &mut HashMap<String, String>) {
+///
+/// A [`Table`](crate::table::Table) resolves its storage options this way, so
+/// a caller that builds a store from storage options it was given calls this to
+/// get the store the table would build.
+pub fn resolve_storage_env_vars(storage_options: &mut HashMap<String, String>) {
     for (env_key, env_value) in std::env::vars() {
         let lower_option_key = if let Some(stripped) = env_key.strip_prefix("HOODIE_ENV_") {
             Some(stripped.replace("_DOT_", ".").to_ascii_lowercase())
@@ -347,7 +357,7 @@ impl OptionResolver {
     /// Create a new [OptionResolver] with the given base URI.
     pub fn new(base_uri: &str) -> Self {
         Self {
-            base_uri: base_uri.to_string(),
+            base_uri: absolute_base_uri(base_uri),
             hudi_options: HashMap::new(),
             storage_options: HashMap::new(),
             options: HashMap::new(),
@@ -366,7 +376,7 @@ impl OptionResolver {
             .map(|(k, v)| (k.as_ref().to_string(), v.into()))
             .collect();
         Self {
-            base_uri: base_uri.to_string(),
+            base_uri: absolute_base_uri(base_uri),
             hudi_options: HashMap::new(),
             storage_options: HashMap::new(),
             options,
@@ -519,9 +529,23 @@ impl OptionResolver {
         storage: Arc<Storage>,
         conflict_check: ConflictCheck,
     ) -> Result<DateTime<Utc>> {
-        let (bytes, last_modified) = storage
+        let (bytes, last_modified) = match storage
             .get_file_data_and_last_modified(".hoodie/hoodie.properties")
-            .await?;
+            .await
+        {
+            Ok(found) => found,
+            // A backup without the file is a table-config update in progress,
+            // not a missing table.
+            Err(e @ StorageError::ObjectStoreError(object_store::Error::NotFound { .. }))
+                if !storage.exists(".hoodie/hoodie.properties.backup").await? =>
+            {
+                return Err(CoreError::TableNotFound(format!(
+                    "no Hudi table at '{}': {e}",
+                    storage.base_url
+                )));
+            }
+            Err(e) => return Err(e.into()),
+        };
         let table_properties = parse_properties(&bytes)?;
         Self::merge_table_properties(options, table_properties, conflict_check)?;
         Ok(last_modified)
@@ -696,6 +720,7 @@ mod tests {
         RequestKind, record_storage_requests, record_storage_requests_around_first_list,
     };
     use hudi_test::SampleTable;
+    use hudi_test::util::EnvVarGuard;
     use serial_test::serial;
 
     fn create_table_builder() -> TableBuilder {
@@ -1243,10 +1268,11 @@ mod tests {
     #[test]
     #[serial(env_vars)]
     fn test_resolve_cloud_env_vars_with_hudi_style() {
+        let _env = EnvVarGuard::save([
+            "HOODIE_ENV_fs_DOT_s3a_DOT_access_DOT_key",
+            "HOODIE_ENV_fs_DOT_s3a_DOT_secret_DOT_key",
+        ]);
         unsafe {
-            std::env::remove_var("HOODIE_ENV_fs_DOT_s3a_DOT_access_DOT_key");
-            std::env::remove_var("HOODIE_ENV_fs_DOT_s3a_DOT_secret_DOT_key");
-
             std::env::set_var(
                 "HOODIE_ENV_fs_DOT_s3a_DOT_access_DOT_key",
                 "test_access_key",
@@ -1268,20 +1294,16 @@ mod tests {
             resolver.storage_options.get("fs.s3a.secret.key"),
             Some(&"test_secret_key".to_string())
         );
-
-        unsafe {
-            std::env::remove_var("HOODIE_ENV_fs_DOT_s3a_DOT_access_DOT_key");
-            std::env::remove_var("HOODIE_ENV_fs_DOT_s3a_DOT_secret_DOT_key");
-        }
     }
 
     #[test]
     #[serial(env_vars)]
     fn test_resolve_cloud_env_vars_precedence() {
+        let _env = EnvVarGuard::save([
+            "HOODIE_ENV_fs_DOT_s3a_DOT_access_DOT_key",
+            "AWS_ACCESS_KEY_ID",
+        ]);
         unsafe {
-            std::env::remove_var("HOODIE_ENV_fs_DOT_s3a_DOT_access_DOT_key");
-            std::env::remove_var("AWS_ACCESS_KEY_ID");
-
             // Test that manually set storage options take precedence over env vars
             std::env::set_var("HOODIE_ENV_fs_DOT_s3a_DOT_access_DOT_key", "env_access_key");
             std::env::set_var("AWS_ACCESS_KEY_ID", "standard_access_key");
@@ -1298,11 +1320,6 @@ mod tests {
             resolver.storage_options.get("fs.s3a.access.key"),
             Some(&"manual_access_key".to_string())
         );
-
-        unsafe {
-            std::env::remove_var("HOODIE_ENV_fs_DOT_s3a_DOT_access_DOT_key");
-            std::env::remove_var("AWS_ACCESS_KEY_ID");
-        }
     }
 
     /// Regression test: a read config describing HOW to read must survive onto the
@@ -1701,6 +1718,7 @@ mod tests {
     #[test]
     #[serial(env_vars)]
     fn test_hudi_defaults_are_read_without_a_tokio_runtime() {
+        let _env = EnvVarGuard::save([HUDI_CONF_DIR]);
         unsafe {
             std::env::set_var(HUDI_CONF_DIR, "tests/data/hudi_conf_dir");
         }
@@ -1708,9 +1726,6 @@ mod tests {
         futures::executor::block_on(OptionResolver::imbue_global_hudi_configs_if_absent(
             &mut options,
         ));
-        unsafe {
-            std::env::remove_var(HUDI_CONF_DIR);
-        }
         assert_eq!(options["hoodie.database.name"], "tmpdb");
     }
 
@@ -1725,14 +1740,11 @@ mod tests {
             base_url.as_str(),
             [("hoodie.internal.skip.config.validation", "true")],
         );
+        let _env = EnvVarGuard::save([HUDI_CONF_DIR]);
         unsafe {
             std::env::set_var(HUDI_CONF_DIR, "tests/data/hudi_conf_dir");
         }
-        let resolved = resolver.resolve_options().await;
-        unsafe {
-            std::env::remove_var(HUDI_CONF_DIR);
-        }
-        resolved.unwrap();
+        resolver.resolve_options().await.unwrap();
 
         assert_eq!(resolver.hudi_options["hoodie.database.name"], "tmpdb");
         assert_eq!(resolver.hudi_options["hoodie.table.type"], "mor");
@@ -1743,6 +1755,10 @@ mod tests {
     #[tokio::test]
     #[serial(env_vars)]
     async fn test_skipped_validation_still_requires_table_name_and_type() {
+        let _env = EnvVarGuard::save([HUDI_CONF_DIR]);
+        unsafe {
+            std::env::remove_var(HUDI_CONF_DIR);
+        }
         let cases = [
             ("hoodie.table.name=t\n", "hoodie.table.type"),
             ("hoodie.table.name=t\nhoodie.table.type=bogus\n", "bogus"),

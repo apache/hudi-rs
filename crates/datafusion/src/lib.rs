@@ -21,12 +21,16 @@
 //!
 //! [`HudiDataSource`] is a DataFusion `TableProvider` to register with a `SessionContext`;
 //! [`HudiTableFactory`] serves `CREATE EXTERNAL TABLE ... STORED AS HUDI`. Both read through
-//! `hudi-core` and accept the same table options.
+//! `hudi-core` and accept the same table options, and both run `INSERT INTO` and
+//! `INSERT OVERWRITE` (see [`HudiDataSource`]).
+//!
+//! The declared schema leads with the `_hoodie_*` meta fields only when the table populates them
+//! (`hoodie.populate.meta.fields`), which is when a `hudi-core` read returns them.
 //!
 //! Top-level string and binary columns are declared as `Utf8View` and `BinaryView`, following
 //! [`SCHEMA_FORCE_VIEW_TYPES`] (on by default, as in DataFusion). Setting it to `false` keeps the
 //! table's own string and binary types, which code that downcasts to `StringArray` or compares
-//! against `Table::get_schema_with_meta_fields()` needs. A table created through
+//! against the `hudi-core` table schema needs. A table created through
 //! [`HudiTableFactory`] takes it from the session or the `OPTIONS` clause; a provider built
 //! directly takes it only as an option to [`HudiDataSource::new_with_options`], since it cannot
 //! see the session it is registered with.
@@ -39,9 +43,13 @@
 //! [quick start guide]: https://hudi.apache.org/docs/python-rust-quick-start-guide
 
 #![warn(missing_docs)]
+// The INSERT sink awaits a table write inside a `Send` future, and proving
+// that write future `Send` nests deeper than the default limit allows.
+#![recursion_limit = "256"]
 
 mod footer_cache;
 pub(crate) mod hudi_exec;
+mod sink;
 pub(crate) mod util;
 pub mod variant;
 
@@ -68,6 +76,7 @@ use datafusion_common::DataFusionError::Execution;
 use datafusion_common::config::TableParquetOptions;
 use datafusion_common::stats::Precision;
 use datafusion_common::{ColumnStatistics, DataFusionError, ScalarValue, Statistics};
+use datafusion_expr::dml::InsertOp;
 use datafusion_expr::utils::split_conjunction;
 use datafusion_expr::{CreateExternalTable, Expr, TableProviderFilterPushDown, TableType};
 use log::warn;
@@ -210,8 +219,23 @@ fn filter_field_matches_partition_column(filter_field: &str, partition_column: &
 
 /// A DataFusion table provider for Apache Hudi tables.
 ///
-/// The provider reads the table as of its creation, including its schema and statistics; create
-/// a new provider to see later commits.
+/// The provider reads the table as of its creation or of its latest `INSERT INTO` or
+/// `INSERT OVERWRITE`, including its schema and statistics; create a new provider to see commits
+/// made by other writers. A write that may have committed without reloading the table, because
+/// the reload failed or the write failed or was cancelled after it started, marks the provider
+/// stale: its next scan reloads the table first, and fails if the reload does. Until then the
+/// schema and statistics are the ones loaded before the write.
+///
+/// `INSERT INTO` writes its rows into new file groups with
+/// [`Table::append`](hudi_core::table::Table::append), with no index lookup or deduplication, and
+/// `INSERT OVERWRITE` replaces every row of the table with
+/// [`Table::overwrite`](hudi_core::table::Table::overwrite), each as one commit. A write holds its
+/// whole input in memory, charged to the session's memory pool, so an input larger than the
+/// pool's limit fails with `ResourcesExhausted` before anything is committed. Writes through
+/// every provider for one table in this process run one at a time; writers in other processes
+/// are not yet coordinated. DataFusion matches an `INSERT` without a column list against every
+/// column of the provider's schema, the `_hoodie_*` meta columns included, so name the data
+/// columns (`INSERT INTO t (id, city) VALUES ...`); the writer assigns the meta columns.
 ///
 /// Copy-on-write and read-optimized scans of parquet base files whose sizes are known go through
 /// DataFusion's parquet source, so the session's `datafusion.execution.parquet.*` options apply as they do to a plain
@@ -250,11 +274,24 @@ fn filter_field_matches_partition_column(filter_field: &str, partition_column: &
 /// ```
 #[derive(Clone)]
 pub struct HudiDataSource {
-    table: Arc<HudiTable>,
+    /// The snapshot scans read, replaced after each write through this
+    /// provider. Clones share it, so each clone sees the same commits.
+    snapshot: Arc<std::sync::RwLock<Arc<TableSnapshot>>>,
+    /// Set when a write may have committed without reloading the table: its
+    /// reload failed, or it failed or was cancelled after its verb started.
+    /// The next scan reloads the table first.
+    stale: Arc<std::sync::atomic::AtomicBool>,
     options: HashMap<String, String>,
-    /// Cached table schema (with meta fields) for synchronous access in `TableProvider::schema()`.
-    /// This provider is a construction-time metadata snapshot; create a new
-    /// provider to observe schema/stat changes from later commits.
+}
+
+/// The table as of one point on its timeline, with what scans cache for it.
+#[derive(Clone)]
+struct TableSnapshot {
+    table: Arc<HudiTable>,
+    /// Cached table schema for synchronous access in `TableProvider::schema()`, with meta fields
+    /// when the table populates them.
+    /// It is the schema as of this snapshot; a later commit shows only in a
+    /// later snapshot.
     schema: SchemaRef,
     /// Cached partition schema for determining partition columns.
     /// This is cached at construction since partition schema rarely changes
@@ -287,10 +324,9 @@ pub struct HudiDataSource {
     ///
     /// Resolving file slices walks the table's file-system view and metadata
     /// table on every `scan()`, a fixed planning cost repeated per query on
-    /// object storage. The provider is a construction-time snapshot of the
-    /// timeline (see `schema`), so identical scans resolve identical slices
-    /// and reuse is sound. Clones share the cache, like the snapshot they
-    /// share.
+    /// object storage. A snapshot is fixed on the timeline (see `schema`), so
+    /// identical scans resolve identical slices and reuse is sound. Clones
+    /// share the cache, like the snapshot they share.
     ///
     /// Every distinct pushed-down literal set is its own entry, so the cache
     /// holds at most [`FILE_SLICE_CACHE_CAPACITY`] entries and drops the
@@ -336,7 +372,7 @@ impl FileSliceCache {
 ///
 /// Kept per file rather than per resolved slice set, so a scan with a new
 /// pushdown filter set reads the metadata table only for base files no
-/// earlier scan has seen. The provider is a snapshot, so a base file's
+/// earlier scan has seen. Each snapshot has its own cache, so a base file's
 /// statistics never change and the cache holds at most one entry per base
 /// file of the snapshot. A failed read is not cached: the next scan retries.
 struct BaseFileStatisticsCache {
@@ -349,6 +385,12 @@ struct BaseFileStatisticsCache {
 }
 
 impl std::fmt::Debug for HudiDataSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.snapshot().fmt(f)
+    }
+}
+
+impl std::fmt::Debug for TableSnapshot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HudiDataSource")
             .field("table", &self.table)
@@ -384,6 +426,61 @@ impl HudiDataSource {
     /// Fails when one of those options has an invalid value, the table cannot be opened, or the
     /// table's base file format is HFile.
     pub async fn new_with_options<I, K, V>(base_uri: &str, options: I) -> Result<Self>
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: AsRef<str>,
+        V: Into<String>,
+    {
+        let options: Vec<(String, String)> = options
+            .into_iter()
+            .map(|(k, v)| (k.as_ref().to_string(), v.into()))
+            .collect();
+        let snapshot = TableSnapshot::new_with_options(base_uri, options.iter().cloned()).await?;
+        Ok(Self {
+            snapshot: Arc::new(std::sync::RwLock::new(Arc::new(snapshot))),
+            stale: Arc::default(),
+            options: options.into_iter().collect(),
+        })
+    }
+
+    /// Returns the table location needed to reconstruct this provider.
+    pub fn base_uri(&self) -> String {
+        self.snapshot().table.base_url().to_string()
+    }
+
+    /// Returns the caller-supplied options needed to reconstruct this provider.
+    pub fn options(&self) -> &HashMap<String, String> {
+        &self.options
+    }
+
+    fn snapshot(&self) -> Arc<TableSnapshot> {
+        Arc::clone(
+            &self
+                .snapshot
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+}
+
+impl TableSnapshot {
+    async fn new_with_options<I, K, V>(base_uri: &str, options: I) -> Result<Self>
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: AsRef<str>,
+        V: Into<String>,
+    {
+        Self::open(base_uri, options, false).await
+    }
+
+    /// Opens the table again after a write. A failed schema read fails the
+    /// reopen rather than declaring an empty schema, since the table has a
+    /// commit and the failure is a read that can be retried.
+    pub(crate) async fn reopen(base_uri: &str, options: HashMap<String, String>) -> Result<Self> {
+        Self::open(base_uri, options, true).await
+    }
+
+    async fn open<I, K, V>(base_uri: &str, options: I, schema_required: bool) -> Result<Self>
     where
         I: IntoIterator<Item = (K, V)>,
         K: AsRef<str>,
@@ -438,7 +535,6 @@ impl HudiDataSource {
             }
             None => default_file_slice_read_concurrency(),
         };
-        let options = all_options.iter().cloned().collect();
         let view_types = match all_options
             .iter()
             .find(|(k, _)| k == SCHEMA_FORCE_VIEW_TYPES)
@@ -471,15 +567,27 @@ impl HudiDataSource {
             ));
         }
 
-        // Cache schema with meta fields at construction for synchronous access
-        let schema = table
-            .get_schema_with_meta_fields()
-            .await
-            .map(SchemaRef::from)
-            .unwrap_or_else(|e| {
+        // Cache the schema at construction for synchronous access. Reads of a
+        // table that does not populate meta fields return no meta fields.
+        let populates_meta_fields: bool = table
+            .hudi_configs
+            .get_or_default(HudiTableConfig::PopulatesMetaFields)
+            .into();
+        let schema = if populates_meta_fields {
+            table.get_schema_with_meta_fields().await
+        } else {
+            table.get_schema().await
+        };
+        let schema = match schema {
+            Ok(schema) => SchemaRef::from(schema),
+            Err(e) if schema_required => {
+                return Err(external_error("Failed to read the Hudi table schema", e));
+            }
+            Err(e) => {
                 warn!("Failed to get table schema, using empty schema: {e}");
                 SchemaRef::from(Schema::empty())
-            });
+            }
+        };
         let schema = if view_types {
             Arc::new(schema_with_view_types(&schema))
         } else {
@@ -489,6 +597,12 @@ impl HudiDataSource {
         // Cache partition schema at construction for use in supports_filters_pushdown
         let partition_schema = match table.get_partition_schema().await {
             Ok(s) => s,
+            Err(e) if schema_required => {
+                return Err(external_error(
+                    "Failed to read the Hudi table partition schema",
+                    e,
+                ));
+            }
             Err(e) => {
                 warn!("Failed to get partition schema, using empty schema: {e}");
                 Schema::empty()
@@ -519,7 +633,6 @@ impl HudiDataSource {
 
         Ok(Self {
             table: Arc::new(table),
-            options,
             schema,
             partition_schema,
             cached_stats,
@@ -536,17 +649,7 @@ impl HudiDataSource {
         })
     }
 
-    /// Returns the table location needed to reconstruct this provider.
-    pub fn base_uri(&self) -> String {
-        self.table.base_url().to_string()
-    }
-
-    /// Returns the caller-supplied options needed to reconstruct this provider.
-    pub fn options(&self) -> &HashMap<String, String> {
-        &self.options
-    }
-
-    /// Resolve file slices through the per-provider cache; see
+    /// Resolve file slices through the per-snapshot cache; see
     /// [`Self::file_slice_cache`] for why reuse is sound.
     ///
     /// The lock covers only the lookup and the insert, so scans with
@@ -1241,7 +1344,7 @@ impl HudiDataSource {
 }
 
 #[async_trait]
-impl TableProvider for HudiDataSource {
+impl TableProvider for TableSnapshot {
     fn schema(&self) -> SchemaRef {
         self.schema.clone()
     }
@@ -1400,6 +1503,58 @@ impl TableProvider for HudiDataSource {
     }
 }
 
+#[async_trait]
+impl TableProvider for HudiDataSource {
+    fn schema(&self) -> SchemaRef {
+        self.snapshot().schema()
+    }
+
+    fn table_type(&self) -> TableType {
+        TableType::Base
+    }
+
+    fn statistics(&self) -> Option<Statistics> {
+        self.snapshot().statistics()
+    }
+
+    async fn scan(
+        &self,
+        state: &dyn Session,
+        projection: Option<&Vec<usize>>,
+        filters: &[Expr],
+        limit: Option<usize>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        self.current_snapshot()
+            .await?
+            .scan(state, projection, filters, limit)
+            .await
+    }
+
+    fn supports_filters_pushdown(
+        &self,
+        filters: &[&Expr],
+    ) -> Result<Vec<TableProviderFilterPushDown>> {
+        self.snapshot().supports_filters_pushdown(filters)
+    }
+
+    /// Writes the input as one commit. `INSERT INTO` appends with
+    /// `Table::append`, which writes new file groups with no index lookup and
+    /// no deduplication, like Hudi's bulk insert; its rows match Spark SQL
+    /// `INSERT INTO`, whose `insert` operation additionally fills small file
+    /// groups.
+    /// `INSERT OVERWRITE` replaces every row of the table. The input carries
+    /// the table's columns, with or without the `_hoodie_*` meta columns,
+    /// whose values the writer assigns.
+    async fn insert_into(
+        &self,
+        _state: &dyn Session,
+        input: Arc<dyn ExecutionPlan>,
+        insert_op: InsertOp,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        sink::insert_into(self, input, insert_op)
+    }
+}
+
 /// `HudiTableFactory` is responsible for creating and configuring Hudi tables.
 ///
 /// This factory handles the initialization of Hudi tables by creating configuration
@@ -1507,14 +1662,16 @@ mod tests {
     use hudi_test::SampleTable::V9LanceTxnsSimple;
     use hudi_test::SampleTable::{V6Nonpartitioned, V6SimplekeygenNonhivestyle};
 
-    use crate::HudiDataSource;
+    use crate::TableSnapshot;
 
     #[tokio::test]
     async fn get_default_input_partitions() {
         let base_url =
             Url::from_file_path(canonicalize(Path::new("tests/data/table_props_valid")).unwrap())
                 .unwrap();
-        let hudi = HudiDataSource::new(base_url.as_str()).await.unwrap();
+        let hudi = TableSnapshot::new_with_options(base_url.as_str(), empty_options())
+            .await
+            .unwrap();
         assert_eq!(hudi.get_input_partitions(), 0);
         assert_eq!(
             hudi.get_file_slice_read_concurrency(),
@@ -1526,7 +1683,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_new_with_options_sets_file_slice_read_concurrency() {
-        let hudi = HudiDataSource::new_with_options(
+        let hudi = TableSnapshot::new_with_options(
             V6Nonpartitioned.path_to_cow().as_str(),
             [(FileSliceReadConcurrency.as_ref(), "2")],
         )
@@ -1539,7 +1696,7 @@ mod tests {
     #[tokio::test]
     async fn test_new_with_options_rejects_invalid_file_slice_read_concurrency() {
         for invalid in ["0", "abc"] {
-            let result = HudiDataSource::new_with_options(
+            let result = TableSnapshot::new_with_options(
                 V6Nonpartitioned.path_to_cow().as_str(),
                 [(FileSliceReadConcurrency.as_ref(), invalid)],
             )
@@ -1554,7 +1711,7 @@ mod tests {
 
     #[test]
     fn test_file_slices_are_parquet_empty_is_false() {
-        assert!(!HudiDataSource::file_slices_are_parquet(&[]).unwrap());
+        assert!(!TableSnapshot::file_slices_are_parquet(&[]).unwrap());
     }
 
     #[test]
@@ -1571,11 +1728,11 @@ mod tests {
         };
         let without_size = FileSlice::new(BaseFile::from_str(name).unwrap(), "city=sf".to_string());
 
-        assert!(HudiDataSource::file_slices_have_sizes(&[]));
-        assert!(HudiDataSource::file_slices_have_sizes(
-            std::slice::from_ref(&sized)
-        ));
-        assert!(!HudiDataSource::file_slices_have_sizes(&[
+        assert!(TableSnapshot::file_slices_have_sizes(&[]));
+        assert!(TableSnapshot::file_slices_have_sizes(std::slice::from_ref(
+            &sized
+        )));
+        assert!(!TableSnapshot::file_slices_have_sizes(&[
             sized,
             without_size
         ]));
@@ -1587,7 +1744,7 @@ mod tests {
         // read-optimized read settles on the parquet source before any slice is
         // read.
         let base_uri = QuickstartTripsTable::MorDeleteOrdInt.path_to_mor_avro();
-        let hudi = HudiDataSource::new_with_options(base_uri.as_str(), empty_options())
+        let hudi = TableSnapshot::new_with_options(base_uri.as_str(), empty_options())
             .await
             .unwrap();
         let read_options = hudi.scan_read_options(Vec::new(), true).unwrap();
@@ -1619,7 +1776,7 @@ mod tests {
     #[tokio::test]
     async fn test_scan_parquet_rejects_a_base_file_without_size() {
         let base_uri = V6Nonpartitioned.path_to_cow();
-        let hudi = HudiDataSource::new_with_options(base_uri.as_str(), empty_options())
+        let hudi = TableSnapshot::new_with_options(base_uri.as_str(), empty_options())
             .await
             .unwrap();
         let read_options = hudi.scan_read_options(Vec::new(), false).unwrap();
@@ -1638,7 +1795,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_new_with_options_rejects_hfile_format_for_regular_scan() {
-        let result = HudiDataSource::new_with_options(
+        let result = TableSnapshot::new_with_options(
             V6Nonpartitioned.path_to_cow().as_str(),
             [
                 (
@@ -1659,7 +1816,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_new_with_options_rejects_invalid_base_file_format_config() {
-        let result = HudiDataSource::new_with_options(
+        let result = TableSnapshot::new_with_options(
             V6Nonpartitioned.path_to_cow().as_str(),
             [
                 (HudiTableConfig::BaseFileFormat.as_ref(), "orc"),
@@ -1697,11 +1854,11 @@ mod tests {
         partition_cols: &[String],
         expr: &Expr,
     ) -> TableProviderFilterPushDown {
-        HudiDataSource::filter_pushdown_support(schema, partition_cols, expr)
+        TableSnapshot::filter_pushdown_support(schema, partition_cols, expr)
     }
 
     async fn scan_hudi_exec_filter_triplets(
-        hudi: &HudiDataSource,
+        hudi: &TableSnapshot,
         filters: &[Expr],
     ) -> Vec<(String, String, Vec<String>)> {
         let ctx = SessionContext::new();
@@ -1918,7 +2075,7 @@ mod tests {
             false,
         ));
 
-        let (partition_exprs, all_exprs) = HudiDataSource::split_scan_pushdown_exprs_for_schema(
+        let (partition_exprs, all_exprs) = TableSnapshot::split_scan_pushdown_exprs_for_schema(
             &schema,
             &partition_cols,
             &[partition_eq.and(non_partition_eq), partition_in],
@@ -1954,7 +2111,7 @@ mod tests {
             .unwrap()
             .with_projection(["txn_id", "amount"]);
 
-        let actual = HudiDataSource::read_options_for_hudi_exec(&hudi_configs, &read_options);
+        let actual = TableSnapshot::read_options_for_hudi_exec(&hudi_configs, &read_options);
 
         assert_eq!(actual.filters.len(), 1);
         assert_eq!(actual.filters[0].field, "amount");
@@ -1969,9 +2126,12 @@ mod tests {
     async fn test_scan_reuses_cached_file_slices_per_filter_set() {
         use datafusion::physical_plan::displayable;
 
-        let hudi = HudiDataSource::new(V6SimplekeygenNonhivestyle.url_to_mor_parquet().as_str())
-            .await
-            .unwrap();
+        let hudi = TableSnapshot::new_with_options(
+            V6SimplekeygenNonhivestyle.url_to_mor_parquet().as_str(),
+            empty_options(),
+        )
+        .await
+        .unwrap();
         let ctx = SessionContext::new();
         let state = ctx.state();
 
@@ -2021,11 +2181,55 @@ mod tests {
         );
     }
 
+    /// A table that does not populate meta fields declares no meta fields, so an
+    /// unprojected scan of its base-only slices yields the declared schema on
+    /// both scan paths, although its base files carry the meta fields.
+    #[tokio::test]
+    async fn test_unprojected_scan_of_a_table_without_meta_fields_yields_the_declared_schema() {
+        use datafusion::physical_plan::collect;
+        use hudi_test::SampleTable::V6SimplekeygenHivestyleNoMetafields;
+
+        let table = V6SimplekeygenHivestyleNoMetafields;
+        for (url, through_hudi_exec) in [
+            (table.url_to_mor_parquet(), true),
+            (table.url_to_cow(), false),
+        ] {
+            let hudi = HudiDataSource::new(url.as_str()).await.unwrap();
+            let slices = hudi.snapshot().get_file_slices_cached(&[]).await.unwrap();
+            assert!(slices.iter().all(|s| !s.has_log_file()), "{url}");
+
+            let declared = hudi.schema();
+            let ctx = SessionContext::new();
+            let plan = hudi.scan(&ctx.state(), None, &[], None).await.unwrap();
+            assert_eq!(
+                plan.downcast_ref::<HudiScanExec>().is_some(),
+                through_hudi_exec,
+                "{url}"
+            );
+            let batches = collect(plan, ctx.task_ctx()).await.unwrap();
+            for batch in &batches {
+                assert_eq!(batch.schema().fields(), declared.fields(), "{url}");
+            }
+            let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+            assert_eq!(rows, 4, "{url}");
+            assert!(
+                !declared
+                    .fields()
+                    .iter()
+                    .any(|f| f.name().starts_with("_hoodie_")),
+                "{url}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn test_file_slice_cache_drops_oldest_entry_at_capacity() {
-        let hudi = HudiDataSource::new(V6SimplekeygenNonhivestyle.url_to_mor_parquet().as_str())
-            .await
-            .unwrap();
+        let hudi = TableSnapshot::new_with_options(
+            V6SimplekeygenNonhivestyle.url_to_mor_parquet().as_str(),
+            empty_options(),
+        )
+        .await
+        .unwrap();
         let id_gt = |i: usize| vec![("id".to_string(), ">".to_string(), i.to_string())];
 
         hudi.get_file_slices_cached(&[]).await.unwrap();
@@ -2049,9 +2253,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_scan_hudi_keeps_inexact_non_partition_filters() {
-        let hudi = HudiDataSource::new(V6SimplekeygenNonhivestyle.url_to_mor_parquet().as_str())
-            .await
-            .unwrap();
+        let hudi = TableSnapshot::new_with_options(
+            V6SimplekeygenNonhivestyle.url_to_mor_parquet().as_str(),
+            empty_options(),
+        )
+        .await
+        .unwrap();
         let read_options = hudi
             .scan_read_options(
                 vec![("id".to_string(), ">".to_string(), "1".to_string())],
@@ -2096,7 +2303,7 @@ mod tests {
         use datafusion::physical_plan::displayable;
 
         async fn planned_concurrency(options: Vec<(&str, &str)>) -> String {
-            let hudi = HudiDataSource::new_with_options(
+            let hudi = TableSnapshot::new_with_options(
                 V6SimplekeygenNonhivestyle.url_to_mor_parquet().as_str(),
                 options,
             )
@@ -2203,9 +2410,12 @@ mod tests {
         use hudi_test::SampleTable::V9TxnsSimpleMeta;
 
         let ctx = SessionContext::new();
-        let hudi = HudiDataSource::new(V9TxnsSimpleMeta.url_to_cow().as_str())
-            .await
-            .unwrap();
+        let hudi = TableSnapshot::new_with_options(
+            V9TxnsSimpleMeta.url_to_cow().as_str(),
+            empty_options(),
+        )
+        .await
+        .unwrap();
         let schema = hudi.schema();
         ctx.register_table("t", Arc::new(hudi)).unwrap();
 
@@ -2288,7 +2498,9 @@ mod tests {
         use hudi_test::SampleTable::V9TxnsSimpleMeta;
 
         let url = V9TxnsSimpleMeta.url_to_cow();
-        let hudi = HudiDataSource::new(url.as_str()).await.unwrap();
+        let hudi = TableSnapshot::new_with_options(url.as_str(), empty_options())
+            .await
+            .unwrap();
         let schema = hudi.schema();
         let txn_ts = schema.index_of("txn_ts").unwrap();
         let txn_id = schema.index_of("txn_id").unwrap();
@@ -2333,7 +2545,9 @@ mod tests {
         );
 
         let unseeded = session_without_statistics();
-        let provider = HudiDataSource::new(url.as_str()).await.unwrap();
+        let provider = TableSnapshot::new_with_options(url.as_str(), empty_options())
+            .await
+            .unwrap();
         unseeded.register_table("t", Arc::new(provider)).unwrap();
         for sql in [
             "SELECT count(*) FROM t",
@@ -2430,7 +2644,9 @@ mod tests {
         )
         .await;
         let ctx = SessionContext::new();
-        let hudi = HudiDataSource::new(base_uri).await.unwrap();
+        let hudi = TableSnapshot::new_with_options(base_uri, empty_options())
+            .await
+            .unwrap();
         let note = hudi.schema().index_of("note").unwrap();
         ctx.register_table("t", Arc::new(hudi)).unwrap();
         let statistics = scan_statistics(&scan_plan(&ctx, None).await);
@@ -2442,7 +2658,9 @@ mod tests {
         assert_ne!(max, ScalarValue::Utf8(Some(notes[2].clone())), "truncated");
 
         let unfiltered = session_without_statistics();
-        let provider = HudiDataSource::new(base_uri).await.unwrap();
+        let provider = TableSnapshot::new_with_options(base_uri, empty_options())
+            .await
+            .unwrap();
         unfiltered.register_table("t", Arc::new(provider)).unwrap();
         for predicate in [
             format!("note = '{}'", notes[2]),
@@ -2484,7 +2702,11 @@ mod tests {
         let base_uri = dir.path().to_str().unwrap();
         create_city_table(base_uri, &[("a", "sf", "x"), ("b", "ny", "y")]).await;
         let ctx = SessionContext::new();
-        let hudi = Arc::new(HudiDataSource::new(base_uri).await.unwrap());
+        let hudi = Arc::new(
+            TableSnapshot::new_with_options(base_uri, empty_options())
+                .await
+                .unwrap(),
+        );
         ctx.register_table("t", hudi.clone()).unwrap();
         assert!(!has_no_bounds(&scan_statistics(
             &scan_plan(&ctx, None).await
@@ -2505,7 +2727,11 @@ mod tests {
         let base_uri = dir.path().to_str().unwrap();
         create_city_table(base_uri, &[("a", "sf", "x"), ("b", "ny", "y")]).await;
         let ctx = SessionContext::new();
-        let hudi = Arc::new(HudiDataSource::new(base_uri).await.unwrap());
+        let hudi = Arc::new(
+            TableSnapshot::new_with_options(base_uri, empty_options())
+                .await
+                .unwrap(),
+        );
         ctx.register_table("t", hudi.clone()).unwrap();
 
         let originals = break_column_stats(base_uri);
@@ -2543,7 +2769,11 @@ mod tests {
         let base_uri = dir.path().to_str().unwrap();
         create_city_table(base_uri, &[("a", "sf", "x")]).await;
         let ctx = SessionContext::new();
-        let hudi = Arc::new(HudiDataSource::new(base_uri).await.unwrap());
+        let hudi = Arc::new(
+            TableSnapshot::new_with_options(base_uri, empty_options())
+                .await
+                .unwrap(),
+        );
         // Listed before the metadata table moves, as by an earlier query.
         let slices = hudi.get_file_slices_cached(&[]).await.unwrap();
         ctx.register_table("t", hudi.clone()).unwrap();
@@ -2597,7 +2827,7 @@ mod tests {
         )
         .await;
         for input_partitions in ["1", "2"] {
-            let hudi = HudiDataSource::new_with_options(
+            let hudi = TableSnapshot::new_with_options(
                 base_uri,
                 [(InputPartitions.as_ref(), input_partitions)],
             )
@@ -2658,7 +2888,7 @@ mod tests {
         use hudi_test::SampleTable::V9TxnsSimpleMeta;
 
         let url = V9TxnsSimpleMeta.url_to_cow();
-        let mut slices = HudiDataSource::new(url.as_str())
+        let mut slices = TableSnapshot::new_with_options(url.as_str(), empty_options())
             .await
             .unwrap()
             .get_file_slices_cached(&[])
@@ -2676,7 +2906,7 @@ mod tests {
         );
         // One slice per group, so the log-only slice is a group of its own.
         let input_partitions = slices.len().to_string();
-        let hudi = HudiDataSource::new_with_options(
+        let hudi = TableSnapshot::new_with_options(
             url.as_str(),
             [(InputPartitions.as_ref(), input_partitions.as_str())],
         )
@@ -2702,7 +2932,7 @@ mod tests {
     #[tokio::test]
     async fn test_scan_parquet_statistics_of_a_column_added_after_the_base_files() {
         let url = QuickstartTripsTable::MorEvoAddCol.url_to_mor_avro();
-        let hudi = HudiDataSource::new_with_options(
+        let hudi = TableSnapshot::new_with_options(
             url.as_str(),
             [(UseReadOptimizedMode.as_ref(), "true")],
         )
@@ -2740,7 +2970,9 @@ mod tests {
 
     /// The scan's statistics for `SELECT *` over the COW table at `url`.
     async fn cow_scan_statistics(ctx: &SessionContext, url: &Url) -> Arc<Statistics> {
-        let hudi = HudiDataSource::new(url.as_str()).await.unwrap();
+        let hudi = TableSnapshot::new_with_options(url.as_str(), empty_options())
+            .await
+            .unwrap();
         ctx.register_table("t", Arc::new(hudi)).unwrap();
         let plan = ctx
             .sql("SELECT * FROM t")
@@ -2782,7 +3014,9 @@ mod tests {
             .await
             .unwrap();
 
-        let hudi = HudiDataSource::new(base_uri).await.unwrap();
+        let hudi = TableSnapshot::new_with_options(base_uri, empty_options())
+            .await
+            .unwrap();
         assert!(hudi.table.is_metadata_table_enabled());
         assert!(!hudi.table.base_file_column_stats_configured().unwrap());
         let estimate = hudi.cached_stats.as_ref().unwrap();
@@ -2863,9 +3097,12 @@ mod tests {
     #[tokio::test]
     async fn test_scan_parquet_reads_footers_through_the_session_metadata_cache() {
         let ctx = SessionContext::new();
-        let hudi = HudiDataSource::new(V6Nonpartitioned.url_to_cow().as_str())
-            .await
-            .unwrap();
+        let hudi = TableSnapshot::new_with_options(
+            V6Nonpartitioned.url_to_cow().as_str(),
+            empty_options(),
+        )
+        .await
+        .unwrap();
         let base_files = hudi.get_file_slices_cached(&[]).await.unwrap().len();
         ctx.register_table("t", Arc::new(hudi)).unwrap();
         let metadata_cache = ctx.runtime_env().cache_manager.get_file_metadata_cache();
@@ -2911,9 +3148,12 @@ mod tests {
         let mut config = SessionConfig::new();
         config.options_mut().execution.parquet.enable_page_index = true;
         let ctx = SessionContext::new_with_config(config);
-        let hudi = HudiDataSource::new(V6Nonpartitioned.url_to_cow().as_str())
-            .await
-            .unwrap();
+        let hudi = TableSnapshot::new_with_options(
+            V6Nonpartitioned.url_to_cow().as_str(),
+            empty_options(),
+        )
+        .await
+        .unwrap();
         let base_url = hudi.table.base_url();
         let store_url = ObjectStoreUrl::parse(get_scheme_authority(&base_url)).unwrap();
         let slices = hudi.get_file_slices_cached(&[]).await.unwrap();
@@ -2971,9 +3211,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_scan_mor_snapshot_keeps_partition_and_non_partition_filters_for_hudi_exec() {
-        let hudi = HudiDataSource::new(V6SimplekeygenNonhivestyle.url_to_mor_parquet().as_str())
-            .await
-            .unwrap();
+        let hudi = TableSnapshot::new_with_options(
+            V6SimplekeygenNonhivestyle.url_to_mor_parquet().as_str(),
+            empty_options(),
+        )
+        .await
+        .unwrap();
         let partition_filter = col_lit("byteField", Operator::Eq, ScalarValue::Int32(Some(10)));
         let non_partition_filter = col_lit("id", Operator::Gt, ScalarValue::Int32(Some(1)));
 
@@ -2987,9 +3230,12 @@ mod tests {
     #[cfg(feature = "lance")]
     #[tokio::test]
     async fn test_scan_lance_keeps_partition_and_non_partition_filters_for_hudi_exec() {
-        let hudi = HudiDataSource::new(V9LanceTxnsSimple.url_to_cow().as_str())
-            .await
-            .unwrap();
+        let hudi = TableSnapshot::new_with_options(
+            V9LanceTxnsSimple.url_to_cow().as_str(),
+            empty_options(),
+        )
+        .await
+        .unwrap();
         let partition_filter = col_lit(
             "region",
             Operator::Eq,
@@ -3191,7 +3437,7 @@ mod tests {
     async fn merge_on_read_scan_with_reader_v1_reads_under_either_view_setting() {
         use hudi_test::SampleTable::V6SimplekeygenNonhivestyle;
         for view in ["true", "false"] {
-            let ds = HudiDataSource::new_with_options(
+            let ds = TableSnapshot::new_with_options(
                 &V6SimplekeygenNonhivestyle.path_to_mor_parquet(),
                 [
                     ("hoodie.read.file.group.reader.version", "1"),

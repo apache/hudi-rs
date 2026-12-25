@@ -28,6 +28,7 @@ use crate::config::table::{HudiTableConfig, TableTypeValue, TimelineTimezoneValu
 use crate::error::CoreError;
 use crate::metadata::HUDI_METADATA_DIR;
 use crate::storage::Storage;
+use crate::storage::util::absolute_base_uri;
 use crate::table::Table;
 use crate::write::metadata::bootstrap_metadata_table;
 
@@ -93,10 +94,11 @@ pub struct TableCreateBuilder {
 
 impl TableCreateBuilder {
     /// Starts a builder for a table at `base_uri`; same as
-    /// [`Table::create`](crate::table::Table::create).
+    /// [`Table::create`](crate::table::Table::create). A relative local path is resolved
+    /// against the current directory here, once.
     pub fn new(base_uri: impl Into<String>) -> Self {
         Self {
-            base_uri: base_uri.into(),
+            base_uri: absolute_base_uri(&base_uri.into()),
             table_name: None,
             table_type: TableTypeValue::CopyOnWrite,
             table_version: 9,
@@ -282,8 +284,10 @@ impl TableCreateBuilder {
     ///
     /// Fails, among other cases, when a table already exists at the base URI, the table name is
     /// missing or empty, [`Self::with_option`] set a key that a dedicated builder method owns,
-    /// the version settings are unsupported, or an index is enabled without what it depends on
-    /// (the record index and `column_stats` need the metadata table, `partition_stats` needs
+    /// the version settings are unsupported, an option sets `hoodie.write.concurrency.mode` or
+    /// `hoodie.write.lock.provider` to a value writes refuse (only a single writer with the
+    /// in-process lock is supported), or an index is enabled without what it depends on (the
+    /// record index and `column_stats` need the metadata table, `partition_stats` needs
     /// `column_stats`).
     pub async fn create(mut self) -> Result<Table> {
         // The builder derives the metadata table layout, key generator and
@@ -298,6 +302,9 @@ impl TableCreateBuilder {
                 "'{key}' is set by a dedicated table builder method and cannot be passed to with_option"
             )));
         }
+        // Every option is stored as a table property, and writes refuse these
+        // settings, so a table created with them could never be written.
+        crate::write::lock::ensure_supported_concurrency_options(&self.options)?;
         let table_name = self.table_name.ok_or_else(|| {
             CoreError::Write("Table name is required to create a Hudi table".to_string())
         })?;
@@ -320,6 +327,15 @@ impl TableCreateBuilder {
         if self.partition_stats_enabled && !self.column_stats_enabled {
             return Err(CoreError::Write(
                 "partition_stats requires column_stats; set column_stats_enabled to true or partition_stats_enabled to false"
+                    .to_string(),
+            ));
+        }
+        // Without populated meta fields the merge strategy resolves to
+        // append-only, so ordering fields would never be compared; they are not
+        // stored either, so accepting them would drop them silently.
+        if !self.populates_meta_fields && !self.ordering_fields.is_empty() {
+            return Err(CoreError::Unsupported(
+                "ordering fields require populated meta fields; remove the ordering fields or set populates_meta_fields to true"
                     .to_string(),
             ));
         }
@@ -435,7 +451,6 @@ impl TableCreateBuilder {
             .transpose()?
             .unwrap_or(TimelineTimezoneValue::Local)
             .java_name();
-        crate::write::set_commit_timezone(timeline_timezone);
         // A write option, not a table property: it is used for the bootstrap
         // HFiles and handed to the returned handle, never persisted.
         let metadata_hfile_compression = self
@@ -670,6 +685,7 @@ impl TableCreateBuilder {
                     self.column_stats_enabled,
                     partition_stats_enabled,
                     metadata_hfile_codec,
+                    timeline_timezone,
                 )
                 .await?;
             }
@@ -742,6 +758,7 @@ mod tests {
 mod lifecycle_tests {
     use crate::config::table::TableTypeValue;
     use crate::table::Table;
+    use hudi_test::util::EnvVarGuard;
 
     /// Default create: COW tv9, partitioned, event-time ordering, MDT with
     /// files/RLI/col-stats/partition-stats. Exercises the full property and
@@ -812,7 +829,10 @@ mod lifecycle_tests {
     #[serial_test::serial(env_vars)]
     async fn test_create_resolves_storage_env_vars() {
         const KEY: &str = "AWS_ALLOW_HTTP";
-        let saved = std::env::var(KEY).ok();
+        // Credentials from the shell must not decide the outcome: half a key
+        // pair fails storage creation before it reads the option under test.
+        let _env = EnvVarGuard::unset_prefixed("AWS_");
+        let _key = EnvVarGuard::save([KEY]);
         unsafe { std::env::set_var(KEY, "not-a-bool") };
 
         let result = Table::create("s3://bucket/trips")
@@ -821,12 +841,6 @@ mod lifecycle_tests {
             .create()
             .await;
 
-        unsafe {
-            match &saved {
-                Some(v) => std::env::set_var(KEY, v),
-                None => std::env::remove_var(KEY),
-            }
-        }
         let Err(err) = result else {
             panic!("create must fail on the invalid env option");
         };

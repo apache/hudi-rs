@@ -22,12 +22,10 @@ use crate::config::table::HudiTableConfig;
 use crate::record::{
     extract_commit_time_ordering_values, extract_event_time_ordering_values, extract_record_keys,
 };
-use arrow_array::{
-    Array, Int8Array, Int16Array, Int32Array, Int64Array, RecordBatch, UInt8Array, UInt16Array,
-    UInt32Array, UInt64Array,
-};
+use arrow_array::cast::AsArray;
+use arrow_array::types::Int32Type;
+use arrow_array::{Array, RecordBatch};
 use arrow_row::{OwnedRow, Row, RowConverter};
-use arrow_schema::DataType;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -35,11 +33,23 @@ use std::sync::Arc;
 pub struct MaxOrderingInfo {
     event_time_ordering: OwnedRow,
     commit_time_ordering: OwnedRow,
+    /// Whether the orderings above are of a record without an ordering value.
     is_event_time_zero: bool,
+    /// Commit time of the latest record without an ordering value. A delete
+    /// without one applies to every earlier version and replaces every earlier
+    /// delete, so the orderings above leave out the records before it.
+    natural_order_commit_time: Option<OwnedRow>,
 }
 
 impl MaxOrderingInfo {
     pub fn is_greater_than(&self, event_time: Row, commit_time: Row) -> bool {
+        if self
+            .natural_order_commit_time
+            .as_ref()
+            .is_some_and(|natural| natural.row() > commit_time)
+        {
+            return true;
+        }
         if self.is_event_time_zero {
             self.commit_time_ordering.row() > commit_time
         } else {
@@ -50,6 +60,11 @@ impl MaxOrderingInfo {
     }
 }
 
+/// Collects the max orderings of each key in `batch`.
+///
+/// Records are taken in commit order, so batches passed one after another must
+/// be in that order too. Without an ordering field configured, only commit time
+/// orders the records.
 pub fn process_batch_for_max_orderings(
     batch: &RecordBatch,
     max_ordering: &mut HashMap<OwnedRow, MaxOrderingInfo>,
@@ -62,40 +77,49 @@ pub fn process_batch_for_max_orderings(
         return Ok(());
     }
 
-    let ordering_fields: Vec<String> = hudi_configs.get(HudiTableConfig::OrderingFields)?.into();
-    let ordering_field = ordering_fields.first().ok_or_else(|| {
-        crate::error::CoreError::Config(crate::config::error::ConfigError::NotFound(
-            HudiTableConfig::OrderingFields.as_ref().to_string(),
-        ))
-    })?;
+    let ordering_fields: Vec<String> = hudi_configs
+        .try_get(HudiTableConfig::OrderingFields)?
+        .map(Into::into)
+        .unwrap_or_default();
 
     let keys = extract_record_keys(key_converter, batch)?;
-    let event_times =
-        extract_event_time_ordering_values(event_time_converter, batch, ordering_field)?;
+    let event_times = ordering_fields
+        .first()
+        .map(|field| extract_event_time_ordering_values(event_time_converter, batch, field))
+        .transpose()?;
     let commit_times = extract_commit_time_ordering_values(commit_time_converter, batch)?;
-    for i in 0..batch.num_rows() {
+    let mut commit_order: Vec<usize> = (0..batch.num_rows()).collect();
+    commit_order.sort_by_key(|&i| commit_times.row(i));
+    for i in commit_order {
         let key = keys.row(i).owned();
-        let event_time = event_times.row(i).owned();
         let commit_time = commit_times.row(i).owned();
-        let is_event_time_zero = is_event_time_zero(event_time.row(), event_time_converter)?;
+        let (event_time, is_event_time_zero) = match &event_times {
+            Some(rows) => (
+                rows.row(i).owned(),
+                is_event_time_zero(rows.row(i), event_time_converter)?,
+            ),
+            None => (commit_time.clone(), true),
+        };
+        let natural_order_commit_time = is_event_time_zero.then(|| commit_time.clone());
 
         match max_ordering.get_mut(&key) {
-            Some(info) => {
-                if event_time > info.event_time_ordering {
+            Some(info) if !is_event_time_zero => {
+                if info.is_event_time_zero || event_time > info.event_time_ordering {
                     info.event_time_ordering = event_time;
-                    info.is_event_time_zero = is_event_time_zero;
-                }
-                if commit_time > info.commit_time_ordering {
+                    info.commit_time_ordering = commit_time;
+                    info.is_event_time_zero = false;
+                } else if event_time == info.event_time_ordering {
                     info.commit_time_ordering = commit_time;
                 }
             }
-            None => {
+            _ => {
                 max_ordering.insert(
                     key,
                     MaxOrderingInfo {
                         event_time_ordering: event_time,
                         commit_time_ordering: commit_time,
                         is_event_time_zero,
+                        natural_order_commit_time,
                     },
                 );
             }
@@ -105,6 +129,8 @@ pub fn process_batch_for_max_orderings(
     Ok(())
 }
 
+/// Whether an ordering value means "no ordering value": null, or an `Int32` 0,
+/// which is Hudi's default. A 0 of any other type is a real ordering value.
 pub fn is_event_time_zero(
     event_time_row: Row,
     event_time_converter: &RowConverter,
@@ -116,76 +142,10 @@ pub fn is_event_time_zero(
         "Expected exactly one row for event time conversion"
     );
     let event_time = &event_times[0];
-
-    let is_zero = match event_time.data_type() {
-        DataType::Int8 => {
-            event_time
-                .as_any()
-                .downcast_ref::<Int8Array>()
-                .unwrap()
-                .value(0)
-                == 0
-        }
-        DataType::Int16 => {
-            event_time
-                .as_any()
-                .downcast_ref::<Int16Array>()
-                .unwrap()
-                .value(0)
-                == 0
-        }
-        DataType::Int32 => {
-            event_time
-                .as_any()
-                .downcast_ref::<Int32Array>()
-                .unwrap()
-                .value(0)
-                == 0
-        }
-        DataType::Int64 => {
-            event_time
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .unwrap()
-                .value(0)
-                == 0
-        }
-        DataType::UInt8 => {
-            event_time
-                .as_any()
-                .downcast_ref::<UInt8Array>()
-                .unwrap()
-                .value(0)
-                == 0
-        }
-        DataType::UInt16 => {
-            event_time
-                .as_any()
-                .downcast_ref::<UInt16Array>()
-                .unwrap()
-                .value(0)
-                == 0
-        }
-        DataType::UInt32 => {
-            event_time
-                .as_any()
-                .downcast_ref::<UInt32Array>()
-                .unwrap()
-                .value(0)
-                == 0
-        }
-        DataType::UInt64 => {
-            event_time
-                .as_any()
-                .downcast_ref::<UInt64Array>()
-                .unwrap()
-                .value(0)
-                == 0
-        }
-        _ => false, // not an integer type
-    };
-
-    Ok(is_zero)
+    Ok(event_time.is_null(0)
+        || event_time
+            .as_primitive_opt::<Int32Type>()
+            .is_some_and(|ints| ints.value(0) == 0))
 }
 
 #[cfg(test)]
@@ -371,6 +331,7 @@ mod tests {
             event_time_ordering: event_times.row(1).owned(), // 200
             commit_time_ordering: commit_times.row(1).owned(), // "20240102000000"
             is_event_time_zero: false,
+            natural_order_commit_time: None,
         };
 
         // Test: the info's event time is larger
@@ -405,6 +366,7 @@ mod tests {
             event_time_ordering: event_times.row(0).owned(), // 0
             commit_time_ordering: commit_times.row(1).owned(), // "20240102000000"
             is_event_time_zero: true,
+            natural_order_commit_time: None,
         };
 
         // When event time is zero, only commit time matters
@@ -569,46 +531,123 @@ mod tests {
     }
 
     #[test]
-    fn test_process_batch_for_max_orderings_missing_config() {
-        let batch = create_test_delete_batch();
-        let schema = batch.schema();
-        let (key_converter, event_time_converter, commit_time_converter) =
-            create_test_converters(schema);
-
-        // Create configs without OrderingFields
-        let hudi_configs = Arc::new(HudiConfigs::empty());
-
-        let mut max_ordering = HashMap::new();
-
-        let result = process_batch_for_max_orderings(
-            &batch,
-            &mut max_ordering,
-            &key_converter,
-            &event_time_converter,
-            &commit_time_converter,
-            hudi_configs,
-        );
-
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_process_batch_for_max_orderings_empty_ordering_config() {
+    fn test_process_batch_for_max_orderings_without_ordering_field_uses_commit_time() {
         let batch = create_test_delete_batch();
         let (key_converter, event_time_converter, commit_time_converter) =
             create_test_converters(batch.schema());
-        let hudi_configs = Arc::new(HudiConfigs::new([(HudiTableConfig::OrderingFields, "")]));
 
-        let result = process_batch_for_max_orderings(
-            &batch,
-            &mut HashMap::new(),
-            &key_converter,
-            &event_time_converter,
-            &commit_time_converter,
-            hudi_configs,
-        );
+        for hudi_configs in [
+            HudiConfigs::empty(),
+            HudiConfigs::new([(HudiTableConfig::OrderingFields, "")]),
+        ] {
+            let mut max_ordering = HashMap::new();
+            process_batch_for_max_orderings(
+                &batch,
+                &mut max_ordering,
+                &key_converter,
+                &event_time_converter,
+                &commit_time_converter,
+                Arc::new(hudi_configs),
+            )
+            .unwrap();
 
-        assert!(result.is_err());
+            let event_times = event_time_converter
+                .convert_columns(&[batch.column(3).clone()])
+                .unwrap();
+            let commit_times = commit_time_converter
+                .convert_columns(&[Arc::new(StringArray::from(vec!["0", "9"]))])
+                .unwrap();
+            assert_eq!(max_ordering.len(), 3);
+            for info in max_ordering.values() {
+                assert!(info.is_greater_than(event_times.row(0), commit_times.row(0)));
+                assert!(!info.is_greater_than(event_times.row(0), commit_times.row(1)));
+            }
+        }
+    }
+
+    /// A delete without an ordering value applies to every earlier version and
+    /// replaces every earlier delete, whichever of them is read first.
+    #[test]
+    fn test_process_batch_for_max_orderings_mixes_deletes_with_and_without_ordering() {
+        let schema = create_test_delete_schema_with_event_time_type(DataType::Int64);
+        let (key_converter, event_time_converter, commit_time_converter) =
+            create_test_converters(schema.clone());
+
+        // Deletes, as (commit, ordering), then versions with whether they go.
+        let cases = [
+            (
+                vec![("2", Some(10)), ("4", None)],
+                vec![("3", 20, true), ("5", 20, false), ("5", 5, false)],
+            ),
+            (
+                vec![("2", Some(10)), ("4", None), ("6", Some(3))],
+                vec![("3", 20, true), ("5", 5, false), ("5", 2, true)],
+            ),
+            (
+                vec![("2", None), ("4", Some(10))],
+                vec![("1", 20, true), ("3", 20, false), ("3", 5, true)],
+            ),
+            // The commit time stays with the ordering value it came with.
+            (
+                vec![("2", Some(10)), ("4", Some(3))],
+                vec![("1", 10, true), ("3", 10, false), ("3", 2, true)],
+            ),
+            (
+                vec![("2", Some(10)), ("4", Some(10))],
+                vec![("3", 10, true), ("5", 10, false)],
+            ),
+            // A bigint 0 is a real ordering value.
+            (
+                vec![("2", Some(10)), ("4", Some(0))],
+                vec![("1", 100, false), ("1", 5, true)],
+            ),
+            (vec![("4", Some(0))], vec![("1", 100, false)]),
+        ];
+        for (deletes, versions) in cases {
+            for reversed in [false, true] {
+                let mut deletes = deletes.clone();
+                if reversed {
+                    deletes.reverse();
+                }
+                let (commits, orderings): (Vec<&str>, Vec<Option<i64>>) =
+                    deletes.iter().copied().unzip();
+                let batch = RecordBatch::try_new(
+                    schema.clone(),
+                    vec![
+                        Arc::new(StringArray::from(commits)),
+                        Arc::new(StringArray::from(vec!["key1"; deletes.len()])),
+                        Arc::new(StringArray::from(vec!["part1"; deletes.len()])),
+                        Arc::new(Int64Array::from(orderings)),
+                    ],
+                )
+                .unwrap();
+                let mut max_ordering = HashMap::new();
+                process_batch_for_max_orderings(
+                    &batch,
+                    &mut max_ordering,
+                    &key_converter,
+                    &event_time_converter,
+                    &commit_time_converter,
+                    create_test_hudi_configs(),
+                )
+                .unwrap();
+                let info = max_ordering.values().next().unwrap();
+
+                for &(commit, ordering, deleted) in &versions {
+                    let event_time = event_time_converter
+                        .convert_columns(&[Arc::new(Int64Array::from(vec![ordering]))])
+                        .unwrap();
+                    let commit_time = commit_time_converter
+                        .convert_columns(&[Arc::new(StringArray::from(vec![commit]))])
+                        .unwrap();
+                    assert_eq!(
+                        info.is_greater_than(event_time.row(0), commit_time.row(0)),
+                        deleted,
+                        "deletes {deletes:?}, version {ordering} at commit {commit}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -635,7 +674,7 @@ mod tests {
 
             let result = is_event_time_zero(event_times.row(0), &event_time_converter);
             assert!(result.is_ok());
-            assert!(result.unwrap());
+            assert_eq!(result.unwrap(), t == DataType::Int32, "{t}");
 
             // Test non-zero value
             let non_zero_batch =
@@ -692,6 +731,7 @@ mod tests {
             event_time_ordering: event_times.row(0).owned(),
             commit_time_ordering: commit_times.row(0).owned(),
             is_event_time_zero: false,
+            natural_order_commit_time: None,
         };
 
         let cloned = original.clone();
