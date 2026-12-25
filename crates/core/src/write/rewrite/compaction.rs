@@ -144,6 +144,7 @@ pub(crate) async fn compact_table(table: &mut Table) -> Result<CompactionResult>
         )));
     }
     ensure_mor_merge_supported(table)?;
+    ensure_merging_reader_version(table, "compaction")?;
     // Two compactions of one table would each read the other's pending
     // instant as crashed and roll it back.
     let _running = CompactionInProgress::acquire(table_base_path(table))?;
