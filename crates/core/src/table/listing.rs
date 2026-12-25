@@ -28,12 +28,14 @@ use crate::file_group::builder::assemble_file_groups;
 use crate::file_group::log_file::LogFile;
 use crate::metadata::LAKE_FORMAT_METADATA_DIRS;
 use crate::statistics::estimator::FileStatsEstimator;
+use crate::storage::Storage;
 use crate::storage::file_metadata::FileMetadata;
-use crate::storage::{Storage, get_leaf_dirs};
+use crate::storage::util::join_path_segments;
 use crate::table::partition::{
     EMPTY_PARTITION_PATH, PARTITION_METAFIELD_PREFIX, PartitionPruner, is_table_partitioned,
 };
 use crate::timeline::completion_time::CompletionTimeView;
+use async_recursion::async_recursion;
 use dashmap::DashMap;
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt, stream};
@@ -183,13 +185,12 @@ impl FileLister {
             .collect();
 
         let parallelism = self.hudi_configs.get_or_default(ListingParallelism).into();
-        let leaf_dirs = crate::util::concurrency::bounded_in_order(
-            &top_level_dirs,
-            parallelism,
-            |dir| async move { Ok(get_leaf_dirs(&self.storage, Some(dir)).await?) },
-        )
-        .await?;
-        let partition_paths: Vec<String> = leaf_dirs.into_iter().flatten().collect();
+        let partition_paths =
+            crate::util::concurrency::bounded_in_order(&top_level_dirs, parallelism, |dir| {
+                self.partitions_from(dir.clone(), false)
+            })
+            .await?;
+        let partition_paths: Vec<String> = partition_paths.into_iter().flatten().collect();
 
         if partition_paths.is_empty() || self.partition_pruner.is_empty() {
             return Ok(partition_paths);
@@ -199,6 +200,31 @@ impl FileLister {
             .into_iter()
             .filter(|path_str| self.partition_pruner.should_include(path_str))
             .collect())
+    }
+
+    /// `dir` if it is a partition, and the partitions below it. A directory is
+    /// one if it holds a partition metadata file, or if it has no
+    /// subdirectories and is not inside a partition.
+    ///
+    /// Java requires that file, and does not look below a partition
+    /// (`FileSystemBackedTableMetadata`), so it misses `2024/01` if `2024` is a
+    /// partition too.
+    #[async_recursion]
+    async fn partitions_from(&self, dir: String, inside_partition: bool) -> Result<Vec<String>> {
+        let (child_dirs, files) = self.storage.list_dir_and_file_names(&dir).await?;
+        let has_metadata_file = files
+            .iter()
+            .any(|file| file.starts_with(PARTITION_METAFIELD_PREFIX));
+        let mut partitions = Vec::new();
+        if has_metadata_file || (child_dirs.is_empty() && !inside_partition) {
+            partitions.push(dir.clone());
+        }
+        for child in child_dirs {
+            let child = join_path_segments(&dir, &child);
+            let inside_partition = inside_partition || has_metadata_file;
+            partitions.extend(self.partitions_from(child, inside_partition).await?);
+        }
+        Ok(partitions)
     }
 
     fn relevant_partition_paths_from_objects(
@@ -448,6 +474,41 @@ mod test {
                 "byteField=30/shortField=100"
             ])
         )
+    }
+
+    /// A partition is found by its metadata file when it has subdirectories,
+    /// with one listing per directory as without the file. A subdirectory is
+    /// itself a partition only with that file.
+    #[tokio::test]
+    async fn partitions_with_subdirectories_are_listed() {
+        use crate::storage::counting::CountingObjectStore;
+
+        let temp_dir = tempdir().unwrap();
+        for file in [
+            "2024/.hoodie_partition_metadata",
+            "2024/_temporary/0/part.parquet",
+            "2024/01/.hoodie_partition_metadata.parquet",
+            "2025/01/.hoodie_partition_metadata",
+            "2026/01/file-without-a-marker-beside-it",
+        ] {
+            let file = temp_dir.path().join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, []).unwrap();
+        }
+        let base_url = Url::from_directory_path(temp_dir.path()).unwrap();
+        let configs = Arc::new(HudiConfigs::new([
+            (BasePath.as_ref(), base_url.as_str()),
+            (PartitionFields.as_ref(), "partition"),
+        ]));
+        let mut storage = Storage::new(Arc::new(HashMap::new()), configs.clone()).unwrap();
+        let (store, counts) = CountingObjectStore::new(storage.object_store.clone());
+        Arc::get_mut(&mut storage).unwrap().object_store = store;
+        let lister = FileLister::new(configs, storage, PartitionPruner::empty());
+
+        let mut partitions = lister.list_relevant_partition_paths().await.unwrap();
+        partitions.sort();
+        assert_eq!(partitions, ["2024", "2024/01", "2025/01", "2026/01"]);
+        assert_eq!(counts.delimiter_lists(), 9, "the root and 8 directories");
     }
 
     #[tokio::test]
