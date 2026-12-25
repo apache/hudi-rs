@@ -77,6 +77,9 @@ pub(crate) struct LogPlacementCache {
     /// Completion times by requested time; `None` for an instant the history
     /// does not hold.
     archived: tokio::sync::Mutex<HashMap<String, Option<String>>>,
+    /// Per-instant rollback match results (`clustering` or `replacecommit`) in
+    /// the LSM history, keyed by the manifest version they were read from.
+    archived_rolled_back: tokio::sync::Mutex<Option<(i64, HashMap<String, bool>)>>,
 }
 
 impl LogPlacementCache {
@@ -185,15 +188,43 @@ impl LogPlacementReader {
             .filter(|t| !matched.contains(*t))
             .cloned()
             .collect();
+        if remaining.is_empty() {
+            return Ok(matched);
+        }
         let version = read_version(&self.storage, &self.history_dir).await?;
-        let archived = read_archived_rolled_back_clustering_instants(
-            &self.storage,
-            &self.history_dir,
-            version,
-            &remaining,
-        )
-        .await?;
-        matched.extend(archived);
+        let mut cache = self.cache.archived_rolled_back.lock().await;
+        if cache.as_ref().is_none_or(|(v, _)| *v != version) {
+            *cache = Some((version, HashMap::new()));
+        }
+        let (_, cached) = cache.as_mut().unwrap();
+        let mut uncached = HashSet::new();
+        for instant in &remaining {
+            match cached.get(instant) {
+                Some(true) => {
+                    matched.insert(instant.clone());
+                }
+                Some(false) => {}
+                None => {
+                    uncached.insert(instant.clone());
+                }
+            }
+        }
+        if !uncached.is_empty() {
+            let archived = read_archived_rolled_back_clustering_instants(
+                &self.storage,
+                &self.history_dir,
+                version,
+                &uncached,
+            )
+            .await?;
+            for instant in uncached {
+                let found = archived.contains(&instant);
+                cached.insert(instant.clone(), found);
+                if found {
+                    matched.insert(instant);
+                }
+            }
+        }
         Ok(matched)
     }
 

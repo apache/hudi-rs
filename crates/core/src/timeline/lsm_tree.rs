@@ -508,7 +508,7 @@ async fn rolled_back_clustering_in(
             if !actions.is_valid(row) || actions.value(row) != "rollback" {
                 continue;
             }
-            if !metadatas.is_valid(row) {
+            if !metadatas.is_valid(row) || metadatas.value(row).is_empty() {
                 continue;
             }
             let meta = RollbackMetadata::from_avro_bytes(metadatas.value(row))?;
