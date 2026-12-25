@@ -716,7 +716,7 @@ async fn read_metadata_table_without_schema_names_the_data_table() {
         metadata_table.read(&options).await.unwrap_err(),
     ] {
         let err = err.to_string();
-        assert!(err.ends_with(&hint), "{err}");
+        assert!(err.contains(&hint), "{err}");
     }
 
     let timeline_dir = dir.path().join(".hoodie/metadata/.hoodie/timeline");
@@ -736,7 +736,7 @@ async fn read_metadata_table_without_schema_names_the_data_table() {
     ] {
         let err = err.to_string();
         assert!(err.contains("Failed to create Avro reader"), "{err}");
-        assert!(err.ends_with(&hint), "{err}");
+        assert!(err.contains(&hint), "{err}");
     }
 }
 
@@ -793,7 +793,7 @@ async fn read_metadata_table_directly_names_the_data_table() -> Result<()> {
             assert!(
                 matches!(err, CoreError::MetadataTable(_))
                     && message.contains("read_metadata_table_partition_arrow")
-                    && message.ends_with(&hint),
+                    && message.contains(&hint),
                 "{entry_point} with {table_options:?}: {message}"
             );
         }

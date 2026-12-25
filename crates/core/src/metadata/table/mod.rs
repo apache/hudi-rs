@@ -109,8 +109,8 @@ impl Table {
         match self.data_table_hint() {
             None => Ok(()),
             Some(hint) => Err(CoreError::MetadataTable(format!(
-                "a metadata table is not read directly; read one of its partitions with \
-                 read_metadata_table_partition_arrow on its data table; {hint}"
+                "a metadata table is not read directly; {hint}. In the Rust API, read its \
+                 partitions with Table::read_metadata_table_partition_arrow on the data table"
             ))),
         }
     }
