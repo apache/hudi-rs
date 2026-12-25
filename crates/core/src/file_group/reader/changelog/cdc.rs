@@ -270,7 +270,7 @@ impl FileGroupReader {
                 }
             } else {
                 let table_schema = schema.get_or_insert_with(|| batch.schema());
-                let deletes = DeleteContext::new(&context.table_config, table_schema)
+                let deletes = DeleteContext::new(&context.table_config, table_schema)?
                     .with_reader_schema(batch.schema());
                 for (key, incoming) in
                     record_context.batch_to_buffered_records(&Arc::new(batch), Some(&deletes))?
