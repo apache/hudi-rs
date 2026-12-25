@@ -128,6 +128,15 @@ async fn test_metadata_table_reads_ignore_global_read_settings() {
 
             // The upsert finds the key's file group through the metadata table.
             open(path).await.upsert([batch("a", 2)]).await.unwrap();
+            if table_type == TableTypeValue::MergeOnRead && setting.ends_with("skip_merge") {
+                // The user table itself still follows the setting.
+                let mut unmerged = expected(1);
+                unmerged.insert(1, ("a".to_string(), 2));
+                let read = rows(path).await;
+                if read != unmerged {
+                    wrong.push(format!("{case}: unmerged read {read:?}"));
+                }
+            }
             std::fs::write(&defaults, "").unwrap();
             let after_upsert = rows(path).await;
             if after_upsert != expected(2) {
