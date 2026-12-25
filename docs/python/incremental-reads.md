@@ -163,13 +163,18 @@ refused: True
 ```
 
 The snapshot reads the commits the handle saw when it opened, and the checkpoint is the latest
-completion time among them, so the next window starts where the snapshot ends: the commit made
-between the two reads comes back once, and nothing older comes back with it. A commit still
-running when the handle opened is not in the snapshot and completes after the checkpoint, so the
-next window reads it. Take the checkpoint from the handle that took the snapshot, not from a new
-one. With several writers, the caveat at the end of
-[Checkpoint a consumer](#checkpoint-a-consumer) applies: a commit that stores its completed
-instant after the handle opens, with an earlier completion time, is skipped.
+completion time among the active commits, so the next window starts where the snapshot ends: the
+commit made between the two reads comes back once, and nothing older comes back with it. On table
+version 8 and later, a commit still running when the handle opened is not in the snapshot and
+usually completes after the checkpoint, so the next window reads it, as long as the commit is still
+in the active timeline then. A commit archived as soon as it completed can also leave the checkpoint
+behind the snapshot, and a later window then fails (see [Limits](#limits) and
+[#1559](https://github.com/apache/hudi-rs/issues/1559)). On version 6 tables the window bounds
+requested times, so overlap the windows as [Checkpoint a consumer](#checkpoint-a-consumer)
+describes. Take the checkpoint from the handle that took the snapshot, not from a new one. With
+several writers, the caveat at the end of [Checkpoint a consumer](#checkpoint-a-consumer) applies: a
+commit that stores its completed instant after the handle opens, with a completion time at or before
+the checkpoint, is skipped.
 
 ## Limits
 
@@ -183,11 +188,17 @@ instant after the handle opens, with an earlier completion time, is skipped.
   archived changes are missing. Version 6 tables bound requested times, so there such a window
   would leave out the commit at that instant, and the error names only the snapshot read. On
   version 8 and later, a window starting at or after that instant is also refused when an
-  archived instant completed inside it, and the error names the archived instant. As in Java,
-  the lookup assumes that no commit runs for more than about a day, so one that ran for longer
+  archived commit that wrote rows completed inside it, and the error names that commit; an
+  archived compaction, log compaction, clean or rollback adds no rows and does not count. As in
+  Java, the lookup assumes that no commit runs for more than about a day, so one that ran for longer
   and completed inside the window may be missed without an error. On a table without a metadata
   table, a read with no end can also miss a commit that was archived as soon as it completed, until
-  the next commit completes ([#1559](https://github.com/apache/hudi-rs/issues/1559)). A
+  the next commit completes ([#1559](https://github.com/apache/hudi-rs/issues/1559)). On a table
+  archived beyond a savepoint (Java's `hoodie.archive.beyond.savepoint=true`), archived and
+  active commits interleave, and any read, a snapshot read included, can miss, or return earlier
+  versions of, the rows written by an archived commit requested after the savepointed one, without
+  an error, so a snapshot read first does not recover them there
+  ([#1267](https://github.com/apache/hudi-rs/issues/1267)). A
   window that starts at the completion time of the last archived commit misses nothing but is
   refused too when that time is before the active timeline, and so, on version 6 tables, is any
   read reaching before the active timeline once only clean or rollback instants are archived. A consumer that reads after fewer than
