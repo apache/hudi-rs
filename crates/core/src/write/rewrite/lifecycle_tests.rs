@@ -2663,3 +2663,76 @@ async fn failed_commit_put_stops_heartbeat_and_rolls_back() {
     assert_eq!(data_files(dir.path()).len(), 2);
     assert_eq!(rows(&table).await, 2);
 }
+
+#[tokio::test]
+async fn dropped_compaction_whose_commit_put_lands_later() {
+    use crate::storage::fault::LateLandingPutStore;
+    let dir = tempfile::tempdir().unwrap();
+    let uri = url::Url::from_directory_path(dir.path()).unwrap();
+    let uri = uri.as_str();
+    let mut table = Table::create(uri)
+        .with_table_name("t")
+        .with_table_type(TableTypeValue::MergeOnRead)
+        .with_record_key_fields(["id"])
+        .with_partition_fields(["city"])
+        .with_ordering_fields(["ts"])
+        .create()
+        .await
+        .unwrap();
+    table.append([batch(&[("a", "sf", 1, 10)])]).await.unwrap();
+    table.upsert([batch(&[("a", "sf", 2, 20)])]).await.unwrap();
+
+    let storage = table.file_system_view.storage.clone();
+    let received = Arc::new(tokio::sync::Notify::new());
+    let notify = received.clone();
+    let late = std::time::Duration::from_secs(3);
+    let store = LateLandingPutStore::new(storage.object_store.clone(), late, move |path| {
+        let path = path.as_ref();
+        let commit = path.ends_with(".commit") && !path.contains("/metadata/");
+        if commit {
+            notify.notify_one();
+        }
+        commit
+    });
+    table.file_system_view.storage = crate::storage::Storage::new_with_object_store(
+        storage.base_url.as_ref().clone(),
+        store,
+        storage.hudi_configs.clone(),
+    );
+    tokio::select! {
+        _ = table.compact() => panic!("the compaction finished"),
+        () = received.notified() => {}
+    }
+    drop(table);
+
+    let mut table = Table::new(uri).await.unwrap();
+    let _ = table.compact().await.unwrap();
+    tokio::time::sleep(late * 2).await;
+
+    let timeline: Vec<_> = std::fs::read_dir(dir.path().join(".hoodie/timeline"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.ends_with(".commit") || name.ends_with(".rollback"))
+        .collect();
+    let commits: Vec<_> = timeline
+        .iter()
+        .filter(|name| name.ends_with(".commit"))
+        .collect();
+    let rollbacks: Vec<_> = timeline
+        .iter()
+        .filter(|name| name.ends_with(".rollback"))
+        .collect();
+    assert!(
+        rollbacks.is_empty(),
+        "compaction that completed should not also be rolled back; timeline={timeline:?}"
+    );
+    let files = data_files(dir.path());
+    for commit in &commits {
+        let ts = commit.split('_').next().unwrap();
+        assert!(
+            files.iter().any(|file| file.contains(ts)),
+            "completed compaction {commit} has no data files; timeline={timeline:?}, files={files:?}"
+        );
+    }
+    assert_eq!(rows(&table).await, 1);
+}

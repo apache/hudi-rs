@@ -172,6 +172,11 @@ pub(crate) async fn rollback_pending_write(
 /// since. A plan another engine scheduled is left alone and fails the call:
 /// that engine may be executing it, and expects to find it.
 pub(crate) async fn rollback_pending_compactions(table: &Table) -> Result<()> {
+    // Wait for any cancelled compaction's commit task to finish and release
+    // the table lock before listing, so we never roll back a compaction whose
+    // commit file is still being stored. Released on return before
+    // `request_compaction` takes the lock.
+    let _critical_section = crate::write::lock::lock_provider_for(table).lock().await?;
     let storage = table.file_system_view.storage.clone();
     let timeline = timeline_dir(table);
     let listing = list_timeline(storage.as_ref(), &timeline).await?;
