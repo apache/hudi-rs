@@ -3457,7 +3457,7 @@ mod tests {
             .expect_err("the fixture path names no real file")
             .to_string();
         assert!(
-            error_msg.contains("not found") || error_msg.contains("No such file"),
+            error_msg.contains("ObjectStoreError(NotFound"),
             "the read must reach storage and fail on the missing object, got: {error_msg}"
         );
 

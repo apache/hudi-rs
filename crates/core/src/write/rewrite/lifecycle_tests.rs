@@ -916,7 +916,11 @@ async fn test_failed_metadata_update_leaves_no_put_in_flight() {
         assert!(
             mdt_files(dir.path())
                 .iter()
-                .any(|path| !before.contains(path) && lands_late(&path.to_string_lossy())),
+                .filter(|path| !before.contains(path))
+                .any(|path| {
+                    let key = object_store::path::Path::from_absolute_path(path).unwrap();
+                    lands_late(key.as_ref())
+                }),
             "{case}: the write failed before the late put landed"
         );
 
