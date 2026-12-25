@@ -22,10 +22,10 @@
 //! Runs inside a data write's completion critical section once the metadata
 //! table holds `hoodie.metadata.compact.max.delta.commits` delta commits since
 //! its latest compaction. Every file slice with log files that completed before
-//! the compaction's instant gets a new base HFile. A base record no log block touches is copied as its key and value
-//! bytes, never decoded; a touched record is merged with Java's
-//! `HoodieMetadataPayload` semantics, which for `record_index` is the newer
-//! record's bytes as they are.
+//! the compaction's instant gets a new base HFile. A base record no log block
+//! touches is copied as its key and value bytes, never decoded; a touched
+//! record is merged with Java's `HoodieMetadataPayload` semantics, which for
+//! `record_index` is the newer record's bytes as they are.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;

@@ -569,6 +569,7 @@ The acceptance gate for interop lives in
   planned file group are refused, other writes and rs compaction go around
   it, and after Spark runs the clustering both engines read every write rs
   made.
+- **N — savepoints**: rs lists a Spark savepoint and stops archival at it.
 
 ## 8. Module map
 

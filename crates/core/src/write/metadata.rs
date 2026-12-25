@@ -46,6 +46,7 @@ use crate::storage::Storage;
 use crate::table::{ReadOptions, Table};
 use crate::timeline::instant::{Action, Instant};
 use crate::timeline::selector::InstantRange;
+use crate::util::concurrency::bounded_in_order;
 use arrow_schema::Schema;
 
 const METADATA_BASE: &str = ".hoodie/metadata";
@@ -2173,6 +2174,9 @@ impl CommittedInstants {
     }
 }
 
+/// Metadata partitions listed at once to plan a compaction.
+const MAX_CONCURRENT_LISTS: usize = 16;
+
 /// The latest slices of each of `partitions` as a compaction at `instant` merges
 /// them: with the log files whose delta commit completed before it, as in
 /// Java's `BaseHoodieCompactionPlanGenerator`. The others belong to the slice
@@ -2193,11 +2197,13 @@ pub(crate) async fn mdt_slices_to_compact(
     partitions: &[String],
     instant: &str,
 ) -> Result<(Vec<PartitionSlices>, HashSet<String>)> {
-    let mut listed = Vec::with_capacity(partitions.len());
-    for partition in partitions {
+    let listed = bounded_in_order(partitions, MAX_CONCURRENT_LISTS, |partition| async move {
         let dir = format!("{METADATA_BASE}/{partition}");
-        listed.push(list_mdt_partition(storage, &dir).await?.unwrap_or_default());
-    }
+        Ok::<_, CoreError>(list_mdt_partition(storage, &dir).await?.unwrap_or_default())
+    })
+    .await?;
+    // After the partitions: a log file listed there whose delta commit this
+    // did not show would be left out.
     let mut committed = CommittedInstants::list(storage).await?;
     let unknown: BTreeSet<String> = listed
         .iter()

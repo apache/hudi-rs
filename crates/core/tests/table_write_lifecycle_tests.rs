@@ -27,6 +27,7 @@ use std::sync::Arc;
 use arrow::array::{Int64Array, StringArray};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
+use futures::TryStreamExt;
 use hudi_core::config::table::TableTypeValue;
 use hudi_core::index::HoodieKey;
 use hudi_core::table::partition::PartitionPruner;
@@ -784,6 +785,16 @@ async fn test_partition_with_a_subdirectory_without_metadata_table() {
     )
     .unwrap();
     assert_snapshot_async(&table, vec![("a", 1), ("b", 2)]).await;
+    let slices: Vec<_> = table
+        .get_file_slices_stream(&ReadOptions::new())
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    let mut streamed: Vec<_> = slices.iter().map(|s| s.partition_path.as_str()).collect();
+    streamed.sort();
+    assert_eq!(streamed, ["city=nyc", "city=sf"]);
 
     table
         .upsert([partitioned_batch(vec![("a", "sf", 10)])])
