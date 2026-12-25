@@ -1053,7 +1053,8 @@ class HudiTable:
                 batches (such as an empty ``pyarrow.Table``).
             HudiCoreError: For batch input that does not match the table schema or does not
                 hold exactly one row.
-            HudiUnsupportedError: On a copy-on-write table with ``hoodie.table.cdc.enabled=true``.
+            HudiUnsupportedError: Among other cases, on a copy-on-write table with
+                ``hoodie.table.cdc.enabled=true``.
         """
         ...
     def delete(self, predicate: str) -> "HudiWriteResult":
@@ -1069,7 +1070,8 @@ class HudiTable:
             HudiWriteResult: No commit is created when nothing matches.
 
         Raises:
-            HudiUnsupportedError: On a copy-on-write table with ``hoodie.table.cdc.enabled=true``.
+            HudiUnsupportedError: Among other cases, on a copy-on-write table with
+                ``hoodie.table.cdc.enabled=true``.
         """
         ...
     def delete_keys(self, keys: List[Union[str, Tuple[str, str]]]) -> "HudiWriteResult":
@@ -1087,7 +1089,8 @@ class HudiTable:
             ``keys`` is empty.
 
         Raises:
-            HudiUnsupportedError: On a copy-on-write table with ``hoodie.table.cdc.enabled=true``.
+            HudiUnsupportedError: Among other cases, on a copy-on-write table with
+                ``hoodie.table.cdc.enabled=true``.
         """
         ...
     def delete_records(self, data: WriteData) -> "HudiWriteResult":
@@ -1109,7 +1112,8 @@ class HudiTable:
             ``data`` holds no rows.
 
         Raises:
-            HudiUnsupportedError: On a copy-on-write table with ``hoodie.table.cdc.enabled=true``.
+            HudiUnsupportedError: Among other cases, on a copy-on-write table with
+                ``hoodie.table.cdc.enabled=true``.
         """
         ...
     def overwrite(self, data: WriteData) -> "HudiWriteResult":

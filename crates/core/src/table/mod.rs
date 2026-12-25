@@ -1061,7 +1061,9 @@ impl Table {
     ///
     /// # Errors
     ///
-    /// Fails where [`Self::upsert`] does.
+    /// Fails, among other cases, with [`CoreError::Unsupported`] on a copy-on-write table with
+    /// `hoodie.table.cdc.enabled=true`, and when `options` sets `update_columns` on a
+    /// merge-on-read table.
     pub async fn upsert_with(
         &mut self,
         batches: impl IntoIterator<Item = RecordBatch>,
