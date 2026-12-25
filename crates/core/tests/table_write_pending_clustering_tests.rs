@@ -334,3 +334,78 @@ async fn test_unreadable_plan_refuses_a_write() {
         assert_eq!(tree(&path), before, "{case}");
     }
 }
+
+/// The values of every stored copy of `id`, ascending.
+async fn values_of(path: &Path, id: &str) -> Vec<i64> {
+    let batches = open(path).await.read(&ReadOptions::new()).await.unwrap();
+    let mut values = Vec::new();
+    for batch in batches {
+        let ids = batch
+            .column_by_name("id")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap()
+            .clone();
+        let column = batch.column_by_name("v").unwrap();
+        let column = column.as_any().downcast_ref::<Int64Array>().unwrap();
+        for row in 0..batch.num_rows() {
+            if ids.value(row) == id {
+                values.push(column.value(row));
+            }
+        }
+    }
+    values.sort_unstable();
+    values
+}
+
+/// A key stored in the planned group and in another one: an update or delete
+/// by filter changes only the copies it matches, so it goes ahead when the
+/// planned copy does not match and is refused when it does.
+#[tokio::test]
+async fn test_filter_write_to_a_key_with_one_planned_copy() {
+    for mor in [false, true] {
+        // The planned copy of `a`; the merge-on-read table logged it as 11.
+        let planned_value = if mor { 11 } else { 1 };
+        for delete in [false, true] {
+            for (value, refused) in [(50, false), (planned_value, true)] {
+                let label = format!("mor={mor} delete={delete} v={value}");
+                let path = pending_clustering_table_fresh(mor);
+                let planned = group_of(&path, "p1");
+                // A second copy of `a`, in a new file group of `p2`.
+                open(&path)
+                    .await
+                    .append(vec![batch(&[("a", 5, 50, "p2")])])
+                    .await
+                    .unwrap();
+                let planned_files = |path: &Path| -> Vec<PathBuf> {
+                    tree(path)
+                        .into_keys()
+                        .filter(|file| file.to_string_lossy().contains(&planned))
+                        .collect()
+                };
+                let (before, planned_before) = (tree(&path), planned_files(&path));
+                let filter = format!("v = {value}");
+                let mut table = open(&path).await;
+                let result = if delete {
+                    table.delete(&filter).await.map(|_| ())
+                } else {
+                    table.update(&filter, set_v(100)).await.map(|_| ())
+                };
+                if refused {
+                    let error = result.unwrap_err().to_string();
+                    assert!(error.contains(&planned), "{label}: {error}");
+                    assert_eq!(tree(&path), before, "{label}");
+                    continue;
+                }
+                result.unwrap();
+                let expected = match delete {
+                    true => vec![planned_value],
+                    false => vec![planned_value, 100],
+                };
+                assert_eq!(values_of(&path, "a").await, expected, "{label}");
+                assert_eq!(planned_files(&path), planned_before, "{label}");
+            }
+        }
+    }
+}
