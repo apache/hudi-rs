@@ -4861,8 +4861,13 @@ async fn writes_to_a_lance_table_are_refused() {
 
     let cow = SampleTable::V9LanceTxnsSimple.path_fresh(TableFormat::Cow);
     let mor = QuickstartTripsTable::V9TripsLance.path_fresh(TableFormat::MorAvro);
+    // Archival is due on both tables, and a refused write archives nothing.
+    let keep = [
+        ("hoodie.keep.min.commits", "1"),
+        ("hoodie.keep.max.commits", "2"),
+    ];
     for (path, is_mor) in [(cow, false), (mor, true)] {
-        let mut table = Table::new(&path).await.unwrap();
+        let mut table = Table::new_with_options(&path, keep).await.unwrap();
         let batches = table.read(&ReadOptions::new()).await.unwrap();
         let rows = arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap();
         let meta_value = |name: &str| {

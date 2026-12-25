@@ -24,8 +24,8 @@
 //! written as one level-0 parquet of `HoodieLSMTimelineInstant` rows under
 //! `{timeline}/{hoodie.timeline.history.path}/`, registered in a new `manifest_{N}` (JSON) pointed at
 //! by `_version_`, then removed from the active timeline (pending fencing
-//! files first, completed files after — Java's ordering). Runs inside the
-//! completion critical section (user design; Java runs it post-commit).
+//! files first, completed files after, in Java's order). Runs under the
+//! table lock when the next write starts, not in the commit that made it due.
 //!
 //! LSM level compaction (merging L0 files into L1+) is not yet implemented —
 //! readers are unaffected since every file stays manifest-listed.
@@ -155,6 +155,17 @@ pub(crate) async fn archive_timeline_if_needed(
     // files a reader could mistake for committed.
     let completed_set: std::collections::HashSet<&str> =
         completed.iter().map(|c| c.requested.as_str()).collect();
+    // A pending rollback defers archival: the writer refuses or resumes it by
+    // its target's state on the active timeline, and an archived target would
+    // read as not completed there.
+    if fencing_by_instant.iter().any(|(ts, names)| {
+        !completed_set.contains(ts.as_str())
+            && names
+                .iter()
+                .any(|name| action_from_fencing_name(name, ts) == "rollback")
+    }) {
+        return Ok(());
+    }
     for (ts, names) in &fencing_by_instant {
         let is_write_action = names.iter().any(|name| {
             matches!(
@@ -320,21 +331,19 @@ pub(crate) async fn archive_timeline_if_needed(
         .await?;
     }
 
-    // Remove archived instants from the active timeline: fencing files first
-    // (ascending), completed files after. A fencing file that survives stops
-    // archival before any completed file goes, since an instant with fencing
-    // files and no completed file reads as a failed write to roll back.
-    for instant in &to_archive {
-        for fencing in fencing_by_instant
-            .get(&instant.requested)
-            .into_iter()
-            .flatten()
-        {
-            storage
-                .delete_file(&format!("{timeline_dir}/{fencing}"))
-                .await?;
-        }
-    }
+    // Remove archived instants from the active timeline: every fencing file
+    // first, in one batch, completed files after. Fencing files may go in any
+    // order, since each archived instant keeps its completed file meanwhile and
+    // reads as completed. A fencing file that survives stops archival before
+    // any completed file goes, since an instant with fencing files and no
+    // completed file reads as a failed write to roll back.
+    let fencing_files = to_archive
+        .iter()
+        .filter_map(|instant| fencing_by_instant.get(&instant.requested))
+        .flatten()
+        .map(|fencing| format!("{timeline_dir}/{fencing}"))
+        .collect();
+    storage.delete_files(fencing_files).await?;
     // Completed files go in ascending order and stop at the first failure
     // (Java TimelineArchiverV2), so the survivors are the newest instants and
     // a retry never archives a set that skips a published instant.

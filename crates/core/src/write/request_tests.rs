@@ -29,7 +29,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use arrow_array::{Int64Array, RecordBatch, StringArray};
+use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 
 use crate::config::table::TableTypeValue;
@@ -702,8 +702,8 @@ async fn test_metadata_partition_is_listed_each_time_outside_a_write() {
 }
 
 /// A compaction may run beside this process's writes, so after its commit it
-/// lists both timelines to see whether archival or metadata compaction is
-/// due, where a write goes by what it listed when it began.
+/// lists the metadata timeline to see whether metadata compaction is due,
+/// where a write goes by what it listed when it began.
 #[tokio::test]
 async fn test_compaction_lists_both_timelines_after_its_commit() {
     let (compacted, requests) = requests_of(TableTypeValue::MergeOnRead, async |table| {
@@ -725,10 +725,11 @@ async fn test_compaction_lists_both_timelines_after_its_commit() {
         .map(|r| target(&r.path))
         .collect();
     lists_after_commit.sort_unstable();
-    // Archival, the metadata compaction check, and the handle's reload.
+    // The metadata compaction check and the handle's reload; archival waits
+    // for the next write.
     assert_eq!(
         lists_after_commit,
-        ["metadata timeline", "timeline", "timeline"],
+        ["metadata timeline", "timeline"],
         "{requests:?}"
     );
 }
@@ -1035,4 +1036,461 @@ async fn test_partitioned_copy_on_write_upsert_requests() {
         "{report}"
     );
     assert_eq!(serial_round_trips(&requests), 18, "{report}");
+}
+
+/// The requests of a staged commit of `files` files, spread over
+/// `partitions` partitions of a table that has taken two staged commits: new
+/// base files, or with `merge` a rewrite of as many file groups the first of
+/// those commits created.
+async fn staged_commit_requests(
+    metadata: bool,
+    files: usize,
+    partitions: usize,
+    merge: bool,
+) -> Vec<Request> {
+    use crate::write::{CommitOptions, CreateHandle, MergeHandle, WriteOperationType};
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Utf8, false),
+        Field::new("city", DataType::Utf8, false),
+        Field::new("value", DataType::Int64, false),
+    ]));
+    let city = |n: usize| format!("c{}", n % partitions);
+    let rows = |key: String, city: String| {
+        let key = Arc::new(StringArray::from(vec![key])) as ArrayRef;
+        RecordBatch::try_from_iter([
+            ("_hoodie_record_key", key.clone()),
+            ("id", key),
+            ("city", Arc::new(StringArray::from(vec![city])) as _),
+            ("value", Arc::new(Int64Array::from(vec![0])) as _),
+        ])
+        .unwrap()
+    };
+    // New file group `group`, keyed by its name, in the partition of `n`.
+    let stage = async |table: &Table, instant: &str, n: usize, group: &str| {
+        let mut handle = CreateHandle::builder(table.base_url().as_str())
+            .with_resolved_options(table.hudi_options())
+            .with_data_schema(schema.clone())
+            .with_instant_time(instant)
+            .with_partition_path(format!("city={}", city(n)))
+            .with_file_id(group)
+            .with_write_token("0-1-0")
+            .with_task_partition_id(0)
+            .build()
+            .unwrap();
+        handle.create_marker().await.unwrap();
+        handle
+            .write(&rows(group.to_string(), city(n)))
+            .await
+            .unwrap();
+        handle.close().await.unwrap()
+    };
+    let rewrite = async |table: &Table, instant: &str, n: usize, base: &str| {
+        let mut handle = MergeHandle::builder(table.base_url().as_str())
+            .with_resolved_options(table.hudi_options())
+            .with_data_schema(schema.clone())
+            .with_instant_time(instant)
+            .with_partition_path(format!("city={}", city(n)))
+            .with_file_id(format!("group-{n}"))
+            .with_write_token("0-1-0")
+            .with_task_partition_id(0)
+            .with_file_slice(Some(base), &[])
+            .build()
+            .unwrap();
+        handle.create_marker().await.unwrap();
+        handle
+            .write(&rows(format!("group-{n}"), city(n)))
+            .await
+            .unwrap();
+        handle.close().await.unwrap().unwrap()
+    };
+    let recording = record_all_storage_requests(DELAY);
+    let _cores = fix_available_cores(16);
+    let dir = tempfile::tempdir().unwrap();
+    let mut table = Table::create(dir.path().to_str().unwrap())
+        .with_table_name("t")
+        .with_table_type(TableTypeValue::CopyOnWrite)
+        .with_record_key_fields(["id"])
+        .with_partition_fields(["city"])
+        .with_metadata_table_enabled(metadata)
+        .with_record_index_enabled(false)
+        .with_column_stats_enabled(false)
+        .create()
+        .await
+        .unwrap();
+    // See written_table.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let mut bases = Vec::new();
+    for setup in 0..2 {
+        let instant = table
+            .start_commit(WriteOperationType::Insert)
+            .await
+            .unwrap();
+        let mut statuses = Vec::new();
+        if setup == 0 && merge {
+            for n in 0..files {
+                statuses.push(stage(&table, &instant, n, &format!("group-{n}")).await);
+            }
+            bases = statuses
+                .iter()
+                .map(|status| status.stat().path.clone().unwrap())
+                .collect();
+        } else {
+            statuses.push(stage(&table, &instant, 0, &format!("setup-{setup}")).await);
+        }
+        table
+            .commit(&instant, statuses, &schema, &CommitOptions::default())
+            .await
+            .unwrap();
+    }
+    let operation = if merge {
+        WriteOperationType::Upsert
+    } else {
+        WriteOperationType::Insert
+    };
+    let instant = table.start_commit(operation).await.unwrap();
+    let mut statuses = Vec::new();
+    for n in 0..files {
+        statuses.push(match bases.get(n) {
+            Some(base) => rewrite(&table, &instant, n, base).await,
+            None => stage(&table, &instant, n, &format!("group-{n}")).await,
+        });
+    }
+    // See requests_on.
+    tokio::time::pause();
+    let start = tokio::time::Instant::now().into_std();
+    table
+        .commit(&instant, statuses, &schema, &CommitOptions::default())
+        .await
+        .unwrap();
+    tokio::time::resume();
+    // The heartbeat refresher is a task of its own that the commit never
+    // awaits, and the paused clock fires it whenever the runtime waits on a
+    // blocking file operation, so its PUTs would land on the commit's chain.
+    recording
+        .log
+        .all_requests()
+        .into_iter()
+        .filter(|request| request.start >= start)
+        .filter(|request| {
+            !(request.kind == RequestKind::Put && target(&request.path) == "heartbeat")
+        })
+        .collect()
+}
+
+/// A staged commit lists its markers once, to reconcile them, and takes as
+/// many round trips one after another however many partitions its files
+/// span; every partition's metadata file is stored before the completed
+/// commit.
+#[tokio::test]
+async fn test_staged_commit_round_trips_do_not_grow_with_partitions() {
+    for metadata in [false, true] {
+        let two = staged_commit_requests(metadata, 10, 2, false).await;
+        let ten = staged_commit_requests(metadata, 10, 10, false).await;
+        let ctx = format!("metadata table enabled: {metadata}");
+        for requests in [&two, &ten] {
+            let marker_lists = requests
+                .iter()
+                .filter(|r| r.kind == RequestKind::List && target(&r.path) == "markers")
+                .count();
+            assert_eq!(marker_lists, 1, "{ctx}\n{}", report("commit", requests));
+        }
+        assert_eq!(
+            serial_round_trips(&ten),
+            if metadata { 15 } else { 9 },
+            "{ctx}\n{}",
+            report("ten partitions", &ten)
+        );
+        assert_eq!(
+            serial_round_trips(&ten),
+            serial_round_trips(&two),
+            "{ctx}\n{}\n{}",
+            report("two partitions", &two),
+            report("ten partitions", &ten)
+        );
+        let commit_put = ten
+            .iter()
+            .find(|r| r.kind == RequestKind::Put && r.path.ends_with(".commit"))
+            .unwrap();
+        let partition_puts: Vec<&Request> = ten
+            .iter()
+            .filter(|r| {
+                r.kind == RequestKind::Put && r.path.ends_with(".hoodie_partition_metadata")
+            })
+            .collect();
+        assert_eq!(partition_puts.len(), 9, "{ctx}");
+        assert!(
+            partition_puts.iter().all(|r| r.end <= commit_put.start),
+            "{ctx}\n{}",
+            report("ten partitions", &ten)
+        );
+    }
+}
+
+/// A staged commit that rewrites file groups in ten partitions lists them for
+/// its conflict check together, so it takes as many round trips one after
+/// another as one that rewrites file groups in two.
+#[tokio::test]
+async fn test_staged_merge_commit_round_trips_do_not_grow_with_partitions() {
+    for metadata in [false, true] {
+        let two = staged_commit_requests(metadata, 10, 2, true).await;
+        let ten = staged_commit_requests(metadata, 10, 10, true).await;
+        let data_lists = |requests: &[Request]| {
+            requests
+                .iter()
+                .filter(|r| r.kind == RequestKind::List && target(&r.path) == "data file")
+                .count()
+        };
+        let ctx = format!("metadata table enabled: {metadata}");
+        assert_eq!((data_lists(&two), data_lists(&ten)), (2, 10), "{ctx}");
+        assert_eq!(
+            serial_round_trips(&ten),
+            serial_round_trips(&two),
+            "{ctx}\n{}\n{}",
+            report("two partitions", &two),
+            report("ten partitions", &ten)
+        );
+    }
+}
+
+/// A write on a table due for archival archives before it writes, and its
+/// commit, from the completed instant on, makes the same requests as one on a
+/// table that is not due.
+#[tokio::test]
+async fn test_commit_does_not_wait_for_archival() {
+    let keep = [
+        ("hoodie.keep.min.commits", "1"),
+        ("hoodie.keep.max.commits", "2"),
+    ];
+    let (_, due) = requests_on(
+        async |dir| {
+            drop(written_table(dir, TableTypeValue::MergeOnRead).await);
+            Table::new_with_options(dir.to_str().unwrap(), keep)
+                .await
+                .unwrap()
+        },
+        async |table| upsert(table).await,
+    )
+    .await;
+    let (_, not_due) = requests_of(TableTypeValue::MergeOnRead, async |table| {
+        upsert(table).await
+    })
+    .await;
+    let after_commit = |requests: &[Request]| -> Vec<Request> {
+        let commit = requests
+            .iter()
+            .find(|r| {
+                r.kind == RequestKind::Put
+                    && target(&r.path) == "timeline"
+                    && r.path.ends_with(".deltacommit")
+            })
+            .expect("the completed instant")
+            .start;
+        requests
+            .iter()
+            .filter(|r| r.start >= commit)
+            .cloned()
+            .collect()
+    };
+    let archival: Vec<&Request> = due
+        .iter()
+        .filter(|r| {
+            target(&r.path) == "timeline history"
+                || (r.kind == RequestKind::Delete && target(&r.path) == "timeline")
+        })
+        .collect();
+    let first_data_put = due
+        .iter()
+        .filter(|r| r.kind == RequestKind::Put && target(&r.path) == "data file")
+        .map(|r| r.start)
+        .min()
+        .unwrap();
+    let ctx = format!("{}\n{}", report("due", &due), report("not due", &not_due));
+    assert!(!archival.is_empty(), "{ctx}");
+    assert!(archival.iter().all(|r| r.end <= first_data_put), "{ctx}");
+    assert_eq!(
+        profile(&after_commit(&due)),
+        profile(&after_commit(&not_due)),
+        "{ctx}"
+    );
+    assert_eq!(
+        serial_round_trips(&after_commit(&due)),
+        serial_round_trips(&after_commit(&not_due)),
+        "{ctx}"
+    );
+}
+
+/// The commit that makes archival due returns with every commit still active
+/// and readable. An archival that fails as a later write starts fails
+/// neither that write nor the next, and the first write after the fault
+/// archives.
+#[tokio::test]
+async fn test_failing_archival_fails_no_write() {
+    use crate::storage::fault::DeleteFails;
+    use crate::table::ReadOptions;
+    use crate::table::builder::TableBuilder;
+    let keep = [
+        ("hoodie.keep.min.commits", "1"),
+        ("hoodie.keep.max.commits", "2"),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let mut table = Table::create(uri)
+        .with_table_name("t")
+        .with_record_key_fields(["id"])
+        .with_ordering_fields(["ts"])
+        .with_option(keep[0].0, keep[0].1)
+        .with_option(keep[1].0, keep[1].1)
+        .create()
+        .await
+        .unwrap();
+    let timeline = dir.path().join(".hoodie/timeline");
+    let completed = || {
+        std::fs::read_dir(&timeline)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+            .filter(|name| name.contains('_') && name.ends_with(".commit"))
+            .count()
+    };
+    let rows = async |table: &Table| -> usize {
+        table
+            .read(&ReadOptions::new())
+            .await
+            .unwrap()
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum()
+    };
+    for i in 0..3 {
+        table.append([batch(&ids(i..i + 1), 1)]).await.unwrap();
+    }
+    assert_eq!(completed(), 3);
+    assert!(!timeline.join("history").exists());
+    assert_eq!(rows(&table).await, 3);
+
+    let failing = Arc::new(DeleteFails(
+        Arc::new(object_store::local::LocalFileSystem::new()),
+        |path| path.ends_with(".inflight"),
+    ));
+    let mut faulty = TableBuilder::from_base_uri(uri)
+        .with_hudi_options(keep)
+        .with_object_store(failing)
+        .build()
+        .await
+        .unwrap();
+    for i in 3..5 {
+        faulty.append([batch(&ids(i..i + 1), 1)]).await.unwrap();
+    }
+    // Archival ran and wrote its history before the fencing delete failed.
+    assert!(timeline.join("history").exists());
+    assert_eq!(completed(), 5);
+    assert_eq!(rows(&faulty).await, 5);
+
+    let mut table = Table::new_with_options(uri, keep).await.unwrap();
+    table.append([batch(&ids(5..6), 1)]).await.unwrap();
+    assert_eq!(completed(), 2);
+    assert_eq!(rows(&table).await, 6);
+}
+
+/// The requests of archiving `archived` completed commits, each with its
+/// requested and inflight files, from a timeline that keeps one, and the
+/// counts of the store they went through.
+async fn archival_requests(
+    archived: usize,
+) -> (Vec<Request>, Arc<crate::storage::counting::RequestCounts>) {
+    use crate::config::HudiConfigs;
+    use crate::config::table::HudiTableConfig;
+    use crate::storage::Storage;
+    use crate::storage::counting::CountingObjectStore;
+    use crate::write::archival::archive_timeline_if_needed;
+
+    let timeline_with_instants = || {
+        let dir = tempfile::tempdir().unwrap();
+        let timeline = dir.path().join(".hoodie/timeline");
+        std::fs::create_dir_all(&timeline).unwrap();
+        for i in 0..=archived {
+            let ts = format!("20260101{i:09}");
+            std::fs::write(timeline.join(format!("{ts}.commit.requested")), b"").unwrap();
+            std::fs::write(timeline.join(format!("{ts}.inflight")), b"").unwrap();
+            std::fs::write(timeline.join(format!("{ts}_{ts}.commit")), b"{}").unwrap();
+        }
+        dir
+    };
+    let archive = async |storage: &Storage| {
+        archive_timeline_if_needed(
+            storage,
+            ".hoodie/timeline",
+            ".hoodie/timeline/history",
+            1,
+            archived,
+        )
+        .await
+        .unwrap();
+    };
+
+    let dir = timeline_with_instants();
+    let (store, counts) =
+        CountingObjectStore::new(Arc::new(object_store::local::LocalFileSystem::new()));
+    let storage = Storage::new_with_object_store(
+        url::Url::from_directory_path(dir.path()).unwrap(),
+        store,
+        Arc::new(HudiConfigs::empty()),
+    );
+    archive(storage.as_ref()).await;
+
+    let dir = timeline_with_instants();
+    let recording = record_all_storage_requests(DELAY);
+    let storage = Storage::new(
+        Arc::default(),
+        Arc::new(HudiConfigs::new([(
+            HudiTableConfig::BasePath,
+            dir.path().to_str().unwrap(),
+        )])),
+    )
+    .unwrap();
+    // See requests_on.
+    tokio::time::pause();
+    archive(storage.as_ref()).await;
+    tokio::time::resume();
+    let timeline = dir.path().join(".hoodie/timeline");
+    assert_eq!(
+        std::fs::read_dir(&timeline).unwrap().count(),
+        4,
+        "the kept instant's three files and the history directory"
+    );
+    (recording.log.all_requests(), counts)
+}
+
+/// Archival deletes the fencing files of every instant it archives in one
+/// delete stream, all of them before the first completed file, and then the
+/// completed files one at a time in instant order. Besides those, its round
+/// trips one after another are the listing, the history's version (a GET, then
+/// a LIST of the history since none is published yet), a read per eight
+/// instants, and the three history writes.
+#[tokio::test]
+async fn test_archival_deletes_fencing_files_in_one_stream() {
+    for (archived, round_trips) in [(5, 13), (20, 30)] {
+        let (requests, counts) = archival_requests(archived).await;
+        let ctx = format!(
+            "{archived} instants archived\n{}",
+            report("archival", &requests)
+        );
+        assert_eq!(counts.deletes(), 3 * archived, "{ctx}");
+        assert_eq!(counts.delete_streams(), 1 + archived, "{ctx}");
+
+        let deletes: Vec<Request> = requests
+            .iter()
+            .filter(|r| r.kind == RequestKind::Delete)
+            .cloned()
+            .collect();
+        let (completed, fencing): (Vec<&Request>, Vec<&Request>) =
+            deletes.iter().partition(|r| r.path.ends_with(".commit"));
+        assert_eq!((fencing.len(), completed.len()), (2 * archived, archived));
+        let fencing_done = fencing.iter().map(|r| r.end).max().unwrap();
+        assert!(completed.iter().all(|r| r.start >= fencing_done), "{ctx}");
+        let mut in_order = completed.clone();
+        in_order.sort_by_key(|r| r.start);
+        assert!(in_order.is_sorted_by_key(|r| r.path.clone()), "{ctx}");
+        assert_eq!(serial_round_trips(&deletes), 1 + archived, "{ctx}");
+        assert_eq!(serial_round_trips(&requests), round_trips, "{ctx}");
+    }
 }

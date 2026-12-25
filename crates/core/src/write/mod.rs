@@ -926,46 +926,57 @@ pub(crate) fn log_file_task(
     })
 }
 
-/// Completion-side bookkeeping, run inside the second critical section after
-/// the action completes: archival of the data timeline (user design; Java
-/// archives post-commit outside the lock). The caller deletes the write's
-/// markers.
-///
-/// `listed_at_start` says the handle listed its timeline as this write began
-/// and nothing but the write has added to it since, which holds for a write
-/// and not for a compaction that ran beside writes.
-pub(crate) async fn post_complete_bookkeeping(
-    table: &crate::table::Table,
-    storage: &Storage,
-    listed_at_start: bool,
-) -> Result<()> {
-    let (min_keep, max_keep) = archival::validated_keep_range(&table.hudi_configs)?;
-    // Archival starts past `max_keep` completed commits. The write listed
-    // the timeline when it began and has added one commit, so with fewer
-    // than `max_keep` listed there is nothing to archive and no need to list.
-    if listed_at_start && table.timeline.completed_commits.len() < max_keep {
-        return Ok(());
-    }
-    // Not held behind the latest MDT compaction as Java's archiver is: an
-    // archived instant's MDT log blocks stay valid through its MDT
-    // deltacommit, which the MDT keeps active until a compaction covers it.
+/// Whether [`archive_before_write`] archives: past `max_keep` completed
+/// commits on the handle's timeline, as it opened or reloaded after its last
+/// commit, so a write it cannot be due for lists nothing.
+pub(crate) fn archival_due(table: &crate::table::Table) -> bool {
     // `hoodie.archive.automatic=false` skips archival on write (Java's
-    // `autoArchiveOnCommit` early return), right next to the archival call
-    // so the check moves with it if the call is relocated.
-    if archival::archive_automatic_enabled(&table.hudi_configs) {
+    // `autoArchiveOnCommit` early return). Checked here, where every write
+    // decides whether to archive.
+    archival::archive_automatic_enabled(&table.hudi_configs)
+        && archival::validated_keep_range(&table.hudi_configs)
+            .is_ok_and(|(_, max_keep)| table.timeline.completed_commits.len() > max_keep)
+}
+
+/// Timeline archival (Java `TimelineArchiverV2`), run when a write starts
+/// rather than in the commit that made it due, so that a commit returns
+/// without waiting for it or failing on it. A write verb, a staged commit's
+/// `start_commit` and a compaction run it before they list the timeline. A
+/// failure is logged and leaves archival to the next write.
+///
+/// The MDT's own timeline is not archived: like Java, MDT archival is bounded
+/// by the latest MDT compaction (file slices need every instant since the
+/// last base file).
+///
+/// Returns whether archival was due, so a caller that keeps using the
+/// handle's listing knows it may be stale.
+pub(crate) async fn archive_before_write(table: &crate::table::Table) -> bool {
+    if !archival_due(table) {
+        return false;
+    }
+    let archived = async {
+        let (min_keep, max_keep) = archival::validated_keep_range(&table.hudi_configs)?;
+        // Under the table lock, as a completion: archival publishes the
+        // history manifest and removes active instant files, which another
+        // writer's completion or archival must not interleave with.
+        let lock = lock::lock_provider_for(table);
+        let _locked = lock.lock().await?;
+        // Not held behind the latest MDT compaction as Java's archiver is: an
+        // archived instant's MDT log blocks stay valid through its MDT
+        // deltacommit, which the MDT keeps active until a compaction covers it.
         archival::archive_timeline_if_needed(
-            storage,
+            table.file_system_view.storage.as_ref(),
             &crate::write::append::timeline_dir(table),
             &crate::timeline::lsm_tree::history_dir(&table.hudi_configs),
             min_keep,
             max_keep,
         )
-        .await?;
+        .await
+    };
+    if let Err(error) = archived.await {
+        log::warn!("timeline archival failed: {error}");
     }
-    // The MDT's own timeline is NOT archived: like Java, MDT archival is
-    // bounded by the latest MDT compaction (file slices need every instant
-    // since the last base file), and we do not compact the MDT yet.
-    Ok(())
+    true
 }
 
 /// Inflight instant metadata: a `HoodieCommitMetadata` with the operation type
@@ -1521,9 +1532,9 @@ pub(crate) async fn complete_updated_write(
     }
     // A compaction completes as a `commit` on a merge-on-read table, and may
     // have run beside this process's writes, so what its handle listed when
-    // it started does not tell whether archival or metadata compaction is due.
-    // Nor does a write's listing once another handle, such as a compaction
-    // running beside the write, has completed an instant after it.
+    // it started does not tell whether metadata compaction is due. Nor does a
+    // write's listing once another handle, such as a compaction running
+    // beside the write, has completed an instant after it.
     let listed_at_start = !(completed.action == Action::Commit && table.is_mor())
         && table.completed_writes_before_listing == Some(completed_before);
     // Bookkeeping retries on the next write. The write's markers, which
@@ -1532,11 +1543,6 @@ pub(crate) async fn complete_updated_write(
     // lists the timeline after that finds the instant completed.
     let heartbeats = table.heartbeats.clone();
     let bookkeeping = async {
-        if let Err(error) =
-            post_complete_bookkeeping(table, storage.as_ref(), listed_at_start).await
-        {
-            log::warn!("post-commit bookkeeping for {instant} failed: {error}");
-        }
         // Under the lock: a compaction instant minted here sorts above every
         // metadata log block written so far and below every one written later.
         if !(listed_at_start && metadata_compaction::metadata_compaction_not_due(table))
@@ -1550,8 +1556,8 @@ pub(crate) async fn complete_updated_write(
         let _ = table.timeline.reload_completed_commits().await;
     };
     let delete_markers = async {
-        if staged.is_some() {
-            markers::delete_marker_dir(storage.as_ref(), instant).await;
+        if let Some(staged) = staged {
+            markers::delete_markers(storage.as_ref(), instant, staged.marker_files).await;
         } else {
             markers::delete_written_markers(storage.as_ref(), instant).await;
         }
