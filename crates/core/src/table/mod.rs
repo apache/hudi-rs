@@ -1587,6 +1587,8 @@ impl Table {
     ///
     /// Returns [`CoreError::Unsupported`] when the read reaches a file slice whose base file is
     /// still a METADATA_ONLY bootstrap skeleton.
+    /// Returns [`CoreError::MetadataTable`] when this is a metadata table opened as a table;
+    /// read its partitions with [`Self::read_metadata_table_partition_arrow`] on the data table.
     pub async fn get_file_slices(&self, options: &ReadOptions) -> Result<Vec<FileSlice>> {
         let file_slices = self
             .plan_file_slices_with(options, FileStats::Estimate)
@@ -2323,7 +2325,8 @@ impl Table {
     /// and the table plans no file slice for it to read.
     ///
     /// Like a read, this refuses a table whose schema-on-read history renames
-    /// a column or reuses a dropped column's name.
+    /// a column or reuses a dropped column's name, and a metadata table opened
+    /// as a table.
     pub async fn create_file_group_reader_with_options<S, K, V>(
         &self,
         read_options: Option<&ReadOptions>,
@@ -2334,6 +2337,7 @@ impl Table {
         K: AsRef<str>,
         V: Into<String>,
     {
+        self.refuse_metadata_table_read()?;
         self.ensure_readable_schema_history().await?;
         let hudi_opts: HashMap<String, String> = match read_options {
             Some(opts) => self.prepare_reader_options(opts).await?.hudi_options,
@@ -2432,6 +2436,7 @@ impl Table {
     /// `EndTimestamp` for snapshots; `StartTimestamp` / `EndTimestamp`
     /// defaults filled for incremental queries.
     async fn prepare_reader_options(&self, options: &ReadOptions) -> Result<ReadOptions> {
+        self.refuse_metadata_table_read()?;
         if options
             .hudi_options
             .contains_key(crate::storage::reader::CONFIG_DFS_BUFFER_MAX_SIZE)
@@ -2750,6 +2755,8 @@ impl Table {
     ///
     /// Returns [`CoreError::Unsupported`] when the read reaches a file slice whose base file is
     /// still a METADATA_ONLY bootstrap skeleton.
+    /// Returns [`CoreError::MetadataTable`] when this is a metadata table opened as a table;
+    /// read its partitions with [`Self::read_metadata_table_partition_arrow`] on the data table.
     pub async fn read(&self, options: &ReadOptions) -> Result<Vec<RecordBatch>> {
         self.read_with_variant(options, VariantScan::default())
             .await
@@ -2966,6 +2973,8 @@ impl Table {
     ///
     /// Returns [`CoreError::Unsupported`] when the read reaches a file slice whose base file is
     /// still a METADATA_ONLY bootstrap skeleton.
+    /// Returns [`CoreError::MetadataTable`] when this is a metadata table opened as a table;
+    /// read its partitions with [`Self::read_metadata_table_partition_arrow`] on the data table.
     ///
     /// # Example
     /// ```no_run
