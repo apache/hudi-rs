@@ -188,6 +188,40 @@ impl Drop for CompactionInProgress {
     }
 }
 
+/// Automatic compaction execution mode enabled by write configuration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CompactionMode {
+    Inline,
+    Async,
+}
+
+/// Returns the active automatic compaction mode and delta-commit threshold when
+/// `hoodie.compact.inline` or `hoodie.datasource.compaction.async.enable` is
+/// enabled (`Inline` wins if both are set), or `None` when both are off.
+pub(crate) fn commit_compaction_trigger(
+    hudi_configs: &crate::config::HudiConfigs,
+) -> Option<(CompactionMode, usize)> {
+    let options = hudi_configs.as_options();
+    let is_on = |key: &str| {
+        options
+            .get(key)
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("true"))
+    };
+    let mode = if is_on(INLINE_COMPACT) {
+        CompactionMode::Inline
+    } else if is_on(ASYNC_COMPACT) {
+        CompactionMode::Async
+    } else {
+        return None;
+    };
+    let max_delta_commits = options
+        .get(COMPACT_NUM_DELTA_COMMITS)
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|n| *n >= 1)
+        .unwrap_or(DEFAULT_COMPACT_NUM_DELTA_COMMITS);
+    Some((mode, max_delta_commits))
+}
+
 /// After a merge-on-read delta commit, compact when a trigger is configured
 /// and the completed delta commits since the latest compaction reach the
 /// threshold: in the write call under `hoodie.compact.inline`, or on a
@@ -197,25 +231,13 @@ impl Drop for CompactionInProgress {
 /// logged rather than returned and the next delta commit tries again; a
 /// background failure surfaces from [`await_async_compaction`].
 pub(crate) async fn maybe_compact_inline(table: &mut Table) {
-    let options = table.hudi_configs.as_options();
-    let is_on = |key: &str| {
-        options
-            .get(key)
-            .is_some_and(|value| value.trim().eq_ignore_ascii_case("true"))
-    };
-    let (inline, background) = (is_on(INLINE_COMPACT), is_on(ASYNC_COMPACT));
-    if !inline && !background {
+    let Some((mode, max_delta_commits)) = commit_compaction_trigger(&table.hudi_configs) else {
         return;
-    }
-    let max_delta_commits = options
-        .get(COMPACT_NUM_DELTA_COMMITS)
-        .and_then(|value| value.trim().parse::<usize>().ok())
-        .filter(|n| *n >= 1)
-        .unwrap_or(DEFAULT_COMPACT_NUM_DELTA_COMMITS);
+    };
     if delta_commits_since_last_compaction(table) < max_delta_commits {
         return;
     }
-    if inline {
+    if mode == CompactionMode::Inline {
         match compact_table(table).await {
             Ok(CompactionResult {
                 requested_time: Some(instant),

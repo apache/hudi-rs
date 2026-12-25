@@ -103,6 +103,7 @@ struct CompletedInstant {
 /// `max_keep` completed commits, retaining the newest `min_keep`.
 /// `metadata_timeline_dir` is the metadata table's active timeline, when the
 /// table has one.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn archive_timeline_if_needed(
     storage: &Storage,
     timeline_dir: &str,
@@ -110,6 +111,60 @@ pub(crate) async fn archive_timeline_if_needed(
     metadata_timeline_dir: Option<&str>,
     min_keep: usize,
     max_keep: usize,
+) -> Result<()> {
+    archive_timeline_with_compaction_retention(
+        storage,
+        timeline_dir,
+        history_dir,
+        metadata_timeline_dir,
+        min_keep,
+        max_keep,
+        None,
+    )
+    .await
+}
+
+/// Earliest completed instant to retain on a merge-on-read active timeline
+/// so commit-triggered compaction can accumulate `max_delta_commits`
+/// delta commits since the latest completed compaction (matching Java's
+/// `CompactionUtils.getEarliestInstantToRetainForCompaction`).
+fn retain_from_compaction(
+    completed: &[CompletedInstant],
+    max_delta_commits: usize,
+) -> Option<String> {
+    if max_delta_commits == 0 {
+        return None;
+    }
+    let last_compaction_idx = completed.iter().rposition(|c| c.action == "commit");
+    let search_start = last_compaction_idx.map_or(0, |idx| idx + 1);
+    let delta_commits: Vec<&CompletedInstant> = completed[search_start..]
+        .iter()
+        .filter(|c| c.action == "deltacommit")
+        .collect();
+    if let Some(retain_idx) = delta_commits.len().checked_sub(max_delta_commits) {
+        delta_commits
+            .get(retain_idx)
+            .map(|instant| instant.requested.clone())
+    } else if let Some(idx) = last_compaction_idx {
+        Some(completed[idx].requested.clone())
+    } else {
+        delta_commits
+            .first()
+            .map(|instant| instant.requested.clone())
+    }
+}
+
+/// Archive the timeline at `timeline_dir` into `history_dir` if it exceeds
+/// `max_keep` completed commits, retaining `min_keep` as well as any delta
+/// commits needed by commit-triggered compaction.
+pub(crate) async fn archive_timeline_with_compaction_retention(
+    storage: &Storage,
+    timeline_dir: &str,
+    history_dir: &str,
+    metadata_timeline_dir: Option<&str>,
+    min_keep: usize,
+    max_keep: usize,
+    retain_delta_commits_for_compaction: Option<usize>,
 ) -> Result<()> {
     let listed = match storage.list_files(Some(timeline_dir)).await {
         Ok(files) => files,
@@ -241,11 +296,14 @@ pub(crate) async fn archive_timeline_if_needed(
         }
         None => None,
     };
+    let retain_from_compaction = retain_delta_commits_for_compaction
+        .and_then(|max_delta_commits| retain_from_compaction(&completed, max_delta_commits));
     let retain_from = [
         retain_from_pending,
         earliest_replace,
         earliest_savepoint,
         retain_from_metadata,
+        retain_from_compaction,
     ]
     .into_iter()
     .flatten()
@@ -1350,5 +1408,90 @@ mod delete_failure_tests {
             ["10", "20", "30", "40", "50"]
         );
         assert_eq!(active_after_archival(None).await, ["50"]);
+    }
+
+    #[tokio::test]
+    async fn test_archival_retains_delta_commits_for_compaction_trigger() {
+        async fn active_mor_after_archival(
+            commits: &[(&str, &str)],
+            retain_delta_commits: Option<usize>,
+        ) -> Vec<String> {
+            let dir = tempfile::tempdir().unwrap();
+            let timeline = dir.path().join(".hoodie/timeline");
+            std::fs::create_dir_all(&timeline).unwrap();
+            for (suffix, action) in commits {
+                let name = format!("202601010000000{suffix}_202601010000000{suffix}.{action}");
+                std::fs::write(timeline.join(name), b"{}").unwrap();
+            }
+            let base_url = url::Url::from_directory_path(dir.path()).unwrap();
+            let storage = Storage::new_with_object_store(
+                base_url,
+                Arc::new(LocalFileSystem::new()),
+                Arc::new(HudiConfigs::empty()),
+            );
+            super::archive_timeline_with_compaction_retention(
+                storage.as_ref(),
+                ".hoodie/timeline",
+                ".hoodie/timeline/history",
+                None,
+                1,
+                2,
+                retain_delta_commits,
+            )
+            .await
+            .unwrap();
+            let mut active: Vec<String> = std::fs::read_dir(&timeline)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .filter_map(|name| Some(name.split_once('_')?.0[15..].to_string()))
+                .collect();
+            active.sort();
+            active
+        }
+
+        // Before any compaction, all delta commits below the trigger threshold survive.
+        let before_compaction = [
+            ("10", "deltacommit"),
+            ("20", "deltacommit"),
+            ("30", "deltacommit"),
+            ("40", "deltacommit"),
+        ];
+        assert_eq!(
+            active_mor_after_archival(&before_compaction, Some(6)).await,
+            ["10", "20", "30", "40"]
+        );
+        assert_eq!(
+            active_mor_after_archival(&before_compaction, None).await,
+            ["40"]
+        );
+
+        // After a compaction commit, pre-compaction delta commits archive while the
+        // compaction commit and newer delta commits stay active until the next trigger.
+        let after_compaction_below_threshold = [
+            ("10", "deltacommit"),
+            ("20", "deltacommit"),
+            ("30", "commit"),
+            ("40", "deltacommit"),
+            ("50", "deltacommit"),
+        ];
+        assert_eq!(
+            active_mor_after_archival(&after_compaction_below_threshold, Some(5)).await,
+            ["30", "40", "50"]
+        );
+
+        // When enough delta commits already accumulated after the latest compaction,
+        // older pre-trigger delta commits can archive while `max_delta_commits` survive.
+        let post_compaction_above_threshold = [
+            ("10", "commit"),
+            ("20", "deltacommit"),
+            ("30", "deltacommit"),
+            ("40", "deltacommit"),
+            ("50", "deltacommit"),
+            ("60", "deltacommit"),
+        ];
+        assert_eq!(
+            active_mor_after_archival(&post_compaction_above_threshold, Some(3)).await,
+            ["40", "50", "60"]
+        );
     }
 }

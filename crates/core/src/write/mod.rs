@@ -68,9 +68,9 @@ pub use rewrite::handles::{
 };
 pub use rewrite::{CompactionResult, UpsertOptions};
 pub(crate) use rewrite::{
-    await_async_compaction, compact_table, delete_filter, delete_keys, delete_records,
-    dynamic_partition_overwrite_batches, maybe_compact_inline, overwrite_batches, update_filter,
-    upsert_batches,
+    await_async_compaction, commit_compaction_trigger, compact_table, delete_filter, delete_keys,
+    delete_records, dynamic_partition_overwrite_batches, maybe_compact_inline, overwrite_batches,
+    update_filter, upsert_batches,
 };
 pub(crate) use rewrite::{ensure_parquet_base_file_format, ensure_writable_table_version};
 pub use savepoint::Savepoint;
@@ -959,13 +959,19 @@ pub(crate) async fn post_complete_bookkeeping(
         let metadata_timeline = (table.is_metadata_table_enabled()
             && table.get_metadata_table_partitions().contains(&files))
         .then_some(metadata_compaction::MDT_TIMELINE);
-        archival::archive_timeline_if_needed(
+        let retain_delta_commits = table
+            .is_mor()
+            .then(|| commit_compaction_trigger(&table.hudi_configs))
+            .flatten()
+            .map(|(_, max_delta_commits)| max_delta_commits);
+        archival::archive_timeline_with_compaction_retention(
             storage,
             &crate::write::append::timeline_dir(table),
             &crate::timeline::lsm_tree::history_dir(&table.hudi_configs),
             metadata_timeline,
             min_keep,
             max_keep,
+            retain_delta_commits,
         )
         .await?;
     }

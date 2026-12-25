@@ -767,3 +767,95 @@ async fn test_archival_without_a_metadata_table_does_not_wait() {
         assert_eq!(read_row_count(dir.path()).await, 5);
     }
 }
+
+/// On a merge-on-read table with commit-triggered compaction, archival keeps
+/// the delta commits counting toward the next compaction even when
+/// `hoodie.compact.inline.max.delta.commits` exceeds `hoodie.keep.max.commits`.
+/// Once compaction completes, the next write archives the older compaction
+/// and pre-compaction delta commits as expected.
+/// Part of #1535.
+#[tokio::test]
+async fn test_archival_keeps_delta_commits_for_compaction() {
+    let dir = tempdir().unwrap();
+    let mut table = Table::create(dir.path().to_str().unwrap())
+        .with_table_name("trips")
+        .with_table_type(TableTypeValue::MergeOnRead)
+        .with_record_key_fields(["id"])
+        .with_partition_fields(["city"])
+        .with_option("hoodie.compact.inline", "true")
+        .with_option("hoodie.compact.inline.max.delta.commits", "8")
+        .with_option("hoodie.keep.min.commits", "2")
+        .with_option("hoodie.keep.max.commits", "3")
+        .with_option("hoodie.metadata.compact.max.delta.commits", "1")
+        .create()
+        .await
+        .unwrap();
+
+    let timeline = dir.path().join(".hoodie/timeline");
+    let mut compactions = std::collections::BTreeSet::new();
+    for i in 0..24 {
+        table.upsert([batch(vec![("a", "sf", i)])]).await.unwrap();
+        compactions.extend(completed_commits(&timeline));
+    }
+
+    assert_eq!(
+        compactions.len(),
+        3,
+        "expected compaction after 8th, 16th, and 24th delta commits despite keep 2..3: {compactions:?}"
+    );
+
+    // Next write crosses `keep.max` and archives the compaction and older
+    // pre-compaction delta commits down within the configured keep window.
+    table.upsert([batch(vec![("a", "sf", 24)])]).await.unwrap();
+    let active_after_reset: Vec<String> = std::fs::read_dir(&timeline)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| (n.ends_with(".commit") || n.ends_with(".deltacommit")) && n.contains('_'))
+        .collect();
+    assert!(
+        active_after_reset.len() <= 3,
+        "expected archival to prune pre-compaction delta commits within keep.max=3: {active_after_reset:?}"
+    );
+
+    let rows = table
+        .read(&hudi_core::table::ReadOptions::new())
+        .await
+        .unwrap();
+    assert_eq!(rows.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+    assert_eq!(value_for_key(&rows, "a"), Some(24));
+}
+
+#[tokio::test]
+async fn test_archival_keeps_delta_commits_for_async_compaction() {
+    let dir = tempdir().unwrap();
+    let mut table = Table::create(dir.path().to_str().unwrap())
+        .with_table_name("trips")
+        .with_table_type(TableTypeValue::MergeOnRead)
+        .with_record_key_fields(["id"])
+        .with_partition_fields(["city"])
+        .with_option("hoodie.datasource.compaction.async.enable", "true")
+        .with_option("hoodie.compact.inline.max.delta.commits", "6")
+        .with_option("hoodie.keep.min.commits", "2")
+        .with_option("hoodie.keep.max.commits", "3")
+        .with_option("hoodie.metadata.compact.max.delta.commits", "1")
+        .create()
+        .await
+        .unwrap();
+
+    for i in 0..6 {
+        table.upsert([batch(vec![("a", "sf", i)])]).await.unwrap();
+    }
+
+    let compacted = table.await_compaction().await.unwrap();
+    assert!(
+        compacted.is_some(),
+        "async compaction must run once 6 delta commits accumulate despite keep 2..3"
+    );
+    let compactions = completed_commits(&dir.path().join(".hoodie/timeline"));
+    assert_eq!(
+        compactions.len(),
+        1,
+        "expected 1 compaction commit: {compactions:?}"
+    );
+}
