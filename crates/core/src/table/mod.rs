@@ -2319,6 +2319,12 @@ impl Table {
     /// defaults filled for incremental queries.
     async fn prepare_reader_options(&self, options: &ReadOptions) -> Result<ReadOptions> {
         self.refuse_metadata_table_read()?;
+        if options
+            .hudi_options
+            .contains_key(crate::storage::reader::CONFIG_DFS_BUFFER_MAX_SIZE)
+        {
+            crate::storage::reader::stream_window_size(&HudiConfigs::new(&options.hudi_options))?;
+        }
         let mut options = options.with_sanitized_timestamps();
         // Only `resolve_as_of_version` sets it.
         options

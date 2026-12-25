@@ -30,6 +30,7 @@ pub mod log_block;
 pub mod log_format;
 pub mod reader;
 pub mod scanner;
+pub mod summary;
 pub mod writer;
 
 pub use log_block::{BlockMetadataKey, BlockType};
