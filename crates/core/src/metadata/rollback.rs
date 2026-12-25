@@ -19,6 +19,7 @@
 
 use crate::Result;
 use crate::error::CoreError;
+use crate::metadata::decode_first_record;
 use apache_avro::Reader as AvroReader;
 use apache_avro::from_value;
 use serde::{Deserialize, Serialize};
@@ -259,6 +260,18 @@ impl HoodieRollbackMetadata {
 
     pub fn from_avro_bytes(bytes: &[u8]) -> Result<Self> {
         read_single_record(bytes)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RestorePlan {
+    pub(crate) instants_to_rollback: Vec<HoodieInstantInfo>,
+}
+
+impl RestorePlan {
+    pub(crate) fn from_avro_bytes(bytes: &[u8]) -> Result<Self> {
+        decode_first_record(bytes, "restore plan")
     }
 }
 

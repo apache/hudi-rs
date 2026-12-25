@@ -39,7 +39,9 @@ pub(crate) mod validation;
 pub use crate::config::read_options::{QueryType, ReadOptions};
 pub use crate::index::{HoodieKey, SimpleIndex};
 pub use crate::write::TableCreateBuilder;
-pub use crate::write::{AppendOptions, CompactionResult, Savepoint, UpsertOptions, WriteResult};
+pub use crate::write::{
+    AppendOptions, CompactionResult, Savepoint, SavepointOptions, UpsertOptions, WriteResult,
+};
 pub use history::HistoryEntry;
 
 use crate::Result;
@@ -1257,10 +1259,81 @@ impl Table {
         .await
     }
 
+    /// Savepoint the latest completed commit, so that Java's cleaner keeps its
+    /// file slices, archival stops at it, and Spark can restore the table to
+    /// it. A Java writer with `hoodie.archive.beyond.savepoint=true` archives
+    /// commits after it, which a later restore does not roll back; Java refuses
+    /// that restore only in a session that sets the config too.
+    ///
+    /// The savepoint lists, per partition, every file of the latest file slices
+    /// and is written as Java writes it, so Spark's `show_savepoints`,
+    /// `rollback_to_savepoint` and cleaner honour it.
+    ///
+    /// The commit is the latest one on storage when the savepoint is planned,
+    /// which can be newer than what this handle has read; the returned
+    /// [`Savepoint`] names it. The handle's timeline is reloaded even when the
+    /// call fails.
+    ///
+    /// Java's cleaner has one exception: it deletes the directory of a
+    /// partition with no live file group left, such as a dropped one, along
+    /// with the savepointed files in it.
+    ///
+    /// # Errors
+    ///
+    /// [`CoreError::TimelineNoCommit`] on a table without a commit;
+    /// [`CoreError::InvalidValue`] when the commit already has a savepoint or is
+    /// older than the commits the latest clean retains,
+    /// while a rollback or restore that undoes it or an earlier commit, or a
+    /// write requested before it other than a compaction, is pending, or when
+    /// such a write completed after it, which Spark's restore would roll back;
+    /// [`CoreError::Unsupported`] on a table version this writer does not write,
+    /// on a table set up for concurrent writers or with several base file
+    /// formats, or when instants after a still active commit are archived, as
+    /// they are for a moment while another process archives;
+    /// [`CoreError::Timeline`] when the plan of a clean or restore cannot be read;
+    /// [`CoreError::WriteConflict`] when the timeline keeps changing while the
+    /// savepoint is planned.
+    ///
+    /// Dropping the future once the savepoint is being written does not stop the
+    /// write: a task on the same runtime finishes it, and holds the table's lock
+    /// until then.
+    pub async fn create_savepoint(&mut self, options: SavepointOptions) -> Result<Savepoint> {
+        boxed(crate::write::savepoint::create_savepoint(self, options)).await
+    }
+
     /// The completed savepoints on the timeline this handle listed, oldest
     /// commit first, whichever engine wrote them.
     pub async fn savepoints(&self) -> Result<Vec<Savepoint>> {
         boxed(crate::write::savepoint::list_savepoints(self)).await
+    }
+
+    /// Delete the savepoint of the commit requested at `instant_time`.
+    ///
+    /// # Errors
+    ///
+    /// [`CoreError::InvalidValue`] when that commit has no savepoint, nor a
+    /// leftover file of one from a create or delete that crashed;
+    /// [`CoreError::Unsupported`] on a table version this writer does not write
+    /// or a table set up for concurrent writers.
+    pub async fn delete_savepoint(&mut self, instant_time: &str) -> Result<()> {
+        boxed(crate::write::savepoint::delete_savepoint(
+            self,
+            instant_time,
+        ))
+        .await
+    }
+
+    pub(crate) async fn savepoint_slices(&self, view: &TimelineView) -> Result<Vec<FileSlice>> {
+        Box::pin(self.get_file_slices_in_view(
+            view.as_of_timestamp(),
+            std::future::ready(Ok(view)),
+            &[],
+            false,
+            KeyLookup::Skip,
+            FileStats::Skip,
+            &[],
+        ))
+        .await
     }
 
     /// UPDATE: set columns from a single-row batch on rows matching `filter`.

@@ -278,7 +278,8 @@ timeline is *not* archived yet. Like Java's archiver, this one keeps every data
 commit from the first that completed after the latest MDT compaction was
 requested, and archives nothing before the first MDT compaction: Java's MDT
 archiver goes as far as the active data timeline, and a reader skips the MDT log
-blocks of an instant that is active on neither timeline (§3.3).
+blocks of an instant that is active on neither timeline (§3.3). Archival of the
+data timeline stops at the first completed savepoint.
 
 ## 4. Writing data
 
@@ -293,6 +294,7 @@ blocks of an instant that is active on neither timeline (§3.3).
 | `overwrite` | `INSERT_OVERWRITE_TABLE`: replaces all file groups via a replacecommit. |
 | `dynamic_partition_overwrite` | `INSERT_OVERWRITE`: replaces only the partitions present in the input. |
 | `compact` | MOR only: every latest file slice with log files gets a new base file of its merged rows under one compaction instant (§4.6). |
+| `create_savepoint` / `delete_savepoint` | Savepoint the latest completed commit, or delete a savepoint (§4.7). |
 
 ### 4.2 Indexing
 
@@ -387,6 +389,69 @@ instead. Only plans marked `compactor=hudi-rs` in their `extraMetadata` are
 rolled back, and a pending plan another engine scheduled fails the compaction.
 Each write's eager rollback leaves pending compactions alone, so a background
 compaction is never rolled back by a concurrent write of the same process.
+
+### 4.7 Savepoints
+
+A savepoint of commit `T` (Java `SavepointActionExecutor`) is
+`{T}.savepoint.inflight`, empty, then `{T}_{completion}.savepoint` holding
+`HoodieSavepointMetadata`: per partition, the base and log file names of the
+latest file slice at or before `T`, planned as a snapshot read as of `T`.
+`T` is the latest completed commit and must not have a savepoint. As in Java, it
+must not be older than the commits the latest clean retains, or is to retain,
+which it can be after a restore. A pending
+write requested before `T`, other than a compaction, refuses it too, which Java
+does not do: once complete, a read as of `T` uses the files it wrote, which the
+savepoint does not pin. So does a commit requested before `T` that completed
+after it, unless the earlier one is a merge-on-read compaction: the savepoint
+pins its files, but Java's restore goes by completion time and would delete
+them. So does a pending rollback or restore that undoes `T` or a commit before
+it. Java rolls back no commit that has a savepoint, so one of `T` could not
+finish, and by default Spark retries a rollback before each write. One of an
+earlier commit can delete files the savepoint lists. Java's cleaner does not
+spare a savepointed file in a partition with no live file group left, such as a
+dropped one, since it deletes that directory.
+
+The plan runs unlocked. Under the table lock the timeline is listed again, the
+create starts over if any clean, rollback or restore, or any instant at or
+before `T`, changed, and both files are put create-if-absent. A commit that
+completes after `T` in between does not matter, so `T` may no longer be the latest
+one. An inflight file
+left by a crash pins nothing and is replaced by the next create or removed by
+the next delete. Delete removes the completed file, then the inflight one.
+Neither writes to the metadata table, as in Java. The change is durable once
+its files are, so a timeline reload that fails afterwards is only logged. A store
+can keep the completed file and still report a failure, so after one the timeline
+is listed for that file, whose name holds the completion time of this attempt.
+
+A create whose caller stops waiting still finishes while its runtime runs, and
+the lock is held until it is done. A store can finish a put whose caller
+is gone, and a create that took the lock before that would write a second
+savepoint of `T`, which one Spark delete does not remove. That can still happen
+when the process ends during the put, or when the file lands after the listing that
+follows a failed one.
+
+Details of these checks:
+
+- A savepoint file in the timeline layout 1 name form counts as a savepoint of
+  `T`, as in Java.
+- An instant before the active timeline counts as committed, as for reads.
+- A pending rollback whose plan does not parse is ignored. Java skips or deletes
+  it.
+- Commits completed at the same time are ordered by requested time, as in Java.
+
+Savepoints are written on table versions 8 and 9 only, and not on a table with
+several base file formats or with an instant archived after a commit that is still
+active, since files of either are missing from the listing. Java leaves the second
+state with `hoodie.archive.beyond.savepoint=true`. An archived clean counts too,
+so a table upgraded from version 6 can be refused until its older commits are
+archived. A create that runs while another process archives can be refused too, as
+the history is written before the active files are deleted; calling it again helps. History files are matched by the two instants in their names. One that
+names its newer instant first, as that upgrade can write, does not bound its
+instants, so its rows are read. One whose name looks ordered can still hold a
+newer instant than it names, which goes unnoticed: a savepoint is then allowed
+although a commit after a still active one is archived, and leaves out that
+commit's files, as reads of the table leave out its rows. Finding it would take
+reading every history file.
 
 ## 5. Metadata table
 
@@ -526,6 +591,7 @@ Colocated unit tests plus dedicated integration suites under
 | `table_write_timeline_tests.rs` | Instant naming, completion times, fencing files, inflight/requested metadata, MDT fencing by the data timeline. |
 | `table_write_rollback_tests.rs` | Marker writing, eager rollback of failed writes, orphan MDT cleanup, rollback plan/metadata files. |
 | `table_write_archival_tests.rs` | LSM archival trigger/layout (`manifest_N`, `_version_`, level-0 parquet), reads spanning archived instants, MDT archival skip. |
+| `table_write_savepoint_tests.rs` | Savepoint file lists (COW, MOR, after a compaction, with and without a metadata table), refusals, delete and recreate, crash leftovers, archival stopping at a savepoint. |
 | `table_write_tv9_tests.rs` | Table-version 9 specifics: property keys, ordering fields, V2 stats encoding; tv8 byte-stability. |
 | `table_write_sizing_tests.rs` | Small-file packing, insert bucket assignment, parallel/sequential write equivalence. |
 | `table_read_tests.rs` | Read semantics against checked-in fixture tables, including completion-time incremental queries and manual-reader/table-read agreement. |
@@ -575,7 +641,10 @@ The acceptance gate for interop lives in
   planned file group are refused, other writes and rs compaction go around
   it, and after Spark runs the clustering both engines read every write rs
   made.
-- **N — savepoints**: rs lists a Spark savepoint and stops archival at it.
+- **N — savepoints**: Spark lists an rs savepoint, keeps its files through
+  cleaning and archival, and restores the table to it, with and without the
+  metadata table rs wrote (COW and MOR); rs lists a Spark savepoint, stops
+  archival at it, and deletes it.
 
 ## 8. Module map
 
@@ -598,6 +667,7 @@ crates/core/src/write/
   markers.rs    marker files (timeline-server-based format)
   rollback.rs   eager rollback of failed writes
   archival.rs   LSM timeline archival
+  savepoint.rs  create and delete savepoints
   lock.rs       LockProvider + InProcessLockProvider, refused lock settings
   heartbeat.rs  writer heartbeats (Java HoodieHeartbeatClient)
   keygen.rs     record keys and partition paths for write batches
