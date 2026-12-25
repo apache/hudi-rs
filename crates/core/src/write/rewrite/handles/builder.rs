@@ -223,7 +223,7 @@ impl<H> WriteHandleBuilder<H> {
                 }
             }
         }
-        if let Some((field, _)) = DeleteContext::get_custom_delete_marker(&self.options) {
+        if let Some((field, _)) = DeleteContext::get_custom_delete_marker(&self.options)? {
             return Err(CoreError::Unsupported(format!(
                 "staged writes do not support custom delete marker field '{field}'"
             )));

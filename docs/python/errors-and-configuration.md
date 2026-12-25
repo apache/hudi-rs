@@ -51,10 +51,13 @@ The binding raises built-in exceptions for invalid Python arguments:
 | `TypeError` | an argument of the wrong Python type, such as a list as an `IN` filter value |
 | `RuntimeError` | a call on a `HudiTable` another thread is writing through (see [Concurrency](concurrency.md#threads)) |
 
-Subclasses of `HudiCoreError` per kind of failure are not yet available.
+Some kinds of failure raise a subclass of `HudiCoreError`, such as `HudiWriteConflictError` when
+another write on the table is still running (see
+[One writer per table](concurrency.md#one-writer-per-table)). The docstrings in
+[`_internal.pyi`](../../python/hudi/_internal.pyi) describe each one.
 
 A write that fails before its last step leaves no commit behind: readers keep seeing the table
-as before, and the next write rolls back the partial files (see
+as before, and a later write rolls back the partial files (see
 [Maintenance](maintenance.md#failed-writes), which covers the version 6 exception). The last
 step stores the completed instant, and storage can report that write as failed after keeping
 it, so the commit may be visible after all. Retrying an `upsert`, an `update`, an overwrite or

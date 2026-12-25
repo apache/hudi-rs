@@ -2438,8 +2438,9 @@ mod tests {
             Field::new("_hoodie_record_key", DataType::Utf8, false),
             Field::new("_hoodie_operation", DataType::Utf8, true),
         ]));
-        let delete_ctx =
-            DeleteContext::from_props(&HashMap::new()).with_reader_schema(reader_schema);
+        let delete_ctx = DeleteContext::from_props(&HashMap::new())
+            .unwrap()
+            .with_reader_schema(reader_schema);
         assert_eq!(delete_ctx.hoodie_operation_pos, Some(1));
 
         let writer_schema = Arc::new(Schema::new(vec![
