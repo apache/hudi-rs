@@ -52,7 +52,8 @@ impl SimpleIndex {
             .collect())
     }
 
-    async fn copies_by_record_key(
+    /// [`Self::stored_copies`] by record key.
+    pub(super) async fn copies_by_record_key(
         &self,
         table: &Table,
         keys: &[HoodieKey],

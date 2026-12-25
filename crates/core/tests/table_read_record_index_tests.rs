@@ -21,7 +21,7 @@
 
 use std::sync::Arc;
 
-use arrow_array::{Int64Array, RecordBatch, StringArray};
+use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use hudi_core::config::table::TableTypeValue;
 use hudi_core::index::HoodieKey;
@@ -172,6 +172,100 @@ async fn test_key_filter_reads_only_the_indexed_file_group() {
         slices_and_ids(&table, &filters(&[("id", "=", "zz")])).await,
         (0, vec![])
     );
+}
+
+/// A copy of the merge-on-read table that Spark wrote with `k1` and `k2` in
+/// partition `x` and `k1` and `k3` in partition `y`. The record index lacks `k1`
+/// (`crates/test/data/record_index`).
+fn missing_key_table() -> String {
+    let zip = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../test/data/record_index/mor_missing_key.zip");
+    let dir = hudi_test::extract_test_table_fresh(&zip);
+    dir.join("mor_missing_key").to_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn test_key_filter_reads_a_row_whose_key_the_index_lacks() {
+    let mut table = Table::new(&missing_key_table()).await.unwrap();
+    // Compaction moves the rows to base files and leaves the index as it is.
+    for compacted in [false, true] {
+        if compacted {
+            table.compact().await.unwrap();
+        }
+        for (operator, value, slices, ids) in [
+            ("=", "k1", 2, vec!["k1", "k1"]),
+            ("IN", "k1,k3", 2, vec!["k1", "k1", "k3"]),
+            ("=", "k2", 1, vec!["k2"]),
+            ("=", "absent", 2, vec![]),
+        ] {
+            assert_eq!(
+                slices_and_ids(&table, &filters(&[("id", operator, value)])).await,
+                (slices, ids.into_iter().map(String::from).collect()),
+                "{operator} {value}, compacted: {compacted}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_delete_removes_a_row_whose_key_the_index_lacks() {
+    let key = |record_key: &str, partition_path: &str| HoodieKey {
+        record_key: record_key.to_string(),
+        partition_path: partition_path.to_string(),
+    };
+    for (keys, left) in [
+        (vec![key("k1", "")], vec!["k2", "k3"]),
+        (vec![key("k1", "y")], vec!["k1", "k2", "k3"]),
+        (
+            vec![key("k1", ""), key("k2", ""), key("k3", "x")],
+            vec!["k3"],
+        ),
+        (vec![key("absent", "")], vec!["k1", "k1", "k2", "k3"]),
+    ] {
+        let mut table = Table::new(&missing_key_table()).await.unwrap();
+        let result = table.delete_keys(keys.clone()).await.unwrap();
+        assert_eq!(result.num_deletes, 4 - left.len(), "{keys:?}");
+        assert_eq!(result.requested_time.is_some(), left.len() < 4, "{keys:?}");
+        let (_, ids) = slices_and_ids(&table, &ReadOptions::new()).await;
+        assert_eq!(ids, left, "{keys:?}");
+    }
+
+    // Compaction moves the rows to base files. After the delete, an upsert of
+    // the key adds the only row.
+    let mut table = Table::new(&missing_key_table()).await.unwrap();
+    assert!(table.compact().await.unwrap().requested_time.is_some());
+    assert_eq!(table.delete("id = 'k1'").await.unwrap().num_deletes, 2);
+    let (_, ids) = slices_and_ids(&table, &ReadOptions::new()).await;
+    assert_eq!(ids, ["k2", "k3"]);
+    let row = RecordBatch::try_from_iter([
+        ("id", Arc::new(StringArray::from(vec!["k1"])) as ArrayRef),
+        ("v", Arc::new(StringArray::from(vec!["new"]))),
+        ("ts", Arc::new(Int64Array::from(vec![4]))),
+        ("p", Arc::new(StringArray::from(vec!["x"]))),
+    ])
+    .unwrap();
+    table.upsert([row]).await.unwrap();
+    let (_, ids) = slices_and_ids(&table, &ReadOptions::new()).await;
+    assert_eq!(ids, ["k1", "k2", "k3"]);
+}
+
+/// The base files still have the deleted rows, which a table that is set to
+/// read base files only, or to leave log files unmerged, returns.
+#[tokio::test]
+async fn test_a_repeated_delete_of_a_key_the_index_lacks_removes_nothing() {
+    for setting in [
+        ("hoodie.read.use.read_optimized.mode", "true"),
+        ("hoodie.datasource.merge.type", "skip_merge"),
+    ] {
+        let mut table = Table::new_with_options(&missing_key_table(), [setting])
+            .await
+            .unwrap();
+        for (num_deletes, commits) in [(2, true), (0, false)] {
+            let result = table.delete("id = 'k1'").await.unwrap();
+            assert_eq!(result.num_deletes, num_deletes, "{setting:?}");
+            assert_eq!(result.requested_time.is_some(), commits, "{setting:?}");
+        }
+    }
 }
 
 #[tokio::test]
@@ -382,15 +476,22 @@ async fn test_a_version_leaving_out_a_later_completed_commit_does_not_use_the_in
     let history = reader.get_history(Some(2)).await.unwrap();
     assert_eq!(history[0].requested_time, delete_time);
     assert_eq!(history[1].version, Some(3));
-    let key = filters(&[("id", "=", "k04")]);
-    assert_eq!(
-        slices_and_ids(&reader, &key.clone().with_as_of_version(3)).await,
-        (3, vec!["k04".to_string()])
-    );
-    assert_eq!(
-        slices_and_ids(&reader, &key.with_as_of_version(4)).await,
-        (0, vec![])
-    );
+    let deleted = filters(&[("id", "=", "k04")]);
+    for (version, ids) in [(3, vec!["k04".to_string()]), (4, vec![])] {
+        assert_eq!(
+            slices_and_ids(&reader, &deleted.clone().with_as_of_version(version)).await,
+            (3, ids),
+            "version {version}"
+        );
+    }
+    let kept = filters(&[("id", "=", "k05")]);
+    for (version, slices) in [(3, 3), (4, 1)] {
+        assert_eq!(
+            slices_and_ids(&reader, &kept.clone().with_as_of_version(version)).await,
+            (slices, vec!["k05".to_string()]),
+            "version {version}"
+        );
+    }
 }
 
 /// Spark-written partitioned tables whose metadata table holds an instant
@@ -512,10 +613,14 @@ async fn test_a_read_optimized_read_does_not_use_the_index() {
         .unwrap();
 
     let reader = Table::new(dir.path().to_str().unwrap()).await.unwrap();
-    let options = filters(&[("id", "=", "k04")])
-        .with_hudi_option("hoodie.read.use.read_optimized.mode", "true");
-    let (_, ids) = slices_and_ids(&reader, &options).await;
-    assert_eq!(ids, vec!["k04".to_string()]);
+    for id in ["k04", "k05"] {
+        let options = filters(&[("id", "=", id)])
+            .with_hudi_option("hoodie.read.use.read_optimized.mode", "true");
+        assert_eq!(
+            slices_and_ids(&reader, &options).await,
+            (3, vec![id.to_string()])
+        );
+    }
 }
 
 /// A commit pending when the table was opened and completed before this

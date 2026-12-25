@@ -1508,7 +1508,8 @@ impl HudiTable {
     ///   stats pruning applies only for COW tables or MOR read-optimized mode.
     ///   With the record-level index, ``=`` or ``IN`` filters on the record key
     ///   keep only the file groups the index names (latest snapshot only, not in
-    ///   read-optimized mode).
+    ///   read-optimized mode). On a MOR table, a key the index lacks keeps every
+    ///   file group.
     ///   When footer stats are loaded for pruning, exact ``num_records``,
     ///   ``byte_size``, and column stats are attached to the returned slices.
     /// - Incremental: slices changed in ``(options.start_timestamp,
@@ -1934,7 +1935,8 @@ impl HudiTable {
     /// Parameters:
     ///     predicate (str): A single binary predicate such as ``"id IN ('t1', 't2')"``.
     ///         ``AND`` and ``OR`` are not supported; quote a value with spaces or symbols in it.
-    ///         Predicates on the record key use the index; others scan the table.
+    ///         Predicates on the record key use the index; others, and on a MOR table those with a
+    ///         key the index lacks, scan the table.
     ///
     /// Returns:
     ///     HudiWriteResult: No commit is created when nothing matches.

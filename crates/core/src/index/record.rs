@@ -30,7 +30,7 @@ use crate::file_group::base_file::reader::{KeyMatcher, KeyPredicate};
 use crate::file_group::log_file::LogFile;
 use crate::file_group::log_file::scanner::{HFileRecordGroup, LogFileScanner};
 use crate::hfile::{HFileReader, HFileRecord};
-use crate::index::{CopyGroup, CopyGrouper, HoodieIndex, HoodieKey, RecordLocation};
+use crate::index::{CopyGroup, CopyGrouper, HoodieIndex, HoodieKey, RecordLocation, SimpleIndex};
 use crate::metadata::table::encode::RecordIndexDecoder;
 use crate::metadata::table::records::MetadataPartitionType;
 use crate::storage::Storage;
@@ -88,6 +88,9 @@ impl HoodieIndex for RecordIndex {
 
 /// [`crate::index::TableIndex::stored_copy_groups`] through the record index, which holds at most
 /// one copy per record key; a key with a partition path counts only a copy in that partition.
+///
+/// Keys that the index lacks are looked up in the file slices, as Spark can store a row in a log
+/// file without adding its key (<https://github.com/apache/hudi/issues/21448>).
 pub(super) async fn stored_copy_groups(
     table: &Table,
     keys: &[HoodieKey],
@@ -98,18 +101,26 @@ pub(super) async fn stored_copy_groups(
     let storage = table.file_system_view.storage.clone();
     let record_keys: Vec<&str> = keys.iter().map(|key| key.record_key.as_str()).collect();
     let found = lookup_record_index(table, storage, &record_keys).await?;
+    let missing: Vec<HoodieKey> = keys
+        .iter()
+        .filter(|key| !found.contains_key(&key.record_key))
+        .cloned()
+        .collect();
+    let scanned = SimpleIndex.copies_by_record_key(table, &missing).await?;
     let mut grouper = CopyGrouper::with_capacity(keys.len());
     for (position, key) in keys.iter().enumerate() {
-        let Some(location) = found.get(key.record_key.as_str()) else {
-            continue;
+        let mut add = |partition_path, file_id| {
+            if key.partition_path.is_empty() || key.partition_path == partition_path {
+                grouper.add(&key.record_key, position, partition_path, file_id);
+            }
         };
-        if key.partition_path.is_empty() || key.partition_path == location.partition_path {
-            grouper.add(
-                &key.record_key,
-                position,
-                &location.partition_path,
-                &location.file_id,
-            );
+        match found.get(&key.record_key) {
+            Some(location) => add(&location.partition_path, &location.file_id),
+            None => scanned
+                .get(&key.record_key)
+                .into_iter()
+                .flatten()
+                .for_each(|location| add(&location.partition_path, &location.file_id)),
         }
     }
     Ok(grouper.finish())
@@ -135,8 +146,20 @@ async fn lookup_record_index(
         .unwrap_or_default())
 }
 
-/// The file groups holding `record_keys` in the snapshot whose latest commit
-/// is `as_of`, or `None` when the index cannot answer for that snapshot.
+/// What the record index says about the record keys of a read.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum KeyFileGroups {
+    /// The file groups that can hold the keys, by partition path and file id.
+    Located(HashSet<(String, String)>),
+    /// The index lacks a key that the table may hold: Spark can store a row in
+    /// a log file of a merge-on-read table without adding its key
+    /// (<https://github.com/apache/hudi/issues/21448>).
+    MissingKey,
+}
+
+/// The file groups holding `record_keys`, which are distinct, in the snapshot
+/// whose latest commit is `as_of`, or `None` when the index cannot answer for
+/// that snapshot.
 ///
 /// `snapshot_valid_instants` is the valid-instant set a plan of the snapshot
 /// already built; see [`lookup_as_of`].
@@ -145,21 +168,28 @@ pub(crate) async fn locate_file_groups(
     record_keys: &[&str],
     as_of: &str,
     snapshot_valid_instants: Option<&HashSet<String>>,
-) -> Result<Option<HashSet<(String, String)>>> {
+) -> Result<Option<KeyFileGroups>> {
     let storage = table.file_system_view.storage.clone();
-    Ok(lookup_as_of(
+    let found = lookup_as_of(
         table,
         storage,
         record_keys,
         Some(as_of),
         snapshot_valid_instants,
     )
-    .await?
-    .map(file_groups_of))
+    .await?;
+    Ok(found.map(|found| {
+        if table.is_mor() && found.len() < record_keys.len() {
+            KeyFileGroups::MissingKey
+        } else {
+            KeyFileGroups::Located(file_groups_of(found))
+        }
+    }))
 }
 
-/// As [`locate_file_groups`] for keys that are known to be in the snapshot:
-/// `None` as well when the index does not hold every one of them.
+/// The file groups holding `record_keys`, which are known to be in the
+/// snapshot, as [`locate_file_groups`] finds them; `None` as well when the
+/// index does not hold every one of them.
 pub(super) async fn locate_file_groups_of_existing(
     table: &Table,
     record_keys: &[&str],
@@ -1526,7 +1556,10 @@ mod tests {
         let (from_storage_located, snapshot_located) =
             (from_storage_located.unwrap(), snapshot_located.unwrap());
         assert_eq!(snapshot_located, from_storage_located);
-        assert!(snapshot_located.is_some_and(|groups| !groups.is_empty()));
+        assert!(matches!(
+            snapshot_located,
+            Some(KeyFileGroups::Located(groups)) if !groups.is_empty()
+        ));
         let lists = |requests: &[crate::storage::recording::Request]| {
             requests
                 .iter()

@@ -80,7 +80,8 @@ print(result.num_deletes)
 ```
 
 A predicate on the record key with `=` or `IN` finds the rows through the record index; any
-other predicate reads the table to find them.
+other predicate reads the table to find them. On a merge-on-read table, the delete also
+reads the table when a key is not in the record index.
 
 ## Predicate grammar
 

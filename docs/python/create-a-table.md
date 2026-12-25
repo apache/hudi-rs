@@ -149,7 +149,8 @@ By default a new table has a metadata table holding file listings, column stats,
 stats and the record-level index, all kept up to date on every write. The record index lets an
 upsert or delete find the file holding each key without scanning the table. It also lets a
 read with an `=` or `IN` filter open only the files that hold those keys, when the record key is
-a single string field and the filter is on it or on `_hoodie_record_key`.
+a single string field and the filter is on it or on `_hoodie_record_key`. On a merge-on-read
+table, a read or delete by key skips no files when one of the keys is not in the index.
 
 The create arguments `metadata_table_enabled`, `record_index_enabled`,
 `column_stats_enabled` and `partition_stats_enabled` turn these off. Turning the metadata
