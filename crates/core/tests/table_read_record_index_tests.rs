@@ -563,3 +563,53 @@ async fn test_a_read_after_a_write_sees_a_commit_that_was_pending_at_open() {
     let (_, ids) = slices_and_ids(&handle, &filters(&[("id", "=", "k04")])).await;
     assert_eq!(ids, vec!["k04".to_string()]);
 }
+
+/// One key appended to two partitions. The index keeps only its last location,
+/// so a filter that rules that one out must not take the index's word.
+#[tokio::test]
+async fn test_repeated_key_is_found_outside_its_indexed_location() {
+    for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
+        let dir = tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        let mut table = Table::create(path)
+            .with_table_name("t")
+            .with_record_key_fields(["id"])
+            .with_partition_fields(["p"])
+            .with_table_type(table_type)
+            .with_record_index_enabled(true)
+            .with_option("hoodie.parquet.small.file.limit", "0")
+            .create()
+            .await
+            .unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Utf8, false),
+            Field::new("value", DataType::Int64, false),
+            Field::new("p", DataType::Utf8, false),
+        ]));
+        for (partition, value) in [("x", 1), ("y", 2)] {
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(StringArray::from(vec!["k1"])),
+                    Arc::new(Int64Array::from(vec![value])),
+                    Arc::new(StringArray::from(vec![partition])),
+                ],
+            )
+            .unwrap();
+            table.append([batch]).await.unwrap();
+        }
+        let table = Table::new(path).await.unwrap();
+        // The index names only the file group in `y`.
+        let (slices, _) = slices_and_ids(&table, &filters(&[("id", "=", "k1")])).await;
+        assert_eq!(slices, 1);
+        let mut others = vec![("p", "=", "x")];
+        if !table.is_mor() {
+            // Statistics, which only prune base files, rule out the one in `y`.
+            others.push(("value", "=", "1"));
+        }
+        for other in others {
+            let (_, ids) = slices_and_ids(&table, &filters(&[("id", "=", "k1"), other])).await;
+            assert_eq!(ids, ["k1"], "{other:?}, merge-on-read: {}", table.is_mor());
+        }
+    }
+}

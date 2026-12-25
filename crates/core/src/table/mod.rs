@@ -1990,9 +1990,9 @@ impl Table {
                 .file_groups_for_record_keys(filters, timestamp, &table_schema, valid_instants)
                 .await
             {
-                Some(located) => Some(located),
-                None if secondary => {
-                    self.file_groups_for_indexed_values(
+                Some(located) => Some((located, false)),
+                None if secondary => self
+                    .file_groups_for_indexed_values(
                         filters,
                         timestamp,
                         &table_schema,
@@ -2000,16 +2000,18 @@ impl Table {
                         file_slices.len(),
                     )
                     .await
-                }
+                    .map(|located| (located, true)),
                 None => None,
             }
         } else {
             None
         };
-        if let Some(mut located) = located {
-            // The indexes cover every partition, the plan only the ones that the
-            // filters leave.
-            located.retain(|(partition, _)| partition_pruner.should_include(partition));
+        if let Some((mut located, by_value)) = located {
+            // A secondary index covers every partition, the plan only the ones
+            // that the filters leave.
+            if by_value {
+                located.retain(|(partition, _)| partition_pruner.should_include(partition));
+            }
             let planned: HashSet<(&str, &str)> = file_slices
                 .iter()
                 .map(|fs| (fs.partition_path.as_str(), fs.file_id()))
@@ -2019,12 +2021,17 @@ impl Table {
                 .map(|(partition, file_id)| (partition.as_str(), file_id.as_str()))
                 .filter(|group| !planned.contains(group))
                 .collect();
-            // A file group the index names that this plan lacks is one that
-            // statistics rule out for another filter, if the snapshot lists it.
-            // If not, the index disagrees with the snapshot, and the plan stays
-            // as it is.
+            // A file group that the index names and this plan lacks leaves the plan
+            // as it is: another filter rules it out, or the index disagrees with
+            // the snapshot. In the first case a repeated record key can still have
+            // a row in a file group that the record index does not name.
+            //
+            // A read that asked for secondary indexes accepts missing such rows, so
+            // there it is enough that the snapshot lists the file group, and only
+            // statistics ruled it out.
             let agrees = missing.is_empty()
-                || (!file_pruner.is_empty()
+                || (by_value
+                    && !file_pruner.is_empty()
                     && metadata.as_ref().is_some_and(|(snapshot, _)| {
                         self.file_system_view
                             .lists_file_groups(&snapshot.files, timeline_view.borrow(), &missing)
