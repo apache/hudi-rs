@@ -1408,7 +1408,7 @@ pub(crate) async fn record_index_updates_from_base_files(
         .buffer_unordered(parallelism)
         .try_collect()
         .await?;
-    let millis = instant_millis(&table.hudi_configs, instant);
+    let millis = instant_millis(&table.hudi_configs, instant)?;
     let groups: Vec<(String, String)> = changed
         .iter()
         .map(|stat| {
@@ -2744,15 +2744,17 @@ pub(crate) async fn complete_metadata_commit(
 /// The zone is the table's `hoodie.table.timeline.timezone`, matching Java's
 /// HoodieInstantTimeGenerator: parsing a LOCAL-zone table's instants as UTC
 /// writes an offset instantTime into the index.
-pub(crate) fn instant_to_epoch_millis_in(instant: &str, timezone: &str) -> i64 {
+///
+/// An instant that does not parse in `timezone` is an error naming the instant;
+/// storing a fallback value would put a wrong instantTime in the index.
+pub(crate) fn instant_to_epoch_millis_in(instant: &str, timezone: &str) -> Result<i64> {
     Instant::parse_datetime(instant, timezone)
         .map(|dt| dt.timestamp_millis())
-        .unwrap_or_else(|_| {
-            debug_assert!(
-                instant.parse::<i64>().is_ok(),
-                "unparseable instant '{instant}'"
-            );
-            instant.parse::<i64>().unwrap_or(0)
+        .map_err(|error| {
+            crate::error::CoreError::Timeline(format!(
+                "Cannot convert timeline instant '{instant}' in timezone '{timezone}' to epoch \
+                 millis: {error}"
+            ))
         })
 }
 
@@ -2765,7 +2767,10 @@ pub(crate) fn timeline_timezone(hudi_configs: &crate::config::HudiConfigs) -> St
 }
 
 /// Epoch millis of `instant` in the zone the table mints instants in.
-pub(crate) fn instant_millis(hudi_configs: &crate::config::HudiConfigs, instant: &str) -> i64 {
+pub(crate) fn instant_millis(
+    hudi_configs: &crate::config::HudiConfigs,
+    instant: &str,
+) -> Result<i64> {
     instant_to_epoch_millis_in(instant, &timeline_timezone(hudi_configs))
 }
 
@@ -2924,8 +2929,20 @@ mod tests {
     fn test_record_index_instant_round_trips_in_each_zone() {
         let instant = "20260102030405678";
         for zone in ["UTC", "LOCAL"] {
-            let millis = instant_to_epoch_millis_in(instant, zone);
+            let millis = instant_to_epoch_millis_in(instant, zone).unwrap();
             assert_eq!(epoch_millis_to_instant_in(millis, zone), instant, "{zone}");
+        }
+    }
+
+    /// An instant that does not parse is rejected instead of stored as a
+    /// fallback epoch value.
+    #[test]
+    fn test_record_index_instant_unparseable_is_rejected() {
+        for instant in ["not-a-timestamp", "20261340000000000"] {
+            let error = instant_to_epoch_millis_in(instant, "UTC")
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(instant), "{error}");
         }
     }
 
@@ -3569,7 +3586,8 @@ mod tests {
                 record_key: record_key.to_string(),
                 partition_path: location.partition_path,
                 file_id: location.file_id,
-                instant_time_millis: instant_millis(&table.hudi_configs, &location.instant_time),
+                instant_time_millis: instant_millis(&table.hudi_configs, &location.instant_time)
+                    .unwrap(),
                 is_deleted: false,
             };
             let base = HFileWriter::write(
