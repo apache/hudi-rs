@@ -1223,7 +1223,7 @@ impl Table {
     /// The completed savepoints on the timeline this handle listed, oldest
     /// commit first, whichever engine wrote them.
     pub async fn savepoints(&self) -> Result<Vec<Savepoint>> {
-        crate::write::savepoint::list_savepoints(self).await
+        boxed(crate::write::savepoint::list_savepoints(self)).await
     }
 
     /// UPDATE: set columns from a single-row batch on rows matching `filter`.
