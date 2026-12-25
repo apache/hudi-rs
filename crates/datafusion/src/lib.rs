@@ -71,6 +71,8 @@ use datafusion::datasource::physical_plan::parquet::source::ParquetSource;
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::error::Result;
 use datafusion::logical_expr::Operator;
+use datafusion::object_store::ObjectMeta;
+use datafusion::object_store::path::Path;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion_common::DataFusionError::Execution;
 use datafusion_common::config::TableParquetOptions;
@@ -1172,7 +1174,17 @@ impl TableSnapshot {
                             "Base file {relative_path} has no known size"
                         ))
                     })?;
-                let mut partitioned_file = PartitionedFile::new(url.path(), size);
+                // The URL's path is percent-encoded. `PartitionedFile::new` would
+                // encode it again, so decode it into the object's location.
+                let location = Path::from_url_path(url.path())
+                    .map_err(|e| external_error("Failed to parse base file path", e))?;
+                let mut partitioned_file = PartitionedFile::new_from_meta(ObjectMeta {
+                    location,
+                    last_modified: Default::default(),
+                    size,
+                    e_tag: None,
+                    version: None,
+                });
                 let statistics = base_file_statistics.as_ref().and_then(|statistics| {
                     statistics[group_idx * slices_per_group + idx_in_group].clone()
                 });
