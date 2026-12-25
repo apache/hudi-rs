@@ -407,12 +407,7 @@ async fn execute_compaction(
         hudi_configs: table.hudi_configs.clone(),
         storage: storage.clone(),
         reader: Some(std::sync::Arc::new(
-            table
-                .create_file_group_reader_with_options(
-                    Some(&ReadOptions::new()),
-                    std::iter::empty::<(&str, String)>(),
-                )
-                .await?,
+            table.create_file_group_reader_for_write().await?,
         )),
         instant: instant.to_string(),
         props: crate::write::file::parquet_writer_props(&table.hudi_configs),

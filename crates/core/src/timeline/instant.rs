@@ -441,7 +441,6 @@ impl Instant {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serial_test::serial;
 
     #[test]
     fn test_action_methods() {
@@ -569,12 +568,13 @@ mod tests {
     // (Windows ignores `TZ` and uses the OS timezone). Exercised off-Windows.
     #[cfg(not(windows))]
     #[test]
-    #[serial(env_vars)]
     fn test_create_instant_using_local_timezone() {
-        // Set a fixed timezone for consistent testing
-        let original_tz = std::env::var("TZ").ok();
-        unsafe {
-            std::env::set_var("TZ", "Etc/GMT+5"); // UTC-5 fixed timezone with no DST
+        // A fixed zone with no daylight saving time, UTC-5.
+        if !hudi_test::util::in_child_with_timezone(
+            "timeline::instant::tests::test_create_instant_using_local_timezone",
+            "Etc/GMT+5",
+        ) {
+            return;
         }
 
         let file_name = "20240103153000.commit";
@@ -584,14 +584,6 @@ mod tests {
 
         // Expected: In UTC+5, the offset should be exactly 5 hours
         assert_eq!(offset_seconds, 5 * 3600);
-
-        // Restore original TZ
-        unsafe {
-            match original_tz {
-                Some(tz) => std::env::set_var("TZ", tz),
-                None => std::env::remove_var("TZ"),
-            }
-        }
     }
 
     #[test]
