@@ -30,11 +30,14 @@ use crate::error::CoreError;
 use crate::file_group::FileGroup;
 use crate::file_group::log_file::LogFile;
 use crate::metadata::compaction::CompactionPlan;
+use crate::metadata::rollback::RollbackMetadata;
 use crate::storage::Storage;
 use crate::storage::error::StorageError;
 use crate::timeline::instant::Instant;
 use crate::timeline::loader::TimelineLoader;
-use crate::timeline::lsm_tree::read_archived_completion_times;
+use crate::timeline::lsm_tree::{
+    read_archived_completion_times, read_archived_rolled_back_clustering_instants, read_version,
+};
 use crate::util::concurrency::{TIMELINE_READ_CONCURRENCY, bounded_in_order};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::str::FromStr;
@@ -74,6 +77,9 @@ pub(crate) struct LogPlacementCache {
     /// Completion times by requested time; `None` for an instant the history
     /// does not hold.
     archived: tokio::sync::Mutex<HashMap<String, Option<String>>>,
+    /// Instants rolled back as `clustering` or `replacecommit` in the LSM
+    /// history, keyed by the manifest version they were read from.
+    archived_rolled_back_clustering: tokio::sync::Mutex<Option<(i64, HashSet<String>)>>,
 }
 
 impl LogPlacementCache {
@@ -108,6 +114,11 @@ pub(crate) struct LogPlacementReader {
     history_dir: String,
     /// Compactions completed on the active timeline: their plans are readable.
     completed_compactions: Arc<HashSet<String>>,
+    /// Rollbacks completed on the active timeline.
+    active_rollbacks: Vec<Instant>,
+    /// Whether the archived timeline can be trusted to hold every completed
+    /// instant (`hoodie.fail.on.timeline.archiving`, default `true`).
+    trust_archived_history: bool,
     cache: Arc<LogPlacementCache>,
 }
 
@@ -117,6 +128,8 @@ impl LogPlacementReader {
         active_loader: TimelineLoader,
         history_dir: String,
         completed_compactions: Arc<HashSet<String>>,
+        active_rollbacks: Vec<Instant>,
+        trust_archived_history: bool,
         cache: Arc<LogPlacementCache>,
     ) -> Self {
         Self {
@@ -124,8 +137,51 @@ impl LogPlacementReader {
             active_loader,
             history_dir,
             completed_compactions,
+            active_rollbacks,
+            trust_archived_history,
             cache,
         }
+    }
+
+    /// Whether the archived timeline can be trusted to hold every completed
+    /// instant (`hoodie.fail.on.timeline.archiving`).
+    pub(crate) fn trust_archived_history(&self) -> bool {
+        self.trust_archived_history
+    }
+
+    /// Instants rolled back with action `clustering` or `replacecommit` by any
+    /// completed rollback on the active or archived timeline.
+    pub(crate) async fn rolled_back_clustering_instants(&self) -> Result<HashSet<String>> {
+        let mut rolled_back = HashSet::new();
+        for instant in &self.active_rollbacks {
+            let bytes = match self.active_loader.load_instant_bytes(instant).await {
+                Ok(bytes) => bytes,
+                Err(CoreError::Storage(StorageError::ObjectStoreError(
+                    object_store::Error::NotFound { .. },
+                ))) => continue,
+                Err(error) => return Err(error),
+            };
+            let meta = RollbackMetadata::from_avro_bytes(&bytes)?;
+            rolled_back.extend(meta.rolled_back_clustering_instants().map(str::to_string));
+        }
+
+        let version = read_version(&self.storage, &self.history_dir).await?;
+        let mut cache = self.cache.archived_rolled_back_clustering.lock().await;
+        if let Some((cached_version, cached)) = cache.as_ref()
+            && *cached_version == version
+        {
+            rolled_back.extend(cached.iter().cloned());
+            return Ok(rolled_back);
+        }
+        let (loaded_version, loaded) = read_archived_rolled_back_clustering_instants(
+            &self.storage,
+            &self.history_dir,
+            version,
+        )
+        .await?;
+        rolled_back.extend(loaded.iter().cloned());
+        *cache = Some((loaded_version, loaded));
+        Ok(rolled_back)
     }
 
     /// Whether `instant` is a compaction completed on the active timeline.

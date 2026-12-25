@@ -662,11 +662,24 @@ impl Timeline {
         if !self.active_loader.is_layout_two_active() {
             return Ok(view);
         }
+        let active_rollbacks = self
+            .listed
+            .rollbacks_and_restores
+            .iter()
+            .filter(|instant| instant.action == Action::Rollback)
+            .cloned()
+            .collect();
+        let trust_archived_history = !self
+            .hudi_configs
+            .get_raw("hoodie.fail.on.timeline.archiving")
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("false"));
         Ok(view.with_log_placement(LogPlacementReader::new(
             self.storage.clone(),
             self.active_loader.clone(),
             lsm_tree::history_dir(&self.hudi_configs),
             self.completed_compactions.clone(),
+            active_rollbacks,
+            trust_archived_history,
             self.log_placement_cache.clone(),
         )))
     }
