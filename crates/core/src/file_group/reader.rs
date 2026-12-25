@@ -39,6 +39,7 @@ use crate::file_group::incremental::{exact_instant_range, set_instants};
 use crate::file_group::log_file::reader::{LogFileReader, error_at};
 use crate::file_group::log_file::scanner::{LogFileScanner, ScanResult};
 use crate::file_group::log_file::summary::LogBlockSummary;
+use crate::file_group::reader_v2::delete_context::DeleteContext;
 use crate::file_group::reader_v2::metadata_merger::resolve_custom_merger;
 use crate::file_group::reader_v2::reader_context::{
     CONFIG_MERGE_TYPE, CompletionGateInputs, skips_merge,
@@ -231,6 +232,9 @@ impl FileGroupReader {
     ) -> Result<Self> {
         let mut final_opts = hudi_configs.as_options();
         final_opts.extend(extra_hudi_opts);
+        // These options skip `validate_configs`, and a read can set half a
+        // custom delete marker in its own options.
+        DeleteContext::get_custom_delete_marker(&final_opts)?;
         let hudi_configs = Arc::new(HudiConfigs::new(final_opts));
         let storage_opts = Arc::new(storage_opts);
         let storage = match shared {
