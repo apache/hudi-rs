@@ -39,7 +39,7 @@ pub(crate) mod validation;
 pub use crate::config::read_options::{QueryType, ReadOptions};
 pub use crate::index::{HoodieKey, SimpleIndex};
 pub use crate::write::TableCreateBuilder;
-pub use crate::write::{AppendOptions, CompactionResult, UpsertOptions, WriteResult};
+pub use crate::write::{AppendOptions, CompactionResult, Savepoint, UpsertOptions, WriteResult};
 pub use history::HistoryEntry;
 
 use crate::Result;
@@ -1239,6 +1239,12 @@ impl Table {
             Ok(result)
         })
         .await
+    }
+
+    /// The completed savepoints on the timeline this handle listed, oldest
+    /// commit first, whichever engine wrote them.
+    pub async fn savepoints(&self) -> Result<Vec<Savepoint>> {
+        crate::write::savepoint::list_savepoints(self).await
     }
 
     /// UPDATE: set columns from a single-row batch on rows matching `filter`.
