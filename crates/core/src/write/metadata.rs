@@ -1947,16 +1947,35 @@ pub(crate) async fn mdt_partition_latest_slices_with_sizes(
     Vec<(String, Option<String>, Vec<String>)>,
     HashMap<String, u64>,
 )> {
+    Ok(
+        match mdt_partition_latest_slices_with_instants(storage, partition).await? {
+            Some((slices, sizes, _)) => (slices, sizes),
+            None => (Vec::new(), HashMap::new()),
+        },
+    )
+}
+
+/// The latest slice of each file group of a metadata table partition: file id,
+/// base file and log files.
+type PartitionSlices = Vec<(String, Option<String>, Vec<String>)>;
+
+/// [`mdt_partition_latest_slices_with_sizes`] with the instants that fence the
+/// base files, listed after the partition. `None` when it does not exist.
+pub(crate) async fn mdt_partition_latest_slices_with_instants(
+    storage: &Storage,
+    partition: &str,
+) -> Result<Option<(PartitionSlices, HashMap<String, u64>, CommittedInstants)>> {
     let dir = format!("{METADATA_BASE}/{partition}");
     let Some(listed) = list_mdt_partition(storage, &dir).await? else {
-        return Ok((Vec::new(), HashMap::new()));
+        return Ok(None);
     };
     let sizes = listed
         .iter()
         .map(|file| (format!("{dir}/{}", file.name), file.size))
         .collect();
-    let slices = mdt_partition_latest_slices_fenced(storage, partition, None, Some(listed)).await?;
-    Ok((slices, sizes))
+    let committed = CommittedInstants::list(storage).await?;
+    let slices = latest_slices_of(partition, listed, &committed)?;
+    Ok(Some((slices, sizes, committed)))
 }
 
 /// [`mdt_partition_latest_slices_with_sizes`] for the write in progress on
@@ -2119,7 +2138,7 @@ impl CommittedInstants {
     }
 
     /// When `timestamp` completed, or `None` when the timeline does not say.
-    fn completion_time(&self, timestamp: &str) -> Option<&str> {
+    pub(crate) fn completion_time(&self, timestamp: &str) -> Option<&str> {
         self.completed.get(timestamp)?.as_deref()
     }
 
@@ -2141,7 +2160,6 @@ async fn mdt_partition_latest_slices_fenced(
     mdt_timeline: Option<&crate::timeline::Timeline>,
     listed: Option<Vec<crate::storage::file_metadata::FileMetadata>>,
 ) -> Result<Vec<(String, Option<String>, Vec<String>)>> {
-    use std::str::FromStr;
     let dir = format!("{METADATA_BASE}/{partition}");
     let listed = match listed {
         Some(files) => files,
@@ -2150,16 +2168,29 @@ async fn mdt_partition_latest_slices_fenced(
             None => return Ok(Vec::new()),
         },
     };
+    let committed = match mdt_timeline {
+        Some(mdt_timeline) => CommittedInstants::from_timeline(mdt_timeline),
+        None => CommittedInstants::list(storage).await?,
+    };
+    latest_slices_of(partition, listed, &committed)
+}
+
+/// The latest slices of `partition` among its `listed` files, with only the base
+/// files that `committed` admits.
+fn latest_slices_of(
+    partition: &str,
+    listed: Vec<crate::storage::file_metadata::FileMetadata>,
+    committed: &CommittedInstants,
+) -> Result<PartitionSlices> {
+    use std::str::FromStr;
+
+    let dir = format!("{METADATA_BASE}/{partition}");
     // Admit only bases whose instant is committed on the MDT timeline: a crash
     // between writing a compaction HFile and completing its .commit must not
     // let the orphan base shadow the committed slice (and silently drop the
     // still-live pre-compaction logs). Log blocks are fenced separately by the
     // callers: on the read path with the plan's snapshot valid-instant set, on
     // the write path via valid_metadata_instants.
-    let committed = match mdt_timeline {
-        Some(mdt_timeline) => CommittedInstants::from_timeline(mdt_timeline),
-        None => CommittedInstants::list(storage).await?,
-    };
 
     // Two passes: log-to-slice association requires the base files to be in
     // place first, and storage listing order is not guaranteed.

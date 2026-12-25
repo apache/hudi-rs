@@ -717,6 +717,78 @@ impl Table {
         Ok(valid)
     }
 
+    /// Whether this handle's snapshot cannot see the data instant `timestamp`,
+    /// one created after the handle listed its timeline or pending then.
+    fn is_unseen(&self, timestamp: &str) -> bool {
+        let listed = &self.timeline.listed;
+        // With no data instant listed the snapshot is empty, and every instant
+        // but the metadata table's own sentinel commits is past it.
+        !timestamp.starts_with(SOLO_COMMIT_TIMESTAMP)
+            && listed
+                .latest
+                .as_deref()
+                .is_none_or(|latest| timestamp > latest || listed.pending.contains(timestamp))
+    }
+
+    /// When the first of the instants that this handle's snapshot cannot see
+    /// completed on `mdt`, among those still on its active timeline.
+    fn earliest_unseen_completion<'a>(&self, mdt: &'a Table) -> Option<&'a str> {
+        let timeline = &mdt.timeline;
+        timeline
+            .completed_commits
+            .iter()
+            .filter(|instant| instant.action == Action::DeltaCommit)
+            .chain(&timeline.listed.rollbacks_and_restores)
+            .filter(|instant| self.is_unseen(&instant.requested_time))
+            .map(|instant| {
+                instant
+                    .completion_time
+                    .as_deref()
+                    .unwrap_or(&instant.requested_time)
+            })
+            .min()
+    }
+
+    /// Whether `instant` is one that builds a metadata table partition rather
+    /// than one of the data timeline.
+    pub(crate) fn is_partition_build_instant(instant: &str) -> bool {
+        instant.starts_with(SOLO_COMMIT_TIMESTAMP)
+    }
+
+    /// Why a partition that `builds` wrote files of cannot be read as of this
+    /// handle's snapshot, or `None` when it can.
+    ///
+    /// A build reads the data table as it is then, so one that finishes after a
+    /// commit the snapshot cannot see may hold that commit's changes. Its
+    /// instant sorts below every data instant and says nothing of when that was;
+    /// only its completion on `mdt` does. An instant that is no longer on the
+    /// active timeline has no completion time there, so it counts as finished
+    /// after any such commit.
+    pub(crate) fn partition_built_past_snapshot(
+        &self,
+        mdt: &Table,
+        builds: &HashSet<String>,
+    ) -> Option<String> {
+        let unseen = self.earliest_unseen_completion(mdt);
+        builds
+            .iter()
+            .find(|build| {
+                if mdt.timeline.listed.pending.contains(*build) {
+                    return true;
+                }
+                let completion = mdt
+                    .timeline
+                    .completed_commits
+                    .iter()
+                    .find(|instant| instant.requested_time == **build)
+                    .and_then(|instant| instant.completion_time.as_deref());
+                unseen.is_some_and(|unseen| completion.is_none_or(|built| built > unseen))
+            })
+            .map(|build| {
+                format!("The metadata table's {build} is unfinished or past this table's snapshot")
+            })
+    }
+
     /// Why `mdt` cannot be read as of this handle's snapshot, or `None` when it
     /// can.
     ///
@@ -741,27 +813,8 @@ impl Table {
     pub(crate) async fn metadata_table_past_snapshot(&self, mdt: &Table) -> Result<Option<String>> {
         let listed = &self.timeline.listed;
         let latest = listed.latest.as_deref();
-        // With no data instant listed the snapshot is empty, and every instant
-        // but the metadata table's own sentinel commits is past it.
-        let unseen = |timestamp: &str| {
-            !timestamp.starts_with(SOLO_COMMIT_TIMESTAMP)
-                && latest
-                    .is_none_or(|latest| timestamp > latest || listed.pending.contains(timestamp))
-        };
         let timeline = &mdt.timeline;
-        let bound = timeline
-            .completed_commits
-            .iter()
-            .filter(|instant| instant.action == Action::DeltaCommit)
-            .chain(&timeline.listed.rollbacks_and_restores)
-            .filter(|instant| unseen(&instant.requested_time))
-            .map(|instant| {
-                instant
-                    .completion_time
-                    .as_deref()
-                    .unwrap_or(&instant.requested_time)
-            })
-            .min();
+        let bound = self.earliest_unseen_completion(mdt);
         let past_snapshot =
             timeline
                 .completed_commits
@@ -770,7 +823,7 @@ impl Table {
                     Action::Commit => {
                         bound.is_some_and(|bound| instant.requested_time.as_str() > bound)
                     }
-                    Action::ReplaceCommit => unseen(&instant.requested_time),
+                    Action::ReplaceCommit => self.is_unseen(&instant.requested_time),
                     _ => false,
                 });
         if let Some(instant) = past_snapshot {
@@ -2251,6 +2304,42 @@ mod tests {
                 handle.metadata_table_past_snapshot(&mdt).await.unwrap(),
                 None
             );
+        }
+
+        /// A partition build counts as past the snapshot when it finished after a
+        /// commit that the handle cannot see, or is not known to be older.
+        #[tokio::test]
+        async fn a_partition_build_is_dated_by_its_completion() {
+            let dir = tempfile::tempdir().unwrap();
+            table_at_c5(dir.path()).await;
+            let handle = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+            let past = async |build: &str| {
+                let mdt = handle.metadata_table_now().await.unwrap();
+                handle
+                    .partition_built_past_snapshot(&mdt, &HashSet::from([build.to_string()]))
+                    .is_some()
+            };
+            let built = "00000000000000000";
+            let archived = "00000000000000009";
+            // The handle sees every commit, so any build is one of its snapshot.
+            assert!(!past(built).await);
+            assert!(!past(archived).await);
+
+            let mut writer = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+            writer.upsert([rows("sf", &[("a", 2)])]).await.unwrap();
+            assert!(!past(built).await);
+            assert!(past(archived).await);
+
+            let timeline = dir.path().join(".hoodie/metadata/.hoodie/timeline");
+            let rebuilt = "00000000000000008";
+            for state in ["requested", "inflight"] {
+                std::fs::write(timeline.join(format!("{rebuilt}.deltacommit.{state}")), "")
+                    .unwrap();
+            }
+            assert!(past(rebuilt).await);
+            let done = format!("{rebuilt}_99991231235959999.deltacommit");
+            std::fs::write(timeline.join(done), "").unwrap();
+            assert!(past(rebuilt).await);
         }
 
         /// A handle opened on a table with no commits reads the metadata table as

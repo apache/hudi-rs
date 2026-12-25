@@ -139,6 +139,50 @@ async fn test_indexes_are_used_only_when_asked_for() {
     assert!(table.get_file_slices(&invalid).await.is_err());
 }
 
+/// A table opened before the update of `b1`, whose index was then dropped and
+/// built again with that update in it.
+#[tokio::test]
+async fn test_an_index_built_after_the_snapshot_is_not_used() {
+    let zip =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../test/data/secondary_index/cow_rebuilt.zip");
+    let path = hudi_test::extract_test_table_fresh(&zip).join("cow_rebuilt");
+    let timeline = path.join(".hoodie/timeline");
+    let update = std::fs::read_dir(&timeline)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|file| file.contains('_') && file.ends_with(".commit"))
+        .max()
+        .unwrap();
+    let instant = update.split('_').next().unwrap();
+    let files: Vec<String> = std::fs::read_dir(&timeline)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|file| file.as_str() >= instant && file.starts_with("20"))
+        .collect();
+    // Without the instants of the update and the rebuild, the table opens as it
+    // was before them.
+    let aside = path.join("aside");
+    std::fs::create_dir(&aside).unwrap();
+    for file in &files {
+        std::fs::rename(timeline.join(file), aside.join(file)).unwrap();
+    }
+    let before = open_at(&path).await;
+    for file in &files {
+        std::fs::rename(aside.join(file), timeline.join(file)).unwrap();
+    }
+    let after = open_at(&path).await;
+
+    let b1 = || vec!["b1".to_string()];
+    let read = |city| filters(&[("city", "=", city)]);
+    assert_eq!(slices_and_ids(&before, &read("old")).await, (3, b1()));
+    assert_eq!(slices_and_ids(&before, &read("new")).await, (3, vec![]));
+    assert_eq!(slices_and_ids(&after, &read("old")).await, (0, vec![]));
+    assert_eq!(slices_and_ids(&after, &read("new")).await, (1, b1()));
+    // The record index is as old as it was.
+    let key = filters(&[("id", "=", "b1")]);
+    assert_eq!(slices_and_ids(&before, &key).await, (1, b1()));
+}
+
 #[tokio::test]
 async fn test_an_index_without_base_files_is_not_used() {
     let zip = Path::new(env!("CARGO_MANIFEST_DIR")).join("../test/data/secondary_index/cow.zip");

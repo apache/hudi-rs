@@ -27,6 +27,7 @@ use crate::config::read::HudiReadConfig;
 use crate::error::CoreError;
 use crate::file_group::base_file::BaseFile;
 use crate::file_group::base_file::reader::{KeyMatcher, KeyPredicate};
+use crate::file_group::log_file::LogFile;
 use crate::file_group::log_file::scanner::{HFileRecordGroup, LogFileScanner};
 use crate::hfile::{HFileReader, HFileRecord};
 use crate::index::{CopyGroup, CopyGrouper, HoodieIndex, HoodieKey, RecordLocation};
@@ -40,7 +41,7 @@ use crate::util::concurrency::{available_cores, bounded_in_order, spawn_aborting
 use crate::write::metadata::{
     DEFAULT_RLI_NUM_FILE_GROUPS, RECORD_INDEX_FILE_ID_PREFIX, epoch_millis_to_instant_in,
     map_record_key_to_file_group_index, mdt_partition_latest_slices_for_write,
-    mdt_partition_latest_slices_with_sizes, record_index_file_id, shard_count_from_slices,
+    mdt_partition_latest_slices_with_instants, record_index_file_id, shard_count_from_slices,
     timeline_timezone,
 };
 
@@ -264,8 +265,9 @@ async fn lookup_as_of(
 
 /// The latest slice of each file group of the index partition `partition`, as
 /// `(file id, base file, log files)`, and the listed file sizes. With `as_of`,
-/// `None` when the partition has no slices or a base file may hold a commit
-/// that the snapshot whose latest commit is `as_of` cannot see.
+/// `None` when the partition has no slices, is still being built, or was
+/// compacted or built with a commit that the snapshot whose latest commit is
+/// `as_of` cannot see.
 ///
 /// Slice-resolved: only each file group's LIVE slice (multi-base aware after a
 /// Spark MDT compaction), logs in version order.
@@ -275,41 +277,75 @@ pub(super) async fn index_slices(
     partition: &str,
     as_of: Option<&str>,
 ) -> Result<Option<(Vec<IndexSlice>, HashMap<String, u64>)>> {
-    let (slices, file_sizes) = match as_of {
-        Some(_) => mdt_partition_latest_slices_with_sizes(storage, partition).await?,
+    let Some(as_of) = as_of else {
         // A lookup of the latest state takes the listing a write in progress
         // keeps, and lists when there is none.
-        None => mdt_partition_latest_slices_for_write(table, partition).await?,
+        return Ok(Some(
+            mdt_partition_latest_slices_for_write(table, partition).await?,
+        ));
     };
-    if let Some(as_of) = as_of {
-        // An empty partition answers every key with "absent".
-        if slices.is_empty() {
-            return Ok(None);
+    let Some((slices, file_sizes, instants)) =
+        mdt_partition_latest_slices_with_instants(storage, partition).await?
+    else {
+        return Ok(None);
+    };
+    // An empty partition answers every key with "absent".
+    if slices.is_empty() {
+        return Ok(None);
+    }
+    // A base file may hold changes of commits the snapshot cannot see,
+    // which no instant filter can take back out. One compacted after `as_of`
+    // may, but often holds nothing new, since a metadata compaction sorts
+    // above the commits it folds in, so its instant alone does not decide.
+    let compacted_after = |base: &str| {
+        base.rsplit('/')
+            .next()
+            .and_then(|name| name.parse::<BaseFile>().ok())
+            .is_none_or(|base| base.commit_time.as_str() > as_of)
+    };
+    let compacted = slices
+        .iter()
+        .any(|(_, base, _)| base.as_deref().is_some_and(compacted_after));
+    // An index dropped and built again since the table was opened holds the
+    // table as it was then, in files whose instant sorts below every commit.
+    // What the snapshot cannot see completed after its latest commit began, so
+    // a build that finished before that commit began holds none of it.
+    let builds: HashSet<String> = slices
+        .iter()
+        .flat_map(|(_, base, logs)| base.iter().chain(logs))
+        .filter_map(|path| file_instant(path))
+        .filter(|instant| {
+            Table::is_partition_build_instant(instant)
+                && instants
+                    .completion_time(instant)
+                    .is_none_or(|built| built >= as_of)
+        })
+        .collect();
+    if compacted || !builds.is_empty() {
+        // Listed after the slices, so it shows every compaction, every build
+        // and every commit that can be in the files above.
+        let mdt = table.metadata_table_now().await?;
+        let mut reason = table.partition_built_past_snapshot(&mdt, &builds);
+        if reason.is_none() && compacted {
+            reason = table.metadata_table_past_snapshot(&mdt).await?;
         }
-        // A base file may hold changes of commits the snapshot cannot see,
-        // which no instant filter can take back out. One compacted after `as_of`
-        // may, but often holds nothing new, since a metadata compaction sorts
-        // above the commits it folds in, so its instant alone does not decide.
-        let compacted_after = |base: &str| {
-            base.rsplit('/')
-                .next()
-                .and_then(|name| name.parse::<BaseFile>().ok())
-                .is_none_or(|base| base.commit_time.as_str() > as_of)
-        };
-        if slices
-            .iter()
-            .any(|(_, base, _)| base.as_deref().is_some_and(compacted_after))
-        {
-            // Listed after the slices, so it shows every compaction and every
-            // commit that can be in the base files above.
-            let mdt = table.metadata_table_now().await?;
-            if let Some(reason) = table.metadata_table_past_snapshot(&mdt).await? {
-                log::warn!("{reason}; not using {partition} for this snapshot");
-                return Ok(None);
-            }
+        if let Some(reason) = reason {
+            log::warn!("{reason}; not using {partition} for this snapshot");
+            return Ok(None);
         }
     }
     Ok(Some((slices, file_sizes)))
+}
+
+/// The instant that wrote the metadata table file at `path`.
+fn file_instant(path: &str) -> Option<String> {
+    let name = path.rsplit('/').next()?;
+    if name.starts_with('.') {
+        let log: LogFile = name.parse().ok()?;
+        return Some(log.delta_commit_time);
+    }
+    let base: BaseFile = name.parse().ok()?;
+    Some(base.commit_time)
 }
 
 /// A file group of an index partition: file id, base file and log files.
@@ -1455,9 +1491,12 @@ mod tests {
     async fn index_compacted_after_snapshot(handle: &Table) -> bool {
         let as_of = handle.timeline.get_latest_commit_time_as_option().unwrap();
         let storage = handle.file_system_view.storage.clone();
-        let (slices, _) = mdt_partition_latest_slices_with_sizes(storage.as_ref(), "record_index")
-            .await
-            .unwrap();
+        let (slices, _) = crate::write::metadata::mdt_partition_latest_slices_with_sizes(
+            storage.as_ref(),
+            "record_index",
+        )
+        .await
+        .unwrap();
         slices
             .iter()
             .filter_map(|(_, base, _)| base.as_ref())

@@ -265,6 +265,31 @@ fn instant_time_minus_one(instant_time: &str) -> String {
     }
 }
 
+/// The values that the `=` and `IN` filters on `column` ask for: those in every
+/// such filter. `None` when there is none, or when `column` is not a string: an
+/// index stores a value as text, which another type's filter value need not
+/// match.
+fn values_asked_for(filters: &[Filter], schema: &Schema, column: &str) -> Option<HashSet<String>> {
+    use crate::expr::ExprOperator;
+
+    let is_string = schema.field_with_name(column).is_ok_and(|field| {
+        matches!(
+            field.data_type(),
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+        )
+    });
+    if !is_string {
+        return None;
+    }
+    filters
+        .iter()
+        .filter(|filter| {
+            filter.field == column && matches!(filter.operator, ExprOperator::Eq | ExprOperator::In)
+        })
+        .map(|filter| filter.values.iter().cloned().collect::<HashSet<String>>())
+        .reduce(|a, b| a.intersection(&b).cloned().collect())
+}
+
 /// Whether planning may narrow file groups with the record-level index.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum KeyLookup {
@@ -2096,39 +2121,21 @@ impl Table {
         valid_instants: Option<&HashSet<String>>,
         planned_slices: usize,
     ) -> Option<HashSet<(String, String)>> {
-        use crate::expr::ExprOperator;
-
         // Reading the only file slice costs no more than looking it up.
         if planned_slices <= 1 {
             return None;
         }
         self.record_index_version_for_read(filters, timestamp)?;
-        let candidates: Vec<&Filter> = filters
+        if !filters
             .iter()
-            .filter(|filter| {
-                matches!(filter.operator, ExprOperator::Eq | ExprOperator::In)
-                    && table_schema
-                        .field_with_name(&filter.field)
-                        .is_ok_and(|field| {
-                            matches!(
-                                field.data_type(),
-                                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
-                            )
-                        })
-            })
-            .collect();
-        if candidates.is_empty() {
+            .any(|filter| values_asked_for(filters, table_schema, &filter.field).is_some())
+        {
             return None;
         }
         let located = async {
             let mut lookups = Vec::new();
             for index in crate::index::secondary_indexes(self).await? {
-                let values = candidates
-                    .iter()
-                    .filter(|filter| filter.field == index.column)
-                    .map(|filter| filter.values.iter().cloned().collect::<HashSet<String>>())
-                    .reduce(|a, b| a.intersection(&b).cloned().collect());
-                if let Some(values) = values {
+                if let Some(values) = values_asked_for(filters, table_schema, &index.column) {
                     lookups.push((index, values));
                 }
             }
@@ -2167,7 +2174,6 @@ impl Table {
         table_schema: &Schema,
         valid_instants: Option<&HashSet<String>>,
     ) -> Option<HashSet<(String, String)>> {
-        use crate::expr::ExprOperator;
         use crate::keygen::{KeyGeneratorKind, key_generator_kind};
 
         let version = self.record_index_version_for_read(filters, timestamp)?;
@@ -2180,12 +2186,6 @@ impl Table {
         let [key_field] = key_fields.as_slice() else {
             return None;
         };
-        // The index stores the key as a string; only a string column's filter
-        // value is that same text.
-        let key_is_string = matches!(
-            table_schema.field_with_name(key_field).ok()?.data_type(),
-            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
-        );
         // A complex key generator stores a single-field key as `field:value`
         // from table version 9; below it the stored form depends on the writer
         // release, so the index cannot be asked.
@@ -2194,37 +2194,21 @@ impl Table {
             KeyGeneratorKind::Complex | KeyGeneratorKind::SparkSql if version >= 9 => true,
             _ => return None,
         };
-        let mut keys: Option<HashSet<String>> = None;
-        for filter in filters {
-            if !matches!(filter.operator, ExprOperator::Eq | ExprOperator::In) {
-                continue;
-            }
-            let values: HashSet<String> = if filter.field == *key_field {
-                if !key_is_string {
-                    return None;
-                }
-                filter
-                    .values
-                    .iter()
-                    .map(|v| {
-                        if prefixed {
-                            format!("{key_field}:{v}")
-                        } else {
-                            v.clone()
-                        }
-                    })
+        let by_field = values_asked_for(filters, table_schema, key_field).map(|values| {
+            if prefixed {
+                values
+                    .into_iter()
+                    .map(|value| format!("{key_field}:{value}"))
                     .collect()
-            } else if filter.field == MetaField::RecordKey.as_ref() {
-                filter.values.iter().cloned().collect()
             } else {
-                continue;
-            };
-            keys = Some(match keys {
-                Some(prior) => prior.intersection(&values).cloned().collect(),
-                None => values,
-            });
-        }
-        let keys = keys?;
+                values
+            }
+        });
+        let by_meta_field = values_asked_for(filters, table_schema, MetaField::RecordKey.as_ref());
+        let keys = match (by_field, by_meta_field) {
+            (Some(a), Some(b)) => a.intersection(&b).cloned().collect(),
+            (keys, None) | (None, keys) => keys?,
+        };
         let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
         match crate::index::locate_file_groups(self, &keys, timestamp, valid_instants).await {
             Ok(located) => located,

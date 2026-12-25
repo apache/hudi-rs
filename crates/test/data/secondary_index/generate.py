@@ -33,6 +33,7 @@ TABLES = {
     "mor": ("mor", ["city"]),
     "mor_two_indexes": ("mor", ["city", "note"]),
     "v8_cow": ("cow", ["city", "note"]),
+    "cow_rebuilt": ("cow", ["city"]),
 }
 
 # One file each, in the partition of the first element. The cities `!` and `~`
@@ -97,9 +98,13 @@ for name in sys.argv[3:]:
     for column in indexed:
         spark.sql(f"create index idx_{column} on {table} ({column})")
     spark.sql(f"update {table} set city = 'new', ts = 2 where id = 'b1'")
-    spark.sql(f"delete from {table} where id = 'c1'")
-    spark.sql(f"insert into {table} values ('d0', 'shared', 'n5', 3, 'y')")
-    spark.sql(f"update {table} set note = 'n6', ts = 4 where id = 'a1'")
+    if name == "cow_rebuilt":
+        spark.sql(f"drop index idx_city on {table}")
+        spark.sql(f"create index idx_city on {table} (city)")
+    else:
+        spark.sql(f"delete from {table} where id = 'c1'")
+        spark.sql(f"insert into {table} values ('d0', 'shared', 'n5', 3, 'y')")
+        spark.sql(f"update {table} set note = 'n6', ts = 4 where id = 'a1'")
     for root, _, files in os.walk(path):
         for file in files:
             if file.endswith(".crc"):
