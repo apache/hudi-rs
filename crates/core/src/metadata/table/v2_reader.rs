@@ -351,7 +351,7 @@ impl MetadataTableV2Reader {
 /// The metadata record schema this crate writes, as the Arrow schema a base
 /// file written with it decodes to.
 ///
-/// Every slice is read at this schema, so a base file or log block another
+/// Every slice is returned at this schema, so a base file or log block another
 /// release wrote (Hudi 1.0.x's schema has no `valueType`) is evolved to it
 /// before the two merge, as Java resolves each file to the reader's
 /// `HoodieMetadataRecord` schema.

@@ -21,6 +21,7 @@
 //! This module contains tests for snapshot and time-travel queries,
 //! organized by table version (v6, v8+) and query type.
 
+use std::path::Path;
 use std::sync::Arc;
 
 use arrow::compute::concat_batches;
@@ -873,8 +874,10 @@ async fn test_read_table_upgraded_from_0_15() -> Result<()> {
     Ok(())
 }
 
-/// Metadata reads of the same tables. The index shards of keys 1 and 2 hold only
-/// 0.15 files; the shard of key 3 and the `files` partition also have a 1.1.1 log.
+/// Metadata reads of the same tables. The upgrade compacted their metadata tables
+/// into base files that keep the 0.15 record schema. The index shards of keys 1 and
+/// 2 have only those; the shard of key 3 and the `files` partition also have a log
+/// file with the 1.1.1 schema.
 #[tokio::test]
 async fn test_read_metadata_partitions_upgraded_from_0_15() -> Result<()> {
     let mor = Table::new(&SampleTable::V9UpgradedFrom015.path_to_mor_avro()).await?;
@@ -944,8 +947,8 @@ async fn test_read_metadata_partitions_upgraded_from_0_15() -> Result<()> {
     Ok(())
 }
 
-/// Writes work on these tables too, although compaction of their metadata table
-/// is skipped: it does not convert the 0.15 schema.
+/// Writes work on these tables too. Compaction of their metadata table is due after
+/// each one and is skipped, as it does not convert the 0.15 schema.
 #[tokio::test]
 async fn test_write_table_upgraded_from_0_15() -> Result<()> {
     for path in [
@@ -953,6 +956,18 @@ async fn test_write_table_upgraded_from_0_15() -> Result<()> {
         SampleTable::V9UpgradedFrom015.path_to_mor_avro_fresh(),
     ] {
         let mut expected = upgraded_rows(&path, &ReadOptions::new()).await?;
+        // The metadata table's instant files that end in `suffix`.
+        let instants = |suffix: &str| {
+            let timeline = Path::new(&path).join(".hoodie/metadata/.hoodie/timeline");
+            let names = std::fs::read_dir(timeline).unwrap();
+            names
+                .filter(|name| {
+                    let name = name.as_ref().unwrap().file_name().into_string().unwrap();
+                    name.ends_with(suffix)
+                })
+                .count()
+        };
+        let before = (instants(".deltacommit"), instants(".compaction.requested"));
         // A metadata table compaction is due after every commit.
         let compact = [("hoodie.metadata.compact.max.delta.commits", "1")];
         let mut table = Table::new_with_options(&path, compact).await?;
@@ -974,6 +989,8 @@ async fn test_write_table_upgraded_from_0_15() -> Result<()> {
             expected.push(upgraded_row("9", "sf", fare));
             assert_eq!(upgraded_rows(&path, &ReadOptions::new()).await?, expected);
         }
+        let after = (instants(".deltacommit"), instants(".compaction.requested"));
+        assert_eq!(after, (before.0 + 3, before.1), "{path}");
     }
     Ok(())
 }
