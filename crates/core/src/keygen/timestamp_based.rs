@@ -61,6 +61,10 @@ pub struct TimestampBasedKeyGenerator {
     /// Output timezone for converting timestamps to partition values
     output_timezone: Tz,
 
+    /// Whether the table records the output timezone. When it does not, `output_timezone` is
+    /// only a guess at the zone the writer used.
+    records_output_timezone: bool,
+
     /// Whether partitions use Hive-style naming, i.e. `ts=2024/01/24` rather than
     /// `2024/01/24`. The prefix is the declared partition field name, applied once to the
     /// whole formatted value — see [`Self::render_partition_path`].
@@ -231,8 +235,9 @@ impl TimestampBasedKeyGenerator {
 
         // Read output timezone: hoodie.keygen.timebased.timezone → output.timezone → UTC
         let output_tz_str = Self::resolve_option_with_alt(&options, "timezone")
-            .or_else(|| Self::resolve_option_with_alt(&options, "output.timezone"))
-            .unwrap_or_else(|| "UTC".to_string());
+            .or_else(|| Self::resolve_option_with_alt(&options, "output.timezone"));
+        let records_output_timezone = output_tz_str.is_some();
+        let output_tz_str = output_tz_str.unwrap_or_else(|| "UTC".to_string());
 
         let output_timezone: Tz = output_tz_str.parse().map_err(|_| {
             CoreError::Config(ConfigError::InvalidValue(format!(
@@ -252,6 +257,7 @@ impl TimestampBasedKeyGenerator {
             scalar_time_unit,
             output_format,
             output_timezone,
+            records_output_timezone,
             is_hive_style,
         })
     }
@@ -295,7 +301,9 @@ impl TimestampBasedKeyGenerator {
     /// microseconds are what Spark hands the key generator for a `TIMESTAMP` column, so
     /// the instant names the partition the writer produced. The spellings accepted are
     /// exactly those of Arrow's string-to-timestamp cast, which the row filter applies to
-    /// the same literal.
+    /// the same literal. This needs a recorded output timezone: without one the writer
+    /// formats partition paths in its JVM's default zone, which the reader cannot know, so
+    /// the literal keeps its source error and prunes nothing.
     ///
     /// The other epoch types keep the source error for such a literal. The reader cannot
     /// see whether the declared unit is the one the column holds: Hudi 0.15 formats a
@@ -311,7 +319,8 @@ impl TimestampBasedKeyGenerator {
             Ok(dt) => return Ok(dt),
             Err(e) => e,
         };
-        if self.timestamp_type != TimestampType::EpochMicroseconds {
+        if self.timestamp_type != TimestampType::EpochMicroseconds || !self.records_output_timezone
+        {
             return Err(source_err);
         }
         Self::parse_datetime_literal(value).ok_or_else(|| {
@@ -1716,6 +1725,39 @@ mod tests {
                     "{timestamp_type} with literal {literal}"
                 );
             }
+        }
+    }
+
+    /// Without a recorded output timezone the writer's zone is unknown, so a datetime literal
+    /// must not name a partition: assuming UTC prunes the ones that hold the matching rows.
+    #[test]
+    fn test_parse_filter_literal_datetime_needs_a_recorded_output_timezone() {
+        let keygen_with = |timezone: Option<&'static str>| {
+            let mut options = vec![
+                ("hoodie.table.partition.fields", "ts"),
+                (
+                    "hoodie.keygen.timebased.timestamp.type",
+                    "EPOCHMICROSECONDS",
+                ),
+                ("hoodie.keygen.timebased.output.dateformat", "yyyy-MM-dd"),
+            ];
+            options.extend(timezone.map(|key| (key, "America/Los_Angeles")));
+            TimestampBasedKeyGenerator::from_configs(&HudiConfigs::new(options)).unwrap()
+        };
+        let literal = "2024-02-29T00:00:00Z";
+
+        let err = keygen_with(None).parse_filter_literal(literal).unwrap_err();
+        assert!(matches!(err, CoreError::TimestampParsingError(_)), "{err}");
+
+        for key in [
+            "hoodie.keygen.timebased.timezone",
+            "hoodie.keygen.timebased.output.timezone",
+        ] {
+            assert_eq!(
+                partition_path_for(&keygen_with(Some(key)), literal),
+                "2024-02-28",
+                "{key}"
+            );
         }
     }
 
