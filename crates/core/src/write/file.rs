@@ -335,13 +335,23 @@ pub(crate) fn parquet_writer_props_for(
     configs: &HudiConfigs,
     batches: &[RecordBatch],
 ) -> parquet::file::properties::WriterProperties {
-    writer_props_at_row_size(configs, average_row_size(batches))
+    let row_size = average_row_size(batches, is_dictionary_enabled(configs));
+    writer_props_at_row_size(configs, row_size)
 }
 
-/// The average size of a row of `batches` in bytes, at least 1. Leaves out the
-/// meta columns that hold one value in a whole file, which take next to no
-/// space once encoded.
-fn average_row_size(batches: &[RecordBatch]) -> usize {
+/// Whether base files are written with dictionary encoding
+/// (`hoodie.parquet.dictionary.enabled`), which is the default.
+fn is_dictionary_enabled(configs: &HudiConfigs) -> bool {
+    configs
+        .get_raw("hoodie.parquet.dictionary.enabled")
+        .is_none_or(|value| value.eq_ignore_ascii_case("true"))
+}
+
+/// The average size of a row of `batches` in bytes, at least 1. With
+/// dictionary encoding, leaves out the meta columns that hold one value in a
+/// whole file, which then take next to no space. Without it every row stores
+/// them in full.
+fn average_row_size(batches: &[RecordBatch], dictionary_enabled: bool) -> usize {
     let one_value_per_file = [
         MetaField::CommitTime,
         MetaField::PartitionPath,
@@ -352,9 +362,10 @@ fn average_row_size(batches: &[RecordBatch]) -> usize {
         .iter()
         .flat_map(|batch| batch.schema_ref().fields().iter().zip(batch.columns()))
         .filter(|(field, _)| {
-            !one_value_per_file
-                .iter()
-                .any(|meta| meta.as_ref() == field.name())
+            !dictionary_enabled
+                || !one_value_per_file
+                    .iter()
+                    .any(|meta| meta.as_ref() == field.name())
         })
         .map(|(_, column)| array_size(column.as_ref()))
         .sum();
@@ -435,10 +446,6 @@ fn writer_props_at_row_size(
         .unwrap_or(row_size as i64)
         .max(1);
     let max_row_group_rows = ((block_size / record_size) as usize).max(1);
-    let dictionary_enabled = options
-        .get("hoodie.parquet.dictionary.enabled")
-        .map(|v| v.eq_ignore_ascii_case("true"))
-        .unwrap_or(true);
     let compression = parquet_compression(
         options
             .get("hoodie.parquet.compression.codec")
@@ -447,7 +454,7 @@ fn writer_props_at_row_size(
 
     let builder = WriterProperties::builder()
         .set_compression(compression)
-        .set_dictionary_enabled(dictionary_enabled)
+        .set_dictionary_enabled(is_dictionary_enabled(configs))
         .set_data_page_size_limit(page_size)
         .set_dictionary_page_size_limit(page_size)
         .set_max_row_group_row_count(Some(max_row_group_rows));
@@ -592,7 +599,9 @@ pub(crate) async fn encode_parquet(
     let max_rows = props.max_row_group_row_count().unwrap_or(usize::MAX).max(1);
     let num_fields = schema.fields().len();
     let rows = batches.iter().map(RecordBatch::num_rows).sum::<usize>();
-    if encodes_in_one_job(&props, rows, num_fields, average_row_size(&batches)) {
+    let meta_column = parquet::schema::types::ColumnPath::from(MetaField::FileName.as_ref());
+    let row_size = average_row_size(&batches, props.dictionary_enabled(&meta_column));
+    if encodes_in_one_job(&props, rows, num_fields, row_size) {
         let encode = move || {
             let mut writer = ParquetFileWriter::with_bloom(schema, props, bloom, collect_ranges)?;
             for batch in &batches {
@@ -1225,7 +1234,7 @@ mod tests {
                 &props,
                 rows * 10,
                 4,
-                average_row_size(&batches)
+                average_row_size(&batches, false)
             ));
             let encoded = encode_parquet(props, None, batches, false).await?;
             let reader = SerializedFileReader::new(Bytes::from(encoded.into_bytes()))?;
@@ -1259,7 +1268,7 @@ mod tests {
         let props = parquet_writer_props_for(&unset, &batches);
         assert_eq!(
             props.max_row_group_row_count(),
-            Some(2048 / average_row_size(&batches))
+            Some(2048 / average_row_size(&batches, true))
         );
         Ok(())
     }

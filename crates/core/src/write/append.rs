@@ -1756,18 +1756,23 @@ mod tests {
     }
 
     /// The row groups an append writes hold about `hoodie.parquet.block.size`
-    /// bytes, whether its rows are narrow or wide.
+    /// bytes, whether its rows are narrow or wide, and with or without
+    /// dictionary encoding.
     #[tokio::test]
     async fn test_append_sizes_row_groups_in_bytes_for_narrow_and_wide_rows() {
         use arrow_array::{ArrayRef, RecordBatch, StringArray};
         use parquet::file::reader::{FileReader, SerializedFileReader};
         const BLOCK_SIZE: i64 = 256 * 1024;
-        for (rows, width) in [(20_000, 8), (2_000, 4096)] {
+        for (rows, width, dictionary) in
+            [(20_000, 8, true), (20_000, 8, false), (2_000, 4096, true)]
+        {
+            let label = format!("{width}, dictionary={dictionary}");
             let dir = tempfile::tempdir().unwrap();
             let mut table = crate::table::Table::create(dir.path().to_str().unwrap())
                 .with_table_name("t")
                 .with_record_key_fields(["id"])
                 .with_option("hoodie.parquet.block.size", BLOCK_SIZE.to_string())
+                .with_option("hoodie.parquet.dictionary.enabled", dictionary.to_string())
                 .create()
                 .await
                 .unwrap();
@@ -1785,15 +1790,15 @@ mod tests {
                 .map(|entry| entry.unwrap().path())
                 .filter(|path| path.extension().is_some_and(|ext| ext == "parquet"))
                 .collect();
-            assert_eq!(files.len(), 1, "{width}");
+            assert_eq!(files.len(), 1, "{label}");
             let reader = SerializedFileReader::new(std::fs::File::open(&files[0]).unwrap());
             let row_groups = reader.unwrap().metadata().row_groups().to_vec();
-            assert!(row_groups.len() > 2, "{width}");
+            assert!(row_groups.len() > 2, "{label}");
             for group in &row_groups[..row_groups.len() - 1] {
                 let size = group.total_byte_size();
                 assert!(
                     (BLOCK_SIZE / 2..=BLOCK_SIZE * 3 / 2).contains(&size),
-                    "{width}: {size} bytes in {} rows",
+                    "{label}: {size} bytes in {} rows",
                     group.num_rows()
                 );
             }
