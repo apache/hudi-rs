@@ -21,8 +21,13 @@
 //! This module contains tests for snapshot and time-travel queries,
 //! organized by table version (v6, v8+) and query type.
 
+use std::sync::Arc;
+
 use arrow::compute::concat_batches;
-use arrow_array::{Int64Array, RecordBatch, StringArray};
+use arrow_array::cast::AsArray;
+use arrow_array::{
+    Array, ArrayRef, Float64Array, Int64Array, RecordBatch, StringArray, UnionArray,
+};
 use futures::StreamExt;
 use futures::stream::BoxStream;
 use hudi_core::config::read::HudiReadConfig;
@@ -803,6 +808,161 @@ async fn read_metadata_table_directly_names_the_data_table() -> Result<()> {
         .read_metadata_table_partition_arrow("files", &[])
         .await?;
     assert!(files.num_rows() > 0);
+    Ok(())
+}
+
+/// `(id, city, fare)` rows of a [`SampleTable::V9UpgradedFrom015`] table, by id.
+async fn upgraded_rows(path: &str, options: &ReadOptions) -> Result<Vec<(String, String, f64)>> {
+    let mut rows = Vec::new();
+    for batch in Table::new(path).await?.read(options).await? {
+        let text = |name: &str| {
+            let column = batch.column_by_name(name).unwrap();
+            column.as_string::<i32>().clone()
+        };
+        let (ids, cities) = (text("id"), text("city"));
+        let fares = batch.column_by_name("fare").unwrap();
+        let fares = fares.as_primitive::<arrow::datatypes::Float64Type>();
+        for i in 0..batch.num_rows() {
+            rows.push((
+                ids.value(i).to_string(),
+                cities.value(i).to_string(),
+                fares.value(i),
+            ));
+        }
+    }
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(rows)
+}
+
+fn upgraded_row(id: &str, city: &str, fare: f64) -> (String, String, f64) {
+    (id.to_string(), city.to_string(), fare)
+}
+
+/// A table Hudi 0.15 wrote and 1.1.1 upgraded has metadata base files without the
+/// `isTightBound` field, which can't be null, next to log files that have it.
+#[tokio::test]
+async fn test_read_table_upgraded_from_0_15() -> Result<()> {
+    let cow = SampleTable::V9UpgradedFrom015.path_to_cow();
+    let mor = SampleTable::V9UpgradedFrom015.path_to_mor_avro();
+    let (nyc, sf) = (
+        upgraded_row("2", "nyc", 20.0),
+        upgraded_row("3", "sf", 30.0),
+    );
+    assert_eq!(
+        upgraded_rows(&cow, &ReadOptions::new()).await?,
+        [upgraded_row("1", "sf", 11.0), nyc.clone(), sf.clone()]
+    );
+    assert_eq!(
+        upgraded_rows(&mor, &ReadOptions::new()).await?,
+        [
+            upgraded_row("1", "sf", 10.0),
+            nyc.clone(),
+            sf,
+            upgraded_row("4", "la", 40.0)
+        ]
+    );
+    // A filter on the record key goes through the record index.
+    let by_key = ReadOptions::new().with_filters([("id", "=", "2")])?;
+    assert_eq!(upgraded_rows(&cow, &by_key).await?, [nyc]);
+    Ok(())
+}
+
+/// Metadata reads of the same tables. The index shards of keys 1 and 2 hold only
+/// 0.15 files; the shard of key 3 and the `files` partition also have a 1.1.1 log.
+#[tokio::test]
+async fn test_read_metadata_partitions_upgraded_from_0_15() -> Result<()> {
+    let mor = Table::new(&SampleTable::V9UpgradedFrom015.path_to_mor_avro()).await?;
+    let files = mor.read_metadata_table_files_partition_arrow(&[]).await?;
+    assert_eq!(files.num_rows(), 4, "three partitions and their list");
+    let current = Table::new(&SampleTable::V9TxnsNonpartMeta.path_to_cow()).await?;
+    let current = current
+        .read_metadata_table_files_partition_arrow(&[])
+        .await?;
+    assert_eq!(files.schema(), current.schema());
+    let schema = format!("{:?}", files.schema());
+    assert!(!schema.contains("hudi.field.default"), "{schema}");
+
+    let cow = Table::new(&SampleTable::V9UpgradedFrom015.path_to_cow()).await?;
+    let files = cow.read_metadata_table_files_partition_arrow(&[]).await?;
+    assert_eq!(files.num_rows(), 3, "two partitions and their list");
+    for (key, found) in [("1", 1), ("2", 1), ("3", 1), ("no-such-key", 0)] {
+        let entries = cow
+            .read_metadata_table_partition_arrow("record_index", &[key])
+            .await?;
+        assert_eq!(entries.num_rows(), found, "{key}");
+    }
+
+    // `fare` of the only file in `nyc`, which 0.15 wrote.
+    let batch = cow
+        .read_metadata_table_partition_arrow("column_stats", &[])
+        .await?;
+    let stats = batch.column_by_name("ColumnStatsMetadata").unwrap();
+    let stats = stats.as_struct();
+    let text = |name: &str| stats.column_by_name(name).unwrap().as_string::<i32>();
+    let nyc_file = cow
+        .get_file_slices(&ReadOptions::new().with_filters([("city", "=", "nyc")])?)
+        .await?
+        .remove(0)
+        .base_file_relative_path()?
+        .unwrap();
+    let row = (0..stats.len())
+        .find(|&i| {
+            nyc_file.ends_with(text("fileName").value(i)) && text("columnName").value(i) == "fare"
+        })
+        .expect("the stats of a file 0.15 wrote");
+    let bound = |name: &str| {
+        let union = stats.column_by_name(name).unwrap();
+        let value = union
+            .as_any()
+            .downcast_ref::<UnionArray>()
+            .unwrap()
+            .value(row);
+        let value = value.as_struct().column(0).clone();
+        value
+            .as_primitive::<arrow::datatypes::Float64Type>()
+            .value(0)
+    };
+    assert_eq!((bound("minValue"), bound("maxValue")), (20.0, 20.0));
+    let tight = stats.column_by_name("isTightBound").unwrap();
+    assert_eq!(tight.null_count(), 0);
+    assert!(
+        !tight.as_boolean().value(row),
+        "filled with the Avro default"
+    );
+    Ok(())
+}
+
+/// Writes work on these tables too, although compaction of their metadata table
+/// is skipped: it does not convert the 0.15 schema.
+#[tokio::test]
+async fn test_write_table_upgraded_from_0_15() -> Result<()> {
+    for path in [
+        SampleTable::V9UpgradedFrom015.path_to_cow_fresh(),
+        SampleTable::V9UpgradedFrom015.path_to_mor_avro_fresh(),
+    ] {
+        let mut expected = upgraded_rows(&path, &ReadOptions::new()).await?;
+        // A metadata table compaction is due after every commit.
+        let compact = [("hoodie.metadata.compact.max.delta.commits", "1")];
+        let mut table = Table::new_with_options(&path, compact).await?;
+        for round in 0..3 {
+            let fare = 100.0 + f64::from(round);
+            let batch = RecordBatch::try_from_iter([
+                (
+                    "id",
+                    Arc::new(StringArray::from(vec!["1", "9"])) as ArrayRef,
+                ),
+                ("city", Arc::new(StringArray::from(vec!["sf", "sf"]))),
+                ("ts", Arc::new(Int64Array::from(vec![10, 10]))),
+                ("fare", Arc::new(Float64Array::from(vec![fare, fare]))),
+            ])
+            .unwrap();
+            table.upsert([batch]).await?;
+            expected.retain(|row| row.0 != "1" && row.0 != "9");
+            expected.insert(0, upgraded_row("1", "sf", fare));
+            expected.push(upgraded_row("9", "sf", fare));
+            assert_eq!(upgraded_rows(&path, &ReadOptions::new()).await?, expected);
+        }
+    }
     Ok(())
 }
 
