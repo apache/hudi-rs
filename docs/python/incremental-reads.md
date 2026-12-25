@@ -109,7 +109,9 @@ so the consumer must run in the writer's time zone. Take the time in UTC only wh
 `hoodie.table.timeline.timezone` property is `UTC`, which `HudiTable.timezone` reports as `utc`. A
 table that does not set the property, as on tables Spark creates, is in the writer's local time,
 and `HudiTable.timezone` reports `local`. The first checkpoint can be the `completion_time` of the
-write the consumer starts after, or `"0"` to start from the beginning of the active timeline.
+write the consumer starts after. A first checkpoint of `"0"` works only while no commit is
+archived; after that the read raises `HudiUnsupportedError`, so start with a snapshot read, as
+[below](#read-the-whole-table-then-follow-changes).
 
 The lag must exceed the time a writer takes to store its completed instant after minting the
 completion time, plus any amount by which the consumer's clock runs ahead of the writer's. A
@@ -181,12 +183,11 @@ instant after the handle opens, with an earlier completion time, is skipped.
   would leave out the commit at that instant, and the error names only the snapshot read. On
   version 8 and later, a window starting at or after that instant is also refused when an
   archived instant completed inside it, and the error names the archived instant. As in Java,
-  only archived instants requested within about a day before the start are looked for, so a
-  commit that ran for longer than a day and completed inside the window is missed without an
-  error. A
+  the lookup assumes that no commit runs for more than about a day, so one that ran for longer
+  and completed inside the window may be missed without an error. A
   window that starts at the completion time of the last archived commit misses nothing but is
-  refused too, and so, on version 6 tables, is any read reaching before the active timeline once
-  only clean or rollback instants are archived. A consumer that reads after fewer than
+  refused too when that time is before the active timeline, and so, on version 6 tables, is any
+  read reaching before the active timeline once only clean or rollback instants are archived. A consumer that reads after fewer than
   `hoodie.keep.min.commits` (20) new commits stays inside the active timeline. Reading the archived timeline is tracked in
   [#429](https://github.com/apache/hudi-rs/issues/429) and
   [#1258](https://github.com/apache/hudi-rs/issues/1258). See

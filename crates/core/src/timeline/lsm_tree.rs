@@ -242,37 +242,31 @@ pub(crate) async fn read_archived_completion_times(
     .await
 }
 
-/// The archived instant requested before `boundary` that completed last inside
-/// the window (`after`, `up_to`], as `(requested, completion)`; `None` when the
-/// history holds none. Only history files whose name range reaches from
-/// `earliest` (see [`archive_lookup_start`]) to `boundary` are read, two time
+/// The archived instants requested before `boundary` that completed after it,
+/// as `(requested, completion)`. Only history files whose name range reaches
+/// from [`archive_lookup_start`] of `boundary` to `boundary` are read, two time
 /// columns each. Retried as [`read_current_history`] says.
-pub(crate) async fn archived_instant_completed_in(
+pub(crate) async fn archived_instants_completed_after(
     storage: &Storage,
     history_dir: &str,
-    earliest: &str,
-    after: &str,
-    up_to: &str,
     boundary: &str,
-) -> Result<Option<(String, String)>> {
+) -> Result<Vec<(String, String)>> {
+    let earliest = &archive_lookup_start(boundary);
     read_current_history(storage, history_dir, |manifest| async move {
         let files: Vec<&LsmFileEntry> = manifest
             .files
             .iter()
             .filter(|entry| {
-                file_range(entry)
-                    .is_some_and(|(file_min, file_max)| file_max >= earliest && file_min < boundary)
+                file_range(entry).is_some_and(|(file_min, file_max)| {
+                    file_max >= earliest.as_str() && file_min < boundary
+                })
             })
             .collect();
-        let times = completion_times_in_files(storage, history_dir, &files).await?;
-        Ok(times
-            .into_iter()
-            .filter(|(requested, completion)| {
-                requested.as_str() < boundary
-                    && completion.as_str() > after
-                    && completion.as_str() <= up_to
-            })
-            .max_by(|a, b| a.1.cmp(&b.1)))
+        let mut times = completion_times_in_files(storage, history_dir, &files).await?;
+        times.retain(|requested, completion| {
+            requested.as_str() < boundary && completion.as_str() > boundary
+        });
+        Ok(times.into_iter().collect())
     })
     .await
 }
@@ -283,8 +277,8 @@ pub(crate) async fn archived_instant_completed_in(
 ///
 /// Like Java's `CompletionTimeQueryViewV2`, which "assumes any
 /// instant/transaction lasts at most 1 day", an archived instant requested more
-/// than a day before `after` is not looked for, so one that ran longer and
-/// completed inside a window is missed without an error. The day is measured
+/// than a day before `after` need not be looked for, so one that ran longer and
+/// completed inside a window may be missed without an error. The day is measured
 /// on the instant times themselves, without the timeline's time zone, so two
 /// hours are added for a clock change on a local-time timeline.
 pub(crate) fn archive_lookup_start(after: &str) -> String {

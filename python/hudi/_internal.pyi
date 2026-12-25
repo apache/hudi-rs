@@ -257,8 +257,8 @@ class HudiReadOptions:
         :class:`HudiUnsupportedError` naming where the active timeline begins. On table
         version 8 and later, a window starting there reads the active commits, but a window
         starting there or later is refused when an archived instant completed inside it.
-        As in Java, only archived instants requested within about a day before the start
-        are looked for, so one that ran longer is missed without an error. To read the
+        As in Java, the lookup assumes that no instant runs for more than about a day, so
+        one that ran for longer may be missed without an error. To read the
         whole table, take a snapshot read and start the next incremental read at the
         :meth:`HudiTimeline.get_latest_completion_time` of the same handle's timeline.
         """

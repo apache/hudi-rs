@@ -2775,19 +2775,15 @@ impl Table {
     /// commit can complete after a compaction requested later. The archive is
     /// read only on this path, and only on a layout 2 table that has one. Any
     /// archived action counts, since the history is read without its action
-    /// column, and, as in Java, an instant running for over a day before the
-    /// start is not looked for.
+    /// column, and, as in Java, an instant that ran for over a day may be missed.
     async fn refuse_window_an_archived_instant_completed_in(
         &self,
         start: &str,
         end: &str,
     ) -> Result<()> {
-        let Some(boundary) = self.timeline.earliest_active_instant.as_deref() else {
-            return Ok(());
-        };
         let Some((requested, completed)) = self
             .timeline
-            .archived_instant_completed_in(start, end, boundary)
+            .archived_instant_completed_in(start, end)
             .await?
         else {
             return Ok(());
@@ -4007,10 +4003,14 @@ mod tests {
 
     /// An archived commit is requested before every active one, but on layout 2
     /// can complete after some of them, so a window starting at or after the
-    /// boundary can still reach it.
+    /// boundary can still reach it. A handle reads the history once per timeline
+    /// listing, however many windows it checks.
     #[tokio::test]
     async fn test_window_an_archived_commit_completed_in_is_refused() {
+        use crate::storage::counting::CountingObjectStore;
+        use crate::timeline::lsm_tree::tests::history_file;
         use arrow_array::{Int64Array, StringArray};
+        use object_store::local::LocalFileSystem;
 
         let batch = |id: &str| {
             RecordBatch::try_new(
@@ -4055,61 +4055,130 @@ mod tests {
             .clone()
             .unwrap();
         let (requested, late) = (before(&boundary, 2), before(&boundary, 1));
-        let file = crate::timeline::lsm_tree::tests::history_file(&[
-            (&requested, Some(&completed[1])),
-            (&late, Some("99991231235959999")),
-        ]);
-        let name = format!("{requested}_{late}_0.parquet");
-        // Named by the manifest but absent: a file of instants requested over a
-        // day before any start here must not be read.
-        let old = "00000000000000001_00000000000000002_0.parquet";
         let history = dir.path().join(".hoodie/timeline/history");
         std::fs::create_dir_all(&history).unwrap();
-        std::fs::write(
-            history.join("manifest_1"),
-            format!(
-                r#"{{"files":[{{"fileName":"{old}","fileLen":100}},{{"fileName":"{name}","fileLen":{}}}]}}"#,
-                file.len()
-            ),
-        )
-        .unwrap();
-        std::fs::write(history.join(&name), file).unwrap();
-        std::fs::write(history.join("_version_"), "1").unwrap();
+        let publish = |version: usize, files: &[(String, Vec<u8>)]| {
+            // Named by the manifest but absent: a file of instants requested over
+            // a day before the boundary must not be read.
+            let mut entries = vec![
+                r#"{"fileName":"00000000000000001_00000000000000002_0.parquet","fileLen":100}"#
+                    .to_string(),
+            ];
+            for (name, bytes) in files {
+                std::fs::write(history.join(name), bytes).unwrap();
+                entries.push(format!(
+                    r#"{{"fileName":"{name}","fileLen":{}}}"#,
+                    bytes.len()
+                ));
+            }
+            std::fs::write(
+                history.join(format!("manifest_{version}")),
+                format!(r#"{{"files":[{}]}}"#, entries.join(",")),
+            )
+            .unwrap();
+            std::fs::write(history.join("_version_"), version.to_string()).unwrap();
+        };
+        let first_file = (
+            format!("{requested}_{late}_0.parquet"),
+            history_file(&[
+                (&requested, Some(&completed[1])),
+                (&late, Some("99991231235959999")),
+            ]),
+        );
+        publish(1, std::slice::from_ref(&first_file));
 
-        let table = Table::new(base_uri).await.unwrap();
+        let (store, counts) = CountingObjectStore::new(Arc::new(LocalFileSystem::new()));
+        let mut table = TableBuilder::from_base_uri(base_uri)
+            .with_object_store(store)
+            .build()
+            .await
+            .unwrap();
+        // Listings of the archive folder, reads of `_version_` and reads of the
+        // manifests.
+        let lookups = || {
+            (
+                counts
+                    .listed_prefixes()
+                    .iter()
+                    .filter(|prefix| prefix.ends_with("timeline/history"))
+                    .count(),
+                counts.requests_to("history/_version_").1,
+                counts.requests_to("history/manifest_1").1
+                    + counts.requests_to("history/manifest_2").1,
+            )
+        };
+        let file_reads = || counts.requests_to(&first_file.0).1;
         assert!(completed[0] >= boundary);
-        let read_from = |start: &str| {
-            let options = ReadOptions::new()
+        let window_from = |start: &str| {
+            ReadOptions::new()
                 .with_query_type(QueryType::Incremental)
-                .with_start_timestamp(start);
-            let table = &table;
-            async move { table.read(&options).await }
+                .with_start_timestamp(start)
         };
         let rows =
             |batches: Vec<RecordBatch>| batches.iter().map(RecordBatch::num_rows).sum::<usize>();
-        let err = read_from(&completed[0]).await.unwrap_err();
+        assert_eq!(lookups(), (0, 0, 0));
+        let err = table.read(&window_from(&completed[0])).await.unwrap_err();
         assert!(
             matches!(&err, CoreError::Unsupported(message)
                 if message.contains(&requested) && message.contains(&completed[1])),
             "{err}"
         );
+        assert_eq!(lookups(), (1, 1, 1));
+        let read_once = file_reads();
+        assert!(read_once > 0);
+
         // The archived commit completed at the start, so the window leaves it out.
-        assert_eq!(rows(read_from(&completed[1]).await.unwrap()), 1);
+        let after_archived = window_from(&completed[1]);
+        assert_eq!(rows(table.read(&after_archived).await.unwrap()), 1);
         // The other completed after the window ends, at the latest completion.
-        assert_eq!(rows(read_from(&completed[2]).await.unwrap()), 0);
+        let up_to_date = window_from(&completed[2]);
+        assert_eq!(rows(table.read(&up_to_date).await.unwrap()), 0);
+        // A caller that plans slices and builds a reader checks the window twice.
+        table.get_file_slices(&after_archived).await.unwrap();
+        table
+            .create_file_group_reader_with_options(Some(&after_archived), empty_options())
+            .await
+            .unwrap();
+        // None of them, nor a clone of the handle, read the history again.
+        table.clone().read(&after_archived).await.unwrap();
+        assert_eq!((lookups(), file_reads()), ((1, 1, 1), read_once));
+
+        // A write reloads the timeline, and the next window reads the history as
+        // it is then.
+        let archived_since = before(&boundary, 3 * 60 * 60 * 1000);
+        publish(
+            2,
+            &[
+                first_file.clone(),
+                (
+                    format!("{archived_since}_{archived_since}_0.parquet"),
+                    history_file(&[(&archived_since, Some(&completed[2]))]),
+                ),
+            ],
+        );
+        table.upsert([batch("d")]).await.unwrap();
+        let before_read = lookups();
+        let err = table.read(&after_archived).await.unwrap_err();
+        assert!(
+            matches!(&err, CoreError::Unsupported(message) if message.contains(&archived_since)),
+            "{err}"
+        );
+        let (lists, versions, manifests) = lookups();
+        assert_eq!(
+            (lists, versions, manifests),
+            (before_read.0 + 1, before_read.1 + 1, before_read.2 + 1)
+        );
 
         // With an unreadable manifest, a lookup that reads the history fails,
         // which shows the two that pass read nothing: an empty window, and one
         // starting over a day after the boundary.
-        std::fs::write(history.join("manifest_1"), "not a manifest").unwrap();
+        let table = Table::new(base_uri).await.unwrap();
+        let manifest = std::fs::read(history.join("manifest_2")).unwrap();
+        std::fs::write(history.join("manifest_2"), "not a manifest").unwrap();
         let lookup = |after: &str, up_to: &str| {
             let (after, up_to) = (after.to_string(), up_to.to_string());
-            let (timeline, boundary) = (&table.timeline, &boundary);
-            async move {
-                timeline
-                    .archived_instant_completed_in(&after, &up_to, boundary)
-                    .await
-            }
+            let timeline = &table.timeline;
+            async move { timeline.archived_instant_completed_in(&after, &up_to).await }
         };
         assert!(lookup(&completed[0], &completed[2]).await.is_err());
         assert_eq!(lookup(&completed[2], &completed[2]).await.unwrap(), None);
@@ -4118,6 +4187,16 @@ mod tests {
                 .await
                 .unwrap(),
             None
+        );
+        // The failure is not kept. A window starting 25 hours after the boundary
+        // needs only instants from an hour before it, yet what it reads serves
+        // the earlier window too.
+        std::fs::write(history.join("manifest_2"), manifest).unwrap();
+        let day_later = before(&boundary, -25 * 60 * 60 * 1000);
+        assert_eq!(lookup(&day_later, "99991231235959998").await.unwrap(), None);
+        assert_eq!(
+            lookup(&completed[1], &completed[2]).await.unwrap(),
+            Some((archived_since, completed[2].clone()))
         );
     }
 

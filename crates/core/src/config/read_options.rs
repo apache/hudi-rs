@@ -173,8 +173,8 @@ impl ReadOptions {
     /// naming where the active timeline begins. On timeline layout 2, a window
     /// starting there reads the active commits, but a window starting there or
     /// later is refused when an archived instant completed inside it. As in
-    /// Java, only archived instants requested within about a day before the
-    /// start are looked for, so one that ran longer is missed without an error.
+    /// Java, the lookup assumes that no instant runs for more than about a day,
+    /// so one that ran for longer may be missed without an error.
     pub fn with_start_timestamp<S: AsRef<str>>(mut self, timestamp: S) -> Self {
         self.hudi_options.insert(
             HudiReadConfig::StartTimestamp.as_ref().to_string(),

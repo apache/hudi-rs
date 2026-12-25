@@ -186,14 +186,23 @@ def test_incremental_read_of_an_archived_table_is_refused_with_default_settings(
     rows of the active commits, with no error."""
     path = str(tmp_path / table_type)
     table = HudiTable.create(path, record_key="id", table_type=table_type)
-    results = [table.upsert(pa.table({"id": [f"k{i}"], "v": [i]})) for i in range(62)]
-    table = HudiTable(path)
 
     def incremental():
         return HudiReadOptions().with_query_type(HudiQueryType.Incremental)
 
+    from_zero = incremental().with_start_timestamp("0")
+    results = []
+    for i in range(62):
+        if i == 2:
+            # Nothing is archived yet, so "0" reads from the first commit.
+            batches = HudiTable(path).read(from_zero)
+            assert sum(batch.num_rows for batch in batches) == 2
+        results.append(table.upsert(pa.table({"id": [f"k{i}"], "v": [i]})))
+    table = HudiTable(path)
+
     for options in (
         incremental().with_start_timestamp(results[0].completion_time),
+        from_zero,
         incremental(),
     ):
         with pytest.raises(

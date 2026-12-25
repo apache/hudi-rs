@@ -140,6 +140,15 @@ pub(crate) struct ListedInstants {
     latest_commit_metadata: Arc<tokio::sync::OnceCell<Arc<Map<String, Value>>>>,
     /// The data schema resolved from [`Self::latest_commit_metadata`].
     latest_data_schema: Arc<tokio::sync::OnceCell<SchemaRef>>,
+    /// The archived instants, as `(requested, completion)`, that ran past this
+    /// listing's archival boundary; see
+    /// [`Timeline::archived_instant_completed_in`].
+    ///
+    /// Read once per listing: everything a listing shows as archived was in the
+    /// history before it left the active timeline, so later history adds
+    /// nothing a window on this listing can miss. A reload, which can raise the
+    /// boundary, starts over with its own listing.
+    archived_past_boundary: Arc<tokio::sync::OnceCell<Vec<(String, String)>>>,
 }
 
 pub const EARLIEST_START_TIMESTAMP: &str = "19700101000000000";
@@ -263,6 +272,7 @@ impl Timeline {
                 .cloned(),
             latest_commit_metadata: Arc::default(),
             latest_data_schema: Arc::default(),
+            archived_past_boundary: Arc::default(),
         });
         Ok(admitted)
     }
@@ -314,38 +324,53 @@ impl Timeline {
         self.active_loader.has_archived_instants().await
     }
 
-    /// The archived instant requested before `boundary` that completed last inside
-    /// the window (`after`, `up_to`], as `(requested, completion)`: one that ran
-    /// alongside instants the active timeline still holds. Layout 1 records no
+    /// The archived instant that completed last inside the window (`after`,
+    /// `up_to`], as `(requested, completion)`: one that ran alongside instants
+    /// the active timeline still holds. `after` is at or after the archival
+    /// boundary, [`Self::earliest_active_instant`]. Layout 1 records no
     /// completion times, so there is none.
     ///
-    /// Only archived instants requested from [`lsm_tree::archive_lookup_start`]
-    /// on are looked for. When that is at or after `boundary`, or the window is
-    /// empty, nothing is read. Otherwise it costs one listing of the archive
-    /// folder, and when it holds a history, the `_version_` and manifest reads
-    /// plus the two time columns of each history file in that range.
+    /// Nothing is read when the window is empty or
+    /// [`lsm_tree::archive_lookup_start`] of `after` is at or after the
+    /// boundary. The first other window on a listing costs one listing of the
+    /// archive folder, and when it holds a history, the `_version_` and
+    /// manifest reads plus the two time columns of each history file from about
+    /// a day before the boundary on. Later windows on that listing are answered
+    /// from memory.
     pub(crate) async fn archived_instant_completed_in(
         &self,
         after: &str,
         up_to: &str,
-        boundary: &str,
     ) -> Result<Option<(String, String)>> {
-        if !self.is_layout_two() || after >= up_to {
+        let Some(boundary) = self.earliest_active_instant.as_deref() else {
+            return Ok(None);
+        };
+        if !self.is_layout_two()
+            || after >= up_to
+            || lsm_tree::archive_lookup_start(after).as_str() >= boundary
+        {
             return Ok(None);
         }
-        let earliest = lsm_tree::archive_lookup_start(after);
-        if earliest.as_str() >= boundary || !self.has_archived_instants().await? {
-            return Ok(None);
-        }
-        lsm_tree::archived_instant_completed_in(
-            &self.storage,
-            &lsm_tree::history_dir(&self.hudi_configs),
-            &earliest,
-            after,
-            up_to,
-            boundary,
-        )
-        .await
+        let past_boundary = self
+            .listed
+            .archived_past_boundary
+            .get_or_try_init(|| async {
+                if !self.has_archived_instants().await? {
+                    return Ok(Vec::new());
+                }
+                Box::pin(lsm_tree::archived_instants_completed_after(
+                    &self.storage,
+                    &lsm_tree::history_dir(&self.hudi_configs),
+                    boundary,
+                ))
+                .await
+            })
+            .await?;
+        Ok(past_boundary
+            .iter()
+            .filter(|(_, completion)| completion.as_str() > after && completion.as_str() <= up_to)
+            .max_by(|a, b| a.1.cmp(&b.1))
+            .cloned())
     }
 
     /// Whether this timeline is on layout 2, which records completion times.
