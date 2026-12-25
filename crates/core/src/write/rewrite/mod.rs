@@ -65,7 +65,9 @@ mod rows;
 mod validate;
 
 pub use compaction::CompactionResult;
-pub(crate) use compaction::{await_async_compaction, compact_table, maybe_compact_inline};
+pub(crate) use compaction::{
+    await_async_compaction, compact_table, max_delta_commits, maybe_compact_inline,
+};
 use cow::*;
 use mor::*;
 use rows::*;

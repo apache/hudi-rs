@@ -605,6 +605,8 @@ async fn test_archived_deltacommit_log_sorts_and_merges_before_newer_log() {
             .with_option("hoodie.keep.min.commits", "2")
             .with_option("hoodie.keep.max.commits", "3")
             .with_option("hoodie.metadata.compact.max.delta.commits", "1")
+            // Commit counts would keep the delta commits for compaction.
+            .with_option("hoodie.compact.inline.trigger.strategy", "TIME_ELAPSED")
             .create()
             .await
             .unwrap();

@@ -69,8 +69,8 @@ pub use rewrite::handles::{
 pub use rewrite::{CompactionResult, UpsertOptions};
 pub(crate) use rewrite::{
     await_async_compaction, compact_table, delete_filter, delete_keys, delete_records,
-    dynamic_partition_overwrite_batches, maybe_compact_inline, overwrite_batches, update_filter,
-    upsert_batches,
+    dynamic_partition_overwrite_batches, max_delta_commits, maybe_compact_inline,
+    overwrite_batches, update_filter, upsert_batches,
 };
 pub(crate) use rewrite::{ensure_parquet_base_file_format, ensure_writable_table_version};
 pub use savepoint::Savepoint;
@@ -964,6 +964,7 @@ pub(crate) async fn post_complete_bookkeeping(
             &crate::write::append::timeline_dir(table),
             &crate::timeline::lsm_tree::history_dir(&table.hudi_configs),
             metadata_timeline,
+            archival::compaction_delta_commits(table),
             min_keep,
             max_keep,
         )
