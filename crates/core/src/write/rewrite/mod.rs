@@ -51,6 +51,7 @@ use crate::write::append::{
     ensure_copy_on_write, generate_instant_time, is_layout_two, prepare_batch_for_write_with_keys,
     prepare_batches_for_write, timeline_dir,
 };
+use crate::write::clustering::PendingClustering;
 use crate::write::keygen::{hoodie_keys_for_batch, relative_data_path};
 use crate::write::metadata::is_column_stats_enabled;
 
@@ -206,6 +207,36 @@ async fn abort_begun_instant(table: &Table, instant: &str, action: Action) -> Re
     abort_requested_instant(table, instant, action).await
 }
 
+/// Refuse a fenced write that would write to or replace any of `groups`, given
+/// as (partition path, file id), while a clustering plan reads it. The
+/// instant is aborted first, so the refusal leaves nothing on the timeline.
+async fn refuse_pending_clustering<'a>(
+    table: &Table,
+    instant: &str,
+    action: Action,
+    clustering: &PendingClustering,
+    operation: &str,
+    groups: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Result<()> {
+    if let Err(refused) = clustering.ensure_untouched(operation, groups) {
+        abort_begun_instant(table, instant, action).await?;
+        return Err(refused);
+    }
+    Ok(())
+}
+
+/// The guard that refuses a merge worker's rewrite of a planned file group:
+/// a filter-driven update or delete finds its matches only as it merges.
+fn clustering_guard(
+    clustering: &std::sync::Arc<PendingClustering>,
+    operation: &'static str,
+) -> Option<PendingClusteringGuard> {
+    (!clustering.is_empty()).then(|| PendingClusteringGuard {
+        planned: clustering.clone(),
+        operation,
+    })
+}
+
 /// [`begin_rewrite_instant`], fenced before it returns.
 async fn request_rewrite_instant(
     table: &Table,
@@ -281,6 +312,7 @@ pub async fn upsert_batches(
     // Derived before the instant is fenced, so input the key generator
     // refuses leaves no timeline trace.
     let input_keys = hoodie_keys_for_batch(&table.hudi_configs, &input, None)?;
+    let clustering = std::sync::Arc::new(PendingClustering::of_listed(table).await?);
     let (instant, fencing) = begin_rewrite_instant(table, "UPSERT", RewriteKind::Commit).await?;
     let incoming = prepare_batch_for_write_with_keys(
         &table.hudi_configs,
@@ -332,9 +364,15 @@ pub async fn upsert_batches(
     }
     let mut insert_target_by_row: HashMap<usize, Option<String>> = HashMap::new();
     for (partition, rows) in &insert_rows_by_partition {
+        // A group in pending clustering takes no inserts (Java
+        // `UpsertPartitioner#filterSmallFilesInClustering`).
         let slices: Vec<&crate::file_group::file_slice::FileSlice> = slices_by_partition
             .get(partition)
-            .map(|v| v.iter().collect())
+            .map(|v| {
+                v.iter()
+                    .filter(|slice| clustering.instant_of(partition, slice.file_id()).is_none())
+                    .collect()
+            })
             .unwrap_or_default();
         let small = crate::write::sizing::small_file_groups(&slices, &sizing);
         let assignments = crate::write::sizing::assign_insert_buckets(
@@ -371,6 +409,22 @@ pub async fn upsert_batches(
             );
         }
     }
+    // Every stored copy the input updates, deletes or moves, by the partition
+    // and file id the index located it at. Inserts never reach a planned
+    // group: packing skipped them.
+    refuse_pending_clustering(
+        table,
+        &instant,
+        Action::Commit,
+        &clustering,
+        "upsert",
+        locations
+            .values()
+            .flatten()
+            .filter(|location| slice_by_file_id.contains_key(&location.file_id))
+            .map(|location| (location.partition_path.as_str(), location.file_id.as_str())),
+    )
+    .await?;
 
     let mut updates = 0usize;
     let mut inserts = 0usize;
@@ -634,6 +688,9 @@ pub async fn upsert_batches(
         inserts,
         MergeCommitOptions {
             variant_shredding: options.variant_shredding,
+            // Rows are routed by file id alone, so when two partitions share
+            // one a row can land in a group other than the one checked above.
+            pending_clustering: clustering_guard(&clustering, "upsert"),
             ..Default::default()
         },
     )
@@ -683,6 +740,7 @@ pub async fn delete_filter(table: &mut Table, filter: Filter) -> Result<WriteRes
     // no `_hoodie_*` column to match.
     let schema = table.data_schema_for_read().await?;
     validate_fields_against_schemas(std::slice::from_ref(&filter), [&schema])?;
+    let clustering = std::sync::Arc::new(PendingClustering::of_listed(table).await?);
     let instant = request_rewrite_instant(table, "DELETE", RewriteKind::Commit).await?;
     let plans = merge_plans_for_slices(
         table,
@@ -707,6 +765,7 @@ pub async fn delete_filter(table: &mut Table, filter: Filter) -> Result<WriteRes
         MergeCommitOptions {
             matched_slot: MatchedSlot::Deletes,
             abort_on_noop: true,
+            pending_clustering: clustering_guard(&clustering, "delete"),
             ..Default::default()
         },
     )
@@ -765,6 +824,7 @@ pub async fn update_filter(
             "update requires at least one data column to set".to_string(),
         ));
     }
+    let clustering = std::sync::Arc::new(PendingClustering::of_listed(table).await?);
     let instant = request_rewrite_instant(table, "UPSERT", RewriteKind::Commit).await?;
     let plans = merge_plans_for_slices(
         table,
@@ -790,6 +850,7 @@ pub async fn update_filter(
         MergeCommitOptions {
             matched_slot: MatchedSlot::Updates,
             abort_on_noop: true,
+            pending_clustering: clustering_guard(&clustering, "update"),
             ..Default::default()
         },
     )
@@ -827,6 +888,7 @@ pub async fn delete_keys(table: &mut Table, delete_keys: &[HoodieKey]) -> Result
         return mor_delete_keys(table, delete_keys).await;
     }
     ensure_rewrite_supported(table)?;
+    let clustering = std::sync::Arc::new(PendingClustering::of_listed(table).await?);
     let (instant, fencing) = begin_rewrite_instant(table, "DELETE", RewriteKind::Commit).await?;
     // The instant is fenced while the keys are looked up.
     let index = crate::index::for_table_checked(table).await;
@@ -847,6 +909,18 @@ pub async fn delete_keys(table: &mut Table, delete_keys: &[HoodieKey]) -> Result
         }
     };
     let copies = planned_while_fencing(table, lookup, fencing).await?;
+    refuse_pending_clustering(
+        table,
+        &instant,
+        Action::Commit,
+        &clustering,
+        "delete",
+        copies
+            .values()
+            .flatten()
+            .map(|location| (location.partition_path.as_str(), location.file_id.as_str())),
+    )
+    .await?;
     let affected_file_ids = copies
         .values()
         .flatten()
@@ -898,6 +972,9 @@ pub async fn delete_keys(table: &mut Table, delete_keys: &[HoodieKey]) -> Result
         MergeCommitOptions {
             matched_slot: MatchedSlot::Deletes,
             abort_on_noop: true,
+            // Candidates are picked by file id alone, so when two partitions share
+            // one a group the lookup did not name can match a requested key.
+            pending_clustering: clustering_guard(&clustering, "delete"),
             ..Default::default()
         },
     )
@@ -1090,6 +1167,15 @@ pub async fn overwrite_batches(table: &mut Table, batches: &[RecordBatch]) -> Re
     crate::write::keygen::validate_keygen_inputs(&table.hudi_configs, batches)?;
     let (file_ids, old_paths, log_only, replaced_slices, replaced_log_paths) =
         replaced_groups_from_listing(table, None).await?;
+    // Refused before the instant exists: the replaced groups are known.
+    PendingClustering::of_listed(table)
+        .await?
+        .ensure_untouched(
+            "overwrite",
+            replaced_slices
+                .iter()
+                .map(|slice| (slice.partition_path.as_str(), slice.file_id())),
+        )?;
     let instant =
         request_rewrite_instant(table, "INSERT_OVERWRITE_TABLE", RewriteKind::Replace).await?;
     let file_id = crate::write::new_file_id();
@@ -1161,11 +1247,23 @@ pub async fn dynamic_partition_overwrite_batches(
                 .to_string(),
         ));
     }
+    let clustering = PendingClustering::of_listed(table).await?;
     let instant = request_rewrite_instant(table, "INSERT_OVERWRITE", RewriteKind::Replace).await?;
     let prepared = prepare_batches_for_write(&table.hudi_configs, batches, &instant, "pending")?;
     let replacement = concat(&prepared)?;
     let (file_ids, old_paths, log_only, replaced_slices, replaced_log_paths) =
         replaced_groups_from_listing(table, Some(&partition_paths)).await?;
+    refuse_pending_clustering(
+        table,
+        &instant,
+        Action::ReplaceCommit,
+        &clustering,
+        "dynamic_partition_overwrite",
+        replaced_slices
+            .iter()
+            .map(|slice| (slice.partition_path.as_str(), slice.file_id())),
+    )
+    .await?;
     let replacement = if !file_ids.is_empty() {
         // A table without populated meta fields writes no meta columns, so the
         // replacement aligns to the data schema alone.
