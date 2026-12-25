@@ -58,6 +58,7 @@ use crate::table::{BOOTSTRAP_BASE_PATH, ReadOptions, is_bootstrap_skeleton};
 use crate::timeline::selector::InstantRange;
 use crate::timeline::util::{format_timestamp, parse_timeline_format};
 use crate::util::arrow::project_batch_by_names;
+use crate::util::boxed;
 use arrow::compute::and;
 use arrow::compute::filter_record_batch;
 use arrow_array::{BooleanArray, RecordBatch};
@@ -318,7 +319,7 @@ impl FileGroupReader {
         V: Into<String>,
     {
         let mut resolver = OptionResolver::new_with_options(base_uri, options);
-        let storage = resolver.resolve_options_with_storage(None).await?;
+        let storage = boxed(resolver.resolve_options_with_storage(None)).await?;
         let hudi_configs = Arc::new(HudiConfigs::new(resolver.hudi_options));
         Self::reject_scan_budget(&hudi_configs)?;
         let storage = storage.derive(Arc::new(resolver.storage_options), hudi_configs.clone())?;
@@ -987,12 +988,12 @@ impl FileGroupReader {
             .map(|metadata| metadata.size);
         // A slice with no base file reads entirely from its logs; the engine
         // takes an empty base path for that.
-        self.read_file_slice_from_paths_inner(
+        boxed(self.read_file_slice_from_paths_inner(
             base_file_path.as_deref().unwrap_or(""),
             log_file_paths,
             options,
             known_base_file_size,
-        )
+        ))
         .await
     }
 
@@ -1178,7 +1179,8 @@ impl FileGroupReader {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        self.read_file_slice_from_paths_inner(base_file_path, log_file_paths, options, None)
+        let log_file_paths = owned_paths(log_file_paths);
+        boxed(self.read_file_slice_from_paths_inner(base_file_path, log_file_paths, options, None))
             .await
     }
 
@@ -1376,12 +1378,12 @@ impl FileGroupReader {
             vec![]
         };
 
-        self.read_file_slice_from_paths_stream_inner(
+        boxed(self.read_file_slice_from_paths_stream_inner(
             base_file_path.as_deref().unwrap_or(""),
             log_file_paths,
             options,
             known_base_file_size,
-        )
+        ))
         .await
     }
 
@@ -1406,8 +1408,14 @@ impl FileGroupReader {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        self.read_file_slice_from_paths_stream_inner(base_file_path, log_file_paths, options, None)
-            .await
+        let log_file_paths = owned_paths(log_file_paths);
+        boxed(self.read_file_slice_from_paths_stream_inner(
+            base_file_path,
+            log_file_paths,
+            options,
+            None,
+        ))
+        .await
     }
 
     /// [`Self::read_file_slice_from_paths_stream`] for a caller that already
@@ -1427,12 +1435,13 @@ impl FileGroupReader {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        self.read_file_slice_from_paths_stream_inner(
+        let log_file_paths = owned_paths(log_file_paths);
+        boxed(self.read_file_slice_from_paths_stream_inner(
             base_file_path,
             log_file_paths,
             options,
             base_file_size,
-        )
+        ))
         .await
     }
 
@@ -1535,9 +1544,13 @@ impl FileGroupReader {
                     )
                     .await?
             } else {
-                let batch = reader
-                    .read_file_slice_from_paths(base_file_path, log_file_paths, &options)
-                    .await?;
+                let read = reader.read_file_slice_from_paths_inner(
+                    base_file_path,
+                    log_file_paths,
+                    &options,
+                    None,
+                );
+                let batch = read.await?;
                 (futures::stream::once(async { Ok(batch) }).boxed(), true)
             };
         if already_projected && projected.is_empty() {
@@ -1848,15 +1861,18 @@ impl FileGroupReader {
     /// # }
     /// ```
     pub async fn read_log_blocks(&self, log_file_path: &str) -> Result<Vec<LogBlockSummary>> {
-        LogFileReader::new_streaming(
-            self.hudi_configs.clone(),
-            self.storage.clone(),
-            log_file_path,
-        )
-        .await?
-        .read_block_summaries()
+        boxed(async {
+            LogFileReader::new_streaming(
+                self.hudi_configs.clone(),
+                self.storage.clone(),
+                log_file_path,
+            )
+            .await?
+            .read_block_summaries()
+            .await
+            .map_err(|e| error_at(log_file_path, e))
+        })
         .await
-        .map_err(|e| error_at(log_file_path, e))
     }
 
     // =========================================================================
@@ -1878,6 +1894,14 @@ impl FileGroupReader {
             .into();
         crate::util::path::is_metadata_table_path(&base_path)
     }
+}
+
+fn owned_paths<I, S>(paths: I) -> Vec<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    paths.into_iter().map(|s| s.as_ref().to_string()).collect()
 }
 
 fn commit_time_filter_applies(configs: &HudiConfigs) -> Result<bool> {

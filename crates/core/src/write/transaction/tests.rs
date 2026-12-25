@@ -1000,6 +1000,7 @@ async fn test_commit_reuse_of_file_id_archived_since_listing_refused() {
         let keep = [
             ("hoodie.keep.min.commits", "1"),
             ("hoodie.keep.max.commits", "1"),
+            ("hoodie.metadata.compact.max.delta.commits", "1"),
         ];
         let mut table = Table::new_with_options(dir.path().to_str().unwrap(), keep)
             .await
@@ -1032,6 +1033,13 @@ async fn test_commit_reuse_of_file_id_archived_since_listing_refused() {
             )
             .await
             .unwrap();
+        // The metadata table compacts once nothing is pending, and the next
+        // commit archives what that compaction holds. It goes through another
+        // handle, so `table` does not see `first` complete.
+        let mut other = Table::new_with_options(dir.path().to_str().unwrap(), keep)
+            .await
+            .unwrap();
+        commit_file(&mut other, "sf", "group-h", &[("d", 4)]).await;
         assert!(completed_files(dir.path(), &first).is_empty(), "{ctx}");
 
         let reuse = table
@@ -1053,7 +1061,7 @@ async fn test_commit_reuse_of_file_id_archived_since_listing_refused() {
         );
         assert_eq!(
             rows(dir.path()).await,
-            expected(&[("a", 1), ("b", 2)]),
+            expected(&[("a", 1), ("b", 2), ("d", 4)]),
             "{ctx}"
         );
     }
@@ -1068,7 +1076,12 @@ async fn test_commit_archival_held_back_by_pending_instant() {
     for metadata in [false, true] {
         let ctx = format!("metadata table enabled: {metadata}");
         let dir = tempfile::tempdir().unwrap();
-        let mut table = create_table(dir.path(), metadata).await;
+        create_table(dir.path(), metadata).await;
+        // Archival needs a metadata compaction to have run after a commit.
+        let compact = [("hoodie.metadata.compact.max.delta.commits", "1")];
+        let mut table = Table::new_with_options(dir.path().to_str().unwrap(), compact)
+            .await
+            .unwrap();
         let oldest = commit_file(&mut table, "sf", "group-0", &[("a", 1)]).await;
         let before_pending = commit_file(&mut table, "sf", "group-1", &[("b", 2)]).await;
         let keep = [

@@ -101,10 +101,13 @@ struct CompletedInstant {
 
 /// Archive the timeline at `timeline_dir` into `history_dir` if it exceeds
 /// `max_keep` completed commits, retaining the newest `min_keep`.
+/// `metadata_timeline_dir` is the metadata table's active timeline, when the
+/// table has one.
 pub(crate) async fn archive_timeline_if_needed(
     storage: &Storage,
     timeline_dir: &str,
     history_dir: &str,
+    metadata_timeline_dir: Option<&str>,
     min_keep: usize,
     max_keep: usize,
 ) -> Result<()> {
@@ -211,10 +214,6 @@ pub(crate) async fn archive_timeline_if_needed(
         .filter(|c| c.action == "savepoint")
         .map(|c| c.requested.clone())
         .min();
-    let retain_from = [retain_from_pending, earliest_replace, earliest_savepoint]
-        .into_iter()
-        .flatten()
-        .min();
     let commit_count = completed
         .iter()
         .filter(|c| is_commit_action(&c.action))
@@ -222,6 +221,35 @@ pub(crate) async fn archive_timeline_if_needed(
     if commit_count <= max_keep {
         return Ok(());
     }
+    // Java's metadata archiver keeps only the instants of active data commits,
+    // and both readers skip a log block whose instant is on neither active
+    // timeline. A commit that completed after the latest metadata compaction
+    // has its records in log files only, so it stays (Java TimelineArchiverV2).
+    let retain_from_metadata = match metadata_timeline_dir {
+        Some(dir) => {
+            let Some(compaction) = latest_metadata_compaction(storage, dir).await? else {
+                return Ok(());
+            };
+            completed
+                .iter()
+                .find(|c| {
+                    is_commit_action(&c.action)
+                        && c.completion > compaction
+                        && c.requested != compaction
+                })
+                .map(|c| c.requested.clone())
+        }
+        None => None,
+    };
+    let retain_from = [
+        retain_from_pending,
+        earliest_replace,
+        earliest_savepoint,
+        retain_from_metadata,
+    ]
+    .into_iter()
+    .flatten()
+    .min();
 
     // Archive the oldest commits down to `min_keep`, but never at or past
     // `retain_from`; sweep along non-commit actions (rollbacks) up to the
@@ -342,6 +370,34 @@ pub(crate) async fn archive_timeline_if_needed(
             .await?;
     }
     Ok(())
+}
+
+/// The requested time of the latest compaction completed on the metadata
+/// table's timeline, a `commit` on this merge-on-read table.
+async fn latest_metadata_compaction(
+    storage: &Storage,
+    metadata_timeline_dir: &str,
+) -> Result<Option<String>> {
+    let listed = match storage.list_files(Some(metadata_timeline_dir)).await {
+        Ok(files) => files,
+        Err(crate::storage::error::StorageError::ObjectStoreError(
+            object_store::Error::NotFound { .. },
+        )) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let is_instant_time =
+        |time: &str| matches!(time.len(), 14 | 17) && time.bytes().all(|b| b.is_ascii_digit());
+    Ok(listed
+        .iter()
+        .filter_map(|file| {
+            let (stem, action) = file.name.rsplit_once('.')?;
+            let (requested, completed) = stem.split_once('_')?;
+            (matches!(action, "commit" | "replacecommit")
+                && is_instant_time(requested)
+                && is_instant_time(completed))
+            .then(|| requested.to_string())
+        })
+        .max())
 }
 
 // The plan belongs to the action the instant was requested as. Replace and
@@ -515,6 +571,7 @@ mod lifecycle_tests {
             .with_record_key_fields(["id"])
             .with_option("hoodie.keep.min.commits", "2")
             .with_option("hoodie.keep.max.commits", "3")
+            .with_option("hoodie.metadata.compact.max.delta.commits", "1")
             .create()
             .await
             .unwrap();
@@ -588,6 +645,7 @@ mod lifecycle_tests {
             .with_record_key_fields(["id"])
             .with_option("hoodie.keep.min.commits", "3")
             .with_option("hoodie.keep.max.commits", "4")
+            .with_option("hoodie.metadata.compact.max.delta.commits", "1")
             .with_option("hoodie.archive.automatic", "false")
             .create()
             .await
@@ -631,6 +689,7 @@ mod lifecycle_tests {
             .with_record_key_fields(["id"])
             .with_option("hoodie.keep.min.commits", "3")
             .with_option("hoodie.keep.max.commits", "4")
+            .with_option("hoodie.metadata.compact.max.delta.commits", "1")
             .with_option("hoodie.archive.automatic", "True")
             .create()
             .await
@@ -656,6 +715,7 @@ mod lifecycle_tests {
             .with_record_key_fields(["id"])
             .with_option("hoodie.keep.min.commits", "4")
             .with_option("hoodie.keep.max.commits", "6")
+            .with_option("hoodie.metadata.compact.max.delta.commits", "1")
             .create()
             .await
             .unwrap();
@@ -769,6 +829,7 @@ mod delete_failure_tests {
             storage.as_ref(),
             ".hoodie/timeline",
             ".hoodie/timeline/history",
+            None,
             1,
             2,
         )
@@ -857,6 +918,7 @@ mod delete_failure_tests {
             storage.as_ref(),
             ".hoodie/timeline",
             ".hoodie/timeline/history",
+            None,
             1,
             3,
         )
@@ -938,6 +1000,7 @@ mod delete_failure_tests {
             storage.as_ref(),
             ".hoodie/timeline",
             ".hoodie/timeline/history",
+            None,
             2,
             3,
         )
@@ -1002,6 +1065,7 @@ mod delete_failure_tests {
             storage.as_ref(),
             ".hoodie/timeline",
             ".hoodie/timeline/history",
+            None,
             1,
             2,
         )
@@ -1018,6 +1082,7 @@ mod delete_failure_tests {
             storage.as_ref(),
             ".hoodie/timeline",
             ".hoodie/timeline/history",
+            None,
             1,
             2,
         )
@@ -1072,6 +1137,7 @@ mod delete_failure_tests {
             storage.as_ref(),
             ".hoodie/timeline",
             ".hoodie/timeline/history",
+            None,
             1,
             2,
         )
@@ -1092,6 +1158,7 @@ mod delete_failure_tests {
             storage.as_ref(),
             ".hoodie/timeline",
             ".hoodie/timeline/history",
+            None,
             1,
             2,
         )
@@ -1136,6 +1203,7 @@ mod delete_failure_tests {
             storage.as_ref(),
             ".hoodie/timeline",
             ".hoodie/timeline/history",
+            None,
             1,
             2,
         )
@@ -1151,6 +1219,7 @@ mod delete_failure_tests {
             storage.as_ref(),
             ".hoodie/timeline",
             ".hoodie/timeline/history",
+            None,
             1,
             2,
         )
@@ -1183,6 +1252,7 @@ mod delete_failure_tests {
             storage.as_ref(),
             ".hoodie/timeline",
             ".hoodie/timeline/history",
+            None,
             1,
             2,
         )
@@ -1204,11 +1274,81 @@ mod delete_failure_tests {
             storage.as_ref(),
             ".hoodie/timeline",
             ".hoodie/timeline/history",
+            None,
             1,
             2,
         )
         .await
         .unwrap();
         assert_eq!(archived_instants(&timeline), instants[..4].to_vec());
+    }
+
+    /// Commits `1`..=`5`, each completed 5 ms after its request, and the
+    /// metadata compactions `compactions` requested at the given offsets.
+    /// Returns the commits left active by archival keeping 1 of more than 2.
+    async fn active_after_archival(compactions: Option<&[u32]>) -> Vec<String> {
+        let dir = tempfile::tempdir().unwrap();
+        let timeline = dir.path().join(".hoodie/timeline");
+        let metadata_timeline = dir.path().join(".hoodie/metadata/.hoodie/timeline");
+        std::fs::create_dir_all(&timeline).unwrap();
+        for i in 1..=5 {
+            let name = format!("202601010000000{i}0_202601010000000{i}5.commit");
+            std::fs::write(timeline.join(name), b"{}").unwrap();
+        }
+        if let Some(offsets) = compactions {
+            std::fs::create_dir_all(&metadata_timeline).unwrap();
+            let delta = "20260101000000010_20260101000000014.deltacommit";
+            std::fs::write(metadata_timeline.join(delta), b"{}").unwrap();
+            // Not an instant, like a copy someone left next to the timeline.
+            let copy = "copy_20260101000000099.commit";
+            std::fs::write(metadata_timeline.join(copy), b"{}").unwrap();
+            for offset in offsets {
+                let name = format!("202601010000000{offset}_202601010000000{offset}.commit");
+                std::fs::write(metadata_timeline.join(name), b"{}").unwrap();
+            }
+        }
+        let base_url = url::Url::from_directory_path(dir.path()).unwrap();
+        let storage = Storage::new_with_object_store(
+            base_url,
+            Arc::new(LocalFileSystem::new()),
+            Arc::new(HudiConfigs::empty()),
+        );
+        archive_timeline_if_needed(
+            storage.as_ref(),
+            ".hoodie/timeline",
+            ".hoodie/timeline/history",
+            compactions.map(|_| ".hoodie/metadata/.hoodie/timeline"),
+            1,
+            2,
+        )
+        .await
+        .unwrap();
+        let mut active: Vec<String> = std::fs::read_dir(&timeline)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter_map(|name| Some(name.split_once('_')?.0[15..].to_string()))
+            .collect();
+        active.sort();
+        active
+    }
+
+    #[tokio::test]
+    async fn test_archival_keeps_commits_completed_after_the_latest_metadata_compaction() {
+        // Requested inside commit 3, as Java compacts during a data commit.
+        assert_eq!(
+            active_after_archival(Some(&[12, 32])).await,
+            ["30", "40", "50"]
+        );
+        // Between commits 3 and 4: commit 3 is in the compacted base files.
+        assert_eq!(active_after_archival(Some(&[37])).await, ["40", "50"]);
+    }
+
+    #[tokio::test]
+    async fn test_archival_waits_for_the_first_metadata_compaction() {
+        assert_eq!(
+            active_after_archival(Some(&[])).await,
+            ["10", "20", "30", "40", "50"]
+        );
+        assert_eq!(active_after_archival(None).await, ["50"]);
     }
 }
