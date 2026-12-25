@@ -288,7 +288,7 @@ deltacommit (§3.3).
 | `overwrite` | `INSERT_OVERWRITE_TABLE`: replaces all file groups via a replacecommit. |
 | `dynamic_partition_overwrite` | `INSERT_OVERWRITE`: replaces only the partitions present in the input. |
 | `compact` | MOR only: every latest file slice with log files gets a new base file of its merged rows under one compaction instant (§4.6). |
-| `create_savepoint` / `delete_savepoint` | Savepoint the latest completed commit, or delete a savepoint (§4.7). |
+| `create_savepoint` / `delete_savepoint` | Savepoint a completed commit, or delete its savepoint (§4.7). |
 
 ### 4.2 Indexing
 
@@ -377,18 +377,42 @@ A savepoint of commit `T` (Java `SavepointActionExecutor`) is
 `{T}.savepoint.inflight`, empty, then `{T}_{completion}.savepoint` holding
 `HoodieSavepointMetadata`: per partition, the base and log file names of the
 latest file slice at or before `T`, planned as a snapshot read as of `T`.
-`T` is the latest completed commit and must not have a savepoint. A pending
-write requested before `T`, other than a compaction, refuses it too, which Java
-does not do: once complete, a read as of `T` uses the files it wrote, which the
-savepoint does not pin. So does a commit requested before `T` that completed
-after it, unless the earlier one is a merge-on-read compaction: the savepoint
-pins its files, but Java's restore goes by completion time and would delete
-them. So does a pending rollback or restore that undoes `T` or a commit before
-it. Java rolls back no commit that has a savepoint, so one of `T` could not
-finish, and by default Spark retries a rollback before each write. One of an
-earlier commit can delete files the savepoint lists. Java's cleaner does not
-spare a savepointed file in a partition with no live file group left, such as a
-dropped one, since it deletes that directory.
+`T` must be a completed commit on the active timeline without a savepoint. It is
+refused in these cases, of which Java refuses only the first:
+
+- The latest clean's earliest retained commit is after `T`.
+- A clean that is pending or completed after `T` deletes a file the table held
+  as of `T`: a file of a slice at or before `T` whose file group has no newer slice
+  at or before `T` left and was not replaced by then. A clean by file versions
+  records no earliest retained commit, and a later clean can retain more than an
+  earlier one did.
+- A clean deletes the directory of a partition where a commit after `T` replaced
+  a file group, or a pending clean is to delete one that holds files of `T`.
+  Partitions nested in that directory count too.
+  Java's cleaner deletes the directory of a partition with no live file group
+  left, such as a dropped one, savepointed files included. Only the clean's plan
+  names it.
+- A file that a commit on the active timeline wrote up to `T`, and that the
+  table held as of `T`, is not listed, whatever deleted it. The commit metadata
+  names it. With the metadata table on, the files of a `T` other than the latest
+  commit are looked for on storage too, at one listing per partition. When
+  Java's cleaner deletes the directory of a partition, the metadata table can
+  still list partitions nested in it, and that partition too if the plan names
+  none of its files, as when savepoints hold them all. For the latest commit the
+  metadata table is trusted, as a read trusts it. A missing file of a commit
+  that is since archived can go undetected.
+- A write requested before `T`, other than a compaction, is pending. Once
+  complete, a read as of `T` uses its files, which the savepoint does not pin.
+- A pending rollback or restore is to undo `T` or a commit before it. Java rolls
+  back no commit that has a savepoint, so one of `T` could not finish, and by
+  default Spark retries a rollback before each write. One of an earlier commit
+  can delete files the savepoint lists.
+- A commit completed after `T` though it was requested before it, or before `T`
+  though requested after it, other than a merge-on-read compaction. A savepoint
+  goes by requested time and Java's restore by completion time, so the restore
+  would delete files the savepoint pins or keep files it does not.
+- A merge-on-read compaction was requested while `T` was being written. The log
+  files of `T` can then be in its file slice, which the savepoint does not list.
 
 The plan runs unlocked. Under the table lock the timeline is listed again, the
 create starts over if any clean, rollback or restore, or any instant at or
@@ -516,7 +540,7 @@ Colocated unit tests plus dedicated integration suites under
 | `table_write_timeline_tests.rs` | Instant naming, completion times, fencing files, inflight/requested metadata, MDT fencing by the data timeline. |
 | `table_write_rollback_tests.rs` | Marker writing, eager rollback of failed writes, orphan MDT cleanup, rollback plan/metadata files. |
 | `table_write_archival_tests.rs` | LSM archival trigger/layout (`manifest_N`, `_version_`, level-0 parquet), reads spanning archived instants, MDT archival skip. |
-| `table_write_savepoint_tests.rs` | Savepoint file lists (COW, MOR, after a compaction, with and without a metadata table), refusals, delete and recreate, crash leftovers, archival stopping at a savepoint. |
+| `table_write_savepoint_tests.rs` | Savepoint file lists (COW, MOR, across compaction and overwrite, metadata table on and off), refused commits, delete and recreate, crash leftovers, archival stopping at a savepoint. |
 | `table_write_tv9_tests.rs` | Table-version 9 specifics: property keys, ordering fields, V2 stats encoding; tv8 byte-stability. |
 | `table_write_sizing_tests.rs` | Small-file packing, insert bucket assignment, parallel/sequential write equivalence. |
 | `table_read_tests.rs` | Read semantics against checked-in fixture tables, including completion-time incremental queries and manual-reader/table-read agreement. |

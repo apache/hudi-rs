@@ -1210,26 +1210,37 @@ impl Table {
         Ok(result)
     }
 
-    /// Savepoint the latest completed commit, so that Java's cleaner keeps its
-    /// file slices, archival stops at it, and Spark can restore the table to
-    /// it. Under `hoodie.archive.beyond.savepoint=true`, Java archives past it
-    /// and refuses to restore.
+    /// Savepoint a completed commit, so that Java's cleaner keeps its file
+    /// slices, archival stops at it, and Spark can restore the table to it.
+    /// Under `hoodie.archive.beyond.savepoint=true`, Java archives past it and
+    /// refuses to restore.
     ///
-    /// The savepoint lists, per partition, every file of the latest file slices
-    /// and is written as Java writes it, so Spark's `show_savepoints`,
-    /// `rollback_to_savepoint` and cleaner honour it.
+    /// `options.instant_time` names the commit by its requested time and
+    /// defaults to the latest completed commit. The savepoint lists, per
+    /// partition, every file of the latest file slice at or before the
+    /// commit, and is written as Java writes it, so Spark's
+    /// `show_savepoints`, `rollback_to_savepoint` and cleaner honour it.
     ///
     /// Java's cleaner has one exception: it deletes the directory of a
     /// partition with no live file group left, such as a dropped one, along
     /// with the savepointed files in it.
     ///
+    /// A file that is already gone can go unnoticed if the commit that wrote it is
+    /// archived by now. With the metadata table on, the files of the latest commit
+    /// are taken from it and not looked for on storage.
+    ///
     /// # Errors
     ///
     /// [`CoreError::TimelineNoCommit`] on a table without a commit;
-    /// [`CoreError::InvalidValue`] when the commit already has a savepoint,
-    /// while a rollback or restore that undoes it or an earlier commit, or a
-    /// write requested before it other than a compaction, is pending, or when
-    /// such a write completed after it, which Spark's restore would roll back;
+    /// [`CoreError::InvalidValue`] when the commit is pending, archived,
+    /// unknown, already savepointed or older than the commits the latest clean
+    /// retained, when a file the table held then is found to be gone, or a
+    /// clean is about to delete it, when a completed merge-on-read compaction
+    /// was requested while the commit was being written, while a rollback or
+    /// restore that undoes it or an earlier commit, or a write requested before
+    /// it other than a compaction, is pending, or when commits completed around
+    /// it in another order than they were requested in, since Spark's restore
+    /// goes by completion time;
     /// [`CoreError::Unsupported`] on a table version this writer does not write,
     /// on a table set up for concurrent writers or with several base file
     /// formats, or when instants after a still active commit are archived;

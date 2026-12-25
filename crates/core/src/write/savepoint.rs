@@ -25,14 +25,17 @@
 //! first completed savepoint unless `hoodie.archive.beyond.savepoint` is set,
 //! and its restore, without that config, rolls the table back to one.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::str::FromStr;
 
 use crate::Result;
 use crate::error::{CoreError, WriteConflictReason};
 use crate::file_group::base_file::BaseFile;
 use crate::file_group::file_slice::FileSlice;
-use crate::metadata::rollback::RestorePlan;
+use crate::file_group::log_file::LogFile;
+use crate::metadata::clean::CleanerPlan;
+use crate::metadata::commit::{HoodieCommitMetadata, HoodieWriteStat};
+use crate::metadata::rollback::{HoodieRollbackMetadata, RestorePlan};
 use crate::metadata::savepoint::SavepointMetadata;
 use crate::storage::file_metadata::FileMetadata;
 use crate::table::Table;
@@ -51,6 +54,9 @@ const MULTIPLE_BASE_FILE_FORMATS_KEY: &str = "hoodie.table.multiple.base.file.fo
 /// Options of [`Table::create_savepoint`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SavepointOptions {
+    /// Requested time of the completed commit to savepoint; the latest
+    /// completed commit when `None`.
+    pub instant_time: Option<String>,
     /// Who made the savepoint; empty when `None`.
     pub user: Option<String>,
     /// Free-text comments; empty when `None`.
@@ -156,10 +162,38 @@ pub(crate) async fn list_savepoints(table: &Table) -> Result<Vec<Savepoint>> {
     .await
 }
 
-/// Refuse to savepoint `instant_time` when it already has a savepoint. One in
-/// the file name form of timeline layout 1, which an upgrade can leave behind
+/// Refuse to savepoint `instant_time` unless it is a completed commit on the
+/// active timeline that has no savepoint, and return that commit. A savepoint
+/// in the file name form of timeline layout 1, which an upgrade can leave behind
 /// and Java accepts, counts too.
-fn validate_savepoint_target(instant_time: &str, timeline_files: &[FileMetadata]) -> Result<()> {
+fn validate_savepoint_target<'a>(
+    table: &'a Table,
+    instant_time: &str,
+    timeline_files: &[FileMetadata],
+) -> Result<&'a Instant> {
+    let timeline = &table.timeline;
+    let Some(target) = timeline
+        .completed_commits
+        .iter()
+        .find(|commit| commit.requested_time == instant_time)
+    else {
+        let reason = if timeline.pending_instants.contains(instant_time)
+            || timeline.pending_compactions.contains(instant_time)
+        {
+            "it has not completed"
+        } else if timeline
+            .earliest_active_instant
+            .as_deref()
+            .is_some_and(|earliest| instant_time < earliest)
+        {
+            "it is older than the active timeline"
+        } else {
+            "it is not a completed commit on the active timeline"
+        };
+        return Err(CoreError::InvalidValue(format!(
+            "Cannot savepoint {instant_time}: {reason}"
+        )));
+    };
     if active_files_of(timeline_files, &Action::Savepoint)
         .iter()
         .any(|savepoint| {
@@ -170,7 +204,7 @@ fn validate_savepoint_target(instant_time: &str, timeline_files: &[FileMetadata]
             "Cannot savepoint {instant_time}: it already has a savepoint"
         )));
     }
-    Ok(())
+    Ok(target)
 }
 
 /// Refuse to savepoint `instant_time` while a write requested before it is
@@ -279,7 +313,10 @@ fn is_undo(action: &str) -> bool {
 /// restore would delete files the savepoint pins, or keep files it does not. On
 /// a merge-on-read table, Java compares each compaction with the target by
 /// requested time (`RestoreInstantComparatorFactory`), so one never disagrees,
-/// unless it is the target itself. Java creates a savepoint in every case.
+/// unless it is the target itself. But a compaction requested while the target
+/// was being written takes the target's log files into its own file slice, which
+/// a savepoint of the target does not list. Java creates a savepoint in every
+/// case.
 fn ensure_completed_in_requested_order(
     target: &Instant,
     completed: &[Instant],
@@ -293,6 +330,17 @@ fn ensure_completed_in_requested_order(
             instant.requested_time.clone(),
         )
     };
+    if let Some(compaction) = completed.iter().find(|commit| {
+        is_compaction(commit)
+            && commit.requested_time > target.requested_time
+            && Some(&commit.requested_time) <= target.completion_time.as_ref()
+    }) {
+        return Err(CoreError::InvalidValue(format!(
+            "Cannot savepoint {}: the compaction at {} was requested before it completed and may \
+             hold its log files. Savepoint a commit requested after both have completed",
+            target.requested_time, compaction.requested_time
+        )));
+    }
     match completed.iter().find(|commit| {
         !is_compaction(commit)
             && commit.requested_time.cmp(&target.requested_time)
@@ -308,6 +356,17 @@ fn ensure_completed_in_requested_order(
     }
 }
 
+/// The file group id and the instant a data file's name carries.
+fn file_group_and_instant(name: &str) -> Result<(String, String)> {
+    if name.starts_with('.') {
+        let file = LogFile::from_str(name)?;
+        Ok((file.file_id, file.delta_commit_time))
+    } else {
+        let file = BaseFile::from_str(name)?;
+        Ok((file.file_id, file.commit_time))
+    }
+}
+
 /// The names of every file in `slices`, by partition path.
 fn file_names(slices: &[FileSlice]) -> HashMap<String, Vec<String>> {
     let mut files: HashMap<String, Vec<String>> = HashMap::new();
@@ -317,6 +376,385 @@ fn file_names(slices: &[FileSlice]) -> HashMap<String, Vec<String>> {
         names.extend(slice.log_files.iter().map(|log_file| log_file.file_name()));
     }
     files
+}
+
+/// Refuse to savepoint `instant_time` when a clean deleted, or is about to
+/// delete, a file the table held as of that commit: `slices`, the latest ones
+/// that are left, would then not be the version the savepoint names.
+///
+/// As in Java, a commit before the latest clean's earliest retained commit is
+/// refused. That alone is not enough: `KEEP_LATEST_FILE_VERSIONS` records none,
+/// and a later clean can retain more than an earlier one did. So the files every
+/// clean completed after the commit deleted, and every pending one is to delete,
+/// are compared with the slice their file group has left. A file was needed when
+/// it is not older than that slice, or no slice is left, unless the file group
+/// was already replaced.
+///
+/// A clean also deletes the whole directory of a partition that had no live file
+/// group left when it was planned, savepointed files included. The commit is
+/// refused when such a partition had a file group replaced after the commit,
+/// even if that file group is newer than the commit, or when a pending clean is
+/// yet to delete one of `slices` with it. Partitions nested in it go too.
+///
+/// What else such a directory held is left to [`ensure_written_files_are_left`],
+/// as is a clean that is archived although it completed after the commit.
+///
+/// A file group replaced by a commit that is since archived counts as not
+/// replaced, so a commit can be refused that nothing was cut from.
+async fn ensure_not_cleaned(
+    table: &Table,
+    instant_time: &str,
+    slices: &[FileSlice],
+    replaced: &HashSet<(String, String)>,
+    timeline_files: &[FileMetadata],
+) -> Result<()> {
+    // The listing orders the states of one instant, so the last one wins.
+    let cleans: Vec<Instant> = active_files_of(timeline_files, &Action::Clean)
+        .into_iter()
+        .map(|clean| (clean.requested_time.clone(), clean))
+        .collect::<BTreeMap<_, _>>()
+        .into_values()
+        .filter(|clean| {
+            let completion = clean.completion_time.as_deref();
+            completion.is_none_or(|completion| completion > instant_time)
+        })
+        .collect();
+    if cleans.is_empty() {
+        return Ok(());
+    }
+    let plans = bounded_in_order(&cleans, TIMELINE_READ_CONCURRENCY, |clean| {
+        cleaner_plan(table, clean)
+    })
+    .await?;
+
+    if let Some((clean, retained)) = cleans
+        .last()
+        .zip(plans.last().and_then(CleanerPlan::earliest_retained))
+        .filter(|(_, retained)| instant_time < *retained)
+    {
+        return Err(CoreError::InvalidValue(format!(
+            "Cannot savepoint {instant_time}: the clean at {} retains commits from {retained} on",
+            clean.requested_time
+        )));
+    }
+
+    for (clean, plan) in cleans.iter().zip(&plans) {
+        if clean.state == State::Completed {
+            continue;
+        }
+        let deleted = plan.deleted_partitions();
+        if let Some(slice) = slices
+            .iter()
+            .find(|slice| is_in_any(&slice.partition_path, &deleted))
+        {
+            return Err(CoreError::InvalidValue(format!(
+                "Cannot savepoint {instant_time}: the pending clean at {} deletes the directory \
+                 of partition '{}', which the table needs as of that commit",
+                clean.requested_time, slice.partition_path
+            )));
+        }
+    }
+
+    let starts: HashMap<(&str, &str), &str> = slices
+        .iter()
+        .map(|slice| {
+            let file_group = (slice.partition_path.as_str(), slice.file_id());
+            (file_group, slice.base_instant_time())
+        })
+        .collect();
+    let mut needed = Vec::new();
+    let mut deletes_partitions = false;
+    for (clean, plan) in cleans.iter().zip(&plans) {
+        for (partition, name) in plan.deleted_files() {
+            let (file_id, instant) = file_group_and_instant(&name)?;
+            let left = starts.get(&(partition.as_str(), file_id.as_str()));
+            if instant.as_str() <= instant_time
+                && left.is_none_or(|start| *start <= instant.as_str())
+            {
+                needed.push((clean, (partition, file_id), name));
+            }
+        }
+        deletes_partitions |= !plan.deleted_partitions().is_empty();
+    }
+    if needed.is_empty() && !deletes_partitions {
+        return Ok(());
+    }
+    if let Some((clean, (partition, _), name)) = needed
+        .into_iter()
+        .find(|(_, file_group, _)| !replaced.contains(file_group))
+    {
+        return Err(CoreError::InvalidValue(format!(
+            "Cannot savepoint {instant_time}: the clean at {} deletes '{name}' in partition \
+             '{partition}', which the table needs as of that commit",
+            clean.requested_time
+        )));
+    }
+    if !deletes_partitions {
+        return Ok(());
+    }
+    let latest = table.timeline.get_latest_commit_time()?;
+    let replaced_later: HashSet<String> = replaced_as_of(table, &latest)
+        .await?
+        .into_iter()
+        .filter(|file_group| !replaced.contains(file_group))
+        .map(|(partition, _)| partition)
+        .collect();
+    for (clean, plan) in cleans.iter().zip(&plans) {
+        let deleted = plan.deleted_partitions();
+        if let Some(partition) = replaced_later
+            .iter()
+            .find(|partition| is_in_any(partition, &deleted))
+        {
+            return Err(CoreError::InvalidValue(format!(
+                "Cannot savepoint {instant_time}: the clean at {} deletes partition \
+                 '{partition}', which a commit after that one replaced",
+                clean.requested_time
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Refuse to savepoint `instant_time` when a file that the table held as of that
+/// commit is not in `slices`, whatever deleted it.
+///
+/// The files are those the commits still on the active timeline say they wrote
+/// or appended to. Those of archived commits are not looked up.
+async fn ensure_written_files_are_left(
+    table: &Table,
+    instant_time: &str,
+    slices: &[FileSlice],
+    replaced: &HashSet<(String, String)>,
+) -> Result<()> {
+    let left: SlicesLeft = slices
+        .iter()
+        .map(|slice| ((slice.partition_path.as_str(), slice.file_id()), slice))
+        .collect();
+    let is_committed = committed_instants(table);
+    let Some(mut missing) =
+        first_missing_file(table, instant_time, &left, replaced, &is_committed).await?
+    else {
+        return Ok(());
+    };
+    let rolled_back = rolled_back_clusterings(table).await?;
+    if !rolled_back.is_empty() {
+        let is_committed = |instant: &str| is_committed(instant) && !rolled_back.contains(instant);
+        match first_missing_file(table, instant_time, &left, replaced, &is_committed).await? {
+            Some(needed) => missing = needed,
+            None => return Ok(()),
+        }
+    }
+    let (partition, name) = missing;
+    Err(needed_file_is_gone(instant_time, &partition, &name))
+}
+
+/// The partition and name of a file that a commit up to `instant_time` wrote and
+/// that is not among the slices `left`.
+async fn first_missing_file(
+    table: &Table,
+    instant_time: &str,
+    left: &SlicesLeft<'_>,
+    replaced: &HashSet<(String, String)>,
+    is_committed: &impl Fn(&str) -> bool,
+) -> Result<Option<(String, String)>> {
+    let commits: Vec<&Instant> = table
+        .timeline
+        .completed_commits
+        .iter()
+        .filter(|commit| commit.requested_time.as_str() <= instant_time)
+        .collect();
+    let missing = bounded_in_order(&commits, TIMELINE_READ_CONCURRENCY, |commit| async move {
+        let metadata = table.timeline.get_instant_metadata(commit).await?;
+        let metadata = HoodieCommitMetadata::from_json_map(&metadata)?;
+        for (partition, stat) in metadata.iter_write_stats() {
+            if let Some((file_id, name)) =
+                missing_file(commit, partition, stat, left, is_committed)?
+                && !replaced.contains(&(partition.clone(), file_id))
+            {
+                return Ok(Some((partition.clone(), name)));
+            }
+        }
+        Ok(None)
+    })
+    .await?;
+    Ok(missing.into_iter().flatten().next())
+}
+
+/// The clusterings older than the active timeline that were rolled back and did
+/// not complete. [`committed_instants`] counts them as committed.
+///
+/// Java archives a rollback only after the commits requested before it, so it is
+/// still active while a commit written during the clustering is. A clustering
+/// can also complete after a rollback of its first attempt; the history then
+/// holds it.
+async fn rolled_back_clusterings(table: &Table) -> Result<BTreeSet<String>> {
+    let Some(earliest_active) = table.timeline.earliest_active_instant.as_deref() else {
+        return Ok(BTreeSet::new());
+    };
+    let rollbacks: Vec<&Instant> = table
+        .timeline
+        .listed
+        .rollbacks_and_restores
+        .iter()
+        .filter(|instant| instant.action == Action::Rollback)
+        .collect();
+    let undone = bounded_in_order(
+        &rollbacks,
+        TIMELINE_READ_CONCURRENCY,
+        |rollback| async move {
+            let bytes = table.timeline.load_instant_bytes(rollback).await?;
+            Ok::<_, CoreError>(HoodieRollbackMetadata::from_avro_bytes(&bytes)?.instants_rollback)
+        },
+    )
+    .await?;
+    let mut clusterings: BTreeSet<String> = undone
+        .into_iter()
+        .flatten()
+        .filter(|undone| matches!(undone.action.as_str(), "clustering" | "replacecommit"))
+        .map(|undone| undone.commit_time)
+        .filter(|instant| instant.as_str() < earliest_active)
+        .collect();
+    if !clusterings.is_empty() {
+        let history = lsm_tree::history_dir(&table.hudi_configs);
+        let storage = &table.file_system_view.storage;
+        let completed =
+            lsm_tree::read_archived_completion_times(storage, &history, &clusterings).await?;
+        clusterings.retain(|instant| !completed.contains_key(instant));
+    }
+    Ok(clusterings)
+}
+
+/// File slices by partition path and file id.
+type SlicesLeft<'a> = HashMap<(&'a str, &'a str), &'a FileSlice>;
+
+/// The file group and name of a file that `stat` of `commit` names and that is
+/// not among the slices `left`, unless a later base file in them replaces it.
+///
+/// While a consistent hashing bucket is resized, Java names a log file written
+/// to the new bucket for the clustering. If that is rolled back, the log file is
+/// not needed: the commit also wrote its rows to the old bucket.
+fn missing_file(
+    commit: &Instant,
+    partition: &str,
+    stat: &HoodieWriteStat,
+    left: &SlicesLeft,
+    is_committed: &impl Fn(&str) -> bool,
+) -> Result<Option<(String, String)>> {
+    let file_name = |path: &'_ String| path.rsplit('/').next().unwrap_or(path).to_string();
+    let written = stat.path.as_ref().map(file_name);
+    let others = stat.base_file.iter().chain(stat.log_files.iter().flatten());
+    let names = written.clone().into_iter().chain(others.map(file_name));
+    for name in names.filter(|name| !name.is_empty()) {
+        let (file_id, is_left) = if LogFile::is_log_file_name(&name) {
+            let log_file = LogFile::from_str(&name)?;
+            let named_for_commit = log_file.delta_commit_time == commit.requested_time;
+            // Java also names the log files that were there before.
+            let is_inherited = !named_for_commit && written.as_ref() != Some(&name);
+            if is_inherited || !is_committed(&log_file.delta_commit_time) {
+                continue;
+            }
+            // Before table version 8 a log file is named for its base file.
+            let replaced_after = if named_for_commit {
+                commit.completion_time.as_ref()
+            } else {
+                Some(&log_file.delta_commit_time)
+            };
+            let slice = left.get(&(partition, log_file.file_id.as_str()));
+            let is_left = slice.is_some_and(|slice| {
+                let base = slice.base_file.as_ref().map(|base| &base.commit_time);
+                base > replaced_after || slice.log_files.iter().any(|left| left.file_name() == name)
+            });
+            (log_file.file_id, is_left)
+        } else {
+            let base_file = BaseFile::from_str(&name)?;
+            // Another attempt of the same commit can have left a file that
+            // differs only in its write token.
+            let is_left = left
+                .get(&(partition, base_file.file_id.as_str()))
+                .and_then(|slice| slice.base_file.as_ref())
+                .is_some_and(|left| {
+                    left.commit_time > base_file.commit_time || left.file_name() == name
+                });
+            (base_file.file_id, is_left)
+        };
+        if !is_left {
+            return Ok(Some((file_id, name)));
+        }
+    }
+    Ok(None)
+}
+
+/// Refuse to savepoint `instant_time` when a file of `slices` is not on storage.
+///
+/// The metadata table can still list it. When Java's cleaner deletes the
+/// directory of a partition, the metadata table can keep the files of partitions
+/// nested in it, and those of that partition too if the plan names none of them,
+/// as when savepoints hold them all.
+async fn ensure_on_storage(table: &Table, instant_time: &str, slices: &[FileSlice]) -> Result<()> {
+    let partitions: Vec<(String, Vec<String>)> = file_names(slices).into_iter().collect();
+    let storage = &table.file_system_view.storage;
+    let missing = bounded_in_order(
+        &partitions,
+        TIMELINE_READ_CONCURRENCY,
+        |(partition, names)| async move {
+            let listed = storage.list_files(Some(partition)).await?;
+            let listed: HashSet<&str> = listed.iter().map(|file| file.name.as_str()).collect();
+            let missing = names.iter().find(|name| !listed.contains(name.as_str()));
+            Ok(missing.map(|name| (partition, name)))
+        },
+    )
+    .await?;
+    match missing.into_iter().flatten().next() {
+        Some((partition, name)) => Err(needed_file_is_gone(instant_time, partition, name)),
+        None => Ok(()),
+    }
+}
+
+fn needed_file_is_gone(instant_time: &str, partition: &str, name: &str) -> CoreError {
+    CoreError::InvalidValue(format!(
+        "Cannot savepoint {instant_time}: the table needs '{name}' in partition '{partition}' as \
+         of that commit, but it is gone"
+    ))
+}
+
+/// Whether `partition` is one of `directories` or nested in one.
+fn is_in_any(partition: &str, directories: &[String]) -> bool {
+    directories.iter().any(|directory| {
+        partition
+            .strip_prefix(directory.as_str())
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    })
+}
+
+/// Partition path and id of the file groups replaced as of `timestamp`.
+async fn replaced_as_of(table: &Table, timestamp: &str) -> Result<HashSet<(String, String)>> {
+    Ok(table
+        .timeline
+        .get_replaced_file_groups_as_of(timestamp)
+        .await?
+        .into_iter()
+        .map(|file_group| (file_group.partition_path, file_group.file_id))
+        .collect())
+}
+
+/// The plan of `clean`, which stays in its requested file once it is inflight or
+/// completed. It names every file the clean deletes, and only it names the
+/// partitions.
+async fn cleaner_plan(table: &Table, clean: &Instant) -> Result<CleanerPlan> {
+    let requested = Instant {
+        completion_time: None,
+        state: State::Requested,
+        ..clean.clone()
+    };
+    let read = async {
+        CleanerPlan::from_avro_bytes(&table.timeline.load_instant_bytes(&requested).await?)
+    };
+    read.await.map_err(|e| {
+        CoreError::Timeline(format!(
+            "Failed to read clean {}: {e}",
+            requested.file_name()
+        ))
+    })
 }
 
 /// Names of the timeline files a savepoint of `instant_time` is planned from:
@@ -377,14 +815,23 @@ async fn plan_savepoint(table: &mut Table, options: &SavepointOptions) -> Result
         .await?;
     table.clear_read_caches();
     ensure_every_file_is_listed(table).await?;
-    let completed = &table.timeline.completed_commits;
-    let target = completed.last().ok_or(CoreError::TimelineNoCommit)?;
-    let instant_time = target.requested_time.clone();
-    validate_savepoint_target(&instant_time, &timeline_files)?;
-    ensure_completed_in_requested_order(target, completed, table.is_mor())?;
+    let instant_time = match &options.instant_time {
+        Some(instant_time) => instant_time.clone(),
+        None => table.timeline.get_latest_commit_time()?,
+    };
+    let target = validate_savepoint_target(table, &instant_time, &timeline_files)?;
+    ensure_completed_in_requested_order(target, &table.timeline.completed_commits, table.is_mor())?;
     ensure_no_earlier_pending_write(&instant_time, &timeline_files)?;
     ensure_not_being_undone(table, &instant_time, &timeline_files).await?;
     let slices = table.savepoint_slices(&instant_time).await?;
+    let replaced = replaced_as_of(table, &instant_time).await?;
+    ensure_not_cleaned(table, &instant_time, &slices, &replaced, &timeline_files).await?;
+    ensure_written_files_are_left(table, &instant_time, &slices, &replaced).await?;
+    if table.is_metadata_table_enabled()
+        && instant_time < table.timeline.get_latest_commit_time()?
+    {
+        ensure_on_storage(table, &instant_time, &slices).await?;
+    }
     Ok(SavepointPlan {
         planned_from: planned_from(&timeline_files, &instant_time),
         metadata: SavepointMetadata::new(
@@ -546,7 +993,10 @@ mod tests {
         let timeline = dir.path().join(".hoodie/timeline");
         let target = &commits[1];
         let before_first = commits[0].parse::<u64>().unwrap() - 1;
-        let options = SavepointOptions::default();
+        let options = SavepointOptions {
+            instant_time: Some(target.clone()),
+            ..Default::default()
+        };
         let savepoint_files = || {
             std::fs::read_dir(&timeline)
                 .unwrap()
@@ -618,6 +1068,9 @@ mod tests {
             (true, DeltaCommit, DeltaCommit, "10", "40", true),
             (true, DeltaCommit, ReplaceCommit, "10", "40", true),
             (true, DeltaCommit, Commit, "10", "40", false),
+            (true, DeltaCommit, Commit, "25", "28", true),
+            (true, DeltaCommit, Commit, "25", "40", true),
+            (true, DeltaCommit, Commit, "35", "40", false),
             (true, Commit, DeltaCommit, "10", "15", false),
             (true, Commit, DeltaCommit, "10", "40", true),
             (true, Commit, DeltaCommit, "25", "28", true),
@@ -751,5 +1204,133 @@ mod tests {
         assert_eq!(created.unwrap().requested_time, commits[0]);
         let reopened = Table::new(dir.path().to_str().unwrap()).await.unwrap();
         assert_eq!(reopened.savepoints().await.unwrap().len(), 1);
+    }
+
+    /// A log file is named for its commit, or on a table upgraded from version 6
+    /// for its base file, and then only the stat's path tells it from the log
+    /// files that were there before.
+    #[test]
+    fn test_missing_file_knows_both_log_file_names() {
+        let base = "f1-0_0-1-1_20260101000000100.parquet";
+        // Requested before the commit completed.
+        let base_during = "f1-0_0-5-5_20260101000000205.parquet";
+        let later_base = "f1-0_0-9-9_20260101000000300.parquet";
+        let commit = Instant::from_str("20260101000000200_20260101000000210.deltacommit").unwrap();
+        for (written, before, replaced_during) in [
+            (
+                ".f1-0_20260101000000200.log.1_0-2-2",
+                ".f1-0_20260101000000150.log.1_0-2-1",
+                false,
+            ),
+            (
+                ".f1-0_20260101000000100.log.2_0-2-2",
+                ".f1-0_20260101000000100.log.1_0-2-1",
+                true,
+            ),
+        ] {
+            let stat = HoodieWriteStat {
+                path: Some(format!("sf/{written}")),
+                base_file: Some(base.to_string()),
+                log_files: Some(vec![before.to_string(), written.to_string()]),
+                ..Default::default()
+            };
+            let missing = |base: Option<&str>, logs: &[&str]| {
+                let Some(base) = base else {
+                    return missing_file(&commit, "sf", &stat, &HashMap::new(), &|_| true).unwrap();
+                };
+                let base = BaseFile::from_str(base).unwrap();
+                let mut slice = FileSlice::new(base, "sf".to_string());
+                for log in logs {
+                    slice.log_files.insert(LogFile::from_str(log).unwrap());
+                }
+                let left = HashMap::from([(("sf", "f1-0"), &slice)]);
+                missing_file(&commit, "sf", &stat, &left, &|_| true).unwrap()
+            };
+            let gone = |name: &str| Some(("f1-0".to_string(), name.to_string()));
+            assert_eq!(missing(Some(base), &[before, written]), None);
+            assert_eq!(missing(Some(base), &[written]), None, "{before}");
+            assert_eq!(missing(Some(base), &[before]), gone(written));
+            assert_eq!(missing(Some(later_base), &[]), None, "{written}");
+            assert_eq!(missing(Some(base_during), &[]).is_none(), replaced_during);
+            assert_eq!(missing(None, &[]), gone(written));
+        }
+
+        // The log file of a bucket resize that was rolled back.
+        let stat = HoodieWriteStat {
+            path: Some("sf/.f1-0_20260101000000170.log.1_0-2-2".to_string()),
+            ..Default::default()
+        };
+        let is_missing = |is_committed: bool| {
+            missing_file(&commit, "sf", &stat, &HashMap::new(), &|_| is_committed)
+                .unwrap()
+                .is_some()
+        };
+        assert!(is_missing(true) && !is_missing(false));
+    }
+
+    /// A slice starts at its base file, not at a log file whose delta commit
+    /// was requested before the base file and completed after it: the previous
+    /// base file, newer than that log file, is not needed.
+    #[tokio::test]
+    async fn test_ensure_not_cleaned_takes_a_slice_to_start_at_its_base_file() {
+        use apache_avro::types::{Record, Value};
+        let dir = tempfile::tempdir().unwrap();
+        let (table, commits) = table_with_commits(dir.path(), 4).await;
+        let base = |instant: &str| format!("f1-0_0-1-1_{instant}.parquet");
+        let encode = |schema: &str, fields: Vec<(&str, Value)>| {
+            let schema = apache_avro::Schema::parse_str(schema).unwrap();
+            let mut record = Record::new(&schema).unwrap();
+            for (name, value) in fields {
+                record.put(name, value);
+            }
+            let mut writer = apache_avro::Writer::new(&schema, Vec::new());
+            writer.append(record).unwrap();
+            writer.into_inner().unwrap()
+        };
+        let plan = encode(
+            r#"{"type": "record", "name": "HoodieCleanerPlan", "fields": [
+                {"name": "filesToBeDeletedPerPartition", "type": ["null", {"type": "map",
+                    "values": {"type": "array", "items": "string"}}]}]}"#,
+            vec![(
+                "filesToBeDeletedPerPartition",
+                Value::Union(
+                    1,
+                    Box::new(Value::Map(
+                        [(
+                            String::new(),
+                            Value::Array(vec![Value::String(base(&commits[1]))]),
+                        )]
+                        .into(),
+                    )),
+                ),
+            )],
+        );
+        let name = "29990101000000001.clean.requested";
+        std::fs::write(dir.path().join(".hoodie/timeline").join(name), plan).unwrap();
+        let timeline_files = table.timeline.list_active_timeline().await.unwrap().files;
+
+        let delayed_log = format!(".f1-0_{}.log.1_0-1-1", commits[0]);
+        let current = FileSlice::from_file_names("", &base(&commits[2]), [&delayed_log]).unwrap();
+        ensure_not_cleaned(
+            &table,
+            &commits[2],
+            &[current],
+            &HashSet::new(),
+            &timeline_files,
+        )
+        .await
+        .unwrap();
+        // The slice left is older than the deleted file, which was the latest.
+        let older = FileSlice::from_file_names("", &base(&commits[0]), [""; 0]).unwrap();
+        let error = ensure_not_cleaned(
+            &table,
+            &commits[2],
+            &[older],
+            &HashSet::new(),
+            &timeline_files,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains(&base(&commits[1])), "{error}");
     }
 }
