@@ -48,6 +48,7 @@ use crate::timeline::loader::{PrelistedTimeline, TimelineLoader};
 use crate::timeline::log_placement::{LogPlacementCache, LogPlacementReader};
 use crate::timeline::selector::TimelineSelector;
 use crate::timeline::view::TimelineView;
+use crate::util::concurrency::{TIMELINE_READ_CONCURRENCY, bounded_in_order};
 use arrow_schema::{Schema, SchemaRef};
 use futures::FutureExt;
 use instant::Instant;
@@ -511,20 +512,27 @@ impl Timeline {
             None,
         )?;
         let instants = self.load_instants_inner(&selector, desc).await?;
+
+        let metadata = bounded_in_order(&instants, TIMELINE_READ_CONCURRENCY, |instant| {
+            self.get_instant_metadata(instant)
+        })
+        .await?;
+
         let mut clustering_instants = Vec::new();
-        for instant in instants {
-            let metadata = self.get_instant_metadata(&instant).await?;
+        for (instant, metadata) in instants.into_iter().zip(metadata) {
             let op_type = metadata
                 .get("operationType")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| {
                     CoreError::CommitMetadata("Failed to get operation type".to_string())
                 })?;
+
             // Java writes the `WriteOperationType` enum name, not its lower-case value.
             if op_type == "CLUSTER" {
                 clustering_instants.push(instant);
             }
         }
+
         Ok(clustering_instants)
     }
 
@@ -802,19 +810,22 @@ impl Timeline {
         &self,
         timestamp: &str,
     ) -> Result<HashSet<FileGroup>> {
-        let mut file_groups: HashSet<FileGroup> = HashSet::new();
         let selector = TimelineSelector::completed_replacecommits_in_range(
             self.hudi_configs.clone(),
             None,
             Some(timestamp),
         )?;
-        for instant in selector.select(self)? {
-            let commit_metadata = self.get_instant_metadata(&instant).await?;
+        let instants = selector.select(self)?;
+        let metadata = bounded_in_order(&instants, TIMELINE_READ_CONCURRENCY, |instant| {
+            self.get_instant_metadata(instant)
+        })
+        .await?;
+
+        let mut file_groups: HashSet<FileGroup> = HashSet::new();
+        for commit_metadata in metadata {
             file_groups.extend(replaced_file_groups_from_replace_commit(&commit_metadata)?);
         }
-
         // TODO: return file group and instants, and handle multi-writer fg id conflicts
-
         Ok(file_groups)
     }
 
@@ -936,11 +947,15 @@ impl Timeline {
             &self.hudi_configs,
         );
 
+        let metadata = bounded_in_order(&commits, TIMELINE_READ_CONCURRENCY, |commit| {
+            self.get_instant_metadata(commit)
+        })
+        .await?;
+
         let mut file_groups: HashSet<FileGroup> = HashSet::new();
         let mut replaced_file_groups: HashSet<FileGroup> = HashSet::new();
 
-        for commit in commits {
-            let commit_metadata = self.get_instant_metadata(&commit).await?;
+        for (commit, commit_metadata) in commits.iter().zip(metadata) {
             let contribution = file_groups_from_commit_metadata_with_estimator(
                 &commit_metadata,
                 &completion_time_view,
@@ -996,6 +1011,47 @@ mod tests {
         assert!(timeline.active_loader.is_layout_two_active());
         // Archived loader should be None when TimelineArchivedReadEnabled is false (default)
         assert!(timeline.archived_loader.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_file_groups_between_reads_metadata_concurrently() -> crate::Result<()> {
+        use crate::storage::recording::{RequestKind, record_storage_requests};
+        use std::time::Duration;
+
+        let recording = record_storage_requests(Duration::from_millis(20), false);
+        let timeline = create_test_timeline(SampleTable::V8Nonpartitioned.url_to_cow()).await;
+        let request_count = recording.log.all_requests().len();
+
+        let file_groups = timeline.get_file_groups_between(None, None, None).await?;
+
+        assert!(!file_groups.is_empty(), "expected file groups from fixture");
+
+        let reads: Vec<_> = recording
+            .log
+            .all_requests()
+            .into_iter()
+            .skip(request_count)
+            .filter(|request| {
+                request.kind == RequestKind::Get
+                    && [".commit", ".deltacommit", ".replacecommit"]
+                        .iter()
+                        .any(|suffix| request.path.ends_with(suffix))
+            })
+            .collect();
+
+        assert!(
+            reads.len() >= 2,
+            "expected multiple metadata GETs: {reads:?}"
+        );
+        assert!(
+            reads.iter().enumerate().any(|(index, read)| {
+                reads[index + 1..]
+                    .iter()
+                    .any(|other| read.start < other.end && other.start < read.end)
+            }),
+            "metadata GETs did not overlap: {reads:?}"
+        );
+        Ok(())
     }
 
     #[tokio::test]
