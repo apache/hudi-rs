@@ -17,7 +17,7 @@
  * under the License.
  */
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use arrow_schema::Schema;
@@ -616,9 +616,6 @@ impl FileSystemView {
         .await
     }
 
-    /// Each listed file group's file slice as of the timeline view, after
-    /// placing the log files of archived delta commits, which a read of base
-    /// files alone does not need.
     /// Whether the snapshot of `timeline_view` has a file slice for each of
     /// `file_groups` (partition path and file id), by the listing in `files`.
     pub(crate) fn lists_file_groups(
@@ -627,26 +624,35 @@ impl FileSystemView {
         timeline_view: &TimelineView,
         file_groups: &[(&str, &str)],
     ) -> Result<bool> {
+        let mut ids_by_partition: HashMap<&str, HashSet<&str>> = HashMap::new();
+        for (partition, file_id) in file_groups {
+            ids_by_partition
+                .entry(partition)
+                .or_default()
+                .insert(file_id);
+        }
         // Only the files of these groups, rather than whole partitions.
         let mut records: HashMap<String, FilesPartitionRecord> = HashMap::new();
-        for (partition, file_id) in file_groups {
-            let Some(listed) = files.get(*partition) else {
+        for (partition, file_ids) in ids_by_partition {
+            let Some(listed) = files.get(partition) else {
                 return Ok(false);
             };
-            let of_group = listed.files.iter().filter(|(name, _)| {
+            // `{file id}_...` for a base file, `.{file id}_...` for a log file.
+            let of_groups = listed.files.iter().filter(|(name, _)| {
                 name.trim_start_matches('.')
-                    .strip_prefix(file_id)
-                    .is_some_and(|rest| rest.starts_with('_'))
+                    .split_once('_')
+                    .is_some_and(|(file_id, _)| file_ids.contains(file_id))
             });
-            records
-                .entry(partition.to_string())
-                .or_insert_with(|| FilesPartitionRecord {
+            records.insert(
+                partition.to_string(),
+                FilesPartitionRecord {
                     key: listed.key.clone(),
                     record_type: listed.record_type,
-                    files: HashMap::new(),
-                })
-                .files
-                .extend(of_group.map(|(name, info)| (name.clone(), info.clone())));
+                    files: of_groups
+                        .map(|(name, info)| (name.clone(), info.clone()))
+                        .collect(),
+                },
+            );
         }
         let listed: Vec<(String, Vec<FileGroup>)> = file_groups_from_files_partition_records(
             &records,
@@ -664,6 +670,9 @@ impl FileSystemView {
         }))
     }
 
+    /// Each listed file group's file slice as of the timeline view, after
+    /// placing the log files of archived delta commits, which a read of base
+    /// files alone does not need.
     async fn file_slices_of(
         mut partition_to_file_groups: Vec<(String, Vec<FileGroup>)>,
         timeline_view: &TimelineView,

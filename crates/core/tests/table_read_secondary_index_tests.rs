@@ -35,8 +35,17 @@ fn path(name: &str) -> PathBuf {
     hudi_test::extract_test_table(&zip).join(name)
 }
 
+const USE_INDEX: &str = "hoodie.read.use.secondary.index";
+
+/// Opens a table whose reads use its secondary indexes.
 async fn open(name: &str) -> Table {
-    Table::new(path(name).to_str().unwrap()).await.unwrap()
+    open_at(&path(name)).await
+}
+
+async fn open_at(path: &Path) -> Table {
+    Table::new_with_options(path.to_str().unwrap(), [(USE_INDEX, "true")])
+        .await
+        .unwrap()
 }
 
 fn filters(filters: &[(&str, &str, &str)]) -> ReadOptions {
@@ -113,11 +122,44 @@ async fn test_v8_index_is_read_in_every_shard() {
 }
 
 #[tokio::test]
-async fn test_mor_ignores_several_indexes() {
-    // `n6` is missing from the index, so a lookup would lose `a1`.
-    let expected: &[(&str, usize, &[&str])] = &[("n6", ALL, &["a1"]), ("n5", ALL, &["d0"])];
-    assert_lookups("mor_two_indexes", "note", expected).await;
-    assert_lookups("mor_two_indexes", "city", &[("new", ALL, &["b1"])]).await;
+async fn test_indexes_are_used_only_when_asked_for() {
+    let base = path("mor_two_indexes");
+    let table = Table::new(base.to_str().unwrap()).await.unwrap();
+    // Hudi 1.2.1 left this update out of the index.
+    let n6 = || filters(&[("note", "=", "n6")]);
+    let found = (ALL, vec!["a1".to_string()]);
+    assert_eq!(slices_and_ids(&table, &n6()).await, found);
+    let on = n6().with_hudi_option(USE_INDEX, "true");
+    assert_eq!(slices_and_ids(&table, &on).await, (0, vec![]));
+    // The option of a read overrides the one of the table.
+    let table = open_at(&base).await;
+    let off = n6().with_hudi_option(USE_INDEX, "false");
+    assert_eq!(slices_and_ids(&table, &off).await, found);
+    let invalid = n6().with_hudi_option(USE_INDEX, "yes");
+    assert!(table.get_file_slices(&invalid).await.is_err());
+}
+
+#[tokio::test]
+async fn test_an_index_without_base_files_is_not_used() {
+    let zip = Path::new(env!("CARGO_MANIFEST_DIR")).join("../test/data/secondary_index/cow.zip");
+    let path = hudi_test::extract_test_table_fresh(&zip).join("cow");
+    let table = open_at(&path).await;
+    // As left by dropping the index and starting to build it again: each shard
+    // has only its first, empty log file.
+    let index = path.join(".hoodie/metadata/secondary_index_idx_city");
+    let mut kept = 0;
+    for entry in std::fs::read_dir(index).unwrap() {
+        let file = entry.unwrap();
+        if file.file_name().to_str().unwrap().ends_with(".log.1_0-0-0") {
+            kept += 1;
+        } else {
+            std::fs::remove_file(file.path()).unwrap();
+        }
+    }
+    assert!(kept > 0);
+    // Statistics rule out one file by its single city.
+    let (slices, ids) = slices_and_ids(&table, &filters(&[("city", "=", "new")])).await;
+    assert_eq!((slices, ids), (ALL - 1, vec!["b1".to_string()]));
 }
 
 #[tokio::test]
@@ -184,7 +226,7 @@ async fn test_reads_the_index_cannot_answer_plan_every_file_slice() {
 async fn test_metadata_disabled_does_not_use_the_index() {
     let table = Table::new_with_options(
         path("cow").to_str().unwrap(),
-        [("hoodie.metadata.enable", "false")],
+        [("hoodie.metadata.enable", "false"), (USE_INDEX, "true")],
     )
     .await
     .unwrap();

@@ -77,12 +77,7 @@ pub(crate) async fn secondary_indexes(table: &Table) -> Result<Vec<SecondaryInde
         .into_iter()
         .filter(|partition| partition.starts_with(PARTITION_PREFIX))
         .collect();
-    // Hudi 1.1 to 1.2 keeps only one of several secondary indexes up to date with
-    // the log files it writes: `SecondaryIndexStreamingTracker` reads a file
-    // slice's old values for the second index with the new log files already in
-    // it, and sees no change. Nothing in the table tells which indexes miss
-    // entries.
-    if built.is_empty() || (table.is_mor() && built.len() > 1) {
+    if built.is_empty() {
         return Ok(Vec::new());
     }
     let Some((_, Some(json))) = read_index_definitions(table).await? else {
@@ -178,6 +173,13 @@ async fn record_keys_of_values(
     else {
         return Ok(None);
     };
+    // An index build commits the base files of all its shards at once, after it
+    // created each with an empty log file. So an index dropped and created again
+    // since the table was opened reads as one without entries until it is built.
+    if slices.iter().all(|(_, base, _)| base.is_none()) {
+        log::warn!("{} has no base files yet; not using it", index.partition);
+        return Ok(None);
+    }
     // `secondary_index_idx_city` has the file groups `secondary-index-idx-city-NNNN-0`.
     let file_id_prefix = format!("{}-", index.partition.replace('_', "-"));
     let shards = shard_count_from_slices(&slices, &file_id_prefix, 0)?;
@@ -408,13 +410,6 @@ mod tests {
         assert_eq!(
             secondary_indexes(&table("mor").await).await.unwrap(),
             [city()]
-        );
-        // Hudi 1.2.1 loses updates of the second one.
-        assert!(
-            secondary_indexes(&table("mor_two_indexes").await)
-                .await
-                .unwrap()
-                .is_empty()
         );
         let v8 = secondary_indexes(&table("v8_cow").await).await.unwrap();
         assert_eq!(v8.len(), 2);

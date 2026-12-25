@@ -268,8 +268,10 @@ fn instant_time_minus_one(instant_time: &str) -> String {
 /// Whether planning may narrow file groups with the record-level index.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum KeyLookup {
-    /// A snapshot of the latest commit, which the index reflects.
-    UseIndex,
+    /// A snapshot of the latest commit, which the index reflects. With
+    /// `secondary`, the read also asked for the secondary indexes
+    /// ([`HudiReadConfig::UseSecondaryIndex`]).
+    UseIndex { secondary: bool },
     /// An incremental window, or a snapshot that leaves out a commit that
     /// completed after it. The index reflects every completed commit, so it can
     /// drop a file group such a read must read. Key-equality incremental reads
@@ -851,7 +853,7 @@ impl Table {
         let file_slices = self
             .get_file_slices_inner(
                 &self.timeline,
-                KeyLookup::UseIndex,
+                KeyLookup::UseIndex { secondary: false },
                 &latest,
                 &[],
                 false,
@@ -1265,6 +1267,15 @@ impl Table {
     /// Panics under the same condition as [`Self::table_type`].
     pub fn is_mor(&self) -> bool {
         self.table_type() == TableTypeValue::MergeOnRead.as_ref()
+    }
+
+    /// Whether a read with `options` may skip file groups with secondary indexes.
+    fn uses_secondary_index(&self, options: &ReadOptions) -> crate::Result<bool> {
+        let config = HudiReadConfig::UseSecondaryIndex;
+        if options.hudi_options.contains_key(config.as_ref()) {
+            return Ok(config.parse_value(&options.hudi_options)?.into());
+        }
+        Ok(self.hudi_configs.get_or_default(config).into())
     }
 
     fn is_base_file_only(&self, options: &ReadOptions) -> crate::Result<bool> {
@@ -1778,7 +1789,9 @@ impl Table {
         }
         let key_lookup = match left_out {
             Some(_) => KeyLookup::Skip,
-            None => KeyLookup::UseIndex,
+            None => KeyLookup::UseIndex {
+                secondary: self.uses_secondary_index(prepared)?,
+            },
         };
         self.get_file_slices_inner(
             planning.as_ref().unwrap_or(&self.timeline),
@@ -1967,7 +1980,9 @@ impl Table {
         // The index describes merged rows, which a read-optimized read of a
         // merge-on-read table does not see.
         let read_optimized = base_file_only && self.is_mor();
-        let located = if key_lookup == KeyLookup::UseIndex && !read_optimized {
+        let located = if let KeyLookup::UseIndex { secondary } = key_lookup
+            && !read_optimized
+        {
             let valid_instants = metadata
                 .as_ref()
                 .map(|(snapshot, _)| &snapshot.valid_instants);
@@ -1976,7 +1991,7 @@ impl Table {
                 .await
             {
                 Some(located) => Some(located),
-                None => {
+                None if secondary => {
                     self.file_groups_for_indexed_values(
                         filters,
                         timestamp,
@@ -1986,6 +2001,7 @@ impl Table {
                     )
                     .await
                 }
+                None => None,
             }
         } else {
             None
