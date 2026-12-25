@@ -4210,6 +4210,16 @@ async fn test_upsert_hoodie_is_deleted_removes_row_and_index_entry() {
     }
 }
 
+/// SET values that mark the matched rows as deleted.
+fn set_deleted() -> RecordBatch {
+    let marker = Field::new("_hoodie_is_deleted", DataType::Boolean, true);
+    RecordBatch::try_new(
+        Arc::new(Schema::new(vec![marker])),
+        vec![Arc::new(BooleanArray::from(vec![true]))],
+    )
+    .unwrap()
+}
+
 /// An update that sets `_hoodie_is_deleted = true` deletes the matched rows
 /// on either table type, as Java's merge handle does.
 #[tokio::test]
@@ -4231,16 +4241,7 @@ async fn test_update_setting_hoodie_is_deleted_removes_row_and_index_entry() {
             ])])
             .await
             .unwrap();
-        let set_deleted = RecordBatch::try_new(
-            Arc::new(Schema::new(vec![Field::new(
-                "_hoodie_is_deleted",
-                DataType::Boolean,
-                true,
-            )])),
-            vec![Arc::new(BooleanArray::from(vec![true]))],
-        )
-        .unwrap();
-        table.update("id = 'a'", set_deleted).await.unwrap();
+        table.update("id = 'a'", set_deleted()).await.unwrap();
 
         let batches = table.read(&ReadOptions::new()).await.unwrap();
         assert_eq!(
@@ -5605,7 +5606,231 @@ async fn test_delete_on_non_key_column_keeps_unmatched_copies_of_the_key() {
                 })
                 .collect();
             assert_eq!(values, [2], "{label}");
+
+            // The key is still found, whether by a read or by an upsert.
+            let options = ReadOptions::new().with_filters([("id", "=", "a")]).unwrap();
+            let batches = table.read(&options).await.unwrap();
+            assert_eq!(rows_by_id(&batches), [("a".to_string(), 2)], "{label}");
+            let result = table
+                .upsert([city_batch(vec![("a", "nyc", 9)])])
+                .await
+                .unwrap();
+            assert_eq!((result.num_updates, result.num_inserts), (1, 0), "{label}");
+            let batches = table.read(&ReadOptions::new()).await.unwrap();
+            assert_eq!(rows_by_id(&batches), [("a".to_string(), 9)], "{label}");
         }
+    }
+}
+
+/// The partition path that the record index of `table` holds for each of `record_keys`.
+async fn indexed_partitions(table: &Table, record_keys: &[&str]) -> Vec<Option<String>> {
+    let keys: Vec<HoodieKey> = record_keys
+        .iter()
+        .map(|key| HoodieKey {
+            record_key: key.to_string(),
+            partition_path: String::new(),
+        })
+        .collect();
+    let index = hudi_core::index::for_table_checked(table).await;
+    assert!(matches!(index, hudi_core::index::TableIndex::Record(_)));
+    let located = index.tag_location(table, &keys).await.unwrap();
+    keys.iter()
+        .map(|key| Some(located[key].as_ref()?.partition_path.clone()))
+        .collect()
+}
+
+/// A table with a record index whose key `a` is stored once in each of `values`' cities, appended
+/// in order, so the index names the copy of the last one.
+async fn table_with_copies(
+    path: &std::path::Path,
+    table_type: &TableTypeValue,
+    values: &[(&str, i64)],
+) -> Table {
+    let mut table = Table::create(path.to_str().unwrap())
+        .with_table_name("trips")
+        .with_table_type(table_type.clone())
+        .with_record_key_fields(["id"])
+        .with_partition_fields(["city"])
+        .with_ordering_fields(["value"])
+        .with_record_index_enabled(true)
+        .create()
+        .await
+        .unwrap();
+    for (city, value) in values {
+        table
+            .append([flagged_batch(vec![("a", *city, *value, false)])])
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        indexed_partitions(&table, &["a"]).await,
+        [Some(format!("city={}", values[values.len() - 1].0))]
+    );
+    table
+}
+
+/// A statement that removes one copy of a key by its values removes the key's record index entry
+/// only when the entry names that copy.
+#[tokio::test]
+async fn test_removing_a_copy_of_a_key_removes_only_an_index_entry_that_names_it() {
+    for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
+        for by_update in [false, true] {
+            for (filter, kept, indexed) in [
+                ("value = 1", vec![2], Some("city=sf".to_string())),
+                ("value = 2", vec![1], None),
+                ("value > 0", vec![], None),
+            ] {
+                let label = format!("{table_type:?}, by_update={by_update}, {filter}");
+                let dir = tempdir().unwrap();
+                let mut table =
+                    table_with_copies(dir.path(), &table_type, &[("nyc", 1), ("sf", 2)]).await;
+                if by_update {
+                    table.update(filter, set_deleted()).await.unwrap();
+                } else {
+                    table.delete(filter).await.unwrap();
+                }
+                let batches = table.read(&ReadOptions::new()).await.unwrap();
+                let rows: Vec<_> = kept.iter().map(|value| ("a".to_string(), *value)).collect();
+                assert_eq!(rows_by_id(&batches), rows, "{label}");
+                assert_eq!(
+                    indexed_partitions(&table, &["a"]).await,
+                    [indexed],
+                    "{label}"
+                );
+            }
+        }
+    }
+}
+
+/// Each copy of a key that an update marks as deleted keeps its own ordering value, so no copy's
+/// marker is stale, whichever copy was written last.
+#[tokio::test]
+async fn test_deleting_every_copy_of_a_key_by_update_removes_its_index_entry() {
+    for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
+        for copies in [
+            [("nyc", 20), ("sf", 10)],
+            [("nyc", 10), ("sf", 20)],
+            [("nyc", 20), ("nyc", 10)],
+            [("nyc", 10), ("nyc", 20)],
+        ] {
+            let label = format!("{table_type:?}, {copies:?}");
+            let dir = tempdir().unwrap();
+            let mut table = table_with_copies(dir.path(), &table_type, &copies).await;
+            table.update("value > 0", set_deleted()).await.unwrap();
+            let batches = table.read(&ReadOptions::new()).await.unwrap();
+            assert_eq!(rows_by_id(&batches), [], "{label}");
+            assert_eq!(indexed_partitions(&table, &["a"]).await, [None], "{label}");
+        }
+    }
+}
+
+/// A delete by key and partition path that rewrites a file group for one key also removes the copy
+/// of another requested key there, but not that key's index entry when it names a copy elsewhere.
+/// Merge-on-read rewrites no file group and keeps that copy, as the index names the other one.
+#[tokio::test]
+async fn test_delete_keys_keeps_the_index_entry_of_a_copy_in_another_partition() {
+    for (table_type, b_copies) in [
+        (TableTypeValue::CopyOnWrite, vec![2]),
+        (TableTypeValue::MergeOnRead, vec![1, 2]),
+    ] {
+        let dir = tempdir().unwrap();
+        let mut table = table_with_copies(dir.path(), &table_type, &[("la", 5)]).await;
+        for rows in [
+            vec![("b", "nyc", 1, false), ("c", "nyc", 1, false)],
+            vec![("b", "sf", 2, false)],
+        ] {
+            table.append([flagged_batch(rows)]).await.unwrap();
+        }
+        table
+            .delete_keys(["b", "c"].map(|key| HoodieKey {
+                record_key: key.to_string(),
+                partition_path: "city=nyc".to_string(),
+            }))
+            .await
+            .unwrap();
+        let mut expected = vec![("a".to_string(), 5)];
+        expected.extend(b_copies.iter().map(|value| ("b".to_string(), *value)));
+        let batches = table.read(&ReadOptions::new()).await.unwrap();
+        assert_eq!(rows_by_id(&batches), expected, "{table_type:?}");
+        assert_eq!(
+            indexed_partitions(&table, &["a", "b", "c"]).await,
+            [
+                Some("city=la".to_string()),
+                Some("city=sf".to_string()),
+                None
+            ],
+            "{table_type:?}"
+        );
+    }
+}
+
+/// Of a key stored twice in one merge-on-read file, the reader removes only the first row, whichever
+/// rows a statement matches, or none when the first row is newer than the delete. The index entry
+/// stays with what is left.
+#[tokio::test]
+async fn test_mor_removing_a_key_stored_twice_in_a_file_keeps_its_index_entry() {
+    for by_update in [false, true] {
+        for stored in [[20, 10], [10, 20]] {
+            for filter in ["value > 5", "value = 10", "value = 20"] {
+                let label = format!("by_update={by_update}, {stored:?}, {filter}");
+                let dir = tempdir().unwrap();
+                let mut table =
+                    table_with_copies(dir.path(), &TableTypeValue::MergeOnRead, &[("sf", 5)]).await;
+                let rows = stored.map(|value| ("b", "nyc", value, false)).to_vec();
+                table.append([flagged_batch(rows)]).await.unwrap();
+                if by_update {
+                    table.update(filter, set_deleted()).await.unwrap();
+                } else {
+                    table.delete(filter).await.unwrap();
+                }
+                // The update's marker keeps the value 10, older than the first row's 20.
+                let left = if by_update && stored == [20, 10] && filter == "value = 10" {
+                    vec![10, 20]
+                } else {
+                    vec![stored[1]]
+                };
+                let mut expected = vec![("a".to_string(), 5)];
+                expected.extend(left.into_iter().map(|value| ("b".to_string(), value)));
+                let rows = rows_by_id(&table.read(&ReadOptions::new()).await.unwrap());
+                assert_eq!(rows, expected, "{label}");
+                assert_eq!(
+                    indexed_partitions(&table, &["a", "b"]).await,
+                    [Some("city=sf".to_string()), Some("city=nyc".to_string())],
+                    "{label}"
+                );
+            }
+        }
+    }
+}
+
+/// Of a key stored twice in one copy-on-write file, a delete by value removes one row; the index
+/// entry stays with the other.
+#[tokio::test]
+async fn test_cow_removing_a_row_keeps_the_index_entry_of_its_duplicate_in_the_file() {
+    for by_update in [false, true] {
+        let dir = tempdir().unwrap();
+        let mut table =
+            table_with_copies(dir.path(), &TableTypeValue::CopyOnWrite, &[("sf", 5)]).await;
+        table
+            .append([flagged_batch(vec![
+                ("b", "nyc", 1, false),
+                ("b", "nyc", 2, false),
+            ])])
+            .await
+            .unwrap();
+        if by_update {
+            table.update("value = 1", set_deleted()).await.unwrap();
+        } else {
+            table.delete("value = 1").await.unwrap();
+        }
+        let batches = table.read(&ReadOptions::new()).await.unwrap();
+        let rows = [("a".to_string(), 5), ("b".to_string(), 2)];
+        assert_eq!(rows_by_id(&batches), rows, "by_update={by_update}");
+        assert_eq!(
+            indexed_partitions(&table, &["b"]).await,
+            [Some("city=nyc".to_string())],
+            "by_update={by_update}"
+        );
     }
 }
 

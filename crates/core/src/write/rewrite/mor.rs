@@ -103,14 +103,22 @@ pub(super) async fn mor_upsert_batches(
     mor_upsert_rows(table, batches, options, None).await
 }
 
+/// The file groups that rows selected by their values were read from.
+struct RowGroups {
+    /// The (partition path, file id) of each row.
+    of_rows: Vec<(String, String)>,
+    /// The [`keys_stored_twice`] of those file groups.
+    stored_twice: HashSet<(String, String, String)>,
+}
+
 /// Upserts each row to the file group its key is located in or, when
-/// `row_groups` names each row's (partition path, file id), to that one. Rows
-/// that share a key are then not deduplicated, as each updates its own copy.
+/// `row_groups` names the one each row was read from, to that one. Rows that
+/// share a key are then not deduplicated, as each updates its own copy.
 async fn mor_upsert_rows(
     table: &mut Table,
     batches: &[RecordBatch],
     options: UpsertOptions,
-    row_groups: Option<&[(String, String)]>,
+    row_groups: Option<&RowGroups>,
 ) -> Result<WriteResult> {
     ensure_mor_merge_supported(table)?;
     if options.update_columns.is_some() {
@@ -153,6 +161,7 @@ async fn mor_upsert_rows(
         };
         let slices = latest_slice_files(table).await?;
         row_groups
+            .of_rows
             .iter()
             .map(|(partition_path, file_id)| {
                 mor_location(partition_path, file_id, &slices)
@@ -212,8 +221,8 @@ async fn mor_upsert_rows(
     // record index forgets every key whose stored row the marker removes.
     let delete_markers = delete_marker_rows(&incoming);
     let mut index_deletes: Vec<HoodieKey> = Vec::new();
-    let mut in_place_deletes: HashMap<String, Vec<String>> = HashMap::new();
-    let mut in_place_index_deletes: Vec<HoodieKey> = Vec::new();
+    let mut in_place_deletes: HashMap<String, HashMap<String, Vec<usize>>> = HashMap::new();
+    let mut in_place_index_deletes: Vec<(usize, &MorFileLocation)> = Vec::new();
     for (index, key) in incoming_keys.iter().enumerate() {
         let incoming_partition = tagged_keys
             .get(index)
@@ -233,11 +242,10 @@ async fn mor_upsert_rows(
                     in_place_deletes
                         .entry(location.file_id.clone())
                         .or_default()
-                        .push(key.clone());
-                    in_place_index_deletes.push(HoodieKey {
-                        record_key: key.clone(),
-                        partition_path: location.partition_path.clone(),
-                    });
+                        .entry(key.clone())
+                        .or_default()
+                        .push(index);
+                    in_place_index_deletes.push((index, location.as_ref()));
                 }
             }
             Some(location) => {
@@ -271,7 +279,7 @@ async fn mor_upsert_rows(
     }
     // A stale in-place marker loses the reader's event-time merge and leaves
     // the stored row, and its index entry, in place.
-    let stale_deletes = moved_keys_rejected_by_event_time(
+    let stale_deletes = rows_rejected_by_event_time(
         table,
         &incoming,
         &in_place_deletes,
@@ -279,10 +287,37 @@ async fn mor_upsert_rows(
         &ordering_fields,
     )
     .await?;
+    in_place_index_deletes.retain(|(row, _)| !stale_deletes.contains(row));
+    if let Some(row_groups) = row_groups
+        && instant_time_millis.is_some()
+        && !in_place_index_deletes.is_empty()
+    {
+        // Rows selected by their values, not through the index: an entry goes
+        // only with the copy of its key that it names.
+        let deleted_keys: Vec<&str> = in_place_index_deletes
+            .iter()
+            .map(|(row, _)| incoming_keys[*row].as_str())
+            .collect();
+        if let Some(indexed) =
+            indexed_file_groups_to_empty(table, &deleted_keys, &row_groups.stored_twice).await?
+        {
+            in_place_index_deletes.retain(|(row, location)| {
+                names_file_group(
+                    &indexed,
+                    &incoming_keys[*row],
+                    &location.partition_path,
+                    &location.file_id,
+                )
+            });
+        }
+    }
     index_deletes.extend(
         in_place_index_deletes
             .into_iter()
-            .filter(|key| !stale_deletes.contains(&key.record_key)),
+            .map(|(row, location)| HoodieKey {
+                record_key: incoming_keys[row].clone(),
+                partition_path: location.partition_path.clone(),
+            }),
     );
 
     let storage = table.file_system_view.storage.clone();
@@ -756,11 +791,19 @@ pub(super) async fn mor_update_filter(
         .filter_map(|(index, matches)| matches.unwrap_or(false).then_some(index as u32))
         .collect::<Vec<_>>();
     let updated_rows = take_batch(&merged, &matched_indices)?;
-    let row_groups: Vec<(String, String)> = partition_paths_for_batch(&updated_rows)
+    let of_rows = partition_paths_for_batch(&updated_rows)
         .into_iter()
         .zip(&matched_indices)
         .map(|(partition_path, &row)| (partition_path, row_file_ids[row as usize].clone()))
         .collect();
+    let row_groups = RowGroups {
+        of_rows,
+        stored_twice: keys_stored_twice(
+            &batch_record_keys(table, &old)?,
+            &partition_paths_for_batch(&old),
+            &row_file_ids,
+        ),
+    };
     // Drop meta so prepare_batches_for_write stamps the new commit instant.
     let data_only = crate::write::strip_meta_columns(&updated_rows)?;
     mor_upsert_rows(
@@ -792,15 +835,17 @@ pub(super) async fn mor_delete_keys(
         .iter()
         .map(|key| key.record_key.as_str())
         .collect();
-    mor_delete_copies(table, &slices, &groups, &record_keys).await
+    mor_delete_copies(table, &slices, &groups, &record_keys, None).await
 }
 
 /// Deletes each matched row's key only from the file group the row was read
 /// from: a filter on a non-key column selects rows, so other stored copies of
-/// the key stay.
+/// the key stay, and so does the key's record index entry when it names one
+/// of them or a file group that holds the key twice.
 pub(super) async fn mor_delete_rows(
     table: &mut Table,
     rows: &[(HoodieKey, String)],
+    stored_twice: &HashSet<(String, String, String)>,
 ) -> Result<WriteResult> {
     let mut grouper = crate::index::CopyGrouper::with_capacity(rows.len());
     for (position, (key, file_id)) in rows.iter().enumerate() {
@@ -811,17 +856,27 @@ pub(super) async fn mor_delete_rows(
         .iter()
         .map(|(key, _)| key.record_key.as_str())
         .collect();
-    let slices = latest_slice_files(table).await?;
-    mor_delete_copies(table, &slices, &groups, &record_keys).await
+    let (slices, indexed) = futures::try_join!(
+        latest_slice_files(table),
+        Box::pin(indexed_file_groups_to_empty(
+            table,
+            &record_keys,
+            stored_twice
+        ))
+    )?;
+    mor_delete_copies(table, &slices, &groups, &record_keys, indexed.as_ref()).await
 }
 
 /// Writes one delete log block per file group in `groups` that has a latest
 /// slice in `slices`, deleting the record keys at its positions in `record_keys`.
+/// With `indexed`, the file group that the record index names for each key, the
+/// index entry of a key is deleted only with the copy in that file group.
 async fn mor_delete_copies(
     table: &mut Table,
     slices: &SliceFiles,
     groups: &[crate::index::CopyGroup],
     record_keys: &[&str],
+    indexed: Option<&IndexedFileGroups>,
 ) -> Result<WriteResult> {
     let grouped: Vec<(Arc<MorFileLocation>, Vec<&str>)> = groups
         .iter()
@@ -965,7 +1020,12 @@ async fn mor_delete_copies(
         {
             deleted += keys.len();
             if let Some(instant_time_millis) = instant_time_millis {
-                record_index.extend(keys.iter().map(|key| RecordIndexEntry {
+                let removed = keys.iter().filter(|key| {
+                    indexed.is_none_or(|indexed| {
+                        names_file_group(indexed, key, &partition_path, &file_id)
+                    })
+                });
+                record_index.extend(removed.map(|key| RecordIndexEntry {
                     record_key: key.clone(),
                     partition_path: partition_path.clone(),
                     file_id: String::new(),
@@ -1089,25 +1149,61 @@ pub(super) async fn moved_keys_rejected_by_event_time(
     slices: &HashMap<String, crate::file_group::file_slice::FileSlice>,
     ordering_fields: &[String],
 ) -> Result<HashSet<String>> {
+    if moved.is_empty() || ordering_fields.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let incoming_keys = hoodie_keys_for_batch(&table.hudi_configs, incoming, None)?;
+    let incoming_row_by_key: HashMap<&str, usize> = incoming_keys
+        .iter()
+        .enumerate()
+        .map(|(row, key)| (key.record_key.as_str(), row))
+        .collect();
+    let moved_rows = moved
+        .iter()
+        .map(|(file_id, moved_keys)| {
+            let rows_by_key = moved_keys
+                .iter()
+                .filter_map(|key| {
+                    let row = incoming_row_by_key.get(key.as_str())?;
+                    Some((key.clone(), vec![*row]))
+                })
+                .collect();
+            (file_id.clone(), rows_by_key)
+        })
+        .collect();
+    let rejected =
+        rows_rejected_by_event_time(table, incoming, &moved_rows, slices, ordering_fields).await?;
+    Ok(rejected
+        .into_iter()
+        .map(|row| incoming_keys[row].record_key.clone())
+        .collect())
+}
+
+/// The rows of `incoming` that LOSE the event-time merge against the stored
+/// copy of their key in the file group they are written to (strictly lower
+/// ordering). `rows_by_group` maps a file id and record key to those rows; the
+/// rows of one key in one file group win or lose together.
+async fn rows_rejected_by_event_time(
+    table: &Table,
+    incoming: &RecordBatch,
+    rows_by_group: &HashMap<String, HashMap<String, Vec<usize>>>,
+    slices: &HashMap<String, crate::file_group::file_slice::FileSlice>,
+    ordering_fields: &[String],
+) -> Result<HashSet<usize>> {
     let mut rejected = HashSet::new();
-    if moved.is_empty() {
+    if rows_by_group.is_empty() {
         return Ok(rejected);
     }
     let Some(ordering_field) = ordering_fields.first() else {
         return Ok(rejected);
     };
-    let incoming_keys = hoodie_keys_for_batch(&table.hudi_configs, incoming, None)?;
-    let mut incoming_row_by_key = HashMap::new();
-    for (row, key) in incoming_keys.into_iter().enumerate() {
-        incoming_row_by_key.insert(key.record_key, row);
-    }
     let reader = table
         .create_file_group_reader_with_options(
             Some(&ReadOptions::new()),
             std::iter::empty::<(&str, String)>(),
         )
         .await?;
-    for (file_id, moved_keys) in moved {
+    for (file_id, rows_by_key) in rows_by_group {
         let Some(slice) = slices.get(file_id) else {
             continue;
         };
@@ -1116,7 +1212,6 @@ pub(super) async fn moved_keys_rejected_by_event_time(
             continue;
         }
         let old_keys = keys(&old, MetaField::RecordKey.as_ref())?;
-        let wanted: HashSet<&String> = moved_keys.iter().collect();
         let (Some(old_ordering), Some(new_ordering)) = (
             nested_column(&old, ordering_field)?,
             nested_column(incoming, ordering_field)?,
@@ -1129,14 +1224,14 @@ pub(super) async fn moved_keys_rejected_by_event_time(
             arrow_schema::SortOptions::default(),
         )?;
         for (old_row, old_key) in old_keys.iter().enumerate() {
-            if !wanted.contains(old_key) {
-                continue;
-            }
-            let Some(&new_row) = incoming_row_by_key.get(old_key) else {
+            let Some(new_rows) = rows_by_key.get(old_key) else {
                 continue;
             };
-            if cmp(new_row, old_row) == std::cmp::Ordering::Less {
-                rejected.insert(old_key.clone());
+            if new_rows
+                .iter()
+                .all(|&new_row| cmp(new_row, old_row) == std::cmp::Ordering::Less)
+            {
+                rejected.extend(new_rows);
             }
         }
     }

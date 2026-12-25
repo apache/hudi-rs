@@ -23,7 +23,7 @@ mod secondary;
 mod simple;
 
 pub use record::{RecordIndex, is_record_index_enabled};
-pub(crate) use record::{locate_file_groups, record_index_lookup_concurrency};
+pub(crate) use record::{indexed_file_groups, locate_file_groups, record_index_lookup_concurrency};
 pub(crate) use secondary::{locate_file_groups_by_value, secondary_indexes};
 pub use simple::SimpleIndex;
 
@@ -314,7 +314,10 @@ pub fn for_table(table: &Table) -> TableIndex {
 /// # }
 /// ```
 pub async fn for_table_checked(table: &Table) -> TableIndex {
-    if record::record_index_has_file_groups(table).await {
+    if record::record_index_has_file_groups(table)
+        .await
+        .unwrap_or(false)
+    {
         TableIndex::Record(RecordIndex)
     } else {
         TableIndex::Simple(SimpleIndex)

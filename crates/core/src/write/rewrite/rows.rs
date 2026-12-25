@@ -111,6 +111,24 @@ pub(super) async fn data_for_filter_matches(
     )))
 }
 
+/// The (record key, partition path, file id) that the rows of whole file groups hold more than
+/// once. A merge-on-read delete of such a key removes only the first of its rows. The partition path
+/// is part of it, as file groups of two partitions can share a file id.
+pub(super) fn keys_stored_twice(
+    record_keys: &[String],
+    partition_paths: &[String],
+    file_ids: &[String],
+) -> HashSet<(String, String, String)> {
+    let mut seen = HashSet::with_capacity(record_keys.len());
+    record_keys
+        .iter()
+        .zip(partition_paths)
+        .zip(file_ids)
+        .filter(|&row| !seen.insert(row))
+        .map(|((key, partition), file_id)| (key.clone(), partition.clone(), file_id.clone()))
+        .collect()
+}
+
 pub(super) fn concat(batches: &[RecordBatch]) -> Result<RecordBatch> {
     let first = batches
         .first()
@@ -728,5 +746,21 @@ mod tests {
                 assert_eq!(selected, vec![0, 5, 6, 8, 9, 11, 13]);
             }
         }
+    }
+
+    /// Two partitions that share a file id hold different files, so a copy of a key in each is not
+    /// a key stored twice in one.
+    #[test]
+    fn test_keys_stored_twice_tells_partitions_that_share_a_file_id_apart() {
+        let strings = |values: [&str; 6]| values.map(str::to_string);
+        let stored_twice = keys_stored_twice(
+            &strings(["a", "a", "b", "b", "c", "c"]),
+            &strings([
+                "city=sf", "city=nyc", "city=sf", "city=sf", "city=nyc", "city=nyc",
+            ]),
+            &strings(["file", "file", "file", "other", "file", "file"]),
+        );
+        let twice = ("c".to_string(), "city=nyc".to_string(), "file".to_string());
+        assert_eq!(stored_twice, HashSet::from([twice]));
     }
 }

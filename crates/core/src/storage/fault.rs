@@ -17,7 +17,7 @@
  * under the License.
  */
 
-//! Object stores that fail chosen puts, deletes or multipart uploads, act
+//! Object stores that fail chosen puts, deletes, reads, listings or multipart uploads, act
 //! before a put, GET or LIST, or truncate a file under a read.
 //!
 //! Test-only. It models the ambiguous outcomes of a cloud PUT: the request
@@ -300,6 +300,65 @@ impl ObjectStore for GetFails {
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
+        self.0.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> Result<()> {
+        self.0.copy_opts(from, to, options).await
+    }
+}
+
+/// Fails every listing of a directory the predicate matches.
+#[derive(Debug)]
+pub(crate) struct ListFails(pub(crate) Arc<dyn ObjectStore>, pub(crate) fn(&str) -> bool);
+
+impl std::fmt::Display for ListFails {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ListFails({})", self.0)
+    }
+}
+
+#[async_trait]
+impl ObjectStore for ListFails {
+    async fn put_opts(
+        &self,
+        location: &Path,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> Result<PutResult> {
+        self.0.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &Path,
+        opts: PutMultipartOptions,
+    ) -> Result<Box<dyn MultipartUpload>> {
+        self.0.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
+        self.0.get_opts(location, options).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, Result<Path>>,
+    ) -> BoxStream<'static, Result<Path>> {
+        self.0.delete_stream(locations)
+    }
+
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
+        self.0.list(prefix)
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
+        if prefix.is_some_and(|prefix| (self.1)(prefix.as_ref())) {
+            return Err(object_store::Error::Generic {
+                store: "ListFails",
+                source: "list failed".into(),
+            });
+        }
         self.0.list_with_delimiter(prefix).await
     }
 

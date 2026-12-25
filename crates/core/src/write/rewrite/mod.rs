@@ -640,6 +640,40 @@ pub async fn upsert_batches(
     .await
 }
 
+/// The (partition path, file id) of the file group that the record index names for each record key.
+type IndexedFileGroups = HashMap<String, (String, String)>;
+
+/// [`crate::index::indexed_file_groups`] without the keys that the file group named for them holds
+/// twice, going by `stored_twice` of [`keys_stored_twice`]: a merge-on-read delete leaves one of
+/// their rows there, so their entries stay.
+async fn indexed_file_groups_to_empty(
+    table: &Table,
+    record_keys: &[&str],
+    stored_twice: &HashSet<(String, String, String)>,
+) -> Result<Option<IndexedFileGroups>> {
+    let mut indexed = crate::index::indexed_file_groups(table, record_keys).await?;
+    if let Some(indexed) = &mut indexed {
+        for (key, partition_path, file_id) in stored_twice {
+            if names_file_group(indexed, key, partition_path, file_id) {
+                indexed.remove(key);
+            }
+        }
+    }
+    Ok(indexed)
+}
+
+/// Whether `indexed` names the file group `file_id` of `partition_path` for `record_key`.
+fn names_file_group(
+    indexed: &IndexedFileGroups,
+    record_key: &str,
+    partition_path: &str,
+    file_id: &str,
+) -> bool {
+    indexed
+        .get(record_key)
+        .is_some_and(|(partition, file)| partition == partition_path && file == file_id)
+}
+
 pub async fn delete_filter(table: &mut Table, filter: Filter) -> Result<WriteResult> {
     table.reload_timeline_for_write().await?;
     // Key equality / IN on the record key (or meta record key) → RLI/SimpleIndex path.
@@ -672,7 +706,8 @@ pub async fn delete_filter(table: &mut Table, filter: Filter) -> Result<WriteRes
         if matched_rows.is_empty() {
             return Ok(WriteResult::default());
         }
-        return mor_delete_rows(table, &matched_rows).await;
+        let stored_twice = keys_stored_twice(&record_keys, &partitions, &row_file_ids);
+        return mor_delete_rows(table, &matched_rows, &stored_twice).await;
     }
 
     // COW scan path — any column; no configured record key required. Each
@@ -707,6 +742,7 @@ pub async fn delete_filter(table: &mut Table, filter: Filter) -> Result<WriteRes
         MergeCommitOptions {
             matched_slot: MatchedSlot::Deletes,
             abort_on_noop: true,
+            indexed_copies: IndexedCopies::Lookup,
             ..Default::default()
         },
     )
@@ -790,6 +826,7 @@ pub async fn update_filter(
         MergeCommitOptions {
             matched_slot: MatchedSlot::Updates,
             abort_on_noop: true,
+            indexed_copies: IndexedCopies::Lookup,
             ..Default::default()
         },
     )
@@ -847,6 +884,21 @@ pub async fn delete_keys(table: &mut Table, delete_keys: &[HoodieKey]) -> Result
         }
     };
     let copies = planned_while_fencing(table, lookup, fencing).await?;
+    let indexed_copies = match index {
+        // A requested key may also have a copy that the index does not name, in a file group
+        // rewritten for another key.
+        crate::index::TableIndex::Record(_) => IndexedCopies::Located(
+            copies
+                .iter()
+                .flat_map(|(key, locations)| locations.iter().map(move |location| (key, location)))
+                .map(|(key, location)| {
+                    let group = (location.partition_path.clone(), location.file_id.clone());
+                    (key.record_key.clone(), group)
+                })
+                .collect(),
+        ),
+        crate::index::TableIndex::Simple(_) => IndexedCopies::Removed,
+    };
     let affected_file_ids = copies
         .values()
         .flatten()
@@ -898,6 +950,7 @@ pub async fn delete_keys(table: &mut Table, delete_keys: &[HoodieKey]) -> Result
         MergeCommitOptions {
             matched_slot: MatchedSlot::Deletes,
             abort_on_noop: true,
+            indexed_copies,
             ..Default::default()
         },
     )
