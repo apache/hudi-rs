@@ -21,8 +21,8 @@
 //!
 //! Runs inside a data write's completion critical section once the metadata
 //! table holds `hoodie.metadata.compact.max.delta.commits` delta commits since
-//! its latest compaction. Every file slice with log files gets a new base
-//! HFile. A base record no log block touches is copied as its key and value
+//! its latest compaction. Every file slice with log files that completed before
+//! the compaction's instant gets a new base HFile. A base record no log block touches is copied as its key and value
 //! bytes, never decoded; a touched record is merged with Java's
 //! `HoodieMetadataPayload` semantics, which for `record_index` is the newer
 //! record's bytes as they are.
@@ -1871,6 +1871,26 @@ mod tests {
             let named = merged_archived_commits(&slices, &archived);
             assert_eq!(named.contains_key("files"), committed, "{named:?}");
             assert!(named.values().flatten().all(|commit| *commit == upserted));
+
+            // Without the history, what completed is not known, so nothing is
+            // compacted and nothing is written.
+            let manifest = std::fs::read_dir(path.join(MDT_TIMELINE).join("history"))
+                .unwrap()
+                .map(|file| file.unwrap().path())
+                .filter(|file| file.to_string_lossy().contains("manifest_"))
+                .max()
+                .unwrap();
+            let readable = std::fs::read(&manifest).unwrap();
+            std::fs::write(&manifest, b"{").unwrap();
+            let timeline = metadata_timeline_files(path);
+            let mut handle = Table::new_with_options(uri, [(MAX_DELTA_COMMITS, "1")])
+                .await
+                .unwrap();
+            compact_metadata_table_if_needed(&mut handle, DEFAULT_METADATA_HFILE_CODEC)
+                .await
+                .unwrap_err();
+            assert_eq!(metadata_timeline_files(path), timeline);
+            std::fs::write(&manifest, readable).unwrap();
 
             let instant = compact().await;
             assert_eq!(data_rows(path).await, expected, "committed: {committed}");

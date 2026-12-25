@@ -2326,7 +2326,7 @@ fn latest_slices_of(
             // the compaction sorts above that commit's instant without holding
             // its changes. One that `committed` has no completion time for is
             // archived or not committed. A compaction looks archived ones up
-            // first; a reader skips the blocks of either.
+            // first; a reader fences the blocks by their instants.
             log.completion_time = Some(
                 committed
                     .completion_time(&log.delta_commit_time)
