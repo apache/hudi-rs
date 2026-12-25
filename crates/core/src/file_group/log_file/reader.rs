@@ -28,10 +28,15 @@ use crate::file_group::log_file::log_block::{
     LogBlockContentLocation,
 };
 use crate::file_group::log_file::log_format::{LogFormatVersion, MAGIC};
+use crate::file_group::log_file::summary::{
+    LogBlockSummary, check_command_block_is_empty, count_records,
+};
 use crate::storage::reader::LogBlockFetcher;
 use crate::storage::reader::StorageReader;
 use crate::storage::{RowFilterBuilder, Storage};
 use crate::timeline::selector::InstantRange;
+use arrow_array::{RecordBatch, UInt64Array};
+use arrow_select::take::take_record_batch;
 use std::collections::HashMap;
 use std::io::{self, Cursor};
 use std::sync::Arc;
@@ -75,6 +80,13 @@ impl ResidentBudget {
     }
 }
 
+fn content_length_disagrees(magic_pos: u64, content_length: u64, block_length: u64) -> CoreError {
+    CoreError::LogFormatError(format!(
+        "Block at offset {magic_pos} has a content length of {content_length} bytes that \
+         disagrees with its block length of {block_length}"
+    ))
+}
+
 pub struct LogFileReader {
     hudi_configs: Arc<HudiConfigs>,
     reader: StorageReader,
@@ -100,6 +112,17 @@ impl std::fmt::Debug for LogFileReader {
             .field("row_filter", &self.row_filter.is_some())
             .field("reader_schema_json", &self.reader_schema_json.is_some())
             .finish_non_exhaustive()
+    }
+}
+
+/// Say where in the log files `error` happened. An I/O error keeps its variant
+/// and kind, so that a caller can still tell a read it may retry.
+pub(crate) fn error_at(place: &str, error: CoreError) -> CoreError {
+    match error {
+        CoreError::ReadLogFileError(e) => {
+            CoreError::ReadLogFileError(io::Error::new(e.kind(), format!("{place}: {e}")))
+        }
+        e => CoreError::LogBlockError(format!("{place}: {e}")),
     }
 }
 
@@ -192,6 +215,98 @@ impl LogFileReader {
             blocks.push(block);
         }
         Ok(blocks)
+    }
+
+    /// Describe every block in the file, corrupt and command blocks included.
+    ///
+    /// Blocks come in file order and none is dropped for its instant: whether the
+    /// commit that wrote a block completed is for the caller to decide. Open the
+    /// reader with [`Self::new_streaming`], so that the data of a block past the
+    /// fetch window is skipped instead of read.
+    pub(crate) async fn read_block_summaries(&mut self) -> Result<Vec<LogBlockSummary>> {
+        let fetcher = self.reader.block_fetcher();
+        let mut summaries = Vec::new();
+        loop {
+            let Some((offset, block)) = self.read_next_block_to_inspect(&fetcher).await? else {
+                return Ok(summaries);
+            };
+            let record_count = count_records(&block)
+                .await
+                .map_err(|e| error_at(&format!("block at offset {offset}"), e))?;
+            summaries.push(LogBlockSummary {
+                block_type: block.block_type,
+                offset,
+                size: self.reader.position() - offset,
+                record_count,
+                header: block.header,
+                footer: block.footer,
+            });
+        }
+    }
+
+    /// Decode the records of every data block in the file, at most `limit` rows.
+    ///
+    /// As with [`Self::read_block_summaries`], no block is dropped for its
+    /// instant. Each batch has the schema its block was written with. Blocks past
+    /// the limit are not read.
+    pub(crate) async fn read_data_batches(&mut self, limit: usize) -> Result<Vec<RecordBatch>> {
+        let decoder = Decoder::new(self.hudi_configs.clone()).with_hfile_as_records(true);
+        let fetcher = self.reader.block_fetcher();
+        let mut batches = Vec::new();
+        let mut remaining = limit;
+        while remaining > 0 {
+            let Some((offset, mut block)) = self.read_next_block_to_inspect(&fetcher).await? else {
+                break;
+            };
+            if block.block_type == BlockType::Command {
+                check_command_block_is_empty(&block)
+                    .map_err(|e| error_at(&format!("block at offset {offset}"), e))?;
+            }
+            if !block.is_data_block() {
+                continue;
+            }
+            block
+                .load_content(&decoder)
+                .await
+                .map_err(|e| error_at(&format!("block at offset {offset}"), e))?;
+            let Some(records) = block.content.into_records() else {
+                continue;
+            };
+            for batch in records.data_batches {
+                if remaining == 0 {
+                    break;
+                }
+                if batch.num_rows() > remaining {
+                    // Copied, not sliced: a slice would keep the whole batch in
+                    // memory for the few rows it shows.
+                    let rows = UInt64Array::from_iter_values(0..remaining as u64);
+                    batches.push(take_record_batch(&batch, &rows)?);
+                    return Ok(batches);
+                }
+                remaining -= batch.num_rows();
+                if batch.num_rows() > 0 {
+                    batches.push(batch);
+                }
+            }
+        }
+        Ok(batches)
+    }
+
+    /// The next block, read headers-only, and the offset it starts at. An error
+    /// names that offset.
+    async fn read_next_block_to_inspect(
+        &mut self,
+        fetcher: &LogBlockFetcher,
+    ) -> Result<Option<(u64, LogBlock)>> {
+        let offset = self.reader.position();
+        // Each block is dropped before the next is read, so the content kept
+        // from the walk is never more than one fetch window.
+        let budget = ResidentBudget::new(u64::MAX);
+        let block = self
+            .read_next_block_metadata_only(fetcher, &budget)
+            .await
+            .map_err(|e| error_at(&format!("block at offset {offset}"), e))?;
+        Ok(block.map(|block| (offset, block)))
     }
 
     pub async fn read_all_blocks(&mut self, instant_range: &InstantRange) -> Result<Vec<LogBlock>> {
@@ -544,6 +659,7 @@ impl LogFileReader {
         if self.is_block_corrupted(magic_pos, block_length).await? {
             return Ok(Some(self.create_corrupted_block(magic_pos).await?));
         }
+        let block_end = Self::block_end(magic_pos, block_length)?;
 
         let format_version = self.read_log_format_version().await?;
         let block_type = self.read_block_type(&format_version).await?;
@@ -590,6 +706,17 @@ impl LogFileReader {
         let after_content = content_position
             .checked_add(content_length)
             .ok_or_else(|| CoreError::LogFormatError("Content length overflow".to_string()))?;
+        // The content length is not checked by `is_block_corrupted`, and one that
+        // runs past the block would read the next block as this one's content.
+        // The block's span is sound, so it is not skipped as corrupt: that would
+        // drop its records, or bring back the rows a delete block removes.
+        if after_content > block_end {
+            return Err(content_length_disagrees(
+                magic_pos,
+                payload_length,
+                block_length,
+            ));
+        }
         let resident_content = if self.reader.has_resident(content_position, after_content)
             && resident_budget.try_reserve(content_length)
         {
@@ -623,10 +750,29 @@ impl LogFileReader {
             None
         };
         self.reader.seek_to(after_content);
+        // The block's span lies within the file, so running out of file here means
+        // the footer was read from past the block.
+        let past_the_block = |e: CoreError| match e {
+            CoreError::ReadLogFileError(io) if io.kind() == io::ErrorKind::UnexpectedEof => {
+                content_length_disagrees(magic_pos, payload_length, block_length)
+            }
+            e => e,
+        };
         let footer = self
             .read_block_metadata(BlockMetadataType::Footer, &format_version)
-            .await?;
-        let _ = self.read_total_block_length(&format_version).await?;
+            .await
+            .map_err(past_the_block)?;
+        let _ = self
+            .read_total_block_length(&format_version)
+            .await
+            .map_err(past_the_block)?;
+        if self.reader.position() != block_end {
+            return Err(content_length_disagrees(
+                magic_pos,
+                payload_length,
+                block_length,
+            ));
+        }
 
         let mut block = LogBlock::new(
             format_version,
@@ -1101,6 +1247,18 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn test_error_at_keeps_the_kind_of_an_io_error() {
+        let timed_out = io::Error::new(io::ErrorKind::TimedOut, "slow");
+        match error_at("a.log", CoreError::ReadLogFileError(timed_out)) {
+            CoreError::ReadLogFileError(e) => {
+                assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+                assert_eq!(e.to_string(), "a.log: slow");
+            }
+            e => panic!("unexpected error: {e:?}"),
+        }
+    }
+
     /// A file that ends inside a block's length, as one whose writer failed
     /// right after the magic does, keeps the blocks before it.
     #[tokio::test]
@@ -1130,6 +1288,110 @@ mod tests {
                 .await?;
             let types: Vec<_> = headers_only.iter().map(|b| b.block_type.clone()).collect();
             assert_eq!(types, expected, "{bytes_after_magic} bytes after the magic");
+        }
+        Ok(())
+    }
+
+    /// A content length that disagrees with the block's own length fails the
+    /// headers-only walk, rather than reading the next block as this one's
+    /// content or skipping the block and its records.
+    #[tokio::test]
+    async fn test_content_length_that_disagrees_with_the_block_is_an_error() -> Result<()> {
+        let (avro_dir, avro_name) = get_valid_log_avro_data();
+        let (rollback_dir, rollback_name) = get_valid_log_rollback();
+        let avro = std::fs::read(PathBuf::from(&avro_dir).join(&avro_name)).unwrap();
+        let rollback = std::fs::read(PathBuf::from(&rollback_dir).join(&rollback_name)).unwrap();
+        let content_length = 240u64.to_be_bytes();
+        let at: Vec<usize> = avro
+            .windows(8)
+            .enumerate()
+            .filter(|(_, window)| *window == content_length)
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(at.len(), 1, "the fixture's content length is found once");
+        let tmp = tempfile::tempdir().unwrap();
+        let walk = |bytes: Vec<u8>| {
+            std::fs::write(tmp.path().join(&avro_name), &bytes).unwrap();
+            async {
+                create_log_file_reader(tmp.path().to_str().unwrap(), &avro_name)
+                    .await?
+                    .read_all_blocks_metadata_only_unbounded()
+                    .await
+            }
+        };
+
+        // The damaged block is followed by another one, and then on its own.
+        for (place, tail) in [("first", rollback), ("last", Vec::new())] {
+            let intact = [avro.clone(), tail].concat();
+            let blocks = walk(intact.clone()).await?;
+            assert_eq!(blocks[0].block_type, BlockType::AvroData, "{place}");
+            // Shorter lengths point the footer inside the content; longer ones
+            // into the footer or past the block.
+            for length in [0u64, 239, 241, 245, 252, 345] {
+                let mut damaged = intact.clone();
+                damaged[at[0]..at[0] + 8].copy_from_slice(&length.to_be_bytes());
+                let err = walk(damaged).await.unwrap_err();
+                // Where the bytes the footer is read from cannot be a footer, the
+                // read fails on them first.
+                let named = place == "last" && length != 0 || [241, 245, 345].contains(&length);
+                if named {
+                    assert!(
+                        err.to_string().contains(&format!(
+                            "has a content length of {length} bytes that disagrees"
+                        )),
+                        "{place} block, content length {length}: {err}"
+                    );
+                } else {
+                    assert!(
+                        matches!(err, CoreError::LogFormatError(_) | CoreError::Utf8Error(_)),
+                        "{place} block, content length {length}: {err:?}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A delete block whose content length runs through the data block after it
+    /// fails both reads, naming the block's offset, rather than leaving the delete
+    /// out or reading the data block as its content.
+    #[tokio::test]
+    async fn test_a_block_whose_content_runs_past_it_fails_the_read() -> Result<()> {
+        let (delete_dir, delete_name) = get_valid_log_delete();
+        let (avro_dir, avro_name) = get_valid_log_avro_data();
+        let delete = std::fs::read(PathBuf::from(&delete_dir).join(&delete_name)).unwrap();
+        let avro = std::fs::read(PathBuf::from(&avro_dir).join(&avro_name)).unwrap();
+
+        // The delete block's content length sits right after its header.
+        let mut reader = create_log_file_reader(&delete_dir, &delete_name).await?;
+        let block = reader
+            .read_all_blocks_metadata_only_unbounded()
+            .await?
+            .remove(0);
+        let at = block.deferred_content.unwrap().location.content_position as usize;
+        let mut damaged = [delete, avro].concat();
+        let length = u64::from_be_bytes(damaged[at..at + 8].try_into().unwrap());
+        damaged[at..at + 8].copy_from_slice(&(length + 100).to_be_bytes());
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        std::fs::write(tmp.path().join(&avro_name), damaged).unwrap();
+
+        let records = create_log_file_reader(dir, &avro_name)
+            .await?
+            .read_data_batches(usize::MAX)
+            .await
+            .unwrap_err();
+        let blocks = create_log_file_reader(dir, &avro_name)
+            .await?
+            .read_block_summaries()
+            .await
+            .unwrap_err();
+        for err in [records, blocks] {
+            assert!(
+                err.to_string()
+                    .starts_with("block at offset 0: Block at offset 0 has a content length"),
+                "{err}"
+            );
         }
         Ok(())
     }

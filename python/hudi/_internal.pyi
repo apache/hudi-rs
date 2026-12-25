@@ -406,12 +406,94 @@ class HudiFileGroupReader:
         """
         ...
 
+    def read_log_blocks(self, log_file_path: str) -> List["HudiLogBlock"]:
+        """
+        Describe the blocks of one log file, without decoding its data records.
+
+        Every block is returned, in file order, including corrupt blocks, rollback
+        blocks, and blocks written by a commit that did not complete.
+
+        Parameters:
+            log_file_path (str): The path of the log file, relative to the table's base
+                path, such as one of :meth:`HudiFileSlice.log_files_relative_paths`.
+
+        Returns:
+            List[HudiLogBlock]: The blocks of the file.
+
+        Raises:
+            HudiCoreError: If the file cannot be read, or a block that is not corrupt cannot
+                be parsed.
+        """
+        ...
+
+    def read_log_records(
+        self, log_file_paths: List[str], limit: Optional[int] = None
+    ) -> List["pyarrow.RecordBatch"]:
+        """
+        Read the records stored in the given log files, without merging them.
+
+        This shows what the files hold, not what a query returns: a key that was written
+        twice appears twice, and records are returned even if they were later deleted or
+        rolled back, or their commit did not complete. Delete, rollback and corrupt blocks
+        hold no records and are passed over; :meth:`read_log_blocks` lists them.
+
+        Parameters:
+            log_file_paths (List[str]): The paths of the log files, relative to the table's
+                base path. They are read in the given order.
+            limit (Optional[int]): The most records to return. ``None`` returns all of them,
+                held in memory, so set a limit for large files.
+
+        Returns:
+            List[pyarrow.RecordBatch]: The records in file order. Each batch has the columns
+                its block was written with. Batches can differ in schema, for example when
+                the table's schema changed between writes, or for partial updates, which
+                hold only the updated columns.
+
+        Raises:
+            HudiCoreError: If a file cannot be read, or a block that is not corrupt cannot
+                be parsed.
+        """
+        ...
+
     @property
     def is_metadata_table(self) -> bool:
         """
         Whether this reader targets a metadata table (base path ends with ``.hoodie/metadata``).
         """
         ...
+
+@dataclass(init=False)
+class HudiLogBlock:
+    """
+    One block of a log file, as returned by :meth:`HudiFileGroupReader.read_log_blocks`.
+
+    Attributes:
+        block_type (str): The kind of block: ``AVRO_DATA_BLOCK``, ``PARQUET_DATA_BLOCK``,
+            ``HFILE_DATA_BLOCK``, ``CDC_DATA_BLOCK``, ``DELETE_BLOCK``, ``COMMAND_BLOCK`` (a
+            rollback), or ``CORRUPT_BLOCK``.
+        instant_time (Optional[str]): The instant that wrote the block. ``None`` when the header
+            does not record one, as for a corrupt block.
+        target_instant_time (Optional[str]): The instant a rollback block rolls back.
+        record_count (Optional[int]): The records a block declares: rows of a data block,
+            deleted keys of a delete block, and 0 for a command block. Data blocks are
+            not decoded to count them; a delete block is. ``None`` for a corrupt block, and for a block whose content
+            is in a version that cannot be counted, such as the delete blocks of Hudi 0.13 and
+            earlier.
+        header (Dict[str, str]): The block's header, keyed by the names Hudi's Java
+            ``HeaderMetadataType`` uses, such as ``INSTANT_TIME`` and ``SCHEMA``.
+        footer (Dict[str, str]): The block's footer.
+        offset (int): Byte offset in the log file where the block starts.
+        size (int): Bytes from the start of the block to the next one or the end of the file.
+    """
+
+    block_type: str
+    instant_time: Optional[str]
+    target_instant_time: Optional[str]
+    record_count: Optional[int]
+    header: Dict[str, str]
+    footer: Dict[str, str]
+    offset: int
+    size: int
 
 @dataclass(init=False)
 class HudiFileSlice:
