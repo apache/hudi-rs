@@ -835,24 +835,37 @@ pub(crate) async fn rollback_orphan_mdt_writes(storage: &Storage, failed_ts: &st
         )) => Vec::new(),
         Err(error) => return Err(error.into()),
     };
-    for partition in partitions {
-        if partition == ".hoodie" {
-            continue;
-        }
-        let dir = format!("{METADATA_BASE}/{partition}");
-        let files = match storage.list_files(Some(&dir)).await {
-            Ok(files) => files,
-            Err(crate::storage::error::StorageError::ObjectStoreError(
-                object_store::Error::NotFound { .. },
-            )) => continue,
-            Err(error) => return Err(error.into()),
-        };
-        for file in files {
-            // MDT log files embed the data instant: `.{fileId}_{ts}.log.N_...`.
-            if file.name.contains(&format!("_{failed_ts}.log.")) {
-                storage.delete_file(&format!("{dir}/{}", file.name)).await?;
+    // Only the listings are independent. Keep just the matching paths and
+    // finish deleting their logs before removing the MDT instant files.
+    let log_pattern = format!("_{failed_ts}.log.");
+    let listings = partitions
+        .into_iter()
+        .filter(|partition| partition != ".hoodie")
+        .map(|partition| {
+            let log_pattern = &log_pattern;
+            async move {
+                let dir = format!("{METADATA_BASE}/{partition}");
+                let files = match storage.list_files(Some(&dir)).await {
+                    Ok(files) => files,
+                    Err(crate::storage::error::StorageError::ObjectStoreError(
+                        object_store::Error::NotFound { .. },
+                    )) => return Ok(Vec::new()),
+                    Err(error) => return Err(error),
+                };
+                // MDT log files embed the data instant: `.{fileId}_{ts}.log.N_...`.
+                Ok(files
+                    .into_iter()
+                    .filter(|file| file.name.contains(log_pattern))
+                    .map(|file| format!("{dir}/{}", file.name))
+                    .collect::<Vec<_>>())
             }
-        }
+        });
+    for path in futures::future::try_join_all(listings)
+        .await?
+        .into_iter()
+        .flatten()
+    {
+        storage.delete_file(&path).await?;
     }
     for name in mdt_instant_files {
         storage
