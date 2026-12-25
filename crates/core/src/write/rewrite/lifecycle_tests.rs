@@ -2685,11 +2685,16 @@ async fn dropped_compaction_whose_commit_put_lands_later() {
     let storage = table.file_system_view.storage.clone();
     let received = Arc::new(tokio::sync::Notify::new());
     let notify = received.clone();
+    let delayed_commit = Arc::new(std::sync::Mutex::new(None::<String>));
+    let delayed_commit_slot = delayed_commit.clone();
     let late = std::time::Duration::from_secs(3);
     let store = LateLandingPutStore::new(storage.object_store.clone(), late, move |path| {
         let path = path.as_ref();
         let commit = path.ends_with(".commit") && !path.contains("/metadata/");
         if commit {
+            if let Some(name) = path.rsplit('/').next() {
+                *delayed_commit_slot.lock().unwrap() = Some(name.to_string());
+            }
             notify.notify_one();
         }
         commit
@@ -2709,6 +2714,11 @@ async fn dropped_compaction_whose_commit_put_lands_later() {
     let _ = table.compact().await.unwrap();
     tokio::time::sleep(late * 2).await;
 
+    let delayed = delayed_commit
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("delayed compaction commit was not sent");
     let timeline: Vec<_> = std::fs::read_dir(dir.path().join(".hoodie/timeline"))
         .unwrap()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
@@ -2723,6 +2733,10 @@ async fn dropped_compaction_whose_commit_put_lands_later() {
         .filter(|name| name.ends_with(".rollback"))
         .collect();
     assert!(
+        commits.iter().any(|name| name.as_str() == delayed),
+        "delayed compaction commit {delayed} missing; timeline={timeline:?}"
+    );
+    assert!(
         rollbacks.is_empty(),
         "compaction that completed should not also be rolled back; timeline={timeline:?}"
     );
@@ -2735,4 +2749,5 @@ async fn dropped_compaction_whose_commit_put_lands_later() {
         );
     }
     assert_eq!(rows(&table).await, 1);
+    assert_eq!(value_of(&table, "a").await, 20);
 }

@@ -1493,74 +1493,82 @@ pub(crate) async fn complete_updated_write(
     let written_paths_owned = written_paths.to_vec();
     let commit_bytes_for_put = commit_bytes.clone();
     let completion_task = tokio::spawn(async move {
-        let metadata_commit = if fences_metadata_commit || fenced_with_instant {
-            metadata::complete_metadata_commit(
-                task_storage.as_ref(),
+        let result = async {
+            let metadata_commit = if fences_metadata_commit || fenced_with_instant {
+                metadata::complete_metadata_commit(
+                    task_storage.as_ref(),
+                    &instant_owned,
+                    mdt_stats,
+                    &timezone,
+                )
+                .await
+            } else if task_table.is_metadata_table_enabled() {
+                metadata::write_metadata_commit(
+                    task_storage.as_ref(),
+                    &instant_owned,
+                    mdt_stats,
+                    &timezone,
+                )
+                .await
+            } else {
+                Ok(())
+            };
+            if let Err(error) = metadata_commit {
+                for path in &written_paths_owned {
+                    let _ = task_storage.delete_file(path).await;
+                }
+                return Err(error);
+            }
+            let completion = if append::is_layout_two(&task_table) {
+                Some(append::generate_instant_time(&timezone).await)
+            } else {
+                None
+            };
+            transaction::ensure_not_rolled_back(
+                &task_table,
                 &instant_owned,
-                mdt_stats,
-                &timezone,
+                &action,
+                &written_paths_owned,
             )
-            .await
-        } else if task_table.is_metadata_table_enabled() {
-            metadata::write_metadata_commit(
-                task_storage.as_ref(),
-                &instant_owned,
-                mdt_stats,
-                &timezone,
-            )
-            .await
-        } else {
-            Ok(())
-        };
-        if let Err(error) = metadata_commit {
-            if !is_staged {
-                task_table.heartbeats.stop(&instant_owned).await;
-            }
-            for path in &written_paths_owned {
-                let _ = task_storage.delete_file(path).await;
-            }
-            return Err(error);
+            .await?;
+            let completed =
+                Instant::new_completed(instant_owned.clone(), action, completion.clone())?;
+            let commit_relative_path = completed.relative_path_with_base(&timeline_dir)?;
+            // Counted before the put, which can land and still report a failure, and
+            // again after it, so a write that read the count while the put was under
+            // way, and may have listed without this commit, finds it moved on.
+            let completed_before =
+                completed_writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let put = task_storage
+                .put_file_if_absent(&commit_relative_path, commit_bytes_for_put)
+                .await;
+            completed_writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            put?;
+            Ok((completed, completed_before))
         }
-        let completion = if append::is_layout_two(&task_table) {
-            Some(append::generate_instant_time(&timezone).await)
-        } else {
-            None
-        };
-        transaction::ensure_not_rolled_back(
-            &task_table,
-            &instant_owned,
-            &action,
-            &written_paths_owned,
-        )
-        .await?;
-        let completed = Instant::new_completed(instant_owned.clone(), action, completion.clone())?;
-        let commit_relative_path = completed.relative_path_with_base(&timeline_dir)?;
-        // Counted before the put, which can land and still report a failure, and
-        // again after it, so a write that read the count while the put was under
-        // way, and may have listed without this commit, finds it moved on.
-        let completed_before = completed_writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let put = task_storage
-            .put_file_if_absent(&commit_relative_path, commit_bytes_for_put)
-            .await;
-        completed_writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        if let Err(error) = put {
-            // A staged commit stays open for recommit when its put fails, so
-            // keep its heartbeat running even if the caller stopped waiting.
-            if !is_staged {
-                task_table.heartbeats.stop(&instant_owned).await;
+        .await;
+        match result {
+            Ok((completed, completed_before)) => {
+                let heartbeats = task_table.heartbeats.clone();
+                let stop_heartbeat = tokio::spawn(async move {
+                    heartbeats.stop(&instant_owned).await;
+                });
+                Ok((
+                    completed,
+                    completed_before,
+                    critical_section,
+                    stop_heartbeat,
+                ))
             }
-            return Err(error.into());
+            Err(error) => {
+                // A staged commit stays open for recommit when a step fails,
+                // so keep its heartbeat running even if the caller stopped waiting.
+                if !is_staged {
+                    task_table.heartbeats.stop(&instant_owned).await;
+                }
+                Err(error)
+            }
         }
-        let heartbeats = task_table.heartbeats.clone();
-        let stop_heartbeat = tokio::spawn(async move {
-            heartbeats.stop(&instant_owned).await;
-        });
-        Ok((
-            completed,
-            completed_before,
-            critical_section,
-            stop_heartbeat,
-        ))
     });
     let (completed, completed_before, critical_section, stop_heartbeat) =
         completion_task
