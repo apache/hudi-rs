@@ -116,11 +116,14 @@ pub(super) async fn stored_copy_groups(
 
 /// The (partition path, file id) of the file group that the record index names for each of
 /// `record_keys`, or `None` for a table that has no populated record index.
+///
+/// # Errors
+/// Fails when the record index cannot be listed or read, rather than report a table without one.
 pub(crate) async fn indexed_file_groups(
     table: &Table,
     record_keys: &[&str],
 ) -> Result<Option<HashMap<String, (String, String)>>> {
-    if !record_index_has_file_groups(table).await {
+    if !record_index_has_file_groups(table).await? {
         return Ok(None);
     }
     if record_keys.is_empty() {
@@ -630,17 +633,19 @@ pub fn is_record_index_enabled(table: &Table) -> bool {
 /// duplicates". A partition that advertises the index but has no file groups
 /// would answer every lookup with "not found", turning updates into duplicate
 /// inserts and deletes into no-ops.
-pub(crate) async fn record_index_has_file_groups(table: &Table) -> bool {
+///
+/// # Errors
+/// Fails when the partition cannot be listed.
+pub(crate) async fn record_index_has_file_groups(table: &Table) -> Result<bool> {
     if !is_record_index_enabled(table) {
-        return false;
+        return Ok(false);
     }
-    mdt_partition_latest_slices_for_write(
+    let (slices, _) = mdt_partition_latest_slices_for_write(
         table,
         MetadataPartitionType::RecordIndex.partition_name(),
     )
-    .await
-    .map(|(slices, _)| !slices.is_empty())
-    .unwrap_or(false)
+    .await?;
+    Ok(!slices.is_empty())
 }
 
 #[cfg(test)]
@@ -692,6 +697,44 @@ mod tests {
 
     /// A missing shard also shrinks the modulus, so the keys it misroutes are
     /// mostly ones that live in intact shards, not ones in the missing shard.
+    /// A failed listing of the record index is an error. `None` is only for a table without a
+    /// populated record index.
+    #[tokio::test]
+    async fn test_indexed_file_groups_errors_when_the_listing_fails() {
+        use crate::storage::fault::ListFails;
+        use arrow_array::{ArrayRef, RecordBatch, StringArray};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut table = Table::create(dir.path().to_str().unwrap())
+            .with_table_name("t")
+            .with_record_key_fields(["id"])
+            .with_record_index_enabled(true)
+            .create()
+            .await
+            .unwrap();
+        let ids = Arc::new(StringArray::from(vec!["a"])) as ArrayRef;
+        let batch = RecordBatch::try_from_iter([("id", ids)]).unwrap();
+        table.append([batch]).await.unwrap();
+        let indexed = indexed_file_groups(&table, &["a"]).await.unwrap();
+        assert!(indexed.unwrap().contains_key("a"));
+
+        let storage = table.file_system_view.storage.clone();
+        table.file_system_view.storage = Storage::new_with_object_store(
+            storage.base_url.as_ref().clone(),
+            Arc::new(ListFails(storage.object_store.clone(), |path| {
+                path.ends_with(".hoodie/metadata/record_index")
+            })),
+            storage.hudi_configs.clone(),
+        );
+        let error = indexed_file_groups(&table, &["a"]).await.unwrap_err();
+        assert!(error.to_string().contains("list failed"), "{error}");
+
+        table.file_system_view.storage = storage;
+        std::fs::remove_dir_all(dir.path().join(".hoodie/metadata/record_index")).unwrap();
+        let indexed = indexed_file_groups(&table, &["a"]).await.unwrap();
+        assert!(indexed.is_none());
+    }
+
     #[tokio::test]
     async fn test_lookup_errors_when_a_shard_is_missing() {
         use arrow_array::{Int64Array, RecordBatch, StringArray};

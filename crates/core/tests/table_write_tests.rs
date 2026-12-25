@@ -5726,9 +5726,13 @@ async fn test_deleting_every_copy_of_a_key_by_update_removes_its_index_entry() {
 
 /// A delete by key and partition path that rewrites a file group for one key also removes the copy
 /// of another requested key there, but not that key's index entry when it names a copy elsewhere.
+/// Merge-on-read rewrites no file group and keeps that copy, as the index names the other one.
 #[tokio::test]
 async fn test_delete_keys_keeps_the_index_entry_of_a_copy_in_another_partition() {
-    for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
+    for (table_type, b_copies) in [
+        (TableTypeValue::CopyOnWrite, vec![2]),
+        (TableTypeValue::MergeOnRead, vec![1, 2]),
+    ] {
         let dir = tempdir().unwrap();
         let mut table = table_with_copies(dir.path(), &table_type, &[("la", 5)]).await;
         for rows in [
@@ -5744,6 +5748,10 @@ async fn test_delete_keys_keeps_the_index_entry_of_a_copy_in_another_partition()
             }))
             .await
             .unwrap();
+        let mut expected = vec![("a".to_string(), 5)];
+        expected.extend(b_copies.iter().map(|value| ("b".to_string(), *value)));
+        let batches = table.read(&ReadOptions::new()).await.unwrap();
+        assert_eq!(rows_by_id(&batches), expected, "{table_type:?}");
         assert_eq!(
             indexed_partitions(&table, &["a", "b", "c"]).await,
             [
