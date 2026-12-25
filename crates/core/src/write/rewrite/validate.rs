@@ -142,7 +142,23 @@ pub(super) async fn validate_write_input(
 
 pub(super) fn ensure_rewrite_supported(table: &Table) -> Result<()> {
     ensure_copy_on_write(table)?;
+    if is_cdc_enabled(table.hudi_configs.raw_options()) {
+        return Err(CoreError::Unsupported(
+            "upsert, update and delete on a COPY_ON_WRITE table with \
+             hoodie.table.cdc.enabled=true are not supported: they do not generate \
+             supplemental CDC logs, so change data capture queries would fail or miss changes"
+                .to_string(),
+        ));
+    }
     ensure_supported_merge_configs(table)
+}
+
+/// Whether readers can query the table's changes, which needs a write that
+/// rewrites base files to log what it changed.
+pub(super) fn is_cdc_enabled(options: &HashMap<String, String>) -> bool {
+    options
+        .get("hoodie.table.cdc.enabled")
+        .is_some_and(|value| value.eq_ignore_ascii_case("true"))
 }
 
 pub(super) fn ensure_mor_merge_supported(table: &Table) -> Result<()> {
