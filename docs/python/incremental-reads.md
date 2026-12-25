@@ -168,7 +168,7 @@ commit made between the two reads comes back once, and nothing older comes back 
 version 8 and later, a commit still running when the handle opened is not in the snapshot and
 usually completes after the checkpoint, so the next window reads it, as long as the commit is still
 in the active timeline then. A commit archived as soon as it completed can also leave the checkpoint
-behind the snapshot, and a later window then fails (see [Limits](#limits) and
+behind the snapshot, and a later window then fails (see [Archived commits](#archived-commits) and
 [#1559](https://github.com/apache/hudi-rs/issues/1559)). On version 6 tables the window bounds
 requested times, so overlap the windows as [Checkpoint a consumer](#checkpoint-a-consumer)
 describes. Take the checkpoint from the handle that took the snapshot, not from a new one. With
@@ -178,33 +178,58 @@ the checkpoint, is skipped.
 
 ## Limits
 
-- Archived commits are not read. The oldest commits are archived once the timeline passes
-  `hoodie.keep.max.commits` (30 by default) and, on a table with a metadata table, a compaction
-  of that table covers them. From then on, a read whose window starts before the active
-  timeline, or has no start, raises `HudiUnsupportedError` naming the instant where the active
-  timeline begins. To read the whole table, take a
-  [snapshot read first](#read-the-whole-table-then-follow-changes). On table version 8 and
-  later, a window that starts at the named instant reads only the active commits, accepting that
-  archived changes are missing. Version 6 tables bound requested times, so there such a window
-  would leave out the commit at that instant, and the error names only the snapshot read. On
-  version 8 and later, a window starting at or after that instant is also refused when an
-  archived commit that wrote rows completed inside it, and the error names that commit; an
-  archived compaction, log compaction, clean or rollback adds no rows and does not count. As in
-  Java, the lookup assumes that no commit runs for more than about a day, so one that ran for longer
-  and completed inside the window may be missed without an error. On a table without a metadata
-  table, a read with no end can also miss a commit that was archived as soon as it completed, until
-  the next commit completes ([#1559](https://github.com/apache/hudi-rs/issues/1559)). On a table
-  archived beyond a savepoint (Java's `hoodie.archive.beyond.savepoint=true`), archived and
-  active commits interleave, and any read, a snapshot read included, can miss, or return earlier
-  versions of, the rows written by an archived commit requested after the savepointed one, without
-  an error, so a snapshot read first does not recover them there
-  ([#1267](https://github.com/apache/hudi-rs/issues/1267)). A
-  window that starts at the completion time of the last archived commit misses nothing but is
-  refused too when that time is before the active timeline, and so, on version 6 tables, is any
-  read reaching before the active timeline once only clean or rollback instants are archived. A consumer that reads after fewer than
-  `hoodie.keep.min.commits` (20) new commits stays inside the active timeline. Reading the archived timeline is tracked in
-  [#429](https://github.com/apache/hudi-rs/issues/429) and
-  [#1258](https://github.com/apache/hudi-rs/issues/1258). See
-  [timeline archival](maintenance.md#timeline-archival).
+- Archived commits are not read; see [Archived commits](#archived-commits).
 - A table written without meta fields (`hoodie.populate.meta.fields=false`) refuses incremental
   reads, since its rows carry no commit time.
+
+### Archived commits
+
+The oldest commits are archived once the timeline passes `hoodie.keep.max.commits` (30 by
+default) and, on a table with a metadata table, a compaction of that table covers them. Archived
+commits are not read ([#429](https://github.com/apache/hudi-rs/issues/429),
+[#1258](https://github.com/apache/hudi-rs/issues/1258)), so a read that could reach them raises
+`HudiUnsupportedError` rather than return fewer changes than its window holds:
+
+- A window that starts before the active timeline, or has no start. The error names the instant
+  where the active timeline begins. To read the whole table, take a
+  [snapshot read first](#read-the-whole-table-then-follow-changes). On table version 8 and later,
+  a window that starts at the named instant reads only the active commits, accepting that
+  archived changes are missing. Version 6 tables bound requested times, so there such a window
+  would leave out the commit at that instant, and the error names only the snapshot read.
+- On table version 8 and later, a window that starts at or after that instant, when an archived
+  commit that wrote rows completed inside it. The error names that commit. An archived
+  compaction, log compaction, clean, rollback, savepoint, restore or indexing does not count, and
+  an empty window is never refused.
+
+Some reads are refused although they miss nothing:
+
+- A window that starts before the active timeline but at or after the last archived commit's
+  completion.
+- On version 6 tables, a window that starts at the earliest active commit leaves that commit out,
+  and one that starts before it is refused, so once commits are archived no incremental read
+  returns it. Any read reaching before the active timeline is also refused once only clean or
+  rollback instants are archived.
+- On version 8 and later, a window that an archived commit completed in which added no rows to
+  this read: a clustering, an empty commit, a compaction whose plan was lost, or a write only to
+  partitions the read prunes or to log files a read-optimized read skips.
+- The read lists `.hoodie/timeline/history` and reads part of it, so it needs list access there,
+  and an unreadable history file in range fails it.
+
+Some archived commits can still be missed without an error:
+
+- As in Java, the lookup assumes that no commit runs for more than about a day, so one that ran
+  for longer and completed inside the window may be missed. So may one in a history file whose
+  in-order name does not cover all its rows, which an upgrade from table version 6 that copied
+  unsorted rows, or a later compaction of such files, can write.
+- On a table without a metadata table, a read with no end can miss a commit that was archived as
+  soon as it completed, until an active commit completes after it
+  ([#1559](https://github.com/apache/hudi-rs/issues/1559)).
+- When the whole active timeline has been archived, nothing marks where it began, and the read is
+  not refused.
+- On a table archived beyond a savepoint (Java's `hoodie.archive.beyond.savepoint=true`), archived
+  and active commits interleave, and any read, a snapshot read included, can miss, or return
+  earlier versions of, the rows written by an archived commit requested after the savepointed
+  one ([#1267](https://github.com/apache/hudi-rs/issues/1267)).
+
+A consumer that reads after fewer than `hoodie.keep.min.commits` (20) new commits stays inside the
+active timeline. See [timeline archival](maintenance.md#timeline-archival).
