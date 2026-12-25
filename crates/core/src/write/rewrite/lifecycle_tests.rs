@@ -2603,4 +2603,63 @@ async fn dropped_write_whose_commit_put_lands_later() {
         rollbacks.is_empty(),
         "commit that completed should not also be rolled back; timeline={timeline:?}"
     );
+    table.reload_timeline_for_write().await.unwrap();
+    assert_eq!(rows(&table).await, 3, "all three rows should be readable");
+}
+
+#[tokio::test]
+async fn failed_commit_put_stops_heartbeat_and_rolls_back() {
+    use crate::storage::fault::{FaultyPutStore, PutFault};
+    let dir = tempfile::tempdir().unwrap();
+    let uri = url::Url::from_directory_path(dir.path()).unwrap();
+    let uri = uri.as_str();
+    let mut table = Table::create(uri)
+        .with_table_name("t")
+        .with_record_key_fields(["id"])
+        .with_partition_fields(["city"])
+        .with_ordering_fields(["ts"])
+        .create()
+        .await
+        .unwrap();
+    table.append([batch(&[("a", "sf", 1, 10)])]).await.unwrap();
+
+    let storage = table.file_system_view.storage.clone();
+    let store = FaultyPutStore::new(storage.object_store.clone(), PutFault::NotLanded, |path| {
+        let path = path.as_ref();
+        path.ends_with(".commit") && !path.contains("/metadata/")
+    });
+    table.file_system_view.storage = crate::storage::Storage::new_with_object_store(
+        storage.base_url.as_ref().clone(),
+        store,
+        storage.hudi_configs.clone(),
+    );
+    assert!(table.append([batch(&[("b", "sf", 2, 20)])]).await.is_err());
+    let heartbeat_dir = dir.path().join(".hoodie/.heartbeat");
+    let remaining_heartbeats: Vec<_> = if heartbeat_dir.exists() {
+        std::fs::read_dir(&heartbeat_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    assert!(
+        remaining_heartbeats.is_empty(),
+        "heartbeat should be removed after failed commit put: {remaining_heartbeats:?}"
+    );
+    drop(table);
+
+    let mut table = Table::new(uri).await.unwrap();
+    table.append([batch(&[("c", "sf", 3, 30)])]).await.unwrap();
+    let timeline: Vec<_> = std::fs::read_dir(dir.path().join(".hoodie/timeline"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.ends_with(".commit") || name.ends_with(".rollback"))
+        .collect();
+    let commits = timeline.iter().filter(|n| n.ends_with(".commit")).count();
+    let rollbacks = timeline.iter().filter(|n| n.ends_with(".rollback")).count();
+    assert_eq!(commits, 2, "timeline={timeline:?}");
+    assert_eq!(rollbacks, 1, "timeline={timeline:?}");
+    assert_eq!(data_files(dir.path()).len(), 2);
+    assert_eq!(rows(&table).await, 2);
 }
