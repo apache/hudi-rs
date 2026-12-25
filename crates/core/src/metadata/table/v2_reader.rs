@@ -30,20 +30,23 @@
 
 use std::collections::HashMap;
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use arrow_array::cast::AsArray;
 use arrow_array::{Array, RecordBatch};
+use arrow_schema::SchemaRef;
 
 use crate::Result;
 use crate::config::HudiConfigs;
 use crate::error::CoreError;
 use crate::file_group::base_file::reader::KeyPredicate;
 use crate::file_group::file_slice::FileSlice;
+use crate::file_group::log_file::avro::{AvroBlockDecoder, RegisteredWriterSchema};
 use crate::file_group::reader_v2::engine::HoodieFileGroupReader;
 use crate::file_group::reader_v2::input_split::InputSplit;
 use crate::file_group::reader_v2::reader_parameters::ReaderParameters;
 use crate::file_group::reader_v2::resolver::resolve_reader_context;
+use crate::metadata::table::encode::hoodie_metadata_schema_json;
 use crate::metadata::table::records::{
     FilesPartitionRecord, HoodieMetadataFileInfo, MetadataRecordType,
 };
@@ -183,7 +186,7 @@ impl MetadataTableV2Reader {
             )
             .with_base_file_size(base_file_size),
             ReaderParameters::default(),
-            None,
+            Some(metadata_record_schema()?),
             None,
         )?;
 
@@ -341,6 +344,27 @@ impl MetadataTableV2Reader {
         }
         Ok(files)
     }
+}
+
+/// The metadata record schema this crate writes, as the Arrow schema a base
+/// file written with it decodes to.
+///
+/// Every slice is read at this schema, so a base file another release wrote
+/// (Hudi 1.0.x's schema has no `valueType`) is evolved to it before it merges
+/// with the log blocks this crate appends, as Java resolves each file to the
+/// reader's `HoodieMetadataRecord` schema.
+fn metadata_record_schema() -> Result<SchemaRef> {
+    static SCHEMA: OnceLock<std::result::Result<SchemaRef, String>> = OnceLock::new();
+    SCHEMA
+        .get_or_init(|| {
+            let json = hoodie_metadata_schema_json().map_err(|e| e.to_string())?;
+            let registered = RegisteredWriterSchema::new(json).map_err(|e| e.to_string())?;
+            AvroBlockDecoder::try_new_with_registered(&registered, None, 1)
+                .map(|decoder| decoder.schema())
+                .map_err(|e| e.to_string())
+        })
+        .clone()
+        .map_err(|e| CoreError::MetadataTable(format!("metadata record schema: {e}")))
 }
 
 /// `.` is the non-partitioned table's on-disk partition name; callers use `""`.

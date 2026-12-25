@@ -30,8 +30,10 @@
 
 use crate::Result;
 use crate::error::CoreError;
-use arrow_array::{Array, ArrayRef, RecordBatch, StringArray, new_null_array};
-use arrow_schema::{DataType, FieldRef, SchemaRef, TimeUnit};
+use arrow_array::{
+    Array, ArrayRef, RecordBatch, StringArray, UnionArray, new_empty_array, new_null_array,
+};
+use arrow_schema::{DataType, FieldRef, SchemaRef, TimeUnit, UnionFields, UnionMode};
 use parquet::variant::{VariantArray, VariantType, unshred_variant};
 use std::sync::Arc;
 
@@ -378,6 +380,35 @@ pub(crate) fn promotion_only(file: &DataType, table: &DataType) -> Option<bool> 
     }
 }
 
+/// Whether `to` is `from` with nested fields added: nullable struct children
+/// or union branches, matched by name, at any depth. Every value `from` holds
+/// has a place in `to`.
+pub(crate) fn adds_nested_fields(from: &DataType, to: &DataType) -> bool {
+    match (from, to) {
+        (DataType::Struct(from_fields), DataType::Struct(to_fields)) => {
+            from_fields.iter().all(|f| {
+                to_fields
+                    .find(f.name())
+                    .is_some_and(|(_, t)| adds_nested_fields(f.data_type(), t.data_type()))
+            }) && to_fields
+                .iter()
+                .all(|t| t.is_nullable() || from_fields.find(t.name()).is_some())
+        }
+        (
+            DataType::Union(from_fields, UnionMode::Dense),
+            DataType::Union(to_fields, UnionMode::Dense),
+        ) => from_fields.iter().all(|(_, f)| {
+            to_fields.iter().any(|(_, t)| {
+                t.name() == f.name() && adds_nested_fields(f.data_type(), t.data_type())
+            })
+        }),
+        (DataType::List(f), DataType::List(t)) | (DataType::Map(f, _), DataType::Map(t, _)) => {
+            adds_nested_fields(f.data_type(), t.data_type())
+        }
+        _ => from == to,
+    }
+}
+
 pub(crate) fn evolve_array(src: &ArrayRef, target_field: &FieldRef) -> Result<ArrayRef> {
     let st = src.data_type();
     let tt = target_field.data_type();
@@ -525,6 +556,11 @@ pub(crate) fn evolve_array(src: &ArrayRef, target_field: &FieldRef) -> Result<Ar
                 })?,
             ))
         }
+        // Avro union: a writer schema may lack branches the table's has.
+        (
+            DataType::Union(sfields, UnionMode::Dense),
+            DataType::Union(tfields, UnionMode::Dense),
+        ) => evolve_dense_union(src, sfields, tfields, target_field),
         // TZ-AWARE (LTZ) timestamp-millis logical-type repair (apache/hudi#18132). A
         // column the table schema declares timestamp-millis but the file stored as
         // timestamp-micros is an "affected" column: Hudi's old InternalSchema had a
@@ -707,6 +743,65 @@ fn java_float_repr(v: f32) -> String {
     })
 }
 
+/// Move each branch of a dense union to the target branch of the same name.
+///
+/// A branch is an Avro named type, so the name says which it is; position
+/// does not, and several branches can share a shape (Hudi's `IntWrapper` and
+/// `DateWrapper`). A target branch the source lacks holds no values.
+fn evolve_dense_union(
+    src: &ArrayRef,
+    sfields: &UnionFields,
+    tfields: &UnionFields,
+    target_field: &FieldRef,
+) -> Result<ArrayRef> {
+    let union = src.as_any().downcast_ref::<UnionArray>().ok_or_else(|| {
+        CoreError::Schema(format!(
+            "evolution: field '{}' is typed Union but its array is not a UnionArray",
+            target_field.name()
+        ))
+    })?;
+    let mut type_id_map = [0i8; 128];
+    let mut children: Vec<Option<ArrayRef>> = vec![None; tfields.len()];
+    for (sid, sfield) in sfields.iter() {
+        let (position, (tid, tfield)) = tfields
+            .iter()
+            .enumerate()
+            .find(|(_, (_, tfield))| tfield.name() == sfield.name())
+            .ok_or_else(|| {
+                CoreError::Schema(format!(
+                    "evolution: union branch '{}' of field '{}' is not in the table schema",
+                    sfield.name(),
+                    target_field.name()
+                ))
+            })?;
+        type_id_map[sid as usize] = tid;
+        children[position] = Some(evolve_array(union.child(sid), tfield)?);
+    }
+    let children = children
+        .into_iter()
+        .zip(tfields.iter())
+        .map(|(child, (_, tfield))| child.unwrap_or_else(|| new_empty_array(tfield.data_type())))
+        .collect();
+    let type_ids = union
+        .type_ids()
+        .iter()
+        .map(|sid| type_id_map[*sid as usize])
+        .collect();
+    let rebuilt = UnionArray::try_new(
+        tfields.clone(),
+        type_ids,
+        union.offsets().cloned(),
+        children,
+    )
+    .map_err(|e| {
+        CoreError::Schema(format!(
+            "evolution: rebuild union '{}': {e}",
+            target_field.name()
+        ))
+    })?;
+    Ok(Arc::new(rebuilt))
+}
+
 fn float_to_java_string_array(src: &ArrayRef) -> Result<ArrayRef> {
     let out: StringArray = match src.data_type() {
         DataType::Float32 => {
@@ -759,6 +854,70 @@ mod tests {
         let out = project_batch_to_schema(&b, &target).unwrap();
         assert_eq!(out.schema(), target);
         assert!(out.column(1).is_null(0) && out.column(1).is_null(1));
+    }
+
+    /// Union branches are matched by name, not position: the target adds a
+    /// branch and lists the two same-shaped ones in another order.
+    #[test]
+    fn test_project_union_matches_branches_by_name() {
+        use arrow_array::UnionArray;
+        use arrow_schema::{UnionFields, UnionMode};
+
+        let fields = |names: &[&str]| {
+            UnionFields::try_new(
+                0..names.len() as i8,
+                names.iter().map(|name| match *name {
+                    "null" => Field::new("null", DataType::Null, true),
+                    "bytes" => Field::new("bytes", DataType::Binary, false),
+                    name => Field::new(name, DataType::Int32, false),
+                }),
+            )
+            .unwrap()
+        };
+        let source = fields(&["null", "int", "date"]);
+        let target = fields(&["null", "date", "int", "bytes"]);
+        let union = UnionArray::try_new(
+            source.clone(),
+            vec![1, 2, 0, 2].into(),
+            Some(vec![0, 0, 0, 1].into()),
+            vec![
+                arrow_array::new_null_array(&DataType::Null, 1),
+                Arc::new(Int32Array::from(vec![7])),
+                Arc::new(Int32Array::from(vec![19_000, 19_001])),
+            ],
+        )
+        .unwrap();
+        let union_type = |fields| DataType::Union(fields, UnionMode::Dense);
+        let b = batch(
+            vec![Field::new("v", union_type(source), true)],
+            vec![Arc::new(union)],
+        );
+        let schema: SchemaRef = Arc::new(Schema::new(vec![Field::new(
+            "v",
+            union_type(target.clone()),
+            true,
+        )]));
+        let out = project_batch_to_schema(&b, &schema).unwrap();
+        assert_eq!(out.schema(), schema);
+        let out = out.column(0).as_any().downcast_ref::<UnionArray>().unwrap();
+        let rows: Vec<(&str, Option<i32>)> = (0..out.len())
+            .map(|row| {
+                let id = out.type_id(row);
+                let name = target.iter().find(|(tid, _)| *tid == id).unwrap().1.name();
+                let value = out.value(row);
+                let value = value.as_any().downcast_ref::<Int32Array>();
+                (name.as_str(), value.map(|v| v.value(0)))
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                ("int", Some(7)),
+                ("date", Some(19_000)),
+                ("null", None),
+                ("date", Some(19_001)),
+            ]
+        );
     }
 
     #[test]

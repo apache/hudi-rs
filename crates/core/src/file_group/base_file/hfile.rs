@@ -26,7 +26,10 @@ use arrow_schema::{Schema, SchemaRef};
 use futures::StreamExt;
 use futures::future::BoxFuture;
 
-use super::reader::{BaseFileReadOptions, BaseFileReader, BaseFileStream, KeyPredicate};
+use super::reader::{
+    BaseFileReadOptions, BaseFileReader, BaseFileStream, ChooseReadOptions, FooterSchemas,
+    KeyPredicate,
+};
 use crate::file_group::log_file::avro::{AvroBlockDecoder, RegisteredWriterSchema};
 use crate::hfile::HFileReader;
 use crate::hfile::record_key::fill_empty_entry_keys;
@@ -154,6 +157,7 @@ impl HFileBaseFileReader {
         reader: HFileReader,
         relative_path: &str,
         options: &BaseFileReadOptions,
+        decoded: Option<(SchemaRef, AvroBlockDecoder, RegisteredWriterSchema)>,
     ) -> Result<BaseFileStream> {
         // `Some(vec![])` asks for the row count only. The trailer carries it,
         // so no data block is read and no schema is needed.
@@ -179,7 +183,10 @@ impl HFileBaseFileReader {
             ));
         }
 
-        let (full_schema, decoder, registered) = Self::decoded_schema(&reader, relative_path)?;
+        let (full_schema, decoder, registered) = match decoded {
+            Some(decoded) => decoded,
+            None => Self::decoded_schema(&reader, relative_path)?,
+        };
         let schema = Self::project(&full_schema, options.projection.as_deref())?;
         let projection: Option<Vec<String>> =
             options.projection.as_ref().map(|names| names.to_vec());
@@ -271,7 +278,28 @@ impl BaseFileReader for HFileBaseFileReader {
     ) -> BoxFuture<'a, Result<BaseFileStream>> {
         Box::pin(async move {
             let reader = self.open(relative_path, &options).await?;
-            self.stream_from(reader, relative_path, &options)
+            self.stream_from(reader, relative_path, &options, None)
+        })
+    }
+
+    /// One open: the schema `choose` needs is in the file info the open read,
+    /// and the decoder that derived it decodes the first window.
+    fn read_stream_with_schema<'a>(
+        &'a self,
+        relative_path: &'a str,
+        open_options: BaseFileReadOptions,
+        choose: ChooseReadOptions<'a>,
+    ) -> BoxFuture<'a, Result<BaseFileStream>> {
+        Box::pin(async move {
+            let reader = self.open(relative_path, &open_options).await?;
+            let decoded = Self::decoded_schema(&reader, relative_path)?;
+            let mut options = choose(&FooterSchemas {
+                stream: decoded.0.clone(),
+                file: decoded.0.clone(),
+            })?;
+            options.known_file_size = open_options.known_file_size;
+            options.row_index_column = open_options.row_index_column;
+            self.stream_from(reader, relative_path, &options, Some(decoded))
         })
     }
 
@@ -1873,7 +1901,7 @@ mod tests {
             let counts = reader
                 .reads_handle()
                 .expect("the whole-read cache is 0, so this reader is ranged");
-            let stream = base.stream_from(reader, name, &options)?;
+            let stream = base.stream_from(reader, name, &options, None)?;
             let rows: usize = stream
                 .try_fold(0usize, |n, b| async move { Ok(n + b.num_rows()) })
                 .await?;
