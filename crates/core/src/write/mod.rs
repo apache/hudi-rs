@@ -34,6 +34,7 @@
 
 pub(crate) mod append;
 pub(crate) mod archival;
+pub(crate) mod clustering;
 mod create;
 mod file;
 pub(crate) mod heartbeat;

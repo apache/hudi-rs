@@ -297,6 +297,19 @@ blocks of an instant that is active on neither timeline (§3.3).
 - **SimpleIndex** (scan-based) is the fallback when RLI is unavailable.
 - Locations found by the index are validated against the live file-system
   view, so records moved by clustering land in their new file groups.
+- A file group that a pending clustering plan reads takes no write, because
+  the clustering rewrites it from the slice its plan names. An upsert,
+  update, delete or overwrite that would write to or replace one is refused,
+  with an error naming the partition, the file group and the clustering
+  instant (Java's default `SparkRejectUpdateStrategy`). The planned group is
+  never written; a copy-on-write update or delete by filter learns which
+  groups match only as it merges them, so it removes what it wrote to other
+  groups before it fails, and a refused write leaves no instant behind. New inserts skip it when packing small files
+  (`UpsertPartitioner#filterSmallFilesInClustering`), and compaction leaves it
+  out (`BaseHoodieCompactionPlanGenerator`). The plans are those of the
+  timeline the write listed when it started: a clustering another writer
+  schedules while the write runs is a concurrent writer, which this check does
+  not cover. Staged commits keep the stricter check of the writer spec.
 - An upsert whose partition value differs from the indexed location moves
   the record: it is deleted from the old partition and inserted into the new
   one, with either index. Java's RLI keeps the record in its old partition by
@@ -530,6 +543,11 @@ The acceptance gate for interop lives in
   upserts on the new base files, and rs then compacts Spark's log files. A
   pending rs compaction plan is read through by both engines and rolled back
   by the next rs compaction.
+- **M — rs writes around a pending Spark clustering**: Spark schedules a
+  clustering on an rs-written COW/MOR table; rs updates and deletes into the
+  planned file group are refused, other writes and rs compaction go around
+  it, and after Spark runs the clustering both engines read every write rs
+  made.
 - **N — savepoints**: rs lists a Spark savepoint and stops archival at it.
 
 ## 8. Module map

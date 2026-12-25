@@ -51,6 +51,10 @@ Cross-checks hudi-rs against the Apache Hudi Spark writer/reader:
 - **L** — rs archival on a table whose metadata table Spark compacts, then a
   Spark write that archives the metadata timeline: both engines still read
   every row
+- **M**: Spark schedules a clustering on an rs-written COW/MOR table; rs
+  updates and deletes into the planned file group are refused, other writes
+  and rs compaction go around it, and after Spark runs the clustering both
+  engines read every write rs made
 - **N** — savepoints across engines: rs lists a Spark savepoint with its user
   and comments, and its archival stops at it
 
