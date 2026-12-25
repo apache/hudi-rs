@@ -287,6 +287,19 @@ pub(crate) async fn archived_completion_times(
     completion_times_in_files(storage, history_dir, &files).await
 }
 
+/// Whether the history holds an instant requested after `instant`.
+pub(crate) async fn has_archived_after(
+    storage: &Storage,
+    history_dir: &str,
+    instant: &str,
+) -> Result<bool> {
+    let (_, manifest) = read_manifest(storage, history_dir).await?;
+    Ok(manifest
+        .files
+        .iter()
+        .any(|entry| file_range(entry).is_some_and(|(_, file_max)| file_max > instant)))
+}
+
 /// The `{min}_{max}` instant range a history file's name gives.
 fn file_range(entry: &LsmFileEntry) -> Option<(&str, &str)> {
     let mut range = entry.file_name.splitn(3, '_');

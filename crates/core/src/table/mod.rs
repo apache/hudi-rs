@@ -39,7 +39,9 @@ pub(crate) mod validation;
 pub use crate::config::read_options::{QueryType, ReadOptions};
 pub use crate::index::{HoodieKey, SimpleIndex};
 pub use crate::write::TableCreateBuilder;
-pub use crate::write::{AppendOptions, CompactionResult, UpsertOptions, WriteResult};
+pub use crate::write::{
+    AppendOptions, CompactionResult, Savepoint, SavepointOptions, UpsertOptions, WriteResult,
+};
 pub use history::HistoryEntry;
 
 use crate::Result;
@@ -1209,6 +1211,80 @@ impl Table {
             self.clear_read_caches();
         }
         Ok(result)
+    }
+
+    /// Savepoint a completed commit, so that Java's cleaner keeps its file
+    /// slices, archival stops at it, and Spark can restore the table to it.
+    /// Under `hoodie.archive.beyond.savepoint=true`, Java archives past it and
+    /// refuses to restore.
+    ///
+    /// `options.instant_time` names the commit by its requested time and
+    /// defaults to the latest completed commit. The savepoint lists, per
+    /// partition, every file of the latest file slice at or before the
+    /// commit, and is written as Java writes it, so Spark's
+    /// `show_savepoints`, `rollback_to_savepoint` and cleaner honour it.
+    ///
+    /// Java's cleaner has one exception: it deletes the directory of a
+    /// partition with no live file group left, such as a dropped one, along
+    /// with the savepointed files in it.
+    ///
+    /// A file that is already gone can go unnoticed if the commit that wrote it is
+    /// archived by now. With the metadata table on, the files of the latest commit
+    /// are taken from it and not looked for on storage.
+    ///
+    /// # Errors
+    ///
+    /// [`CoreError::TimelineNoCommit`] on a table without a commit;
+    /// [`CoreError::InvalidValue`] when the commit is pending, archived,
+    /// unknown, already savepointed or older than the commits the latest clean
+    /// retained, when a file the table held then is found to be gone, or a
+    /// clean is about to delete it, when a completed merge-on-read compaction
+    /// was requested while the commit was being written, while a rollback or
+    /// restore that undoes it or an earlier commit, or a write requested before
+    /// it other than a compaction, is pending, or when commits completed around
+    /// it in another order than they were requested in, since Spark's restore
+    /// goes by completion time;
+    /// [`CoreError::Unsupported`] on a table version this writer does not write,
+    /// on a table set up for concurrent writers or with several base file
+    /// formats, or when instants after a still active commit are archived;
+    /// [`CoreError::WriteConflict`] when the timeline keeps changing while the
+    /// savepoint is planned.
+    ///
+    /// Dropping the future once the savepoint is being written does not stop the
+    /// write: a task on the same runtime finishes it, and holds the table's lock
+    /// until then.
+    pub async fn create_savepoint(&mut self, options: SavepointOptions) -> Result<Savepoint> {
+        crate::write::savepoint::create_savepoint(self, options).await
+    }
+
+    /// The completed savepoints on the timeline this handle listed, oldest
+    /// commit first, whichever engine wrote them.
+    pub async fn savepoints(&self) -> Result<Vec<Savepoint>> {
+        crate::write::savepoint::list_savepoints(self).await
+    }
+
+    /// Delete the savepoint of the commit requested at `instant_time`.
+    ///
+    /// # Errors
+    ///
+    /// [`CoreError::InvalidValue`] when that commit has no savepoint, nor a
+    /// leftover file of one from a create or delete that crashed.
+    pub async fn delete_savepoint(&mut self, instant_time: &str) -> Result<()> {
+        crate::write::savepoint::delete_savepoint(self, instant_time).await
+    }
+
+    /// The latest file slice of every file group at or before `timestamp`: what
+    /// a savepoint of that commit pins (Java `SavepointActionExecutor`).
+    pub(crate) async fn savepoint_slices(&self, timestamp: &str) -> Result<Vec<FileSlice>> {
+        Box::pin(self.get_file_slices_inner(
+            &self.timeline,
+            KeyLookup::Skip,
+            timestamp,
+            &[],
+            false,
+            FileStats::Skip,
+        ))
+        .await
     }
 
     /// UPDATE: set columns from a single-row batch on rows matching `filter`.

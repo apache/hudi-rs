@@ -131,6 +131,8 @@ pub(crate) struct ListedInstants {
     /// [`Self::latest_clean`]'s earliest commit to retain, decoded once: a
     /// DataFusion scan plans more than once per query.
     pub retained_by_latest_clean: Arc<tokio::sync::OnceCell<Option<String>>>,
+    /// Completed savepoints, in requested-time order.
+    pub savepoints: Vec<Instant>,
     /// The latest completed commit in this listing, which is also the last of
     /// [`Timeline::completed_commits`] unless a timeline narrowed that set
     /// while sharing the listing.
@@ -240,6 +242,13 @@ impl Timeline {
             None,
             None,
         )?;
+        let savepoints = TimelineSelector::actions_in_range(
+            &[Action::Savepoint],
+            &[State::Completed],
+            self.hudi_configs.clone(),
+            None,
+            None,
+        )?;
         let admitted = TimelineLoader::instants_from_files(&files, selector, false);
         let pending = TimelineLoader::pending_instant_times(&files);
         self.listed = Arc::new(ListedInstants {
@@ -255,6 +264,7 @@ impl Timeline {
                 .into_iter()
                 .next(),
             retained_by_latest_clean: Arc::default(),
+            savepoints: TimelineLoader::instants_from_files(&files, &savepoints, false),
             // The same instant `set_active_instants` ends `completed_commits` with.
             latest_commit: admitted
                 .iter()
