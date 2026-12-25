@@ -243,11 +243,40 @@ async fn time_travel_to_a_commit_without_a_schema() {
             .remove("schema");
     };
 
+    let empty_schema = |commit: &mut serde_json::Value| {
+        commit["extraMetadata"]["schema"] = "".into();
+    };
+    // The first write stats name a log file and a data file that is gone.
+    let later_file = |commit: &mut serde_json::Value| {
+        forget_schema(commit);
+        for stats in commit["partitionToWriteStats"]
+            .as_object_mut()
+            .unwrap()
+            .values_mut()
+        {
+            let stats = stats.as_array_mut().unwrap();
+            for path in [".f1_0.log.1_0-0-0", "gone_0-0-0_0.parquet"] {
+                let mut stat = stats[0].clone();
+                stat["path"] = path.into();
+                stats.insert(0, stat);
+            }
+        }
+    };
+
     // The commit's data file still has the column.
-    let (_dir, table, [first, _]) = two_commits(forget_schema, drop_name).await;
-    let options = ReadOptions::new().with_as_of_timestamp(&first);
-    for batch in read_all_ways(&table, &options).await {
-        assert_eq!(names(&batch.schema()), ["id", "name"]);
+    let edits: [&dyn Fn(&mut serde_json::Value); 3] = [&forget_schema, &empty_schema, &later_file];
+    for edit in edits {
+        let (_dir, table, [first, _]) = two_commits(edit, drop_name).await;
+        let options = ReadOptions::new().with_as_of_timestamp(&first);
+        for reader in [
+            table.get_read_schema(&options).await.unwrap(),
+            table.read(&options).await.unwrap()[0]
+                .schema()
+                .as_ref()
+                .clone(),
+        ] {
+            assert_eq!(names(&reader), ["id", "name"]);
+        }
     }
 
     // Without a data file to look at, the read uses the current schema.
@@ -263,4 +292,25 @@ async fn time_travel_to_a_commit_without_a_schema() {
         schema.field_with_name("id").unwrap().data_type(),
         &DataType::Int32
     );
+}
+
+#[tokio::test]
+async fn time_travel_to_a_damaged_commit_is_an_error() {
+    let damage = |commit: &mut serde_json::Value| {
+        commit["extraMetadata"]
+            .as_object_mut()
+            .unwrap()
+            .remove("schema");
+        commit["partitionToWriteStats"] = "damaged".into();
+    };
+    let (dir, table, [first, _]) = two_commits(damage, |_| {}).await;
+    let options = ReadOptions::new().with_as_of_timestamp(&first);
+    assert!(matches!(
+        table.get_read_schema(&options).await.unwrap_err(),
+        CoreError::CommitMetadata(_)
+    ));
+
+    fs::write(dir.path().join(format!(".hoodie/{first}.commit")), "{").unwrap();
+    let table = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+    assert!(table.get_read_schema(&options).await.is_err());
 }

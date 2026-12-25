@@ -81,7 +81,9 @@ Unable to parse timestamp: 2026-12-13 due to errors:
 A timestamp before the table's first commit reads an empty table.
 
 The rows have the columns and types the table had then: a column dropped later is still
-there, and one added later is not.
+there, and one added later is not. The exception is a timestamp before the active
+timeline: the commits of that time are archived, so its rows have the current columns and
+types.
 
 ## What the timestamp is compared with
 

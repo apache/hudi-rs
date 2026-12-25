@@ -1450,19 +1450,18 @@ impl Table {
     /// The table's data schema as of `instant`, or its current one for `None`,
     /// without Hudi meta fields.
     ///
-    /// A commit that records no schema and names no data file to take it from
-    /// falls back to the create schema, then to the current schema.
+    /// A commit that records no schema and has no data file to take it from
+    /// falls back to the create schema, then to the current schema. One whose
+    /// metadata cannot be read is an error.
     async fn data_schema_at(&self, instant: Option<&Instant>) -> Result<Schema> {
         let Some(instant) = instant else {
             return self.get_schema().await;
         };
-        match self.timeline.get_schema_at(instant).await {
-            Err(CoreError::SchemaNotFound(_) | CoreError::CommitMetadata(_)) => {
-                match resolve_data_schema_from_create_schema(self) {
-                    Err(CoreError::SchemaNotFound(_)) => self.get_schema().await,
-                    resolved => resolved,
-                }
-            }
+        if let Some(schema) = self.timeline.get_schema_at(instant).await? {
+            return Ok(schema.as_ref().clone());
+        }
+        match resolve_data_schema_from_create_schema(self) {
+            Err(CoreError::SchemaNotFound(_)) => self.get_schema().await,
             resolved => resolved,
         }
     }
