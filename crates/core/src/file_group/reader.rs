@@ -36,8 +36,9 @@ use crate::file_group::base_file::reader::{
 };
 use crate::file_group::file_slice::FileSlice;
 use crate::file_group::incremental::{exact_instant_range, set_instants};
-use crate::file_group::log_file::reader::LogFileReader;
+use crate::file_group::log_file::reader::{LogFileReader, error_at};
 use crate::file_group::log_file::scanner::{LogFileScanner, ScanResult};
+use crate::file_group::log_file::summary::LogBlockSummary;
 use crate::file_group::reader_v2::metadata_merger::resolve_custom_merger;
 use crate::file_group::reader_v2::reader_context::{
     CONFIG_MERGE_TYPE, CompletionGateInputs, skips_merge,
@@ -1814,6 +1815,44 @@ impl FileGroupReader {
         Ok(Box::pin(stream))
     }
 
+    /// Describe the blocks of one log file, without decoding its data records.
+    ///
+    /// `log_file_path` is relative to the table's base path. Every block is
+    /// returned, in file order, including corrupt blocks, rollback blocks, and
+    /// blocks written by a commit that did not complete.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the file cannot be read, or when a block that is not corrupt
+    /// has a header or content that cannot be parsed.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// # async fn example() -> hudi_core::error::Result<()> {
+    /// use hudi_core::file_group::reader::FileGroupReader;
+    ///
+    /// let options: [(&str, &str); 0] = [];
+    /// let reader = FileGroupReader::new_with_options("/tmp/trips", options).await?;
+    /// let path = "city=chennai/.f1-0_20250101000000000.log.1_0-1-1";
+    /// for block in reader.read_log_blocks(path).await? {
+    ///     println!("{:?} at {}: {:?}", block.block_type, block.offset, block.record_count);
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn read_log_blocks(&self, log_file_path: &str) -> Result<Vec<LogBlockSummary>> {
+        LogFileReader::new_streaming(
+            self.hudi_configs.clone(),
+            self.storage.clone(),
+            log_file_path,
+        )
+        .await?
+        .read_block_summaries()
+        .await
+        .map_err(|e| error_at(log_file_path, e))
+    }
+
     // =========================================================================
     // Metadata table
     //
@@ -1978,6 +2017,69 @@ mod tests {
     use std::str::FromStr;
     use std::sync::Arc;
     use url::Url;
+
+    /// The directory and file name of a log file that holds one block.
+    fn log_file_fixture(name: &str) -> (PathBuf, String) {
+        let crate_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let dir = crate_dir.join("tests/data/log_files").join(name);
+        let dir = canonicalize(dir).unwrap();
+        let file = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .find(|file| file.contains(".log.") && !file.ends_with(".crc"))
+            .unwrap();
+        (dir, file)
+    }
+
+    fn log_file_bytes(name: &str) -> Vec<u8> {
+        let (dir, file) = log_file_fixture(name);
+        std::fs::read(dir.join(file)).unwrap()
+    }
+
+    fn reader_at(dir: &std::path::Path) -> FileGroupReader {
+        FileGroupReader::new_with_resolved_options(
+            Url::from_directory_path(dir).unwrap().as_str(),
+            [
+                (HudiTableConfig::TableName.as_ref(), "t"),
+                (HudiTableConfig::TableType.as_ref(), "MERGE_ON_READ"),
+                (HudiTableConfig::TableVersion.as_ref(), "8"),
+                (HudiTableConfig::TimelineLayoutVersion.as_ref(), "2"),
+            ],
+            empty_options(),
+        )
+        .unwrap()
+    }
+
+    /// A block whose records cannot be counted is an error that says where it is.
+    #[tokio::test]
+    async fn test_read_log_blocks_reports_a_block_it_cannot_count() {
+        let good = log_file_bytes("valid_log_avro_data");
+        // Avro content in a block marked as HFile has no HFile trailer to read.
+        let mut uncountable = good.clone();
+        uncountable[18..22].copy_from_slice(&4u32.to_be_bytes());
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = [good.clone(), uncountable].concat();
+        std::fs::write(dir.path().join("bad.log"), bytes).unwrap();
+
+        let err = reader_at(dir.path())
+            .read_log_blocks("bad.log")
+            .await
+            .unwrap_err();
+        let place = format!("bad.log: block at offset {}: ", good.len());
+        assert!(err.to_string().contains(&place), "got: {err}");
+    }
+
+    /// A data block marked as a command block is not passed over.
+    #[tokio::test]
+    async fn test_a_command_block_with_content_is_an_error() {
+        let mut bytes = log_file_bytes("valid_log_avro_data");
+        bytes[18..22].copy_from_slice(&0u32.to_be_bytes());
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("bad.log"), bytes).unwrap();
+        let reader = reader_at(dir.path());
+        let err = reader.read_log_blocks("bad.log").await.unwrap_err();
+        assert!(err.to_string().contains("Command block has"), "got: {err}");
+    }
 
     /// A filtered slice read reaches the parquet reader: with two rows per
     /// row group, a key filter fetches one row group of the file.
