@@ -49,7 +49,7 @@ devel = [
     "mypy==2.4.1",
     "pre-commit",
     "pandas>=2.2",
-    "polars>=1.0",
+    "polars>=2.0.0",
     "duckdb>=1.1",
 ]
 lint = [
