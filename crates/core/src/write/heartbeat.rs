@@ -176,7 +176,7 @@ impl Beat {
     }
 }
 
-struct Heartbeat {
+pub(crate) struct Heartbeat {
     storage: Arc<Storage>,
     expiry: Duration,
     last_beat: Arc<Mutex<Beat>>,
@@ -312,6 +312,12 @@ impl HeartbeatClient {
             .is_some_and(|heartbeat| heartbeat.scope.is_some() == scoped)
     }
 
+    /// Detach the heartbeat of `instant` so it stays alive even if the write
+    /// future or this handle is dropped before the caller stops and deletes it.
+    pub(crate) fn take(&self, instant: &str) -> Option<Heartbeat> {
+        locked(&self.state).running.remove(instant)
+    }
+
     /// Stop refreshing the heartbeat of `instant` and delete it (Java `stop`).
     /// A refresh under way is awaited first, so it cannot store the heartbeat
     /// again after the delete. A failed delete is logged: the heartbeat then
@@ -392,7 +398,7 @@ impl Heartbeat {
         locked(&self.last_beat).elapsed()
     }
 
-    async fn stop_and_delete(self, instant: String) {
+    pub(crate) async fn stop_and_delete(self, instant: String) {
         let _ = self.stop.send(true);
         let _ = self.refresher.await;
         if let Err(error) = self.storage.delete_file(&heartbeat_path(&instant)).await {

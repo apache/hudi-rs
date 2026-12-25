@@ -2532,3 +2532,75 @@ async fn test_single_writer_refuses_unsupported_settings() {
     );
     assert_eq!(timeline(), before);
 }
+
+#[tokio::test]
+async fn dropped_write_whose_commit_put_lands_later() {
+    use crate::storage::fault::LateLandingPutStore;
+    let dir = tempfile::tempdir().unwrap();
+    let uri = url::Url::from_directory_path(dir.path()).unwrap();
+    let uri = uri.as_str();
+    let mut table = Table::create(uri)
+        .with_table_name("t")
+        .with_record_key_fields(["id"])
+        .with_partition_fields(["city"])
+        .with_ordering_fields(["ts"])
+        .create()
+        .await
+        .unwrap();
+    table.append([batch(&[("a", "sf", 1, 10)])]).await.unwrap();
+    // The store has received the put of the commit file when the caller stops waiting.
+    let storage = table.file_system_view.storage.clone();
+    let received = Arc::new(tokio::sync::Notify::new());
+    let notify = received.clone();
+    let late = std::time::Duration::from_secs(3);
+    let store = LateLandingPutStore::new(storage.object_store.clone(), late, move |path| {
+        let path = path.as_ref();
+        let commit = path.ends_with(".commit") && !path.contains("/metadata/");
+        if commit {
+            notify.notify_one();
+        }
+        commit
+    });
+    table.file_system_view.storage = crate::storage::Storage::new_with_object_store(
+        storage.base_url.as_ref().clone(),
+        store,
+        storage.hudi_configs.clone(),
+    );
+    tokio::select! {
+        _ = table.append([batch(&[("b", "sf", 2, 20)])]) => panic!("the write finished"),
+        () = received.notified() => {}
+    }
+    drop(table);
+    let mut table = Table::new(uri).await.unwrap();
+    table.append([batch(&[("c", "sf", 3, 30)])]).await.unwrap();
+    tokio::time::sleep(late * 2).await;
+    let mut timeline: Vec<_> = std::fs::read_dir(dir.path().join(".hoodie/timeline"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.ends_with(".commit") || name.ends_with(".rollback"))
+        .collect();
+    timeline.sort();
+    let files = data_files(dir.path());
+    println!("timeline: {timeline:#?}");
+    println!("data files: {files:#?}");
+    let commits: Vec<_> = timeline
+        .iter()
+        .filter(|name| name.ends_with(".commit"))
+        .collect();
+    let rollbacks: Vec<_> = timeline
+        .iter()
+        .filter(|name| name.ends_with(".rollback"))
+        .collect();
+    for commit in &commits {
+        let ts = commit.split('_').next().unwrap();
+        let count = files.iter().filter(|file| file.contains(ts)).count();
+        assert!(
+            count > 0,
+            "completed commit {commit} has no data files; timeline={timeline:?}, files={files:?}"
+        );
+    }
+    assert!(
+        rollbacks.is_empty(),
+        "commit that completed should not also be rolled back; timeline={timeline:?}"
+    );
+}

@@ -181,7 +181,21 @@ async fn rollback_pending_instants(
 ) -> Result<bool> {
     let storage = table.file_system_view.storage.clone();
     let timeline = timeline_dir(table);
-    let (mut pending, pending_rollbacks, completed) = find_pending_instants(listing);
+    let (initial_pending, initial_rollbacks, initial_completed) = find_pending_instants(listing);
+    let has_candidates = !initial_rollbacks.is_empty()
+        || initial_pending.iter().any(|instant| {
+            kind.matches(&instant.action) && only.is_none_or(|only| instant.timestamp == only)
+        });
+    if !has_candidates {
+        return Ok(false);
+    }
+    // Wait for any in-flight commit completion task to finish and release the
+    // table lock, then re-list so we never delete files of an instant that just
+    // completed.
+    let _critical_section = crate::write::lock::lock_provider_for(table).lock().await?;
+    let relisted = list_timeline(storage.as_ref(), &timeline).await?;
+    let (mut pending, pending_rollbacks, completed) = find_pending_instants(relisted);
+    let completed_changed = completed != initial_completed;
     pending.retain(|instant| {
         kind.matches(&instant.action) && only.is_none_or(|only| instant.timestamp == only)
     });
@@ -241,7 +255,10 @@ async fn rollback_pending_instants(
         )
         .await?;
     }
-    Ok(rolled_back)
+    // When a commit completed while waiting for the lock, the caller's initial
+    // timeline listing is stale; signal true so `reload_timeline_for_write`
+    // reloads from storage instead of reusing it.
+    Ok(rolled_back || (only.is_none() && completed_changed))
 }
 
 /// Fail with [`CoreError::WriteConflict`] when one of `candidates` has a

@@ -1508,11 +1508,29 @@ pub(crate) async fn complete_updated_write(
     // again after it, so a write that read the count while the put was under
     // way, and may have listed without this commit, finds it moved on.
     let completed_writes = lock::completed_write_count(table);
-    let completed_before = completed_writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    let put = storage
-        .put_file_if_absent(&commit_relative_path, commit_bytes.clone())
-        .await;
-    completed_writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    // Run the commit put in its own task that holds the table lock and the
+    // heartbeat until the put finishes. If the caller is dropped while waiting
+    // (timeout, `tokio::select!`, cancelled task), the task still finishes the
+    // put and stops the heartbeat before releasing the lock, so a subsequent
+    // write's rollback waits and sees the final timeline state.
+    let heartbeat = table.heartbeats.take(instant);
+    let instant_owned = instant.to_string();
+    let commit_storage = storage.clone();
+    let commit_bytes_for_put = commit_bytes.clone();
+    let commit_task = tokio::spawn(async move {
+        let completed_before = completed_writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let put = commit_storage
+            .put_file_if_absent(&commit_relative_path, commit_bytes_for_put)
+            .await;
+        completed_writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some(heartbeat) = heartbeat {
+            heartbeat.stop_and_delete(instant_owned).await;
+        }
+        (completed_before, put, critical_section)
+    });
+    let (completed_before, put, critical_section) = commit_task
+        .await
+        .map_err(|e| CoreError::Write(format!("commit task failed: {e}")))?;
     put?;
     // The commit is durable, so nothing from here on fails the write. The
     // next plan reads this commit for the table schema.
@@ -1530,10 +1548,7 @@ pub(crate) async fn complete_updated_write(
     let listed_at_start = !(completed.action == Action::Commit && table.is_mor())
         && table.completed_writes_before_listing == Some(completed_before);
     // Bookkeeping retries on the next write. The write's markers, which
-    // nothing below reads, are deleted meanwhile, and so is the heartbeat: it
-    // goes once the commit is durable, so a writer that finds it gone and
-    // lists the timeline after that finds the instant completed.
-    let heartbeats = table.heartbeats.clone();
+    // nothing below reads, are deleted meanwhile.
     let bookkeeping = async {
         if let Err(error) =
             post_complete_bookkeeping(table, storage.as_ref(), listed_at_start).await
@@ -1559,7 +1574,7 @@ pub(crate) async fn complete_updated_write(
             markers::delete_written_markers(storage.as_ref(), instant).await;
         }
     };
-    futures::join!(delete_markers, heartbeats.stop(instant), bookkeeping);
+    futures::join!(delete_markers, bookkeeping);
     table.clear_read_caches();
     Ok(CompletedWrite {
         completion_time: completion,
