@@ -23,9 +23,26 @@
 
 hudi-rs supports one writer per table at a time. Writers in separate processes or on separate
 machines, including Spark jobs writing the same table, are not coordinated, and running them at
-the same time is not supported: each write rolls back every pending write it finds as failed,
-including one that is still running in another process. Run the writes of one table from one
-process, one after another.
+the same time is not supported. On a table of version 8 or later:
+
+- A write that finds another write still running raises `HudiWriteConflictError`. When two writes
+  overlap, both can fail.
+- A write detects another running write by its heartbeat, a file under `.hoodie/.heartbeat` that
+  the running write keeps refreshing. A pending write whose heartbeat is missing, or older than
+  10 minutes by default, is rolled back as failed. That includes a write still running in Spark
+  with its default settings or in hudi-rs before 0.8.0, since those keep no heartbeat.
+
+Run the writes of one table from one process, one after another.
+
+The one-writer rule covers compaction too, whether you call `compact()` or a write starts it, but
+the checks above do not. Do not let a compaction overlap with another process that writes to or
+compacts the same table, because nothing detects the overlap. An upsert that completes while the
+compaction is being planned can be lost, although both calls report success. Of two overlapping
+compactions, the later one can delete files the earlier one then commits, and reads of the table can
+fail. If a scheduled job can run longer than its interval, make the next run wait for it to finish.
+
+[Background compaction](maintenance.md#compact-automatically) may run beside later writes made, one
+at a time, through the handle that started it.
 
 Within one process, writes through any number of `HudiTable` handles of the same table are
 serialized for their short commit steps only; that does not make concurrent writes safe
