@@ -70,6 +70,9 @@ pub async fn append_batches(
     // Ahead of the version dispatch: the version 6 path never reaches the
     // checks every other write takes.
     crate::write::ensure_parquet_base_file_format(table)?;
+    crate::file_group::reader_v2::delete_context::DeleteContext::get_custom_delete_marker(
+        table.hudi_configs.raw_options(),
+    )?;
     let version = table_version(table);
     let batches = &crate::write::normalize_for_write(table, batches)?;
     if version < 9 && !options.variant_shredding.is_empty() {
