@@ -750,7 +750,7 @@ Create a Hudi table instance using its constructor or the `TableBuilder` API.
 All read APIs accept a `ReadOptions` (Rust) / `HudiReadOptions` (Python) value. It stores four fields (`filters`, `projection`, `as_of_version` and `hudi_options`) and exposes chainable `with_*` builders for the rest. The available knobs:
 
 - `query_type` (`with_query_type`) — `Snapshot` (default) or `Incremental`. Drives dispatch in `read`, `read_stream`, `get_file_slices`, and `get_file_slices_stream`.
-- `filters` — column filters as `(field, op, value)` tuples. The field can be any column (partition or data). Used for partition pruning, file-level stats pruning (copy-on-write and read-optimized reads), file-group selection through the record-level index for `=`/`IN` filters on the record key (latest snapshot, not read-optimized), predicate pushdown into the parquet reader, and row-level filtering.
+- `filters` — column filters as `(field, op, value)` tuples. The field can be any column (partition or data). Used for partition pruning, file-level stats pruning (copy-on-write and read-optimized reads), file-group selection through the record-level index for `=`/`IN` filters on the record key, or through a secondary index for those on its string column (latest snapshot, not read-optimized), predicate pushdown into the parquet reader, and row-level filtering.
 - `projection` — columns to return. Streaming pushes the projection down to the parquet reader; eager reads project after merging.
 - `batch_size` (`with_batch_size`) — rows per batch (streaming only; eager reads return one batch per file slice).
 - `as_of_timestamp` (`with_as_of_timestamp`) — snapshot/time-travel timestamp (defaults to latest commit).

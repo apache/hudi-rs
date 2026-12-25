@@ -619,6 +619,51 @@ impl FileSystemView {
     /// Each listed file group's file slice as of the timeline view, after
     /// placing the log files of archived delta commits, which a read of base
     /// files alone does not need.
+    /// Whether the snapshot of `timeline_view` has a file slice for each of
+    /// `file_groups` (partition path and file id), by the listing in `files`.
+    pub(crate) fn lists_file_groups(
+        &self,
+        files: &HashMap<String, FilesPartitionRecord>,
+        timeline_view: &TimelineView,
+        file_groups: &[(&str, &str)],
+    ) -> Result<bool> {
+        // Only the files of these groups, rather than whole partitions.
+        let mut records: HashMap<String, FilesPartitionRecord> = HashMap::new();
+        for (partition, file_id) in file_groups {
+            let Some(listed) = files.get(*partition) else {
+                return Ok(false);
+            };
+            let of_group = listed.files.iter().filter(|(name, _)| {
+                name.trim_start_matches('.')
+                    .strip_prefix(file_id)
+                    .is_some_and(|rest| rest.starts_with('_'))
+            });
+            records
+                .entry(partition.to_string())
+                .or_insert_with(|| FilesPartitionRecord {
+                    key: listed.key.clone(),
+                    record_type: listed.record_type,
+                    files: HashMap::new(),
+                })
+                .files
+                .extend(of_group.map(|(name, info)| (name.clone(), info.clone())));
+        }
+        let listed: Vec<(String, Vec<FileGroup>)> = file_groups_from_files_partition_records(
+            &records,
+            self.configured_base_file_format()?.as_ref(),
+            timeline_view,
+            None,
+        )?
+        .into_iter()
+        .collect();
+        let slices = Self::collect_file_slices(&listed, timeline_view);
+        Ok(file_groups.iter().all(|(partition, file_id)| {
+            slices
+                .iter()
+                .any(|slice| slice.partition_path == *partition && slice.file_id() == *file_id)
+        }))
+    }
+
     async fn file_slices_of(
         mut partition_to_file_groups: Vec<(String, Vec<FileGroup>)>,
         timeline_view: &TimelineView,
@@ -2009,5 +2054,56 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn test_lists_file_groups_of_the_snapshot() {
+        let table = Table::new(SampleTable::V6Nonpartitioned.url_to_cow().as_str())
+            .await
+            .unwrap();
+        let as_of = table.timeline.get_latest_commit_time().unwrap();
+        let slices = file_slices_as_of(&table, &as_of).await;
+        let file_id = slices[0].file_id();
+        let listed = |names: Vec<String>| {
+            let info = |name: String| (name.clone(), HoodieMetadataFileInfo::new(name, 1, false));
+            HashMap::from([(
+                String::new(),
+                FilesPartitionRecord {
+                    key: String::new(),
+                    record_type: MetadataRecordType::Files,
+                    files: names.into_iter().map(info).collect(),
+                },
+            )])
+        };
+        let file = slices[0].base_file.as_ref().unwrap().file_name();
+        let lists = |files: &HashMap<String, FilesPartitionRecord>, group, replaced| {
+            let excluded = if replaced {
+                std::collections::HashSet::from([FileGroup::new(
+                    file_id.to_string(),
+                    String::new(),
+                )])
+            } else {
+                Default::default()
+            };
+            let view = TimelineView::new(
+                as_of.clone(),
+                None,
+                &table.timeline.completed_commits,
+                excluded,
+                &table.hudi_configs,
+            );
+            table
+                .file_system_view
+                .lists_file_groups(files, &view, &[group])
+                .unwrap()
+        };
+        let files = listed(vec![file.clone()]);
+        assert!(lists(&files, ("", file_id), false));
+        // Replaced, of another partition, or not listed at all.
+        assert!(!lists(&files, ("", file_id), true));
+        assert!(!lists(&files, ("p", file_id), false));
+        assert!(!lists(&listed(vec![]), ("", file_id), false));
+        // An id is matched whole.
+        assert!(!lists(&files, ("", &file_id[..8]), false));
     }
 }

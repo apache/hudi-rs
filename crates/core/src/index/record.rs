@@ -153,12 +153,36 @@ pub(crate) async fn locate_file_groups(
         snapshot_valid_instants,
     )
     .await?
-    .map(|found| {
-        found
-            .into_values()
-            .map(|location| (location.partition_path, location.file_id))
-            .collect()
-    }))
+    .map(file_groups_of))
+}
+
+/// As [`locate_file_groups`] for keys that are known to be in the snapshot:
+/// `None` as well when the index does not hold every one of them.
+pub(super) async fn locate_file_groups_of_existing(
+    table: &Table,
+    record_keys: &[&str],
+    as_of: &str,
+    snapshot_valid_instants: Option<&HashSet<String>>,
+) -> Result<Option<HashSet<(String, String)>>> {
+    let storage = table.file_system_view.storage.clone();
+    let found = lookup_as_of(
+        table,
+        storage,
+        record_keys,
+        Some(as_of),
+        snapshot_valid_instants,
+    )
+    .await?;
+    Ok(found
+        .filter(|found| found.len() == record_keys.len())
+        .map(file_groups_of))
+}
+
+fn file_groups_of(found: Located) -> HashSet<(String, String)> {
+    found
+        .into_values()
+        .map(|location| (location.partition_path, location.file_id))
+        .collect()
 }
 
 /// Locations of `record_keys`, read from only the index shards and HFile
@@ -181,11 +205,78 @@ async fn lookup_as_of(
     snapshot_valid_instants: Option<&HashSet<String>>,
 ) -> Result<Option<Located>> {
     let partition = MetadataPartitionType::RecordIndex.partition_name();
-    // Slice-resolved: only each file group's LIVE slice (multi-base aware
-    // after a Spark MDT compaction), logs in version order. One listing serves
-    // both the shard modulus and the routing, so the two cannot disagree.
+    // One listing serves both the shard modulus and the routing, so the two
+    // cannot disagree.
+    let Some((slices, file_sizes)) = index_slices(table, &storage, partition, as_of).await? else {
+        return Ok(None);
+    };
+    let num_groups = shard_count_from_slices(
+        &slices,
+        RECORD_INDEX_FILE_ID_PREFIX,
+        DEFAULT_RLI_NUM_FILE_GROUPS,
+    )?;
+    let mut keys_of_shard = vec![Vec::new(); num_groups.max(1)];
+    for key in record_keys {
+        keys_of_shard[map_record_key_to_file_group_index(key, num_groups)].push((*key).to_string());
+    }
+    let mut keys_by_shard: HashMap<String, Vec<String>> = keys_of_shard
+        .into_iter()
+        .enumerate()
+        .filter(|(_, keys)| !keys.is_empty())
+        .map(|(shard, keys)| (record_index_file_id(shard), keys))
+        .collect();
+    let touched: Vec<IndexShard> = slices
+        .into_iter()
+        .filter_map(|(file_id, base, logs)| {
+            keys_by_shard
+                .remove(&file_id)
+                .map(|keys| (Arc::new(KeyPredicate::Keys(keys)), base, logs))
+        })
+        .collect();
+    // Shard numbers are contiguous, but a listed id spelled other than
+    // `record-index-NNNN-0` would still leave its keys unread, and an absent
+    // key turns an upsert into a duplicate insert.
+    if let Some(missing) = keys_by_shard.keys().next() {
+        return Err(CoreError::MetadataTable(format!(
+            "record keys route to record index file group {missing}, which is not in the record_index partition ({num_groups} file groups listed)"
+        )));
+    }
+
+    let per_shard = read_index_shards::<Located>(
+        table,
+        &storage,
+        touched,
+        &file_sizes,
+        as_of,
+        snapshot_valid_instants,
+        usize::MAX,
+    )
+    .await?;
+    let mut found = Located::with_capacity_and_hasher(
+        per_shard.iter().map(HashMap::len).sum(),
+        Default::default(),
+    );
+    for shard in per_shard {
+        found.extend(shard);
+    }
+    Ok(Some(found))
+}
+
+/// The latest slice of each file group of the index partition `partition`, as
+/// `(file id, base file, log files)`, and the listed file sizes. With `as_of`,
+/// `None` when the partition has no slices or a base file may hold a commit
+/// that the snapshot whose latest commit is `as_of` cannot see.
+///
+/// Slice-resolved: only each file group's LIVE slice (multi-base aware after a
+/// Spark MDT compaction), logs in version order.
+pub(super) async fn index_slices(
+    table: &Table,
+    storage: &Storage,
+    partition: &str,
+    as_of: Option<&str>,
+) -> Result<Option<(Vec<IndexSlice>, HashMap<String, u64>)>> {
     let (slices, file_sizes) = match as_of {
-        Some(_) => mdt_partition_latest_slices_with_sizes(storage.as_ref(), partition).await?,
+        Some(_) => mdt_partition_latest_slices_with_sizes(storage, partition).await?,
         // A lookup of the latest state takes the listing a write in progress
         // keeps, and lists when there is none.
         None => mdt_partition_latest_slices_for_write(table, partition).await?,
@@ -213,43 +304,55 @@ async fn lookup_as_of(
             // commit that can be in the base files above.
             let mdt = table.metadata_table_now().await?;
             if let Some(reason) = table.metadata_table_past_snapshot(&mdt).await? {
-                log::warn!("{reason}; not using the record index for this snapshot");
+                log::warn!("{reason}; not using {partition} for this snapshot");
                 return Ok(None);
             }
         }
     }
-    let num_groups = shard_count_from_slices(
-        &slices,
-        RECORD_INDEX_FILE_ID_PREFIX,
-        DEFAULT_RLI_NUM_FILE_GROUPS,
-    )?;
-    let mut keys_of_shard = vec![Vec::new(); num_groups.max(1)];
-    for key in record_keys {
-        keys_of_shard[map_record_key_to_file_group_index(key, num_groups)].push((*key).to_string());
-    }
-    let mut keys_by_shard: HashMap<String, Vec<String>> = keys_of_shard
-        .into_iter()
-        .enumerate()
-        .filter(|(_, keys)| !keys.is_empty())
-        .map(|(shard, keys)| (record_index_file_id(shard), keys))
-        .collect();
-    let touched: Vec<(Arc<KeyPredicate>, Option<String>, Vec<String>)> = slices
-        .into_iter()
-        .filter_map(|(file_id, base, logs)| {
-            keys_by_shard
-                .remove(&file_id)
-                .map(|keys| (Arc::new(KeyPredicate::Keys(keys)), base, logs))
-        })
-        .collect();
-    // Shard numbers are contiguous, but a listed id spelled other than
-    // `record-index-NNNN-0` would still leave its keys unread, and an absent
-    // key turns an upsert into a duplicate insert.
-    if let Some(missing) = keys_by_shard.keys().next() {
-        return Err(CoreError::MetadataTable(format!(
-            "record keys route to record index file group {missing}, which is not in the record_index partition ({num_groups} file groups listed)"
-        )));
-    }
+    Ok(Some((slices, file_sizes)))
+}
 
+/// A file group of an index partition: file id, base file and log files.
+pub(super) type IndexSlice = (String, Option<String>, Vec<String>);
+
+/// What to read of one index file group: the keys, its base file and its logs.
+pub(super) type IndexShard = (Arc<KeyPredicate>, Option<String>, Vec<String>);
+
+/// The entries of one index file group, folded together in commit order.
+pub(super) trait IndexEntries: Default + Send + 'static {
+    /// Fold `records` in, later records overriding earlier ones and a tombstone
+    /// removing the key.
+    ///
+    /// Data records are already narrowed to the requested keys. Delete blocks
+    /// arrive whole, since a delete block names every key its commit removed,
+    /// so `matcher` has to drop those tombstones.
+    fn apply(
+        &mut self,
+        records: &[HFileRecord],
+        schema: Option<&AvroSchema>,
+        matcher: &KeyMatcher<'_>,
+    ) -> Result<()>;
+
+    /// Whether these entries are more than `limit`, so that the rest of the base
+    /// file need not be read.
+    fn stop_at(&mut self, _limit: usize) -> bool {
+        false
+    }
+}
+
+/// Read and fold each of `shards` of an index partition, in order.
+///
+/// `as_of` and `snapshot_valid_instants` are as for [`lookup_as_of`], and
+/// `limit` is for [`IndexEntries::stop_at`].
+pub(super) async fn read_index_shards<F: IndexEntries>(
+    table: &Table,
+    storage: &Arc<Storage>,
+    touched: Vec<IndexShard>,
+    file_sizes: &HashMap<String, u64>,
+    as_of: Option<&str>,
+    snapshot_valid_instants: Option<&HashSet<String>>,
+    limit: usize,
+) -> Result<Vec<F>> {
     // Only trust log blocks whose instant completed on the data timeline
     // (Java getValidInstantTimestamps): orphan MDT commits are skipped.
     let range = if touched.iter().any(|(_, _, logs)| !logs.is_empty()) {
@@ -263,14 +366,14 @@ async fn lookup_as_of(
     let whole_below =
         hfile_whole_read_max_size(&table.hudi_configs)?.min(HFILE_WHOLE_READ_WITH_KEYS_MAX_SIZE);
 
-    // Shards hold disjoint keys, so each is folded on its own and the maps
-    // are combined afterwards.
+    // Shards hold disjoint keys, so each is folded on its own and the caller
+    // combines them.
     let concurrency = record_index_lookup_concurrency(&table.hudi_configs)?;
     // The same ceiling holds for the log files of all shards together, which
     // are read whole.
     let log_reads = Arc::new(tokio::sync::Semaphore::new(concurrency.max(1)));
     let range = range.map(Arc::new);
-    let per_shard = bounded_in_order(&touched, concurrency, |(predicate, base, logs)| {
+    bounded_in_order(&touched, concurrency, |(predicate, base, logs)| {
         let storage = storage.clone();
         let hudi_configs = table.hudi_configs.clone();
         let range = range.clone();
@@ -297,15 +400,17 @@ async fn lookup_as_of(
                     .await
             };
             let read_base = async {
-                let mut merged = Located::default();
+                let mut merged = F::default();
                 let Some(base) = &base else {
                     return Ok(merged);
                 };
+                // `{partition}/{file name}`, for errors.
+                let partition = base.rsplit('/').nth(1).unwrap_or(base);
                 let reader =
                     HFileReader::open_sized(storage.as_ref(), base, whole_below, base_size)
                         .await
                         .map_err(|e| {
-                            CoreError::HFile(format!("failed to open record_index base: {e:?}"))
+                            CoreError::HFile(format!("failed to open {partition} base: {e:?}"))
                         })?;
                 let blocks = reader.blocks_for_predicate(predicate);
                 // A scattered batch can select most blocks of a large shard, so
@@ -316,35 +421,30 @@ async fn lookup_as_of(
                     None => vec![blocks],
                 };
                 let schema = reader.get_avro_schema().map_err(|e| {
-                    CoreError::HFile(format!("failed to read record_index schema: {e:?}"))
+                    CoreError::HFile(format!("failed to read {partition} schema: {e:?}"))
                 })?;
                 for window in windows {
                     let records = reader
                         .read_admitted_records_batched(&window, |key| matcher.admits(key))
                         .await
                         .map_err(|e| {
-                            CoreError::HFile(format!("failed to read record_index base: {e:?}"))
+                            CoreError::HFile(format!("failed to read {partition} base: {e:?}"))
                         })?;
-                    apply_hfile_records(&mut merged, &records, schema, &matcher)?;
+                    merged.apply(&records, schema, &matcher)?;
+                    if merged.stop_at(limit) {
+                        break;
+                    }
                 }
                 Ok::<_, CoreError>(merged)
             };
             let (mut merged, log_groups) = futures::try_join!(read_base, scan_logs)?;
             for HFileRecordGroup { schema, records } in log_groups {
-                apply_hfile_records(&mut merged, &records, schema.as_deref(), &matcher)?;
+                merged.apply(&records, schema.as_deref(), &matcher)?;
             }
             Ok::<_, CoreError>(merged)
         })
     })
-    .await?;
-    let mut found = Located::with_capacity_and_hasher(
-        per_shard.iter().map(HashMap::len).sum(),
-        Default::default(),
-    );
-    for shard in per_shard {
-        found.extend(shard);
-    }
-    Ok(Some(found))
+    .await
 }
 
 /// The most shards a lookup reads at once when no concurrency is configured.
@@ -401,41 +501,36 @@ async fn log_block_instants(
     })
 }
 
-/// Fold `records` into `merged`, later records overriding earlier ones and a
-/// tombstone removing the key.
-///
-/// Data records reach here already narrowed to admitted, UTF-8 keys by both
-/// callers. Delete blocks arrive whole, since a delete block names every key its
-/// commit removed, so `matcher` still drops those tombstones; the UTF-8 check is
-/// only a guard.
-fn apply_hfile_records(
-    merged: &mut Located,
-    records: &[HFileRecord],
-    schema: Option<&AvroSchema>,
-    matcher: &KeyMatcher<'_>,
-) -> Result<()> {
-    let decoder = RecordIndexDecoder::new(schema)?;
-    for record in records {
-        let Some(key) = record.key_as_str().filter(|key| matcher.admits(key)) else {
-            continue;
-        };
-        match decoder.decode_location(record.value())? {
-            Some(entry) => {
-                merged.insert(
-                    key.to_string(),
-                    LoadedLocation {
-                        file_id: entry.file_id,
-                        partition_path: entry.partition_path,
-                        instant_time_millis: entry.instant_time_millis,
-                    },
-                );
-            }
-            None => {
-                merged.remove(key);
+impl IndexEntries for Located {
+    fn apply(
+        &mut self,
+        records: &[HFileRecord],
+        schema: Option<&AvroSchema>,
+        matcher: &KeyMatcher<'_>,
+    ) -> Result<()> {
+        let decoder = RecordIndexDecoder::new(schema)?;
+        for record in records {
+            let Some(key) = record.key_as_str().filter(|key| matcher.admits(key)) else {
+                continue;
+            };
+            match decoder.decode_location(record.value())? {
+                Some(entry) => {
+                    self.insert(
+                        key.to_string(),
+                        LoadedLocation {
+                            file_id: entry.file_id,
+                            partition_path: entry.partition_path,
+                            instant_time_millis: entry.instant_time_millis,
+                        },
+                    );
+                }
+                None => {
+                    self.remove(key);
+                }
             }
         }
+        Ok(())
     }
-    Ok(())
 }
 
 /// Whether the table's record index is available for use.
@@ -1094,7 +1189,8 @@ mod tests {
             for keys in &probes {
                 let predicate = KeyPredicate::Keys(keys.iter().map(|k| k.to_string()).collect());
                 let mut expected = Located::default();
-                apply_hfile_records(&mut expected, &all, schema.as_ref(), &predicate.matcher())
+                expected
+                    .apply(&all, schema.as_ref(), &predicate.matcher())
                     .unwrap();
                 let found = lookup_record_index(&table, storage.clone(), keys)
                     .await
