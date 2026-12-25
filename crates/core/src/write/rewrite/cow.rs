@@ -926,12 +926,7 @@ pub(super) async fn commit_merge_plans(
             None
         } else {
             Some(std::sync::Arc::new(
-                table
-                    .create_file_group_reader_with_options(
-                        Some(&ReadOptions::new()),
-                        std::iter::empty::<(&str, String)>(),
-                    )
-                    .await?,
+                table.create_file_group_reader_for_write().await?,
             ))
         },
         instant: instant.to_string(),
