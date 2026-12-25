@@ -563,7 +563,10 @@ impl Storage {
     /// Only the object metadata is fetched here; no file bytes are read until
     /// the caller reads.
     pub async fn get_streaming_storage_reader(&self, relative_path: &str) -> Result<StorageReader> {
-        let window_size = crate::storage::reader::stream_window_size(&self.hudi_configs)?;
+        let window_size =
+            crate::storage::reader::stream_window_size(&self.hudi_configs).map_err(|e| {
+                StorageError::ReaderError(std::io::Error::new(std::io::ErrorKind::InvalidInput, e))
+            })?;
         let obj_url = join_url_segments(&self.base_url, &[relative_path])?;
         let obj_path = ObjPath::from_url_path(obj_url.path())?;
         let obj_store = self.object_store.clone();
@@ -591,7 +594,10 @@ impl Storage {
         let obj_url = join_url_segments(&self.base_url, &[relative_path])?;
         let obj_path = ObjPath::from_url_path(obj_url.path())?;
         let obj_store = self.object_store.clone();
-        let window_size = crate::storage::reader::stream_window_size(&self.hudi_configs)?;
+        let window_size =
+            crate::storage::reader::stream_window_size(&self.hudi_configs).map_err(|e| {
+                StorageError::ReaderError(std::io::Error::new(std::io::ErrorKind::InvalidInput, e))
+            })?;
         let first = object_store::GetOptions {
             range: Some(object_store::GetRange::Bounded(0..window_size)),
             ..Default::default()
@@ -1563,36 +1569,5 @@ mod tests {
 
         let data = storage.get_file_data("timeline/0001.commit").await.unwrap();
         assert_eq!(data.as_ref(), b"first", "loser must not clobber the winner");
-    }
-
-    #[tokio::test]
-    async fn test_get_streaming_storage_reader_invalid_window_size_returns_config_error() {
-        use crate::config::error::ConfigError;
-        use crate::error::CoreError;
-
-        let dir = tempfile::tempdir().unwrap();
-        let base_url = Url::from_directory_path(dir.path()).unwrap();
-        let configs = Arc::new(HudiConfigs::new([
-            (HudiTableConfig::BasePath.as_ref(), base_url.as_str()),
-            (reader::CONFIG_DFS_BUFFER_MAX_SIZE, "abc"),
-        ]));
-        let storage = Storage::new(Arc::new(HashMap::new()), configs).unwrap();
-
-        let err = storage
-            .get_streaming_storage_reader("does_not_exist.log")
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(
-                err,
-                error::StorageError::ConfigError(ConfigError::InvalidValue(_))
-            ),
-            "expected StorageError::ConfigError, got: {err:?}"
-        );
-        let core_err = CoreError::from(err);
-        assert!(
-            matches!(core_err, CoreError::Config(ConfigError::InvalidValue(_))),
-            "expected CoreError::Config, got: {core_err:?}"
-        );
     }
 }

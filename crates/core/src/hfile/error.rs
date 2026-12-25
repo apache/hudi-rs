@@ -49,9 +49,6 @@ pub enum HFileError {
     #[error("IO error: {0}")]
     IoError(#[from] io::Error),
 
-    #[error("Config error: {0}")]
-    Config(#[from] crate::config::error::ConfigError),
-
     #[error("Unexpected block type: expected {expected}, got {actual}")]
     UnexpectedBlockType { expected: String, actual: String },
 

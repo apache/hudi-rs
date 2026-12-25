@@ -50,9 +50,6 @@ pub enum StorageError {
     ReaderError(#[from] std::io::Error),
 
     #[error(transparent)]
-    ConfigError(#[from] crate::config::error::ConfigError),
-
-    #[error(transparent)]
     ParquetError(#[from] parquet::errors::ParquetError),
 
     #[cfg(feature = "lance")]

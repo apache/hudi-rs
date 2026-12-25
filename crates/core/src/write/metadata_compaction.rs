@@ -343,10 +343,7 @@ async fn slices_to_compact(storage: &Storage) -> Result<Vec<SliceToCompact>> {
 /// found here, the compaction is skipped before anything is fenced or read
 /// whole, which every write past the threshold would otherwise repeat.
 async fn base_schemas_match(storage: &Storage, slices: &[SliceToCompact]) -> Result<bool> {
-    let hfile_error = |e: crate::hfile::HFileError| match e {
-        crate::hfile::HFileError::Config(cfg) => CoreError::Config(cfg),
-        other => CoreError::HFile(other.to_string()),
-    };
+    let hfile_error = |e: crate::hfile::HFileError| CoreError::HFile(e.to_string());
     let output = metadata_schema()?.canonical_form();
     for path in slices.iter().filter_map(|slice| slice.base_path.as_deref()) {
         let reader = HFileReader::open_ranged(storage, path)

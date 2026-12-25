@@ -302,7 +302,9 @@ impl HFileReader {
         let reader = storage
             .get_streaming_storage_reader(relative_path)
             .await
-            .map_err(|e| Self::map_open_storage_error(relative_path, e))?;
+            .map_err(|e| {
+                HFileError::InvalidFormat(format!("Failed to open HFile {relative_path}: {e:?}"))
+            })?;
         if reader.file_len() <= whole_read_max_size {
             return Self::open(storage, relative_path).await;
         }
@@ -319,20 +321,10 @@ impl HFileReader {
         let reader = storage
             .get_streaming_storage_reader(relative_path)
             .await
-            .map_err(|e| Self::map_open_storage_error(relative_path, e))?;
+            .map_err(|e| {
+                HFileError::InvalidFormat(format!("Failed to open HFile {relative_path}: {e:?}"))
+            })?;
         Self::open_ranged_with(storage, relative_path, reader).await
-    }
-
-    fn map_open_storage_error(
-        relative_path: &str,
-        err: crate::storage::error::StorageError,
-    ) -> HFileError {
-        match err {
-            crate::storage::error::StorageError::ConfigError(cfg) => HFileError::Config(cfg),
-            other => HFileError::InvalidFormat(format!(
-                "Failed to open HFile {relative_path}: {other:?}"
-            )),
-        }
     }
 
     /// Open in ranges from a storage reader already in hand.
@@ -384,7 +376,8 @@ impl HFileReader {
                 ))
             })?;
 
-        let window_budget = crate::storage::reader::stream_window_size(&storage.hudi_configs)?;
+        let window_budget = crate::storage::reader::stream_window_size(&storage.hudi_configs)
+            .map_err(|e| HFileError::InvalidFormat(format!("{e}")))?;
         let mut reader = Self::with_source(
             Source::Ranged {
                 fetcher,

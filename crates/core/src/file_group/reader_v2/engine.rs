@@ -1256,10 +1256,9 @@ impl HoodieFileGroupReader {
                 .read_data(&path, options)
                 .await
                 .map_err(|e| {
-                    crate::file_group::reader::map_base_file_storage_error(
-                        format_args!("Failed to read base file '{path}'"),
-                        e,
-                    )
+                    CoreError::ReadFileSliceError(format!(
+                        "Failed to read base file '{path}': {e:?}"
+                    ))
                 })?;
             let schema = batch.schema();
             if !self.base_file_in_range()? {
@@ -1457,10 +1456,9 @@ impl HoodieFileGroupReader {
                 .take()
             {
                 Some(schema_error) => schema_error,
-                None => crate::file_group::reader::map_base_file_storage_error(
-                    format_args!("Failed to open base file stream '{path}'"),
-                    e,
-                ),
+                None => CoreError::ReadFileSliceError(format!(
+                    "Failed to open base file stream '{path}': {e:?}"
+                )),
             }
         })?;
 

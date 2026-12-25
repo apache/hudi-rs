@@ -304,11 +304,8 @@ async fn lookup_as_of(
                 let reader =
                     HFileReader::open_sized(storage.as_ref(), base, whole_below, base_size)
                         .await
-                        .map_err(|e| match e {
-                            crate::hfile::HFileError::Config(cfg) => CoreError::Config(cfg),
-                            other => CoreError::HFile(format!(
-                                "failed to open record_index base: {other:?}"
-                            )),
+                        .map_err(|e| {
+                            CoreError::HFile(format!("failed to open record_index base: {e:?}"))
                         })?;
                 let blocks = reader.blocks_for_predicate(predicate);
                 // A scattered batch can select most blocks of a large shard, so
