@@ -53,6 +53,7 @@ use crate::table::Table;
 use crate::timeline::instant::Action;
 use crate::timeline::selector::InstantRange;
 use crate::util::concurrency::bounded_in_order;
+use crate::write::rollback::PendingInstant;
 
 const METADATA_BASE: &str = ".hoodie/metadata";
 pub(crate) const MDT_TIMELINE: &str = ".hoodie/metadata/.hoodie/timeline";
@@ -176,6 +177,10 @@ pub(crate) fn metadata_compaction_not_due(table: &Table) -> bool {
 /// compaction reach the threshold. Called with the table lock held, after
 /// the data instant completed; returns the compaction instant, if one ran.
 ///
+/// A compaction left pending, by a crash or by another engine, runs first
+/// under its own instant and plan, whatever the threshold (Java
+/// `runAnyPendingCompactions`), and no new one is planned on that write.
+///
 /// Skips while any data instant is pending. The compaction leaves out such an
 /// instant's metadata log blocks. When its metadata delta commit has already
 /// completed, its log files also stay on the superseded slice, because a log
@@ -194,52 +199,51 @@ pub(crate) async fn compact_metadata_table_if_needed(
     let max_delta_commits = max_delta_commits(table);
     let storage = table.file_system_view.storage.clone();
     let timeline = crate::write::rollback::list_timeline(storage.as_ref(), MDT_TIMELINE).await?;
-    let mut blocked = false;
-    for pending in &timeline.pending {
-        if pending.action == "compaction" {
-            rollback_metadata_compaction(
-                storage.as_ref(),
-                &pending.timestamp,
-                &pending.fencing_files,
-            )
-            .await?;
-        } else {
-            blocked = true;
+    let (pending_compactions, others): (Vec<_>, Vec<_>) = timeline
+        .pending
+        .iter()
+        .partition(|pending| pending.action == "compaction");
+    if !others.is_empty() {
+        return Ok(None);
+    }
+    if pending_compactions.is_empty() {
+        let latest_compaction = timeline
+            .completed
+            .iter()
+            .filter(|(_, action)| action == "commit")
+            .map(|(instant, _)| instant.as_str())
+            .max();
+        let delta_commits = timeline
+            .completed
+            .iter()
+            .filter(|(instant, action)| {
+                action == "deltacommit"
+                    && latest_compaction.is_none_or(|latest| instant.as_str() > latest)
+            })
+            .count();
+        if delta_commits < max_delta_commits {
+            return Ok(None);
         }
-    }
-    if blocked {
-        return Ok(None);
-    }
-    let latest_compaction = timeline
-        .completed
-        .iter()
-        .filter(|(_, action)| action == "commit")
-        .map(|(instant, _)| instant.as_str())
-        .max();
-    let delta_commits = timeline
-        .completed
-        .iter()
-        .filter(|(instant, action)| {
-            action == "deltacommit"
-                && latest_compaction.is_none_or(|latest| instant.as_str() > latest)
-        })
-        .count();
-    if delta_commits < max_delta_commits {
-        return Ok(None);
     }
     if !table.timeline.all_pending_instant_times().await?.is_empty() {
         return Ok(None);
+    }
+    if !pending_compactions.is_empty() {
+        let mut ran = None;
+        for pending in pending_compactions {
+            match run_pending_metadata_compaction(table, pending, codec).await? {
+                Some(instant) => ran = Some(instant),
+                None => break,
+            }
+        }
+        return Ok(ran);
     }
 
     let slices = slices_to_compact(storage.as_ref()).await?;
     if slices.is_empty() || !base_schemas_match(storage.as_ref(), &slices).await? {
         return Ok(None);
     }
-    table.timeline.reload_completed_commits().await?;
-    let mdt = table.new_metadata_table().await?;
-    let valid = table.latest_valid_instant_timestamps(&mdt).await?;
-    let range = InstantRange::exact_match(valid, "UTC");
-    let version = crate::write::metadata::current_stats_index_version(table).await?;
+    let (range, version) = compaction_inputs(table).await?;
     let instant = crate::write::append::generate_instant_time(
         &crate::write::metadata::timeline_timezone(&table.hudi_configs),
     )
@@ -271,6 +275,180 @@ pub(crate) async fn compact_metadata_table_if_needed(
     }
 }
 
+/// The log blocks a compaction admits, by the reader's valid-instant set, and
+/// the stats index version it writes.
+async fn compaction_inputs(table: &mut Table) -> Result<(InstantRange, StatsIndexVersion)> {
+    table.timeline.reload_completed_commits().await?;
+    let mdt = table.new_metadata_table().await?;
+    let valid = table.latest_valid_instant_timestamps(&mdt).await?;
+    let range = InstantRange::exact_match(valid, "UTC");
+    let version = crate::write::metadata::current_stats_index_version(table).await?;
+    Ok((range, version))
+}
+
+/// Run a pending metadata table compaction under its own instant and plan,
+/// as Java does, rather than deleting it: another engine may have scheduled
+/// it, and its next write expects to find it. An inflight one first loses the
+/// base files it wrote, which may carry another writer's write token. Returns
+/// `None`, and leaves the plan in place for the engine that scheduled it, when
+/// this writer cannot run it as planned.
+async fn run_pending_metadata_compaction(
+    table: &mut Table,
+    pending: &PendingInstant,
+    codec: CompressionCodec,
+) -> Result<Option<String>> {
+    let storage = table.file_system_view.storage.clone();
+    let instant = pending.timestamp.as_str();
+    let left_in_place = |reason: &str| {
+        log::warn!("pending metadata table compaction {instant} left in place: {reason}");
+        Ok(None)
+    };
+    let requested = format!("{MDT_TIMELINE}/{instant}.compaction.requested");
+    let plan = match storage.get_file_data(&requested).await {
+        Ok(bytes) => CompactionPlan::from_avro_bytes(&bytes),
+        Err(crate::storage::error::StorageError::ObjectStoreError(
+            object_store::Error::NotFound { .. },
+        )) => return left_in_place("its plan is missing"),
+        Err(error) => return Err(error.into()),
+    };
+    let Ok(plan) = plan else {
+        return left_in_place("its plan cannot be read");
+    };
+    let slices = match planned_slices(storage.as_ref(), &plan, instant).await? {
+        Ok(slices) => slices,
+        Err(reason) => return left_in_place(&reason),
+    };
+    if !base_schemas_match(storage.as_ref(), &slices).await? {
+        return left_in_place("a planned base file has another schema");
+    }
+    if pending
+        .fencing_files
+        .iter()
+        .any(|name| name.ends_with(".inflight"))
+    {
+        delete_compaction_base_files(storage.as_ref(), instant).await?;
+    } else {
+        storage
+            .put_file_if_absent(
+                &format!("{MDT_TIMELINE}/{instant}.compaction.inflight"),
+                Vec::new(),
+            )
+            .await?;
+    }
+    let (range, version) = compaction_inputs(table).await?;
+    match write_compacted_slices(table, &slices, &range, version, instant, codec).await {
+        Ok(stats) => {
+            let timezone = crate::write::metadata::timeline_timezone(&table.hudi_configs);
+            complete_metadata_compaction(storage.as_ref(), instant, stats, &timezone).await?;
+            Ok(Some(instant.to_string()))
+        }
+        Err(error) => {
+            // The plan stays inflight, so the next write runs it again.
+            let _ = delete_compaction_base_files(storage.as_ref(), instant).await;
+            Err(error)
+        }
+    }
+}
+
+/// The slices `plan`, scheduled at `instant`, compacts, each with its planned
+/// base file and log files in slice order, or why this writer cannot run the
+/// plan: it has no operations, which would complete as a compaction that
+/// wrote nothing and reset the delta commit count; a partition whose payload
+/// semantics it does not know; or a file group whose latest slice no longer
+/// holds the planned files, or holds a log file the plan leaves out that
+/// completed before `instant`, whose changes the new base file would hide. A
+/// log file that completed at or after `instant` is left out on purpose and
+/// stays on the slice.
+async fn planned_slices(
+    storage: &Storage,
+    plan: &CompactionPlan,
+    instant: &str,
+) -> Result<std::result::Result<Vec<SliceToCompact>, String>> {
+    use std::str::FromStr;
+    if plan.operations.as_ref().is_none_or(Vec::is_empty) {
+        return Ok(Err("it has no operations".to_string()));
+    }
+    let mut by_partition: BTreeMap<&str, Vec<&CompactionOperation>> = BTreeMap::new();
+    for operation in plan.operations.iter().flatten() {
+        let Some(partition) = operation.partition_path.as_deref() else {
+            return Ok(Err("an operation names no partition".to_string()));
+        };
+        by_partition.entry(partition).or_default().push(operation);
+    }
+    let mut slices = Vec::new();
+    for (partition, operations) in by_partition {
+        let Some(kind) = MergeKind::of(partition) else {
+            return Ok(Err(format!(
+                "it compacts the {partition} partition, which this writer does not"
+            )));
+        };
+        let Some((latest, _, committed)) =
+            crate::write::metadata::mdt_partition_latest_slices_with_instants(storage, partition)
+                .await?
+        else {
+            return Ok(Err(format!("the {partition} partition does not exist")));
+        };
+        for operation in operations {
+            let Some(file_id) = operation.file_id.as_deref() else {
+                return Ok(Err(format!(
+                    "an operation in {partition} names no file group"
+                )));
+            };
+            let Some((_, base_path, log_paths)) = latest.iter().find(|(id, ..)| id == file_id)
+            else {
+                return Ok(Err(format!("{partition}/{file_id} has no file slice")));
+            };
+            if base_path.as_deref().map(file_name)
+                != operation.data_file_path.as_deref().map(file_name)
+            {
+                return Ok(Err(format!(
+                    "{partition}/{file_id} no longer has the planned base file"
+                )));
+            }
+            let planned: HashSet<&str> = operation
+                .delta_file_paths
+                .iter()
+                .flatten()
+                .map(|path| file_name(path))
+                .collect();
+            for path in log_paths
+                .iter()
+                .filter(|path| !planned.contains(file_name(path)))
+            {
+                let log = crate::file_group::log_file::LogFile::from_str(file_name(path))?;
+                let completion = committed
+                    .completion_time(&log.delta_commit_time)
+                    .unwrap_or(&log.delta_commit_time);
+                if committed.is_committed(&log.delta_commit_time) && completion < instant {
+                    return Ok(Err(format!(
+                        "{partition}/{file_id} has log file {}, which completed before the plan \
+                         and is not in it",
+                        file_name(path)
+                    )));
+                }
+            }
+            let log_paths: Vec<String> = log_paths
+                .iter()
+                .filter(|path| planned.contains(file_name(path)))
+                .cloned()
+                .collect();
+            if log_paths.len() != planned.len() {
+                return Ok(Err(format!(
+                    "{partition}/{file_id} no longer has every planned log file"
+                )));
+            }
+            slices.push(SliceToCompact {
+                partition: partition.to_string(),
+                file_id: file_id.to_string(),
+                kind,
+                base_path: base_path.clone(),
+                log_paths,
+            });
+        }
+    }
+    Ok(Ok(slices))
+}
+
 /// Delete what a compaction that never completed wrote: its base files, then
 /// its fencing files. Its base files are not read before the commit
 /// completes, and a slice's log files stay where they were.
@@ -279,15 +457,7 @@ async fn rollback_metadata_compaction(
     instant: &str,
     fencing: &[String],
 ) -> Result<()> {
-    let suffix = format!("_{instant}.hfile");
-    for partition in list_metadata_partitions(storage).await? {
-        let dir = format!("{METADATA_BASE}/{partition}");
-        for file in storage.list_files(Some(&dir)).await? {
-            if file.name.ends_with(&suffix) {
-                storage.delete_file(&format!("{dir}/{}", file.name)).await?;
-            }
-        }
-    }
+    delete_compaction_base_files(storage, instant).await?;
     for name in fencing
         .iter()
         .filter(|name| name.ends_with(".inflight"))
@@ -299,6 +469,21 @@ async fn rollback_metadata_compaction(
                 object_store::Error::NotFound { .. },
             )) => {}
             Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
+/// Delete the base files written under compaction `instant`, whatever their
+/// write token.
+async fn delete_compaction_base_files(storage: &Storage, instant: &str) -> Result<()> {
+    let suffix = format!("_{instant}.hfile");
+    for partition in list_metadata_partitions(storage).await? {
+        let dir = format!("{METADATA_BASE}/{partition}");
+        for file in storage.list_files(Some(&dir)).await? {
+            if file.name.ends_with(&suffix) {
+                storage.delete_file(&format!("{dir}/{}", file.name)).await?;
+            }
         }
     }
     Ok(())
@@ -1410,10 +1595,49 @@ mod tests {
         );
     }
 
-    /// A pending data instant holds compaction back; a compaction a crash
-    /// left pending is rolled back before the next one runs.
+    /// Schedules a compaction of the metadata table's current slices without
+    /// running it, as a Java writer can leave one, and returns its instant.
+    /// With `inflight` it is also moved to inflight with a partly written base
+    /// file under a Java write token.
+    async fn schedule_metadata_compaction(table: &Table, inflight: bool) -> String {
+        let storage = table.file_system_view.storage.clone();
+        let slices = slices_to_compact(storage.as_ref()).await.unwrap();
+        assert!(!slices.is_empty());
+        let instant = crate::write::append::generate_instant_time(
+            &crate::write::metadata::timeline_timezone(&table.hudi_configs),
+        )
+        .await;
+        storage
+            .put_file(
+                &format!("{MDT_TIMELINE}/{instant}.compaction.requested"),
+                compaction_plan(&slices).to_avro_bytes().unwrap(),
+            )
+            .await
+            .unwrap();
+        if inflight {
+            storage
+                .put_file(
+                    &format!("{MDT_TIMELINE}/{instant}.compaction.inflight"),
+                    Vec::new(),
+                )
+                .await
+                .unwrap();
+            storage
+                .put_file(
+                    &format!("{METADATA_BASE}/files/files-0000-0_0-19-21_{instant}.hfile"),
+                    b"half a base file".to_vec(),
+                )
+                .await
+                .unwrap();
+        }
+        instant
+    }
+
+    /// A pending data instant holds compaction back, and a pending metadata
+    /// compaction with it, which stays as it was until the data instant is
+    /// gone.
     #[tokio::test]
-    async fn test_metadata_compaction_waits_for_pending_writes_and_rolls_back() {
+    async fn test_metadata_compaction_waits_for_pending_writes() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path();
         let mut table = indexed_table(path, TableTypeValue::MergeOnRead, "1000").await;
@@ -1441,41 +1665,259 @@ mod tests {
                 .unwrap(),
             None
         );
+        let scheduled = schedule_metadata_compaction(&handle, false).await;
+        let timeline = metadata_timeline_files(path);
+        assert_eq!(
+            compact_metadata_table_if_needed(&mut handle, DEFAULT_METADATA_HFILE_CODEC)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(metadata_timeline_files(path), timeline);
+
         for state in ["deltacommit.inflight", "deltacommit.requested"] {
             storage
                 .delete_file(&format!(".hoodie/timeline/{pending}.{state}"))
                 .await
                 .unwrap();
         }
-
-        let crashed = crate::write::append::generate_instant_time("local").await;
-        crate::write::fence_timeline_instant(
-            storage.as_ref(),
-            MDT_TIMELINE,
-            &crashed,
-            Action::Compaction,
-            CompactionPlan::default().to_avro_bytes().unwrap(),
-            Vec::new(),
-        )
-        .await
-        .unwrap();
-        let orphan = path.join(format!(
-            ".hoodie/metadata/files/files-0000-0_0-0-0_{crashed}.hfile"
-        ));
-        std::fs::write(&orphan, b"half a base file").unwrap();
-        let before = metadata_views(path).await;
-        let instant = compact_metadata_table_if_needed(&mut handle, DEFAULT_METADATA_HFILE_CODEC)
-            .await
-            .unwrap()
-            .expect("the crashed compaction no longer blocks");
-        assert!(!orphan.exists());
-        assert!(
-            metadata_timeline_files(path)
-                .iter()
-                .all(|n| !n.starts_with(&crashed))
+        assert_eq!(
+            compact_metadata_table_if_needed(&mut handle, DEFAULT_METADATA_HFILE_CODEC)
+                .await
+                .unwrap(),
+            Some(scheduled)
         );
-        assert!(instant > crashed);
-        assert_eq!(metadata_views(path).await, before);
+    }
+
+    /// A pending compaction, requested or inflight, runs under its own
+    /// instant and plan whatever the threshold. An inflight one's partly
+    /// written base file is deleted first. Every partition's merged view
+    /// stays as it was, and no new compaction is planned beside it.
+    #[tokio::test]
+    async fn test_a_pending_metadata_compaction_runs_under_its_own_instant() {
+        for inflight in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path();
+            let mut table = indexed_table(path, TableTypeValue::MergeOnRead, "1000").await;
+            write_history(&mut table).await;
+            let scheduled = schedule_metadata_compaction(&table, inflight).await;
+            let partial = path.join(format!(
+                ".hoodie/metadata/files/files-0000-0_0-19-21_{scheduled}.hfile"
+            ));
+            assert_eq!(partial.exists(), inflight);
+            let before = metadata_views(path).await;
+            let rows = data_rows(path).await;
+
+            let instant =
+                compact_metadata_table_if_needed(&mut table, DEFAULT_METADATA_HFILE_CODEC)
+                    .await
+                    .unwrap();
+            assert_eq!(
+                instant.as_deref(),
+                Some(scheduled.as_str()),
+                "inflight={inflight}"
+            );
+            assert!(!partial.exists());
+            let timeline = metadata_timeline_files(path);
+            assert!(timeline.contains(&format!("{scheduled}.compaction.requested")));
+            let commits: Vec<&String> =
+                timeline.iter().filter(|n| n.ends_with(".commit")).collect();
+            assert_eq!(commits.len(), 1, "{timeline:?}");
+            assert!(commits[0].starts_with(&format!("{scheduled}_")));
+            let storage = table.file_system_view.storage.clone();
+            for partition in table.get_metadata_table_partitions() {
+                let slices = crate::write::metadata::mdt_partition_latest_slices(
+                    storage.as_ref(),
+                    &partition,
+                )
+                .await
+                .unwrap();
+                assert!(
+                    slices.iter().any(|(_, base, _)| base
+                        .as_deref()
+                        .is_some_and(|b| b.ends_with(&format!("_0-0-0_{scheduled}.hfile")))),
+                    "{partition} got no compacted base"
+                );
+                for (file_id, _, logs) in slices {
+                    assert!(logs.is_empty(), "{partition}/{file_id} kept {logs:?}");
+                }
+            }
+            assert_eq!(metadata_views(path).await, before, "inflight={inflight}");
+            assert_eq!(data_rows(path).await, rows);
+        }
+    }
+
+    /// A write below the threshold runs the pending compaction another
+    /// engine scheduled, and its own metadata log files, which completed
+    /// after the compaction was requested, land on the compacted base files.
+    #[tokio::test]
+    async fn test_a_write_runs_a_pending_metadata_compaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let mut table = indexed_table(path, TableTypeValue::CopyOnWrite, "1000").await;
+        write_history(&mut table).await;
+        let scheduled = schedule_metadata_compaction(&table, false).await;
+        let mut expected = data_rows(path).await;
+
+        table.upsert([batch(&[("b", "sf", 4, 21)])]).await.unwrap();
+        expected.push(("b".into(), "sf".into(), 4, 21));
+        expected.sort();
+        let timeline = metadata_timeline_files(path);
+        let commits: Vec<&String> = timeline.iter().filter(|n| n.ends_with(".commit")).collect();
+        assert_eq!(commits.len(), 1, "{timeline:?}");
+        assert!(commits[0].starts_with(&format!("{scheduled}_")));
+        let storage = table.file_system_view.storage.clone();
+        let files = crate::write::metadata::mdt_partition_latest_slices(storage.as_ref(), "files")
+            .await
+            .unwrap();
+        assert!(
+            files.iter().all(|(_, base, logs)| base
+                .as_deref()
+                .is_some_and(|b| b.ends_with(&format!("_{scheduled}.hfile")))
+                && !logs.is_empty()),
+            "{files:?}"
+        );
+        assert_eq!(data_rows(path).await, expected);
+    }
+
+    /// A pending compaction this writer cannot run as planned is left in
+    /// place for the engine that scheduled it, and holds back new ones: one
+    /// with no operations, one naming a partition whose payload semantics
+    /// this writer does not know, one whose planned log file is gone, and one
+    /// that leaves out a log file which completed before it was scheduled.
+    #[tokio::test]
+    async fn test_a_pending_metadata_compaction_it_cannot_run_is_left_in_place() {
+        for case in [
+            "no operations",
+            "unknown partition",
+            "missing log",
+            "unplanned log",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path();
+            let mut table = indexed_table(path, TableTypeValue::MergeOnRead, "1000").await;
+            write_history(&mut table).await;
+            let mut table =
+                Table::new_with_options(path.to_str().unwrap(), [(MAX_DELTA_COMMITS, "1")])
+                    .await
+                    .unwrap();
+            let storage = table.file_system_view.storage.clone();
+            let mut slices = slices_to_compact(storage.as_ref()).await.unwrap();
+            let partitions = list_metadata_partitions(storage.as_ref()).await.unwrap();
+            match case {
+                "no operations" => slices.clear(),
+                "unknown partition" => slices[0].partition = "secondary_index_idx".to_string(),
+                "missing log" => {
+                    let first = &mut slices[0];
+                    let gone = format!(
+                        "{METADATA_BASE}/{}/.{}_20000101000000000.log.1_0-0-0",
+                        first.partition, first.file_id
+                    );
+                    first.log_paths.push(gone);
+                }
+                _ => {
+                    slices[0].log_paths.pop().unwrap();
+                }
+            }
+            let scheduled = crate::write::append::generate_instant_time(
+                &crate::write::metadata::timeline_timezone(&table.hudi_configs),
+            )
+            .await;
+            crate::write::fence_timeline_instant(
+                storage.as_ref(),
+                MDT_TIMELINE,
+                &scheduled,
+                Action::Compaction,
+                compaction_plan(&slices).to_avro_bytes().unwrap(),
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+            let timeline = metadata_timeline_files(path);
+            assert_eq!(
+                compact_metadata_table_if_needed(&mut table, DEFAULT_METADATA_HFILE_CODEC)
+                    .await
+                    .unwrap(),
+                None,
+                "{case}"
+            );
+            assert_eq!(metadata_timeline_files(path), timeline, "{case}");
+            for partition in &partitions {
+                assert!(
+                    std::fs::read_dir(path.join(METADATA_BASE).join(partition))
+                        .unwrap()
+                        .all(|e| !e
+                            .unwrap()
+                            .file_name()
+                            .to_string_lossy()
+                            .ends_with(&format!("_{scheduled}.hfile"))),
+                    "{case}: {partition}"
+                );
+            }
+        }
+    }
+
+    /// A pending compaction whose base file write fails stays inflight, with
+    /// nothing written under its instant left behind, and the next write
+    /// completes it under the same instant, with the rows of both writes.
+    #[tokio::test]
+    async fn test_a_failed_run_of_a_pending_metadata_compaction_runs_again() {
+        use crate::storage::fault::{FaultyPutStore, PutFault};
+        for fault in [PutFault::NotLanded, PutFault::LandedThenError] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path();
+            let mut table = indexed_table(path, TableTypeValue::MergeOnRead, "1000").await;
+            write_history(&mut table).await;
+            let scheduled = schedule_metadata_compaction(&table, false).await;
+            let mut expected = data_rows(path).await;
+
+            let storage = table.file_system_view.storage.clone();
+            let faulty =
+                FaultyPutStore::new_for_any_put(storage.object_store.clone(), fault, |path| {
+                    path.as_ref().ends_with(".hfile")
+                });
+            table.file_system_view.storage = Storage::new_with_object_store(
+                storage.base_url.as_ref().clone(),
+                faulty.clone(),
+                storage.hudi_configs.clone(),
+            );
+            table.upsert([batch(&[("b", "sf", 4, 21)])]).await.unwrap();
+            assert!(!faulty.is_armed(), "{fault:?}");
+            expected.push(("b".into(), "sf".into(), 4, 21));
+            expected.sort();
+            let timeline = metadata_timeline_files(path);
+            assert!(
+                timeline.contains(&format!("{scheduled}.compaction.inflight")),
+                "{timeline:?}"
+            );
+            assert!(
+                timeline.iter().all(|n| !n.ends_with(".commit")),
+                "{fault:?}"
+            );
+            for partition in list_metadata_partitions(storage.as_ref()).await.unwrap() {
+                assert!(
+                    std::fs::read_dir(path.join(METADATA_BASE).join(&partition))
+                        .unwrap()
+                        .all(|e| !e
+                            .unwrap()
+                            .file_name()
+                            .to_string_lossy()
+                            .ends_with(&format!("_{scheduled}.hfile"))),
+                    "{fault:?}: {partition}"
+                );
+            }
+            assert_eq!(data_rows(path).await, expected, "{fault:?}");
+
+            table.upsert([batch(&[("f", "la", 5, 60)])]).await.unwrap();
+            expected.push(("f".into(), "la".into(), 5, 60));
+            expected.sort();
+            let timeline = metadata_timeline_files(path);
+            let commits: Vec<&String> =
+                timeline.iter().filter(|n| n.ends_with(".commit")).collect();
+            assert_eq!(commits.len(), 1, "{timeline:?}");
+            assert!(commits[0].starts_with(&format!("{scheduled}_")));
+            assert_eq!(data_rows(path).await, expected, "{fault:?}");
+        }
     }
 
     async fn assert_metadata_codec(table: &Table, gzip: bool, logs: bool, instant: Option<&str>) {
