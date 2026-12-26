@@ -20,6 +20,7 @@ usage: python generate.py <hudi-spark3.5-bundle jar> <new directory> <table>...
 """
 
 import os
+import re
 import subprocess
 import sys
 
@@ -35,6 +36,7 @@ TABLES = {
     "v8_cow": ("cow", ["city", "note"]),
     "cow_rebuilt": ("cow", ["city"]),
     "cow_rebuilt_async": ("cow", ["city"]),
+    "cow_dropped": ("cow", ["city"]),
 }
 
 # One file each, in the partition of the first element. The cities `!` and `~`
@@ -44,6 +46,30 @@ FILES = {
     "b": ("x", [("old", "n1"), ("shared", "n2"), ("", "n3"), ("Z\u00fcrich", "n4")]),
     "c": ("y", [("gone", "n1"), ("shared", "n2"), ("ol", "n3"), ("nul\0l", "n4")]),
 }
+
+# Archives the metadata table's timeline within a few commits. Without cleaning,
+# whose plans hold absolute paths.
+EARLY_ARCHIVAL = (
+    "hoodie.keep.min.commits=4",
+    "hoodie.keep.max.commits=6",
+    "hoodie.clean.automatic=false",
+)
+
+
+def package(name, path):
+    """Zips the table at `path` without its checksum files and this host's address."""
+    for root, _, files in os.walk(path):
+        for file in files:
+            if file.endswith(".crc"):
+                os.remove(os.path.join(root, file))
+            elif file.startswith("hoodie.properties"):
+                with open(os.path.join(root, file), "r+") as properties:
+                    text = re.sub(r"host=[^,\n]*", "host=localhost", properties.read())
+                    properties.seek(0)
+                    properties.write(text)
+                    properties.truncate()
+    subprocess.run(["zip", "-qrX", f"{path}.zip", name], cwd=out, check=True)
+
 
 spark = (
     SparkSession.builder.master("local[1]")
@@ -96,8 +122,19 @@ for name in sys.argv[3:]:
             "id string, city string, note string, ts bigint, p string",
         ).coalesce(1).createOrReplaceTempView("batch")
         spark.sql(f"insert into {table} select * from batch")
+    if name == "cow_dropped":
+        for conf in EARLY_ARCHIVAL:
+            spark.sql(f"set {conf}")
+        for ts in range(2, 14):
+            spark.sql(f"update {table} set note = 'u{ts}', ts = {ts} where id = 'a0'")
     for column in indexed:
         spark.sql(f"create index idx_{column} on {table} ({column})")
+    if name == "cow_dropped":
+        spark.sql(f"drop index idx_city on {table}")
+        for conf in EARLY_ARCHIVAL:
+            spark.sql(f"reset {conf.split('=')[0]}")
+        package(name, path)
+        continue
     spark.sql(f"update {table} set city = 'new', ts = 2 where id = 'b1'")
     if name == "cow_rebuilt":
         spark.sql(f"drop index idx_city on {table}")
@@ -113,9 +150,5 @@ for name in sys.argv[3:]:
         spark.sql(f"delete from {table} where id = 'c1'")
         spark.sql(f"insert into {table} values ('d0', 'shared', 'n5', 3, 'y')")
         spark.sql(f"update {table} set note = 'n6', ts = 4 where id = 'a1'")
-    for root, _, files in os.walk(path):
-        for file in files:
-            if file.endswith(".crc"):
-                os.remove(os.path.join(root, file))
-    subprocess.run(["zip", "-qrX", f"{path}.zip", name], cwd=out, check=True)
+    package(name, path)
 spark.stop()

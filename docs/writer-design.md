@@ -267,7 +267,8 @@ never passes a pending instant. Commit visibility never opens the history: an
 instant below the earliest active instant counts as committed (Java's
 `isBeforeTimelineStarts`), since archival only moves completed instants, and
 the same rule admits MDT base files whose instant the MDT timeline has
-archived. Slice planning on layout 2 reads it only to place the log file of an
+archived. The instants that build an MDT partition sort before every other, so
+they do not count as the earliest, and a pending one is refused by name. Slice planning on layout 2 reads it only to place the log file of an
 archived delta commit that a later base slice follows, when the plans of the
 active compactions after it cannot: it then reads the completion times of those
 instants from the history files whose range holds them. The MDT's own

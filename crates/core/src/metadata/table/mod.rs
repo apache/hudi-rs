@@ -619,7 +619,7 @@ impl Table {
 
 /// Hudi's sentinel prefix for a metadata delta commit written outside the data
 /// timeline (`HoodieTableMetadata.SOLO_COMMIT_TIMESTAMP`).
-const SOLO_COMMIT_TIMESTAMP: &str = "00000000000000";
+pub(crate) const SOLO_COMMIT_TIMESTAMP: &str = "00000000000000";
 
 impl Table {
     /// The valid-instant set as of the data timeline in storage now rather than
@@ -846,15 +846,9 @@ impl Table {
                         .is_none_or(|built| built > unseen)
                 })
             } else if !Self::is_partition_build_instant(build) {
-                // The instants of `create index` sort first whenever they are
-                // from, so they do not show how far archival has come.
                 let archived = timeline
-                    .completed_commits
-                    .iter()
-                    .map(|instant| &instant.requested_time)
-                    .chain(&timeline.pending_instants)
-                    .filter(|instant| !Self::is_partition_build_instant(instant))
-                    .min()
+                    .earliest_active_non_build
+                    .as_ref()
                     .is_some_and(|earliest| build < earliest);
                 !archived || unseen.is_some()
             } else {
