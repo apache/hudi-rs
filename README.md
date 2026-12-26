@@ -732,7 +732,8 @@ println!("{} {} {}", result.num_file_groups, result.num_log_files, result.num_wr
 - Every write runs as a full Hudi transaction: instants are requested and
   completed with completion times, marker files enable automatic rollback of
   crashed writes, and the timeline is archived into the LSM history once it
-  grows past `hoodie.keep.max.commits`.
+  grows past `hoodie.keep.max.commits` and, with a metadata table, a compaction
+  of that table covers the oldest commits.
 - Writes update all metadata table partitions in the same transaction, so
   Spark readers with `hoodie.metadata.enable=true` see consistent listings
   and stats.
@@ -755,7 +756,7 @@ All read APIs accept a `ReadOptions` (Rust) / `HudiReadOptions` (Python) value. 
 - `batch_size` (`with_batch_size`) — rows per batch (streaming only; eager reads return one batch per file slice).
 - `as_of_timestamp` (`with_as_of_timestamp`) — snapshot/time-travel timestamp (defaults to latest commit).
 - `as_of_version` (`with_as_of_version`): the snapshot/time-travel version, the table after its `n`-th completed commit, numbered as `get_history` numbers them.
-- `start_timestamp` / `end_timestamp` (`with_start_timestamp` / `with_end_timestamp`) — incremental range, bounding completion times on table version 8 and later (defaults to the beginning of the timeline…everything committed so far).
+- `start_timestamp` / `end_timestamp` (`with_start_timestamp` / `with_end_timestamp`) — incremental range, bounding completion times on table version 8 and later (defaults to the first commit…everything committed so far). Once commits are archived, a window with no start, or one that starts before the active timeline, fails; [read a snapshot first](https://github.com/apache/hudi-rs/blob/main/docs/python/incremental-reads.md#read-the-whole-table-then-follow-changes).
 - `hudi_options` — Hudi configs for this read (e.g. `hoodie.read.use.read_optimized.mode`). A config that selects *which* read to perform — `hoodie.read.query.type` and the as-of/start/end timestamps — is per-read only and is dropped when set on the table. The rest describe *how* to read: set them on the table and override them here. See [Read configs](#read-configs).
 
 | Stage           | API                                                              | Description                                                                                              |
@@ -777,7 +778,7 @@ silently redirect every later read.
 |-----------------------------------------------------------------|---------------|---------------|--------------------------------------------------------------------------------------------------------------------------|
 | `hoodie.read.query.type`                                        | `snapshot`    | per read      | `snapshot` or `incremental`.                                                                                             |
 | `hoodie.read.as.of.timestamp`                                   | latest commit | per read      | Snapshot time-travel point.                                                                                              |
-| `hoodie.read.start.timestamp` / `hoodie.read.end.timestamp`     | earliest / latest | per read  | Incremental window, half-open `(start, end]`; completion times on table version 8 and later, requested times before. |
+| `hoodie.read.start.timestamp` / `hoodie.read.end.timestamp`     | earliest / latest | per read  | Incremental window, half-open `(start, end]`; completion times on table version 8 and later, requested times before. A start before the active timeline fails once commits are archived. |
 | `hoodie.read.file.group.reader.version`                         | `2`           | table or read | Which file group reader merges a slice. Version 2 is the default; a read it cannot serve falls back to version 1. On MOR tables, version 1 is refused by compaction, by updates with a filter, and by deletes whose filter is not looked up by record key, such as one on another column. |
 | `hoodie.read.use.read_optimized.mode`                           | `false`       | table or read | Read base files only, skipping the log files, on MOR tables.                                                             |
 | `hoodie.read.stream.batch_size`                                 | `1024`        | table or read | Rows per batch for streaming reads.                                                                                      |
