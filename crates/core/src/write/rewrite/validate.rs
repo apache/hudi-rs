@@ -45,6 +45,25 @@ pub(crate) fn ensure_writable_table_version(table: &Table) -> Result<()> {
     Ok(())
 }
 
+/// The writer keeps the partition columns in the files it writes. A table that
+/// leaves them out (`hoodie.datasource.write.drop.partition.columns`) would
+/// get files that hold them next to files that do not.
+pub(crate) fn ensure_keeps_partition_columns(table: &Table) -> Result<()> {
+    use crate::config::table::HudiTableConfig::DropsPartitionFields;
+
+    if table
+        .hudi_configs
+        .get_or_default(DropsPartitionFields)
+        .into()
+    {
+        return Err(CoreError::Unsupported(format!(
+            "writing to a table with `{}` enabled is not supported; it can only be read",
+            DropsPartitionFields.as_ref()
+        )));
+    }
+    Ok(())
+}
+
 /// The writer produces Parquet base files only. A table configured for another
 /// base file format lists only files of that format, so Parquet files written
 /// to it would never be read.

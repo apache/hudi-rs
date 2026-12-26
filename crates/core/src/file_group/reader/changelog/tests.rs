@@ -668,3 +668,39 @@ async fn merged_changelog_and_cdc_streams_end_with_none_when_polled_again() -> R
     assert_eq!(deleted, [(3, 5), (3, 6)]);
     Ok(())
 }
+
+#[tokio::test]
+async fn changelog_reads_refuse_a_table_that_drops_partition_columns() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let base_uri = url::Url::from_directory_path(dir.path())
+        .unwrap()
+        .to_string();
+    let reader = FileGroupReader::builder(base_uri)
+        .with_resolved_options([
+            ("hoodie.table.name", "changes"),
+            ("hoodie.table.type", "COPY_ON_WRITE"),
+            ("hoodie.table.version", "9"),
+            ("hoodie.timeline.layout.version", "2"),
+            ("hoodie.table.recordkey.fields", "id"),
+            ("hoodie.record.merge.mode", "COMMIT_TIME_ORDERING"),
+            ("hoodie.table.partition.fields", "city"),
+            ("hoodie.datasource.write.drop.partition.columns", "true"),
+        ])
+        .build()?;
+    let slice = FileSlicePaths {
+        base_file: Some(format!("sf/{OLD_BASE}")),
+        log_files: vec![],
+    };
+    let changelog = reader.read_changelog_stream(&slice, &projected()).await;
+    let split = CdcFileSplit::BaseFileInsert(format!("sf/{OLD_BASE}"));
+    let cdc = reader
+        .read_cdc_file_split_stream(SECOND, &split, &projected())
+        .await;
+    for result in [changelog, cdc] {
+        let Err(CoreError::Unsupported(message)) = result else {
+            panic!("the read should be refused");
+        };
+        assert!(message.contains("hoodie.datasource.write.drop.partition.columns"));
+    }
+    Ok(())
+}

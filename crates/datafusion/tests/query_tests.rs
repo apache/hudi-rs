@@ -493,7 +493,7 @@ async fn test_partitioned_parquet_mor_snapshot_query_matches_core_after_partitio
 }
 
 #[tokio::test]
-async fn test_hudi_scan_exec_strips_filters_on_dropped_partition_columns() {
+async fn test_hudi_scan_exec_fills_dropped_partition_columns() {
     let table_path = dropped_partition_column_mor_table();
     let ctx = SessionContext::new();
     let hudi = HudiDataSource::new_with_options(
@@ -525,24 +525,26 @@ async fn test_hudi_scan_exec_strips_filters_on_dropped_partition_columns() {
         ]
     );
 
-    let err = match ctx
+    // The base files hold no `byteField`: the read fills it from the partition
+    // path.
+    let projected = ctx
         .sql(r#"SELECT "byteField" FROM sample WHERE "byteField" = 10"#)
         .await
         .unwrap()
         .collect()
         .await
-    {
-        Ok(_) => panic!("projecting a dropped partition column should fail"),
-        Err(err) => err,
-    };
-    let err_message = err.to_string();
-    assert!(
-        err_message.contains("byteField"),
-        "dropped partition projection error should name byteField, got: {err_message}"
-    );
+        .unwrap();
+    let byte_fields: Vec<i64> = projected
+        .iter()
+        .flat_map(|batch| {
+            let values = arrow_cast::cast(batch.column(0), &DataType::Int64).unwrap();
+            let values = values.as_any().downcast_ref::<Int64Array>().unwrap();
+            values.iter().map(Option::unwrap).collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(byte_fields, [10, 10]);
 
-    // A read-optimized scan goes through the parquet source, whose files hold
-    // no `byteField`; the filter is answered by partition pruning alone.
+    // A read-optimized scan reads the base files alone.
     let ro_ctx = SessionContext::new();
     let ro = HudiDataSource::new_with_options(
         table_path.to_str().unwrap(),
@@ -572,6 +574,75 @@ async fn test_hudi_scan_exec_strips_filters_on_dropped_partition_columns() {
     let expected = id_name_active_rows(&expected);
     assert!(!expected.is_empty(), "the partition holds base file rows");
     assert_eq!(ro_rows, expected);
+}
+
+/// Rows as their values joined by `,`, in the order the query returned them.
+async fn csv_rows(ctx: &SessionContext, sql: &str) -> String {
+    let batches = ctx.sql(sql).await.unwrap().collect().await.unwrap();
+    let mut rows = Vec::new();
+    for batch in &batches {
+        for row in 0..batch.num_rows() {
+            let values: Vec<String> = batch
+                .columns()
+                .iter()
+                .map(|column| {
+                    arrow_cast::display::array_value_to_string(column.as_ref(), row).unwrap()
+                })
+                .collect();
+            rows.push(values.join(","));
+        }
+    }
+    rows.join(";")
+}
+
+/// A table Spark wrote with its partition columns dropped, registered as `t`;
+/// see `crates/test/data/dropped_partition_columns`.
+async fn spark_dropped_partition_columns(name: &str, read_optimized: bool) -> SessionContext {
+    let path = hudi_test::dropped_partition_columns_table(name);
+    let read_optimized = if read_optimized { "true" } else { "false" };
+    let hudi = HudiDataSource::new_with_options(
+        path.to_str().unwrap(),
+        [(UseReadOptimizedMode.as_ref(), read_optimized)],
+    )
+    .await
+    .unwrap();
+    let ctx = SessionContext::new();
+    ctx.register_table("t", Arc::new(hudi)).unwrap();
+    ctx
+}
+
+/// Each query returns what Spark returns. A read-optimized scan of the
+/// merge-on-read table sees `a` before its update.
+#[tokio::test]
+async fn test_sql_on_dropped_partition_columns_matches_spark() {
+    for (name, read_optimized, ts) in [("cow", false, "2"), ("mor", false, "2"), ("mor", true, "1")]
+    {
+        let ctx = spark_dropped_partition_columns(name, read_optimized).await;
+        for (sql, expected) in [
+            (
+                "SELECT id, yr, dt FROM t ORDER BY id",
+                "a,2024,2024-01-10;b,2025,2025-02-20",
+            ),
+            ("SELECT ts FROM t WHERE id = 'a'", ts),
+            ("SELECT id FROM t WHERE yr = '2024'", "a"),
+            ("SELECT id FROM t WHERE yr != '2024'", "b"),
+            ("SELECT id FROM t WHERE yr < '2025'", "a"),
+            ("SELECT id FROM t WHERE yr IN ('2024', '2030')", "a"),
+        ] {
+            let context = format!("{name} read_optimized={read_optimized} {sql}");
+            assert_eq!(csv_rows(&ctx, sql).await, expected, "{context}");
+        }
+    }
+    for (name, sql, expected) in [
+        ("nulls", "SELECT id FROM t WHERE yr != '2024'", ""),
+        ("nulls", "SELECT id FROM t WHERE yr IS NULL", "b"),
+        ("slash", "SELECT id FROM t WHERE dt = '2024/01/10'", "a"),
+        ("custom", "SELECT id FROM t WHERE ems = '20240110'", "a"),
+        ("tskeygen", "SELECT id FROM t WHERE ems = '2024/01/10'", "a"),
+    ] {
+        let ctx = spark_dropped_partition_columns(name, false).await;
+        assert_eq!(csv_rows(&ctx, sql).await, expected, "{name} {sql}");
+    }
 }
 
 /// Partition pruning keeps the default partition for `city = ''`, and that

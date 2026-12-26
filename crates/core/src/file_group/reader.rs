@@ -53,6 +53,7 @@ use crate::storage::util::absolute_base_uri;
 
 use crate::file_group::base_file::BaseFile;
 use crate::table::builder::OptionResolver;
+use crate::table::partition::{dropped_partition_fields, partition_values_from_path};
 use crate::table::validation::validate_configs;
 use crate::table::{BOOTSTRAP_BASE_PATH, ReadOptions, is_bootstrap_skeleton};
 use crate::timeline::selector::InstantRange;
@@ -750,8 +751,19 @@ impl FileGroupReader {
             .flatten()
             .map(Into::into)
             .unwrap_or_default();
+        // A partition column the table leaves out of its data files is in none
+        // of them, and one filter on a column a file lacks keeps every filter
+        // from being pushed to that file.
+        let dropped_partition_columns =
+            dropped_partition_fields(&self.hudi_configs).unwrap_or_default();
+        let filters: Vec<Filter> = options
+            .filters
+            .iter()
+            .filter(|filter| !dropped_partition_columns.contains(&filter.field))
+            .cloned()
+            .collect();
         let ordinary = crate::file_group::pushdown::filter_pushdown(
-            &options.filters,
+            &filters,
             &record_key_fields,
             data_schema,
             merges,
@@ -771,27 +783,27 @@ impl FileGroupReader {
     /// `_hoodie_commit_time` when an incremental read narrows rows by commit time.
     /// `None` when the caller asked for every column.
     ///
-    /// Partition filter fields are left out only when the table drops partition
-    /// columns from its files; otherwise they are still in the parquet data (a
+    /// Partition fields are left out only when the table drops partition
+    /// columns from its files, where [`fill_partition_columns`] supplies them
+    /// from the partition path; otherwise they are still in the parquet data (a
     /// timestamp-based key generator's source column, for one), and leaving them
-    /// out would silently drop a legitimate row filter.
+    /// out would silently drop a legitimate row filter. A projection of nothing
+    /// but such fields leaves no column to narrow the read to, so it reads every
+    /// column, as an unprojected read does.
     fn read_projection(&self, options: &ReadOptions) -> Result<Option<Vec<String>>> {
         let Some(projection) = options.projection.as_ref() else {
             return Ok(None);
         };
-        let drops_partition_columns: bool = self
-            .hudi_configs
-            .get_or_default(HudiTableConfig::DropsPartitionFields)
-            .into();
-        let dropped_partition_columns: Vec<String> = if drops_partition_columns {
-            self.hudi_configs
-                .get_or_default(HudiTableConfig::PartitionFields)
-                .into()
-        } else {
-            Vec::new()
-        };
+        let dropped_partition_columns = dropped_partition_fields(&self.hudi_configs)?;
         let needs_commit_time_col = commit_time_filter_applies(&self.hudi_configs)?;
-        let mut combined: Vec<String> = projection.clone();
+        let mut combined: Vec<String> = projection
+            .iter()
+            .filter(|column| !dropped_partition_columns.contains(column))
+            .cloned()
+            .collect();
+        if combined.is_empty() && !projection.is_empty() {
+            return Ok(None);
+        }
         for filter in &options.filters {
             let field = filter.field.as_str();
             if dropped_partition_columns.iter().any(|p| p == field) {
@@ -813,6 +825,67 @@ impl FileGroupReader {
             }
         }
         Ok(Some(combined))
+    }
+
+    /// The partition columns the table leaves out of its data files, with the
+    /// value each takes in the partition of this slice. None for a table that
+    /// keeps them in its files.
+    fn partition_columns(
+        &self,
+        base_file_path: &str,
+        log_file_paths: &[String],
+        options: &ReadOptions,
+    ) -> Result<Vec<PartitionColumn>> {
+        let fields = dropped_partition_fields(&self.hudi_configs)?;
+        // A slice is in the directory of its files; one with no base file has
+        // its log files there.
+        let file_path = if base_file_path.is_empty() {
+            log_file_paths.first().map_or("", String::as_str)
+        } else {
+            base_file_path
+        };
+        if fields.is_empty() || file_path.is_empty() {
+            return Ok(Vec::new());
+        }
+        let partition_path = file_path.rsplit_once('/').map_or("", |(dir, _)| dir);
+        let values = partition_values_from_path(
+            &fields,
+            partition_path,
+            self.hudi_configs
+                .get_or_default(HudiTableConfig::IsHiveStylePartitioning)
+                .into(),
+            self.hudi_configs
+                .get_or_default(HudiTableConfig::IsPartitionPathUrlencoded)
+                .into(),
+        )?;
+        Ok(fields
+            .into_iter()
+            .zip(values)
+            .map(|(name, value)| {
+                let wanted = options
+                    .projection
+                    .as_ref()
+                    .is_none_or(|columns| columns.contains(&name))
+                    || options.filters.iter().any(|filter| filter.field == name);
+                let field = self
+                    .data_schema_override
+                    .as_ref()
+                    .and_then(|schema| schema.field_with_name(&name).ok())
+                    .map(|field| Arc::new(field.clone()))
+                    .unwrap_or_else(|| {
+                        Arc::new(arrow_schema::Field::new(
+                            &name,
+                            arrow_schema::DataType::Utf8,
+                            true,
+                        ))
+                    });
+                PartitionColumn {
+                    field,
+                    value,
+                    wanted,
+                }
+            })
+            .collect())
     }
 
     /// The schema the merge-on-read reader is asked to produce: the table schema
@@ -1043,13 +1116,15 @@ impl FileGroupReader {
     /// make results depend on which reader happened to win, and leave the
     /// differential tests unable to see anything.
     ///
-    /// Every reason here but one means version 1 serves the read instead, so
-    /// selecting a version cannot turn a working read into a failing one. Each
-    /// reason is logged, because a fallback nobody can observe is
-    /// indistinguishable from a reader that is never used.
+    /// A reason returned here means version 1 serves the read instead, so
+    /// selecting a version cannot turn a working read into a failing one, and
+    /// it is logged, because a fallback nobody can observe is indistinguishable
+    /// from a reader that is never used. No read is handed over that way today:
+    /// the last one that was, of a table that leaves its partition columns out
+    /// of the data files, is served here.
     ///
-    /// The exception is a `CUSTOM` record merge mode with a merge to perform,
-    /// which errors. That one *does* refuse a read version 1 would serve:
+    /// A `CUSTOM` record merge mode with a merge to perform errors instead.
+    /// That one *does* refuse a read version 1 would serve:
     /// version 2 is the default, so a merge-on-read table declaring `CUSTOM`
     /// errors instead of reading. It is deliberate — falling back would
     /// merge with version 1's own derivation, which drops deletes, and wrong
@@ -1109,25 +1184,9 @@ impl FileGroupReader {
         // turned a readable slice into an error. `hfile_base_file_table` pins
         // that version 2 reads both on an ordinary table's records.
 
-        // A table that drops its partition columns from the data files leaves
-        // them knowable only from the partition path, and neither reader
-        // reconstructs them. Version 1 fails the projection, which is the
-        // honest answer; version 2 treats the column as one a later writer
-        // added and null-fills it, which is a wrong value rather than a
-        // refusal. Falling back keeps the refusal. (`Table` rejects this
-        // configuration outright unless config validation is skipped, so this
-        // guards the skipped case.)
-        if self
-            .hudi_configs
-            .get_or_default(HudiTableConfig::DropsPartitionFields)
-            .into()
-        {
-            return Ok(Some(
-                "file group reader version 2 cannot reconstruct partition columns \
-                 dropped from the data files",
-            ));
-        }
-
+        // No gate either for a table that leaves its partition columns out of
+        // the data files: `fill_partition_columns` supplies them from the
+        // partition path, whichever reader read the slice.
         Ok(None)
     }
 
@@ -1167,8 +1226,7 @@ impl FileGroupReader {
     /// log files leaves out those of a commit that never completed. Below
     /// version 8 the check is per block and needs the timeline, so it also
     /// needs a reader from the table, and a read that file group reader version 2
-    /// serves, which a metadata table read or one of a table that drops its
-    /// partition fields is not.
+    /// serves, which a metadata table read is not.
     pub async fn read_file_slice_from_paths<I, S>(
         &self,
         base_file_path: &str,
@@ -1202,6 +1260,8 @@ impl FileGroupReader {
             .map(|s| s.as_ref().to_string())
             .collect();
         let base_file_only = log_file_paths.is_empty() || options.is_read_optimized()?;
+        let partition_columns =
+            self.partition_columns(base_file_path, &log_file_paths, &options)?;
 
         let unmerged = skips_merge(self.merge_type(&options));
         let use_v2 = self.serve_with_version_two(base_file_path, base_file_only || unmerged)?;
@@ -1302,6 +1362,7 @@ impl FileGroupReader {
         } else {
             merged
         };
+        let merged = fill_partition_columns(&partition_columns, merged)?;
         let batch = apply_eager_options(&options, &self.variant_scan.predicates, merged)?;
         match &self.variant_scan.scalar {
             Some(scalar) => scalar.finish_batch(batch),
@@ -1613,6 +1674,8 @@ impl FileGroupReader {
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_default();
 
+        let partition_columns = self.partition_columns(base_file_path, &log_file_paths, options)?;
+
         // Per file slice — see the eager sibling.
         log::debug!("streaming '{base_file_path}' with file group reader version 2");
         let (pushdown, requested_schema) = if let Some(schema) = &data_schema {
@@ -1654,14 +1717,16 @@ impl FileGroupReader {
         .await?;
 
         // Per batch, in the same order the eager path applies them to the whole
-        // slice: narrow an incremental read back to its window, then the caller's
-        // filters and projection. Splitting the merge into batches must not
-        // change what any of the three mean.
+        // slice: narrow an incremental read back to its window, fill the
+        // partition columns the files leave out, then the caller's filters and
+        // projection. Splitting the merge into batches must not change what any
+        // of them mean.
         let hudi_configs = self.hudi_configs.clone();
         let options = options.clone();
         let predicates = self.variant_scan.predicates.clone();
         let stream = merged.map(move |batch| {
             let batch = apply_commit_time_filter(&hudi_configs, batch?)?;
+            let batch = fill_partition_columns(&partition_columns, batch)?;
             apply_eager_options(&options, &predicates, batch)
         });
         Ok((Box::pin(stream), projected))
@@ -1702,6 +1767,7 @@ impl FileGroupReader {
 
         let final_projection = options.projection.clone();
         let read_projection = self.read_projection(options)?;
+        let partition_columns = Arc::new(self.partition_columns(relative_path, &[], options)?);
         let hudi_configs = self.hudi_configs.clone();
         let path = relative_path.to_string();
         let filters = Arc::new(options.filters.clone());
@@ -1772,11 +1838,12 @@ impl FileGroupReader {
         };
         let target_schema = Arc::new(target_slot.lock().unwrap_or_else(|p| p.into_inner()).take());
 
-        // Apply: reconcile to the table's schema → commit time → structured
-        // filters → final projection. Reconciliation comes first so a filter and
-        // the commit-time mask compare against the same types the eager path
-        // gives them.
+        // Apply: reconcile to the table's schema → partition columns the files
+        // leave out → commit time → structured filters → final projection.
+        // Reconciliation comes first so a filter and the commit-time mask compare
+        // against the same types the eager path gives them.
         let stream = base_stream.into_stream().filter_map(move |result| {
+            let partition_columns = partition_columns.clone();
             let hudi_configs = hudi_configs.clone();
             let filters = filters.clone();
             let variant_predicates = variant_predicates.clone();
@@ -1799,6 +1866,10 @@ impl FileGroupReader {
                                 }
                             }
                             None => batch,
+                        };
+                        let batch = match fill_partition_columns(&partition_columns, batch) {
+                            Err(e) => return Some(Err(e)),
+                            Ok(b) => b,
                         };
                         if !validated.load(std::sync::atomic::Ordering::Relaxed) {
                             if let Err(e) =
@@ -1985,13 +2056,107 @@ fn create_commit_time_filter_mask(
     Ok(Some(mask))
 }
 
+/// A partition column the table leaves out of its data files
+/// (`hoodie.datasource.write.drop.partition.columns`), with the value it takes in
+/// the partition of the slice being read.
+#[derive(Clone, Debug)]
+struct PartitionColumn {
+    /// The column as the read returns it: the table schema's field when the
+    /// reader has that schema, a nullable string otherwise.
+    field: arrow_schema::FieldRef,
+    /// The value the partition path holds, or `None` for a null.
+    value: Option<String>,
+    /// Whether a batch without the column is given it: the read returns every
+    /// column, selects this one, or filters on it.
+    wanted: bool,
+}
+
+impl PartitionColumn {
+    /// `num_rows` copies of the value, as `data_type`.
+    fn values(
+        &self,
+        data_type: &arrow_schema::DataType,
+        num_rows: usize,
+    ) -> Result<arrow_array::ArrayRef> {
+        let text: arrow_array::ArrayRef = match &self.value {
+            Some(value) => Arc::new(arrow_array::StringArray::from(vec![
+                value.as_str();
+                num_rows
+            ])),
+            None => arrow_array::new_null_array(&arrow_schema::DataType::Utf8, num_rows),
+        };
+        if data_type == &arrow_schema::DataType::Utf8 {
+            return Ok(text);
+        }
+        // Strict, so a value the type cannot hold is an error and not a null.
+        let options = arrow::compute::CastOptions {
+            safe: false,
+            ..Default::default()
+        };
+        arrow::compute::cast_with_options(&text, data_type, &options).map_err(|e| {
+            ReadFileSliceError(format!(
+                "Failed to read partition column {} as {data_type} from the partition path: {e}",
+                self.field.name()
+            ))
+        })
+    }
+}
+
+/// Gives `batch` the partition columns its files leave out, from the partition
+/// path of its slice.
+///
+/// A column the batch already has takes the value only where it is null. The
+/// reader null-fills a column the files lack, while a file written before the
+/// table began leaving the column out still holds each record's own value. A
+/// batch without the column gets it appended when the read wants it.
+fn fill_partition_columns(columns: &[PartitionColumn], batch: RecordBatch) -> Result<RecordBatch> {
+    use arrow_array::Array;
+
+    if columns.is_empty() {
+        return Ok(batch);
+    }
+    let schema = batch.schema();
+    let num_rows = batch.num_rows();
+    let mut fields = schema.fields().to_vec();
+    let mut arrays = batch.columns().to_vec();
+    for column in columns {
+        match schema.index_of(column.field.name()) {
+            Ok(index) => {
+                let existing = arrays[index].clone();
+                let num_nulls = existing.logical_null_count();
+                if num_nulls == 0 {
+                    continue;
+                }
+                let values = column.values(existing.data_type(), num_rows)?;
+                arrays[index] = if num_nulls == num_rows {
+                    values
+                } else {
+                    let is_null = arrow::compute::is_null(existing.as_ref())?;
+                    arrow_select::zip::zip(&is_null, &values, &existing)?
+                };
+            }
+            Err(_) if column.wanted => {
+                arrays.push(column.values(column.field.data_type(), num_rows)?);
+                fields.push(column.field.clone());
+            }
+            Err(_) => {}
+        }
+    }
+    let schema = Arc::new(arrow_schema::Schema::new_with_metadata(
+        fields,
+        schema.metadata().clone(),
+    ));
+    let options = arrow_array::RecordBatchOptions::new().with_row_count(Some(num_rows));
+    Ok(RecordBatch::try_new_with_options(schema, arrays, &options)?)
+}
+
 /// Apply structured filters and projection to an eager [`RecordBatch`].
 ///
 /// All `options.filters` must target columns present in the batch — at file-group
 /// level no upstream partition pruning has happened, so a filter on a column that
-/// isn't in the batch can never apply and is rejected with a schema error. Callers
-/// going through `Table` strip filters on dropped partition columns before reaching
-/// here; direct `FileGroupReader` callers must not pass such filters.
+/// isn't in the batch can never apply and is rejected with a schema error. A
+/// partition column the table leaves out of its data files is in the batch by
+/// then: [`fill_partition_columns`] has supplied it from the partition path.
 fn apply_eager_options(
     options: &ReadOptions,
     predicates: &[crate::expr::variant::VariantPredicate],
@@ -3276,6 +3441,71 @@ mod tests {
         let ages: ArrayRef = Arc::new(Int64Array::from(vec![25, 30, 35, 40, 45]));
 
         RecordBatch::try_new(schema, vec![commit_times, names, ages]).map_err(CoreError::ArrowError)
+    }
+
+    fn partition_column(
+        name: &str,
+        data_type: DataType,
+        value: Option<&str>,
+        wanted: bool,
+    ) -> PartitionColumn {
+        PartitionColumn {
+            field: Arc::new(Field::new(name, data_type, true)),
+            value: value.map(str::to_string),
+            wanted,
+        }
+    }
+
+    #[test]
+    fn fill_partition_columns_fills_nulls_and_appends_wanted_columns() -> Result<()> {
+        use arrow::array::{Array, Int32Array};
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("city", DataType::Utf8, true),
+            Field::new("year", DataType::Int32, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3])) as ArrayRef,
+                // A null where the file leaves the column out, a value where a
+                // file written before the table did so holds one.
+                Arc::new(StringArray::from(vec![None, Some("la"), None])),
+                Arc::new(Int32Array::from(vec![None::<i32>, None, None])),
+            ],
+        )?;
+        let columns = [
+            partition_column("city", DataType::Utf8, Some("sf"), true),
+            partition_column("year", DataType::Int32, Some("2024"), true),
+            // The default partition path: a null.
+            partition_column("zone", DataType::Utf8, None, true),
+            partition_column("unread", DataType::Utf8, Some("x"), false),
+        ];
+
+        let filled = fill_partition_columns(&columns, batch.clone())?;
+        let schema = filled.schema();
+        let names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
+        assert_eq!(names, ["id", "city", "year", "zone"]);
+        assert_eq!(filled.num_rows(), 3);
+        assert_eq!(
+            filled.column(1).as_ref(),
+            &StringArray::from(vec!["sf", "la", "sf"]) as &dyn Array
+        );
+        assert_eq!(
+            filled.column(2).as_ref(),
+            &Int32Array::from(vec![2024, 2024, 2024]) as &dyn Array
+        );
+        assert_eq!(filled.column(3).data_type(), &DataType::Utf8);
+        assert_eq!(filled.column(3).null_count(), 3);
+
+        // No column to fill leaves the batch as it is.
+        assert_eq!(fill_partition_columns(&[], batch.clone())?, batch);
+
+        // A value the column's type cannot hold is an error, not a null.
+        let not_a_year = [partition_column("year", DataType::Int32, Some("sf"), true)];
+        assert!(fill_partition_columns(&not_a_year, batch).is_err());
+        Ok(())
     }
 
     #[tokio::test]
@@ -5162,17 +5392,15 @@ mod file_group_reader_version_tests {
         })
     }
 
-    /// Regression test: a table that drops its partition columns from the data files
-    /// falls back to version 1 rather than null-filling them.
+    /// A table that drops its partition columns from the data files is read by
+    /// version 2, not handed over to version 1.
     ///
-    /// Neither reader reconstructs a dropped partition column from the
-    /// partition path. Version 1 fails a projection naming one; version 2 sees
-    /// a column the base file lacks and null-fills it, turning a refusal into a
-    /// wrong value. Version 2 being the default made that the answer for every
-    /// such table.
+    /// Version 2 sees a column the base file lacks and null-fills it, and
+    /// version 1 fails a projection naming one, so the read used to be handed
+    /// over to keep that refusal. `fill_partition_columns` now supplies the
+    /// columns from the partition path after either reader.
     #[tokio::test]
-    async fn test_version_two_unsupported_reason_dropped_partition_fields_returns_reason()
-    -> Result<()> {
+    async fn test_version_two_serves_a_table_that_drops_its_partition_fields() -> Result<()> {
         use crate::config::HudiConfigs;
         use crate::config::table::HudiTableConfig;
         use std::collections::HashMap;
@@ -5192,12 +5420,8 @@ mod file_group_reader_version_tests {
         let reader =
             FileGroupReader::new_with_overrides(None, configs, HashMap::new(), HashMap::new())?;
 
-        assert!(
-            reader
-                .version_two_unsupported_reason(false)?
-                .is_some_and(|reason| reason.contains("partition columns")),
-            "a table dropping its partition columns must fall back to version 1"
-        );
+        assert_eq!(reader.version_two_unsupported_reason(false)?, None);
+        assert!(reader.serve_with_version_two("a.parquet", false)?);
         Ok(())
     }
 

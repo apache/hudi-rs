@@ -30,8 +30,9 @@ use crate::storage::Storage;
 use crate::storage::error::StorageError;
 use crate::storage::util::join_path_segments;
 use crate::table::Table;
+use crate::table::partition::dropped_partition_fields;
 use apache_avro::schema::Schema as AvroSchema;
-use arrow_schema::{Schema, SchemaRef};
+use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use serde_json::{Map, Value};
 use std::sync::Arc;
 
@@ -40,12 +41,20 @@ use std::sync::Arc;
 /// The resolution process follows these steps:
 /// 1. Try to get the schema from the timeline (commit metadata or base file).
 /// 2. Fall back to [`HudiTableConfig::CreateSchema`] from `hoodie.properties`.
+///
+/// A table that leaves its partition columns out of the data files
+/// (`hoodie.datasource.write.drop.partition.columns`) records its schema without
+/// them, so they are appended here; see [`append_dropped_partition_fields`].
 pub async fn resolve_data_schema(table: &Table) -> Result<Schema> {
-    match table.get_timeline().get_latest_schema().await {
-        Ok(schema) => Ok(schema),
-        Err(CoreError::TimelineNoCommit) => resolve_data_schema_from_create_schema(table),
-        Err(e) => Err(name_metadata_table(table, e)),
-    }
+    let schema = match table.get_timeline().get_latest_schema().await {
+        Ok(schema) => schema,
+        Err(CoreError::TimelineNoCommit) => resolve_data_schema_from_create_schema(table)?,
+        Err(e) => return Err(name_metadata_table(table, e)),
+    };
+    Ok(append_dropped_partition_fields(
+        schema,
+        &dropped_partition_fields(&table.hudi_configs)?,
+    ))
 }
 
 /// Resolves the [`arrow_schema::Schema`] for a given Hudi table, with Hudi meta fields prepended.
@@ -64,12 +73,74 @@ pub async fn resolve_schema(table: &Table) -> Result<Schema> {
 ///
 /// - For resolving Avro schema, we don't read the schema from a base file like we do when resolving Arrow schema.
 /// - Avro schema does not contain [`MetaField`](crate::metadata::meta_field::MetaField)s.
+/// - The partition columns a table leaves out of its data files are appended, as
+///   [`resolve_data_schema`] appends them.
 pub async fn resolve_avro_schema(table: &Table) -> Result<String> {
-    match table.get_timeline().get_latest_avro_schema().await {
-        Ok(schema) => Ok(schema),
-        Err(CoreError::TimelineNoCommit) => resolve_avro_schema_from_create_schema(table),
-        Err(e) => Err(name_metadata_table(table, e)),
+    let schema = match table.get_timeline().get_latest_avro_schema().await {
+        Ok(schema) => schema,
+        Err(CoreError::TimelineNoCommit) => resolve_avro_schema_from_create_schema(table)?,
+        Err(e) => return Err(name_metadata_table(table, e)),
+    };
+    append_dropped_partition_fields_to_avro_schema_str(
+        schema,
+        &dropped_partition_fields(&table.hudi_configs)?,
+    )
+}
+
+/// Appends `partition_fields`, the partition columns a table leaves out of its
+/// data files, to the `schema` its commits record without them. Each is a
+/// nullable string, as Java's `TableSchemaResolver.appendPartitionColumns` has
+/// it: the partition path is the only record of the values, and it holds them as
+/// text. A field the schema already has is left as it is.
+fn append_dropped_partition_fields(schema: Schema, partition_fields: &[String]) -> Schema {
+    let missing: Vec<Arc<Field>> = partition_fields
+        .iter()
+        .filter(|name| schema.field_with_name(name).is_err())
+        .map(|name| Arc::new(Field::new(name, DataType::Utf8, true)))
+        .collect();
+    if missing.is_empty() {
+        return schema;
     }
+    let mut fields = schema.fields().to_vec();
+    fields.extend(missing);
+    Schema::new_with_metadata(fields, schema.metadata().clone())
+}
+
+/// [`append_dropped_partition_fields`] for a schema in its Avro JSON form.
+fn append_dropped_partition_fields_to_avro_schema_str(
+    avro_schema_str: String,
+    partition_fields: &[String],
+) -> Result<String> {
+    if partition_fields.is_empty() {
+        return Ok(avro_schema_str);
+    }
+    let mut schema: Value = serde_json::from_str(&sanitize_avro_schema_str(&avro_schema_str))
+        .map_err(|e| CoreError::Schema(format!("Failed to parse Avro schema JSON: {e}")))?;
+    let fields = schema
+        .get_mut("fields")
+        .and_then(|f| f.as_array_mut())
+        .ok_or_else(|| CoreError::Schema("Avro schema has no 'fields' array".to_string()))?;
+    let missing: Vec<Value> = partition_fields
+        .iter()
+        .filter(|name| {
+            !fields
+                .iter()
+                .any(|f| f.get("name").and_then(Value::as_str) == Some(name.as_str()))
+        })
+        .map(|name| {
+            serde_json::json!({
+                "name": name,
+                "type": ["null", "string"],
+                "default": null
+            })
+        })
+        .collect();
+    if missing.is_empty() {
+        return Ok(avro_schema_str);
+    }
+    fields.extend(missing);
+    serde_json::to_string(&schema)
+        .map_err(|e| CoreError::Schema(format!("Failed to serialize Avro schema: {e}")))
 }
 
 /// Same as [`resolve_avro_schema`] but with Hudi meta fields prepended to the schema.
@@ -288,6 +359,64 @@ mod tests {
         };
         assert!(element("n"));
         assert!(!element("r"));
+    }
+
+    #[test]
+    fn append_dropped_partition_fields_adds_missing_fields_as_nullable_strings() {
+        let schema = Schema::new(vec![
+            Field::new("id", DataType::Utf8, false),
+            Field::new("zone", DataType::Int32, false),
+        ]);
+        let partition_fields = vec!["city".to_string(), "zone".to_string()];
+
+        let appended = append_dropped_partition_fields(schema.clone(), &partition_fields);
+        assert_eq!(
+            appended,
+            Schema::new(vec![
+                Field::new("id", DataType::Utf8, false),
+                // Already in the schema, so it keeps its place and its type.
+                Field::new("zone", DataType::Int32, false),
+                Field::new("city", DataType::Utf8, true),
+            ])
+        );
+
+        assert_eq!(append_dropped_partition_fields(schema.clone(), &[]), schema);
+    }
+
+    #[test]
+    fn append_dropped_partition_fields_to_avro_schema_str_adds_missing_fields() {
+        let avro_schema =
+            r#"{"type":"record","name":"t","fields":[{"name":"id","type":"string"}]}"#;
+        let partition_fields = vec!["city".to_string(), "id".to_string()];
+
+        let appended = append_dropped_partition_fields_to_avro_schema_str(
+            avro_schema.to_string(),
+            &partition_fields,
+        )
+        .unwrap();
+        let parsed: Value = serde_json::from_str(&appended).unwrap();
+        let fields = parsed["fields"].as_array().unwrap();
+        assert_eq!(fields.len(), 2);
+        assert_eq!(fields[0]["name"], "id");
+        assert_eq!(fields[0]["type"], "string");
+        assert_eq!(
+            fields[1],
+            json!({"name": "city", "type": ["null", "string"], "default": null})
+        );
+        let arrow = avro_json_to_arrow_schema(&appended).unwrap();
+        let city = arrow.field_with_name("city").unwrap();
+        assert_eq!(city.data_type(), &DataType::Utf8);
+        assert!(city.is_nullable());
+
+        // Nothing to append leaves the text as it was.
+        for fields in [vec![], vec!["id".to_string()]] {
+            let unchanged = append_dropped_partition_fields_to_avro_schema_str(
+                avro_schema.to_string(),
+                &fields,
+            )
+            .unwrap();
+            assert_eq!(unchanged, avro_schema);
+        }
     }
 
     #[test]
