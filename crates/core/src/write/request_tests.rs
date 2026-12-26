@@ -585,10 +585,11 @@ async fn test_create_puts_metadata_partition_base_files_together() {
     }
 }
 
-/// A write that finds a failed write lists the timeline again after it reads
-/// the failed write's heartbeat, since a write that completed meanwhile has
-/// deleted its heartbeat, and again once it has rolled the failed write back,
-/// since the listing it searched no longer holds.
+/// A write that finds a failed write lists the timeline again under the table
+/// lock before rolling back, again after it reads the failed write's
+/// heartbeat (since a write that completed meanwhile has deleted its heartbeat),
+/// and again once it has rolled the failed write back (since the listing it
+/// searched no longer holds).
 #[tokio::test]
 async fn test_write_after_failed_write_lists_the_timeline_again() {
     let timeline_lists = |requests: &[Request]| {
@@ -623,7 +624,7 @@ async fn test_write_after_failed_write_lists_the_timeline_again() {
             .any(|r| r.kind == RequestKind::Delete && r.path.contains(&failed)),
         "{after_failure:?}"
     );
-    assert_eq!(timeline_lists(&after_failure), timeline_lists(&clean) + 2);
+    assert_eq!(timeline_lists(&after_failure), timeline_lists(&clean) + 3);
 }
 
 /// After its commit a write lists the data timeline once, to reload its
@@ -679,6 +680,58 @@ async fn test_write_lists_for_metadata_compaction_only_when_due() {
 
     delete(&mut table).await;
     assert_eq!(completed(".commit"), 1);
+}
+
+/// A due metadata compaction lists the metadata partitions together to plan
+/// what it compacts, not one after another.
+#[tokio::test]
+async fn test_metadata_compaction_lists_partitions_together() {
+    let (instant, requests) = requests_on(
+        async |dir| {
+            drop(written_table(dir, TableTypeValue::MergeOnRead).await);
+            Table::new_with_options(
+                dir.to_str().unwrap(),
+                [("hoodie.metadata.compact.max.delta.commits", "1")],
+            )
+            .await
+            .unwrap()
+        },
+        async |table| {
+            crate::write::metadata_compaction::compact_metadata_table_if_needed(
+                table,
+                crate::write::metadata::DEFAULT_METADATA_HFILE_CODEC,
+            )
+            .await
+            .unwrap()
+            .expect("the compaction is due")
+        },
+    )
+    .await;
+
+    let report = report("metadata compaction", &requests);
+    let plan = requests
+        .iter()
+        .find(|r| {
+            r.kind == RequestKind::Put
+                && r.path
+                    .ends_with(&format!("/{instant}.compaction.requested"))
+        })
+        .expect("the compaction plan");
+    let partitions = [
+        "metadata column_stats",
+        "metadata files",
+        "metadata record_index",
+    ];
+    let lists: Vec<Request> = requests
+        .iter()
+        .filter(|r| r.kind == RequestKind::List && r.end <= plan.start)
+        .filter(|r| partitions.contains(&target(&r.path)))
+        .cloned()
+        .collect();
+    let mut listed: Vec<&str> = lists.iter().map(|r| target(&r.path)).collect();
+    listed.sort_unstable();
+    assert_eq!(listed, partitions, "{report}");
+    assert_eq!(serial_round_trips(&lists), 1, "{report}");
 }
 
 /// With no write in progress nothing keeps a metadata partition's listing: a
@@ -1353,5 +1406,74 @@ async fn test_archival_deletes_fencing_files_in_one_stream() {
         assert!(in_order.is_sorted_by_key(|r| r.path.clone()), "{ctx}");
         assert_eq!(serial_round_trips(&deletes), 1 + archived, "{ctx}");
         assert_eq!(serial_round_trips(&requests), round_trips, "{ctx}");
+    }
+}
+
+/// A write reads each pending clustering plan once, on top of what it reads
+/// with none pending. The same upsert of an unplanned file group runs on a
+/// table Spark scheduled a clustering on, with and without its plan.
+#[tokio::test]
+async fn test_pending_clustering_plan_requests() {
+    for mor in [false, true] {
+        let mut profiles = Vec::new();
+        for planned in [false, true] {
+            let ((), requests) = requests_on(
+                async |_| {
+                    let path = hudi_test::pending_clustering_table_fresh(mor);
+                    // A table opens on its timeline listing only when a
+                    // timeline file is stamped in a later second than
+                    // `hoodie.properties`; extraction usually stamps both in
+                    // the same second, so set the properties back for both
+                    // runs to open alike.
+                    let long_ago = std::time::SystemTime::now() - Duration::from_secs(3600);
+                    for properties in [
+                        ".hoodie/hoodie.properties",
+                        ".hoodie/metadata/.hoodie/hoodie.properties",
+                    ] {
+                        std::fs::File::options()
+                            .write(true)
+                            .open(path.join(properties))
+                            .unwrap()
+                            .set_modified(long_ago)
+                            .unwrap();
+                    }
+                    if !planned {
+                        let timeline = path.join(".hoodie/timeline");
+                        for entry in std::fs::read_dir(&timeline).unwrap() {
+                            let entry = entry.unwrap();
+                            if entry.file_name().to_string_lossy().contains(".clustering.") {
+                                std::fs::remove_file(entry.path()).unwrap();
+                            }
+                        }
+                    }
+                    Table::new(path.to_str().unwrap()).await.unwrap()
+                },
+                async |table| {
+                    let schema = Arc::new(Schema::new(vec![
+                        Field::new("id", DataType::Utf8, true),
+                        Field::new("ts", DataType::Int64, true),
+                        Field::new("v", DataType::Int64, true),
+                        Field::new("p", DataType::Utf8, true),
+                    ]));
+                    let batch = RecordBatch::try_new(
+                        schema,
+                        vec![
+                            Arc::new(StringArray::from(vec!["c"])),
+                            Arc::new(Int64Array::from(vec![3])),
+                            Arc::new(Int64Array::from(vec![30])),
+                            Arc::new(StringArray::from(vec!["p2"])),
+                        ],
+                    )
+                    .unwrap();
+                    assert_eq!(table.upsert([batch]).await.unwrap().num_updates, 1);
+                },
+            )
+            .await;
+            profiles.push((report("upsert", &requests), profile(&requests)));
+        }
+        let (without, with) = (&profiles[0], &profiles[1]);
+        let mut expected = without.1.clone();
+        *expected.entry("GET timeline".to_string()).or_default() += 1;
+        assert_eq!(with.1, expected, "mor={mor}\n{}\n{}", without.0, with.0);
     }
 }
