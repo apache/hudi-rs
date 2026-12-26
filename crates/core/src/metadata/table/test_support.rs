@@ -91,3 +91,32 @@ pub(crate) fn comparable(records: &HashMap<String, FilesPartitionRecord>) -> Vec
     out.sort();
     out
 }
+
+/// An HFile block inside a Hudi log file. Framing mirrors `memory_bench`'s
+/// `build_block`, with the block type set to HFile and the content being the
+/// HFile's own bytes rather than length-prefixed Avro data. Built here rather
+/// than committed, so the framing the tests depend on stays readable.
+pub(crate) fn hfile_log_block(hfile: &[u8], schema: &str, instant: &str) -> Vec<u8> {
+    const MAGIC: &[u8] = b"#HUDI#";
+    let mut header = Vec::new();
+    header.extend_from_slice(&2u32.to_be_bytes());
+    for (key, value) in [(0u32, instant), (2u32, schema)] {
+        header.extend_from_slice(&key.to_be_bytes());
+        header.extend_from_slice(&(value.len() as u32).to_be_bytes());
+        header.extend_from_slice(value.as_bytes());
+    }
+    let mut body = Vec::new();
+    body.extend_from_slice(&1u32.to_be_bytes()); // log format version
+    body.extend_from_slice(&4u32.to_be_bytes()); // BlockType::HfileData
+    body.extend_from_slice(&header);
+    body.extend_from_slice(&(hfile.len() as u64).to_be_bytes());
+    body.extend_from_slice(hfile);
+    body.extend_from_slice(&0u32.to_be_bytes()); // empty footer
+    let block_length = (body.len() + 8) as u64;
+    let mut out = Vec::new();
+    out.extend_from_slice(MAGIC);
+    out.extend_from_slice(&block_length.to_be_bytes());
+    out.extend_from_slice(&body);
+    out.extend_from_slice(&(block_length + MAGIC.len() as u64).to_be_bytes());
+    out
+}

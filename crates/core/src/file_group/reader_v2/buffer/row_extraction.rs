@@ -155,9 +155,11 @@ fn reconcile_to_schema(batch: &RecordBatch, schema: &SchemaRef) -> Result<Record
 /// applies the logical timestamp repair the base file path applies (see
 /// [`rebuild_array_data_to_type`]).
 ///
-/// Anything beyond that — a missing column, or a genuine type mismatch that the
-/// ArrayData rebuild rejects — is an upstream evolution bug and is surfaced as a
-/// loud error rather than silently papered over.
+/// A nested field the target adds, which a log block decoded at an older writer
+/// schema lacks, is filled in by evolution. Anything beyond that — a missing
+/// column, or a genuine type mismatch that the ArrayData rebuild rejects — is an
+/// upstream evolution bug and is surfaced as a loud error rather than silently
+/// papered over.
 pub(crate) fn reconcile_batch_to_schema(
     batch: &RecordBatch,
     target_schema: &SchemaRef,
@@ -199,16 +201,32 @@ pub(crate) fn reconcile_batch_to_schema(
             // CHILD field definitions (e.g. a Map's entries struct). A real
             // layout mismatch is an upstream bug → error.
             let rebuilt =
-                rebuild_array_data_to_type(source_col.to_data(), target_field.data_type())
-                    .map_err(|e| {
-                        CoreError::ReadFileSliceError(format!(
+                match rebuild_array_data_to_type(source_col.to_data(), target_field.data_type()) {
+                    Ok(rebuilt) => rebuilt,
+                    // A log block written before the schema added a nested field
+                    // (a nullable struct child, a union branch). Filling it in
+                    // loses nothing the block holds.
+                    Err(_)
+                        if crate::schema::batch_evolution::adds_nested_fields(
+                            source_col.data_type(),
+                            target_field.data_type(),
+                        ) =>
+                    {
+                        return crate::schema::batch_evolution::evolve_array(
+                            source_col,
+                            target_field,
+                        );
+                    }
+                    Err(e) => {
+                        return Err(CoreError::ReadFileSliceError(format!(
                             "reconcile: column '{}' type {} incompatible with target {} \
                          (not a name-metadata difference): {e}",
                             target_field.name(),
                             source_col.data_type(),
                             target_field.data_type(),
-                        ))
-                    })?;
+                        )));
+                    }
+                };
             Ok(arrow_array::make_array(rebuilt))
         })
         .collect::<Result<Vec<_>>>()?;
@@ -828,6 +846,52 @@ mod tests {
                 "{file_type} -> {table_type} must match the base file path"
             );
         }
+    }
+
+    /// A log block written before the schema added a nullable struct child
+    /// reconciles with the child null; a target that leaves out a child the
+    /// block holds is still refused.
+    #[test]
+    fn test_reconcile_fills_a_struct_child_the_schema_added() {
+        use arrow_array::{Array, Int32Array, StructArray};
+        use arrow_schema::Fields;
+
+        let a = Field::new("a", DataType::Int32, true);
+        let b = Field::new("b", DataType::Utf8, true);
+        let inner = StructArray::new(
+            Fields::from(vec![a.clone()]),
+            vec![Arc::new(Int32Array::from(vec![1, 2])) as ArrayRef],
+            None,
+        );
+        let src = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "s",
+                inner.data_type().clone(),
+                true,
+            )])),
+            vec![Arc::new(inner) as ArrayRef],
+        )
+        .unwrap();
+        let target: SchemaRef = Arc::new(Schema::new(vec![Field::new(
+            "s",
+            DataType::Struct(Fields::from(vec![a, b])),
+            true,
+        )]));
+
+        let out = reconcile_batch_to_schema(&src, &target).unwrap();
+        assert_eq!(out.schema(), target);
+        let s = out
+            .column(0)
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .unwrap();
+        let a = s.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
+        assert_eq!(a.values(), &[1, 2]);
+        assert_eq!(s.column(1).null_count(), 2);
+
+        let back = reconcile_batch_to_schema(&out, &src.schema())
+            .expect_err("dropping a struct child must be refused");
+        assert!(back.to_string().contains("child-count mismatch"), "{back}");
     }
 
     /// The repair applies inside a struct too, as Java's `SchemaRepair` recurses

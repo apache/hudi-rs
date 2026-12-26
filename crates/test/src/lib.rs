@@ -651,6 +651,10 @@ pub enum SampleTable {
     V9TxnsSimpleMeta,
     V9TxnsSimpleNometa,
     V9TxnsSimpleOverwrite,
+    /// Written by Hudi 0.15.0 and upgraded by one Hudi 1.1.1 upsert, so metadata
+    /// table base files keep the 0.15 record schema.
+    #[strum(serialize = "v9_upgraded_from_0_15")]
+    V9UpgradedFrom015,
     V9LanceNonpartitioned,
     V9LanceNonhivestyle,
     V9LanceTxnsNonpart,
@@ -736,7 +740,8 @@ impl SampleTable {
             | Self::V9TxnsNonpartNometa
             | Self::V9TxnsSimpleMeta
             | Self::V9TxnsSimpleNometa
-            | Self::V9TxnsSimpleOverwrite => COW_AND_MOR_AVRO,
+            | Self::V9TxnsSimpleOverwrite
+            | Self::V9UpgradedFrom015 => COW_AND_MOR_AVRO,
 
             Self::V6ComplexkeygenHivestyle
             | Self::V6Empty
@@ -799,6 +804,10 @@ impl SampleTable {
 
     pub fn path_to_mor_parquet_fresh(&self) -> String {
         self.path_fresh(TableFormat::MorParquet)
+    }
+
+    pub fn path_to_mor_avro_fresh(&self) -> String {
+        self.path_fresh(TableFormat::MorAvro)
     }
 
     pub fn url_to_cow(&self) -> Url {
