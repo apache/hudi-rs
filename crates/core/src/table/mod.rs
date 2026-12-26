@@ -74,7 +74,9 @@ use crate::storage::file_metadata::FileMetadata;
 use crate::table::builder::TableBuilder;
 use crate::table::file_pruner::FilePruner;
 use crate::table::fs_view::FileSystemView;
-use crate::table::partition::{PartitionPruner, is_table_partitioned, project_partition_schema};
+use crate::table::partition::{
+    PartitionPruner, dropped_partition_fields, is_table_partitioned, project_partition_schema,
+};
 use crate::timeline::instant::Instant;
 use crate::timeline::util::format_timestamp;
 use crate::timeline::view::TimelineView;
@@ -1573,8 +1575,11 @@ impl Table {
         }
 
         // Timestamp-based keygen: the source field is transformed into partition path
-        // strings, so use a single _hoodie_partition_path field.
-        if is_timestamp_based_keygen(&self.hudi_configs)? {
+        // strings, so use a single _hoodie_partition_path field. A table that drops
+        // its partition columns reads the source field back as that string.
+        if is_timestamp_based_keygen(&self.hudi_configs)?
+            && dropped_partition_fields(&self.hudi_configs)?.is_empty()
+        {
             return Ok(Some(MetaField::PartitionPath.as_ref()));
         }
 
@@ -2987,8 +2992,7 @@ impl Table {
             .reader_for_read_path(prepared)
             .await?
             .with_variant_scan(scan);
-        let fg_options = self.options_for_file_group(prepared);
-        self.read_file_slices_bounded(&fg_reader, &file_slices, &fg_options)
+        self.read_file_slices_bounded(&fg_reader, &file_slices, prepared)
             .await
     }
 
@@ -3021,41 +3025,8 @@ impl Table {
             .reader_for_read_path(prepared)
             .await?
             .with_variant_scan(scan);
-        let fg_options = self.options_for_file_group(prepared);
-
-        self.read_file_slices_bounded(&fg_reader, &file_slices, &fg_options)
+        self.read_file_slices_bounded(&fg_reader, &file_slices, prepared)
             .await
-    }
-
-    /// Build the [`ReadOptions`] passed to `FileGroupReader` for a per-slice read,
-    /// stripping filters that target a partition column dropped from data files.
-    ///
-    /// When `hoodie.datasource.write.drop.partition.columns` is enabled, partition
-    /// columns aren't in parquet: `FileGroupReader` fills each from the partition
-    /// path, so every row of a slice has the one value the partition pruner has
-    /// already compared at table level. Evaluating the filter again per row would
-    /// also compare a key generator's formatted path value with a literal meant
-    /// for the source column, so the filters are dropped here.
-    fn options_for_file_group(&self, options: &ReadOptions) -> ReadOptions {
-        let drops: bool = self
-            .hudi_configs
-            .get_or_default(HudiTableConfig::DropsPartitionFields)
-            .into();
-        if !drops || options.filters.is_empty() {
-            return options.clone();
-        }
-        let partition_columns: Vec<String> = self
-            .hudi_configs
-            .get_or_default(HudiTableConfig::PartitionFields)
-            .into();
-        let mut applicable = options.clone();
-        applicable.filters = options
-            .filters
-            .iter()
-            .filter(|filter| !partition_columns.iter().any(|p| p == &filter.field))
-            .cloned()
-            .collect();
-        applicable
     }
 
     /// Replace `options.as_of_version` with an `as_of_timestamp` that reads the
@@ -3245,9 +3216,8 @@ impl Table {
 
         // Extract per-batch options. Keep `filters` so they apply at row-level too —
         // the upstream pruning already used them at file/partition level; applying at
-        // row-level closes the gap for non-partition column filters. Strip filters
-        // on dropped partition columns so they don't trigger FGR validation errors.
-        let mut fg_options = self.options_for_file_group(prepared);
+        // row-level closes the gap for non-partition column filters.
+        let mut fg_options = prepared.clone();
         let batch_size = fg_options.batch_size()?;
         fg_options.hudi_options.clear();
         if let Some(rows) = batch_size {

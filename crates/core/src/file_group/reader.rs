@@ -848,7 +848,16 @@ impl FileGroupReader {
             return Ok(Vec::new());
         }
         let partition_path = file_path.rsplit_once('/').map_or("", |(dir, _)| dir);
-        let values = partition_values_from_path(&self.hudi_configs, &fields, partition_path)?;
+        let values = partition_values_from_path(
+            &fields,
+            partition_path,
+            self.hudi_configs
+                .get_or_default(HudiTableConfig::IsHiveStylePartitioning)
+                .into(),
+            self.hudi_configs
+                .get_or_default(HudiTableConfig::IsPartitionPathUrlencoded)
+                .into(),
+        )?;
         Ok(fields
             .into_iter()
             .zip(values)

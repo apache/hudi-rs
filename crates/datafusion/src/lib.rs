@@ -84,12 +84,12 @@ use log::warn;
 use crate::footer_cache::FooterCachingReaderFactory;
 use crate::hudi_exec::HudiScanExec;
 use crate::util::expr::{exprs_to_filters, literal_survives_text};
+use hudi_core::config::ConfigParser;
 use hudi_core::config::read::HudiReadConfig::{
     FileSliceReadConcurrency, InputPartitions, UseReadOptimizedMode,
 };
 use hudi_core::config::table::{BaseFileFormatValue, HudiTableConfig};
 use hudi_core::config::util::empty_options;
-use hudi_core::config::{ConfigParser, HudiConfigs};
 use hudi_core::expr::variant::VariantScan;
 use hudi_core::file_group::file_slice::FileSlice;
 use hudi_core::statistics::BaseFileColumnStats;
@@ -208,13 +208,6 @@ where
     E: Error + Send + Sync + 'static,
 {
     DataFusionError::External(Box::new(error)).context(context)
-}
-
-fn filter_field_matches_partition_column(filter_field: &str, partition_column: &str) -> bool {
-    filter_field == partition_column
-        || filter_field
-            .rsplit_once('.')
-            .is_some_and(|(_, name)| name == partition_column)
 }
 
 /// A DataFusion table provider for Apache Hudi tables.
@@ -787,40 +780,6 @@ impl TableSnapshot {
         Ok(read_options)
     }
 
-    /// Build the [`ReadOptions`] passed to `HudiScanExec` for per-slice reads.
-    ///
-    /// Hudi table-level planning has already applied partition filters. When
-    /// partition fields are dropped from data files, `FileGroupReader` fills them
-    /// from the partition path, so every row of a slice has the one value the
-    /// planning already compared, and the filters are not passed on.
-    fn read_options_for_hudi_exec(
-        hudi_configs: &HudiConfigs,
-        options: &ReadOptions,
-    ) -> ReadOptions {
-        let drops_partition_columns: bool = hudi_configs
-            .get_or_default(HudiTableConfig::DropsPartitionFields)
-            .into();
-        if !drops_partition_columns || options.filters.is_empty() {
-            return options.clone();
-        }
-
-        let partition_columns: Vec<String> = hudi_configs
-            .get_or_default(HudiTableConfig::PartitionFields)
-            .into();
-        let mut applicable = options.clone();
-        applicable.filters = options
-            .filters
-            .iter()
-            .filter(|filter| {
-                !partition_columns
-                    .iter()
-                    .any(|p| filter_field_matches_partition_column(&filter.field, p))
-            })
-            .cloned()
-            .collect();
-        applicable
-    }
-
     /// Returns true iff every file slice has a `.parquet` base file.
     /// Empty input returns `false` so the scan is routed to `HudiScanExec`,
     /// which handles the empty case via `RecordBatchStreamAdapter::new(.., empty())`.
@@ -853,6 +812,8 @@ impl TableSnapshot {
     /// Routing matrix:
     /// - Variant columns at any nesting depth → `HudiScanExec` (schema handling),
     ///   decided by [`Self::use_parquet_source_without_file_slices`]
+    /// - Partition columns dropped from the data files → `HudiScanExec` (fills
+    ///   them), decided there too
     /// - Parquet COW → `ParquetSource`
     /// - Parquet MOR read-optimized → `ParquetSource`
     /// - Parquet MOR snapshot → `HudiScanExec` (base + log merging)
@@ -1031,24 +992,7 @@ impl TableSnapshot {
         }
     }
 
-    fn is_exact_partition_equality_filter(expr: &Expr, partition_cols: &[String]) -> bool {
-        match expr {
-            Expr::BinaryExpr(binary_expr) if binary_expr.op == Operator::Eq => {
-                match (&*binary_expr.left, &*binary_expr.right) {
-                    (Expr::Column(col), Expr::Literal(..))
-                    | (Expr::Literal(..), Expr::Column(col)) => partition_cols.contains(&col.name),
-                    _ => false,
-                }
-            }
-            _ => false,
-        }
-    }
-
-    fn filter_pushdown_support(
-        table_schema: &Schema,
-        exact_partition_cols: &[String],
-        expr: &Expr,
-    ) -> TableProviderFilterPushDown {
+    fn filter_pushdown_support(table_schema: &Schema, expr: &Expr) -> TableProviderFilterPushDown {
         let mut support = TableProviderFilterPushDown::Exact;
         let mut any_pushable = false;
         for conjunct in split_conjunction(expr) {
@@ -1059,9 +1003,7 @@ impl TableSnapshot {
                 }
             } else if Self::can_push_down_expr(table_schema, conjunct) {
                 any_pushable = true;
-                if !Self::is_exact_partition_equality_filter(conjunct, exact_partition_cols) {
-                    support = TableProviderFilterPushDown::Inexact;
-                }
+                support = TableProviderFilterPushDown::Inexact;
             } else {
                 support = TableProviderFilterPushDown::Inexact;
             }
@@ -1111,6 +1053,15 @@ impl TableSnapshot {
             .iter()
             .any(|f| hudi_core::schema::variant::contains_variant(f))
         {
+            return Ok(Some(false));
+        }
+        // The parquet source would read a dropped partition column as NULL.
+        let drops_partition_columns: bool = self
+            .table
+            .hudi_configs
+            .get_or_default(HudiTableConfig::DropsPartitionFields)
+            .into();
+        if drops_partition_columns && !self.partition_schema.fields().is_empty() {
             return Ok(Some(false));
         }
         if self.table.is_mor()
@@ -1288,9 +1239,7 @@ impl TableSnapshot {
             self.file_slice_read_concurrency,
         );
         // The reader is built with the caller's full options so table-level
-        // setup sees the same query context. Dropped partition filters are only
-        // stripped from the per-slice options passed into HudiScanExec below,
-        // before FileGroupReader validates base-file batch schemas.
+        // setup sees the same query context.
         let file_group_reader = Arc::new(
             self.table
                 .create_file_group_reader_with_options(Some(&read_options), empty_options())
@@ -1299,8 +1248,7 @@ impl TableSnapshot {
                 .with_variant_scan(scan),
         );
 
-        let mut hudi_read_options =
-            Self::read_options_for_hudi_exec(&self.table.hudi_configs, &read_options);
+        let mut hudi_read_options = read_options;
         if let Some(proj) = projection {
             let col_names: Vec<String> = proj
                 .iter()
@@ -1470,36 +1418,17 @@ impl TableProvider for TableSnapshot {
 
     /// Reports pushed filters as `Inexact` so DataFusion retains a residual
     /// `FilterExec`: partition pruning keeps any partition it cannot rule out,
-    /// such as the default partition that holds both NULL and `''`. A table
-    /// that drops partition columns from its data files has nothing to filter
-    /// those columns on per row, so its partition equality stays `Exact`.
+    /// such as the default partition that holds both NULL and `''`.
     /// `scan()` splits conjunctions before converting them to Hudi filters, so
     /// pushable atoms inside mixed `AND` predicates still help pruning.
     fn supports_filters_pushdown(
         &self,
         filters: &[&Expr],
     ) -> Result<Vec<TableProviderFilterPushDown>> {
-        let drops_partition_columns: bool = self
-            .table
-            .hudi_configs
-            .get_or_default(HudiTableConfig::DropsPartitionFields)
-            .into();
-        let exact_partition_cols = if drops_partition_columns {
-            self.get_partition_columns()
-        } else {
-            Vec::new()
-        };
-
-        filters
+        Ok(filters
             .iter()
-            .map(|expr| {
-                Ok(Self::filter_pushdown_support(
-                    self.schema.as_ref(),
-                    &exact_partition_cols,
-                    expr,
-                ))
-            })
-            .collect()
+            .map(|expr| Self::filter_pushdown_support(self.schema.as_ref(), expr))
+            .collect())
     }
 }
 
@@ -1849,12 +1778,8 @@ mod tests {
         })
     }
 
-    fn pushdown_support(
-        schema: &Schema,
-        partition_cols: &[String],
-        expr: &Expr,
-    ) -> TableProviderFilterPushDown {
-        TableSnapshot::filter_pushdown_support(schema, partition_cols, expr)
+    fn pushdown_support(schema: &Schema, expr: &Expr) -> TableProviderFilterPushDown {
+        TableSnapshot::filter_pushdown_support(schema, expr)
     }
 
     async fn scan_hudi_exec_filter_triplets(
@@ -1905,7 +1830,6 @@ mod tests {
     #[test]
     fn test_filter_pushdown_support_for_non_partitioned_schema() {
         let schema = pushdown_test_schema();
-        let partition_cols = vec![];
         let filters = [
             col_lit(
                 "name",
@@ -1933,7 +1857,7 @@ mod tests {
 
         let result = filters
             .iter()
-            .map(|expr| pushdown_support(&schema, &partition_cols, expr))
+            .map(|expr| pushdown_support(&schema, expr))
             .collect::<Vec<_>>();
 
         assert_eq!(
@@ -1950,9 +1874,8 @@ mod tests {
     }
 
     #[test]
-    fn test_filter_pushdown_exact_only_for_partition_equality() {
+    fn test_filter_pushdown_is_inexact_for_partition_equality() {
         let schema = pushdown_test_schema();
-        let partition_cols = partition_cols();
 
         let partition_eq = col_lit("byteField", Operator::Eq, ScalarValue::Int8(Some(1)));
         let partition_gt = col_lit("byteField", Operator::Gt, ScalarValue::Int8(Some(1)));
@@ -1963,15 +1886,15 @@ mod tests {
         );
 
         assert_eq!(
-            pushdown_support(&schema, &partition_cols, &partition_eq),
-            TableProviderFilterPushDown::Exact
-        );
-        assert_eq!(
-            pushdown_support(&schema, &partition_cols, &partition_gt),
+            pushdown_support(&schema, &partition_eq),
             TableProviderFilterPushDown::Inexact
         );
         assert_eq!(
-            pushdown_support(&schema, &partition_cols, &non_partition_eq),
+            pushdown_support(&schema, &partition_gt),
+            TableProviderFilterPushDown::Inexact
+        );
+        assert_eq!(
+            pushdown_support(&schema, &non_partition_eq),
             TableProviderFilterPushDown::Inexact
         );
     }
@@ -1979,7 +1902,6 @@ mod tests {
     #[test]
     fn test_filter_pushdown_splits_conjunctions_for_classification() {
         let schema = pushdown_test_schema();
-        let partition_cols = partition_cols();
 
         let partition_eq = col_lit("byteField", Operator::Eq, ScalarValue::Int8(Some(1)));
         let second_partition_eq = col_lit("byteField", Operator::Eq, ScalarValue::Int8(Some(2)));
@@ -1991,23 +1913,15 @@ mod tests {
         let unsupported = Expr::Literal(ScalarValue::Boolean(Some(true)), None);
 
         assert_eq!(
-            pushdown_support(
-                &schema,
-                &partition_cols,
-                &partition_eq.clone().and(second_partition_eq)
-            ),
-            TableProviderFilterPushDown::Exact
-        );
-        assert_eq!(
-            pushdown_support(
-                &schema,
-                &partition_cols,
-                &partition_eq.clone().and(non_partition_eq)
-            ),
+            pushdown_support(&schema, &partition_eq.clone().and(second_partition_eq)),
             TableProviderFilterPushDown::Inexact
         );
         assert_eq!(
-            pushdown_support(&schema, &partition_cols, &partition_eq.and(unsupported)),
+            pushdown_support(&schema, &partition_eq.clone().and(non_partition_eq)),
+            TableProviderFilterPushDown::Inexact
+        );
+        assert_eq!(
+            pushdown_support(&schema, &partition_eq.and(unsupported)),
             TableProviderFilterPushDown::Inexact
         );
     }
@@ -2015,7 +1929,6 @@ mod tests {
     #[test]
     fn test_filter_pushdown_between_in_list_and_or() {
         let schema = pushdown_test_schema();
-        let partition_cols = partition_cols();
 
         let partition_between = Expr::Between(datafusion_expr::Between::new(
             Box::new(Expr::Column(Column::from_name("byteField".to_string()))),
@@ -2043,15 +1956,15 @@ mod tests {
         ));
 
         assert_eq!(
-            pushdown_support(&schema, &partition_cols, &partition_between),
+            pushdown_support(&schema, &partition_between),
             TableProviderFilterPushDown::Inexact
         );
         assert_eq!(
-            pushdown_support(&schema, &partition_cols, &partition_in),
+            pushdown_support(&schema, &partition_in),
             TableProviderFilterPushDown::Inexact
         );
         assert_eq!(
-            pushdown_support(&schema, &partition_cols, &or_expr),
+            pushdown_support(&schema, &or_expr),
             TableProviderFilterPushDown::Unsupported
         );
     }
@@ -2094,29 +2007,6 @@ mod tests {
 
         assert_eq!(partition_fields, ["byteField", "byteField"]);
         assert_eq!(all_fields, ["byteField", "name", "byteField"]);
-    }
-
-    #[test]
-    fn test_read_options_for_hudi_exec_strips_dropped_partition_filters() {
-        let hudi_configs = HudiConfigs::new([
-            (HudiTableConfig::DropsPartitionFields, "true"),
-            (HudiTableConfig::PartitionFields, "region,country"),
-        ]);
-        let read_options = ReadOptions::new()
-            .with_filters([
-                ("region", "=", "us"),
-                ("amount", ">", "10"),
-                ("txns.country", "=", "ca"),
-            ])
-            .unwrap()
-            .with_projection(["txn_id", "amount"]);
-
-        let actual = TableSnapshot::read_options_for_hudi_exec(&hudi_configs, &read_options);
-
-        assert_eq!(actual.filters.len(), 1);
-        assert_eq!(actual.filters[0].field, "amount");
-        assert_eq!(actual.projection, read_options.projection);
-        assert_eq!(actual.hudi_options, read_options.hudi_options);
     }
 
     /// Repeated scans with the same pushdown filters reuse the resolved file
