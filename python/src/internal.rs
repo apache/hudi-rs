@@ -123,8 +123,8 @@ create_exception!(
      do not recommit it: finish a pending rollback with ``rollback`` and write again\n\
      under a new instant.\n\
      ``\"conflicting_write\"``: the instant is still the caller's, but another\n\
-     writer's commit changed a file group it writes, so roll it back and write again\n\
-     against the table's current state, or give up."
+     writer's commit changed a file group it writes or the table's schema, so roll it\n\
+     back and write again against the table's current state, or give up."
 );
 create_exception!(
     hudi._internal,
