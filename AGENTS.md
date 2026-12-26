@@ -161,6 +161,9 @@ It also carries the end bound as given, which limits the commits that count as
 completed when the window's file slices are planned: a commit requested before the
 re-expressed end can complete after the window. That is not a second translation,
 because it reads the caller's bound, not the re-expressed requested-time one.
+Each file group's latest slice at that end is read: a compaction that completed
+before the window can hold the log files of a commit in it, even though it was
+requested after that commit.
 
 ## Cloud storage & config
 
