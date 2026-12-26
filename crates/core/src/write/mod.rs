@@ -1981,6 +1981,56 @@ mod tests {
         assert_eq!(normalize_write_batch(&ids, 9).unwrap(), ids);
     }
 
+    #[test]
+    fn test_normalize_write_batch_canonicalizes_view_and_large_string_binary_types() {
+        use arrow_array::{
+            Array, BinaryArray, BinaryViewArray, LargeBinaryArray, LargeStringArray, RecordBatch,
+        };
+        use arrow_schema::{DataType, Field, Schema};
+        use std::sync::Arc;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Utf8View, false),
+            Field::new("large_string", DataType::LargeUtf8, false),
+            Field::new("binary_view", DataType::BinaryView, false),
+            Field::new("large_binary", DataType::LargeBinary, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(arrow_array::StringViewArray::from(vec!["key"])),
+                Arc::new(LargeStringArray::from(vec!["text"])),
+                Arc::new(BinaryViewArray::from(vec![b"view".as_slice()])),
+                Arc::new(LargeBinaryArray::from(vec![b"large".as_slice()])),
+            ],
+        )
+        .unwrap();
+
+        let normalized = normalize_write_batch(&batch, 9).unwrap();
+        assert_eq!(normalized.schema().field(0).data_type(), &DataType::Utf8);
+        assert_eq!(normalized.schema().field(1).data_type(), &DataType::Utf8);
+        assert_eq!(normalized.schema().field(2).data_type(), &DataType::Binary);
+        assert_eq!(normalized.schema().field(3).data_type(), &DataType::Binary);
+        assert_eq!(
+            normalized
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow_array::StringArray>()
+                .unwrap()
+                .value(0),
+            "key"
+        );
+        assert_eq!(
+            normalized
+                .column(2)
+                .as_any()
+                .downcast_ref::<BinaryArray>()
+                .unwrap()
+                .value(0),
+            b"view"
+        );
+    }
+
     /// CPU-bound tasks run on the runtime's workers, not the awaiting thread,
     /// and results keep input order with errors in place.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
