@@ -32,7 +32,7 @@
 use crate::Result;
 use crate::config::ConfigParser;
 use crate::config::HudiConfigs;
-use crate::config::table::HudiTableConfig;
+use crate::config::table::{HudiTableConfig, split_list};
 use crate::error::CoreError;
 use crate::file_group::reader_v2::buffered_record::{BufferedRecord, OrderingValue};
 use crate::file_group::reader_v2::delete_context::{DeleteContext, built_in_delete_column};
@@ -490,12 +490,7 @@ impl RecordContext {
             .or_else(|| table_config.get("hoodie.table.precombine.field"))
             // ordering.fields is comma-separated; split so a multi-field config is
             // represented as a real list (rather than one bogus "a,b" column name).
-            .map(|f| {
-                f.split(',')
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect::<Vec<_>>()
-            })
+            .map(|f| split_list(f))
             .unwrap_or_default();
 
         let encode_single_key_field = Self::should_encode_single_complex_key_field(

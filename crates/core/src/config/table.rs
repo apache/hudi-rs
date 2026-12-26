@@ -188,7 +188,7 @@ impl Display for HudiTableConfig {
 }
 
 /// The entries of a comma-separated value, trimmed, with empty ones dropped.
-fn split_list(value: &str) -> Vec<String> {
+pub(crate) fn split_list(value: &str) -> Vec<String> {
     value
         .split(',')
         .map(str::trim)
@@ -862,6 +862,13 @@ mod tests {
             .unwrap()
             .into();
         assert_eq!(partitions, vec!["files", "column_stats", "record_index"]);
+
+        let hudi_configs = HudiConfigs::new(vec![(HudiTableConfig::RecordKeyFields, "")]);
+        let record_keys: Vec<String> = hudi_configs
+            .get(HudiTableConfig::RecordKeyFields)
+            .unwrap()
+            .into();
+        assert!(record_keys.is_empty());
     }
 
     #[test]
