@@ -770,6 +770,50 @@ mod tests {
         // With hoodie.fail.on.timeline.archiving=false: keep everything.
         assert_eq!(run(false).await, vec![false, false, false, false, false]);
 
+        // A base-less file group carrying both a rolled-back resize log file
+        // and a committed delta commit's log file drops only the resize file.
+        let mut mixed = FileGroup::new(format!("{FILE_ID}-mixed"), "p=1".to_string());
+        let resize_lf = LogFile::from_str(&format!(
+            ".{FILE_ID}-mixed_{ACTIVE_RB_CLUSTERING}.log.1_0-1-1"
+        ))
+        .unwrap();
+        let committed_lf =
+            LogFile::from_str(&format!(".{FILE_ID}-mixed_{RB_THEN_COMPLETED}.log.1_0-1-1"))
+                .unwrap();
+        mixed.add_log_files([resize_lf, committed_lf]).unwrap();
+        let mixed_view = TimelineView::new_with_archival_boundary(
+            BOUNDARY.to_string(),
+            None,
+            &[],
+            HashSet::new(),
+            &hudi_configs,
+            Some(BOUNDARY.to_string()),
+        )
+        .with_log_placement(LogPlacementReader::new(
+            storage.clone(),
+            loader.clone(),
+            ".hoodie/timeline/history".to_string(),
+            Arc::new(HashSet::new()),
+            vec![active_rb.clone()],
+            true,
+            Arc::new(LogPlacementCache::default()),
+        ));
+        mixed_view
+            .place_archived_log_files(std::iter::once(&mut mixed))
+            .await
+            .unwrap();
+        let remaining: Vec<_> = mixed
+            .file_slices
+            .values()
+            .flat_map(|slice| {
+                slice
+                    .log_files
+                    .iter()
+                    .map(|lf| lf.delta_commit_time.as_str())
+            })
+            .collect();
+        assert_eq!(remaining, vec![RB_THEN_COMPLETED]);
+
         // Slice with both a base file and a log file of a rolled-back instant
         // missing from history is kept without reading the history.
         let mut with_base = FileGroup::new(format!("{FILE_ID}-base"), "p=1".to_string());

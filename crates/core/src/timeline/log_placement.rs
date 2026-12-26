@@ -193,10 +193,10 @@ impl LogPlacementReader {
         }
         let version = read_version(&self.storage, &self.history_dir).await?;
         let mut cache = self.cache.archived_rolled_back.lock().await;
-        if cache.as_ref().is_none_or(|(v, _)| *v != version) {
-            *cache = Some((version, HashMap::new()));
+        if cache.as_ref().is_some_and(|(v, _)| *v != version) {
+            *cache = None;
         }
-        let (_, cached) = cache.as_mut().unwrap();
+        let (_, cached) = cache.get_or_insert_with(|| (version, HashMap::new()));
         let mut uncached = HashSet::new();
         for instant in &remaining {
             match cached.get(instant) {
@@ -580,6 +580,106 @@ mod tests {
             verdict(vec![], &[500]),
             PlanVerdict::History,
             "a base not from an active compaction"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_archived_rolled_back_clustering_instants_uses_cache() {
+        use crate::config::HudiConfigs;
+        use crate::config::table::HudiTableConfig::{
+            BasePath, TimelineHistoryPath, TimelineLayoutVersion, TimelinePath,
+        };
+        use crate::metadata::rollback::{HoodieInstantInfo, HoodieRollbackMetadata};
+        use crate::timeline::lsm_tree::lsm_instant_schema;
+        use arrow_array::{ArrayRef, BinaryArray, Int32Array, RecordBatch, StringArray};
+        use parquet::arrow::ArrowWriter;
+        use std::sync::Arc;
+        use url::Url;
+
+        const MATCHED: &str = "20240101000000000";
+        const UNMATCHED: &str = "20240102000000000";
+        const RB_INSTANT: &str = "20240103000000000";
+
+        let dir = tempfile::tempdir().unwrap();
+        let history_dir = dir.path().join(".hoodie/timeline/history");
+        std::fs::create_dir_all(&history_dir).unwrap();
+
+        let rb_bytes = HoodieRollbackMetadata {
+            start_rollback_time: RB_INSTANT.to_string(),
+            instants_rollback: vec![HoodieInstantInfo {
+                commit_time: MATCHED.to_string(),
+                action: "clustering".to_string(),
+            }],
+            ..Default::default()
+        }
+        .to_avro_bytes()
+        .unwrap();
+        let schema = lsm_instant_schema();
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from(vec![RB_INSTANT])) as ArrayRef,
+                Arc::new(StringArray::from(vec![Some("20240103000001000")])),
+                Arc::new(StringArray::from(vec!["rollback"])),
+                Arc::new(BinaryArray::from(vec![Some(rb_bytes.as_slice())])),
+                Arc::new(BinaryArray::from(vec![None::<&[u8]>])),
+                Arc::new(Int32Array::from(vec![2])),
+            ],
+        )
+        .unwrap();
+        let lsm_name = format!("{MATCHED}_{RB_INSTANT}_0.parquet");
+        let mut lsm_buf = Vec::new();
+        {
+            let mut writer = ArrowWriter::try_new(&mut lsm_buf, schema, None).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+        }
+        let lsm_len = lsm_buf.len() as i64;
+        std::fs::write(history_dir.join(&lsm_name), &lsm_buf).unwrap();
+        std::fs::write(history_dir.join("_version_"), "1").unwrap();
+        std::fs::write(
+            history_dir.join("manifest_1"),
+            format!(r#"{{"files":[{{"fileName":"{lsm_name}","fileLen":{lsm_len}}}]}}"#),
+        )
+        .unwrap();
+
+        let base_url = Url::from_directory_path(dir.path()).unwrap();
+        let hudi_configs = Arc::new(HudiConfigs::new([
+            (BasePath.as_ref(), base_url.as_str()),
+            (TimelineLayoutVersion.as_ref(), "2"),
+            (TimelinePath.as_ref(), "timeline"),
+            (TimelineHistoryPath.as_ref(), "history"),
+        ]));
+        let storage = Storage::new(Arc::new(HashMap::new()), hudi_configs.clone()).unwrap();
+        let loader = TimelineLoader::new_layout_two_active(hudi_configs, storage.clone());
+        let cache = Arc::new(LogPlacementCache::default());
+        let reader = LogPlacementReader::new(
+            storage,
+            loader,
+            ".hoodie/timeline/history".to_string(),
+            Arc::new(HashSet::new()),
+            Vec::new(),
+            true,
+            cache,
+        );
+
+        let targets = HashSet::from([MATCHED.to_string(), UNMATCHED.to_string()]);
+        let expected = HashSet::from([MATCHED.to_string()]);
+        assert_eq!(
+            reader
+                .rolled_back_clustering_instants(&targets)
+                .await
+                .unwrap(),
+            expected
+        );
+        // Remove the history parquet file so a second call can only succeed from cache.
+        std::fs::remove_file(history_dir.join(&lsm_name)).unwrap();
+        assert_eq!(
+            reader
+                .rolled_back_clustering_instants(&targets)
+                .await
+                .unwrap(),
+            expected
         );
     }
 }
