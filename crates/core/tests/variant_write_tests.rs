@@ -351,7 +351,7 @@ async fn append_to_spark_variant_table() {
         .join("../test/data/variant/variant_cow.zip");
     let root = hudi_test::extract_test_table_fresh(&zip);
     let path = root.join("variant_cow");
-    let mut table = Table::new(path.to_str().unwrap()).await.unwrap();
+    let mut table = Table::new(path.as_str()).await.unwrap();
     let values = fixture::batch(vec![42], vec![Some(r#"{"origin":"rust"}"#)]);
     let v = values.schema().field_with_name("v").unwrap().clone();
     let batch = RecordBatch::try_new(
@@ -370,7 +370,7 @@ async fn append_to_spark_variant_table() {
     )
     .unwrap();
     table.append([batch]).await.unwrap();
-    let reopened = Table::new(path.to_str().unwrap()).await.unwrap();
+    let reopened = Table::new(path.as_str()).await.unwrap();
     let rows = reopened
         .read(&ReadOptions::new().with_projection(["id", "v"]))
         .await
@@ -591,7 +591,7 @@ async fn upsert_shredded_variant_into_spark_cow_and_mor() {
             .join(format!("../test/data/variant/{name}.zip"));
         let root = hudi_test::extract_test_table_fresh(&zip);
         let path = root.join(name);
-        let uri = path.to_str().unwrap();
+        let uri = path.as_str();
         let mut table = Table::new(uri).await.unwrap();
         let values = fixture::batch(
             vec![1, 42],

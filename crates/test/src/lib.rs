@@ -109,13 +109,78 @@ pub fn extract_test_table(zip_path: &Path) -> PathBuf {
 /// Use this only for tests that mutate the extracted table in place. Normal
 /// readers should use [`extract_test_table`], which reuses a bounded fixture
 /// cache keyed by zip path and metadata.
-pub fn extract_test_table_fresh(zip_path: &Path) -> PathBuf {
+///
+/// The returned [`FreshTable`] owns the temp directory and deletes it on drop,
+/// so a test that keeps the value for its lifetime leaves nothing behind. Bind
+/// it to a variable that lives as long as the table it points at.
+pub fn extract_test_table_fresh(zip_path: &Path) -> FreshTable {
     let temp_dir = tempdir().expect("create temp fixture dir");
     let target_dir = temp_dir.path().to_path_buf();
     extract_zip_to_dir(zip_path, &target_dir);
-    let kept_dir = temp_dir.keep();
-    debug_assert_eq!(kept_dir, target_dir);
-    target_dir
+    FreshTable {
+        _dir: std::sync::Arc::new(temp_dir),
+        path: target_dir,
+    }
+}
+
+/// A fresh fixture extraction that deletes its temp directory when dropped.
+///
+/// Dereferences to the directory path, so it can stand in wherever the path
+/// string was used before. Keep it alive for as long as the extracted table is
+/// read or written; dropping the last clone removes the files. [`Self::join`]
+/// returns a path into the same extraction while keeping it alive.
+#[derive(Debug, Clone)]
+pub struct FreshTable {
+    _dir: std::sync::Arc<tempfile::TempDir>,
+    path: PathBuf,
+}
+
+impl FreshTable {
+    /// A path inside this extraction, keeping the directory alive as long as the
+    /// returned value is held.
+    pub fn join<P: AsRef<Path>>(&self, path: P) -> FreshTable {
+        FreshTable {
+            _dir: self._dir.clone(),
+            path: self.path.join(path),
+        }
+    }
+
+    /// The extracted directory, as a string, matching what the fixture path
+    /// helpers returned before this type existed.
+    pub fn as_str(&self) -> &str {
+        self.path.to_str().expect("fixture path is valid UTF-8")
+    }
+
+    /// The extracted directory as a [`Path`].
+    pub fn as_path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl std::ops::Deref for FreshTable {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl AsRef<Path> for FreshTable {
+    fn as_ref(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl AsRef<std::ffi::OsStr> for FreshTable {
+    fn as_ref(&self) -> &std::ffi::OsStr {
+        self.path.as_os_str()
+    }
+}
+
+impl std::fmt::Display for FreshTable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 /// A fresh copy of a table that Spark (Hudi 1.1.1) wrote and then scheduled,
@@ -543,10 +608,9 @@ impl QuickstartTripsTable {
         path_buf.to_str().unwrap().to_string()
     }
 
-    pub fn path_fresh(&self, format: TableFormat) -> String {
+    pub fn path_fresh(&self, format: TableFormat) -> FreshTable {
         let zip_path = self.zip_path_for(format);
-        let path_buf = extract_test_table_fresh(zip_path.as_ref()).join(self.as_ref());
-        path_buf.to_str().unwrap().to_string()
+        extract_test_table_fresh(zip_path.as_ref()).join(self.as_ref())
     }
 
     /// Where this fixture's Spark snapshot lives.
@@ -779,17 +843,16 @@ impl SampleTable {
             .to_string()
     }
 
-    pub fn path_fresh(&self, format: TableFormat) -> String {
+    pub fn path_fresh(&self, format: TableFormat) -> FreshTable {
         let zip_path = self.zip_path_for(format);
-        let path_buf = extract_test_table_fresh(zip_path.as_ref()).join(self.as_ref());
-        path_buf.to_str().unwrap().to_string()
+        extract_test_table_fresh(zip_path.as_ref()).join(self.as_ref())
     }
 
     pub fn path_to_cow(&self) -> String {
         self.path(TableFormat::Cow)
     }
 
-    pub fn path_to_cow_fresh(&self) -> String {
+    pub fn path_to_cow_fresh(&self) -> FreshTable {
         self.path_fresh(TableFormat::Cow)
     }
 
@@ -797,7 +860,7 @@ impl SampleTable {
         self.path(TableFormat::MorParquet)
     }
 
-    pub fn path_to_mor_parquet_fresh(&self) -> String {
+    pub fn path_to_mor_parquet_fresh(&self) -> FreshTable {
         self.path_fresh(TableFormat::MorParquet)
     }
 

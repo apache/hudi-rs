@@ -1279,12 +1279,7 @@ mod v6_tables {
             .unwrap();
             for reader_version in ["1", "2"] {
                 assert_eq!(
-                    fares(
-                        table_dir.to_str().unwrap(),
-                        reader_version,
-                        ReadOptions::new()
-                    )
-                    .await?,
+                    fares(table_dir.as_str(), reader_version, ReadOptions::new()).await?,
                     rows(&[("a", 11.0), ("b", 22.0), ("c", 33.0), ("d", 40.0)]),
                     "reader version {reader_version}"
                 );
@@ -1305,7 +1300,7 @@ mod v6_tables {
             std::fs::remove_file(table_dir.join(format!(".hoodie/{UPDATE_B}.deltacommit")))
                 .unwrap();
             assert_eq!(
-                fares(table_dir.to_str().unwrap(), "2", ReadOptions::new()).await?,
+                fares(table_dir.as_str(), "2", ReadOptions::new()).await?,
                 rows(&[("a", 11.0), ("b", 20.0), ("c", 33.0), ("d", 40.0)])
             );
             Ok(())
@@ -4970,7 +4965,7 @@ mod schema_on_write_evolution {
         let path = hudi_test::extract_test_table_fresh(&zip).join("int_to_string_cow");
         for metadata_enabled in ["true", "false"] {
             let table = Table::new_with_options(
-                path.to_str().unwrap(),
+                path.as_str(),
                 [("hoodie.metadata.enable", metadata_enabled)],
             )
             .await?;

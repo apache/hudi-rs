@@ -7899,12 +7899,13 @@ mod tests {
     async fn a_read_fetches_the_latest_commit_metadata_once() -> Result<()> {
         use crate::storage::recording::record_storage_requests;
 
-        for base_uri in [
-            SampleTable::V9TxnsSimpleMeta.path_to_cow_fresh(),
-            SampleTable::V9TxnsSimpleMeta.path_to_mor_avro(),
-        ] {
+        // Keep the fresh extraction alive for the whole loop; a bare temporary
+        // would be dropped before its directory is read.
+        let cow_fresh = SampleTable::V9TxnsSimpleMeta.path_to_cow_fresh();
+        let mor_cached = SampleTable::V9TxnsSimpleMeta.path_to_mor_avro();
+        for base_uri in [cow_fresh.as_str(), mor_cached.as_str()] {
             let recording = record_storage_requests(std::time::Duration::ZERO, false);
-            let table = Table::new(&base_uri).await?;
+            let table = Table::new(base_uri).await?;
             let batches = table.read(&ReadOptions::new()).await?;
             let requests = recording.log.requests();
             drop(recording);
@@ -8550,7 +8551,10 @@ mod tests {
             (SampleTable::V9LanceTxnsSimple, ("txn_ts", ">=", "0")),
         ] {
             let recording = record_storage_requests(std::time::Duration::from_millis(50), false);
-            let table = Table::new(&sample.path_to_cow_fresh()).await?;
+            // Keep the fresh extraction alive for this iteration; a bare
+            // temporary would delete its directory before the table is planned.
+            let fresh = sample.path_to_cow_fresh();
+            let table = Table::new(fresh.as_str()).await?;
             let options = ReadOptions::new().with_filters([filter])?;
             let plan_start = std::time::Instant::now();
             let file_slices = table.get_file_slices(&options).await?;
