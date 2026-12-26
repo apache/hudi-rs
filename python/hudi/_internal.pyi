@@ -1172,13 +1172,21 @@ class HudiTable:
         recorded on it for :meth:`commit`. An insert overwrite, insert overwrite
         table or partition delete starts a replacecommit; the other operations
         start a commit. Other pending instants stay pending, so
-        the next instant can start before this one commits, but the eager rollback
-        of any other write, such as :meth:`append` and the other write methods,
-        deletes the staged files of every pending instant. Supports copy-on-write
-        tables at version 8 or 9 whose metadata table, if enabled, indexes only
-        ``files``: a table with ``record_index``, ``column_stats`` or
-        ``partition_stats`` is refused (create it with ``record_index_enabled=False``
-        and ``column_stats_enabled=False``, which also turns off ``partition_stats``).
+        the next instant can start before this one commits. Any other write, such as
+        :meth:`append` and the other write methods, raises
+        ``HudiWriteConflictError`` while a pending write's heartbeat is live,
+        including an instant started here and not yet committed or rolled back. A
+        pending write whose heartbeat is missing or expired is rolled back by such a
+        write, which deletes its staged files.
+
+        Supports tables at version 8 or 9. A metadata table with a
+        ``record_index``, ``column_stats`` or ``partition_stats`` partition allows
+        only ordinary commits on a copy-on-write table: a commit on a merge-on-read
+        table and a replacecommit on either table type are refused. To avoid that,
+        create the table with ``record_index_enabled=False`` and
+        ``column_stats_enabled=False``, which also turns off ``partition_stats``.
+        A record index is also refused when ``hoodie.populate.meta.fields`` is
+        ``false``.
 
         Start worker processes that build write handles with the ``spawn`` or
         ``forkserver`` start method: a forked child inherits this process's async
@@ -1204,8 +1212,8 @@ class HudiTable:
 
         Raises:
             ValueError: If ``operation`` is not a write operation.
-            HudiCoreError: If the table is not supported, such as a merge-on-read
-                table or the metadata table index above; if ``partition_paths`` is
+            HudiCoreError: If the table is not supported, such as for a metadata
+                table index described above; if ``partition_paths`` is
                 non-empty for an operation other than ``"insert_overwrite"`` and
                 ``"delete_partition"``, or is missing or empty for ``"delete_partition"``;
                 or if a partition path has an empty, ``.`` or ``..`` segment, is empty on a
@@ -1581,7 +1589,9 @@ class HudiAppendHandle:
     Stages one log file of a merge-on-read file group, with at most one data block
     and one delete block.
 
-    :meth:`HudiTable.commit` does not yet complete merge-on-read instants.
+    :meth:`HudiTable.commit` completes merge-on-read instants, except on a table
+    whose metadata table has a ``record_index``, ``column_stats`` or
+    ``partition_stats`` partition, which :meth:`HudiTable.start_commit` refuses.
     """
 
     def __init__(
