@@ -446,13 +446,16 @@ each file's trailer, so files of different codecs can coexist in a file slice.
 After a data write completes, still inside its completion critical section,
 the writer compacts the metadata table once it holds
 `hoodie.metadata.compact.max.delta.commits` (default 20, twice Java's) delta
-commits since its latest compaction, and only while no data instant is pending:
-a pending instant's metadata delta commit may have completed already, and
-merging its logs would put a write that can still fail into a base file, while
-leaving them out would lose them, since a log belongs to the slice of the last
-compaction before its delta commit completed. Java instead schedules the
-compaction 1 ms below the earliest pending data instant whose metadata delta
-commit completed; that rule is not yet implemented here.
+commits since its latest compaction. It skips the compaction while a data
+instant is pending whose metadata delta commit has completed: merging its logs
+would put a write that can still fail into a base file, while leaving them out
+would lose them, since a log belongs to the slice of the last compaction before
+its delta commit completed. A pending write, compaction or clustering or an
+inflight index build is about to complete one, and a pending rollback may still
+take one back, so these hold the compaction back either way. A clean, or an index build that was only scheduled, does not, so one
+that is never finished stops neither the compaction nor archival. Java instead
+schedules the compaction 1 ms below the earliest pending data instant whose
+metadata delta commit completed; that rule is not yet implemented here.
 
 The compaction takes its instant before it checks for pending data instants
 and lists the slices. A write from another process that stores its requested
@@ -461,8 +464,8 @@ the new slice. This relies on timeline times that are comparable between the
 two hosts: their clocks differ by less than such a write takes until it reads
 the clock for its metadata commit's completion time, they use the same time
 zone, and local time does not go back, as it does when daylight saving ends.
-After the listing the compaction looks for pending data instants again and does
-not run if it would merge the logs of one.
+After the listing the compaction looks for pending data instants of every action
+and does not run if it would merge the logs of one.
 
 The plan and the merge take exactly the logs whose delta commit completed before
 the instant, as in Java's planner. The completion time comes from the active

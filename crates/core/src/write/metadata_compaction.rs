@@ -52,6 +52,7 @@ use crate::storage::Storage;
 use crate::table::Table;
 use crate::timeline::instant::Action;
 use crate::timeline::selector::InstantRange;
+use crate::write::rollback::PendingInstant;
 
 const METADATA_BASE: &str = ".hoodie/metadata";
 pub(crate) const MDT_TIMELINE: &str = ".hoodie/metadata/.hoodie/timeline";
@@ -173,11 +174,14 @@ pub(crate) fn metadata_compaction_not_due(table: &Table) -> bool {
 /// compaction reach the threshold. Called with the table lock held, after
 /// the data instant completed; returns the compaction instant, if one ran.
 ///
-/// Skips while any data instant is pending, because its metadata delta commit may
-/// have completed already. Merging that delta commit's log files would put a
-/// write that can still fail into a base file. Leaving them out would lose them,
-/// because a log file belongs to the slice of the last compaction before its
-/// delta commit completed. Java
+/// Skips while a data instant is pending whose metadata delta commit has
+/// completed. Merging that delta commit's log files would put a write that can
+/// still fail into a base file. Leaving them out would lose them, because a log
+/// file belongs to the slice of the last compaction before its delta commit
+/// completed. A pending write, compaction or clustering or a running index build
+/// is about to complete one, and a pending rollback may still take one back, so
+/// these hold the compaction back either way; any other pending instant, such as
+/// a clean that no one finishes, does not. Java
 /// does not skip: it schedules the compaction 1 ms below the earliest pending
 /// data instant whose metadata delta commit completed, and its planner leaves
 /// out log files that completed after that time.
@@ -231,7 +235,14 @@ pub(crate) async fn compact_metadata_table_if_needed(
         &crate::write::metadata::timeline_timezone(&table.hudi_configs),
     )
     .await;
-    if !table.timeline.all_pending_instant_times().await?.is_empty() {
+    let data_timeline_dir = crate::write::append::timeline_dir(table);
+    let data_timeline =
+        crate::write::rollback::list_timeline(storage.as_ref(), &data_timeline_dir).await?;
+    if data_timeline
+        .pending
+        .iter()
+        .any(holds_back_metadata_compaction)
+    {
         return Ok(None);
     }
 
@@ -246,8 +257,9 @@ pub(crate) async fn compact_metadata_table_if_needed(
         .flat_map(|slice| &slice.log_paths)
         .filter_map(|path| crate::write::metadata::mdt_file_instant(path))
         .collect();
-    // A write that stored its requested file after the check above can only be
-    // in `merged` if its host's clock is far behind. It can still fail.
+    // An instant that the check above lets pass, such as a clean, or a write that
+    // stored its requested file after it and whose host's clock is far behind.
+    // Either can still fail.
     let pending = table.timeline.all_pending_instant_times().await?;
     if pending.iter().any(|instant| merged.contains(instant)) {
         return Ok(None);
@@ -288,6 +300,22 @@ pub(crate) async fn compact_metadata_table_if_needed(
             let _ = rollback_metadata_compaction(storage.as_ref(), &instant, &fencing).await;
             Err(error)
         }
+    }
+}
+
+/// Whether the pending data instant is one whose metadata delta commit is on its
+/// way: a write, a compaction, a clustering, or an index build that has started.
+/// Also a rollback: Java cannot finish one of a completed commit that a metadata
+/// compaction has merged (`HoodieBackedTableMetadataWriter.java:1942-1964`).
+fn holds_back_metadata_compaction(pending: &PendingInstant) -> bool {
+    match pending.action.as_str() {
+        "commit" | "deltacommit" | "replacecommit" | "compaction" | "logcompaction"
+        | "clustering" | "rollback" => true,
+        "indexing" => pending
+            .fencing_files
+            .iter()
+            .any(|name| name.ends_with(".inflight")),
+        _ => false,
     }
 }
 
@@ -866,7 +894,11 @@ mod tests {
     use crate::metadata::table::records::{decode_avro_value, extract_filesystem_metadata};
     use crate::storage::fault::BeforeRequestStore;
     use crate::table::ReadOptions;
-    use crate::write::metadata::{DEFAULT_METADATA_HFILE_CODEC, HFILE_COMPRESSION_ALGORITHM};
+    use crate::write::append::generate_instant_time;
+    use crate::write::metadata::{
+        DEFAULT_METADATA_HFILE_CODEC, HFILE_COMPRESSION_ALGORITHM, update_files_partition_entries,
+        write_metadata_commit,
+    };
     use arrow::array::{Array, ArrayRef, Int64Array, RecordBatch, StringArray};
     use arrow_schema::{DataType, Field, Schema};
     use futures::FutureExt;
@@ -1518,6 +1550,214 @@ mod tests {
         );
         assert!(instant > crashed);
         assert_eq!(metadata_views(path).await, before);
+    }
+
+    /// Store a pending instant's `file` (its action and state) on the data
+    /// timeline, as another engine would, and return the instant.
+    async fn leave_pending(path: &Path, file: &str) -> String {
+        let instant = generate_instant_time("local").await;
+        let pending = path.join(format!(".hoodie/timeline/{instant}.{file}"));
+        std::fs::write(pending, b"").unwrap();
+        instant
+    }
+
+    /// The base files of partition `city=sf` in storage, oldest first.
+    fn stored_files(path: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(path.join("city=sf"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .filter(|n| n.ends_with(".parquet"))
+            .collect();
+        names.sort_by_key(|n| n.rsplit_once('_').unwrap().1.to_string());
+        names
+    }
+
+    /// The files of partition `city=sf` in the metadata table, as [`stored_files`].
+    async fn indexed_files(path: &Path) -> Vec<String> {
+        let table = Table::new(path.to_str().unwrap()).await.unwrap();
+        let pruner = crate::table::partition::PartitionPruner::new(
+            &[],
+            &table.get_partition_schema().await.unwrap(),
+            table.hudi_configs.as_ref(),
+        )
+        .unwrap();
+        let mut records = table
+            .read_metadata_table_files_partition(&pruner)
+            .await
+            .unwrap();
+        let mut names: Vec<String> = records
+            .remove("city=sf")
+            .unwrap()
+            .files
+            .into_values()
+            .filter(|file| !file.is_deleted)
+            .map(|file| file.name)
+            .collect();
+        names.sort_by_key(|n| n.rsplit_once('_').unwrap().1.to_string());
+        names
+    }
+
+    /// Delete the oldest base file of partition `city=sf` as the clean at `instant`,
+    /// which updates the metadata table before it completes.
+    async fn clean_oldest_file(path: &Path, instant: &str) {
+        let table = Table::new(path.to_str().unwrap()).await.unwrap();
+        let oldest = stored_files(path).remove(0);
+        std::fs::remove_file(path.join("city=sf").join(&oldest)).unwrap();
+        let stats = update_files_partition_entries(
+            &table.storage,
+            instant,
+            &[("city=sf".to_string(), oldest, 0, true)],
+            DEFAULT_METADATA_HFILE_CODEC,
+        )
+        .await
+        .unwrap();
+        let stats = HashMap::from([("files".to_string(), stats)]);
+        write_metadata_commit(&table.storage, instant, stats, "local")
+            .await
+            .unwrap();
+    }
+
+    /// Complete the data instant that [`leave_pending`] stored as `file`.
+    async fn complete(path: &Path, instant: &str, file: &str) {
+        let action = match file.split('.').next().unwrap() {
+            "inflight" | "compaction" => "commit",
+            "logcompaction" => "deltacommit",
+            "clustering" => "replacecommit",
+            action => action,
+        };
+        let metadata = HoodieCommitMetadata::default().to_avro_bytes().unwrap();
+        let completion = generate_instant_time("local").await;
+        let completed = format!(".hoodie/timeline/{instant}_{completion}.{action}");
+        std::fs::write(path.join(completed), metadata).unwrap();
+    }
+
+    /// A pending clean that no one finishes holds back neither the metadata
+    /// table compaction nor, through it, archival. When the clean finishes after
+    /// all, below the compactions that ran meanwhile, its deletion still counts.
+    #[tokio::test]
+    async fn test_a_pending_clean_does_not_hold_back_metadata_compaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let uri = path.to_str().unwrap();
+        indexed_table(path, TableTypeValue::CopyOnWrite, "3").await;
+        let options = [
+            (MAX_DELTA_COMMITS, "3"),
+            ("hoodie.keep.min.commits", "2"),
+            ("hoodie.keep.max.commits", "3"),
+        ];
+        let mut table = Table::new_with_options(uri, options).await.unwrap();
+        let mut clean = String::new();
+        for round in 0..15i64 {
+            table
+                .upsert([batch(&[("a", "sf", round, round)])])
+                .await
+                .unwrap();
+            if round == 1 {
+                clean = leave_pending(path, "clean.requested").await;
+            }
+        }
+        let count = |dir: &str, suffix: &str| {
+            std::fs::read_dir(path.join(dir))
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+                .filter(|n| n.contains('_') && n.ends_with(suffix))
+                .count()
+        };
+        assert!(count(MDT_TIMELINE, ".commit") >= 4);
+        assert!(count(".hoodie/timeline", ".commit") <= 6);
+
+        assert_eq!(indexed_files(path).await, stored_files(path));
+        clean_oldest_file(path, &clean).await;
+        complete(path, &clean, "clean").await;
+        assert_eq!(indexed_files(path).await, stored_files(path));
+        let mut handle = Table::new(uri).await.unwrap();
+        handle
+            .upsert([batch(&[("a", "sf", 20, 20)])])
+            .await
+            .unwrap();
+        let mut handle = Table::new_with_options(uri, [(MAX_DELTA_COMMITS, "1")])
+            .await
+            .unwrap();
+        compact_metadata_table_if_needed(&mut handle, DEFAULT_METADATA_HFILE_CODEC)
+            .await
+            .unwrap()
+            .expect("the clean has completed");
+        assert_eq!(indexed_files(path).await, stored_files(path));
+        assert_eq!(
+            data_rows(path).await,
+            [("a".to_string(), "sf".to_string(), 20, 20)]
+        );
+    }
+
+    /// What a pending data instant has written to the metadata table.
+    #[derive(Debug, PartialEq)]
+    enum Update {
+        None,
+        /// A completed delta commit with a log file that deletes an entry.
+        Log,
+        /// A completed delta commit whose files are gone, as an index build that
+        /// Java aborted leaves with its requested file.
+        Aborted,
+    }
+
+    /// The compaction waits for a pending instant that is about to update the
+    /// metadata table, and for any whose metadata delta commit has completed.
+    #[tokio::test]
+    async fn test_which_pending_instants_hold_back_metadata_compaction() {
+        for (file, update, compacts) in [
+            ("clean.requested", Update::None, true),
+            ("clean.inflight", Update::None, true),
+            ("clean.inflight", Update::Log, false),
+            ("indexing.requested", Update::None, true),
+            ("indexing.requested", Update::Aborted, true),
+            ("indexing.inflight", Update::None, false),
+            ("commit.requested", Update::None, false),
+            ("inflight", Update::None, false),
+            ("deltacommit.inflight", Update::None, false),
+            ("replacecommit.requested", Update::None, false),
+            ("compaction.requested", Update::None, false),
+            ("logcompaction.requested", Update::None, false),
+            ("clustering.requested", Update::None, false),
+            ("rollback.requested", Update::None, false),
+            ("rollback.inflight", Update::None, false),
+        ] {
+            let case = format!("{file} {update:?}");
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path();
+            let mut table = indexed_table(path, TableTypeValue::CopyOnWrite, "1000").await;
+            for round in 0..2 {
+                let rows = batch(&[("a", "sf", round, round)]);
+                table.upsert([rows]).await.unwrap();
+            }
+            let instant = leave_pending(path, file).await;
+            match update {
+                Update::None => {}
+                Update::Log => clean_oldest_file(path, &instant).await,
+                Update::Aborted => {
+                    let stats = HashMap::from([("files".to_string(), vec![Default::default()])]);
+                    write_metadata_commit(&table.storage, &instant, stats, "local")
+                        .await
+                        .unwrap();
+                }
+            }
+
+            let mut handle =
+                Table::new_with_options(path.to_str().unwrap(), [(MAX_DELTA_COMMITS, "1")])
+                    .await
+                    .unwrap();
+            let codec = DEFAULT_METADATA_HFILE_CODEC;
+            let compacted = compact_metadata_table_if_needed(&mut handle, codec).await;
+            assert_eq!(compacted.unwrap().is_some(), compacts, "{case}");
+            if compacts {
+                continue;
+            }
+            complete(path, &instant, file).await;
+            let compacted = compact_metadata_table_if_needed(&mut handle, codec).await;
+            assert!(compacted.unwrap().is_some(), "{case}, completed");
+            if file.starts_with("clean") {
+                assert_eq!(indexed_files(path).await, stored_files(path), "{case}");
+            }
+        }
     }
 
     /// Send every request of `table` through `store`, over the timeline as it is
