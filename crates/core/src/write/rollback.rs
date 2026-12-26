@@ -46,7 +46,7 @@ use crate::write::append::{generate_instant_time, timeline_dir};
 use crate::write::heartbeat::{HeartbeatSettings, heartbeat_age, heartbeat_path};
 use crate::write::markers::{delete_marker_dir, parse_marker_name, read_markers};
 
-use super::metadata_compaction::MAX_CONCURRENT_LISTS;
+use super::metadata::MAX_CONCURRENT_LISTS;
 
 const METADATA_BASE: &str = ".hoodie/metadata";
 

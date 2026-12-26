@@ -1152,6 +1152,9 @@ impl Table {
     /// Fails with [`CoreError::Write`] on a filter that is not one comparison: its field must be
     /// one token, and its value one literal, a quoted string or a token without spaces or
     /// symbols. So `AND` and `OR` are refused outside a quoted value.
+    ///
+    /// On a merge-on-read table, fails with [`CoreError::Unsupported`] when the filter is not
+    /// routed through [`Self::delete_keys`] and `hoodie.read.file.group.reader.version` is `1`.
     pub async fn delete(&mut self, filter: &str) -> Result<WriteResult> {
         let filter = parse_write_filter(filter)?;
         ensure_record_key_list_parsable(&self.hudi_configs, &filter)?;
@@ -1257,7 +1260,7 @@ impl Table {
     /// The completed savepoints on the timeline this handle listed, oldest
     /// commit first, whichever engine wrote them.
     pub async fn savepoints(&self) -> Result<Vec<Savepoint>> {
-        crate::write::savepoint::list_savepoints(self).await
+        boxed(crate::write::savepoint::list_savepoints(self)).await
     }
 
     /// UPDATE: set columns from a single-row batch on rows matching `filter`.
@@ -1269,7 +1272,9 @@ impl Table {
     ///
     /// # Errors
     ///
-    /// Fails with [`CoreError::Write`] on a filter that [`Self::delete`] refuses.
+    /// Fails with [`CoreError::Write`] on a filter that [`Self::delete`] refuses, and with
+    /// [`CoreError::Unsupported`] on a merge-on-read table when
+    /// `hoodie.read.file.group.reader.version` is `1`.
     pub async fn update(&mut self, filter: &str, updates: RecordBatch) -> Result<WriteResult> {
         let filter = parse_write_filter(filter)?;
         ensure_record_key_list_parsable(&self.hudi_configs, &filter)?;
@@ -3467,14 +3472,20 @@ impl Table {
     /// markers after. The operation is the one passed to
     /// [`Self::start_commit`]. Fails, leaving the instant inflight, unless it
     /// is inflight, its inflight file records an operation, and no pending
-    /// rollback targets it; and fails if a status belongs to another instant,
+    /// rollback targets it; fails with [`CoreError::Schema`] if the table's
+    /// files cannot be read as `schema`: a column of the latest recorded
+    /// schema dropped, or changed to a type other than an Avro promotion, or a
+    /// new column that is not nullable (Java's `HoodieTable#validateSchema`
+    /// with `hoodie.avro.schema.validate`; by default Java refuses only the
+    /// dropped column); and fails if a status belongs to another instant,
     /// if a file group's statuses do not chain in flush order, if two different statuses name
     /// one file, if a file group was merged from a base file other than its
     /// latest completed one or was retired by a replacecommit, if a new
     /// file group's ID already has a committed base or log file, or, with a
     /// record index, if a record key is inserted into two file groups. A
-    /// repeated status counts once. A commit on a COW table updates the
-    /// metadata table's `record_index`, `column_stats` and `partition_stats`
+    /// repeated status counts once. A column the latest recorded schema declares
+    /// nullable is recorded nullable, as older files may hold nulls there. A
+    /// commit on a COW table updates the metadata table's `record_index`, `column_stats` and `partition_stats`
     /// partitions as the write verbs update them; a replacecommit, or any
     /// commit on a MOR table, fails before any side effect when the metadata
     /// table holds one of them.

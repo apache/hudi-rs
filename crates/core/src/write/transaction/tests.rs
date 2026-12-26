@@ -1152,6 +1152,9 @@ async fn test_commit_unreadable_commit_metadata_lists_again() {
             .commit(&written, vec![status], &schema(), &CommitOptions::default())
             .await
             .unwrap();
+        // A later commit elsewhere, whose metadata the next commit reads for
+        // the table schema.
+        commit_file(&mut other, "nyc", "group-n", &[("n", 4)]).await;
         let completed = dir
             .path()
             .join(".hoodie/timeline")
@@ -6726,4 +6729,539 @@ async fn test_staged_commit_failed_marker_delete_leaves_only_that_marker() {
         .1;
     assert_eq!(markers(&table, &instant).await, [kept]);
     assert_eq!(completed_files(dir.path(), &instant).len(), 1);
+}
+
+/// Key-value entries stored as a list of structs, as a map is when its writer
+/// spells it out.
+fn entries_list() -> DataType {
+    DataType::List(Arc::new(Field::new("element", entries(), true)))
+}
+
+fn entries() -> DataType {
+    DataType::Struct(
+        vec![
+            Field::new("key", DataType::Utf8, false),
+            Field::new("value", DataType::Utf8, true),
+        ]
+        .into(),
+    )
+}
+
+/// A list of structs with `children`.
+fn entries_with(children: &[Field]) -> DataType {
+    DataType::List(Arc::new(Field::new(
+        "element",
+        DataType::Struct(children.to_vec().into()),
+        true,
+    )))
+}
+
+/// The test schema with `extra` columns after its own.
+fn schema_with(extra: &[Field]) -> SchemaRef {
+    let mut fields: Vec<Field> = schema()
+        .fields()
+        .iter()
+        .map(|f| f.as_ref().clone())
+        .collect();
+    fields.extend(extra.iter().cloned());
+    Arc::new(Schema::new(fields))
+}
+
+/// Stages a base file in `city=sf` whose rows also carry a `tags` list of
+/// key-value entries.
+async fn stage_tags(
+    table: &Table,
+    instant: &str,
+    file_id: &str,
+    rows: &[(&str, i64)],
+) -> WriteStatus {
+    let data_schema = schema_with(&[Field::new("tags", entries_list(), true)]);
+    let mut handle = CreateHandle::builder(table.base_url().as_str())
+        .with_resolved_options(table.hudi_options())
+        .with_data_schema(data_schema)
+        .with_instant_time(instant)
+        .with_partition_path("city=sf")
+        .with_file_id(file_id)
+        .with_write_token("0-1-0")
+        .with_task_partition_id(0)
+        .build()
+        .unwrap();
+    let base = batch("sf", rows);
+    let pairs = arrow_array::StructArray::from(vec![
+        (
+            Arc::new(Field::new("key", DataType::Utf8, false)),
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.0))) as ArrayRef,
+        ),
+        (
+            Arc::new(Field::new("value", DataType::Utf8, true)),
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|_| "v"))) as ArrayRef,
+        ),
+    ]);
+    let tags = arrow_array::ListArray::new(
+        Arc::new(Field::new("element", entries(), true)),
+        arrow_buffer::OffsetBuffer::from_lengths(vec![1; rows.len()]),
+        Arc::new(pairs),
+        None,
+    );
+    let mut columns = base.columns().to_vec();
+    let mut fields: Vec<Field> = base
+        .schema()
+        .fields()
+        .iter()
+        .map(|f| f.as_ref().clone())
+        .collect();
+    columns.push(Arc::new(tags));
+    fields.push(Field::new("tags", entries_list(), true));
+    let tagged = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap();
+    handle.create_marker().await.unwrap();
+    handle.write(&tagged).await.unwrap();
+    handle.close().await.unwrap()
+}
+
+/// The schema of the first commit in the schema tests: `tags` written in its
+/// files, and `note` and `n`, which its files leave null.
+fn first_schema() -> SchemaRef {
+    schema_with(&[
+        Field::new("tags", entries_list(), true),
+        Field::new("note", DataType::Utf8, true),
+        Field::new("n", DataType::Int32, true),
+    ])
+}
+
+/// A table with one commit of `a` under [`first_schema`].
+async fn commit_tagged(dir: &Path) -> Table {
+    let mut table = create_table(dir, false).await;
+    let instant = table
+        .start_commit(WriteOperationType::BulkInsert)
+        .await
+        .unwrap();
+    let status = stage_tags(&table, &instant, "group-0", &[("a", 1)]).await;
+    table
+        .commit(
+            &instant,
+            vec![status],
+            &first_schema(),
+            &CommitOptions::default(),
+        )
+        .await
+        .unwrap();
+    table
+}
+
+/// A commit, or recommit, whose schema the table's files cannot be read as is
+/// refused before anything is stored: the instant stays inflight, rolls back,
+/// and the table reads as before.
+#[tokio::test]
+async fn test_commit_schema_the_files_cannot_be_read_as_refused() {
+    let tags = |data_type: DataType| Field::new("tags", data_type, true);
+    let note = Field::new("note", DataType::Utf8, true);
+    let n = Field::new("n", DataType::Int32, true);
+    let long_keys = DataType::List(Arc::new(Field::new(
+        "element",
+        DataType::Struct(
+            vec![
+                Field::new("key", DataType::Int64, false),
+                Field::new("value", DataType::Utf8, true),
+            ]
+            .into(),
+        ),
+        true,
+    )));
+    let cases = [
+        (
+            "an entry key as a long",
+            schema_with(&[tags(long_keys), note.clone(), n.clone()]),
+            "column 'tags' changes from List",
+        ),
+        (
+            "a dropped column",
+            schema_with(&[tags(entries_list()), n.clone()]),
+            "it drops column 'note'",
+        ),
+        (
+            "a string as a long",
+            schema_with(&[
+                tags(entries_list()),
+                Field::new("note", DataType::Int64, true),
+                n.clone(),
+            ]),
+            "column 'note' changes from Utf8 to Int64",
+        ),
+        (
+            "an entry's value dropped",
+            schema_with(&[
+                tags(entries_with(&[Field::new("key", DataType::Utf8, false)])),
+                note.clone(),
+                n.clone(),
+            ]),
+            "column 'tags' changes from List",
+        ),
+        (
+            "an entry value renamed by case",
+            schema_with(&[
+                tags(entries_with(&[
+                    Field::new("key", DataType::Utf8, false),
+                    Field::new("Value", DataType::Utf8, true),
+                ])),
+                note.clone(),
+                n.clone(),
+            ]),
+            "column 'tags' changes from List",
+        ),
+        (
+            "an entry child that is not nullable",
+            schema_with(&[
+                tags(entries_with(&[
+                    Field::new("key", DataType::Utf8, false),
+                    Field::new("value", DataType::Utf8, true),
+                    Field::new("rank", DataType::Int64, false),
+                ])),
+                note.clone(),
+                n.clone(),
+            ]),
+            "column 'tags' changes from List",
+        ),
+        (
+            "a new column that is not nullable",
+            schema_with(&[
+                tags(entries_list()),
+                note.clone(),
+                n.clone(),
+                Field::new("m", DataType::Int64, false),
+            ]),
+            "new column 'm' is not nullable",
+        ),
+    ];
+    for (ctx, schema, reason) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let mut table = commit_tagged(dir.path()).await;
+        let instant = table
+            .start_commit(WriteOperationType::BulkInsert)
+            .await
+            .unwrap();
+        let status = stage_tags(&table, &instant, "group-1", &[("b", 2)]).await;
+        for recommit in [false, true] {
+            let result = if recommit {
+                table
+                    .recommit(
+                        &instant,
+                        vec![status.clone()],
+                        &schema,
+                        &CommitOptions::default(),
+                    )
+                    .await
+            } else {
+                table
+                    .commit(
+                        &instant,
+                        vec![status.clone()],
+                        &schema,
+                        &CommitOptions::default(),
+                    )
+                    .await
+            };
+            let error = result.unwrap_err();
+            assert!(
+                matches!(&error, CoreError::Schema(message) if message.contains(reason)),
+                "{ctx}, recommit: {recommit}: {error}"
+            );
+        }
+        assert_eq!(
+            table.pending_commits().await.unwrap(),
+            [instant.as_str()],
+            "{ctx}"
+        );
+        assert!(completed_files(dir.path(), &instant).is_empty(), "{ctx}");
+        assert_eq!(rows(dir.path()).await, expected(&[("a", 1)]), "{ctx}");
+        assert!(table.rollback(&instant).await.unwrap(), "{ctx}");
+        assert_eq!(rows(dir.path()).await, expected(&[("a", 1)]), "{ctx}");
+    }
+}
+
+/// A schema the files read as commits: promoted columns, nested ones
+/// included, a new nullable column and struct child, which older files read
+/// as null, and a column made non-nullable, recorded nullable as the table
+/// declares it, since older files may hold nulls there.
+#[tokio::test]
+async fn test_commit_schema_evolution_commits() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut table = commit_tagged(dir.path()).await;
+    let instant = table
+        .start_commit(WriteOperationType::BulkInsert)
+        .await
+        .unwrap();
+    let status = stage_tags(&table, &instant, "group-1", &[("b", 2)]).await;
+    let evolved = schema_with(&[
+        Field::new(
+            "tags",
+            entries_with(&[
+                Field::new("key", DataType::Utf8, false),
+                Field::new("value", DataType::Binary, true),
+                Field::new("rank", DataType::Int64, true),
+            ]),
+            true,
+        ),
+        Field::new("note", DataType::Utf8, false),
+        Field::new("n", DataType::Int64, true),
+        Field::new("extra", DataType::Utf8, true),
+    ]);
+    table
+        .commit(&instant, vec![status], &evolved, &CommitOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(rows(dir.path()).await, expected(&[("a", 1), ("b", 2)]));
+    let read = Table::new(dir.path().to_str().unwrap())
+        .await
+        .unwrap()
+        .get_schema()
+        .await
+        .unwrap();
+    assert_eq!(
+        read.field_with_name("n").unwrap().data_type(),
+        &DataType::Int64
+    );
+    assert!(read.field_with_name("extra").unwrap().is_nullable());
+    assert!(read.field_with_name("note").unwrap().is_nullable());
+    let DataType::List(item) = read.field_with_name("tags").unwrap().data_type() else {
+        panic!("tags is not a list");
+    };
+    let DataType::Struct(children) = item.data_type() else {
+        panic!("tags is not a list of structs");
+    };
+    let names: Vec<&str> = children.iter().map(|c| c.name().as_str()).collect();
+    assert_eq!(names, ["key", "value", "rank"]);
+    assert_eq!(children[1].data_type(), &DataType::Binary);
+}
+
+/// The table schema is the latest commit's that records one: a later commit
+/// recording none, as a partition delete may leave, is passed over.
+#[tokio::test]
+async fn test_commit_schema_checked_against_latest_recorded_schema() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut table = commit_tagged(dir.path()).await;
+    let unrecorded = table
+        .start_commit(WriteOperationType::BulkInsert)
+        .await
+        .unwrap();
+    let status = stage_tags(&table, &unrecorded, "group-1", &[("b", 2)]).await;
+    table
+        .commit(
+            &unrecorded,
+            vec![status],
+            &first_schema(),
+            &CommitOptions::default(),
+        )
+        .await
+        .unwrap();
+    let completed = dir
+        .path()
+        .join(".hoodie/timeline")
+        .join(&completed_files(dir.path(), &unrecorded)[0]);
+    let mut metadata = commit_metadata(dir.path(), &unrecorded);
+    metadata.extra_metadata.as_mut().unwrap().remove("schema");
+    std::fs::write(completed, metadata.to_avro_bytes().unwrap()).unwrap();
+
+    let mut table = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+    let instant = table
+        .start_commit(WriteOperationType::BulkInsert)
+        .await
+        .unwrap();
+    let status = stage_tags(&table, &instant, "group-2", &[("c", 3)]).await;
+    let error = table
+        .commit(&instant, vec![status], &schema(), &CommitOptions::default())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, CoreError::Schema(message) if message.contains("it drops column 'tags'")),
+        "{error}"
+    );
+}
+
+/// Readers resolve the schema of the commit requested last, so a commit that
+/// completes after a later-requested one is refused when its schema evolves
+/// that commit's, or makes a column or struct child nullable that it requires,
+/// and stays inflight; with the same schema it commits.
+#[tokio::test]
+async fn test_commit_schema_evolved_before_later_requested_commit_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut table = commit_tagged(dir.path()).await;
+    let early = table
+        .start_commit(WriteOperationType::BulkInsert)
+        .await
+        .unwrap();
+    let later = table
+        .start_commit(WriteOperationType::BulkInsert)
+        .await
+        .unwrap();
+    let status = stage_tags(&table, &later, "group-1", &[("b", 2)]).await;
+    table
+        .commit(
+            &later,
+            vec![status],
+            &first_schema(),
+            &CommitOptions::default(),
+        )
+        .await
+        .unwrap();
+    let status = stage_tags(&table, &early, "group-2", &[("c", 3)]).await;
+    let added = schema_with(&[
+        Field::new("tags", entries_list(), true),
+        Field::new("note", DataType::Utf8, true),
+        Field::new("n", DataType::Int32, true),
+        Field::new("extra", DataType::Utf8, true),
+    ]);
+    let promoted = schema_with(&[
+        Field::new("tags", entries_list(), true),
+        Field::new("note", DataType::Utf8, true),
+        Field::new("n", DataType::Int64, true),
+    ]);
+    // `value` is required in the later commit's schema, and so is each tag's
+    // `key`: this instant may not write either as nullable.
+    let relaxed = {
+        let mut fields: Vec<Field> = first_schema()
+            .fields()
+            .iter()
+            .map(|f| f.as_ref().clone())
+            .collect();
+        let index = fields.iter().position(|f| f.name() == "value").unwrap();
+        fields[index] = fields[index].clone().with_nullable(true);
+        Arc::new(Schema::new(fields))
+    };
+    let relaxed_child = schema_with(&[
+        Field::new(
+            "tags",
+            entries_with(&[
+                Field::new("key", DataType::Utf8, true),
+                Field::new("value", DataType::Utf8, true),
+            ]),
+            true,
+        ),
+        Field::new("note", DataType::Utf8, true),
+        Field::new("n", DataType::Int32, true),
+    ]);
+    for (schema, column) in [
+        (added, "extra"),
+        (promoted, "n"),
+        (relaxed, "value"),
+        (relaxed_child, "tags"),
+    ] {
+        let error = table
+            .commit(
+                &early,
+                vec![status.clone()],
+                &schema,
+                &CommitOptions::default(),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(&format!("commit {later} was requested after it"))
+                && error.contains(&format!("column '{column}'")),
+            "{error}"
+        );
+        assert_eq!(table.pending_commits().await.unwrap(), [early.as_str()]);
+        assert_eq!(rows(dir.path()).await, expected(&[("a", 1), ("b", 2)]));
+    }
+    table
+        .commit(
+            &early,
+            vec![status],
+            &first_schema(),
+            &CommitOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        rows(dir.path()).await,
+        expected(&[("a", 1), ("b", 2), ("c", 3)])
+    );
+}
+
+/// A commit whose schema held when it was first checked is refused under the
+/// completing lock when a commit that completed meanwhile changed the table's
+/// schema: one adding another column, which this one would drop, or one
+/// making a column nullable, which this one would record as not nullable.
+#[tokio::test]
+async fn test_commit_schema_changed_after_first_check_refused() {
+    let with = |column: &str, value_nullable: bool| {
+        let mut fields: Vec<Field> = schema()
+            .fields()
+            .iter()
+            .map(|f| f.as_ref().clone())
+            .collect();
+        fields[2] = fields[2].clone().with_nullable(value_nullable);
+        fields.extend([
+            Field::new("tags", entries_list(), true),
+            Field::new("note", DataType::Utf8, true),
+            Field::new("n", DataType::Int32, true),
+            Field::new(column, DataType::Utf8, true),
+        ]);
+        Arc::new(Schema::new(fields))
+    };
+    let cases = [
+        (with("x", false), with("y", false), "it drops column 'x'"),
+        (
+            with("x", true),
+            with("x", false),
+            "a commit that completed since it started changed the table's schema",
+        ),
+    ];
+    for (other_schema, own_schema, message) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap().to_string();
+        let mut table = commit_tagged(dir.path()).await;
+        let other = table
+            .start_commit(WriteOperationType::BulkInsert)
+            .await
+            .unwrap();
+        let instant = table
+            .start_commit(WriteOperationType::BulkInsert)
+            .await
+            .unwrap();
+        let other_status = stage_tags(&table, &other, "group-1", &[("b", 2)]).await;
+        let status = stage_tags(&table, &instant, "group-2", &[("c", 3)]).await;
+        let task = {
+            let other = other.clone();
+            async move {
+                let mut table = Table::new(&uri).await.unwrap();
+                table
+                    .commit(
+                        &other,
+                        vec![other_status],
+                        &other_schema,
+                        &CommitOptions::default(),
+                    )
+                    .await
+                    .unwrap();
+            }
+        };
+        let marker_dir = format!(".hoodie/.temp/{instant}");
+        let store = BeforeRequestStore::before_list(
+            table.file_system_view.storage.object_store.clone(),
+            move |prefix| prefix.as_ref().ends_with(&marker_dir),
+            task.boxed(),
+        );
+        set_store(&mut table, store.clone());
+        let error = table
+            .commit(
+                &instant,
+                vec![status],
+                &own_schema,
+                &CommitOptions::default(),
+            )
+            .await
+            .unwrap_err();
+        assert!(!store.is_armed());
+        // Another writer's commit completing between the checks is a lost race.
+        assert!(
+            is_conflict(&error, WriteConflictReason::ConflictingWrite, &[message]),
+            "{error:?}"
+        );
+        assert!(completed_files(dir.path(), &instant).is_empty());
+        assert!(!completed_files(dir.path(), &other).is_empty());
+        let table = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+        assert_eq!(table.pending_commits().await.unwrap(), [instant.as_str()]);
+        assert_eq!(rows(dir.path()).await, expected(&[("a", 1), ("b", 2)]));
+    }
 }
