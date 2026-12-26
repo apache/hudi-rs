@@ -35,6 +35,7 @@ Cross-checks hudi-rs against the Apache Hudi Spark writer/reader:
 - **G** — Spark data skipping over rs-written column_stats/partition_stats,
   alone and mixed with Spark's stats in one partition: filtered reads with
   and without data skipping must agree
+- **H**: rs appends to a table at table version 6, then Spark reads it
 - **I** — Spark upserts with SIMPLE, BLOOM and GLOBAL_BLOOM indexes on
   rs-written COW/MOR tables find every key rs wrote (base files, inserts,
   updates) and re-insert one rs deleted without duplicates; includes keys
@@ -71,4 +72,8 @@ Requirements (all local, no downloads):
 Run: `make parity` (sets `HUDI_SPARK_PARITY=1`; without it the tests no-op so
 regular CI is unaffected).
 
-With Spark 4.1+ and a matching Hudi bundle, the suite also checks native unshredded and shredded Variant appends, SQL nulls and Java commit metadata.
+CI runs the suite with Spark 3.5 and the released 1.1.1 bundle, every night on `main` and on pull
+requests that change `crates/core`. [`spark-parity.yml`](../../.github/workflows/spark-parity.yml)
+shows a complete setup: Spark from the PySpark package, the bundle from Maven Central and Java 17.
+
+With Spark 4.1+ and a matching Hudi bundle, the suite also checks native unshredded and shredded Variant appends, SQL nulls and Java commit metadata. On older Spark that test, `rs_writes_spark_reads_variant`, passes without checking anything.
