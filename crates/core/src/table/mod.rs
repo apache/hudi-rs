@@ -64,8 +64,8 @@ use crate::metadata::meta_field::MetaField;
 use crate::metadata::table::records::FilesPartitionRecord;
 use crate::schema::prepend_meta_fields;
 use crate::schema::resolver::{
-    resolve_avro_schema, resolve_avro_schema_with_meta_fields, resolve_data_schema,
-    resolve_data_schema_from_create_schema, resolve_schema,
+    append_dropped_partition_fields, resolve_avro_schema, resolve_avro_schema_with_meta_fields,
+    resolve_data_schema, resolve_data_schema_from_create_schema, resolve_schema,
 };
 use crate::statistics::BaseFileColumnStats;
 use crate::statistics::estimator::FileStatsEstimator;
@@ -1507,14 +1507,19 @@ impl Table {
         if instants.is_empty() {
             return self.get_schema().await;
         }
+        // No commit records the partition columns a table drops from its files.
+        let dropped = dropped_partition_fields(&self.hudi_configs)?;
         for instant in instants.iter().rev() {
             if let Some(schema) = self.timeline.get_schema_at(instant).await? {
-                return Ok(schema.as_ref().clone());
+                return Ok(append_dropped_partition_fields(
+                    schema.as_ref().clone(),
+                    &dropped,
+                ));
             }
         }
         match resolve_data_schema_from_create_schema(self) {
             Err(CoreError::SchemaNotFound(_)) => self.get_schema().await,
-            resolved => resolved,
+            resolved => Ok(append_dropped_partition_fields(resolved?, &dropped)),
         }
     }
 

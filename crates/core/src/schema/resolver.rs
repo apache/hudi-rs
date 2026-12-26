@@ -92,7 +92,10 @@ pub async fn resolve_avro_schema(table: &Table) -> Result<String> {
 /// nullable string, as Java's `TableSchemaResolver.appendPartitionColumns` has
 /// it: the partition path is the only record of the values, and it holds them as
 /// text. A field the schema already has is left as it is.
-fn append_dropped_partition_fields(schema: Schema, partition_fields: &[String]) -> Schema {
+pub(crate) fn append_dropped_partition_fields(
+    schema: Schema,
+    partition_fields: &[String],
+) -> Schema {
     let missing: Vec<Arc<Field>> = partition_fields
         .iter()
         .filter(|name| schema.field_with_name(name).is_err())

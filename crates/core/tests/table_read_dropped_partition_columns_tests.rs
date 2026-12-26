@@ -148,6 +148,24 @@ async fn read_fills_dropped_partition_columns_from_the_partition_path() -> Resul
     Ok(())
 }
 
+/// The schema of an earlier commit has no partition columns either.
+#[tokio::test]
+async fn time_travel_fills_dropped_partition_columns() -> Result<()> {
+    for (name, first_commit) in [("cow", "20261226101847378"), ("mor", "20261226101829293")] {
+        let table = spark_table(name).await?;
+        let options = ReadOptions::new().with_as_of_timestamp(first_commit);
+        let rows = ["a,1,2024,2024-01-10", "b,1,2025,2025-02-20"];
+
+        let batches = table.read(&options).await?;
+        assert_eq!(csv_rows(&batches, &COLUMNS), rows, "{name}");
+
+        let filtered = options.with_filters([("yr", "=", "2024")])?;
+        let batches = table.read(&filtered).await?;
+        assert_eq!(csv_rows(&batches, &COLUMNS), rows[..1], "{name}");
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn read_projects_dropped_partition_columns() -> Result<()> {
     for name in ["cow", "mor"] {
