@@ -869,6 +869,29 @@ pub struct ParquetBaseFileReader {
     /// safety obligation, so every gate that withdraws row-group pruning from a
     /// read withdraws page pruning with it.
     page_selector: Option<PageSelector>,
+    /// Whether the read's chosen options read whole row groups, so their
+    /// `Binary` columns are decoded as views. See [`BinaryViews`].
+    binary_views: Option<BinaryViews>,
+}
+
+/// Set by the [`ChooseReadOptions`] of a read that decodes whole row groups,
+/// and read by [`ParquetBaseFileReader`] once it has chosen, so that read
+/// decodes its `Binary` columns, top level or in structs, as views and casts
+/// each batch back: one copy per value, into a buffer of the size the views
+/// give, where a row group decoded as `Binary` grows its buffer by doubling.
+/// Not honoured together with the row-position column, whose virtual column a
+/// schema hint cannot carry.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct BinaryViews(Arc<std::sync::atomic::AtomicBool>);
+
+impl BinaryViews {
+    pub(crate) fn set(&self, on: bool) {
+        self.0.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn get(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
 }
 
 impl ParquetBaseFileReader {
@@ -876,6 +899,7 @@ impl ParquetBaseFileReader {
         Self {
             storage,
             page_selector: None,
+            binary_views: None,
         }
     }
 
@@ -883,6 +907,13 @@ impl ParquetBaseFileReader {
     /// [`Self::page_selector`].
     pub(crate) fn with_page_selector(mut self, selector: PageSelector) -> Self {
         self.page_selector = Some(selector);
+        self
+    }
+
+    /// Decode `Binary` columns as views when `views` is set by the time the
+    /// read has chosen its options. See [`BinaryViews`].
+    pub(crate) fn with_binary_views(mut self, views: BinaryViews) -> Self {
+        self.binary_views = Some(views);
         self
     }
 
@@ -1264,17 +1295,38 @@ impl ParquetBaseFileReader {
         &self,
         file: OpenedFile,
         options: &BaseFileReadOptions,
+        views: bool,
     ) -> Result<BaseFileStream> {
         let row_groups = self.select_row_groups(file.metadata.metadata(), options);
         let (file, rows) = self
             .select_pages(file, row_groups.as_deref(), options)
             .await;
+        let (file, file_schema) =
+            Self::decode_binary_as_views(file, views, options, i32::MAX as i64)?;
         let (builder, plan) = self.builder_for(file);
         let builder = self.apply_options(builder, options, &plan, row_groups, rows)?;
         let full_schema = builder.schema().clone();
         let stream = builder.build()?;
+        // The stream's columns in the file's own types, which differ only where
+        // `Binary` columns are decoded as views.
+        let restore = file_schema.as_ref().map(|file_schema| {
+            let fields: Vec<arrow_schema::FieldRef> = stream
+                .schema()
+                .fields()
+                .iter()
+                .map(|f| match file_schema.field_with_name(f.name()) {
+                    Ok(own) => Arc::new(own.clone()),
+                    Err(_) => f.clone(),
+                })
+                .collect();
+            Arc::new(arrow_schema::Schema::new_with_metadata(
+                fields,
+                stream.schema().metadata().clone(),
+            ))
+        });
+        let full_schema = file_schema.unwrap_or(full_schema);
         let schema = Self::schema_with_row_index(
-            stream.schema(),
+            restore.as_ref().unwrap_or(stream.schema()),
             &full_schema,
             options.row_index_column.as_deref(),
         )?;
@@ -1284,13 +1336,72 @@ impl ParquetBaseFileReader {
         let volume = self.storage.read_volume.clone();
         let mapped_stream = stream
             .map(move |result| {
-                let batch = result.map_err(StorageError::from)?;
+                let mut batch = result.map_err(StorageError::from)?;
+                if let Some(restore) = &restore {
+                    batch = restore_binary_columns(batch, restore)?;
+                }
                 volume.add_rows_out(batch.num_rows() as u64);
                 Ok(batch)
             })
             .boxed();
 
         Ok(BaseFileStream::new(schema, mapped_stream))
+    }
+
+    /// The file set to decode its `Binary` columns as `BinaryView`, and its
+    /// schema in its own types, when `views` asks for it and the read does not
+    /// add the row-position column; otherwise the file unchanged and `None`.
+    /// See [`BinaryViews`].
+    ///
+    /// A column with a column chunk of `limit` bytes or more, uncompressed, is
+    /// decoded directly: its values could overflow the `Binary` offsets the
+    /// views are cast back to, where a direct decode fails cleanly.
+    fn decode_binary_as_views(
+        file: OpenedFile,
+        views: bool,
+        options: &BaseFileReadOptions,
+        limit: i64,
+    ) -> Result<(OpenedFile, Option<arrow_schema::SchemaRef>)> {
+        if !views || options.row_index_column.is_some() {
+            return Ok((file, None));
+        }
+        Ok(match Self::binary_view_metadata(&file.metadata, limit)? {
+            Some((metadata, own)) => (OpenedFile { metadata, ..file }, Some(own)),
+            None => (file, None),
+        })
+    }
+
+    /// `metadata` set to decode `Binary` columns as views, and its schema in
+    /// the file's own types, or `None` when no column is left to decode so: a
+    /// column with a column chunk of `limit` bytes or more, uncompressed, is
+    /// decoded directly.
+    fn binary_view_metadata(
+        metadata: &ArrowReaderMetadata,
+        limit: i64,
+    ) -> Result<Option<(ArrowReaderMetadata, arrow_schema::SchemaRef)>> {
+        let too_large = columns_with_a_chunk_of_at_least(metadata.metadata(), limit);
+        let own = metadata.schema().clone();
+        let fields: Vec<arrow_schema::FieldRef> = own
+            .fields()
+            .iter()
+            .map(|field| binary_as_view(field, "", &too_large))
+            .collect();
+        if fields
+            .iter()
+            .zip(own.fields())
+            .all(|(view, field)| view == field)
+        {
+            return Ok(None);
+        }
+        let hint = Arc::new(arrow_schema::Schema::new_with_metadata(
+            fields,
+            own.metadata().clone(),
+        ));
+        let views = ArrowReaderMetadata::try_new(
+            metadata.metadata().clone(),
+            Self::arrow_reader_options(None)?.with_schema(hint),
+        )?;
+        Ok(Some((views, own)))
     }
 
     /// The row groups the read keeps, from the selector over the footer
@@ -1621,13 +1732,21 @@ impl ParquetBaseFileReader {
                 file.metadata.metadata().file_metadata().schema_descr(),
                 None,
             )?),
+            max_row_group_rows: file
+                .metadata
+                .metadata()
+                .row_groups()
+                .iter()
+                .map(|group| usize::try_from(group.num_rows()).unwrap_or(0))
+                .max(),
         };
         let mut options = choose(&schemas)?;
         // The open already honoured these; the chosen options cannot change
         // how the file was opened, only what is read from it.
         options.row_index_column = open_options.row_index_column;
         options.known_file_size = open_options.known_file_size;
-        self.stream_from_file(file, &options).await
+        let views = self.binary_views.as_ref().is_some_and(BinaryViews::get);
+        self.stream_from_file(file, &options, views).await
     }
 }
 
@@ -1650,7 +1769,7 @@ impl BaseFileReader for ParquetBaseFileReader {
                     None,
                 )
                 .await?;
-            self.stream_from_file(file, &options).await
+            self.stream_from_file(file, &options, false).await
         })
     }
 
@@ -1681,6 +1800,78 @@ impl BaseFileReader for ParquetBaseFileReader {
     ) -> BoxFuture<'a, Result<(FileMetadata, StatisticsContainer)>> {
         Box::pin(self.get_metadata_and_stats_with_size(relative_path, table_schema, None))
     }
+}
+
+/// `field` with its `Binary` columns, top level or in structs, as
+/// `BinaryView`, except those whose dotted column path (under `parent`) is in
+/// `keep`. A field with an extension type is left as it is.
+fn binary_as_view(
+    field: &arrow_schema::FieldRef,
+    parent: &str,
+    keep: &std::collections::HashSet<String>,
+) -> arrow_schema::FieldRef {
+    use arrow_schema::DataType;
+    if field.extension_type_name().is_some() {
+        return field.clone();
+    }
+    let path = if parent.is_empty() {
+        field.name().clone()
+    } else {
+        format!("{parent}.{}", field.name())
+    };
+    let data_type = match field.data_type() {
+        DataType::Binary if !keep.contains(&path) => DataType::BinaryView,
+        DataType::Struct(children) => DataType::Struct(
+            children
+                .iter()
+                .map(|child| binary_as_view(child, &path, keep))
+                .collect(),
+        ),
+        _ => return field.clone(),
+    };
+    Arc::new(field.as_ref().clone().with_data_type(data_type))
+}
+
+/// The dotted paths of the columns with a column chunk of at least `limit`
+/// bytes, uncompressed, in any row group of the file.
+fn columns_with_a_chunk_of_at_least(
+    metadata: &ParquetMetaData,
+    limit: i64,
+) -> std::collections::HashSet<String> {
+    metadata
+        .row_groups()
+        .iter()
+        .flat_map(|group| group.columns())
+        .filter(|chunk| chunk.uncompressed_size() >= limit)
+        .map(|chunk| chunk.column_path().string())
+        .collect()
+}
+
+/// `batch` with each column whose type differs from `schema`'s cast to it.
+/// Each column is converted and then dropped before the next, so a batch
+/// holds its decoded pages and the copies of at most one column at once.
+fn restore_binary_columns(
+    batch: arrow_array::RecordBatch,
+    schema: &arrow_schema::SchemaRef,
+) -> Result<arrow_array::RecordBatch> {
+    let (_, columns, rows) = batch.into_parts();
+    let columns = columns
+        .into_iter()
+        .zip(schema.fields())
+        .map(|(column, field)| {
+            if column.data_type() == field.data_type() {
+                Ok(column)
+            } else {
+                arrow_cast::cast(&column, field.data_type())
+            }
+        })
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let options = arrow_array::RecordBatchOptions::new().with_row_count(Some(rows));
+    Ok(arrow_array::RecordBatch::try_new_with_options(
+        schema.clone(),
+        columns,
+        &options,
+    )?)
 }
 
 #[cfg(test)]
@@ -2091,6 +2282,227 @@ mod tests {
             vec![first_col.as_str(), "_row_pos"]
         );
         assert_eq!(projected.num_rows(), full.num_rows());
+    }
+
+    /// With [`BinaryViews`] set, `Binary` columns, top level and in a struct, come
+    /// back in the file's own types with their values in buffers of the exact
+    /// size, which a direct decode of a whole row group does not give; the
+    /// row-position column turns it off rather than failing the read.
+    #[tokio::test]
+    async fn test_binary_as_views_copies_binary_values_once() {
+        use arrow_array::cast::AsArray;
+        use arrow_array::{BinaryArray, LargeBinaryArray, StringArray, StructArray};
+        use arrow_schema::{DataType, Field, Fields, Schema};
+        let dir = tempfile::tempdir().unwrap();
+        let rows = 300;
+        let value = |i: usize| vec![i as u8; 20 + i % 50];
+        let nullable = |i: usize| (!i.is_multiple_of(7)).then(|| value(i));
+        let binary = BinaryArray::from_iter_values((0..rows).map(value));
+        let nested = StructArray::new(
+            Fields::from(vec![
+                Field::new("data", DataType::Binary, true),
+                Field::new("type", DataType::Utf8, true),
+            ]),
+            vec![
+                Arc::new(binary.clone()) as ArrayRef,
+                Arc::new(StringArray::from_iter_values(
+                    (0..rows).map(|i| format!("t{i}")),
+                )),
+            ],
+            None,
+        );
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("bin", DataType::Binary, true),
+            Field::new(
+                "payload",
+                arrow_array::Array::data_type(&nested).clone(),
+                true,
+            ),
+            Field::new("nulls", DataType::Binary, true),
+            Field::new("large", DataType::LargeBinary, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(binary),
+                Arc::new(nested),
+                Arc::new(BinaryArray::from_iter((0..rows).map(nullable))),
+                Arc::new(LargeBinaryArray::from_iter((0..rows).map(nullable))),
+            ],
+        )
+        .unwrap();
+        let props = parquet::file::properties::WriterProperties::builder()
+            .set_max_row_group_row_count(Some(100))
+            .set_data_page_row_count_limit(10)
+            .build();
+        let file = std::fs::File::create(dir.path().join("b.parquet")).unwrap();
+        let mut writer = ArrowWriter::try_new(file, schema.clone(), Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+
+        let storage = temp_storage(&dir);
+        // Reads whole row groups, with `views` set as a read's chosen options
+        // would set it.
+        let read = |views: bool, open: BaseFileReadOptions| {
+            let storage = storage.clone();
+            async move {
+                let flag = BinaryViews::default();
+                let reader = ParquetBaseFileReader::new(storage).with_binary_views(flag.clone());
+                let choose = move |_: &FooterSchemas| {
+                    flag.set(views);
+                    Ok(BaseFileReadOptions::default().with_batch_size(100))
+                };
+                let stream = reader
+                    .read_stream_with_schema("b.parquet", open, Box::new(choose))
+                    .await
+                    .unwrap();
+                let schema = stream.schema().clone();
+                let batches: Vec<RecordBatch> = stream.try_collect().await.unwrap();
+                (schema, batches)
+            }
+        };
+        // Whether the binary columns without nulls, whose size the cast knows
+        // exactly, hold their values in buffers of that size.
+        let exact = |batches: &[RecordBatch]| {
+            batches.iter().all(|b| {
+                let nested = b.column(1).as_struct().column(0).clone();
+                [b.column(0).clone(), nested].iter().all(|c| {
+                    let c = c.as_binary::<i32>();
+                    c.values().capacity() < c.value_data().len() + 64
+                })
+            })
+        };
+        for views in [false, true] {
+            let (read_schema, batches) = read(views, BaseFileReadOptions::default()).await;
+            assert_eq!(read_schema, schema);
+            let all = arrow_select::concat::concat_batches(&schema, &batches).unwrap();
+            assert_eq!(all, batch);
+            assert_eq!(exact(&batches), views, "views={views}");
+        }
+        let positions = BaseFileReadOptions::default().with_row_index_column("_pos");
+        let (read_schema, batches) = read(true, positions).await;
+        assert_eq!(read_schema.fields().len(), 5);
+        assert_eq!(
+            batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+            rows
+        );
+        assert_eq!(batches[0].column(0).data_type(), &DataType::Binary);
+        assert!(!exact(&batches), "the row-position column decodes directly");
+    }
+
+    /// Only `Binary` columns become views, in structs too, and a field with an
+    /// extension type keeps its type.
+    #[test]
+    fn test_binary_as_view_changes_only_binary_columns() {
+        use arrow_schema::{DataType, Field, Fields};
+        let none = std::collections::HashSet::new();
+        let view = |field: Field| {
+            binary_as_view(&Arc::new(field), "", &none)
+                .data_type()
+                .clone()
+        };
+        assert_eq!(
+            view(Field::new("b", DataType::Binary, true)),
+            DataType::BinaryView
+        );
+        for other in [DataType::LargeBinary, DataType::Utf8, DataType::BinaryView] {
+            assert_eq!(view(Field::new("o", other.clone(), true)), other);
+        }
+        let nested = DataType::Struct(Fields::from(vec![
+            Field::new("data", DataType::Binary, true),
+            Field::new("type", DataType::Utf8, true),
+        ]));
+        assert_eq!(
+            view(Field::new("s", nested.clone(), true)),
+            DataType::Struct(Fields::from(vec![
+                Field::new("data", DataType::BinaryView, true),
+                Field::new("type", DataType::Utf8, true),
+            ]))
+        );
+        let keep = std::collections::HashSet::from(["s.data".to_string()]);
+        assert_eq!(
+            binary_as_view(&Arc::new(Field::new("s", nested.clone(), true)), "", &keep).data_type(),
+            &nested,
+            "a kept column stays Binary"
+        );
+        let variant = Field::new("v", nested.clone(), true)
+            .with_extension_type(parquet::variant::VariantType);
+        assert_eq!(view(variant), nested);
+    }
+
+    /// A column with a column chunk at the size limit keeps its `Binary`
+    /// decode, where views would be cast back into offsets it can overflow; the
+    /// other columns are still decoded as views.
+    #[test]
+    fn test_a_column_chunk_at_the_limit_is_decoded_directly() {
+        use arrow_array::{BinaryArray, StructArray};
+        use arrow_schema::{DataType, Field, Fields, Schema};
+        let dir = tempfile::tempdir().unwrap();
+        let big = BinaryArray::from_iter_values((0..100).map(|i| vec![i as u8; 1000]));
+        let small = BinaryArray::from_iter_values((0..100).map(|i| vec![i as u8; 10]));
+        let nested = StructArray::new(
+            Fields::from(vec![Field::new("data", DataType::Binary, false)]),
+            vec![Arc::new(small) as ArrayRef],
+            None,
+        );
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("big", DataType::Binary, false),
+            Field::new(
+                "payload",
+                arrow_array::Array::data_type(&nested).clone(),
+                false,
+            ),
+        ]));
+        let batch =
+            RecordBatch::try_new(schema.clone(), vec![Arc::new(big), Arc::new(nested)]).unwrap();
+        let file = std::fs::File::create(dir.path().join("g.parquet")).unwrap();
+        let mut writer = ArrowWriter::try_new(file, schema, None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+
+        let metadata = ArrowReaderMetadata::load(
+            &std::fs::File::open(dir.path().join("g.parquet")).unwrap(),
+            ArrowReaderOptions::new(),
+        )
+        .unwrap();
+        let chunk = |name: &str| {
+            metadata
+                .metadata()
+                .row_group(0)
+                .columns()
+                .iter()
+                .find(|c| c.column_path().string() == name)
+                .unwrap()
+                .uncompressed_size()
+        };
+        let (big_size, small_size) = (chunk("big"), chunk("payload.data"));
+        assert!(small_size < big_size);
+        let types = |limit: i64| {
+            ParquetBaseFileReader::binary_view_metadata(&metadata, limit)
+                .unwrap()
+                .map(|(views, own)| {
+                    assert_eq!(&own, metadata.schema());
+                    let schema = views.schema().clone();
+                    let nested = match schema.field(1).data_type() {
+                        DataType::Struct(children) => children[0].data_type().clone(),
+                        other => panic!("{other}"),
+                    };
+                    (schema.field(0).data_type().clone(), nested)
+                })
+        };
+        assert_eq!(
+            types(i64::MAX),
+            Some((DataType::BinaryView, DataType::BinaryView))
+        );
+        assert_eq!(
+            types(big_size),
+            Some((DataType::Binary, DataType::BinaryView))
+        );
+        assert_eq!(
+            types(big_size + 1),
+            Some((DataType::BinaryView, DataType::BinaryView))
+        );
+        assert_eq!(types(small_size), None, "no column left to decode as views");
     }
 
     #[tokio::test]
