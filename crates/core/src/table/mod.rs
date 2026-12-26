@@ -1627,8 +1627,9 @@ impl Table {
     ///   pruning and file-level stats pruning (when min/max stats are available).
     /// - [`QueryType::Incremental`]: returns slices changed in
     ///   (`options.start_timestamp`, `options.end_timestamp`], defaulting to earliest
-    ///   and latest respectively. `options.filters` drive partition pruning only;
-    ///   data-column filters do not prune files at planning time.
+    ///   and latest respectively. Filters prune partitions and, for COW tables
+    ///   and MOR read-optimized reads, can use min/max statistics to prune files
+    ///   within changed file groups.
     ///
     /// Slices are returned in (partition path, file id) order. Returns an empty
     /// vector when the table has no commits.
@@ -1999,9 +2000,15 @@ impl Table {
             let metadata = match (cached, metadata_table) {
                 (Some(snapshot), _) if whole_table => Some((snapshot, None)),
                 (_, Some(mdt)) => {
-                    let touched = partition_pruner
-                        .touched_partitions(&timeline_view)
-                        .map(|paths| paths.collect::<Vec<_>>());
+                    // A full listing can serve later windows and snapshots. Restrict
+                    // file groups when building slices, after caching the listing.
+                    let touched = match &timeline_view.touched_file_groups {
+                        Some(groups) if groups.is_empty() => Some(Vec::new()),
+                        _ if whole_table => None,
+                        _ => partition_pruner
+                            .touched_partitions(&timeline_view)
+                            .map(|paths| paths.collect::<Vec<_>>()),
+                    };
                     self.read_metadata_snapshot(
                         mdt,
                         listings,
@@ -5522,12 +5529,7 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn test_incremental_plan_non_partitioned_cow_with_metadata_override() -> Result<()> {
-        use futures::TryStreamExt;
-
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().to_str().unwrap();
+    async fn non_partitioned_incremental_plan_table(path: &str) -> Result<ReadOptions> {
         let mut writer = Table::create(path)
             .with_table_name("trips")
             .with_record_key_fields(["id"])
@@ -5536,13 +5538,21 @@ mod tests {
             .await?;
         let first = writer.append([id_value_batch("a")]).await?;
         let second = writer.append([id_value_batch("b")]).await?;
-        let table = Table::new(path).await?;
-        assert!(table.is_metadata_table_enabled());
-        let window = ReadOptions::new()
+        Ok(ReadOptions::new()
             .with_query_type(QueryType::Incremental)
             .with_start_timestamp(first.completion_time.unwrap())
-            .with_end_timestamp(second.completion_time.unwrap());
+            .with_end_timestamp(second.completion_time.unwrap()))
+    }
 
+    #[tokio::test]
+    async fn test_incremental_plan_non_partitioned_cow_with_metadata_override() -> Result<()> {
+        use futures::TryStreamExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        let window = non_partitioned_incremental_plan_table(path).await?;
+        let table = Table::new(path).await?;
+        assert!(table.is_metadata_table_enabled());
         for enabled in ["true", "false"] {
             let options = window
                 .clone()
@@ -5606,10 +5616,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_incremental_plan_keeps_the_full_metadata_snapshot_intact() -> Result<()> {
+    async fn test_filtered_incremental_plan_does_not_cache_partial_listing() -> Result<()> {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().to_str().unwrap();
-        let options = incremental_plan_table(path, true).await?;
+        let options = incremental_plan_table(path, true)
+            .await?
+            .with_filters([("city", "=", "sf")])?;
         let table = Table::new(path).await?;
         let changed = table.get_file_slices(&options).await?;
         assert_eq!(changed.len(), 1);
@@ -5617,9 +5629,50 @@ mod tests {
         assert!(table.cached_metadata_snapshot().is_none());
         let all = table.get_file_slices(&ReadOptions::new()).await?;
         assert_eq!(all.len(), 3);
-        assert!(table.cached_metadata_snapshot().is_some());
-        assert_eq!(table.get_file_slices(&options).await?, changed);
-        assert_eq!(table.get_file_slices(&ReadOptions::new()).await?, all);
+        assert!(all.iter().any(|slice| slice.partition_path == "city=ny"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_incremental_plan_reuses_metadata_for_later_plans() -> Result<()> {
+        use crate::storage::recording::record_storage_requests;
+
+        for partitioned in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().to_str().unwrap();
+            let options = if partitioned {
+                incremental_plan_table(path, true).await?
+            } else {
+                non_partitioned_incremental_plan_table(path).await?
+            };
+            let recording = record_storage_requests(std::time::Duration::ZERO, false);
+            let table = Table::new(path).await?;
+            let (changed, first) = requests_of(&recording, table.get_file_slices(&options)).await?;
+            assert_eq!(changed.len(), 1);
+            assert_eq!(
+                changed[0].partition_path,
+                if partitioned { "city=sf" } else { "" }
+            );
+            assert!(first.iter().any(|r| r.path.contains("/.hoodie/metadata/")));
+            for plan in [&options, &ReadOptions::new(), &options] {
+                let (slices, requests) =
+                    requests_of(&recording, table.get_file_slices(plan)).await?;
+                assert_eq!(
+                    requests
+                        .iter()
+                        .filter(|r| r.path.contains("/.hoodie/metadata/"))
+                        .count(),
+                    0,
+                    "partitioned={partitioned}: {requests:#?}"
+                );
+                if plan.start_timestamp().is_some() {
+                    assert_eq!(slices, changed);
+                } else {
+                    assert_eq!(slices.len(), if partitioned { 3 } else { 2 });
+                    assert!(slices.contains(&changed[0]));
+                }
+            }
+        }
         Ok(())
     }
 

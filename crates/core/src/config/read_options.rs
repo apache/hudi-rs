@@ -76,10 +76,9 @@ pub struct ReadOptions {
     /// Filters drive both **pruning** and **row-level filtering**:
     /// - When the field is a **partition column**, the filter prunes whole partitions
     ///   for both snapshot and incremental queries.
-    /// - When the field is a **data column** with column statistics (min/max) in the
-    ///   metadata table, the filter prunes whole files **for snapshot queries only**.
-    ///   Incremental file planning currently does partition pruning only — data-column
-    ///   filters apply at the row-level mask but do not prune files.
+    /// - For COW tables and MOR read-optimized reads, **data column** filters
+    ///   can prune files using min/max statistics from the metadata table or
+    ///   Parquet footers. Incremental queries apply this to changed file groups.
     /// - All filters are applied as a row-level mask after reading, so callers
     ///   always get only rows that match regardless of the planning path.
     pub filters: Vec<Filter>,
