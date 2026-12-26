@@ -58,7 +58,7 @@ another write on the table is still running (see
 
 A write that fails before its last step leaves no commit behind: readers keep seeing the table
 as before, and a later write rolls back the partial files (see
-[Maintenance](maintenance.md#failed-writes), which covers the version 6 exception). The last
+[Maintenance](maintenance.md#failed-writes), including supported version 6 appends). The last
 step stores the completed instant, and storage can report that write as failed after keeping
 it, so the commit may be visible after all. Retrying an `upsert`, an `update`, an overwrite or
 a delete leaves the same rows, but retrying an `append` stores its rows twice. Before each append, note the table's newest data

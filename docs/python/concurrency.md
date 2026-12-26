@@ -23,7 +23,8 @@
 
 hudi-rs supports one writer per table at a time. Writers in separate processes or on separate
 machines, including Spark jobs writing the same table, are not coordinated, and running them at
-the same time is not supported. On a table of version 8 or later:
+the same time is not supported. For writes on table versions 8 and later, and appends to supported
+version 6 tables:
 
 - A write that finds another write still running raises `HudiWriteConflictError`. When two writes
   overlap, both can fail.

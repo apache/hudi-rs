@@ -41,7 +41,7 @@ use crate::metadata::rollback::{
 use crate::storage::Storage;
 use crate::storage::file_metadata::FileMetadata;
 use crate::table::Table;
-use crate::write::append::{generate_instant_time, timeline_dir};
+use crate::write::append::{generate_instant_time, is_layout_two, timeline_dir};
 use crate::write::heartbeat::{HeartbeatSettings, heartbeat_age, heartbeat_path};
 use crate::write::markers::{delete_marker_dir, parse_marker_name, read_markers};
 
@@ -93,6 +93,31 @@ impl PendingKind {
             PendingKind::Compaction => action == "compaction",
         }
     }
+}
+
+/// Layout 1 records clustering as a replacecommit. Its requested metadata
+/// carries the operation type even after the instant moves to inflight (Java
+/// `ClusteringUtils#getClusteringPlan`, release 0.15). An empty or absent
+/// requested file is not a clustering plan; an unreadable plan is an error.
+pub(crate) async fn is_legacy_clustering(
+    storage: &Storage,
+    timeline_dir: &str,
+    instant: &str,
+) -> Result<bool> {
+    let requested = format!("{timeline_dir}/{instant}.replacecommit.requested");
+    let bytes = match storage.get_file_data(&requested).await {
+        Ok(bytes) => bytes,
+        Err(crate::storage::error::StorageError::ObjectStoreError(
+            object_store::Error::NotFound { .. },
+        )) => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    if bytes.is_empty() {
+        return Ok(false);
+    }
+    let metadata =
+        crate::metadata::replace_commit::HoodieRequestedReplaceMetadata::from_avro_bytes(&bytes)?;
+    Ok(metadata.operation_type.as_deref() == Some("CLUSTER"))
 }
 
 /// Roll back all pending data instants (Java `rollbackFailedWrites`, EAGER).
@@ -215,12 +240,32 @@ async fn rollback_pending_instants(
     pending.retain(|instant| {
         kind.matches(&instant.action) && only.is_none_or(|only| instant.timestamp == only)
     });
+    // Java's eager rollback excludes clustering on the legacy timeline, even
+    // though it has the same action as a data replacecommit.
+    let legacy_data_writes = kind == PendingKind::DataWrite && !is_layout_two(table);
+    if legacy_data_writes {
+        let mut data_writes = Vec::with_capacity(pending.len());
+        for instant in pending {
+            if instant.action != "replacecommit"
+                || !is_legacy_clustering(storage.as_ref(), &timeline, &instant.timestamp).await?
+            {
+                data_writes.push(instant);
+            }
+        }
+        pending = data_writes;
+    }
     let mut resumable = HashMap::new();
     for rollback in pending_rollbacks {
         // A rollback of one instant leaves other rollbacks' plans alone.
-        let Some(rollback) =
-            load_pending_rollback(storage.as_ref(), &timeline, rollback, only.is_none(), false)
-                .await?
+        let Some(rollback) = load_pending_rollback(
+            storage.as_ref(),
+            &timeline,
+            rollback,
+            only.is_none(),
+            false,
+            legacy_data_writes,
+        )
+        .await?
         else {
             continue;
         };
@@ -230,6 +275,12 @@ async fn rollback_pending_instants(
         // A rollback follows its target: a data write's to the eager pass
         // every write runs, a compaction's to the compaction verb.
         if !kind.matches(&target.action) || only.is_some_and(|only| target.commit_time != only) {
+            continue;
+        }
+        if legacy_data_writes
+            && target.action == "replacecommit"
+            && is_legacy_clustering(storage.as_ref(), &timeline, &target.commit_time).await?
+        {
             continue;
         }
         // Java reverts a completed target to inflight before deleting its
@@ -377,15 +428,17 @@ async fn failed_writes(
 
 /// Reads a pending rollback's plan. An unreadable plan on a rollback that
 /// never reached inflight is deleted when `delete_unreadable` (nothing ran
-/// yet); one that did is skipped, as Java does. With `fail_on_read_error`, a
-/// failed read of a plan that exists fails the call instead of counting as
-/// unreadable.
+/// yet); one that did is skipped, as Java does, unless
+/// `fail_unreadable_inflight` is set for legacy recovery. With
+/// `fail_on_read_error`, a failed read of a plan that exists fails the call
+/// instead of counting as unreadable.
 async fn load_pending_rollback(
     storage: &Storage,
     timeline_dir: &str,
     rollback: PendingInstant,
     delete_unreadable: bool,
     fail_on_read_error: bool,
+    fail_unreadable_inflight: bool,
 ) -> Result<Option<PendingRollback>> {
     let requested = format!("{}.rollback.requested", rollback.timestamp);
     let inflight = rollback
@@ -410,6 +463,16 @@ async fn load_pending_rollback(
             inflight,
         })),
         None => {
+            // An inflight legacy rollback may be a listing-based rollback
+            // without markers. Do not unfence a failed write whose plan is
+            // unknown, since a later read could then trust its orphaned file.
+            if inflight && fail_unreadable_inflight {
+                return Err(CoreError::Unsupported(format!(
+                    "cannot read the inflight rollback plan {}; finish the rollback with the \
+                     engine that started it before retrying",
+                    rollback.timestamp
+                )));
+            }
             if !inflight && delete_unreadable {
                 storage
                     .delete_file(&format!("{timeline_dir}/{requested}"))
@@ -422,8 +485,9 @@ async fn load_pending_rollback(
 
 /// The instants that pending rollbacks in `listing` target, from their
 /// readable plans. Reads only; a plan that does not parse, or is gone, is
-/// skipped, and one that cannot be read fails the call, so a commit is not
-/// completed under a rollback it could not see.
+/// skipped unless it is an inflight legacy rollback. A failed read of an
+/// existing plan fails the call, so a commit is not completed under a rollback
+/// it could not see.
 pub(crate) async fn pending_rollback_targets(
     table: &Table,
     listing: TimelineListing,
@@ -433,8 +497,15 @@ pub(crate) async fn pending_rollback_targets(
     let (_, pending_rollbacks, _) = find_pending_instants(listing);
     let mut targets = std::collections::HashSet::new();
     for rollback in pending_rollbacks {
-        if let Some(rollback) =
-            load_pending_rollback(storage.as_ref(), &timeline, rollback, false, true).await?
+        if let Some(rollback) = load_pending_rollback(
+            storage.as_ref(),
+            &timeline,
+            rollback,
+            false,
+            true,
+            !is_layout_two(table),
+        )
+        .await?
             && let Some(target) = rollback.plan.instant_to_rollback
         {
             targets.insert(target.commit_time);
@@ -567,9 +638,17 @@ async fn rollback_requests_from_markers(
     let base = base.as_str().trim_end_matches('/');
     let mut requests = Vec::new();
     for marker in &markers {
-        let Some((file_path, _io_type)) = parse_marker_name(marker) else {
+        let Some((file_path, io_type)) = parse_marker_name(marker) else {
             continue;
         };
+        // A legacy append only creates base files. A Java log append on
+        // layout 1 may share a file with committed blocks and needs a
+        // rollback block, not the deletion-only rollback used here.
+        if !is_layout_two(table) && (io_type == "APPEND" || !file_path.ends_with(".parquet")) {
+            return Err(CoreError::Unsupported(format!(
+                "rollback of legacy marker '{marker}' requires the writer that created it"
+            )));
+        }
         let (partition, file_name) = match file_path.rsplit_once('/') {
             Some((partition, name)) => (partition, name),
             None => ("", file_path.as_str()),
@@ -607,26 +686,27 @@ fn relative_to_base(base: &url::Url, path: &str) -> Result<String> {
             "rollback plan path {path} is not under the table base path {base}"
         ))
     };
-    let raw_path = match path.split_once(':') {
-        Some((scheme, rest))
-            if scheme.starts_with(|c: char| c.is_ascii_alphabetic())
-                && scheme
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c)) =>
-        {
-            match rest.strip_prefix("//") {
-                Some(rest) => {
-                    let (authority, raw_path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
-                    if bucket_of(authority) != bucket_of(base.authority()) {
-                        return Err(not_under_base());
-                    }
-                    raw_path
-                }
-                None => rest,
+    let scheme_and_path = path.split_once(':').filter(|(scheme, _)| {
+        scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
+    });
+    let without_scheme = scheme_and_path.map_or(path, |(_, rest)| rest);
+    // Java's listing-based rollback plans also use //authority/path without
+    // a scheme. Check the authority before stripping the table's path prefix.
+    let raw_path = match without_scheme.strip_prefix("//") {
+        Some(rest) => {
+            let (authority, raw_path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+            if bucket_of(authority) != bucket_of(base.authority()) {
+                return Err(not_under_base());
             }
+            raw_path
         }
-        _ if !path.starts_with('/') => return Ok(path.to_string()),
-        _ => path,
+        None if scheme_and_path.is_none() && !path.starts_with('/') => {
+            return Ok(path.to_string());
+        }
+        None => without_scheme,
     };
     let base_path = percent_encoding::percent_decode_str(base.path())
         .decode_utf8()
@@ -724,8 +804,8 @@ async fn rollback_instant(
             .is_some_and(|blocks| !blocks.is_empty())
         {
             return Err(CoreError::Unsupported(format!(
-                "rollback {rollback_ts} appends rollback blocks to log files, which table \
-                 version 8+ does not use"
+                "rollback {rollback_ts} requires log rollback blocks. Finish the rollback \
+                 with the engine that started it"
             )));
         }
         for file in &request.files_to_be_deleted {
@@ -781,16 +861,20 @@ async fn rollback_instant(
         version: Some(1),
         instants_rollback: vec![target],
     };
-    // Rollback runs only on timeline layout 2 (enforced by
-    // `ensure_writable_table_version`), so completed rollbacks always carry a
-    // distinct completion timestamp.
-    let completion = generate_instant_time(&crate::write::metadata::timeline_timezone(
-        &table.hudi_configs,
-    ))
-    .await;
+    // Rollback metadata is Avro on both layouts, but only layout 2 gives
+    // its completed instant a distinct completion timestamp.
+    let completed_name = if is_layout_two(table) {
+        let completion = generate_instant_time(&crate::write::metadata::timeline_timezone(
+            &table.hudi_configs,
+        ))
+        .await;
+        format!("{rollback_ts}_{completion}.rollback")
+    } else {
+        format!("{rollback_ts}.rollback")
+    };
     storage
         .put_file_if_absent(
-            &format!("{timeline_dir}/{rollback_ts}_{completion}.rollback"),
+            &format!("{timeline_dir}/{completed_name}"),
             metadata.to_avro_bytes()?,
         )
         .await?;
@@ -911,6 +995,46 @@ mod tests {
         assert!(relative_to_base(&hdfs, "hdfs://nn2:8020/t/f.parquet").is_err());
         assert!(relative_to_base(&base, "file:///tmp/other/f.parquet").is_err());
         assert!(relative_to_base(&base, "file:///tmp/t2/f.parquet").is_err());
+    }
+
+    #[test]
+    fn test_relative_to_base_accepts_scheme_less_authority() {
+        for (base, path, expected) in [
+            (
+                "s3://bucket/t",
+                "//bucket/t/city=sf/f.parquet",
+                "city=sf/f.parquet",
+            ),
+            ("s3://bucket", "//bucket/f.parquet", "f.parquet"),
+            ("hdfs://nn/t", "//nn:8020/t/f.parquet", "f.parquet"),
+            (
+                "az://container/t",
+                "//container@acct.dfs.core.windows.net/t/f.parquet",
+                "f.parquet",
+            ),
+            (
+                "s3://bucket/my%20t",
+                "//bucket/my t/city=é/f%20.parquet",
+                "city=é/f%20.parquet",
+            ),
+        ] {
+            assert_eq!(
+                relative_to_base(&url::Url::parse(base).unwrap(), path).unwrap(),
+                expected
+            );
+        }
+        for (base, path) in [
+            ("s3://bucket/t", "//other-bucket/t/f.parquet"),
+            ("s3://bucket", "//other-bucket/f.parquet"),
+            ("s3://bucket/t", "//bucket/t2/f.parquet"),
+            ("s3://bucket/t", "//bucket/f.parquet"),
+            ("s3://bucket", "//bucket"),
+        ] {
+            assert!(
+                relative_to_base(&url::Url::parse(base).unwrap(), path).is_err(),
+                "{base}: {path}"
+            );
+        }
     }
 
     /// Java writes plan paths unescaped, so they are matched as raw text: a
