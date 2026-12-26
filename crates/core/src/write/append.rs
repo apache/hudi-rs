@@ -41,7 +41,7 @@ use crate::metadata::HUDI_METADATA_DIR;
 use crate::metadata::commit::{HoodieCommitMetadata, HoodieWriteStat};
 use crate::metadata::meta_field::MetaField;
 use crate::table::Table;
-use crate::timeline::instant::{Action, Instant};
+use crate::timeline::instant::{Action, INSTANT_TIME_FORMAT, Instant};
 use crate::write::file::{
     DEFAULT_RECORD_SIZE_ESTIMATE, base_file_bloom_filter_config, encode_parquet,
     max_parquet_file_size, parquet_writer_props,
@@ -791,7 +791,7 @@ pub(crate) async fn generate_instant_time(timezone: &str) -> String {
         let now = Utc::now();
         tokio::time::sleep(std::time::Duration::from_millis(MAX_EXPECTED_CLOCK_SKEW_MS)).await;
         let candidate_millis = now.timestamp_millis();
-        let format = "%Y%m%d%H%M%S%3f";
+        let format = INSTANT_TIME_FORMAT;
         let minted = if local {
             now.with_timezone(&chrono::Local).format(format).to_string()
         } else {
