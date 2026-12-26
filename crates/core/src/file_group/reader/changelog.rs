@@ -145,7 +145,8 @@ impl FileGroupReader {
     ) -> Result<BoxStream<'static, Result<(RecordBatch, bool)>>> {
         let range = self.create_instant_range_for_log_file_scan()?;
         let filters_rows = !unmerged || slice.log_files.is_empty();
-        if filters_rows && range.is_bounded_below() {
+        // A `skip_merge` read of log files alone selects by log block, not by row.
+        if (filters_rows || slice.base_file.is_some()) && range.is_bounded_below() {
             require_commit_metadata(&self.hudi_configs)?;
         }
         let bounded = filters_rows

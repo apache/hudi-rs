@@ -293,14 +293,37 @@ async fn changelog_refuses_a_start_timestamp_without_meta_fields() -> Result<()>
         .await?;
     assert_eq!(value_rows(&all), [(0, 5), (0, 6)]);
 
+    let refused = |err: CoreError| {
+        assert!(
+            matches!(&err, CoreError::Unsupported(msg) if msg.contains("hoodie.populate.meta.fields")),
+            "{err:?}"
+        );
+    };
     let bounded = projected().with_hudi_option("hoodie.read.start.timestamp", FIRST);
     let Err(err) = reader.read_changelog_stream(&slice, &bounded).await else {
         panic!("a start timestamp must be refused");
     };
-    assert!(
-        matches!(&err, CoreError::Unsupported(msg) if msg.contains("hoodie.populate.meta.fields")),
-        "{err:?}"
-    );
+    refused(err);
+
+    // A `skip_merge` read is refused for its base file; log files alone still read.
+    let log = intermediate_block(SECOND, &[("a", "U", 10)]);
+    std::fs::write(dir.path().join(SECOND_LOG), log).unwrap();
+    let mut slice = FileSlicePaths {
+        base_file: Some(OLD_BASE.into()),
+        log_files: vec![SECOND_LOG.into()],
+    };
+    let bounded = unmerged().with_hudi_option("hoodie.read.start.timestamp", FIRST);
+    let Err(err) = reader.read_changelog_stream(&slice, &bounded).await else {
+        panic!("a start timestamp must be refused");
+    };
+    refused(err);
+    slice.base_file = None;
+    let logs: Vec<_> = reader
+        .read_changelog_stream(&slice, &bounded)
+        .await?
+        .try_collect()
+        .await?;
+    assert_eq!(value_rows(&logs), [(2, 10)]);
     Ok(())
 }
 
