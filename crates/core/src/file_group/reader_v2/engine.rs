@@ -550,7 +550,10 @@ impl HoodieFileGroupReader {
     /// has one. It needs no gate here: the reader honours it only beside a
     /// row-group selector, so a gate that withdraws that withdraws this too.
     fn parquet_base_file_reader(&self) -> ParquetBaseFileReader {
-        let reader = ParquetBaseFileReader::new(self.storage.clone());
+        let mut reader = ParquetBaseFileReader::new(self.storage.clone());
+        if let Some(projection) = &self.schema_handler.variant_projection {
+            reader = reader.with_variant_projection(projection.clone());
+        }
         match &self.reader_context.page_selector {
             Some(selector) => reader.with_page_selector(selector.clone()),
             None => reader,

@@ -1710,22 +1710,28 @@ impl FileGroupReader {
         // Validate once on first batch so typoed filter columns surface as errors
         // rather than silent no-ops in `filters_to_row_mask`.
         let validated = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let reader = self.reader_for_path(&path)?;
+        // Predicates on another path in the same Variant still need the full root.
+        let reader: Arc<dyn BaseFileReader> = if let Some(scalar) = &self.variant_scan.scalar
+            && !self
+                .variant_scan
+                .predicates
+                .iter()
+                .any(|p| p.column() == scalar.column)
+            && !options.filters.iter().any(|f| f.field == scalar.column)
+            && BaseFileFormatValue::resolve_from_configs(&self.hudi_configs, Some(&path))?
+                == BaseFileFormatValue::Parquet
+        {
+            Arc::new(
+                crate::file_group::base_file::parquet::ParquetBaseFileReader::new(
+                    self.storage.clone(),
+                )
+                .with_variant_projection(scalar.clone()),
+            )
+        } else {
+            self.reader_for_path(&path)?
+        };
 
-        // What each batch must look like once read: the table's types for the
-        // columns this read selected. Without this the streaming path returns the
-        // base file's own schema while the eager path returns the table's, so the
-        // two disagree on an evolved table — `Table::read` gives i64 where
-        // `Table::read_stream` gives i32, and a caller that declared the table's
-        // schema up front (the DataFusion scan does) is handed batches that do
-        // not match it.
-        //
-        // Reconciling needs the base file's own columns, which only its footer
-        // can say. The projection is therefore chosen from inside the open, so
-        // the footer that answers the schema also serves the read.
-        let target_slot: Arc<std::sync::Mutex<Option<Arc<arrow_schema::Schema>>>> = Arc::default();
         let base_stream = if self.data_schema_override.is_some() && !relative_path.is_empty() {
-            let slot = target_slot.clone();
             let read_projection = read_projection.clone();
             let open_options = read_options.clone();
             reader
@@ -1746,13 +1752,6 @@ impl FileGroupReader {
                                 .collect();
                             read_options = read_options.with_projection(selectable);
                         }
-                        *slot.lock().unwrap_or_else(|p| p.into_inner()) = self
-                            .stream_target_schema(
-                                Some(base_file_schema),
-                                &read_projection,
-                                physical_variant,
-                            )
-                            .map(Arc::new);
                         Ok(read_options)
                     }),
                 )
@@ -1762,15 +1761,20 @@ impl FileGroupReader {
             if let Some(cols) = &read_projection {
                 read_options = read_options.with_projection(cols.clone());
             }
-            *target_slot.lock().unwrap_or_else(|p| p.into_inner()) = self
-                .stream_target_schema(None, &read_projection, physical_variant)
-                .map(Arc::new);
             reader
                 .read_stream(&path, read_options)
                 .map_err(|e| ReadFileSliceError(format!("Failed to read path {path}: {e:?}")))
                 .await?
         };
-        let target_schema = Arc::new(target_slot.lock().unwrap_or_else(|p| p.into_inner()).take());
+        // The stream schema reflects the selected Parquet leaves, whereas the
+        // footer schema also contains the siblings we deliberately skipped.
+        let target_schema = self
+            .stream_target_schema(
+                Some(base_stream.schema()),
+                &read_projection,
+                physical_variant,
+            )
+            .map(Arc::new);
 
         // Apply: reconcile to the table's schema → commit time → structured
         // filters → final projection. Reconciliation comes first so a filter and
@@ -2111,8 +2115,6 @@ mod tests {
         assert!(err.to_string().contains("Command block has"), "got: {err}");
     }
 
-    /// A filtered slice read reaches the parquet reader: with two rows per
-    /// row group, a key filter fetches one row group of the file.
     #[tokio::test]
     async fn all_columns_keep_the_physical_variant_for_scalar_extraction() -> Result<()> {
         use crate::expr::variant::TypedVariantPath;
@@ -2139,12 +2141,57 @@ mod tests {
         let batch = stream.next().await.unwrap()?;
         let schema = batch.schema();
         assert!(schema.field_with_name("id").is_ok());
-        assert!(
-            matches!(schema.field_with_name("v")?.data_type(), arrow_schema::DataType::Struct(fields) if fields.find("typed_value").is_some())
-        );
+        use arrow_array::cast::AsArray;
+        let root = batch.column_by_name("v").unwrap().as_struct();
+        let object = root.column_by_name("typed_value").unwrap().as_struct();
+        assert_eq!(object.column_names(), ["a"]);
+        assert!(root.column_by_name("metadata").is_some());
+        assert!(root.column_by_name("value").is_some());
         Ok(())
     }
 
+    #[tokio::test]
+    async fn test_variant_projection_reads_fewer_bytes_with_and_without_logs() -> Result<()> {
+        use crate::expr::variant::TypedVariantPath;
+        use crate::table::Table;
+        use futures::TryStreamExt;
+        use std::sync::atomic::Ordering::Relaxed;
+
+        for fixture in ["variant_shredded_cow", "variant_shredded_mor"] {
+            let path = hudi_test::variant::variant_table_path(fixture);
+            let table = Table::new(path.to_str().unwrap()).await?;
+            let options = ReadOptions::new().with_projection(["v"]);
+            let slice = table
+                .get_file_slices(&options)
+                .await?
+                .into_iter()
+                .find(|s| s.partition_path == "part=p1")
+                .unwrap();
+            assert_eq!(slice.has_log_file(), fixture == "variant_shredded_mor");
+            let read_bytes = async |scan| -> Result<u64> {
+                let reader = table
+                    .create_file_group_reader_with_options(Some(&options), empty_options())
+                    .await?
+                    .with_variant_scan(scan);
+                let volume = reader.storage.read_volume();
+                let before = volume.bytes_read.load(Relaxed);
+                let mut stream = reader.read_file_slice_stream(&slice, &options).await?;
+                while stream.try_next().await?.is_some() {}
+                Ok(volume.bytes_read.load(Relaxed) - before)
+            };
+            let full = read_bytes(VariantScan::default()).await?;
+            let path = TypedVariantPath::new("a", DataType::Int32)?;
+            let projected = read_bytes(VariantScan::default().with_projection("v", path)).await?;
+            assert!(
+                0 < projected && projected < full,
+                "{fixture}: read {projected} bytes for v.a and {full} for v"
+            );
+        }
+        Ok(())
+    }
+
+    /// A filtered slice read reaches the parquet reader: with two rows per
+    /// row group, a key filter fetches one row group of the file.
     #[tokio::test]
     async fn test_filters_prune_row_groups_of_a_slice_read() {
         use crate::table::Table;
