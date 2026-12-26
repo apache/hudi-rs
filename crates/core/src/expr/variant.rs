@@ -19,7 +19,8 @@
 //! Typed scalar projection over Hudi Variant columns.
 use std::sync::Arc;
 
-use arrow_array::{ArrayRef, BooleanArray, RecordBatch};
+use arrow_array::{Array, ArrayRef, BooleanArray, RecordBatch};
+use arrow_buffer::NullBuffer;
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use parquet::file::metadata::ParquetMetaData;
 use parquet::variant::{
@@ -105,10 +106,7 @@ impl VariantProjection {
     fn project_at(&self, batch: &RecordBatch, index: usize) -> Result<RecordBatch> {
         let schema = batch.schema();
         let mut columns = batch.columns().to_vec();
-        columns[index] = match self.path.dense_typed_child(&columns[index]) {
-            Some(typed) => typed,
-            None => self.path.extract_values(&self.column, &columns[index])?,
-        };
+        columns[index] = self.path.extract_values(&self.column, &columns[index])?;
         Ok(RecordBatch::try_new(
             self.scalar_schema(&schema, index),
             columns,
@@ -162,36 +160,35 @@ impl TypedVariantPath {
         &self.target
     }
 
-    // A non-null typed child at every level proves the path is covered in
-    // every row. Residual sibling fields do not contribute to this scalar.
-    pub(crate) fn dense_typed_child(&self, column: &ArrayRef) -> Option<ArrayRef> {
-        use arrow_array::{Array, cast::AsArray};
+    // A child can contain arbitrary data under a null parent. Include every
+    // ancestor's validity when deciding which rows can use the typed leaf.
+    fn typed_child(&self, column: &ArrayRef) -> Option<(ArrayRef, Option<NullBuffer>)> {
+        use arrow_array::cast::AsArray;
         let mut envelope = column;
+        let mut valid = column.nulls().cloned();
         for part in self.elements.iter() {
             let VariantPathElement::Field { name } = part else {
                 return None;
             };
-            if envelope.null_count() != 0 {
-                return None;
-            }
             let object = envelope.as_struct_opt()?.column_by_name("typed_value")?;
-            if object.null_count() != 0 {
-                return None;
-            }
             envelope = object.as_struct_opt()?.column_by_name(name)?;
+            valid = NullBuffer::union(valid.as_ref(), object.nulls());
+            valid = NullBuffer::union(valid.as_ref(), envelope.nulls());
         }
         let leaf = envelope.as_struct_opt()?;
         let typed = leaf.column_by_name("typed_value")?;
-        if leaf.null_count() != 0
-            || typed.null_count() != 0
-            || typed.data_type() != &self.target
-            || leaf
-                .column_by_name("value")
-                .is_some_and(|residual| residual.null_count() != residual.len())
-        {
+        if typed.data_type() != &self.target {
             return None;
         }
-        Some(typed.clone())
+        valid = NullBuffer::union(valid.as_ref(), typed.nulls());
+        if let Some(residual) = leaf.column_by_name("value")
+            && residual.null_count() != residual.len()
+        {
+            // Only a null residual permits taking the scalar directly.
+            let absent = NullBuffer::new(!residual.nulls()?.inner());
+            valid = NullBuffer::union(valid.as_ref(), Some(&absent));
+        }
+        Some((typed.clone(), valid))
     }
 
     /// Extract one nullable scalar per input row from an extension-marked column.
@@ -201,6 +198,38 @@ impl TypedVariantPath {
     }
 
     fn extract_values(&self, name: &str, column: &ArrayRef) -> Result<ArrayRef> {
+        let Some((typed, valid)) = self.typed_child(column) else {
+            return self.decode_values(name, column);
+        };
+        let Some(valid) = valid.filter(|mask| mask.null_count() > 0) else {
+            return Ok(typed);
+        };
+        if valid.null_count() == column.len() {
+            return self.decode_values(name, column);
+        }
+
+        let missing = BooleanArray::new(!valid.inner(), None);
+        let fallback = arrow::compute::filter(column, &missing)?;
+        let decoded = self.decode_values(name, &fallback)?;
+        let mut next = 0;
+        let indices: Vec<_> = (0..column.len())
+            .map(|row| {
+                if valid.is_valid(row) {
+                    (0, row)
+                } else {
+                    let index = next;
+                    next += 1;
+                    (1, index)
+                }
+            })
+            .collect();
+        Ok(arrow_select::interleave::interleave(
+            &[typed.as_ref(), decoded.as_ref()],
+            &indices,
+        )?)
+    }
+
+    fn decode_values(&self, name: &str, column: &ArrayRef) -> Result<ArrayRef> {
         use arrow_array::builder::{
             BooleanBuilder, Float64Builder, Int32Builder, Int64Builder, StringBuilder,
         };
@@ -342,6 +371,40 @@ mod tests {
         };
         let scalar = projection.finish_batch(batch).unwrap();
         assert!(Arc::ptr_eq(scalar.column(0), &child));
+    }
+
+    #[test]
+    fn mixed_projection_decodes_only_the_uncovered_rows() {
+        use arrow_array::{BinaryViewArray, StructArray};
+
+        let json: ArrayRef = Arc::new(StringArray::from(vec![
+            r#"{"qty":7}"#,
+            r#"{"qty":"n/a"}"#,
+            r#"{"qty":42}"#,
+            r#"{"qty":9,"other":1}"#,
+            "{}",
+        ]));
+        let target = DataType::Struct(vec![Field::new("qty", DataType::Int64, true)].into());
+        let shredded =
+            parquet::variant::shred_variant(&json_to_variant(&json).unwrap(), &target).unwrap();
+        let field = shredded.field("v").with_nullable(true);
+        let (fields, mut columns, _) = shredded.into_inner().into_parts();
+        // A whole-batch decode would fail on the first row's broken metadata.
+        let mut metadata: Vec<_> = columns[0].as_binary_view().iter().collect();
+        metadata[0] = Some(&[255, 255]);
+        columns[0] = Arc::new(BinaryViewArray::from(metadata));
+        // A null parent must hide the otherwise valid typed value 42.
+        let nulls = NullBuffer::from(vec![true, true, false, true, true]);
+        let column: ArrayRef = Arc::new(StructArray::new(fields, columns, Some(nulls)));
+        let path = TypedVariantPath::new("qty", DataType::Int64).unwrap();
+        let result = path.extract(&field, &column).unwrap();
+        assert_eq!(
+            result
+                .as_primitive::<Int64Type>()
+                .iter()
+                .collect::<Vec<_>>(),
+            [Some(7), None, None, Some(9), None]
+        );
     }
 
     #[test]
